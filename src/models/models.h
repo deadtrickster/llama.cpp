@@ -1664,6 +1664,8 @@ struct llama_model_glm5next : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     memory_layers get_memory_layers(const llama_memory_params &, const llama_cparams &) const override { return get_memory_layers_trunk(); }
+    // the indexer key cache lives in llama_memory_hybrid, not llama_memory_hybrid_idx
+    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
     // glm5next's mHC is DeepSeek-V4's hyper-connection block (same wide residual,
     // 24-row mixer split, activations, Sinkhorn); only the final collapse differs
