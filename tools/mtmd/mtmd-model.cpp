@@ -940,6 +940,22 @@ struct mtmd_model_loader {
                         hparams.set_limit_image_tokens();
                         hparams.set_default_max_tokens(46*46);
                     } break;
+                case PROJECTOR_TYPE_GLM5NEXT:
+                    {
+                        // glm4v tower with clamped SwiGLU, bilinear resize and its own token budget
+                        hparams.rope_theta = 10000.0f;
+                        hparams.n_merge = 2;
+                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
+                        hparams.ffn_op = FFN_SILU;
+                        log_ffn_op = "silu_clamp";
+                        // min_pixels/max_pixels of the GLM-5.3-Flash preprocessor, in tokens
+                        hparams.set_limit_image_tokens(16, 8000);
+                        // the encoder warmup is what reserves the compute buffer, so cap the max here to
+                        // keep it small; the old set_warmup_n_tokens() sized only the warmup, under the max
+                        hparams.set_default_max_tokens(46*46);
+                    } break;
                 case PROJECTOR_TYPE_LLAMA4:
                     {
                         hparams.rope_theta = 10000.0f;
@@ -2317,6 +2333,7 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_GLM4V:
             case PROJECTOR_TYPE_GLM5V:
+            case PROJECTOR_TYPE_GLM5NEXT:
                 {
                     model.mm_fc_w        = get_tensor(mtmd_format(TN_MM_PROJECTOR, "weight"));
                     model.mm_ffn_up_w    = get_tensor(mtmd_format(TN_MM_UP,        "weight"));
@@ -4755,6 +4772,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MIMOVL:
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
+        case PROJECTOR_TYPE_GLM5NEXT:
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
@@ -4792,6 +4810,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MIMOVL:
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
+        case PROJECTOR_TYPE_GLM5NEXT:
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
@@ -4896,6 +4915,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_MINIMAX_M3:
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
+        case PROJECTOR_TYPE_GLM5NEXT:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_LFM3VL:
@@ -5343,6 +5363,7 @@ int mtmd_model::n_mmproj_embd() const {
             return qf_proj_blocks.size() * hparams.projection_dim;
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
+        case PROJECTOR_TYPE_GLM5NEXT:
             return mm_ffn_down_w->ne[1];
         case PROJECTOR_TYPE_MIMO_AUDIO:
             return mm_2_w->ne[1];
