@@ -302,12 +302,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_BAILINGMOE3
             || arch == LLM_ARCH_KIMI_K3
             || arch == LLM_ARCH_KIMI_K31
+            || arch == LLM_ARCH_GLM5NEXT
             || arch == LLM_ARCH_RAON1_MINI
             || arch == LLM_ARCH_MISTRAL4
             || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_HY_V4
             || arch == LLM_ARCH_HY_V4_FLASH
             || arch == LLM_ARCH_XING4_0) {
+        // MLA absorbs into MQA, so the K cache row is the latent: n_head_kv must be 1
+        // or the per-layer head_count_kv array below sizes it n_head times too wide
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
