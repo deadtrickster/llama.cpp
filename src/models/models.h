@@ -1342,9 +1342,13 @@ struct llama_model_deepseek4 : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 32; }
     bool lid_k_hdmd() const override { return true; }
 
-    struct graph : public llm_graph_context {
+    // llm_build_delta_net_base is a method-only mixin over llm_graph_context (no data
+    // members, no new virtuals), so this graph's layout and behaviour are unchanged.
+    // deepseek4 has no recurrent layers; it is here so glm5next, which derives from
+    // this graph for the mHC residual, can reach build_delta_net for its KDA layers
+    struct graph : public llm_build_delta_net_base {
         struct no_build {};
-        graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
+        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
         graph(const llm_graph_params & params);
 
         // collapse the hc streams with per-stream weights
@@ -1625,10 +1629,18 @@ struct llama_model_glm5next : public llama_model_base {
     struct graph : public llama_model_deepseek4::graph {
         graph(const llama_model & model, const llm_graph_params & params);
 
+        // not const: the delta-net helpers append to the graph through the base
         ggml_tensor * build_layer_attn(
                 const llama_model & model,
+                llm_graph_input_rs * inp_rs,
                 ggml_tensor * cur,
-                int il) const;
+                int il);
+
+        ggml_tensor * build_kda_layer(
+                const llama_layer & layer,
+                llm_graph_input_rs * inp_rs,
+                ggml_tensor * cur,
+                int il);
 
         ggml_tensor * build_layer_ffn(
                 const llama_model & model,
