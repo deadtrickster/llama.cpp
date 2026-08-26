@@ -942,10 +942,12 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_GLM5NEXT:
                     {
-                        // glm4v tower with clamped SwiGLU, bilinear resize and its own token budget
+                        // glm4v tower with clamped SwiGLU and its own token budget
                         hparams.rope_theta = 10000.0f;
                         hparams.n_merge = 2;
-                        hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+                        // the reference asks for BICUBIC (resample = PILImageResampling.BICUBIC);
+                        // the bilinear came from the GLM-4V case this was copied from
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
                         hparams.ffn_op = FFN_SILU;
