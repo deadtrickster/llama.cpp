@@ -1619,6 +1619,23 @@ struct llama_model_glm5next : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // glm5next's mHC is DeepSeek-V4's hyper-connection block (same wide residual,
+    // 24-row mixer split, activations, Sinkhorn); only the final collapse differs
+    // (unweighted mean, not a learned gated head), so derive rather than restate
+    struct graph : public llama_model_deepseek4::graph {
+        graph(const llama_model & model, const llm_graph_params & params);
+
+        ggml_tensor * build_layer_attn(
+                const llama_model & model,
+                ggml_tensor * cur,
+                int il) const;
+
+        ggml_tensor * build_layer_ffn(
+                const llama_model & model,
+                ggml_tensor * cur,
+                int il) const;
+    };
+
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
