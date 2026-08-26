@@ -954,6 +954,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             } break;
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
+        case PROJECTOR_TYPE_GLM5NEXT:
             {
                 builder = std::make_unique<mtmd_graph_glm4v>(ctx, img);
             } break;
