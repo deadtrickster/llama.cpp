@@ -95,6 +95,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_GLM4,             "glm4"             },
     { LLM_ARCH_GLM4_MOE,         "glm4moe"          },
     { LLM_ARCH_GLM_DSA,          "glm-dsa"          },
+    { LLM_ARCH_GLM5NEXT,         "glm5next"         },
     { LLM_ARCH_BITNET,           "bitnet"           },
     { LLM_ARCH_T5,               "t5"               },
     { LLM_ARCH_T5ENCODER,        "t5encoder"        },
@@ -1517,6 +1518,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_ZONOS3:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_GLM5NEXT:
             return true;
         default:
             return false;
@@ -1625,6 +1627,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_RAON1_MINI:
+        case LLM_ARCH_GLM5NEXT:
         case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_LIMITE:
             return false;
