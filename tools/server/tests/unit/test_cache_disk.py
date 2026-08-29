@@ -6,6 +6,10 @@ import tempfile
 import pytest
 from utils import *
 
+# upstream's disk prompt cache (--cache-disk-path) is not wired into this fork's prompt cache, which has its own disk
+# tier (--cache-dir, --cache-disk); the server refuses the flag at startup
+pytestmark = pytest.mark.skip(reason="upstream --cache-disk-path is refused by this fork, see --cache-dir/--cache-disk")
+
 server = ServerPreset.tinyllama2()
 
 cache_dir: str = ""
@@ -55,7 +59,7 @@ def create_server_preset(preset):
     server.temperature = 0.0
     server.debug = True
     server.server_metrics = True
-    server.cache_disk = cache_dir
+    server.cache_disk_path = cache_dir
     server.cache_disk_min_tokens = 0
     server.share_console = True
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
@@ -217,7 +221,7 @@ def test_cache_disk_shared_dir():
     other.server_port = server.server_port + 1
     other.n_slots = 1
     other.n_ctx = 512
-    other.cache_disk = cache_dir
+    other.cache_disk_path = cache_dir
     other.cache_disk_min_tokens = 0
     other.share_console = True
 

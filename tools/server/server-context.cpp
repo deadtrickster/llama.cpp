@@ -1781,6 +1781,13 @@ private:
             params_base.cache_idle_slots = false;
         }
 
+        // upstream's disk prompt cache would be a second disk tier beside this one, with its own eviction: refused
+        // rather than ignored, so a launcher that passes it learns which flags this server reads
+        if (!params_base.cache_disk_path.empty()) {
+            SRV_ERR("%s", "--cache-disk-path (upstream disk prompt cache) is not supported by this server, use --cache-dir and --cache-disk\n");
+            return false;
+        }
+
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
@@ -1789,20 +1796,8 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
-
-            if (!params_base.cache_disk_path.empty()) {
-                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
-
-                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
-
-                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
-                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
-                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
-                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
-                prompt_cache->disk->lora       = params_base.lora_adapters;
-            }
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
+            prompt_cache->sweep_orphans();
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
 
