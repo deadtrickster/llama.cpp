@@ -54,8 +54,8 @@ struct server_prompt {
 };
 
 struct server_prompt_data {
-    common_state_data main;
-    common_state_data drft;
+    common_state_buf main;
+    common_state_buf drft;
 
     size_t size() const {
         return main.size() + drft.size();
