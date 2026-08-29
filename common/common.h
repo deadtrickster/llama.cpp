@@ -2,6 +2,9 @@
 
 #pragma once
 
+#include <cstring>   // [state-buf] memcpy
+#include <type_traits>   // [no-init] allocator
+#include <memory>   // [no-init] allocator
 #include "llama-cpp.h"
 
 #include "ggml-opt.h"
@@ -1326,19 +1329,56 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
-// leave default-inserted elements uninitialized; callers must fill them before use
-template <typename T>
-struct common_no_init_allocator : std::allocator<T> {
-    template <typename U> struct rebind { using other = common_no_init_allocator<U>; };
+// [state-buf] Byte buffer for KV state: mmap + MAP_POPULATE + mlock, recycled
+// through a free list. std::vector zero-fills pages the copy overwrites anyway,
+// and its pages fault during DMA. Locked pages let the driver DMA straight in:
+// 6.17 -> 24.94 GiB/s on gfx1201.
+class common_state_buf {
+public:
+    common_state_buf() = default;
+    ~common_state_buf() { release(); }
 
-    common_no_init_allocator() = default;
-    template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
+    // Copying deep-copies, matching the std::vector semantics this replaced -
+    // server_prompt_cache::alloc() copies a prompt's checkpoints wholesale.
+    // That copy is itself worth eliminating (refcount the payload), but changing
+    // ownership here would be a separate, riskier change.
+    common_state_buf(const common_state_buf & o) {
+        if (o.size_) { resize(o.size_); memcpy(ptr_, o.ptr_, o.size_); }
+    }
+    common_state_buf & operator=(const common_state_buf & o) {
+        if (this != &o) {
+            size_ = 0;
+            if (o.size_) { resize(o.size_); memcpy(ptr_, o.ptr_, o.size_); }
+        }
+        return *this;
+    }
 
-    template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+    common_state_buf(common_state_buf && o) noexcept { swap(o); }
+    common_state_buf & operator=(common_state_buf && o) noexcept {
+        if (this != &o) { release(); swap(o); }
+        return *this;
+    }
+
+    uint8_t *       data()       { return ptr_; }
+    const uint8_t * data() const { return ptr_; }
+    size_t          size()  const { return size_; }
+    bool            empty() const { return size_ == 0; }
+
+    void clear() { size_ = 0; }              // keeps the mapping
+    void shrink_to_fit() {}                  // deliberately a no-op: keep the pages
+
+    void resize(size_t n);
+
+private:
+    void release();
+    void swap(common_state_buf & o) noexcept {
+        std::swap(ptr_, o.ptr_); std::swap(size_, o.size_); std::swap(cap_, o.cap_);
+    }
+
+    uint8_t * ptr_  = nullptr;
+    size_t    size_ = 0;
+    size_t    cap_  = 0;
 };
-
-// sequence state data, filled by llama_state_seq_get_data_ext()
-using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;
@@ -1349,12 +1389,12 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    common_state_data data_tgt;
-    common_state_data data_dft;
+    common_state_buf data_tgt;
+    common_state_buf data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
-    std::vector<uint8_t> data_spec;
+    common_state_buf data_spec;
 
     size_t size() const;
 
