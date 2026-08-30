@@ -1663,7 +1663,6 @@ struct llama_model_glm5next : public llama_model_base {
     llama_model_glm5next(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    memory_layers get_memory_layers(const llama_memory_params &, const llama_cparams &) const override { return get_memory_layers_trunk(); }
     // the indexer key cache lives in llama_memory_hybrid, not llama_memory_hybrid_idx
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
@@ -1672,6 +1671,9 @@ struct llama_model_glm5next : public llama_model_base {
     // (unweighted mean, not a learned gated head), so derive rather than restate
     struct graph : public llama_model_deepseek4::graph {
         graph(const llama_model & model, const llm_graph_params & params);
+
+        // builds nothing: lets graph_mtp reuse the block helpers below without the trunk
+        graph(const llm_graph_params & params) : llama_model_deepseek4::graph(params) {}
 
         // not const: the delta-net helpers append to the graph through the base
         ggml_tensor * build_layer_attn(
@@ -1717,6 +1719,11 @@ struct llama_model_glm5next : public llama_model_base {
                 const llama_model & model,
                 ggml_tensor * cur,
                 int il) const;
+    };
+
+    // NextN draft head. reuses the trunk's block helpers, so it stays a `graph`
+    struct graph_mtp : public graph {
+        graph_mtp(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
