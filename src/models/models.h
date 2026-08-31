@@ -1344,10 +1344,7 @@ struct llama_model_deepseek4 : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 32; }
     bool lid_k_hdmd() const override { return true; }
 
-    // llm_build_delta_net_base is a method-only mixin over llm_graph_context (no data
-    // members, no new virtuals), so this graph's layout and behaviour are unchanged.
-    // deepseek4 has no recurrent layers; it is here so glm5next, which derives from
-    // this graph for the mHC residual, can reach build_delta_net for its KDA layers
+    // method-only mixin, so glm5next reaches build_delta_net; deepseek4 has no recurrent layers
     struct graph : public llm_build_delta_net_base {
         struct no_build {};
         graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
