@@ -39,6 +39,13 @@ extern char **environ;
 
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
 
+// a child spills its whole prompt cache to disk on shutdown before it exits. a fixed 10 s is not
+// enough for a large --cache-ram, and the router SIGKILLs a child it has stopped waiting for,
+// truncating the spill. derive a floor from the configured cache limit instead, at a deliberately
+// pessimistic rate (2 GiB/s against 7.17 GB/s measured on a Samsung 9100 PRO) so a slower disk is covered
+#define SPILL_FLOOR_MIB_PER_SEC 2048
+#define MAX_DERIVED_STOP_TIMEOUT 600
+
 // note: SIGPIPE is ignored by the server
 static void request_child_exit(server_subproc & proc) {
     FILE * stdin_file = proc.sproc.stdin_file();
@@ -857,14 +864,34 @@ void server_models::load_models() {
     auto apply_stop_timeout = [&]() {
         for (auto & [name, inst] : mapping) {
             std::string val;
-            if (inst.meta.preset.get_option(COMMON_ARG_PRESET_STOP_TIMEOUT, val)) {
-                try {
-                    inst.meta.stop_timeout = std::stoi(val);
-                } catch (...) {
-                    SRV_WRN("invalid stop-timeout value '%s' for model '%s', using default %d seconds\n",
-                        val.c_str(), name.c_str(), DEFAULT_STOP_TIMEOUT);
-                    inst.meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
+            if (!inst.meta.preset.get_option(COMMON_ARG_PRESET_STOP_TIMEOUT, val)) {
+                // no explicit setting: size the wait to the shutdown spill
+                std::string cache_ram;
+                long long mib = 0;
+                if (inst.meta.preset.get_option("LLAMA_ARG_CACHE_RAM", cache_ram)) {
+                    try {
+                        mib = std::stoll(cache_ram);
+                    } catch (...) {
+                    }
                 }
+                // 0 disables the cache; -1 is "no limit", the case with the most to lose, so wait the maximum
+                const int derived = mib < 0 ? MAX_DERIVED_STOP_TIMEOUT
+                    : mib == 0 ? DEFAULT_STOP_TIMEOUT
+                    : std::min<int>(MAX_DERIVED_STOP_TIMEOUT, DEFAULT_STOP_TIMEOUT + (int) (mib / SPILL_FLOOR_MIB_PER_SEC));
+                if (derived != inst.meta.stop_timeout) {
+                    SRV_INF("model '%s': stop-timeout %d s derived from its prompt-cache size "
+                            "(a shutdown spill must finish before the instance is killed)\n",
+                            name.c_str(), derived);
+                }
+                inst.meta.stop_timeout = derived;
+                continue;
+            }
+            try {
+                inst.meta.stop_timeout = std::stoi(val);
+            } catch (...) {
+                SRV_WRN("invalid stop-timeout value '%s' for model '%s', using default %d seconds\n",
+                    val.c_str(), name.c_str(), DEFAULT_STOP_TIMEOUT);
+                inst.meta.stop_timeout = DEFAULT_STOP_TIMEOUT;
             }
         }
     };
