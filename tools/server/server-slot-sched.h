@@ -123,8 +123,9 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
-    // running counter, only used for naming spill files
-    uint64_t spill_seq = 0;
+    // sanitized model tag + fingerprint, e.g. "tinyllama_2-3fa1...". part of every spill file name, so two
+    // models can share a disk_dir and their entries can never be mistaken for each other
+    std::string model_key = "unknown";
 
     // an mmproj is loaded: needed to deserialize prompt tokens out of a spill file header, since
     // media chunks are only valid with one
