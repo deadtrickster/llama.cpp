@@ -713,8 +713,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // save whenever anything is lost: the slot's context past the common prefix is destroyed by
+            // keep_first()/seq_rm(), and f_keep is the fraction PRESERVED. two unrelated conversations
+            // sharing a 6.5k system prompt score f_keep > 0.9 while their distinguishing tail is thrown
+            // away, so a 0.5 threshold never saved it. f_keep == 1.0 is a genuine continuation
+            if (f_keep < 1.0f) {
                 update_cache = true;
             }
         }
