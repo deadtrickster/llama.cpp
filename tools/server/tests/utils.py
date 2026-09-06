@@ -3,6 +3,7 @@
 
 # type: ignore[reportUnusedImport]
 
+import socket
 import subprocess
 import os
 
@@ -135,6 +136,36 @@ class ServerProcess:
         if "PORT" in os.environ:
             self.server_port = int(os.environ["PORT"])
         self.external_server = "DEBUG_EXTERNAL" in os.environ
+
+    def assert_port_is_free(self) -> None:
+        """Refuse to start if something is already listening on our port.
+
+        A 200 from /health proves that *a* server exists, not that it is ours.
+        If a foreign server owns the port, start() returns on its first poll and
+        every request the test makes is answered by that server.
+        """
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1.0)
+            try:
+                probe.connect((self.server_host, self.server_port))
+            except OSError:
+                return  # nothing is listening, the port is ours to take
+
+        # something answered - say what it is, so the operator can find it
+        foreign = ""
+        try:
+            res = requests.get(
+                f"http://{self.server_host}:{self.server_port}/props", timeout=2
+            )
+            foreign = f" It answered GET /props with {res.status_code}: {res.text[:200]}"
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"port {self.server_host}:{self.server_port} is already in use by another "
+            f"process; refusing to start a server that would be shadowed by it."
+            f"{foreign}"
+            f" Set the PORT environment variable to a free port."
+        )
 
     def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT) -> None:
         env = {
@@ -299,6 +330,8 @@ class ServerProcess:
         args = [str(arg) for arg in [server_path, *server_args]]
         print(f"tests: starting server with: {' '.join(args)}")
 
+        self.assert_port_is_free()
+
         flags = 0
         if "nt" == os.name:
             flags |= subprocess.DETACHED_PROCESS
@@ -325,18 +358,21 @@ class ServerProcess:
         start_time = time.time()
         last_print_time = start_time
         while time.time() - start_time < timeout_seconds:
+            healthy = False
             try:
                 response = self.make_request("GET", "/health", headers={
                     "Authorization": f"Bearer {self.api_key}" if self.api_key else None
                 })
-                if response.status_code == 200:
-                    self.ready = True
-                    return  # server is ready
+                healthy = response.status_code == 200
             except Exception as e:
                 pass
-            # Check if process died
+            # Check if process died. Do this before trusting a healthy endpoint:
+            # if our child is gone, whatever answered is not ours.
             if self.process.poll() is not None:
                 raise RuntimeError(f"Server process died with return code {self.process.returncode}")
+            if healthy:
+                self.ready = True
+                return  # server is ready
 
             if time.time() - last_print_time >= 1.0:
                 print(f"Waiting for server to start...")
