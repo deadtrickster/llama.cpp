@@ -173,7 +173,9 @@ class ServerProcess:
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
         }
         if "LLAMA_CACHE" not in os.environ:
-            env["LLAMA_CACHE"] = "tmp"
+            # absolute: a relative "tmp" makes the download land relative to
+            # whatever directory pytest happened to be invoked from
+            env["LLAMA_CACHE"] = TMP_DIR
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
@@ -555,19 +557,82 @@ class ServerProcess:
 server_instances: Set[ServerProcess] = set()
 
 
+def llama_cache_dir() -> str:
+    """Where the server writes downloaded weights; must match start()'s env."""
+    return os.environ.get("LLAMA_CACHE", TMP_DIR)
+
+
+def find_partial_downloads() -> List[str]:
+    """Blobs the server started fetching and never finished.
+
+    common/download.cpp streams into "<blob>.downloadInProgress" and renames
+    only on success, so a leftover of that name is proof that a download was
+    cut short. Such a stub is not a model: a later --offline run that "uses"
+    it never loads any weights at all.
+    """
+    partial: List[str] = []
+    for root, _, files in os.walk(llama_cache_dir()):
+        for name in files:
+            if name.endswith(".downloadInProgress"):
+                partial.append(os.path.join(root, name))
+    return sorted(partial)
+
+
 class ServerPreset:
+    # a cold fetch of every preset is a lot slower than a health check on a
+    # server whose weights are already on disk
+    DOWNLOAD_TIMEOUT = 900
+
+    @staticmethod
+    def all_presets() -> List[Tuple[str, Callable[[], ServerProcess]]]:
+        """Every preset factory.
+
+        Resolved through getattr rather than read out of __dict__ directly, so
+        that the staticmethod descriptors come back as plain callables on every
+        Python version - on 3.9 a staticmethod object is not callable and this
+        list came back empty, which downloads nothing and says nothing.
+        """
+        skip = {"all_presets", "load_all"}
+        return [
+            (name, getattr(ServerPreset, name))
+            for name in vars(ServerPreset)
+            if not name.startswith("_")
+            and name not in skip
+            and callable(getattr(ServerPreset, name))
+        ]
+
     @staticmethod
     def load_all() -> None:
-        """ Load all server presets to ensure model files are cached. """
-        servers: List[ServerProcess] = [
-            method()
-            for name, method in ServerPreset.__dict__.items()
-            if callable(method) and name != "load_all"
-        ]
-        for server in servers:
+        """Fetch every preset's weights before the suite runs, and prove it.
+
+        The presets set offline = True so that no test silently pulls weights
+        mid-run. That is only safe if this ran first AND succeeded, so a
+        failure here has to be loud: an unnoticed one leaves every later test
+        running against a model that was never downloaded.
+        """
+        failures: List[str] = []
+        for name, factory in ServerPreset.all_presets():
+            server = factory()
             server.offline = False
-            server.start()
-            server.stop()
+            try:
+                server.start(timeout_seconds=ServerPreset.DOWNLOAD_TIMEOUT)
+            except Exception as e:
+                failures.append(f"{name}: {type(e).__name__}: {e}")
+            finally:
+                server.stop()
+
+        partial = find_partial_downloads()
+        if failures or partial:
+            report = ["failed to prepare the test models:"]
+            for f in failures:
+                report.append(f"  preset did not start: {f}")
+            for f in partial:
+                report.append(f"  incomplete download left behind: {f}")
+            report.append(
+                f"  cache dir: {llama_cache_dir()} - delete the stubs above and rerun "
+                f"to retry the download"
+            )
+            raise RuntimeError("\n".join(report))
 
     @staticmethod
     def tinyllama2() -> ServerProcess:
