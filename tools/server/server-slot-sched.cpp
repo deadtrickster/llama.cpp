@@ -746,5 +746,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // the cache can still hold a better start for this task, so ask it
     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
 
+    // the steps above log at SRV_TRC and a skip would otherwise emit nothing at all
+    SLT_INF(*ret, "prompt cache %s: %zu entries, %.1f MiB RAM, %.1f MiB disk\n",
+            update_cache ? "consulted" : "SKIPPED",
+            prompt_cache->states.size(), prompt_cache->size() / 1048576.0, prompt_cache->disk_size() / 1048576.0);
+
     return { ret->id, update_cache };
 }
