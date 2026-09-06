@@ -730,6 +730,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // setup clean up function, to be called before exit
     auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
+        // first, while the llama_context and backend are still up: the destructor runs after
+        // llama_backend_free() below, and not at all when killed during shutdown (router children)
+        ctx_server.flush_prompt_cache();
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         sse_stopping.store(true); // disconnect the SSE clients
