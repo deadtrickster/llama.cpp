@@ -1638,6 +1638,7 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             prompt_cache->sweep_orphans();
+            prompt_cache->has_mtmd = mctx != nullptr;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
