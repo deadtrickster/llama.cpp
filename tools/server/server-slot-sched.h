@@ -126,6 +126,10 @@ struct server_prompt_cache {
     // running counter, only used for naming spill files
     uint64_t spill_seq = 0;
 
+    // an mmproj is loaded: needed to deserialize prompt tokens out of a spill file header, since
+    // media chunks are only valid with one
+    bool has_mtmd = false;
+
     // move an entry's bulk buffers to disk, keeping its index in RAM
     bool spill(server_prompt_cache_state & state);
 
