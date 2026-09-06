@@ -129,6 +129,7 @@ class ServerProcess:
     cache_ram: int | None = None
     override_kv: str | None = None
     n_cache_reuse: int | None = None
+    cache_disk: int | None = None
     no_cache_idle_slots: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -321,6 +322,8 @@ class ServerProcess:
             server_args.extend(["--override-kv", self.override_kv])
         if self.n_cache_reuse is not None:
             server_args.extend(["--cache-reuse", self.n_cache_reuse])
+        if self.cache_disk is not None:
+            server_args.extend(["--cache-disk", self.cache_disk])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.ui_mcp_proxy:

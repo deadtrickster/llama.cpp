@@ -493,6 +493,165 @@ void server_prompt_cache::sweep_orphans() const {
     }
 }
 
+// enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
+// shared by update(), spill_all() and index_disk()
+void server_prompt_cache::trim_disk() {
+    if (limit_disk == 0) {
+        return;
+    }
+
+    while (disk_size() > limit_disk) {
+        auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled(); });
+
+        if (it == states.end()) {
+            break;
+        }
+
+        SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing oldest spilled entry\n",
+                disk_size() / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0));
+
+        erase(it);
+    }
+}
+
+void server_prompt_cache::spill_all() {
+    if (disk_dir.empty()) {
+        return;
+    }
+
+    size_t n_spilled = 0;
+    size_t n_bytes   = 0;
+
+    for (auto & state : states) {
+        if (!state.spilled() && spill(state)) {
+            n_spilled++;
+            n_bytes += state.spill_bytes;
+        }
+    }
+
+    trim_disk();
+
+    if (n_spilled > 0) {
+        SRV_INF(" - L2: spilled %zu remaining cache entries (%.3f MiB) to %s\n",
+                n_spilled, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+    }
+}
+
+void server_prompt_cache::index_disk() {
+    if (disk_dir.empty()) {
+        return;
+    }
+
+    const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
+
+    struct candidate {
+        std::string path;
+        size_t      bytes;
+        int64_t     mtime;
+    };
+
+    std::vector<candidate> found;
+
+    std::error_code ec;
+    for (const auto & entry : std::filesystem::directory_iterator(disk_dir, ec)) {
+        if (ec) {
+            break;
+        }
+
+        const std::string name = entry.path().filename().string();
+
+        // the model key is part of the name, so another model's entries are never opened
+        if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".spill") {
+            continue;
+        }
+
+        std::error_code ec_stat;
+        const auto bytes = std::filesystem::file_size(entry.path(), ec_stat);
+        if (ec_stat) {
+            continue;
+        }
+
+        const auto mtime = std::filesystem::last_write_time(entry.path(), ec_stat);
+        if (ec_stat) {
+            continue;
+        }
+
+        found.push_back({ entry.path().string(), (size_t) bytes, (int64_t) mtime.time_since_epoch().count() });
+    }
+
+    if (found.empty()) {
+        return;
+    }
+
+    // newest first, so a budget smaller than what is on disk keeps the most recently used entries
+    std::sort(found.begin(), found.end(),
+              [](const candidate & a, const candidate & b) { return a.mtime > b.mtime; });
+
+    size_t budget = 0;
+    size_t n_kept = 0;
+    for (const auto & c : found) {
+        if (limit_disk > 0 && budget + c.bytes > limit_disk) {
+            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s\n", c.path.c_str());
+            std::remove(c.path.c_str());
+            continue;
+        }
+        budget += c.bytes;
+        found[n_kept++] = c;
+    }
+    found.resize(n_kept);
+
+    // back to oldest first, so insertion order and t_last_used agree with the LRU
+    std::reverse(found.begin(), found.end());
+
+    const int64_t t_now = ggml_time_us();
+
+    size_t n_indexed        = 0;
+    size_t n_bytes          = 0;
+    size_t n_tokens_indexed = 0;
+
+    for (size_t i = 0; i < found.size(); ++i) {
+        const candidate & c = found[i];
+
+        std::ifstream f(c.path, std::ios::binary);
+        if (!f) {
+            SRV_WRN(" - L2: cannot open %s for reading\n", c.path.c_str());
+            continue;
+        }
+
+        // a file we cannot parse - another format, a truncated write - is left where it is
+        l2_spill_index_entry idx;
+        if (!l2_read_header(f, c.path, has_mtmd, &idx)) {
+            continue;
+        }
+        f.close();
+
+        if (idx.tokens.size() == 0) {
+            continue;
+        }
+
+        // checkpoints are not spilled (they are shared with the slot and immutable), so the entry
+        // comes back with its final state only; the header keeps their metadata for a reader
+        server_prompt_cache_state state;
+        state.prompt.tokens = std::move(idx.tokens);
+        state.spill_path    = c.path;
+        state.spill_bytes   = c.bytes;
+
+        // keep the relative order of the files, and every restored entry older than this run's
+        state.t_last_used = t_now - (int64_t) (found.size() - i);
+
+        n_bytes          += c.bytes;
+        n_tokens_indexed += state.prompt.n_tokens();
+        n_indexed++;
+
+        states.push_back(std::move(state));
+    }
+
+    if (n_indexed > 0) {
+        SRV_INF(" - L2: indexed %zu cache entries from disk (%zu tokens, %.3f MiB) in %s\n",
+                n_indexed, n_tokens_indexed, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+    }
+}
+
 // spill files deliberately survive a clean shutdown: they are named after the model and the prompt, so
 // the next server on this disk_dir can find and reuse them. entries dropped during normal operation
 // still unlink their file where they are dropped, see erase()
@@ -737,22 +896,7 @@ void server_prompt_cache::update() {
         }
     }
 
-    // [l2-spill] enforce the disk cap: drop the oldest spilled entries. Done
-    // after the spill pass above so a fresh spill can push out an older one
-    if (limit_disk > 0) {
-        while (disk_size() > limit_disk) {
-            auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled(); });
-
-            if (it == states.end()) {
-                break;
-            }
-
-            SRV_WRN(" - L2: disk limit reached (%.3f / %.3f GiB), removing oldest spilled entry\n",
-                    disk_size() / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0));
-
-            erase(it);
-        }
-    }
+    trim_disk();
 
     // average size per token -- must count spilled bytes too, otherwise this
     // collapses once entries move to disk and limit_tokens stops binding
