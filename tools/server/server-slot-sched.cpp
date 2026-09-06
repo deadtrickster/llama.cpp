@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -101,8 +102,173 @@ size_t server_prompt_cache::n_tokens() const {
 // stay in RAM, so prefix matching in load() never touches the disk.
 //
 
-static const uint32_t L2_SPILL_MAGIC   = 0x4C325350; // "L2SP"
-static const uint32_t L2_SPILL_VERSION = 1;
+static const uint32_t L2_SPILL_MAGIC = 0x4C325350; // "L2SP"
+
+// version 2 puts a self-describing header in front of the bulk, so a reader can tell what prompt a
+// file holds without touching the KV state behind it:
+//   u32 magic, u32 version, u64 header_bytes (size of everything below, seek target)
+//     u64 n_bytes + bytes           -- server_tokens::serialize()
+//     u32 n_ckpt, per checkpoint: i64 n_tokens, i32 id_task, i32 pos_min, i32 pos_max
+//   <bulk> data.main, data.drft
+// files of another version are ignored, not deleted
+static const uint32_t L2_SPILL_VERSION = 2;
+
+// append-only writer for the fixed-size header section, built in memory so its length is known first
+struct l2_header_writer {
+    std::vector<char> buf;
+
+    template <typename T>
+    void put(const T & v) {
+        const char * p = reinterpret_cast<const char *>(&v);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+
+    void put_bytes(const void * p, size_t n) {
+        const uint64_t n64 = n;
+        put(n64);
+        const char * c = static_cast<const char *>(p);
+        buf.insert(buf.end(), c, c + n);
+    }
+};
+
+// cursor over a header section that has already been read into RAM
+struct l2_header_reader {
+    const char * p   = nullptr;
+    const char * end = nullptr;
+
+    l2_header_reader(const std::vector<char> & b) : p(b.data()), end(b.data() + b.size()) {}
+
+    template <typename T>
+    bool get(T & v) {
+        if ((size_t)(end - p) < sizeof(T)) {
+            return false;
+        }
+        std::memcpy(&v, p, sizeof(T));
+        p += sizeof(T);
+        return true;
+    }
+
+    bool get_bytes(std::vector<char> & v) {
+        uint64_t n = 0;
+        if (!get(n) || (uint64_t)(end - p) < n) {
+            return false;
+        }
+        v.assign(p, p + n);
+        p += n;
+        return true;
+    }
+};
+
+// the part of an entry that identifies it: prompt tokens plus the position metadata of each
+// checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
+struct l2_spill_index_entry {
+    server_tokens tokens;
+    std::vector<common_prompt_checkpoint> checkpoints;
+};
+
+static bool l2_write_header(std::ofstream & f, const server_prompt_cache_state & state) {
+    l2_header_writer w;
+
+    std::vector<char> packed;
+    try {
+        packed = state.prompt.tokens.serialize();
+    } catch (const std::exception & err) {
+        SRV_WRN(" - L2: cannot serialize prompt tokens (%s), dropping entry instead\n", err.what());
+        return false;
+    }
+
+    w.put_bytes(packed.data(), packed.size());
+
+    const uint32_t n_ckpt = (uint32_t) state.prompt.checkpoints.size();
+    w.put(n_ckpt);
+    for (const auto & c : state.prompt.checkpoints) {
+        w.put((int64_t)   c->n_tokens);
+        w.put((int32_t)   c->id_task);
+        w.put((llama_pos) c->pos_min);
+        w.put((llama_pos) c->pos_max);
+    }
+
+    const uint64_t header_bytes = w.buf.size();
+    f.write(reinterpret_cast<const char *>(&header_bytes), sizeof(header_bytes));
+    f.write(w.buf.data(), w.buf.size());
+
+    return true;
+}
+
+// read magic + version + header section from an open file, leaving the stream at the first byte
+// of the bulk. `out` may be null when the caller only needs to skip the header
+static bool l2_read_header(std::ifstream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out) {
+    uint32_t magic = 0, version = 0;
+    if (!f.read(reinterpret_cast<char *>(&magic),   sizeof(magic)) ||
+        !f.read(reinterpret_cast<char *>(&version), sizeof(version)) ||
+        magic != L2_SPILL_MAGIC) {
+        SRV_WRN(" - L2: bad header in %s\n", path.c_str());
+        return false;
+    }
+
+    if (version != L2_SPILL_VERSION) {
+        // not ours to interpret and not ours to delete
+        SRV_WRN(" - L2: %s has format version %u, expected %u - ignoring the file\n",
+                path.c_str(), version, L2_SPILL_VERSION);
+        return false;
+    }
+
+    uint64_t header_bytes = 0;
+    if (!f.read(reinterpret_cast<char *>(&header_bytes), sizeof(header_bytes))) {
+        SRV_WRN(" - L2: truncated header in %s\n", path.c_str());
+        return false;
+    }
+
+    if (out == nullptr) {
+        f.seekg((std::streamoff) header_bytes, std::ios::cur);
+        return f.good();
+    }
+
+    std::vector<char> hdr(header_bytes);
+    if (header_bytes > 0 && !f.read(hdr.data(), header_bytes)) {
+        SRV_WRN(" - L2: truncated header in %s\n", path.c_str());
+        return false;
+    }
+
+    l2_header_reader r(hdr);
+
+    std::vector<char> packed;
+    if (!r.get_bytes(packed) || packed.size() % sizeof(llama_token) != 0) {
+        SRV_WRN(" - L2: malformed token section in %s\n", path.c_str());
+        return false;
+    }
+
+    llama_tokens packed_tok(packed.size() / sizeof(llama_token));
+    if (!packed.empty()) {
+        std::memcpy(packed_tok.data(), packed.data(), packed.size());
+    }
+
+    try {
+        out->tokens = server_tokens::deserialize(packed_tok, has_mtmd);
+    } catch (const std::exception & err) {
+        SRV_WRN(" - L2: cannot restore prompt tokens from %s (%s)\n", path.c_str(), err.what());
+        return false;
+    }
+
+    uint32_t n_ckpt = 0;
+    if (!r.get(n_ckpt)) {
+        SRV_WRN(" - L2: malformed checkpoint section in %s\n", path.c_str());
+        return false;
+    }
+
+    for (uint32_t i = 0; i < n_ckpt; ++i) {
+        common_prompt_checkpoint c;
+
+        if (!r.get(c.n_tokens) || !r.get(c.id_task) || !r.get(c.pos_min) || !r.get(c.pos_max)) {
+            SRV_WRN(" - L2: malformed checkpoint section in %s\n", path.c_str());
+            return false;
+        }
+
+        out->checkpoints.push_back(std::move(c));
+    }
+
+    return true;
+}
 
 template <typename V>
 static void l2_write_vec(std::ofstream & f, const V & v) {
@@ -181,6 +347,14 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state) {
     f.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
     f.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
 
+    // identify the entry ahead of the bulk, so a reader never has to touch the KV state to find
+    // out what prompt this file holds
+    if (!l2_write_header(f, state)) {
+        f.close();
+        std::remove(path.c_str());
+        return false;
+    }
+
     l2_write_vec(f, state.data.main);
     l2_write_vec(f, state.data.drft);
 
@@ -222,11 +396,8 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
-    uint32_t magic = 0, version = 0;
-    if (!f.read(reinterpret_cast<char *>(&magic), sizeof(magic)) ||
-        !f.read(reinterpret_cast<char *>(&version), sizeof(version)) ||
-        magic != L2_SPILL_MAGIC || version != L2_SPILL_VERSION) {
-        SRV_WRN(" - L2: bad header in %s\n", state.spill_path.c_str());
+    // the identifying header is already in RAM - skip straight to the bulk
+    if (!l2_read_header(f, state.spill_path, has_mtmd, nullptr)) {
         return false;
     }
 
