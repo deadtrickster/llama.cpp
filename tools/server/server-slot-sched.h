@@ -140,6 +140,17 @@ struct server_prompt_cache {
     // delete spill files owned by processes that no longer exist
     void sweep_orphans() const;
 
+    // drop least-recently-used spilled entries until limit_disk holds
+    void trim_disk();
+
+    // move every still-resident entry to disk. called on shutdown and on the sleep path, where the
+    // alternative is throwing the whole cache away
+    void spill_all();
+
+    // adopt this model's spill files left by a previous run. only the headers are read, so the entries
+    // come back marked spilled(): tokens resident for prefix matching, bulk on disk until a hit pays
+    void index_disk();
+
     // erase an entry and its spill file, if any
     std::list<server_prompt_cache_state>::iterator erase(std::list<server_prompt_cache_state>::iterator it);
 
