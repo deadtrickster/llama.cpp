@@ -149,6 +149,7 @@ class ServerProcess:
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
+    n_cache_reuse: int | None = None
     no_cache_idle_slots: bool = False
     no_kv_unified_preempt: bool = False
     log_path: str | None = None
@@ -363,6 +364,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
+        if self.n_cache_reuse is not None:
+            server_args.extend(["--cache-reuse", self.n_cache_reuse])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.no_kv_unified_preempt:
