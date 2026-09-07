@@ -657,15 +657,23 @@ void server_prompt_cache::index_disk() {
 // still unlink their file where they are dropped, see erase()
 server_prompt_cache::~server_prompt_cache() = default;
 
+bool server_prompt_cache::contains(const server_prompt & prompt) const {
+    for (const auto & state : states) {
+        const int cur_lcp_len = state.prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
     // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
-        }
+    if (contains(prompt)) {
+        SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+        return nullptr;
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
