@@ -179,6 +179,10 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  -l, --n-layer <N>        Override the per-arch layer count\n");
+    LOG("  --n-ff <N>               Override the per-arch feed-forward width\n");
+    LOG("  --n-expert <N>           Override the per-arch expert count\n");
+    LOG("  --n-ctx <N>              Override the per-arch trained context length\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -339,6 +343,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    }
+
+    if (g_n_layer_override > 0) {
+        n_layer = g_n_layer_override;
+    }
+    if (g_n_ff_override > 0) {
+        n_ff = g_n_ff_override;
     }
 
     uint32_t n_head_kv = n_head;
@@ -865,9 +876,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // a latent width distinct from n_ff_exp catches a transposed routed_down / routed_up
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,       arch == LLM_ARCH_HY_V4_FLASH ? uint32_t(64) : n_ff);
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
-        // with more experts than a ubatch uses, the copy of the used experts in host memory skips some of them
-        ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
-        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(arch == LLM_ARCH_ZAYA1 ? 1 : 2)); // ZAYA routes top-1
+        ms.add_kv(LLM_KV_EXPERT_COUNT,               g_n_expert_override > 0 ? g_n_expert_override : uint32_t(host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          g_n_expert_override > 0 ? std::min<uint32_t>(2, g_n_expert_override) : uint32_t(arch == LLM_ARCH_ZAYA1 ? 1 : 2)); // ZAYA routes top-1
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
 
         uint32_t gating_func = 2;
@@ -2108,6 +2118,19 @@ int main(int argc, char ** argv) {
         } else if (strcmp(argv[i], "-v") == 0) {
             if (i + 1 < argc) {
                 verbosity = std::stoull(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--n-ctx") == 0 || strcmp(argv[i], "--n-ff") == 0 || strcmp(argv[i], "--n-expert") == 0 ||
+                   strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--n-layer") == 0) {
+            uint32_t * target = nullptr;
+            if (strcmp(argv[i], "--n-ctx") == 0)            { target = &g_n_ctx_override; }
+            if (strcmp(argv[i], "--n-ff") == 0)             { target = &g_n_ff_override; }
+            if (strcmp(argv[i], "--n-expert") == 0)         { target = &g_n_expert_override; }
+            if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--n-layer") == 0) { target = &g_n_layer_override; }
+            if (i + 1 < argc) {
+                *target = std::stoul(argv[++i]);
             } else {
                 usage(argv);
                 return 1;
