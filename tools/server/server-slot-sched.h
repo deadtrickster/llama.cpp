@@ -158,6 +158,10 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
+    // true when some entry already holds `prompt` in full - the test alloc() uses to skip a save, exposed
+    // so a caller can tell "already cached" (fine) from "refused for size" (a conversation about to be lost)
+    bool contains(const server_prompt & prompt) const;
+
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
