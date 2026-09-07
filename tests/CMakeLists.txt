@@ -297,7 +297,7 @@ set_tests_properties(test-llama-context PROPERTIES
 )
 
 llama_build(test-memory-can-shift.cpp)
-# a cache holding recurrent state must refuse position shifts; an attention-only cache must not
+# every cache shifts positions (attention-only, recurrent, hybrid) except one that cannot apply a K-shift (M-RoPE)
 foreach(can_shift_model mamba-dense qwen35-dense nemotron_h-dense llama-dense)
     llama_test(
         test-memory-can-shift
