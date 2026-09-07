@@ -673,6 +673,13 @@ struct common_params {
     bool        server_connect      = false;
     std::string server_connect_code = "";
 
+    // after this many generated tokens a slot yields to waiting work, snapshotting its state so it
+    // resumes identically. 0 = disabled (run-to-completion)
+    int32_t slot_quantum = 0;
+
+    // a suspended task waiting longer than this resumes even when new work is still queued
+    int32_t slot_resume_after_ms = 30000;
+
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
     std::string chat_template = "";                                                                         // NOLINT
