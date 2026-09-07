@@ -313,6 +313,32 @@ struct server_batch {
         tokens[idx].attn_scope = scope;
     }
 
+    // remove the tokens of a slot from index `from` on. the caller re-renders afterwards.
+    // returns old index -> new index, -1 for removed tokens, so the caller can remap slot batch indices
+    std::vector<int32_t> remove_from(int32_t id_slot, int32_t from) {
+        std::vector<int32_t> map(tokens.size(), -1);
+        std::vector<token>   kept;
+        std::vector<float>   embd_kept;
+
+        kept.reserve(tokens.size());
+        for (int32_t i = 0; i < size(); i++) {
+            if (i >= from && tokens[i].id_slot == id_slot) {
+                continue;
+            }
+            map[i] = (int32_t) kept.size();
+            kept.push_back(tokens[i]);
+            if (tokens[i].i_embd >= 0) {
+                kept.back().i_embd = (int32_t) (embd_kept.size() / n_embd);
+                embd_kept.insert(embd_kept.end(), embd.begin() + tokens[i].i_embd*n_embd, embd.begin() + (tokens[i].i_embd + 1)*n_embd);
+            }
+        }
+
+        tokens = std::move(kept);
+        embd   = std::move(embd_kept);
+
+        return map;
+    }
+
     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
     void render(int32_t off, int32_t n_tokens) {
         GGML_ASSERT(off >= 0 && off < size());
@@ -2523,6 +2549,77 @@ private:
         }
 
         return res;
+    }
+
+    // the pool has no room for even one token (n_batch == 1, ret == 1). fail ONE slot and let the others retry.
+    // returns false if no processing slot has tokens pending in the batch
+    bool fail_slot_under_pressure(int32_t off, const std::string & err) {
+        // every pending token is unplaceable, so "the one that did not fit" is not defined by position:
+        // batch.tokens[off] is just whichever slot was batched first. free the most room instead.
+        server_slot * victim = nullptr;
+        for (int32_t i = off; i < batch.size(); i++) {
+            for (auto & slot : slots) {
+                if (slot.id == batch.tokens[i].id_slot && slot.is_processing()) {
+                    if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                        victim = &slot;
+                    }
+                }
+            }
+        }
+
+        if (!victim) {
+            return false;
+        }
+
+        server_slot & slot = *victim;
+
+        int32_t n_pending = 0;
+        for (int32_t i = off; i < batch.size(); i++) {
+            if (batch.tokens[i].id_slot == slot.id) {
+                n_pending++;
+            }
+        }
+
+        SLT_ERR(slot, "%s n_tokens = %d, n_pending = %d\n", err.c_str(), slot.prompt.n_tokens(), n_pending);
+
+        send_error(slot, err);
+
+        // the KV holds everything up to the pending tokens. spill that, do not destroy it.
+        if (prompt_cache && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+            const int n_kv = slot.prompt.n_tokens() - n_pending;
+            try {
+                slot.prompt.tokens.keep_first(n_kv);
+                slot.prompt.checkpoints.remove_if([&](const auto & ckpt) {
+                    return ckpt->n_tokens > n_kv;
+                });
+
+                if (slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                    SLT_WRN(slot, "spilled %d tokens to the prompt cache\n", n_kv);
+                    SLT_DBG(slot, "%s", "__TEST_TAG_POOL_EXHAUSTED_SPILL__\n");
+                }
+            } catch (const std::exception & e) {
+                // keep_first() refuses to cut inside a media chunk
+                SLT_WRN(slot, "cannot spill: %s\n", e.what());
+            }
+        }
+
+        slot.release();
+        slot.prompt_clear();
+        slot.i_batch = -1;
+
+        const auto map = batch.remove_from(slot.id, off);
+
+        for (auto & s : slots) {
+            if (s.i_batch >= 0) {
+                s.i_batch = map[s.i_batch];
+            }
+            for (auto & i : s.spec_i_batch) {
+                i = map[i];
+            }
+        }
+
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -5392,75 +5489,6 @@ private:
         return true;
     }
 
-    // the KV cache is full: pause the request that the scheduler picks so that the others can go on
-    // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
-    // returns false when no request can be paused to make room
-    bool preempt_slot(int32_t off) {
-        GGML_ASSERT(off >= 0 && off < batch.size());
-
-        // tokens of each slot in the batch that are not decoded yet
-        std::vector<int32_t> n_undecoded;
-        for (const auto & slot : slots) {
-            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
-        }
-
-        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
-        if (id_victim < 0) {
-            return false;
-        }
-
-        server_slot * victim = get_slot_by_id(id_victim);
-
-        // the entries of the victim that are not decoded yet and sit before batch index i
-        const auto n_removed_before = [&](int32_t i) {
-            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
-                    [&](const auto & t) { return t.id_slot == victim->id; });
-        };
-
-        // fix the batch index of the other slots, then drop the entries of the victim
-        victim->i_batch = -1;
-
-        for (auto & slot : slots) {
-            if (slot.i_batch >= 0) {
-                slot.i_batch -= n_removed_before(slot.i_batch);
-            }
-            for (auto & i : slot.spec_i_batch) {
-                i -= n_removed_before(i);
-            }
-        }
-
-        const int32_t n_removed = n_removed_before(batch.size());
-        batch.remove_slot(victim->id, off);
-
-        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
-
-        // the drafts were in the entries removed above, they are made again after resuming
-        if (victim->can_speculate()) {
-            victim->spec_draft.clear();
-            victim->spec_draft_q.clear();
-            victim->spec_i_batch.clear();
-            victim->spec_ckpt.clear();
-            victim->spec_is_replay = false;
-        }
-
-        if (victim->state != SLOT_STATE_PREEMPTED) {
-            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
-            victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
-            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
-        }
-
-        metrics.n_kv_preempted++;
-        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
-
-        // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
-        // prompt_clear() ends the sharing, the recompute fills cells of its own
-        victim->prompt_clear();
-        victim->state         = SLOT_STATE_PREEMPTED;
-        victim->preempt_epoch = n_slot_release;
-
-        return true;
-    }
-
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -5506,15 +5534,12 @@ private:
         });
 
         if (ret != 0) {
-            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
-            // get a cell and no smaller batch can fit: make room by pausing a request.
-            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
-            // a request is paused at the first failure
-            // TODO: should a request be paused before n_batch is halved down to 1?
-            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
-                // idle slots keep their cells until the next task, free them before pausing a running request
-                if (try_clear_idle_slots() || preempt_slot(off)) {
-                    return false; // retry, cells were freed
+            if (n_batch == 1 && ret == 1) {
+                SRV_ERR("Context size has been exceeded. off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
+
+                // this used to error, release and clear EVERY processing slot. only one has to go.
+                if (fail_slot_under_pressure(off, "Context size has been exceeded.")) {
+                    return false; // retry the rest of the batch
                 }
             }
 
@@ -5522,8 +5547,6 @@ private:
                 std::string err;
 
                 if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
                 }
 

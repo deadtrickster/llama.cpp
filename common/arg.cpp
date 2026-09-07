@@ -1851,7 +1851,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-unified-preempt"},
         {"--no-kv-unified-preempt"},
-        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
+        string_format("upstream KV preemption: when the unified KV cache is full, pause the newest request and recompute it later. Not used by this server, which admits batches against the pool's free cells and suspends a slot instead (default: %s)", params.kv_unified_preempt ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.kv_unified_preempt = value;
         }
