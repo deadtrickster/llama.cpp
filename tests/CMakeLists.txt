@@ -295,6 +295,20 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+llama_build(test-memory-can-shift.cpp)
+# a cache holding recurrent state must refuse position shifts; an attention-only cache must not
+foreach(can_shift_model mamba-dense qwen35-dense nemotron_h-dense llama-dense)
+    llama_test(
+        test-memory-can-shift
+        NAME test-memory-can-shift-${can_shift_model}
+        LABEL main
+        ARGS -m "${MODEL_DIR}/${can_shift_model}.gguf"
+    )
+    set_tests_properties(test-memory-can-shift-${can_shift_model} PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+endforeach()
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
