@@ -493,6 +493,18 @@ void server_prompt_cache::sweep_orphans() const {
     }
 }
 
+size_t server_prompt_cache::n_tokens_resident() const {
+    size_t res = 0;
+
+    for (const auto & state : states) {
+        if (!state.spilled()) {
+            res += state.prompt.n_tokens();
+        }
+    }
+
+    return res;
+}
+
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
@@ -925,13 +937,25 @@ void server_prompt_cache::update() {
         ? std::max<size_t>(limit_tokens, limit_size/size_per_token)
         : std::numeric_limits<size_t>::max();
 
+    // the token limit is the RAM tier's: it is derived from limit_size, the bytes the RESIDENT entries may
+    // hold, and exists so a misjudged size_per_token cannot let them outgrow it. the disk tier has its own
+    // budget in limit_disk, enforced by trim_disk(), so spilled entries are not counted here
     if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            // the token limit counts spilled entries too, so evict by LRU regardless of tier
-            auto it = lru_find(states, [](const server_prompt_cache_state &) { return true; });
+        while (!states.empty() && n_tokens_resident() > limit_tokens_cur) {
+            auto it = lru_find(states, [](const server_prompt_cache_state & st) { return !st.spilled(); });
 
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, it->size_total() / (1024.0 * 1024.0));
+            if (it == states.end()) {
+                break;
+            }
+
+            SRV_WRN(" - cache token limit (%zu, est: %zu) reached for the resident tier (%zu tokens), %s least-recently-used entry (size = %.3f MiB)\n",
+                    limit_tokens, limit_tokens_cur, n_tokens_resident(), disk_dir.empty() ? "removing" : "spilling", it->size_total() / (1024.0 * 1024.0));
+
+            // an entry the RAM tier cannot keep goes to disk, as everywhere else in this cache; it is
+            // destroyed only when it cannot be spilled
+            if (spill(*it)) {
+                continue;
+            }
 
             erase(it);
         }

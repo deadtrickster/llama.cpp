@@ -158,6 +158,10 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
+    // tokens held by the entries that still count toward limit_size, which is what the token limit is about.
+    // n_tokens() also counts the spilled ones, and those are the disk budget's business
+    size_t n_tokens_resident() const;
+
     // true when some entry already holds `prompt` in full - the test alloc() uses to skip a save, exposed
     // so a caller can tell "already cached" (fine) from "refused for size" (a conversation about to be lost)
     bool contains(const server_prompt & prompt) const;
