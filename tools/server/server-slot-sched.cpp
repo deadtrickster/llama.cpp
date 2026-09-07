@@ -505,6 +505,18 @@ size_t server_prompt_cache::n_tokens_resident() const {
     return res;
 }
 
+size_t server_prompt_cache::n_tokens_largest_resident() const {
+    size_t res = 0;
+
+    for (const auto & state : states) {
+        if (!state.spilled()) {
+            res = std::max(res, state.prompt.tokens.size());
+        }
+    }
+
+    return res;
+}
+
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
