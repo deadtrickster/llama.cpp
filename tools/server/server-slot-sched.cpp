@@ -1428,6 +1428,15 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
+const server_prompt_cache_state * server_prompt_cache::find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+    int   lcp         = 0;
+    float f_keep_best = 0.0f;
+
+    const auto it = find_better(prompt, tokens_new, lora_new, lcp, f_keep_best);
+
+    return it == states.end() ? nullptr : &*it;
+}
+
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
     int lcp_best = 0;
     float f_keep_best = -1.0f;
