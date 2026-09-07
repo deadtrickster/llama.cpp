@@ -5016,6 +5016,19 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // schedule fallback: due when no checkpoint has been created for checkpoint_min_step tokens, counted
+                    // from the last checkpoint or the start of the prompt. user-message boundaries stay the preferred
+                    // placement; this only fires when none has shown up for that long, which otherwise leaves a prompt
+                    // whose user boundaries all sit near its end with checkpoints only there (GLM-TODO T3.5c)
+                    const auto is_checkpoint_due = [&](int n_tokens) {
+                        if (params_base.checkpoint_min_step <= 0) {
+                            return false;
+                        }
+                        const auto & checkpoints = slot.prompt.checkpoints;
+                        const int64_t last = checkpoints.empty() ? 0 : checkpoints.back()->n_tokens;
+                        return n_tokens > last + params_base.checkpoint_min_step;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -5068,6 +5081,11 @@ private:
                             }
                         }
 
+                        // break on the schedule fallback so that the next batch starts on a checkpoint
+                        if (do_checkpoint && is_checkpoint_due(slot.prompt.n_tokens())) {
+                            break;
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
@@ -5099,6 +5117,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_sched_start = is_checkpoint_due(n_tokens_start);
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -5121,8 +5140,9 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // message, is due on the checkpoint_min_step schedule, or we are near the
+                        // end of the prompt
+                        if (!is_user_start && !near_prompt_end && !is_sched_start) {
                             do_checkpoint = false;
                         }
                     }
