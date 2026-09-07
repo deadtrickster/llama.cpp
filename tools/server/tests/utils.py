@@ -157,6 +157,7 @@ class ServerProcess:
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static
+    env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
     log_path: str | None = None
     ui_mcp_proxy: bool = False
     ui_mcp_proxy_allow_private_urls: bool = False
@@ -204,6 +205,8 @@ class ServerProcess:
             os.makedirs(self.config_dir, exist_ok=True)
             env["XDG_CONFIG_HOME"] = os.path.abspath(self.config_dir)
             env["APPDATA"] = os.path.abspath(self.config_dir)
+        if self.env:
+            env.update(self.env)
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
