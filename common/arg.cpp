@@ -1765,6 +1765,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--slot-quantum"}, "N",
+        string_format("[preempt] number of generated tokens after which a slot yields to waiting work, "
+            "snapshotting its state so it resumes producing an identical continuation "
+            "(default: %d, 0 = disabled). Only fires while other requests are queued, so an idle "
+            "server pays nothing", params.slot_quantum),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--slot-quantum must be >= 0");
+            }
+            params.slot_quantum = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_QUANTUM"));
+    add_opt(common_arg(
+        {"--slot-resume-after"}, "N",
+        string_format("[preempt] resume a suspended generation even when new work is queued, once it has "
+            "waited this many ms (default: %d). Prevents a long generation from being starved by a "
+            "stream of short ones", params.slot_resume_after_ms),
+        [](common_params & params, int value) {
+            params.slot_resume_after_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_RESUME_AFTER"));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk-path"}, "PATH",
         "experimental (upstream disk cache, separate from --cache-disk/--cache-dir): directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {
