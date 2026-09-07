@@ -144,6 +144,12 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_parallel = 4;
             params.kv_unified = true;
         }
+
+        // --seq-max is a ceiling on sequence ids; every slot needs its own id below it
+        if (params.n_seq_max > 0 && params.n_seq_max < params.n_parallel) {
+            SRV_ERR("--seq-max (%d) must be >= --parallel (%d)\n", params.n_seq_max, params.n_parallel);
+            return 1;
+        }
     }
 
     // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c
