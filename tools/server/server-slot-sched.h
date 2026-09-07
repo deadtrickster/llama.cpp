@@ -179,6 +179,11 @@ struct server_prompt_cache {
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
+    // the entry load() would restore for `tokens_new` into a slot holding `prompt`, or nullptr: the same
+    // choice load() makes, exposed so the caller can make room for it BEFORE load() asks the KV cache for
+    // the cells (state_read_meta finds them all or fails, and then the conversation is prefilled)
+    const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+
     // restore the result of find_better into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
