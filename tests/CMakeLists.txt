@@ -228,6 +228,96 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
+<<<<<<< HEAD
+=======
+    llama_build(test-llama-archs.cpp)
+
+    set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
+    file(MAKE_DIRECTORY "${MODEL_DIR}")
+
+    llama_test(
+        test-llama-archs
+        NAME test-generate-models
+        LABEL main
+        ARGS -o "${MODEL_DIR}"
+    )
+    set_tests_properties(test-generate-models PROPERTIES
+        FIXTURES_SETUP generate-models
+    )
+
+    llama_test(
+        test-recurrent-state-rollback
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35-dense.gguf"
+    )
+    set_tests_properties(test-recurrent-state-rollback PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
+    llama_test(
+        test-recurrent-state-rollback
+        NAME test-recurrent-state-rollback-nemotron-h
+        LABEL main
+        ARGS -m "${MODEL_DIR}/nemotron_h-dense.gguf"
+    )
+    set_tests_properties(test-recurrent-state-rollback-nemotron-h PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+    llama_test(
+        test-recurrent-state-rollback
+        NAME test-recurrent-state-rollback-dsv4
+        LABEL main
+        ARGS -m "${MODEL_DIR}/deepseek4-moe.gguf"
+    )
+    set_tests_properties(test-recurrent-state-rollback-dsv4 PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+    llama_test(
+        test-recurrent-state-rollback
+        NAME test-recurrent-state-rollback-kimi-k3
+        LABEL main
+        ARGS -m "${MODEL_DIR}/kimi-k3-moe.gguf"
+    )
+    set_tests_properties(test-recurrent-state-rollback-kimi-k3 PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
+    # a cache holding recurrent state must refuse position shifts; an attention-only cache must not
+    foreach(can_shift_model mamba-dense qwen35-dense nemotron_h-dense llama-dense)
+        llama_test(
+            test-memory-can-shift
+            NAME test-memory-can-shift-${can_shift_model}
+            LABEL main
+            ARGS -m "${MODEL_DIR}/${can_shift_model}.gguf"
+        )
+        set_tests_properties(test-memory-can-shift-${can_shift_model} PROPERTIES
+            FIXTURES_REQUIRED generate-models
+        )
+    endforeach()
+
+    # the sequence ceiling of a live context: raised, lowered, refused without a throw (recurrent and hybrid)
+    foreach(seq_max_model mamba-dense qwen35-dense)
+        llama_test(
+            test-seq-max-resize
+            NAME test-seq-max-resize-${seq_max_model}
+            LABEL main
+            ARGS "${MODEL_DIR}/${seq_max_model}.gguf"
+        )
+        set_tests_properties(test-seq-max-resize-${seq_max_model} PROPERTIES
+            FIXTURES_REQUIRED generate-models
+        )
+    endforeach()
+
+    # Test state save/load functionality across all architectures, using the generated dummy models
+    llama_test(
+        test-save-load-state
+        LABEL main
+        ARGS --models "${MODEL_DIR}"
+    )
+    set_tests_properties(test-save-load-state PROPERTIES FIXTURES_REQUIRED generate-models)
+
+    llama_build(test-fusion.cpp)
+>>>>>>> 8190df06f (seq-max : a refused resize never throws, and its probe is not an error)
 endif()
 
 llama_build(test-llama-archs.cpp)
