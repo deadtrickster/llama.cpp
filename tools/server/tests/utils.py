@@ -163,6 +163,7 @@ class ServerProcess:
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static
+    env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
     no_kv_unified_preempt: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -210,6 +211,8 @@ class ServerProcess:
         if self.llama_home is not None:
             os.makedirs(self.llama_home, exist_ok=True)
             env["LLAMA_HOME"] = os.path.abspath(self.llama_home)
+        if self.env:
+            env.update(self.env)
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
