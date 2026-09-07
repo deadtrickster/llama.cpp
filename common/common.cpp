@@ -1269,7 +1269,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
-    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+    // a saved model writes the key with LLAMA_TOKEN_NULL (-1); only a real decoder start token makes
+    // the model an encoder-decoder (upstream 7bc939427 read the key's presence alone)
+    const int64_t dec_id = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str());
+    if (dec_id >= 0) {
+        const enum gguf_type t = gguf_get_kv_type(gguf_ctx.get(), dec_id);
+        if (t == GGUF_TYPE_UINT32) {
+            info.is_enc_dec = gguf_get_val_u32(gguf_ctx.get(), dec_id) != (uint32_t) LLAMA_TOKEN_NULL;
+        } else if (t == GGUF_TYPE_INT32) {
+            info.is_enc_dec = gguf_get_val_i32(gguf_ctx.get(), dec_id) != (int32_t) LLAMA_TOKEN_NULL;
+        }
+    }
 
     return info;
 }
@@ -2264,7 +2274,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
-    cparams.n_seq_max         = params.n_parallel;
+    cparams.n_seq_max         = params.n_seq_max_eff();
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
