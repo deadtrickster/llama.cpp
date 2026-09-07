@@ -162,6 +162,10 @@ struct server_prompt_cache {
     // n_tokens() also counts the spilled ones, and those are the disk budget's business
     size_t n_tokens_resident() const;
 
+    // tokens of the largest entry in the RAM tier: what a shrink of the KV pool must leave room for, a
+    // restore being all-or-nothing. the disk tier is not counted - see pool_restore_floor()
+    size_t n_tokens_largest_resident() const;
+
     // true when some entry already holds `prompt` in full - the test alloc() uses to skip a save, exposed
     // so a caller can tell "already cached" (fine) from "refused for size" (a conversation about to be lost)
     bool contains(const server_prompt & prompt) const;
