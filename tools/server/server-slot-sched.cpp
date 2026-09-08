@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -290,6 +291,29 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
     return true;
 }
 
+// spill files are cold by construction: written once, read back at most once, unlinked on restore. left in
+// the page cache they charge this process's cgroup for every byte ever spilled (505 GiB on one box, which
+// made systemd report a 164 GB "memory peak" while the cache held 72 GiB), hiding the real number and
+// competing with the mlocked state buffers. DONTNEED only drops clean pages, so a write is flushed first;
+// the fsync of a multi-GiB spill is paid deliberately inside the eviction rather than letting dirty pages
+// pile up against vm.dirty_ratio. Linux-only, a no-op elsewhere
+static void l2_drop_page_cache(const std::string & path, bool flush_first) {
+#if defined(__linux__)
+    const int fd = open(path.c_str(), flush_first ? O_WRONLY : O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    if (flush_first) {
+        fsync(fd);
+    }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+#else
+    (void) path;
+    (void) flush_first;
+#endif
+}
+
 template <typename V>
 static void l2_write_vec(std::ofstream & f, const V & v) {
     const uint64_t n = v.size();
@@ -392,6 +416,9 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state) {
     }
     f.close();
 
+    // the bytes are on disk now and will not be read again unless this entry is restored
+    l2_drop_page_cache(path, /*flush_first*/ true);
+
     // release the RAM - move-assigning a fresh buffer returns the mapping to common_state_buf's pool
     // (clear() alone keeps the pages mapped)
     state.data.main = common_state_buf();
@@ -436,6 +463,10 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     SRV_INF(" - L2: restored %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) from %s\n",
             state.prompt.n_tokens(), state.spill_bytes / (1024.0 * 1024.0), t_ms,
             (state.spill_bytes / 1e9) / (t_ms / 1000.0), state.spill_path.c_str());
+
+    // the restore just pulled the whole file through the page cache and nothing will read it again; the
+    // unlink frees these pages too, so this mainly matters if the removal fails
+    l2_drop_page_cache(state.spill_path, /*flush_first*/ false);
 
     std::remove(state.spill_path.c_str());
     state.spill_path.clear();
