@@ -75,6 +75,20 @@ struct server_prompt_cache_state {
     // [l2-spill] last time this entry was created or hit, for LRU selection
     int64_t t_last_used = 0;
 
+    // how far this entry has been degraded under memory pressure. eviction used to be binary - the LRU entry
+    // was spilled whole, so one conversation lost everything while the next kept full fidelity. each rung
+    // drops state that costs performance on a later restore but never correctness:
+    //   0 full   checkpoints as placed
+    //   1 thinned every other checkpoint dropped, newest kept
+    //   2 skeletal no checkpoints; KV + draft only
+    //   3 no draft MTP draft state dropped; restore loses acceptance
+    //   4 exhausted nothing left to shed - the caller spills
+    int degrade_level = 0;
+
+    static constexpr int DEGRADE_MAX = 4;
+
+    bool can_degrade() const { return !spilled() && degrade_level < DEGRADE_MAX; }
+
     bool spilled() const { return !spill_path.empty(); }
 
     // RAM footprint: a spilled entry costs only its checkpoints + metadata
@@ -133,6 +147,13 @@ struct server_prompt_cache {
 
     // move an entry's bulk buffers to disk, keeping its index in RAM
     bool spill(server_prompt_cache_state & state);
+
+    // shed one rung of fidelity from `state`, freeing RAM without making it unusable. false once nothing
+    // is left to shed, which is the caller's signal to spill it instead
+    bool degrade(server_prompt_cache_state & state);
+
+    // shed one rung from the least degraded, then least recently used, entry. false when nothing can shed
+    bool degrade_one();
 
     // read an entry's bulk buffers back from disk
     bool unspill(server_prompt_cache_state & state);
