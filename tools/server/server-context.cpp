@@ -4020,19 +4020,15 @@ private:
                     ret->prompt_save(*prompt_cache);
                 }
 
-<<<<<<< HEAD
-                const auto lora = get_task_lora(task);
-
-                if (do_load && !ret->prompt_load(*prompt_cache, task.tokens, lora)) {
-=======
-                // [pool-restore] the cells first, then the restore; a restore that cannot have them is
-                // still attempted, so that its failure is the KV cache's own line in the log
+                // the cells first, then the restore; a restore that cannot have them is still attempted, so
+                // that its failure is the KV cache's own line in the log
                 if (do_load) {
                     pool_room_for_restore(*ret, task.tokens);
                 }
 
-                if (do_load && !ret->prompt_load(*prompt_cache, task.tokens)) {
->>>>>>> e1eec4871 (server: [pool] a cached conversation coming back asks the pool for its cells before the restore)
+                const auto lora = get_task_lora(task);
+
+                if (do_load && !ret->prompt_load(*prompt_cache, task.tokens, lora)) {
                     ret->prompt_clear();
 
                     // with a unified KV cache, the restore can fail because idle sequences still hold the cells
@@ -4914,28 +4910,50 @@ private:
         return true;
     }
 
+    // [checkpoint-exp] each retained checkpoint sits at least this many times further
+    // from the tip than the one after it. 2 gives 8k/16k/32k/64k/128k on min-step 8192.
+    static constexpr int64_t CHECKPOINT_EXP_FACTOR = 2;
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // evict checkpoints within min-step of a previous checkpoint, unless they were
-        // created by the current task
-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
-        int64_t last = -1;
-        for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
-                it != slot.prompt.checkpoints.end(); ) {
-            const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
-                SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        // thin checkpoints exponentially by distance from the tip rather than spacing them uniformly.
+        //
+        // uniform spacing costs O(n) checkpoints on a long conversation (~24 on 200k at min-step 8192), each a
+        // full state carried inside every prompt-cache entry: measured, roughly half of a prompt cache that
+        // OOM-killed the server four times. a rollback lands near the tip in practice, so keep a checkpoint
+        // only if it sits at least CHECKPOINT_EXP_FACTOR times further from the tip than the last one kept:
+        // 8k, 16k, 32k, 64k, 128k back - O(log n) spanning the whole history and densest where a divergence
+        // actually happens. checkpoints of the current task are never thinned
+        {
+            const int64_t tip  = slot.prompt.n_tokens();
+            const int64_t step = std::max<int64_t>(1, params_base.checkpoint_min_step);
 
-                it = slot.prompt.checkpoints.erase(it);
-                continue;
+            std::list<std::shared_ptr<const common_prompt_checkpoint>> kept;
+
+            int64_t keep_dist = 0; // distance from the tip of the last checkpoint kept
+
+            for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                const int64_t dist = tip - (*it)->n_tokens;
+
+                // keep_dist == 0 means nothing has been kept yet: the checkpoint nearest
+                // the tip is always retained, however close it is. It is the one a
+                // rollback is most likely to land on, and it is created within
+                // --checkpoint-min-step of the tip, so a distance test would drop it.
+                if ((*it)->id_task == id_task || keep_dist == 0 || dist >= std::max(step, keep_dist*CHECKPOINT_EXP_FACTOR)) {
+                    if ((*it)->id_task != id_task) {
+                        keep_dist = dist;
+                    }
+                    kept.push_front(std::move(*it));
+                    continue;
+                }
+
+                SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", dist = %" PRId64 ", size = %.3f MiB)\n",
+                        (*it)->pos_min, (*it)->pos_max, (*it)->n_tokens, dist, (float) (*it)->size() / 1024 / 1024);
             }
 
-            last = cur.n_tokens;
-            ++it;
+            slot.prompt.checkpoints = std::move(kept);
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
