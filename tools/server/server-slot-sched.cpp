@@ -367,6 +367,78 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     return states.erase(it);
 }
 
+// every rung costs time on a later restore and none costs correctness: a thinned entry rolls back to a
+// coarser point, a skeletal one reprocesses from the start of the conversation, and one without draft
+// state decodes unaccelerated until MTP warms up again
+bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
+    if (!state.can_degrade()) {
+        return false;
+    }
+
+    const size_t before = state.size();
+    const int    from   = state.degrade_level;
+
+    switch (state.degrade_level) {
+        case 0:
+            {
+                // thin: drop every other checkpoint, keeping the newest - the one a rollback lands on
+                auto & ckpts = state.prompt.checkpoints;
+                bool drop = false;
+                for (auto it = ckpts.begin(); it != ckpts.end(); ) {
+                    if (drop && std::next(it) != ckpts.end()) {
+                        it = ckpts.erase(it);
+                    } else {
+                        ++it;
+                    }
+                    drop = !drop;
+                }
+            } break;
+        case 1:
+            state.prompt.checkpoints.clear();
+            break;
+        case 2:
+            state.data.drft = common_state_buf();
+            break;
+        default:
+            return false;
+    }
+
+    state.degrade_level++;
+
+    const size_t after = state.size();
+    if (after >= before) {
+        // the rung had nothing to give; charge the level anyway so the ladder advances instead of spinning
+        SRV_TRC(" - cache ladder: entry %d tokens at level %d -> %d freed nothing\n",
+                (int) state.prompt.n_tokens(), from, state.degrade_level);
+        return false;
+    }
+
+    SRV_INF(" - cache ladder: degraded entry (%d tokens) level %d -> %d, freed %.3f MiB, now %.3f MiB\n",
+            (int) state.prompt.n_tokens(), from, state.degrade_level,
+            (before - after) / (1024.0 * 1024.0), after / (1024.0 * 1024.0));
+
+    return true;
+}
+
+// rung one of making room: shed fidelity before evicting anything. the victim is the LEAST degraded entry
+// and only among those the least recently used - degrading the LRU entry repeatedly would strip one
+// conversation bare while the next kept everything, the same cliff as spilling, just slower
+bool server_prompt_cache::degrade_one() {
+    auto best = states.end();
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (!it->can_degrade()) {
+            continue;
+        }
+        if (best == states.end() ||
+            it->degrade_level <  best->degrade_level ||
+           (it->degrade_level == best->degrade_level && it->t_last_used < best->t_last_used)) {
+            best = it;
+        }
+    }
+
+    return best != states.end() && degrade(*best);
+}
+
 bool server_prompt_cache::spill(server_prompt_cache_state & state) {
     if (disk_dir.empty() || state.spilled()) {
         return false;
@@ -770,7 +842,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 break; // nothing resident left to free
             }
 
-            if (spill(*it)) {
+            if (degrade_one() || spill(*it)) {
                 continue;
             }
 
@@ -957,7 +1029,7 @@ void server_prompt_cache::update() {
                 break; // everything resident has already been spilled
             }
 
-            if (spill(*it)) {
+            if (degrade_one() || spill(*it)) {
                 continue;
             }
 
