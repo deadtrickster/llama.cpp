@@ -112,7 +112,7 @@ static const uint32_t L2_SPILL_MAGIC = 0x4C325350; // "L2SP"
 //     u32 n_ckpt, per checkpoint: i64 n_tokens, i32 id_task, i32 pos_min, i32 pos_max
 //   <bulk> data.main, data.drft
 // files of another version are ignored, not deleted
-static const uint32_t L2_SPILL_VERSION = 2;
+static const uint32_t L2_SPILL_VERSION = 3; // v3 adds the deep_reuse flag to the header
 
 // append-only writer for the fixed-size header section, built in memory so its length is known first
 struct l2_header_writer {
@@ -165,6 +165,7 @@ struct l2_header_reader {
 struct l2_spill_index_entry {
     server_tokens tokens;
     std::vector<common_prompt_checkpoint> checkpoints;
+    bool deep_reuse = false; // persisted so granularity survives a restart
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -211,6 +212,9 @@ static void l2_write_header(std::ofstream & f, const server_prompt_cache_state &
         w.put((llama_pos) c->pos_max);
     }
 
+    // one flag byte after the checkpoint metadata
+    w.put((uint8_t) (state.prompt.deep_reuse ? 1 : 0));
+
     const uint64_t header_bytes = w.buf.size();
     f.write(reinterpret_cast<const char *>(&header_bytes), sizeof(header_bytes));
     f.write(w.buf.data(), w.buf.size());
@@ -227,9 +231,9 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         return false;
     }
 
-    if (version != L2_SPILL_VERSION) {
+    if (version < 2 || version > L2_SPILL_VERSION) {
         // not ours to interpret and not ours to delete
-        SRV_WRN(" - L2: %s has format version %u, expected %u - ignoring the file\n",
+        SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
                 path.c_str(), version, L2_SPILL_VERSION);
         return false;
     }
@@ -288,7 +292,52 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         out->checkpoints.push_back(std::move(c));
     }
 
+    // v2 files predate the flag and read as false
+    if (version >= 3) {
+        uint8_t dr = 0;
+        if (!r.get(dr)) {
+            SRV_WRN(" - L2: malformed deep_reuse flag in %s\n", path.c_str());
+            return false;
+        }
+        out->deep_reuse = dr != 0;
+    }
+
     return true;
+}
+
+// like lru_find over the resident entries, but prefers the least-recently-used INACTIVE entry (older than
+// active_seconds) before touching any active one, so a busy conversation is not moved to disk while an idle
+// one still holds RAM
+static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
+        std::list<server_prompt_cache_state> & states, int64_t active_seconds) {
+    const int64_t now       = ggml_time_us();
+    const int64_t threshold = active_seconds * 1000000;
+
+    auto best = states.end();
+
+    // pass 1: the LRU resident entry that is already inactive
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->spilled() || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+            continue;
+        }
+        if (best == states.end() || it->t_last_used < best->t_last_used) {
+            best = it;
+        }
+    }
+    if (best != states.end()) {
+        return best;
+    }
+
+    // pass 2: the LRU resident entry, active or not
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->spilled()) {
+            continue;
+        }
+        if (best == states.end() || it->t_last_used < best->t_last_used) {
+            best = it;
+        }
+    }
+    return best;
 }
 
 // spill files are cold by construction: written once, read back at most once, unlinked on restore. left in
@@ -381,21 +430,21 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     switch (state.degrade_level) {
         case 0:
             {
-                // thin: drop every other checkpoint, keeping the newest - the one a rollback lands on
+                // thin: drop the middle checkpoints, keep the newest (a near-tip rollback lands there) and the
+                // oldest (a deep anchor still lets a rollback reach far back without reprocessing from 0)
                 auto & ckpts = state.prompt.checkpoints;
-                bool drop = false;
-                for (auto it = ckpts.begin(); it != ckpts.end(); ) {
-                    if (drop && std::next(it) != ckpts.end()) {
-                        it = ckpts.erase(it);
-                    } else {
-                        ++it;
-                    }
-                    drop = !drop;
+                if (ckpts.size() > 2) {
+                    ckpts.erase(std::next(ckpts.begin()), std::prev(ckpts.end()));
                 }
             } break;
         case 1:
-            state.prompt.checkpoints.clear();
-            break;
+            {
+                // drop the oldest anchor too: still restorable near the tip, anything older reprocesses from 0
+                auto & ckpts = state.prompt.checkpoints;
+                if (ckpts.size() > 1) {
+                    ckpts.erase(ckpts.begin(), std::prev(ckpts.end()));
+                }
+            } break;
         case 2:
             state.data.drft = common_state_buf();
             break;
@@ -420,18 +469,23 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     return true;
 }
 
-// rung one of making room: shed fidelity before evicting anything. the victim is the LEAST degraded entry
-// and only among those the least recently used - degrading the LRU entry repeatedly would strip one
-// conversation bare while the next kept everything, the same cliff as spilling, just slower
+// rung one of making room: shed fidelity before evicting anything. the victim is scored (deep_reuse,
+// t_last_used, degrade_level), lowest first: a conversation that never rolled back sheds its deep checkpoints
+// before one that has (dead weight in a pure append-only history), the oldest goes before the newest so the
+// busy conversation keeps its granularity, and degrade_level spreads the loss within a class so one entry is
+// not stripped while its equal keeps everything
 bool server_prompt_cache::degrade_one() {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (!it->can_degrade()) {
             continue;
         }
-        if (best == states.end() ||
-            it->degrade_level <  best->degrade_level ||
-           (it->degrade_level == best->degrade_level && it->t_last_used < best->t_last_used)) {
+        const bool better =
+            best == states.end() ||
+            (it->prompt.deep_reuse <  best->prompt.deep_reuse) ||
+            (it->prompt.deep_reuse == best->prompt.deep_reuse && it->t_last_used <  best->t_last_used) ||
+            (it->prompt.deep_reuse == best->prompt.deep_reuse && it->t_last_used == best->t_last_used && it->degrade_level < best->degrade_level);
+        if (better) {
             best = it;
         }
     }
@@ -623,6 +677,22 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
+    // first reap entries that have aged past reap_seconds: a spill nobody has touched for that long is dead,
+    // whatever the size budget says
+    if (reap_seconds > 0) {
+        const int64_t now       = ggml_time_us();
+        const int64_t threshold = reap_seconds * 1000000;
+        for (auto it = states.begin(); it != states.end(); ) {
+            if (it->spilled() && now - it->t_last_used > threshold) {
+                SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
+                        (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
+                it = erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     if (limit_disk == 0) {
         return;
     }
@@ -660,6 +730,30 @@ void server_prompt_cache::spill_all() {
 
     if (n_spilled > 0) {
         SRV_INF(" - L2: spilled %zu remaining cache entries (%.3f MiB) to %s\n",
+                n_spilled, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+    }
+}
+
+void server_prompt_cache::spill_inactive() {
+    if (disk_dir.empty() || active_seconds <= 0) {
+        return;
+    }
+
+    const int64_t now       = ggml_time_us();
+    const int64_t threshold = active_seconds * 1000000;
+
+    size_t n_spilled = 0;
+    size_t n_bytes   = 0;
+
+    for (auto & state : states) {
+        if (!state.spilled() && now - state.t_last_used > threshold && spill(state)) {
+            n_spilled++;
+            n_bytes += state.spill_bytes;
+        }
+    }
+
+    if (n_spilled > 0) {
+        SRV_INF(" - L2: spilled %zu inactive cache entries (%.3f MiB) to %s\n",
                 n_spilled, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
 }
@@ -759,9 +853,10 @@ void server_prompt_cache::index_disk() {
         // checkpoints are not spilled (they are shared with the slot and immutable), so the entry
         // comes back with its final state only; the header keeps their metadata for a reader
         server_prompt_cache_state state;
-        state.prompt.tokens = std::move(idx.tokens);
-        state.spill_path    = c.path;
-        state.spill_bytes   = c.bytes;
+        state.prompt.tokens     = std::move(idx.tokens);
+        state.prompt.deep_reuse = idx.deep_reuse;
+        state.spill_path        = c.path;
+        state.spill_bytes       = c.bytes;
 
         // keep the relative order of the files, and every restored entry older than this run's
         state.t_last_used = t_now - (int64_t) (found.size() - i);
@@ -848,7 +943,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         // [l2-spill] prefer moving the oldest resident entry to disk over destroying
         // it; a spilled entry keeps its index in RAM but stops counting toward the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            auto it = lru_find(states, [](const server_prompt_cache_state & st) { return !st.spilled(); });
+            auto it = lru_find_inactive_first(states, active_seconds);
 
             if (it == states.end()) {
                 break; // nothing resident left to free
@@ -889,6 +984,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
             /*.lora        =*/ prompt.lora,
+            /*.deep_reuse  =*/ prompt.deep_reuse,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -1035,7 +1131,7 @@ void server_prompt_cache::update() {
         // it; spilled entries stay in `states` (their token list is the index) but
         // no longer count toward the RAM limit
         while (!states.empty() && size() > limit_size) {
-            auto it = lru_find(states, [](const server_prompt_cache_state & st) { return !st.spilled(); });
+            auto it = lru_find_inactive_first(states, active_seconds);
 
             if (it == states.end()) {
                 break; // everything resident has already been spilled
@@ -1077,7 +1173,7 @@ void server_prompt_cache::update() {
     // budget in limit_disk, enforced by trim_disk(), so spilled entries are not counted here
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens_resident() > limit_tokens_cur) {
-            auto it = lru_find(states, [](const server_prompt_cache_state & st) { return !st.spilled(); });
+            auto it = lru_find_inactive_first(states, active_seconds);
 
             if (it == states.end()) {
                 break;

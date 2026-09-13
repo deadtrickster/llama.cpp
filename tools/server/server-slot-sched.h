@@ -28,6 +28,11 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // true once this conversation has rolled back into its own deep history (a restore landed on a non-tip
+    // context checkpoint). a conversation that never rolled back only grows append-only, so its deep
+    // checkpoints are dead weight and shed first under cache pressure
+    bool deep_reuse = false;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
@@ -42,6 +47,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            deep_reuse,
         };
     }
 
@@ -79,8 +85,8 @@ struct server_prompt_cache_state {
     // was spilled whole, so one conversation lost everything while the next kept full fidelity. each rung
     // drops state that costs performance on a later restore but never correctness:
     //   0 full   checkpoints as placed
-    //   1 thinned every other checkpoint dropped, newest kept
-    //   2 skeletal no checkpoints; KV + draft only
+    //   1 middle dropped newest + oldest kept
+    //   2 tip only     only the newest checkpoint kept
     //   3 no draft MTP draft state dropped; restore loses acceptance
     //   4 exhausted nothing left to shed - the caller spills
     int degrade_level = 0;
@@ -135,6 +141,13 @@ struct server_prompt_cache {
     // also collapses the size_per_token estimate that drives limit_tokens
     size_t limit_disk = 0;
 
+    // an entry with t_last_used newer than this many seconds is "active" and stays resident while older
+    // entries spill first; 0 = every resident entry is active (LRU decides)
+    int64_t active_seconds = 0;
+
+    // a spilled entry older than this many seconds is reaped from disk regardless of size; 0 = size-only
+    int64_t reap_seconds = 0;
+
     size_t disk_size() const;
 
     // sanitized model tag + fingerprint, e.g. "tinyllama_2-3fa1...". part of every spill file name, so two
@@ -167,6 +180,10 @@ struct server_prompt_cache {
     // move every still-resident entry to disk. called on shutdown and on the sleep path, where the
     // alternative is throwing the whole cache away
     void spill_all();
+
+    // spill the resident entries older than active_seconds, leaving the active ones in RAM. the periodic
+    // background spill calls this, not spill_all(), so an active conversation is not moved every interval
+    void spill_inactive();
 
     // adopt this model's spill files left by a previous run. only the headers are read, so the entries
     // come back marked spilled(): tokens resident for prefix matching, bulk on disk until a hit pays
