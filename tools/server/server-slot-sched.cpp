@@ -783,9 +783,12 @@ void server_prompt_cache::index_disk() {
     const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
 
     struct candidate {
-        std::string path;
-        size_t      bytes;
-        int64_t     mtime;
+        std::string          path;
+        size_t               bytes;
+        int64_t              mtime;
+        int                  n_tokens   = 0; // parsed from the filename
+        bool                 superseded = false;
+        l2_spill_index_entry idx;
     };
 
     std::vector<candidate> found;
@@ -814,22 +817,78 @@ void server_prompt_cache::index_disk() {
             continue;
         }
 
-        found.push_back({ entry.path().string(), (size_t) bytes, (int64_t) mtime.time_since_epoch().count() });
+        candidate c;
+        c.path   = entry.path().string();
+        c.bytes  = (size_t) bytes;
+        c.mtime  = (int64_t) mtime.time_since_epoch().count();
+        {
+            const size_t p = prefix.size();
+            const size_t q = name.find('-', p);
+            if (q != std::string::npos) {
+                c.n_tokens = std::atoi(name.substr(p, q - p).c_str());
+            }
+        }
+        found.push_back(std::move(c));
     }
 
     if (found.empty()) {
         return;
     }
 
-    // newest first, so a budget smaller than what is on disk keeps the most recently used entries
+    // longest first, so the longest snapshot of a token prefix is a root and every strictly shorter one
+    // with that prefix is a superseded intermediate depth of the same conversation. a mirror writes a
+    // fresh full snapshot each time a conversation grows, so without this the disk keeps every depth it
+    // ever had (300+ files, ~1 TiB, mostly superseded) while age-based eviction dropped the newest
+    // snapshot of an old conversation in favour of stale ones
     std::sort(found.begin(), found.end(),
-              [](const candidate & a, const candidate & b) { return a.mtime > b.mtime; });
+              [](const candidate & a, const candidate & b) { return a.n_tokens > b.n_tokens; });
+
+    std::vector<llama_tokens> roots;
+    size_t n_superseded = 0;
+    for (auto & c : found) {
+        std::ifstream f(c.path, std::ios::binary);
+        if (!f || !l2_read_header(f, c.path, has_mtmd, &c.idx) || c.idx.tokens.size() == 0) {
+            c.n_tokens = -1; // unreadable or empty: left where it is, not judged, not indexed
+            continue;
+        }
+        f.close();
+
+        const auto & toks = c.idx.tokens.get_tokens();
+        for (const auto & root : roots) {
+            if (root.size() > toks.size() && std::equal(toks.begin(), toks.end(), root.begin())) {
+                c.superseded = true;
+                break;
+            }
+        }
+        if (c.superseded) {
+            n_superseded++;
+        } else {
+            roots.push_back(toks);
+        }
+    }
+
+    if (n_superseded > 0) {
+        SRV_INF(" - L2: %zu superseded intermediate snapshot(s) found on disk; they are dropped first under the budget\n",
+                n_superseded);
+    }
+
+    // live snapshots newest first, so a budget smaller than what is on disk keeps the most recently used
+    std::sort(found.begin(), found.end(), [](const candidate & a, const candidate & b) {
+        if (a.superseded != b.superseded) {
+            return !a.superseded;
+        }
+        return a.mtime > b.mtime;
+    });
 
     size_t budget = 0;
     size_t n_kept = 0;
     for (const auto & c : found) {
+        if (c.n_tokens < 0) {
+            continue;
+        }
         if (limit_disk > 0 && budget + c.bytes > limit_disk) {
-            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s\n", c.path.c_str());
+            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
+                    c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
             std::remove(c.path.c_str());
             continue;
         }
@@ -850,28 +909,11 @@ void server_prompt_cache::index_disk() {
     for (size_t i = 0; i < found.size(); ++i) {
         const candidate & c = found[i];
 
-        std::ifstream f(c.path, std::ios::binary);
-        if (!f) {
-            SRV_WRN(" - L2: cannot open %s for reading\n", c.path.c_str());
-            continue;
-        }
-
-        // a file we cannot parse - another format, a truncated write - is left where it is
-        l2_spill_index_entry idx;
-        if (!l2_read_header(f, c.path, has_mtmd, &idx)) {
-            continue;
-        }
-        f.close();
-
-        if (idx.tokens.size() == 0) {
-            continue;
-        }
-
         // checkpoints are not spilled (they are shared with the slot and immutable), so the entry
         // comes back with its final state only; the header keeps their metadata for a reader
         server_prompt_cache_state state;
-        state.prompt.tokens     = std::move(idx.tokens);
-        state.prompt.deep_reuse = idx.deep_reuse;
+        state.prompt.tokens     = std::move(c.idx.tokens);
+        state.prompt.deep_reuse = c.idx.deep_reuse;
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
         state.resident          = false; // on disk, not in RAM
