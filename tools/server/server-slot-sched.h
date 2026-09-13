@@ -154,6 +154,13 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
+    // whether the RAM tier holds enough of its limit that an idle sleep would reclaim something worth the
+    // reload it costs: >= 3/4 of the limit, and only when a limit is set. draining a few-GiB cache against
+    // an 80-GiB budget evicts the only resident conversation for nothing
+    bool under_ram_pressure() const {
+        return limit_size > 0 && size() * 4 >= limit_size * 3;
+    }
+
     // sanitized model tag + fingerprint, e.g. "tinyllama_2-3fa1...". part of every spill file name, so two
     // models can share a disk_dir and their entries can never be mistaken for each other
     std::string model_key = "unknown";
