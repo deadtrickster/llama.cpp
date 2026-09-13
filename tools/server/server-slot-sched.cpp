@@ -831,6 +831,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // entries still present here are not prefix-extensions of the new prompt: on a single-active-conversation
+    // server that means the history was compacted (replaced by a summary), so they are the dead pre-compaction
+    // snapshots of one conversation at every depth it was checkpointed. spill them once so a restore can still
+    // reach them, then drop them from the index, or they flood the RAM/disk budget. a multi-conversation server
+    // would key entries by session and drop only the compacted conversation's own history instead
+    if (!states.empty()) {
+        if (!disk_dir.empty()) {
+            spill_all();
+        }
+        states.clear();
+    }
+
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit.
         // [l2-spill] prefer moving the oldest resident entry to disk over destroying
