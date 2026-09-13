@@ -853,7 +853,7 @@ void server_prompt_cache::index_disk() {
         }
         f.close();
 
-        const auto & toks = c.idx.tokens.get_tokens();
+        const auto toks = c.idx.tokens.get_text_tokens(); // not get_tokens(): that asserts !has_mtmd, and media placeholders are not what a prefix match is about
         for (const auto & root : roots) {
             if (root.size() > toks.size() && std::equal(toks.begin(), toks.end(), root.begin())) {
                 c.superseded = true;
