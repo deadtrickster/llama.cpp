@@ -317,7 +317,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->spilled() || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+        if (!it->resident || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -330,7 +330,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 2: the LRU resident entry, active or not
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (it->spilled()) {
+        if (!it->resident) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -404,7 +404,9 @@ static std::list<server_prompt_cache_state>::iterator lru_find(
 size_t server_prompt_cache::disk_size() const {
     size_t res = 0;
     for (const auto & state : states) {
-        res += state.spill_bytes;
+        if (state.spilled()) {
+            res += state.spill_bytes;
+        }
     }
     return res;
 }
@@ -493,8 +495,19 @@ bool server_prompt_cache::degrade_one() {
     return best != states.end() && degrade(*best);
 }
 
-bool server_prompt_cache::spill(server_prompt_cache_state & state) {
-    if (disk_dir.empty() || state.spilled()) {
+bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
+    if (disk_dir.empty()) {
+        return false;
+    }
+
+    if (state.spilled()) {
+        // already on disk (mirrored): eviction only drops the RAM copy
+        if (release_ram && state.resident) {
+            state.data.main = common_state_buf();
+            state.data.drft = common_state_buf();
+            state.resident  = false;
+            return true;
+        }
         return false;
     }
 
@@ -547,23 +560,26 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state) {
 
     // release the RAM - move-assigning a fresh buffer returns the mapping to common_state_buf's pool
     // (clear() alone keeps the pages mapped)
-    state.data.main = common_state_buf();
-    state.data.drft = common_state_buf();
+    if (release_ram) {
+        state.data.main = common_state_buf();
+        state.data.drft = common_state_buf();
+        state.resident  = false;
+    }
 
     state.spill_path  = path;
     state.spill_bytes = bytes;
 
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
-    SRV_INF(" - L2: spilled %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
-            state.prompt.n_tokens(), bytes / (1024.0 * 1024.0), t_ms,
+    SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
+            release_ram ? "spilled" : "mirrored", state.prompt.n_tokens(), bytes / (1024.0 * 1024.0), t_ms,
             (bytes / 1e9) / (t_ms / 1000.0), path.c_str());
 
     return true;
 }
 
 bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
-    if (!state.spilled()) {
-        return true;
+    if (state.resident) {
+        return true; // already in RAM, resident or mirrored
     }
 
     const int64_t t_start = ggml_time_us();
@@ -597,6 +613,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     std::remove(state.spill_path.c_str());
     state.spill_path.clear();
     state.spill_bytes = 0;
+    state.resident    = true;
 
     return true;
 }
@@ -654,7 +671,7 @@ size_t server_prompt_cache::n_tokens_resident() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        if (!state.spilled()) {
+        if (state.resident) {
             res += state.prompt.n_tokens();
         }
     }
@@ -666,7 +683,7 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        if (!state.spilled()) {
+        if (state.resident) {
             res = std::max(res, state.prompt.tokens.size());
         }
     }
@@ -683,7 +700,7 @@ void server_prompt_cache::trim_disk() {
         const int64_t now       = ggml_time_us();
         const int64_t threshold = reap_seconds * 1000000;
         for (auto it = states.begin(); it != states.end(); ) {
-            if (it->spilled() && now - it->t_last_used > threshold) {
+            if (it->spilled() && !it->resident && now - it->t_last_used > threshold) {
                 SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
                         (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
                 it = erase(it);
@@ -698,7 +715,7 @@ void server_prompt_cache::trim_disk() {
     }
 
     while (disk_size() > limit_disk) {
-        auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled(); });
+        auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled() && !st.resident; });
 
         if (it == states.end()) {
             break;
@@ -720,7 +737,7 @@ void server_prompt_cache::spill_all() {
     size_t n_bytes   = 0;
 
     for (auto & state : states) {
-        if (!state.spilled() && spill(state)) {
+        if (state.resident && spill(state)) {
             n_spilled++;
             n_bytes += state.spill_bytes;
         }
@@ -734,27 +751,27 @@ void server_prompt_cache::spill_all() {
     }
 }
 
-void server_prompt_cache::spill_inactive() {
-    if (disk_dir.empty() || active_seconds <= 0) {
+void server_prompt_cache::mirror_resident() {
+    if (disk_dir.empty()) {
         return;
     }
 
-    const int64_t now       = ggml_time_us();
-    const int64_t threshold = active_seconds * 1000000;
-
-    size_t n_spilled = 0;
-    size_t n_bytes   = 0;
+    size_t n_mirrored = 0;
+    size_t n_bytes    = 0;
 
     for (auto & state : states) {
-        if (!state.spilled() && now - state.t_last_used > threshold && spill(state)) {
-            n_spilled++;
+        if (!state.resident || state.spilled()) {
+            continue; // not in RAM, or already on disk
+        }
+        if (mirror(state)) {
+            n_mirrored++;
             n_bytes += state.spill_bytes;
         }
     }
 
-    if (n_spilled > 0) {
-        SRV_INF(" - L2: spilled %zu inactive cache entries (%.3f MiB) to %s\n",
-                n_spilled, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+    if (n_mirrored > 0) {
+        SRV_INF(" - L2: mirrored %zu resident cache entries (%.3f MiB) to %s\n",
+                n_mirrored, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
 }
 
@@ -857,6 +874,7 @@ void server_prompt_cache::index_disk() {
         state.prompt.deep_reuse = idx.deep_reuse;
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
+        state.resident          = false; // on disk, not in RAM
 
         // keep the relative order of the files, and every restored entry older than this run's
         state.t_last_used = t_now - (int64_t) (found.size() - i);
@@ -990,8 +1008,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
-        /*.spill_path  =*/ {},   // [l2-spill] resident on creation
+        /*.spill_path  =*/ {},
         /*.spill_bytes =*/ 0,
+        /*.resident    =*/ true,
         /*.t_last_used =*/ ggml_time_us(),
     });
 
@@ -1197,7 +1216,7 @@ void server_prompt_cache::update() {
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB%s\n",
-                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size_total() / (1024.0 * 1024.0), state.spilled() ? " (spilled)" : "");
+                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size_total() / (1024.0 * 1024.0), !state.resident ? " (spilled)" : state.spilled() ? " (mirrored)" : "");
     }
 }
 

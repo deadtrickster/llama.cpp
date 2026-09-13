@@ -78,6 +78,9 @@ struct server_prompt_cache_state {
     std::string spill_path;
     size_t      spill_bytes = 0;
 
+    // the bulk is in RAM. orthogonal to the spill file: a mirrored entry is on disk AND resident
+    bool resident = true;
+
     // [l2-spill] last time this entry was created or hit, for LRU selection
     int64_t t_last_used = 0;
 
@@ -93,11 +96,12 @@ struct server_prompt_cache_state {
 
     static constexpr int DEGRADE_MAX = 4;
 
-    bool can_degrade() const { return !spilled() && degrade_level < DEGRADE_MAX; }
+    bool can_degrade() const { return resident && degrade_level < DEGRADE_MAX; }
 
-    bool spilled() const { return !spill_path.empty(); }
+    bool spilled()  const { return !spill_path.empty(); }
+    bool mirrored() const { return spilled() && resident; }
 
-    // RAM footprint: a spilled entry costs only its checkpoints + metadata
+    // RAM footprint: a non-resident entry costs only its checkpoints + metadata
     size_t size() const {
         size_t res = data.size();
 
@@ -110,7 +114,7 @@ struct server_prompt_cache_state {
 
     // total bytes held, wherever they are
     size_t size_total() const {
-        return spill_bytes + size();
+        return resident ? size() : spill_bytes + size();
     }
 };
 
@@ -158,8 +162,11 @@ struct server_prompt_cache {
     // media chunks are only valid with one
     bool has_mtmd = false;
 
-    // move an entry's bulk buffers to disk, keeping its index in RAM
-    bool spill(server_prompt_cache_state & state);
+    // write an entry to disk. with release_ram (the default) its bulk leaves RAM - the eviction; without,
+    // it is a write-through mirror that leaves the entry resident
+    bool spill(server_prompt_cache_state & state, bool release_ram = true);
+
+    bool mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false); }
 
     // shed one rung of fidelity from `state`, freeing RAM without making it unusable. false once nothing
     // is left to shed, which is the caller's signal to spill it instead
@@ -181,9 +188,9 @@ struct server_prompt_cache {
     // alternative is throwing the whole cache away
     void spill_all();
 
-    // spill the resident entries older than active_seconds, leaving the active ones in RAM. the periodic
-    // background spill calls this, not spill_all(), so an active conversation is not moved every interval
-    void spill_inactive();
+    // write every resident entry through to disk, unconditionally: the periodic --cache-spill-seconds safety
+    // net against power loss. activity orders eviction, not the mirror
+    void mirror_resident();
 
     // adopt this model's spill files left by a previous run. only the headers are read, so the entries
     // come back marked spilled(): tokens resident for prefix matching, bulk on disk until a hit pays
