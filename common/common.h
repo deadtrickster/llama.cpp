@@ -705,6 +705,8 @@ struct common_params {
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
+    int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
+    int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
 
     // llama-connect params
     bool        server_connect      = false;
