@@ -1678,7 +1678,16 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+        // don't trash large prompts
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        // more of the new prompt reused (f_sim) at no worse a keep fraction is a better entry. the keep
+        // comparison must admit EQUALITY: every entry that is a pure prefix of the conversation has
+        // f_keep = 1.0, and with a strict test the first such entry the list happened to hold won for
+        // good - measured: an 83,701-token state restored while a 112,122-token one sat in the cache
+        if (f_keep_best <= f_keep_cur && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
