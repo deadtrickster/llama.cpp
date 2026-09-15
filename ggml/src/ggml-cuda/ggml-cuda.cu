@@ -2274,7 +2274,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, /*has_bias_or_scale*/ true); // a scale is folded: batched plain MUL_MAT cannot fuse it
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }
@@ -2367,7 +2367,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, /*has_bias_or_scale*/ true); // a scale is folded: batched plain MUL_MAT cannot fuse it
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
