@@ -4642,6 +4642,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {11, 12, 13, 14}, 7, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_BF16, {11, 12, 13, 14}, 7, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_I8, {11, 12, 13, 14}, 7, dim, v));
+            // SSM conv state ++ transposed tokens: a few elements per row, tens of thousands of rows
+            test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 24576, 1, 1}, 3, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_I16, {11, 12, 13, 14}, 7, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_I32, {11, 12, 13, 14}, 7, dim, v));
             test_cases.emplace_back(new test_concat(GGML_TYPE_I64, {11, 12, 13, 14}, 7, dim, v));
@@ -5293,4 +5295,6 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
     }
+    // SSM conv state concat, the non-contiguous dim-0 case (transposed tokens) from GLM-5.3-Flash KDA layers
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 24576, 1, 1}, 3, 0, 2));
 }
