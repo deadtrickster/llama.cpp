@@ -1160,6 +1160,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         {
             const auto & data = it_best->data.drft;
 
+            // an entry written by a server that ran a draft context carries the draft's KV; a server without
+            // one (a different --spec-type, or none) restores the target and drops the draft state - the
+            // draft is an optimisation and its cache a copy of the target's, never the conversation. the
+            // disk tier outlives the configuration that wrote it, so this happens
+            if (!data.empty() && !ctx_dft) {
+                SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", data.size());
+
+                it_best->data.drft = common_state_buf();
+            }
+
             if (!data.empty()) {
                 GGML_ASSERT(ctx_dft);
 
