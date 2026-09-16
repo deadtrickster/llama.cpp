@@ -1454,16 +1454,22 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+// identifies a captured graph within a backend context: the first and last node pointers and the node
+// count. the first node alone is not enough: when a CPU split precedes the CUDA split, nodes[0] is a
+// scheduler-owned input copy whose address is the same for every graph shape the context runs (measured on
+// an MTP draft context alternating a 3-token catch-up and a 1-token draft: a re-capture on every switch)
+using ggml_cuda_graph_key = uint64_t;
+
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from graph key to cuda_graph - allows multiple graphs per context when the computation is
+    // split across CPU/GPU (e.g., with --n-cpu-moe)
+    std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(ggml_cuda_graph_key key, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
