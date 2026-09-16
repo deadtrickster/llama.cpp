@@ -28,6 +28,11 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // n_tokens of the checkpoints that survive distance-based thinning: placed where a prompt diverged from
+    // the cached one with no checkpoint at or below the divergence, so the next prompt sharing that prefix
+    // lands on it. kept here because checkpoints themselves are shared and immutable
+    std::vector<int64_t> pinned_n_tokens;
+
     // true once this conversation has rolled back into its own deep history (a restore landed on a non-tip
     // context checkpoint). a conversation that never rolled back only grows append-only, so its deep
     // checkpoints are dead weight and shed first under cache pressure
@@ -46,6 +51,7 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            pinned_n_tokens,
             lora,
             deep_reuse,
         };
