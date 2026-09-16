@@ -1041,10 +1041,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.push_back({
         /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-            /*.deep_reuse  =*/ prompt.deep_reuse,
+            /*.tokens          =*/ prompt.tokens.clone(),
+            /*.checkpoints     =*/ prompt.checkpoints,
+            /*.pinned_n_tokens =*/ prompt.pinned_n_tokens,
+            /*.lora            =*/ prompt.lora,
+            /*.deep_reuse      =*/ prompt.deep_reuse,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
