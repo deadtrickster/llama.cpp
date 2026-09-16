@@ -3180,16 +3180,14 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
 
         if (memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            if (GGML_LOG_DEBUG_ENABLED()) {
-                const auto & o = graph->node_props[i];
-                const char * what = memcmp(&o.node, &prop.node, sizeof(prop.node)) != 0 ? "node" :
-                    memcmp(o.node_src_data_ptrs, prop.node_src_data_ptrs, sizeof(prop.node_src_data_ptrs)) != 0 ? "src data" :
-                    memcmp(o.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ? "src ne" : "src nb";
-                GGML_LOG_DEBUG("CUDA graph key %llx: node %d/%d %s '%s' changed (%s; data %p->%p, ne0 %lld->%lld, src0 %p->%p)\n",
-                        (unsigned long long) graph_key, i, cgraph->n_nodes, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name, what,
-                        o.node.data, prop.node.data, (long long) o.node.ne[0], (long long) prop.node.ne[0],
-                        o.node_src_data_ptrs[0], prop.node_src_data_ptrs[0]);
-            }
+            const auto & o = graph->node_props[i];
+            const char * what = memcmp(&o.node, &prop.node, sizeof(prop.node)) != 0 ? "node" :
+                memcmp(o.node_src_data_ptrs, prop.node_src_data_ptrs, sizeof(prop.node_src_data_ptrs)) != 0 ? "src data" :
+                memcmp(o.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ? "src ne" : "src nb";
+            GGML_LOG_DEBUG("CUDA graph key %llx: node %d/%d %s '%s' changed (%s; data %p->%p, ne0 %lld->%lld, src0 %p->%p)\n",
+                    (unsigned long long) graph_key, i, cgraph->n_nodes, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name, what,
+                    o.node.data, prop.node.data, (long long) o.node.ne[0], (long long) prop.node.ne[0],
+                    o.node_src_data_ptrs[0], prop.node_src_data_ptrs[0]);
             graph->node_props[i] = prop;
             res = true;
         }
