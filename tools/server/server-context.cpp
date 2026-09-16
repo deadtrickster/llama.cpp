@@ -4985,13 +4985,10 @@ private:
                 // than max_gap, so the gap actually left never exceeds it
                 const bool gap_floor = max_gap > 0 && keep_dist > 0 && (dist - keep_dist) + step > max_gap;
 
-<<<<<<< HEAD
-                if ((*it)->id_task == id_task || keep_dist == 0 || dist >= std::max(step, keep_dist*CHECKPOINT_EXP_FACTOR) || gap_floor) {
+                const bool pinned = std::find(slot.prompt.pinned_n_tokens.begin(), slot.prompt.pinned_n_tokens.end(), (*it)->n_tokens) != slot.prompt.pinned_n_tokens.end();
+
+                if ((*it)->id_task == id_task || pinned || keep_dist == 0 || dist >= std::max(step, keep_dist*CHECKPOINT_EXP_FACTOR) || gap_floor) {
                     if ((*it)->id_task != id_task) {
-=======
-                if (it->id_task == id_task || it->pinned || keep_dist == 0 || dist >= std::max(step, keep_dist*CHECKPOINT_EXP_FACTOR) || gap_floor) {
-                    if (it->id_task != id_task) {
->>>>>>> fbdf3e03a (server: pin a context checkpoint where a prompt diverged from the cached one)
                         keep_dist = dist;
                     }
                     kept.push_front(std::move(*it));
@@ -6789,31 +6786,18 @@ private:
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
-<<<<<<< HEAD
+                                    // n_past is the length of the prefix shared with the cached prompt; whatever is restored
+                                    // from lies below it and the tokens between are re-prefilled (measured on a day of traffic:
+                                    // 220 prompts diverged at the same ~2.5k preamble whose only checkpoint sat 22 tokens
+                                    // above the divergence). remember the point: the prompt loop checkpoints there and pins it,
+                                    // but only when the restore lands BELOW it - a checkpoint exactly at the shared prefix
+                                    // is already what we want
+                                    const int64_t n_diverge = n_past;
+
                                         // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
                                     } else {
-=======
-                                    );
-
-                                    bool do_reset = it == slot.prompt.checkpoints.rend();
-
-                                    // [divergence-checkpoint] n_past is the length of the prefix shared with
-                                    // the cached prompt; whatever we restore from lies below it, and the
-                                    // tokens between are re-prefilled. Measured on a day of traffic: 220
-                                    // prompts diverged at the same ~2.5k-token preamble whose only checkpoint
-                                    // sat 22 tokens ABOVE the divergence, and each re-prefilled the preamble.
-                                    // Remember the point; the prompt loop checkpoints there and pins it -
-                                    // but only when the restore lands BELOW it (a checkpoint exactly at
-                                    // the shared prefix, the common case, is already what we want).
-                                    const int64_t n_diverge = n_past;
-
-                                    if (!do_reset) {
-                                        // restore the context checkpoint
-                                        it->load_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        it->load_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
->>>>>>> fbdf3e03a (server: pin a context checkpoint where a prompt diverged from the cached one)
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.seq_id, cur.data_spec);
 
@@ -7154,13 +7138,8 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-<<<<<<< HEAD
-                            is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
-=======
                             is_last_user_message || near_prompt_end || is_divergence_start ||
-                            n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
->>>>>>> fbdf3e03a (server: pin a context checkpoint where a prompt diverged from the cached one)
+                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -7169,9 +7148,10 @@ private:
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
 
                         if (is_divergence_start && !slot.prompt.checkpoints.empty()) {
-                            auto & cur = slot.prompt.checkpoints.back();
-                            cur.pinned = true;
-                            SLT_INF(slot, "pinned a context checkpoint at the divergence point (n_tokens = %" PRId64 ")\n", cur.n_tokens);
+                            // checkpoints are shared and immutable, so the pin lives on the prompt
+                            const auto & cur = slot.prompt.checkpoints.back();
+                            slot.prompt.pinned_n_tokens.push_back(cur->n_tokens);
+                            SLT_INF(slot, "pinned a context checkpoint at the divergence point (n_tokens = %" PRId64 ")\n", cur->n_tokens);
                         }
                     }
 
