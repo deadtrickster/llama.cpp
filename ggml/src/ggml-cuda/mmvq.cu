@@ -1847,11 +1847,44 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
         return src1_q8_1_d;
     }
     const size_t  ts_src1     = ggml_type_size(src1->type);
-    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-    src1_q8_1.alloc(src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), src1->ne[0], src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
-        ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
-    return src1_q8_1.get();
+    const int64_t ne10        = src1->ne[0];
+    const int64_t ne11        = src1->ne[1];
+    const int64_t ne12        = src1->ne[2];
+    const int64_t ne13        = src1->ne[3];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  nbytes_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    // [TAG_Q8_1_CACHE] the quantized rows are row-major whatever the split into ne11/ne12/ne13, so a
+    // contiguous src1 quantized once serves every mat-vec of this compute that reads the same tensor,
+    // a reshape of it included. the key is the tensor itself (not just its address: the allocator
+    // hands a dead tensor's address to the next one), so an in-place write through another view is
+    // the only way to a stale hit, and such a graph is already ill-ordered.
+    const ggml_tensor * src1_root = src1;
+    while (src1_root->op == GGML_OP_RESHAPE && src1_root->view_src && src1_root->view_offs == 0) {
+        src1_root = src1_root->view_src;
+    }
+    const int64_t nrows_src1   = ne11*ne12*ne13;
+    const bool    src1_rowmajor = src1->nb[0] == ts_src1 && src1->nb[1] == (size_t) ne10*ts_src1 &&
+                                  src1->nb[2] == (size_t) ne11*ne10*ts_src1 && src1->nb[3] == (size_t) ne12*ne11*ne10*ts_src1;
+
+    if (src1_rowmajor) {
+        for (const auto & e : ctx.q8_1_cache) {
+            if (e.tensor == src1_root && e.data == src1->data && e.ne10 == ne10 && e.nrows == nrows_src1 && e.stream_no == ctx.curr_stream_no) {
+                return e.buf->get();
+            }
+        }
+    }
+    char * q8_1_dst = nullptr;
+    if (src1_rowmajor) {
+        ctx.q8_1_cache.push_back({src1_root, src1->data, ne10, nrows_src1, ctx.curr_stream_no,
+                std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.q8_1_pool(), nbytes_q8_1)});
+        q8_1_dst = ctx.q8_1_cache.back().buf->get();
+    } else {
+        q8_1_dst = src1_q8_1.alloc(nbytes_q8_1);
+    }
+    quantize_row_q8_1_cuda(src1->data, src1->type, q8_1_dst, ne10, src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
+        ne10_padded, ne11, ne12, ne13, stream);
+    return q8_1_dst;
 }
 
 // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
