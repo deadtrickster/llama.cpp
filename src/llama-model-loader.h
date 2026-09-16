@@ -108,6 +108,11 @@ struct llama_model_loader {
             return it == ranges.end() ? none : it->second;
         }
 
+        // every lazy range, by file index
+        const std::map<uint32_t, llama_mmap::ranges> & all() const {
+            return ranges;
+        }
+
         size_t n_bytes() const {
             size_t res = 0;
             for (const auto & it : ranges) {
