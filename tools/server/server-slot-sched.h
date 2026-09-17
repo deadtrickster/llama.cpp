@@ -194,6 +194,12 @@ struct server_prompt_cache {
     // shed one rung from the least degraded, then least recently used, entry. false when nothing can shed
     bool degrade_one();
 
+    // `state` is on disk now: the disk-only index entries that are earlier snapshots of the same conversation
+    // (a prefix of it, no RAM) have served their purpose and their files go. called once a write has landed,
+    // never before - between a longer snapshot's save into RAM and its mirror, the older file is the only
+    // copy of the conversation a crash leaves
+    void release_superseded(const server_prompt_cache_state & state);
+
     // read an entry's bulk buffers back from disk
     bool unspill(server_prompt_cache_state & state);
 
