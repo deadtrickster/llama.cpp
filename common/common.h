@@ -721,6 +721,7 @@ struct common_params {
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
+    bool sleep_on_ram_pressure = false; // the idle sleep is also gated on the prompt cache being near --cache-ram
 
     std::vector<std::string> api_keys;
 
