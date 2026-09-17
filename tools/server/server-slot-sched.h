@@ -33,6 +33,10 @@ struct server_prompt {
     // lands on it. kept here because checkpoints themselves are shared and immutable
     std::vector<int64_t> pinned_n_tokens;
 
+    // n_tokens of the checkpoints at the start of a user message: where a retry, an edit or a regeneration
+    // of that turn lands. survives thinning; the server keeps the last two turn boundaries
+    std::vector<int64_t> turn_start_n_tokens;
+
     // true once this conversation has rolled back into its own deep history (a restore landed on a non-tip
     // context checkpoint). a conversation that never rolled back only grows append-only, so its deep
     // checkpoints are dead weight and shed first under cache pressure
@@ -52,6 +56,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             pinned_n_tokens,
+            turn_start_n_tokens,
             lora,
             deep_reuse,
         };
