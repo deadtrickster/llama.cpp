@@ -435,16 +435,32 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
                 // thin: drop the middle checkpoints, keep the newest (a near-tip rollback lands there) and the
                 // oldest (a deep anchor still lets a rollback reach far back without reprocessing from 0)
                 auto & ckpts = state.prompt.checkpoints;
-                if (ckpts.size() > 2) {
-                    ckpts.erase(std::next(ckpts.begin()), std::prev(ckpts.end()));
+                // the pinned and turn-start ones stay too: a divergence point and the last turn starts are where
+                // the next prompt of this conversation lands (measured: a pinned checkpoint at 103,866 dropped
+                // here, and the retry that diverged exactly there re-prefilled 12.3k tokens from 101,544)
+                auto is_kept = [&](const auto & c) {
+                    const auto & pins = state.prompt.pinned_n_tokens;
+                    const auto & turns = state.prompt.turn_start_n_tokens;
+                    return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
+                           std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
+                };
+                for (auto it = std::next(ckpts.begin()); it != std::prev(ckpts.end()); ) {
+                    it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
                 }
             } break;
         case 1:
             {
-                // drop the oldest anchor too: still restorable near the tip, anything older reprocesses from 0
+                // drop the oldest anchor too, keeping only the newest checkpoint and the pinned and turn-start
+                // ones: still restorable near the tip and at its turn boundaries, anything older reprocesses from 0
                 auto & ckpts = state.prompt.checkpoints;
-                if (ckpts.size() > 1) {
-                    ckpts.erase(ckpts.begin(), std::prev(ckpts.end()));
+                auto is_kept = [&](const auto & c) {
+                    const auto & pins = state.prompt.pinned_n_tokens;
+                    const auto & turns = state.prompt.turn_start_n_tokens;
+                    return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
+                           std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
+                };
+                for (auto it = ckpts.begin(); it != std::prev(ckpts.end()); ) {
+                    it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
                 }
             } break;
         case 2:
@@ -464,9 +480,18 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
         return false;
     }
 
-    SRV_INF(" - cache ladder: degraded entry (%d tokens) level %d -> %d, freed %.3f MiB, now %.3f MiB\n",
+    std::string kept;
+    for (const auto & c : state.prompt.checkpoints) {
+        const auto & pins = state.prompt.pinned_n_tokens;
+        const auto & turns = state.prompt.turn_start_n_tokens;
+        kept += kept.empty() ? "" : " ";
+        kept += std::to_string(c->n_tokens);
+        kept += std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ? "p" :
+                std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end() ? "t" : "";
+    }
+    SRV_INF(" - cache ladder: degraded entry (%d tokens) level %d -> %d, freed %.3f MiB, now %.3f MiB; checkpoints kept at [%s]\n",
             (int) state.prompt.n_tokens(), from, state.degrade_level,
-            (before - after) / (1024.0 * 1024.0), after / (1024.0 * 1024.0));
+            (before - after) / (1024.0 * 1024.0), after / (1024.0 * 1024.0), kept.c_str());
 
     return true;
 }
@@ -1031,7 +1056,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.prompt =*/ {
             /*.tokens          =*/ prompt.tokens.clone(),
             /*.checkpoints     =*/ prompt.checkpoints,
-            /*.pinned_n_tokens =*/ prompt.pinned_n_tokens,
+            /*.pinned_n_tokens     =*/ prompt.pinned_n_tokens,
+            /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
             /*.lora            =*/ prompt.lora,
             /*.deep_reuse      =*/ prompt.deep_reuse,
         },
