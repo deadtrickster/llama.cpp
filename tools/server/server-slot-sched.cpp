@@ -517,7 +517,14 @@ bool server_prompt_cache::degrade_one() {
         }
     }
 
-    return best != states.end() && degrade(*best);
+    if (best == states.end()) {
+        return false;
+    }
+
+    // a rung that frees nothing still charges the level, so the next pass picks the next entry; falling
+    // through to the spill here removed a full entry while its neighbours had every rung left
+    const int level = best->degrade_level;
+    return degrade(*best) || best->degrade_level != level;
 }
 
 bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
