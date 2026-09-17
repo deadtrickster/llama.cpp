@@ -606,7 +606,28 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
             release_ram ? "spilled" : "mirrored", state.prompt.n_tokens(), bytes / (1024.0 * 1024.0), t_ms,
             (bytes / 1e9) / (t_ms / 1000.0), path.c_str());
 
+    release_superseded(state);
+
     return true;
+}
+
+void server_prompt_cache::release_superseded(const server_prompt_cache_state & state) {
+    for (auto it = states.begin(); it != states.end();) {
+        if (&*it == &state || it->resident || !it->spilled() ||
+            it->prompt.tokens.size() > state.prompt.tokens.size()) {
+            ++it;
+            continue;
+        }
+        const int len = it->prompt.tokens.get_tokens().empty() ? 0 :
+            it->prompt.tokens.get_common_prefix(state.prompt.tokens);
+        if (len != (int) it->prompt.tokens.size()) {
+            ++it;
+            continue;
+        }
+        SRV_INF(" - L2: releasing a superseded snapshot of %d tokens (%.3f MiB) under the new %d-token one\n",
+                (int) it->prompt.tokens.size(), it->spill_bytes / (1024.0 * 1024.0), (int) state.prompt.tokens.size());
+        it = erase(it);
+    }
 }
 
 bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
@@ -638,14 +659,12 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
             state.prompt.n_tokens(), state.spill_bytes / (1024.0 * 1024.0), t_ms,
             (state.spill_bytes / 1e9) / (t_ms / 1000.0), state.spill_path.c_str());
 
-    // the restore just pulled the whole file through the page cache and nothing will read it again; the
-    // unlink frees these pages too, so this mainly matters if the removal fails
-    l2_drop_page_cache(state.spill_path, /*flush_first*/ false);
-
-    std::remove(state.spill_path.c_str());
-    state.spill_path.clear();
-    state.spill_bytes = 0;
-    state.resident    = true;
+    // the file stays: the entry is now mirrored (in RAM and on disk), exactly as after a mirror.
+    // measured: a 144,700-token conversation came back from disk, the file was unlinked, the conversation
+    // lived only in its slot for four minutes, the server crashed, and its next turn found an 88k-token
+    // snapshot on disk - the periodic mirror writes cache entries, never live slots. kept, the file is what
+    // a crash falls back to; the budget reaps it when it is superseded (release_superseded) or old
+    state.resident = true;
 
     return true;
 }
@@ -973,6 +992,11 @@ server_prompt_cache::~server_prompt_cache() = default;
 
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
     for (const auto & state : states) {
+        // a disk-only index entry does not hold the state in RAM: a save is still worth it
+        if (!state.resident) {
+            continue;
+        }
+
         const int cur_lcp_len = state.prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(state.prompt.lora, prompt.lora)) {
@@ -1010,6 +1034,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            if (it->spilled()) {
+                // not gone for good yet: the longer snapshot that supersedes it reaches disk at the next
+                // mirror or eviction, and until then this file is the only copy a crash leaves. it stays as
+                // a disk-only index entry; spill() of the longer one releases it (release_superseded)
+                SRV_TRC(" - keeping the file of obsolete cached prompt with length %d as a disk-only index entry\n", len);
+                it->data = {};
+                it->prompt.checkpoints.clear();
+                it->prompt.pinned_n_tokens.clear();
+                it->prompt.turn_start_n_tokens.clear();
+                it->resident = false;
+                ++it;
+                continue;
+            }
+
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = erase(it);
@@ -1212,9 +1250,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
+        if (it_best->spilled()) {
+            // the state moved into the slot; the file keeps standing for the conversation until a longer
+            // snapshot of it is on disk. the entry stays as an index of that file: tokens for the prefix
+            // match, no RAM
+            server_prompt stub;
+            stub.tokens = it_best->prompt.tokens.clone();
 
-        erase(it_best);
+            prompt = std::move(it_best->prompt);
+
+            it_best->prompt      = std::move(stub);
+            it_best->data        = {};
+            it_best->resident    = false;
+            it_best->t_last_used = ggml_time_us();
+        } else {
+            prompt = std::move(it_best->prompt);
+
+            erase(it_best);
+        }
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
