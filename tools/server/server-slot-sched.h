@@ -128,6 +128,19 @@ struct server_prompt_cache_state {
     size_t size_total() const {
         return resident ? size() : spill_bytes + size();
     }
+
+    // bytes the entry's state buffers MAP (slab capacity): what RSS sees. size() is what the entry uses; the
+    // gap is the slab pool's rounding and reuse slack (measured: 146 GB of RSS behind a 55.5 GB size() total)
+    size_t mapped() const {
+        if (!resident) {
+            return 0;
+        }
+        size_t res = data.main.capacity() + data.drft.capacity();
+        for (const auto & c : prompt.checkpoints) {
+            res += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
+        }
+        return res;
+    }
 };
 
 struct server_prompt_cache {
@@ -227,6 +240,9 @@ struct server_prompt_cache {
     size_t size() const;
 
     size_t n_tokens() const;
+
+    // slab capacity behind size(): the RSS the resident entries cost
+    size_t mapped() const;
 
     // tokens held by the entries that still count toward limit_size, which is what the token limit is about.
     // n_tokens() also counts the spilled ones, and those are the disk budget's business
