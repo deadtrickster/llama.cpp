@@ -493,6 +493,18 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
             (int) state.prompt.n_tokens(), from, state.degrade_level,
             (before - after) / (1024.0 * 1024.0), after / (1024.0 * 1024.0), kept.c_str());
 
+    // the file on disk holds the entry as it was mirrored - with the checkpoints or draft state this rung
+    // just dropped. the mirror is stale now: forget it. the next mirror pass writes the degraded entry; a
+    // release before that spills it whole. (my unspill() reads no checkpoint count, but a restored stale
+    // mirror would still bring back the dropped state and double the entry's RAM)
+    if (state.spilled() && state.resident) {
+        std::remove(state.spill_path.c_str());
+        state.spill_path.clear();
+        state.spill_bytes = 0;
+        SRV_INF(" - cache ladder: the mirror of the degraded entry (%d tokens) is stale, dropped; it is mirrored again on the next pass\n",
+                (int) state.prompt.n_tokens());
+    }
+
     return true;
 }
 
