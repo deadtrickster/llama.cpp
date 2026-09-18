@@ -2471,3 +2471,7 @@ const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_p_min() const {
 uint32_t llama_kv_cache_dsv4_context::get_n_rs_seq() const {
     return this->kv->get_n_rs_seq();
 }
+
+int64_t llama_kv_cache_dsv4::n_cells_free() const {
+    return llama_memory_min_cells_free({(kv_raw ? kv_raw->n_cells_free() : -1), (kv_csa ? kv_csa->n_cells_free() : -1), (kv_hca ? kv_hca->n_cells_free() : -1), (kv_lid ? kv_lid->n_cells_free() : -1)});
+}
