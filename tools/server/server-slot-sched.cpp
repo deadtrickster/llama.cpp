@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <sstream>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -198,7 +200,7 @@ static std::string l2_spill_name(const std::string & model_key, int n_tokens, co
          + ".spill";
 }
 
-static void l2_write_header(std::ofstream & f, const server_prompt_cache_state & state, const std::vector<char> & packed) {
+static void l2_write_header(std::ostream & f, const server_prompt_cache_state & state, const std::vector<char> & packed) {
     l2_header_writer w;
 
     w.put_bytes(packed.data(), packed.size());
@@ -317,7 +319,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+        if (!it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -330,7 +332,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 2: the LRU resident entry, active or not
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident) {
+        if (!it->resident || it->writing) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -364,7 +366,7 @@ static void l2_drop_page_cache(const std::string & path, bool flush_first) {
 }
 
 template <typename V>
-static void l2_write_vec(std::ofstream & f, const V & v) {
+static void l2_write_vec(std::ostream & f, const V & v) {
     const uint64_t n = v.size();
     f.write(reinterpret_cast<const char *>(&n), sizeof(n));
     if (n > 0) {
@@ -544,6 +546,10 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         return false;
     }
 
+    if (state.writing) {
+        return false; // a write is already in flight: the result arrives in poll_writes()
+    }
+
     if (state.spilled()) {
         // already on disk (mirrored): eviction only drops the RAM copy
         if (release_ram && state.resident) {
@@ -570,62 +576,215 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         return false;
     }
 
-    const int64_t t_start = ggml_time_us();
-
-    const std::string path = disk_dir + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
-
-    std::ofstream f(path, std::ios::binary);
-    if (!f) {
-        SRV_WRN(" - L2: cannot open %s for writing, dropping entry instead\n", path.c_str());
-        return false;
+    // the header is built here, on the server thread, from the entry as it is now; the buffers move into
+    // the job (a copy of common_state_buf deep-copies, a move swaps), so the entry holds none until
+    // poll_writes() brings them back for a mirror or a failed write
+    auto job = std::make_shared<l2_write_job>();
+    job->path = disk_dir + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
+    {
+        std::ostringstream hdr(std::ios::binary);
+        hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
+        hdr.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
+        l2_write_header(hdr, state, packed);
+        job->header = hdr.str();
     }
+    job->main = std::move(state.data.main);
+    job->drft = std::move(state.data.drft);
+    state.data.main = common_state_buf();
+    state.data.drft = common_state_buf();
 
-    f.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
-    f.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
-
-    // identify the entry ahead of the bulk, so a reader never has to touch the KV state to find
-    // out what prompt this file holds
-    l2_write_header(f, state, packed);
-
-    l2_write_vec(f, state.data.main);
-    l2_write_vec(f, state.data.drft);
-
-    f.flush();
-    if (!f.good()) {
-        SRV_WRN(" - L2: write failed for %s, dropping entry instead\n", path.c_str());
-        f.close();
-        std::remove(path.c_str());
-        return false;
+    if (state.uid == 0) {
+        state.uid = uid_next++;
     }
-    f.close();
+    job->uid         = state.uid;
+    job->bytes       = bytes;
+    job->release_ram = release_ram;
+    job->n_tokens    = state.prompt.n_tokens();
+    job->t_start     = ggml_time_us();
 
-    // the bytes are on disk now and will not be read again unless this entry is restored
-    l2_drop_page_cache(path, /*flush_first*/ true);
-
-    // release the RAM - move-assigning a fresh buffer returns the mapping to common_state_buf's pool
-    // (clear() alone keeps the pages mapped)
-    if (release_ram) {
-        state.data.main = common_state_buf();
-        state.data.drft = common_state_buf();
-        state.resident  = false;
-    }
-
-    state.spill_path  = path;
-    state.spill_bytes = bytes;
-
-    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
-    SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
-            release_ram ? "spilled" : "mirrored", state.prompt.n_tokens(), bytes / (1024.0 * 1024.0), t_ms,
-            (bytes / 1e9) / (t_ms / 1000.0), path.c_str());
-
-    release_superseded(state);
-
+    state.writing       = true;
+    state.write_release = release_ram;
+    l2_enqueue(std::move(job));
     return true;
+}
+
+// one write to disk: the header bytes built on the server thread, and the entry's buffers
+struct server_prompt_cache::l2_write_job {
+    uint64_t    uid = 0;
+    std::string path;
+    std::string header;           // magic, version, identifying header
+    common_state_buf main;
+    common_state_buf drft;
+    size_t      bytes = 0;
+    bool        release_ram = false;
+    int         n_tokens = 0;
+    int64_t     t_start = 0;
+    int         status = 0;       // 0 in flight, 1 written, -1 failed
+    std::string err;
+};
+
+void server_prompt_cache::l2_worker() {
+    for (;;) {
+        std::shared_ptr<l2_write_job> job;
+        {
+            std::unique_lock<std::mutex> lk(l2_mtx);
+            l2_cv.wait(lk, [&] { return l2_stop || !l2_queue.empty(); });
+            if (l2_queue.empty()) {
+                return; // stopping, nothing left
+            }
+            job = std::move(l2_queue.front());
+            l2_queue.pop_front();
+        }
+
+        std::ofstream f(job->path, std::ios::binary);
+        if (!f) {
+            job->status = -1;
+            job->err = "cannot open for writing";
+        } else {
+            f.write(job->header.data(), (std::streamsize) job->header.size());
+            l2_write_vec(f, job->main);
+            l2_write_vec(f, job->drft);
+            f.flush();
+            if (!f.good()) {
+                job->status = -1;
+                job->err = "write failed";
+                f.close();
+                std::remove(job->path.c_str());
+            } else {
+                f.close();
+
+                // test hook: a slow disk. LLAMA_SERVER_L2_WRITE_DELAY_MS sleeps after every write, so a
+                // test can see whether a write blocks the server thread
+                if (const char * d = std::getenv("LLAMA_SERVER_L2_WRITE_DELAY_MS")) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(d)));
+                }
+
+                // the bytes are on NVMe now and will not be read again unless this entry is restored, so
+                // do not let them sit in the page cache
+                l2_drop_page_cache(job->path, /*flush_first*/ true);
+                job->status = 1;
+            }
+        }
+
+        // the buffers go back with the result: the server thread decides what stays resident
+        {
+            std::lock_guard<std::mutex> lk(l2_mtx);
+            l2_done.push_back(std::move(job));
+            l2_in_flight--;
+        }
+        l2_cv.notify_all();
+    }
+}
+
+void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        if (!l2_thread.joinable()) {
+            l2_thread = std::thread([this] { l2_worker(); });
+        }
+        l2_queue.push_back(std::move(job));
+        l2_in_flight++;
+    }
+    l2_cv.notify_all();
+}
+
+void server_prompt_cache::poll_writes() {
+    std::vector<std::shared_ptr<l2_write_job>> done;
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        done.swap(l2_done);
+    }
+    for (auto & job : done) {
+        auto it = states.begin();
+        for (; it != states.end(); ++it) {
+            if (it->uid == job->uid) {
+                break;
+            }
+        }
+        if (it == states.end()) {
+            // the entry went while its write was in flight (loaded into a slot and superseded, dropped):
+            // the file is an orphan
+            std::remove(job->path.c_str());
+            continue;
+        }
+        auto & state = *it;
+        state.writing = false;
+        if (job->status != 1) {
+            SRV_WRN(" - L2: %s for %s, the entry stays in RAM\n", job->err.c_str(), job->path.c_str());
+            state.data.main = std::move(job->main);
+            state.data.drft = std::move(job->drft);
+            state.write_release = false;
+            continue;
+        }
+        state.spill_path  = job->path;
+        state.spill_bytes = job->bytes;
+        if (state.write_release) {
+            // the job's buffers are dropped with it: the mapping goes back to common_state_buf's pool
+            state.resident = false;
+        } else {
+            // a mirror: the entry stays resident, its buffers come back
+            state.data.main = std::move(job->main);
+            state.data.drft = std::move(job->drft);
+        }
+        const double t_ms = (ggml_time_us() - job->t_start) / 1000.0;
+        SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
+                state.write_release ? "spilled" : "mirrored",
+                job->n_tokens, job->bytes / (1024.0 * 1024.0), t_ms,
+                (job->bytes / 1e9) / (t_ms / 1000.0), job->path.c_str());
+        state.write_release = false;
+
+        // the longer snapshot of this conversation has landed: the older file it supersedes goes now, never before
+        release_superseded(state);
+    }
+}
+
+void server_prompt_cache::wait_write(server_prompt_cache_state & state) {
+    while (state.writing) {
+        {
+            std::unique_lock<std::mutex> lk(l2_mtx);
+            l2_cv.wait(lk, [&] { return !l2_done.empty() || (l2_queue.empty() && l2_in_flight == 0); });
+        }
+        poll_writes();
+    }
+}
+
+void server_prompt_cache::wait_writes() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(l2_mtx);
+            l2_cv.wait(lk, [&] { return !l2_done.empty() || (l2_queue.empty() && l2_in_flight == 0); });
+        }
+        poll_writes();
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        if (l2_queue.empty() && l2_in_flight == 0 && l2_done.empty()) {
+            return;
+        }
+    }
+}
+
+size_t server_prompt_cache::pending_release_bytes() const {
+    size_t res = 0;
+    for (const auto & state : states) {
+        if (state.writing && state.write_release) {
+            res += state.spill_bytes + state.size();
+        }
+    }
+    return res;
+}
+
+size_t server_prompt_cache::pending_release_tokens() const {
+    size_t res = 0;
+    for (const auto & state : states) {
+        if (state.writing && state.write_release) {
+            res += state.prompt.n_tokens();
+        }
+    }
+    return res;
 }
 
 void server_prompt_cache::release_superseded(const server_prompt_cache_state & state) {
     for (auto it = states.begin(); it != states.end();) {
-        if (&*it == &state || it->resident || !it->spilled() ||
+        if (&*it == &state || it->resident || !it->spilled() || it->writing ||
             it->prompt.tokens.size() > state.prompt.tokens.size()) {
             ++it;
             continue;
@@ -643,6 +802,9 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
 }
 
 bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
+    if (state.writing) {
+        wait_write(state); // its file is being written right now: let it land
+    }
     if (state.resident) {
         return true; // already in RAM, resident or mirrored
     }
@@ -744,7 +906,7 @@ size_t server_prompt_cache::n_tokens_resident() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        if (state.resident) {
+        if (state.resident && !state.writing) {
             res += state.prompt.n_tokens();
         }
     }
@@ -756,7 +918,7 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        if (state.resident) {
+        if (state.resident && !state.writing) {
             res = std::max(res, state.prompt.tokens.size());
         }
     }
@@ -806,21 +968,28 @@ void server_prompt_cache::spill_all() {
         return;
     }
 
-    size_t n_spilled = 0;
-    size_t n_bytes   = 0;
-
+    std::vector<uint64_t> uids;
     for (auto & state : states) {
-        if (state.resident && spill(state)) {
-            n_spilled++;
+        if (state.resident && !state.writing && spill(state)) {
+            uids.push_back(state.uid);
+        }
+    }
+
+    // shutdown and idle sleep: the files must be on disk before the process or the model goes
+    wait_writes();
+
+    size_t n_bytes = 0;
+    for (const auto & state : states) {
+        if (state.spilled() && std::find(uids.begin(), uids.end(), state.uid) != uids.end()) {
             n_bytes += state.spill_bytes;
         }
     }
 
     trim_disk();
 
-    if (n_spilled > 0) {
+    if (!uids.empty()) {
         SRV_INF(" - L2: spilled %zu remaining cache entries (%.3f MiB) to %s\n",
-                n_spilled, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+                uids.size(), n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
 }
 
@@ -829,22 +998,30 @@ void server_prompt_cache::mirror_resident() {
         return;
     }
 
-    size_t n_mirrored = 0;
-    size_t n_bytes    = 0;
-
+    std::vector<uint64_t> uids;
     for (auto & state : states) {
-        if (!state.resident || state.spilled()) {
-            continue; // not in RAM, or already on disk
+        if (!state.resident || state.spilled() || state.writing) {
+            continue; // not in RAM, already on disk, or on its way
         }
         if (mirror(state)) {
-            n_mirrored++;
+            uids.push_back(state.uid);
+        }
+    }
+
+    // the mirror pass runs only while the update loop turns, and the loop polls: wait here so a pass
+    // completes before the next one starts
+    wait_writes();
+
+    size_t n_bytes = 0;
+    for (const auto & state : states) {
+        if (state.mirrored() && std::find(uids.begin(), uids.end(), state.uid) != uids.end()) {
             n_bytes += state.spill_bytes;
         }
     }
 
-    if (n_mirrored > 0) {
+    if (!uids.empty()) {
         SRV_INF(" - L2: mirrored %zu resident cache entries (%.3f MiB) to %s\n",
-                n_mirrored, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+                uids.size(), n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
 }
 
@@ -1010,12 +1187,24 @@ void server_prompt_cache::index_disk() {
 // spill files deliberately survive a clean shutdown: they are named after the model and the prompt, so
 // the next server on this disk_dir can find and reuse them. entries dropped during normal operation
 // still unlink their file where they are dropped, see erase()
-server_prompt_cache::~server_prompt_cache() = default;
+server_prompt_cache::~server_prompt_cache() {
+    // let the writes in flight land, then stop the writer
+    if (l2_thread.joinable()) {
+        wait_writes();
+        {
+            std::lock_guard<std::mutex> lk(l2_mtx);
+            l2_stop = true;
+        }
+        l2_cv.notify_all();
+        l2_thread.join();
+    }
+}
 
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
     for (const auto & state : states) {
-        // a disk-only index entry does not hold the state in RAM: a save is still worth it
-        if (!state.resident) {
+        // a disk-only index entry does not hold the state in RAM: a save is still worth it; one being
+        // written holds no buffers either
+        if (!state.resident || state.writing) {
             continue;
         }
 
@@ -1321,11 +1510,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    poll_writes();
+
     if (limit_size > 0) {
         // [l2-spill] move the oldest resident entry to disk rather than destroying
         // it; spilled entries stay in `states` (their token list is the index) but
         // no longer count toward the RAM limit
-        while (!states.empty() && size() > limit_size) {
+        while (!states.empty() && size() > limit_size + pending_release_bytes()) {
             auto it = lru_find_inactive_first(states, active_seconds);
 
             if (it == states.end()) {
@@ -1367,7 +1558,7 @@ void server_prompt_cache::update() {
     // hold, and exists so a misjudged size_per_token cannot let them outgrow it. the disk tier has its own
     // budget in limit_disk, enforced by trim_disk(), so spilled entries are not counted here
     if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens_resident() > limit_tokens_cur) {
+        while (!states.empty() && n_tokens_resident() > limit_tokens_cur + pending_release_tokens()) {
             auto it = lru_find_inactive_first(states, active_seconds);
 
             if (it == states.end()) {
