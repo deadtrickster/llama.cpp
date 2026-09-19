@@ -1200,7 +1200,8 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     if (it_best != states.cend()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-    } else if (tokens_new.size() >= 4096) {
+    } else if (tokens_new.size() >= 4096 && lcp_best < lcp_closest) {
+        // a prompt served from its own seat is not a miss: the seat's prefix is at least as long as any entry's
         if (lcp_closest < 0) {
             SRV_INF("prompt cache: no entry for a %zu-token prompt (%zu entries, none shares a prefix)\n",
                     tokens_new.size(), states.size());
@@ -1208,7 +1209,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             const float f_keep_c = n_closest > 0 ? float(lcp_closest) / n_closest : 0.0f;
             SRV_INF("prompt cache: no entry taken for a %zu-token prompt: closest of %zu entries has %zu tokens, lcp %d (f_keep %.3f, f_sim %.3f)%s\n",
                     tokens_new.size(), states.size(), n_closest, lcp_closest, f_keep_c, float(lcp_closest) / tokens_new.size(),
-                    f_keep_c < 0.25f ? " - below the 0.25 f_keep floor" : (lcp >= lcp_closest ? " - the seat's own prompt is as good" : ""));
+                    f_keep_c < 0.25f ? " - below the 0.25 f_keep floor" : "");
         }
     }
 
