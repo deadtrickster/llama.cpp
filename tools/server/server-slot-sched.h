@@ -3,8 +3,12 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <condition_variable>
+#include <deque>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -95,6 +99,13 @@ struct server_prompt_cache_state {
     // [l2-spill] last time this entry was created or hit, for LRU selection
     int64_t t_last_used = 0;
 
+    // a write to disk in flight on the writer thread: the entry's buffers live in the job until
+    // poll_writes() applies the result on the server thread. after the positionally-initialized fields on
+    // purpose: alloc() builds a state with a positional aggregate initializer
+    uint64_t uid           = 0;
+    bool     writing       = false;
+    bool     write_release = false; // release the RAM copy once the file has landed
+
     // how far this entry has been degraded under memory pressure. eviction used to be binary - the LRU entry
     // was spilled whole, so one conversation lost everything while the next kept full fidelity. each rung
     // drops state that costs performance on a later restore but never correctness:
@@ -176,6 +187,27 @@ struct server_prompt_cache {
     int64_t reap_seconds = 0;
 
     size_t disk_size() const;
+
+    // writes to disk run on one writer thread. spill() hands the entry's buffers to a job, enqueues it and
+    // returns; the server thread applies finished writes in poll_writes(): the path and size, the buffers
+    // (back, for a mirror or a failed write; dropped for a landed spill), the log line. a 17 GB spill took
+    // 4.5 s of the server thread before, and every generation stood still for it
+    struct l2_write_job;
+    std::thread                                 l2_thread;
+    std::mutex                                  l2_mtx;
+    std::condition_variable                     l2_cv;
+    std::deque<std::shared_ptr<l2_write_job>>   l2_queue;
+    std::vector<std::shared_ptr<l2_write_job>>  l2_done;
+    size_t                                      l2_in_flight = 0;
+    bool                                        l2_stop      = false;
+    uint64_t                                    uid_next     = 1;
+    void l2_worker();
+    void l2_enqueue(std::shared_ptr<l2_write_job> job);
+    void poll_writes();                                   // apply finished writes (server thread)
+    void wait_write(server_prompt_cache_state & state);   // block until this entry's write has landed
+    void wait_writes();                                   // block until nothing is in flight
+    size_t pending_release_bytes()  const;                // RAM that in-flight spills will release
+    size_t pending_release_tokens() const;
 
     // whether the RAM tier holds enough of its limit that an idle sleep would reclaim something worth the
     // reload it costs: >= 3/4 of the limit, and only when a limit is set. draining a few-GiB cache against
