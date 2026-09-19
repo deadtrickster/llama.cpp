@@ -132,9 +132,7 @@ struct server_prompt_cache_state {
     // bytes the entry's state buffers MAP (slab capacity): what RSS sees. size() is what the entry uses; the
     // gap is the slab pool's rounding and reuse slack (measured: 146 GB of RSS behind a 55.5 GB size() total)
     size_t mapped() const {
-        if (!resident) {
-            return 0;
-        }
+        // resident or not: a slab an entry still owns is mapped (a released entry used to keep its slab)
         size_t res = data.main.capacity() + data.drft.capacity();
         for (const auto & c : prompt.checkpoints) {
             res += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
