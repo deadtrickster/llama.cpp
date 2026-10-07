@@ -530,6 +530,101 @@ def test_cached_conversation_comes_back_beside_a_running_generation():
     assert "resumed at" in text, "the suspended generation never resumed"
 
 
+def test_cached_conversation_comes_back_beside_yielded_generations():
+    """The restore ladder, rung 1b. Production shape: ONE slot, generations
+    take turns on it by --slot-quantum, and a generation that yields "stays
+    resident, zero copy" - mid-flight, unseated, holding every cell it has.
+    C is a finished conversation in the prompt cache; A and B are two long
+    generations alternating on the slot. C's next turn arrives while both are
+    waiting resident. Its cached state does not fit in what is free, nothing
+    finished is left to evict, nothing is SEATED for rung 3 to suspend, and the
+    pool cannot grow.
+
+    Measured 2026-10-07 on GLM: three conversations of 115k-190k tokens from
+    one client; every turn of the one that had just been pushed to the cache
+    was refused room ("333824 cells, 307999 held, 25825 free, 25825 reachable;
+    it will be prefilled") while the two others sat resident, yielded, and was
+    prefilled from scratch for 11-13 minutes - 152k tokens at 225 t/s - with a
+    3.1 GB restore from RAM a copy away. pool_cells_reclaimable skipped every
+    mid_flight() sequence and pool_suspend_for_room looked only at seated
+    slots, so the ladder never saw the cells the batch ladder's
+    pool_offload_waiting gives up every day.
+
+    So the restore ladder must offload a waiting resident for the state coming
+    back: C is restored (cache_n covers the conversation), the offloaded
+    generation resumes, and A and B both complete in full."""
+    log_path = server_log_path()
+    sp = _mk(log_path, n_ctx=2048, n_predict=4096)
+    sp.n_slots = 1
+    sp.parallel_max = 1       # production pins the seats too: nothing else is ever SEATED when a turn comes back
+    sp.slot_quantum = 32      # short turns: both generations are waiting resident most of the time
+    sp.n_threads = 1          # keep the 260K model slow enough that A and B are still mid-flight when C returns
+    sp.debug = True
+    sp.n_gpu_layer = 0
+    sp.start(timeout_seconds=120)
+    try:
+        _wait_ready(sp)
+        log = LogReader(log_path)
+
+        # four conversations that share no prefix: the cache must not match across them
+        prompt_c = "Charlie. " + _prompt_of(sp, 1200)
+        prompt_d = "Delta. " + _prompt_of(sp, 60)
+        prompt_a = "Alpha. " + _prompt_of(sp, 500)
+        prompt_b = "Bravo. " + _prompt_of(sp, 500)
+
+        n_c = len(_tokens(sp, prompt_c))
+
+        # C: a finished conversation on the one seat ...
+        t_c1 = _complete(sp, prompt_c, id_slot=0)
+        assert t_c1["prompt_n"] >= 1200
+
+        # ... pushed out of its sequence into the prompt cache by a newcomer on the same seat
+        _complete(sp, prompt_d, id_slot=0)
+
+        log.drain()
+        acc = []
+
+        # A and B: two long generations on the single slot, taking turns by quantum
+        n_predict = 400
+        a, b, done = [], [], {}
+        ta = threading.Thread(target=_gen_tokens, args=(sp, prompt_a, 0, n_predict, a, done, "A"))
+        ta.start()
+        assert _wait_log(log, r"n_gen = \d+, n_remaining", 60, acc), "A never started generating"
+        tb = threading.Thread(target=_gen_tokens, args=(sp, prompt_b, 0, n_predict, b, done, "B"))
+        tb.start()
+        assert _wait_log(log, r"yielded the slot after \d+ tokens", 60, acc), (
+            "A never yielded the slot to B: no generation is waiting resident")
+
+        # C's next turn: 1200 cached tokens that do not fit beside two resident generations and D
+        t_c2 = _complete(sp, prompt_c + " And then the knight", id_slot=0)
+        ta.join(timeout=300)
+        tb.join(timeout=300)
+        acc.append(log.drain())
+        text = "".join(acc)
+    finally:
+        sp.stop()
+
+    for name, out in (("A", a), ("B", b)):
+        assert out and not isinstance(out[0], Exception), f"{name}: {out!r}"
+
+    # PRECONDITIONS: C's cached state was found, did not fit the free cells, and both generations were
+    # waiting resident at the time (else nothing below is exercised)
+    assert "found better prompt" in text, "precondition: C's cached state was not found"
+    assert "a cached conversation coming back" in text, "precondition: the cached state fit without the ladder"
+    assert "stays resident, zero copy" in text, "precondition: no generation ever yielded resident"
+
+    assert t_c2["cache_n"] >= n_c - 1, (
+        f"C was prefilled from scratch instead of restored: prompt_n={t_c2['prompt_n']}, cache_n={t_c2['cache_n']}")
+    assert "__TEST_TAG_POOL_OFFLOAD_WAITING_FOR_ROOM__" in text, (
+        "the restore was refused instead of offloading a waiting resident generation for it")
+    assert "it will be prefilled" not in text, "the restore ladder gave up on a state it could have made room for"
+
+    for name, out in (("A", a), ("B", b)):
+        assert out[0].status_code == 200, f"{name} failed: {out[0].body}"
+        assert out[0].body["timings"]["predicted_n"] == n_predict, f"{name} was cut short: {out[0].body['timings']}"
+    assert "resumed at" in text, "the offloaded generation never resumed"
+
+
 def test_pool_exhaustion_parks_a_prefill_when_no_generation_can_yield():
     """Rung 2b. A generates on slot 0 (the test hook keeps rung 2 from
     suspending it, as a prefill-shaped slot cannot be); B arrives with a
