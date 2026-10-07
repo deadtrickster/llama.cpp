@@ -3658,7 +3658,18 @@ private:
     size_t pool_cells_reclaimable(const server_slot & keep) const {
         size_t n = pool_cells_free() + (keep.bound() ? (size_t) keep.prompt.n_tokens() : 0);
         for (const auto & s : seqs) {
-            if (s.seq_id < 0 || s.offloaded() || s.mid_flight() || s.slot == &keep) {
+            if (s.seq_id < 0 || s.offloaded() || s.slot == &keep) {
+                continue;
+            }
+            // [pool-restore] a generation that yielded its seat and waits resident holds cells it gives up
+            // with one copy (rung 1b, pool_offload_waiting). Measured 2026-10-07 on GLM: two of them held
+            // 308k of 334k cells, this count said 25k reachable, and a 152k-token restore was refused and
+            // prefilled for 11 minutes
+            if (s.mid_flight() && !s.seated()) {
+                n += seq_prompt(s).tokens.size();
+                continue;
+            }
+            if (s.mid_flight()) {
                 continue;
             }
             if (seq_running(s)) {
@@ -3915,6 +3926,18 @@ private:
                 if (n_more == 0) {
                     return true;
                 }
+            }
+        }
+
+        // rung 1b: a generation that yielded its seat and waits resident gives its cells up with a copy, as it
+        // does for the batch ladder (pool_make_room). Under --parallel-max 1 nothing is seated when a turn
+        // comes back, so without this rung the ladder fell straight to "it will be prefilled" (2026-10-07)
+        while (n_more > 0 && pool_offload_waiting()) {
+            SRV_WRN("[pool] %s: offloaded a waiting resident generation for it (%zu more cells were needed)\n", why, n_more);
+            SRV_DBG("%s", "__TEST_TAG_POOL_OFFLOAD_WAITING_FOR_ROOM__\n");
+            n_more = need_more();
+            if (n_more == 0) {
+                return true;
             }
         }
 
