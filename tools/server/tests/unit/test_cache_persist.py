@@ -1,4 +1,5 @@
 import glob
+import re
 import os
 import time
 
@@ -188,3 +189,111 @@ def test_restored_conversation_survives_a_crash(tmp_path):
 
     assert t_a3["cache_n"] == n_prompt_a - 1, \
         f"A was prefilled from scratch after the crash: prompt_n={t_a3['prompt_n']}, cache_n={t_a3['cache_n']}"
+
+
+# [draft-state] The cache ladder's rung 3 drops an entry's draft state (test_cache_ladder.py). When such an
+# entry comes back into a seat whose draft KV still holds the previous conversation, the target is restored
+# to the entry's N tokens, the draft KV stays at the old conversation's positions, and every speculative
+# batch on that sequence fails llama_batch_allocr's position check.
+#
+# Measured 2026-10-08 01:36+37 on GLM, the first hour of the rebased build: sequence 0 was re-seated
+# resident at 3489 tokens, the prompt cache then unspilled a longer level-3 entry (3511 tokens, draft
+# state dropped the day before) over it, and the request ran with "the tokens of sequence 0 in the input
+# batch have inconsistent sequence positions", "llama_decode: failed to decode, ret = -1" and "failed to
+# process speculative batch - continuing without speculation" on every step. The draft is a copy of the
+# target's context, so a load that brings none must drop the stale one - as the speculative layer already
+# does for a skipped media span.
+
+MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
+
+
+def make_spec_server(cache_dir: str, log_path: str, cache_ram_mib: int) -> ServerProcess:
+    server = ServerPreset.stories15m_moe()
+    server.n_slots = 1
+    server.n_ctx = 256            # stories15M trains at 256; the server refuses more
+    server.n_predict = 8
+    server.temperature = 0.0
+    server.cache_ram = cache_ram_mib
+    server.slot_save_path = cache_dir
+    server.cache_disk = 1024
+    server.fa = "off"
+    server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
+    server.spec_type = "draft-simple"
+    server.spec_draft_n_min = 4
+    server.spec_draft_n_max = 8
+    server.log_path = log_path
+    return server
+
+
+def _distinct_prompt(i: int, n_words: int = 30) -> str:
+    # no conversation is a prefix of another, or saving one erases the others
+    return f"Conversation {i} about topic {i}. " + " ".join(f"w{i}x{j}" for j in range(n_words))
+
+
+def _tok(server: ServerProcess, text: str, add_special: bool) -> list:
+    r = server.make_request("POST", "/tokenize", data={"content": text, "add_special": add_special})
+    assert r.status_code == 200, r.body
+    return r.body["tokens"]
+
+
+def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
+    cache_dir = str(tmp_path)
+    log_path = server_log_path()
+    # a RAM tier that holds a conversation or two at full fidelity and not six (an entry here is ~1 MiB of
+    # target KV plus about as much draft KV): the first one walks the ladder to rung 3 (draft state
+    # dropped) and on to disk before its next turn
+    server = make_spec_server(cache_dir, log_path, cache_ram_mib=6)
+    server.start(timeout_seconds=120)
+    try:
+        # prompts as token arrays: the generated tail must be appended as the ids the server produced, a
+        # re-tokenized string of it is a different sequence
+        first = _tok(server, _distinct_prompt(0), add_special=True)
+
+        # turn 1: the conversation, prompt plus 8 generated tokens; it is pushed out by five others and
+        # walks the ladder to rung 3 and to disk
+        r1 = server.make_request("POST", "/completion", data={
+            "prompt": first, "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True,
+            "return_tokens": True})
+        assert r1.status_code == 200, r1.body
+        tail_1 = r1.body["tokens"]
+        assert len(tail_1) == 8, r1.body
+        n_entry = len(first) + len(tail_1)
+        for i in range(1, 6):
+            complete(server, _distinct_prompt(i))
+
+        # turn 2: the same conversation, SHORTER than the entry on disk, prefilled fresh (cache_prompt off,
+        # so the longer entry is not consumed into the seat). The seat now holds a prefix of the entry and
+        # the draft KV tracks the seat (production: a client re-sent a 3489-token transcript of a
+        # conversation whose disk entry, written the day before, held 3511)
+        r2 = server.make_request("POST", "/completion", data={
+            "prompt": first, "id_slot": 0, "n_predict": 1, "temperature": 0.0, "cache_prompt": False})
+        assert r2.status_code == 200, r2.body
+        n_seat = len(first) + 1
+
+        # turn 3: the conversation exactly as the disk entry has it, and beyond. The longer entry matches
+        # better than the seated prefix and is loaded over it: the target is at n_entry, the draft KV still
+        # at the seat's length
+        r3 = server.make_request("POST", "/completion", data={
+            "prompt": first + tail_1 + _tok(server, " And one more thing.", add_special=False),
+            "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True})
+        assert r3.status_code == 200, r3.body
+        timings = r3.body["timings"]
+    finally:
+        server.stop()
+
+    with open(log_path, errors="replace") as f:
+        text = f.read()
+
+    # PRECONDITIONS: the entry lost its draft state on the ladder, and turn 3 loaded it over the shorter seat
+    # (else the draft KV was never a stale prefix under a longer loaded target)
+    assert re.search(r"degraded entry \(\d+ tokens\) level 2 -> 3", text), (
+        "precondition: no entry reached rung 3, nothing was loaded without draft state")
+    assert n_seat < n_entry, f"precondition: the seat ({n_seat}) was not shorter than the entry ({n_entry})"
+    assert timings["cache_n"] >= n_entry - 1, (
+        f"precondition: turn 3 did not load the longer entry over the seat: cache_n={timings['cache_n']}, entry={n_entry}, seat={n_seat}")
+
+    assert "inconsistent sequence positions" not in text, (
+        "the draft KV kept the seat's shorter positions under the longer loaded target")
+    assert "failed to decode, ret = -1" not in text, "a speculative batch failed on the loaded sequence"
+    assert "continuing without speculation" not in text, "speculation was switched off on the loaded sequence"
+    assert timings.get("draft_n", 0) > 0, f"no tokens were drafted after the load: {timings}"
