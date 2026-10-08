@@ -2079,6 +2079,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 it_best->data.drft = common_state_buf();
             }
 
+            // the entry brings no draft state (the ladder's rung 3 dropped it) while the seat's draft KV may
+            // still hold the previous conversation, or a SHORTER snapshot of this one which nothing cuts:
+            // under the restored target those cells sit at the wrong positions and every speculative batch
+            // fails llama_batch_allocr's check (measured: target restored to 3511 tokens, draft at 3488,
+            // "inconsistent sequence positions" on every step). drop them: an empty draft sequence skips the
+            // check and tracks the target again from the next batch - what the speculative layer does for a
+            // skipped media span. only acceptance suffers, until the draft has re-seen enough context
+            if (data.empty() && ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                SRV_INF(" - the entry carries no draft state: dropped the seat's draft KV for sequence %d\n", id_slot);
+            }
+
             if (ctx_dft) {
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
