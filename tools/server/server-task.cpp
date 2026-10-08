@@ -3218,11 +3218,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         {
             auto & data = it_best->data.drft;
 
+            const bool has_drft = !data.empty();
+
             // an entry written by a server that ran a draft context carries the draft's KV; a server
             // without one (a different --spec-type, or none) restores the target and drops the draft
             // state - the draft is an optimisation and its cache a copy of the target's, never the
             // conversation. the disk tier outlives the configuration that wrote it, so this happens
-            if (!data.empty() && !ctx_dft) {
+            if (has_drft && !ctx_dft) {
                 SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", data.size());
 
                 data.clear();
@@ -3240,6 +3242,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                 data.clear();
                 data.shrink_to_fit();
+            }
+
+            // [draft-state] the entry brings no draft state (the ladder's rung 3 dropped it) while the
+            // seat's draft KV may still hold the previous conversation - or a SHORTER snapshot of this one,
+            // which begin() has no reason to cut. Under the restored target those cells sit at the wrong
+            // positions and every speculative batch fails llama_batch_allocr's check (measured 2026-10-08
+            // on GLM: target restored to 3511 tokens, draft at 3488, "inconsistent sequence positions" on
+            // every step, speculation off for the request). Drop them: an empty draft sequence skips the
+            // check and tracks the target again from the next batch - what the speculative layer does for
+            // a skipped media span. Only acceptance suffers, until the draft has re-seen enough context
+            if (!has_drft && ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                SRV_INF(" - the entry carries no draft state: dropped the seat's draft KV for sequence %d\n", id_slot);
             }
         }
 
