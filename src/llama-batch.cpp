@@ -34,7 +34,7 @@ bool llama_batch_allocr::init(
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
     this->n_embd_state = batch_inp.n_embd_state;
-    this->n_seq_max    = batch_inp.n_seq_max;
+    this->n_seq_max    = batch_inp.seq_max();
 
     const int32_t n_tok = (int32_t) batch_inp.tokens.size();
 
@@ -1234,8 +1234,13 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_seq_max(llama_n_seq_max(ctx)),
         mem(llama_get_memory(ctx)),
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
-        n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
+        n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()),
+        ctx(ctx) {
     clear();
+}
+
+llama_seq_id llama_batch_ext::seq_max() const {
+    return ctx ? (llama_seq_id) llama_n_seq_max(ctx) : n_seq_max;
 }
 
 llama_batch_ext::llama_batch_ext(
@@ -1268,7 +1273,7 @@ int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
     if (tokens.size() >= n_tokens_max) {
         return -1; // size limit reached
     }
-    if (seq_id < 0 || seq_id >= n_seq_max) {
+    if (seq_id < 0 || seq_id >= seq_max()) {
         return -3; // invalid sequence id
     }
 
@@ -1285,7 +1290,7 @@ bool llama_batch_ext::add_seq(int32_t idx, llama_seq_id seq_id) {
     if (idx < 0 || idx >= (int32_t) tokens.size()) {
         return false;
     }
-    if (seq_id < 0 || seq_id >= n_seq_max) {
+    if (seq_id < 0 || seq_id >= seq_max()) {
         return false;
     }
 
@@ -1558,8 +1563,8 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
     static const int32_t      default_n_seq_id  = 1;
 
     // auto-generates positions locally when batch_inp.pos is null, continuing from memory
-    std::vector<llama_pos> pos_next(batch_ext->n_seq_max);
-    for (llama_seq_id s = 0; s < (llama_seq_id) batch_ext->n_seq_max; ++s) {
+    std::vector<llama_pos> pos_next(batch_ext->seq_max());
+    for (llama_seq_id s = 0; s < batch_ext->seq_max(); ++s) {
         pos_next[s] = llama_memory_seq_pos_max(batch_ext->mem, s) + 1; // assume next pos
     }
 
