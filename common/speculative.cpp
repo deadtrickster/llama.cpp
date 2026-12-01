@@ -313,9 +313,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
     }
 
-<<<<<<< HEAD
-    bool process(const common_batch & batch_in) override {
-=======
+    // [seq-max] resize the per-seq state; the default refuses growth, and the seat count grows with residency
     bool set_n_seq(uint32_t n_seq_new) override {
         auto * ctx_dft = this->params.ctx_dft;
 
@@ -340,12 +338,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         return true;
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
-    }
-
-    bool process(const llama_batch & batch) override {
->>>>>>> aa0b04e48 (server : sequence registry and zero-copy seat move (T2.3, T2.4), ceiling grown on demand)
+    bool process(const common_batch & batch_in) override {
         auto * ctx_dft = params.ctx_dft;
 
         // copy the entries to a batch owned by the draft context, only the last token is output
