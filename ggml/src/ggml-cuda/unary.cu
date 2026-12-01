@@ -224,7 +224,6 @@ static void unary_cuda_strided(
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params,
         x, dst, k, ne00, ne01, ne02, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
 }
-}
 
 template <float (*op)(float)>
 void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

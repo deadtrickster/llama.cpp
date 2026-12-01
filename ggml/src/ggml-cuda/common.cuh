@@ -1439,6 +1439,12 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// identifies a captured graph within a backend context: the first and last node pointers and the node
+// count. the first node alone is not enough: when a CPU split precedes the CUDA split, nodes[0] is a
+// scheduler-owned input copy whose address is the same for every graph shape the context runs (measured on
+// an MTP draft context alternating a 3-token catch-up and a 1-token draft: a re-capture on every switch)
+using ggml_cuda_graph_key = uint64_t;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1455,10 +1461,6 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
 
 // identifies a captured graph within a backend context: the first and last node pointers and the node
-// count. the first node alone is not enough: when a CPU split precedes the CUDA split, nodes[0] is a
-// scheduler-owned input copy whose address is the same for every graph shape the context runs (measured on
-// an MTP draft context alternating a 3-token catch-up and a 1-token draft: a re-capture on every switch)
-using ggml_cuda_graph_key = uint64_t;
 
 #ifdef USE_CUDA_GRAPH
     // Map from graph key to cuda_graph - allows multiple graphs per context when the computation is
@@ -1564,7 +1566,7 @@ using ggml_cuda_graph_key = uint64_t;
 
     ggml_cuda_pool & q8_1_pool() {
         if (q8_1_pools[curr_stream_no] == nullptr) {
-            q8_1_pools[curr_stream_no] = new_pool_for_device(device, curr_stream_no);
+            q8_1_pools[curr_stream_no] = new_pool_for_device(*this, device, curr_stream_no);
         }
         return *q8_1_pools[curr_stream_no];
     }

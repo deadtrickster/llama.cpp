@@ -549,7 +549,7 @@ ggml_tensor * llama_model_glm5next::graph::build_layer_ffn(
 }
 
 llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llama_model_deepseek4::graph(params) {
+    llama_model_deepseek4::graph(params, llama_model_deepseek4::graph::no_build{}) {
     ggml_tensor * cur;
 
     ggml_tensor * inp         = build_inp_embd(model.tok_embd);

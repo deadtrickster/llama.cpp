@@ -61,14 +61,17 @@ static llama_context * make_ctx(llama_model * model, uint32_t n_ctx) {
 
 // decode toks on seq from pos0, in batches of N_BATCH; logits for the last token only
 static int32_t decode_tokens(llama_context * ctx, const std::vector<llama_token> & toks, llama_seq_id seq, llama_pos pos0) {
+    // the batch builder aborts on a sequence id past the ceiling; the caller wants a refusal it can check
+    if (seq < 0 || seq >= (llama_seq_id) llama_n_seq_max(ctx)) {
+        return -1;
+    }
     for (size_t i0 = 0; i0 < toks.size(); i0 += N_BATCH) {
         const size_t n = std::min<size_t>(N_BATCH, toks.size() - i0);
-        llama_batch batch = llama_batch_init((int32_t) n, 0, 1);
+        common_batch batch(ctx);
         for (size_t i = 0; i < n; ++i) {
-            common_batch_add(batch, toks[i0 + i], pos0 + (llama_pos) (i0 + i), { seq }, i0 + i + 1 == toks.size());
+            batch.add(toks[i0 + i], pos0 + (llama_pos) (i0 + i), seq, i0 + i + 1 == toks.size());
         }
-        const int32_t ret = llama_decode(ctx, batch);
-        llama_batch_free(batch);
+        const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             return ret;
         }
@@ -92,12 +95,11 @@ static int generate(llama_context * ctx, std::vector<llama_seq_id> seqs, std::ve
                     std::vector<std::vector<llama_token>> & out) {
     out.assign(seqs.size(), {});
     for (int step = 0; step < n; ++step) {
-        llama_batch batch = llama_batch_init((int32_t) seqs.size(), 0, 1);
+        common_batch batch(ctx);
         for (size_t s = 0; s < seqs.size(); ++s) {
-            common_batch_add(batch, last[s], pos[s], { seqs[s] }, true);
+            batch.add(last[s], pos[s], seqs[s], true);
         }
-        const int32_t ret = llama_decode(ctx, batch);
-        llama_batch_free(batch);
+        const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             fprintf(stderr, "decode failed at step %d: %d\n", step, ret);
             return ret;

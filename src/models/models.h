@@ -1633,7 +1633,7 @@ struct llama_model_glm5next : public llama_model_base {
         graph(const llama_model & model, const llm_graph_params & params);
 
         // builds nothing: lets graph_mtp reuse the block helpers below without the trunk
-        graph(const llm_graph_params & params) : llama_model_deepseek4::graph(params) {}
+        graph(const llm_graph_params & params) : llama_model_deepseek4::graph(params, llama_model_deepseek4::graph::no_build{}) {}
 
         // not const: the delta-net helpers append to the graph through the base
         ggml_tensor * build_layer_attn(

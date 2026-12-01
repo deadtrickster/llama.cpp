@@ -1542,11 +1542,19 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         }
 
         for (auto & [buft, ctx] : ctx_map) {
-            ggml_backend_buffer_ptr buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "kv cache");
+            // a refused allocation throws in llama_memory_bufs; a resize reports it as a clean false
+            ggml_backend_buffer_ptr buf;
+            try {
+                buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "kv cache");
+            } catch (const std::exception &) {
+                // already logged by llama_memory_bufs, at a level that knows a probe is expected
+            }
             if (!buf) {
                 out.clear();
                 return false;
             }
+            // the fork cleared its buffers: an unstaged cell with stale bytes in it is a NaN waiting for a mask
+            ggml_backend_buffer_clear(buf.get(), 0);
             out.emplace_back(std::move(ctx), std::move(buf));
         }
 
