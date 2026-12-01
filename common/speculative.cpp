@@ -593,20 +593,6 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
-        // repair a sequence whose KV was left short by a skipped embedding batch. this batch's
-        // positions start past the hole, which llama_batch_allocr either rejects outright or
-        // silently accepts as a forward jump, leaving the hole in place. removing the sequence
-        // drives seq_pos_max to -1 so the check is skipped and ctx_dft tracks ctx_tgt again from
-        // here on. acceptance suffers until the draft has re-seen enough context; correctness
-        // does not, since the target verifies every drafted token
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (!desync[seq_id] || i_batch_beg[seq_id] < 0) {
-                continue;
-            }
-
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-            desync[seq_id] = false;
-        }
         GGML_ASSERT(ctx_tgt && ctx_dft && "EAGLE3 requires ctx_tgt and ctx_dft to be set");
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
@@ -722,7 +708,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         // consume it, leaving ctx_dft's KV short by the span. record that so the next text batch can
         // repair it, and drop the deferred boundary: its pair belongs to the last pre-media position
         if (!batch_in.has_token() || batch_in.has_embd()) {
-            for (int k = 0; k < batch_in.n_tokens; ++k) {
+            for (int k = 0; k < batch_in.size(); ++k) {
                 const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
                 if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
                     continue;
@@ -756,6 +742,21 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
+
+        // repair a sequence whose KV was left short by a skipped embedding batch. this batch's
+        // positions start past the hole, which llama_batch_allocr either rejects outright or
+        // silently accepts as a forward jump, leaving the hole in place. removing the sequence
+        // drives seq_pos_max to -1 so the check is skipped and ctx_dft tracks ctx_tgt again from
+        // here on. acceptance suffers until the draft has re-seen enough context; correctness
+        // does not, since the target verifies every drafted token
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (!desync[seq_id] || i_batch_beg[seq_id] < 0) {
+                continue;
+            }
+
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            desync[seq_id] = false;
+        }
 
         // Interleave each extract_layer's hidden state into a contiguous buffer of
         // shape [n_tokens, target_layer_ids_n * n_embd_tgt]. Then run EAGLE3 encoder
@@ -2201,7 +2202,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         pending_h.resize(n_seq_new, std::vector<float>(n_embd, 0.0f));
-        desync.resize(n_seq_new, false);
 
         i_last.resize(n_seq_new, -1);
         i_batch_beg.resize(n_seq_new, -1);
@@ -2398,14 +2398,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            if (!is_mem_shared && desync[seq_id]) {
-                // the prompt ended with a media span that process() skipped, so ctx_dft's
-                // KV still stops before it while dp.n_past is past it. Decoding here would
-                // just fail the position check; sit this round out and let the next
-                // process() repair the sequence.
-                continue;
-            }
-
             n_drafting++;
             drafting[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
@@ -2578,7 +2570,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    bool get_state(llama_seq_id seq_id, common_state_buf & data) const override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
@@ -2589,7 +2581,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+    void set_state(llama_seq_id seq_id, const common_state_buf & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }

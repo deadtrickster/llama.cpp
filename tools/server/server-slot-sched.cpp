@@ -162,6 +162,21 @@ struct l2_header_reader {
     }
 };
 
+// one write to disk: the header bytes built on the server thread, and the entry's buffers
+struct server_prompt_cache::l2_write_job {
+    uint64_t    uid = 0;
+    std::string path;
+    std::string header;           // magic, version, identifying header
+    common_state_buf main;
+    common_state_buf drft;
+    size_t      bytes = 0;
+    bool        release_ram = false;
+    int         n_tokens = 0;
+    int64_t     t_start = 0;
+    int         status = 0;       // 0 in flight, 1 written, -1 failed
+    std::string err;
+};
+
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
 // checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
 struct l2_spill_index_entry {
@@ -608,20 +623,6 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
     return true;
 }
 
-// one write to disk: the header bytes built on the server thread, and the entry's buffers
-struct server_prompt_cache::l2_write_job {
-    uint64_t    uid = 0;
-    std::string path;
-    std::string header;           // magic, version, identifying header
-    common_state_buf main;
-    common_state_buf drft;
-    size_t      bytes = 0;
-    bool        release_ram = false;
-    int         n_tokens = 0;
-    int64_t     t_start = 0;
-    int         status = 0;       // 0 in flight, 1 written, -1 failed
-    std::string err;
-};
 
 void server_prompt_cache::l2_worker() {
     for (;;) {
@@ -1038,7 +1039,8 @@ void server_prompt_cache::index_disk() {
         int64_t              mtime;
         int                  n_tokens   = 0; // parsed from the filename
         bool                 superseded = false;
-        l2_spill_index_entry idx;
+        // shared: server_tokens is move-only, and the sort below wants the candidate copy-assignable
+        std::shared_ptr<l2_spill_index_entry> idx = std::make_shared<l2_spill_index_entry>();
     };
 
     std::vector<candidate> found;
@@ -1097,13 +1099,13 @@ void server_prompt_cache::index_disk() {
     size_t n_superseded = 0;
     for (auto & c : found) {
         std::ifstream f(c.path, std::ios::binary);
-        if (!f || !l2_read_header(f, c.path, has_mtmd, &c.idx) || c.idx.tokens.size() == 0) {
+        if (!f || !l2_read_header(f, c.path, has_mtmd, c.idx.get()) || c.idx->tokens.size() == 0) {
             c.n_tokens = -1; // unreadable or empty: left where it is, not judged, not indexed
             continue;
         }
         f.close();
 
-        const auto toks = c.idx.tokens.get_text_tokens(); // not get_tokens(): that asserts !has_mtmd, and media placeholders are not what a prefix match is about
+        const auto toks = c.idx->tokens.get_text_tokens(); // not get_tokens(): that asserts !has_mtmd, and media placeholders are not what a prefix match is about
         for (const auto & root : roots) {
             if (root.size() > toks.size() && std::equal(toks.begin(), toks.end(), root.begin())) {
                 c.superseded = true;
@@ -1143,7 +1145,10 @@ void server_prompt_cache::index_disk() {
             continue;
         }
         budget += c.bytes;
-        found[n_kept++] = c;
+        if (n_kept != &c - found.data()) {
+            found[n_kept] = std::move(c);
+        }
+        n_kept++;
     }
     found.resize(n_kept);
 
@@ -1162,8 +1167,8 @@ void server_prompt_cache::index_disk() {
         // checkpoints are not spilled (they are shared with the slot and immutable), so the entry
         // comes back with its final state only; the header keeps their metadata for a reader
         server_prompt_cache_state state;
-        state.prompt.tokens     = std::move(c.idx.tokens);
-        state.prompt.deep_reuse = c.idx.deep_reuse;
+        state.prompt.tokens     = std::move(c.idx->tokens);
+        state.prompt.deep_reuse = c.idx->deep_reuse;
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
         state.resident          = false; // on disk, not in RAM
@@ -1310,14 +1315,14 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     states.push_back({
         /*.prompt =*/ {
-            /*.tokens          =*/ prompt.tokens.clone(),
-            /*.checkpoints     =*/ prompt.checkpoints,
+            /*.tokens              =*/ prompt.tokens.clone(),
+            /*.checkpoints         =*/ prompt.checkpoints,
+            /*.lora                =*/ prompt.lora,
             /*.pinned_n_tokens     =*/ prompt.pinned_n_tokens,
             /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
-            /*.lora            =*/ prompt.lora,
-            /*.deep_reuse      =*/ prompt.deep_reuse,
+            /*.deep_reuse          =*/ prompt.deep_reuse,
         },
-        /*.data   =*/ {
+        /*.data        =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
@@ -1325,6 +1330,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.spill_bytes =*/ 0,
         /*.resident    =*/ true,
         /*.t_last_used =*/ ggml_time_us(),
+        /*.uid         =*/ 0,
+        /*.writing     =*/ false,
+        /*.write_release =*/ false,
     });
 
     return &states.back();
@@ -1389,7 +1397,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     if (it_best != states.cend()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-    } else if (tokens_new.size() >= 4096 && lcp_best < lcp_closest) {
+    } else if (tokens_new.size() >= 4096 && lcp < lcp_closest) {
         // a prompt served from its own seat is not a miss: the seat's prefix is at least as long as any entry's
         if (lcp_closest < 0) {
             SRV_INF("prompt cache: no entry for a %zu-token prompt (%zu entries, none shares a prefix)\n",

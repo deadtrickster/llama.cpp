@@ -337,13 +337,12 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
         }
 
         for (auto & [buft, ctx] : ctx_map) {
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+            ggml_backend_buffer_ptr buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "rs cache");
             if (!buf) {
                 out.clear(); // frees what this attempt already got
                 return false;
             }
-            ggml_backend_buffer_clear(buf, 0);
-            out.emplace_back(std::move(ctx), buf);
+            out.emplace_back(std::move(ctx), std::move(buf));
         }
 
         return true;
@@ -416,7 +415,7 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
     if (!built) {
         LLAMA_LOG_INFO("%s: no room for the old and the new state buffers at once (%u -> %u cells), freeing the old ones first\n", __func__, size, n_new);
 
-        ctxs_bufs.clear();
+        ctxs_bufs.bufs.clear();
         std::fill(r_l.begin(), r_l.end(), nullptr);
         std::fill(s_l.begin(), s_l.end(), nullptr);
         std::fill(p_l.begin(), p_l.end(), nullptr);
@@ -476,7 +475,7 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
     }
 
     // 5. install
-    ctxs_bufs = std::move(new_ctxs_bufs);
+    ctxs_bufs.bufs = std::move(new_ctxs_bufs);
     r_l = std::move(new_r);
     s_l = std::move(new_s);
     p_l = std::move(new_p);
