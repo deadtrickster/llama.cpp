@@ -69,9 +69,9 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            lora,
             pinned_n_tokens,
             turn_start_n_tokens,
-            lora,
             deep_reuse,
             n_system,
             last_user_pos,
@@ -133,7 +133,7 @@ struct server_prompt_cache_state {
 
     static constexpr int DEGRADE_MAX = 3;
 
-    bool can_degrade() const { return resident && degrade_level < DEGRADE_MAX; }
+    bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX; }
 
     bool spilled()  const { return !spill_path.empty(); }
     bool mirrored() const { return spilled() && resident; }
