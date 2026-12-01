@@ -2209,6 +2209,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.resize(n_seq_new);
         verify_h_rows.resize(n_seq_new, 0);
+        verify_row0.resize(n_seq_new, -1);
 
         n_seq = n_seq_new;
         return true;
