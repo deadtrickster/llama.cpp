@@ -1110,6 +1110,11 @@ bool llama_context::set_n_seq_max(uint32_t n_seq_max_new) {
         return false;
     }
 
+    // the MTP draft reads one h row per sequence at n_batch + seq_id; the rows are rewritten each round
+    if (h_nextn_dev && h_nextn_dev->ne[1] < (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
+        h_nextn_dev_alloc();
+    }
+
     LLAMA_LOG_INFO("%s: n_seq_max %u -> %u\n", __func__, n_seq_max_cur, n_seq_max_new);
 
     return true;
