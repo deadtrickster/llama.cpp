@@ -4501,13 +4501,11 @@ llm_graph_input_kpool * llm_graph_context::build_inp_kpool(
         ggml_set_input(inp->pool_bias);
         ggml_set_name(inp->pool_bias, "kpool_pool_bias");
 
-        // the fused indexer wants f16; built once, shared by every indexer layer
-        if (cparams.fused_lid) {
-            inp->pool_bias_f16 = ggml_cast(ctx0,
-                    ggml_reshape_4d(ctx0, inp->pool_bias, n_pools, n_tps, 1, n_stream),
-                    GGML_TYPE_F16);
-            ggml_set_name(inp->pool_bias_f16, "kpool_pool_bias_f16");
-        }
+        // the lightning indexer wants f16; built once, shared by every indexer layer
+        inp->pool_bias_f16 = ggml_cast(ctx0,
+                ggml_reshape_4d(ctx0, inp->pool_bias, n_pools, n_tps, 1, n_stream),
+                GGML_TYPE_F16);
+        ggml_set_name(inp->pool_bias_f16, "kpool_pool_bias_f16");
 
         // lossless in f16 (only 0.0f and -INFINITY), and f16 + f32 -> f16 adds the KQ mask uncast
         inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F16, n_kv, n_tps, 1, n_stream);
@@ -4547,7 +4545,7 @@ ggml_tensor * llm_graph_context::build_attn_sparse(
         llm_graph_input_attn_k * inp,
         ggml_tensor * wo,
         ggml_tensor * wo_b,
-        ggml_tensor * wo_s,
+        ggml_tensor * /*wo_s*/,
         ggml_tensor * q_cur,
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
@@ -4571,7 +4569,7 @@ ggml_tensor * llm_graph_context::build_attn_sparse(
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
     }
 
-    const auto & kq_mask = inp->get_kq_mask();
+    ggml_tensor * kq_mask = inp->self_attn_mask.raw;
 
     GGML_ASSERT(sel_mask->type == GGML_TYPE_F16 || sel_mask->type == GGML_TYPE_F32);
     GGML_ASSERT(sel_mask->type == cand_mask->type);
@@ -4613,11 +4611,11 @@ ggml_tensor * llm_graph_context::build_attn_sparse(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, mask_top_k, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     if (wo) {
-        cur = build_lora_mm(wo, cur, wo_s);
+        cur = build_lora_mm(wo, cur);
     }
 
     if (wo_b) {

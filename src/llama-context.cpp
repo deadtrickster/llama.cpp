@@ -307,13 +307,6 @@ llama_context::llama_context(
     }
 
     {
-        // escape hatch: the fused kernel sums the heads in a different order than the
-        // unfused graph, so a near-tied indexer top-k can come out different
-        const char * LLAMA_FUSED_LID_DISABLE = getenv("LLAMA_FUSED_LID_DISABLE");
-        if (LLAMA_FUSED_LID_DISABLE && atoi(LLAMA_FUSED_LID_DISABLE) != 0) {
-            cparams.fused_lid = false;
-            cparams.auto_flid = false;
-        }
     }
 
     cparams.fused_dsv4_hc_pre  = true;
@@ -1139,7 +1132,7 @@ bool llama_context::compute_size_at(uint32_t n_seqs, std::vector<size_t> & sizes
     struct limit_reset { llama_memory_i * m; ~limit_reset() { m->set_n_kv_limit(0); } } limit_reset_guard { memory.get() };
 
     const uint32_t n_tokens  = std::min(cparams.n_ctx, cparams.n_ubatch);
-    const size_t   max_nodes = this->graph_max_nodes(n_tokens);
+    const size_t   max_nodes = this->graph_max_nodes();
 
     ggml_backend_sched_ptr sched_tmp(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     if (!sched_tmp) {
@@ -1197,7 +1190,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::seq_max_cost(uint32_
 
     res = memory->seq_max_cost(n_seq_max_new);
 
-    if (n_seq_max_cur >= 2 && !model.hparams.no_alloc) {
+    if (n_seq_max_cur >= 2 && !model.no_alloc()) {
         if (!backend_buf_seq_cost_valid) {
             std::vector<size_t> sizes;
             if (compute_size_at(n_seq_max_cur - 1, sizes)) {
@@ -1330,7 +1323,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::n_ctx_cost(uint32_t 
 
     res = memory->n_ctx_cost(n_ctx_new);
 
-    if (!model.hparams.no_alloc) {
+    if (!model.no_alloc()) {
         if (!backend_buf_ctx_cost_valid) {
             const uint32_t n_kv_half = std::max(256u, GGML_PAD(n_ctx_cur / 2, 256));
             std::vector<size_t> sizes;
