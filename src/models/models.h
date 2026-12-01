@@ -1620,6 +1620,10 @@ struct llama_model_glm5next : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // each KDA layer costs 182 nodes + ~16/token, so 34 of them need 6.2k + 31.9*n_tokens before DSA or
+    // the MoE: the n_tokens*40 budget upstream's per-tensor sizing assumes is exhausted early
+    uint32_t graph_nodes_per_tensor() const override { return 64; }
+
     // glm5next's mHC is DeepSeek-V4's hyper-connection block (same wide residual,
     // 24-row mixer split, activations, Sinkhorn); only the final collapse differs
     // (unweighted mean, not a learned gated head), so derive rather than restate

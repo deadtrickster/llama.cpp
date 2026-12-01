@@ -638,7 +638,7 @@ static void common_params_fit_impl(
         cparams->n_ctx     = n_ctx;
         cparams->n_seq_max = n_seq_start;
         {
-            dmds_t dmds = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
             add_extra_memory(dmds);
             for (size_t id = 0; id < nd; id++) {
                 base[id] = dmds[id].mb.total();
@@ -653,7 +653,7 @@ static void common_params_fit_impl(
             if (cparams->n_outputs_max != 0) {
                 cparams->n_outputs_max = std::max(cparams->n_outputs_max, cparams->n_seq_max * std::max(1u, cparams->n_outputs_max_per_seq));
             }
-            dmds_t dmds = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
             add_extra_memory(dmds);
             cparams->n_seq_max     = n_seq_start;
             cparams->n_outputs_max = n_outputs_max_cur;
@@ -678,7 +678,7 @@ static void common_params_fit_impl(
 
         auto measure = [&](uint32_t n_ctx) -> std::vector<int64_t> {
             cparams->n_ctx = n_ctx;
-            dmds_t dmds = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
             add_extra_memory(dmds);
             std::vector<int64_t> ret;
             ret.reserve(nd);
@@ -791,7 +791,7 @@ static void common_params_fit_impl(
 
     // utility: one line per device of what the fit arrived at, at a level the operator sees without -v
     auto log_result = [&](const char * func_name) {
-        dmds_t dmds = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+        dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         add_extra_memory(dmds);
         size_t n_tbo_fit = 0;
         for (const llama_model_tensor_buft_override * o = mparams->tensor_buft_overrides + n_tbo_user; o->pattern != nullptr; ++o) {

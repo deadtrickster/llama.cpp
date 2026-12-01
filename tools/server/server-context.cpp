@@ -379,7 +379,7 @@ struct server_sequence {
 
     // generation progress - mirrors reset()
     size_t       last_nl_pos = 0;
-    std::string  generated_text;
+    common_chat_input generated;
     bool         has_new_line = false;
     bool         truncated    = false;
     stop_type    stop         = STOP_TYPE_NONE;
@@ -422,7 +422,7 @@ struct server_sequence {
     void drop_mid_flight() {
         task.reset();
         smpl.reset();
-        generated_text.clear();
+        generated = {};
         generated_tokens.clear();
         generated_token_probs.clear();
         spec_draft.clear();
@@ -915,7 +915,7 @@ struct server_slot {
             // (repetition penalties, grammar position, RNG) - without it the continuation diverges on identical KV
             s.smpl.reset(common_sampler_clone(smpl.get()));
             s.last_nl_pos            = last_nl_pos;
-            s.generated_text         = generated_text;
+            s.generated              = std::move(generated);
             s.has_new_line           = has_new_line;
             s.truncated              = truncated;
             s.stop                   = stop;
@@ -991,7 +991,7 @@ struct server_slot {
         }
 
         last_nl_pos            = s.last_nl_pos;
-        generated_text         = s.generated_text;
+        generated              = std::move(s.generated);
         has_new_line           = s.has_new_line;
         truncated              = s.truncated;
         stop                   = s.stop;
@@ -1551,11 +1551,7 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
-    // [l2-spill] last time the periodic spill_all() ran, 0 until the first. --cache-spill-seconds drives how often
-    int64_t t_last_cache_spill_ms = 0;
-
-    // [l2-spill] periodic background spill: last time spill_all() ran. 0 until the
-    // first one. --cache-spill-seconds drives how often; 0 keeps the old behaviour.
+    // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
 
@@ -3716,8 +3712,8 @@ private:
             return false;
         }
 
-        slot.prompt.checkpoints.remove_if([&](const common_prompt_checkpoint & ckpt) {
-            return ckpt.n_tokens > n_kv;
+        slot.prompt.checkpoints.remove_if([&](const auto & ckpt) {
+            return ckpt->n_tokens > n_kv;
         });
 
         return true;
@@ -4173,8 +4169,6 @@ private:
 
         return nullptr;
     }
-
-        SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
     // save idle sequences (except the one on id_slot_keep) to the prompt cache; with a unified KV cache, also
     // drop their cells. With a unified cache this is the eager pressure valve: nothing stays resident past a
@@ -5236,6 +5230,14 @@ private:
         return true;
     }
 
+    std::vector<server_slot_info> get_slot_infos() const {
+        std::vector<server_slot_info> res;
+        for (const server_slot & slot : slots) {
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt });
+        }
+        return res;
+    }
+
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (int id : slot_sched.get_free_slots(get_slot_infos(), n_slots_needed, exclude_id_slot)) {
@@ -5551,7 +5553,7 @@ private:
     bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
         std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
+        common_state_buf    data_spec;
         if (ctx_dft != nullptr) {
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -5599,7 +5601,7 @@ private:
             return 0;
         }
         std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
+        common_state_buf    data_spec;
         if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
             !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
             !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
@@ -6265,7 +6267,7 @@ private:
                 size_t slot_ckpt = 0, n_slot_ckpt = 0;
                 for (const auto & slot : slots) {
                     for (const auto & c : slot.prompt.checkpoints) {
-                        slot_ckpt += c.data_tgt.capacity() + c.data_dft.capacity() + c.data_spec.capacity();
+                        slot_ckpt += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
                         n_slot_ckpt++;
                     }
                 }
@@ -6276,7 +6278,7 @@ private:
                 for (const auto & s : seqs) {
                     seq_copies += s.data_tgt.capacity() + s.data_dft.capacity();
                     for (const auto & c : s.prompt.checkpoints) {
-                        seq_ckpt += c.data_tgt.capacity() + c.data_dft.capacity() + c.data_spec.capacity();
+                        seq_ckpt += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
                         n_seq_ckpt++;
                     }
                 }
@@ -7054,7 +7056,6 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                             if (slot.task->params.cache_prompt || slot.prefill_resumed) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -7158,9 +7159,10 @@ private:
                                     // before the search, not after it, or the stale snapshot is what gets restored.
                                     if (n_past > n_past_div) {
                                         for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
-                                            if (it->n_tokens > n_past_div) {
+                                            const auto & ck = **it;
+                                            if (ck.n_tokens > n_past_div) {
                                                 SLT_INF(slot, "erased context checkpoint taken past the divergence (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", divergence = %d, size = %.3f MiB)\n",
-                                                        it->pos_min, it->pos_max, it->n_tokens, n_past_div, (float) it->size() / 1024 / 1024);
+                                                        ck.pos_min, ck.pos_max, ck.n_tokens, n_past_div, (float) ck.size() / 1024 / 1024);
                                                 it = slot.prompt.checkpoints.erase(it);
                                             } else {
                                                 ++it;
@@ -7237,11 +7239,6 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
-                                            GGML_ABORT("failed to restore context checkpoint\n");
-                                        }
                                     // n_past is the length of the prefix shared with the cached prompt; whatever is restored
                                     // from lies below it and the tokens between are re-prefilled (measured on a day of traffic:
                                     // 220 prompts diverged at the same ~2.5k preamble whose only checkpoint sat 22 tokens
@@ -7250,6 +7247,11 @@ private:
                                     // is already what we want
                                     const int64_t n_diverge = n_past;
 
+                                    if (!cur.load_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                        !cur.load_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                        if (cur.id_task != -1) {
+                                            GGML_ABORT("failed to restore context checkpoint\n");
+                                        }
                                         // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
@@ -7758,7 +7760,7 @@ private:
                 // It is made loud, and ONE slot is failed so the rest of the batch goes on - never a halving,
                 // which is what stranded a speculative group's logits (sampling.cpp:154, 2026-09-18).
                 SRV_ERR("KV refused an admitted batch: off = %d, n_tokens = %d, n_batch = %d, %zu free, %d in the batch - failing one slot\n",
-                        off, batch_view.n_tokens, n_batch, pool_cells_free(), batch.size());
+                        off, batch.view.size(), n_batch, pool_cells_free(), batch.size());
                 if (fail_slot_under_pressure(off, "Context size has been exceeded.")) {
                     return false; // retry the rest of the batch
                 }

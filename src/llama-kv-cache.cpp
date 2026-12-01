@@ -1241,9 +1241,6 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
-uint32_t llama_kv_cache::get_n_seq_max() const {
-    return n_seq_max;
-}
 
 uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
@@ -1333,10 +1330,13 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         return false;
     }
 
-    if (hparams.no_alloc) {
+    if (ctxs_bufs.no_alloc) {
         LLAMA_LOG_ERROR("%s: a no-alloc cache holds no tensors to resize\n", __func__);
         return false;
     }
+
+    // padded like n_kv so that the graph can be reused
+    const uint32_t n_pad = 256;
 
     if (n_new < 1 || n_new % n_pad != 0) {
         LLAMA_LOG_ERROR("%s: n_ctx = %u is not a positive multiple of the padding (%u)\n", __func__, n_new, n_pad);
@@ -1523,13 +1523,12 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         }
 
         for (auto & [buft, ctx] : ctx_map) {
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+            ggml_backend_buffer_ptr buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "kv cache");
             if (!buf) {
                 out.clear();
                 return false;
             }
-            ggml_backend_buffer_clear(buf, 0);
-            out.emplace_back(std::move(ctx), buf);
+            out.emplace_back(std::move(ctx), std::move(buf));
         }
 
         return true;
@@ -1693,7 +1692,8 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         staged_t st_k, st_v;
         n_staged = stage(layers, n_old, st_k, st_v);
 
-        ctxs_bufs.clear();
+        ctxs_bufs.bufs.clear();
+        // the contexts go with the buffers: the old tensors are gone after this point
         for (auto & layer : layers) {
             layer.k = nullptr;
             layer.v = nullptr;
@@ -1718,8 +1718,8 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     }
 
     // 6. install the tensors; the cells follow only when the new size is in
-    ctxs_bufs = std::move(new_ctxs_bufs);
-    layers    = std::move(new_layers);
+    ctxs_bufs.bufs = std::move(new_ctxs_bufs);
+    layers         = std::move(new_layers);
 
     if (n_install != n_new) {
         return false; // restored the old layout after a refused allocation
