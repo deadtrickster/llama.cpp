@@ -253,6 +253,12 @@ struct kv_writer {
     }
 };
 
+// -l/--n-layer: override the per-arch default so a memory-placement test has enough layers to spread across devices
+static uint32_t g_n_layer_override = 0;
+static uint32_t g_n_ff_override     = 0; // --n-ff: expert width, so experts can dominate the weights as they do in a real MoE
+static uint32_t g_n_expert_override = 0; // --n-expert
+static uint32_t g_n_ctx_override    = 0; // --n-ctx: trained context, so a context-sizing test has a range to search
+
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
