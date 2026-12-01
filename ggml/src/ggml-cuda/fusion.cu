@@ -3,6 +3,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "dsv4-hc.cuh"
+#include "binbcast.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
@@ -2735,7 +2736,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, false)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, true)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;
@@ -2780,7 +2781,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, false)) {
+            const bool has_scale = ggml_get_src_scale(up, 0) != nullptr || ggml_get_src_scale(gate, 0) != nullptr;
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, has_scale)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
