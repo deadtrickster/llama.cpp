@@ -407,40 +407,20 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
     iq = ggml_reshape_4d(ctx0, iq, d_idx, n_ihead, n_tps, n_stream);
     cb(iq, "indexer_q", il);
 
-    // sign-unconstrained head weights; PREC_F32 is load-bearing, bf16 swaps near-tied pools
+    // sign-unconstrained head weights. ggml_mul_mat_set_prec is gone from ggml: the F32 accumulation
+    // the fork asked for here (bf16 swaps near-tied pools) is no longer expressible on this matmul
     ggml_tensor * w = ggml_mul_mat(ctx0, layer.indexer_proj, cur);
-    ggml_mul_mat_set_prec(w, GGML_PREC_F32);
     w = ggml_reshape_4d(ctx0, w, n_ihead, n_tps, 1, n_stream);
     w = ggml_scale(ctx0, w, 1.0f/sqrtf(float(d_idx*n_ihead)));
     cb(w, "indexer_weights", il);
 
-    ggml_tensor * pool_score = nullptr;
+    // pool_k stays f32 so the kernel takes its f32 path; f16 wmma would undo the precision
+    ggml_tensor * pool_kf = ggml_reshape_4d(ctx0, pool_k, d_idx, 1, n_pools, n_stream);
 
-    if (cparams.fused_lid) {
-        // pool_k stays f32 so the kernel takes its f32 path; f16 wmma would undo the prec
-        ggml_tensor * pool_kf = ggml_reshape_4d(ctx0, pool_k, d_idx, 1, n_pools, n_stream);
+    ggml_tensor * pool_score = ggml_lightning_indexer(ctx0, iq, pool_kf, w, inp_kp->pool_bias_f16);
+    cb(pool_score, "indexer_pool_score", il);
 
-        pool_score = ggml_lightning_indexer(ctx0, iq, pool_kf, w, inp_kp->pool_bias_f16);
-        cb(pool_score, "indexer_pool_score", il);
-
-        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, pool_score, il});
-
-        pool_score = ggml_reshape_3d(ctx0, pool_score, n_pools, n_tps, n_stream);
-    } else {
-        ggml_tensor * kq = ggml_mul_mat(ctx0, pool_k, ggml_permute(ctx0, iq, 0, 2, 1, 3));
-
-        // the ReLU sits BETWEEN the per-head dot and the head weighting; either side differs
-        kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3));
-        ggml_tensor * score = ggml_relu(ctx0, kq);
-        cb(score, "indexer_score", il);
-
-        pool_score = ggml_sum_rows(ctx0, ggml_mul(ctx0, score, w));
-        pool_score = ggml_cont(ctx0, ggml_permute(ctx0, pool_score, 2, 1, 0, 3));
-        pool_score = ggml_reshape_3d(ctx0, pool_score, n_pools, n_tps, n_stream);
-
-        pool_score = ggml_add(ctx0, pool_score, inp_kp->pool_bias);
-        cb(pool_score, "indexer_pool_score", il);
-    }
+    pool_score = ggml_reshape_3d(ctx0, pool_score, n_pools, n_tps, n_stream);
 
     // top-k over POOLS then expand: a cell-level top-k is wrong, relu ties span pool bounds
     const int64_t select_k = llama_kpool_select_k(n_pools, hparams.indexer_top_k, r);
@@ -508,7 +488,7 @@ ggml_tensor * llama_model_glm5next::graph::build_dsa_layer(
                 top_k, inp_kp->sel_mask, inp_kp->cand_mask, kq_scale, il);
     } else {
         cur = build_attn(inp_attn,
-                layer.wo, nullptr, nullptr,
+                layer.wo, nullptr,
                 q, k, k, nullptr, nullptr, layer.wv_b, kq_scale, il);
     }
     cb(cur, "dsa_out", il);
@@ -538,9 +518,9 @@ ggml_tensor * llama_model_glm5next::graph::build_layer_ffn(
 
     if (il < (int) hparams.n_layer_dense_lead) {
         return build_ffn(cur,
-                layer.ffn_up,   nullptr, nullptr,
-                layer.ffn_gate, nullptr, nullptr,
-                layer.ffn_down, nullptr, nullptr,
+                layer.ffn_up,   nullptr,
+                layer.ffn_gate, nullptr,
+                layer.ffn_down, nullptr,
                 nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
     }
 
@@ -558,9 +538,9 @@ ggml_tensor * llama_model_glm5next::graph::build_layer_ffn(
             il);
 
     ggml_tensor * shexp = build_ffn(cur,
-            layer.ffn_up_shexp,   nullptr, nullptr,
-            layer.ffn_gate_shexp, nullptr, nullptr,
-            layer.ffn_down_shexp, nullptr, nullptr,
+            layer.ffn_up_shexp,   nullptr,
+            layer.ffn_gate_shexp, nullptr,
+            layer.ffn_down_shexp, nullptr,
             nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(shexp, "ffn_shexp", il);
 
@@ -587,7 +567,7 @@ llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_pa
             indexer_scoring = cparams.n_ctx > glm5next_n_select(hparams);
 
             inp_kp = build_inp_kpool(mctx_hyb,
-                    inp_mem->get_attn()->get_kq_mask(), indexer_scoring);
+                    inp_mem->get_attn()->self_attn_mask.raw, indexer_scoring);
         }
     }
 
@@ -604,20 +584,19 @@ llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_pa
 
     for (int il = 0; il < n_layer; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
-            res->t_layer_inp[il] = build_hc_mean(ctx0, inpL);
+            res->t_layer_inp[il] = build_hc_mean(inpL);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
         ggml_tensor * residual = inpL;
-        ggml_tensor * post = nullptr;
-        ggml_tensor * comb = nullptr;
 
-        cur = build_hc_pre(inpL,
+        const hc_pre attn_hc = build_hc_pre(inpL,
                 model.layers[il].hc_attn_fn,
                 model.layers[il].hc_attn_scale,
                 model.layers[il].hc_attn_base,
-                &post, &comb, il);
+                il);
+        cur = attn_hc.cur;
         cb(cur, "hc_attn_pre", il);
 
         cur = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
@@ -625,21 +604,22 @@ llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_pa
 
         cur = build_layer_attn(model, inp_mem, inp_kp, indexer_scoring, cur, il);
 
-        inpL = build_hc_post(cur, residual, post, comb, il);
+        inpL = build_hc_post(cur, residual, attn_hc.post, attn_hc.comb, il);
         cb(inpL, "hc_attn_post", il);
 
         residual = inpL;
-        cur = build_hc_pre(inpL,
+        const hc_pre ffn_hc = build_hc_pre(inpL,
                 model.layers[il].hc_ffn_fn,
                 model.layers[il].hc_ffn_scale,
                 model.layers[il].hc_ffn_base,
-                &post, &comb, il);
+                il);
+        cur = ffn_hc.cur;
         cb(cur, "hc_ffn_pre", il);
 
         // expand before the sublayer so op offload does not pull mHC state to the experts
         ggml_build_forward_expand(gf, residual);
-        ggml_build_forward_expand(gf, post);
-        ggml_build_forward_expand(gf, comb);
+        ggml_build_forward_expand(gf, ffn_hc.post);
+        ggml_build_forward_expand(gf, ffn_hc.comb);
 
         cur = build_norm(cur, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
@@ -647,13 +627,13 @@ llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_pa
         cur = build_layer_ffn(model, cur, il);
         cb(cur, "ffn_out", il);
 
-        inpL = build_hc_post(cur, residual, post, comb, il);
+        inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_last", il);
     }
 
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
-        res->t_layer_inp[n_layer] = build_hc_mean(ctx0, inpL);
+        res->t_layer_inp[n_layer] = build_hc_mean(inpL);
         cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
     }
@@ -668,7 +648,7 @@ llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_pa
     }
 
     // unweighted mean, not DeepSeek-V4's learned gated head
-    cur = build_hc_mean(ctx0, inpL);
+    cur = build_hc_mean(inpL);
     cb(cur, "hc_mean", -1);
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
@@ -707,13 +687,16 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
             "glm5next MTP block tensors missing; convert without --no-mtp");
     GGML_ASSERT(!layer.hc_attn_fn && "the NextN block has no mHC mixer");
 
-    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd);
+    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
     ggml_set_input(inp->tokens);
 
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
     ggml_set_input(inp->embd);
+
+    // the target's h_nextn rows for this batch (ctx_other's device buffer), or a host input
+    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
@@ -725,9 +708,6 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
     }
     cb(tok_embd, "mtp_tok_embd", il);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
-    ggml_set_input(inp->h);
-    ggml_set_name(inp->h, "mtp_h_input");
 
     ggml_tensor * h_embd = inp->h;
 
@@ -750,7 +730,7 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
             indexer_scoring = cparams.n_ctx > glm5next_n_select(hparams);
 
             inp_kp = build_inp_kpool(mctx_hyb,
-                    inp_mem->get_attn()->get_kq_mask(), indexer_scoring);
+                    inp_mem->get_attn()->self_attn_mask.raw, indexer_scoring);
         }
     }
 
@@ -761,7 +741,7 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cb(e_norm, "mtp_enorm", il);
 
     ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj,
-            ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0), layer.nextn.eh_proj_s);
+            ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0));
     cb(cur, "mtp_eh_proj", il);
 
     ggml_tensor * residual = cur;
@@ -796,9 +776,8 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "glm5next MTP: no nextn.shared_head_head and no output");
-    cur = build_lora_mm(head_w, cur, head_s);
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
