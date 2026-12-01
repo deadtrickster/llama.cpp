@@ -568,7 +568,7 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
-    llama_token sampled; // in speculative mode, this is the last accepted token
+    llama_token sampled = LLAMA_TOKEN_NULL; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
     // corresponding to one token position (size = n_embd)
@@ -6767,7 +6767,10 @@ private:
 
                 const int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                // a draft starts from the last accepted token; without one the draft would read a junk id
+                if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {
+                    SLT_WRN(slot, "%s", "no sampled token yet, not drafting this step\n");
+                } else if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
