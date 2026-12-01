@@ -647,7 +647,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        ggml_tensor * tok_embd_w = model.tok_embd;
+        if (tok_embd_w == nullptr) {
+            tok_embd_w = qwen4exp_shared_model(cparams, model, "token_embd.weight").tok_embd;
+            GGML_ASSERT(tok_embd_w && "QWEN4EXP MTP: the target model has no token_embd to borrow");
+        }
+        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -711,7 +716,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    ggml_tensor * head_w = model.output;
+    if (head_w == nullptr) {
+        head_w = qwen4exp_shared_model(cparams, model, "output.weight").output;
+        GGML_ASSERT(head_w && "QWEN4EXP MTP: the target model has no LM head to borrow");
+    }
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
