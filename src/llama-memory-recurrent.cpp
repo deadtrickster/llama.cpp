@@ -242,7 +242,8 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
     }
 
     const int32_t  n_layer  = hparams.n_layer();
-    const uint32_t n_groups = 1 + n_rs_seq;
+    // rs_replay keeps one row per cell; the snapshot layout keeps 1 + n_rs_seq
+    const uint32_t n_groups = rs_replay ? 1 : 1 + n_rs_seq;
     const uint32_t n_copy   = size; // every cell's rows are staged; the map says where they land
 
     // per layer: where the tensors belong (not necessarily where the old ones are, after a host
@@ -250,6 +251,9 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
     std::vector<ggml_backend_buffer_type_t> buft_l(n_layer, nullptr);
     std::vector<ggml_type> type_r_l(n_layer, GGML_TYPE_F32);
     std::vector<ggml_type> type_s_l(n_layer, GGML_TYPE_F32);
+    // widths come from the live tensors: rs_replay widens r and p by the pending columns
+    std::vector<int64_t> w_r_l(n_layer, 0), w_s_l(n_layer, 0), w_p_l(n_layer, 0);
+    std::vector<int64_t> w_spk_l(n_layer, 0), w_spv_l(n_layer, 0), w_spgb_l(n_layer, 0);
 
     // 1. stage every live row on the host: [layer][group] -> n_copy rows
     using rows_t = std::vector<std::vector<uint8_t>>;
@@ -264,6 +268,7 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
     };
 
     std::vector<rows_t> st_r(n_layer), st_s(n_layer), st_p(n_layer);
+    std::vector<rows_t> st_spk(n_layer), st_spv(n_layer), st_spgb(n_layer);
     size_t n_staged = 0;
     for (int il = 0; il < n_layer; ++il) {
         if (!r_l[il]) {
@@ -272,14 +277,25 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
         buft_l[il]   = buft_pref_l[il] ? buft_pref_l[il] : ggml_backend_buffer_get_type(r_l[il]->buffer);
         type_r_l[il] = r_l[il]->type;
         type_s_l[il] = s_l[il]->type;
+        w_r_l[il] = r_l[il]->ne[0];
+        w_s_l[il] = s_l[il]->ne[0];
         st_r[il] = stage(r_l[il]);
         st_s[il] = stage(s_l[il]);
         if (p_l[il]) {
+            w_p_l[il] = p_l[il]->ne[0];
             st_p[il] = stage(p_l[il]);
         }
-        for (const auto & g : st_r[il]) n_staged += g.size();
-        for (const auto & g : st_s[il]) n_staged += g.size();
-        for (const auto & g : st_p[il]) n_staged += g.size();
+        if (rs_replay && spk_l[il]) {
+            w_spk_l[il]  = spk_l[il]->ne[0];
+            w_spv_l[il]  = spv_l[il]->ne[0];
+            w_spgb_l[il] = spgb_l[il]->ne[0];
+            st_spk[il]  = stage(spk_l[il]);
+            st_spv[il]  = stage(spv_l[il]);
+            st_spgb[il] = stage(spgb_l[il]);
+        }
+        for (const auto * st : { &st_r[il], &st_s[il], &st_p[il], &st_spk[il], &st_spv[il], &st_spgb[il] }) {
+            for (const auto & g : *st) n_staged += g.size();
+        }
     }
 
     // 2. build a full set of tensors for n_cells cells, one no_alloc context per buffer type, as the constructor does
@@ -291,6 +307,8 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
 
     using ctxs_bufs_t = std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>>;
 
+    std::vector<ggml_tensor *> new_spk, new_spv, new_spgb;
+
     auto build = [&](uint32_t n_cells, ctxs_bufs_t & out, std::vector<ggml_tensor *> & out_r, std::vector<ggml_tensor *> & out_s, std::vector<ggml_tensor *> & out_p,
                      ggml_backend_buffer_type_t buft_override = nullptr) -> bool {
         std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
@@ -299,6 +317,9 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
         out_r.assign(n_layer, nullptr);
         out_s.assign(n_layer, nullptr);
         out_p.assign(n_layer, nullptr);
+        new_spk.assign(n_layer, nullptr);
+        new_spv.assign(n_layer, nullptr);
+        new_spgb.assign(n_layer, nullptr);
 
         const uint32_t n_rows = n_cells * n_groups;
 
@@ -310,7 +331,7 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
             auto it = ctx_map.find(buft_il);
             if (it == ctx_map.end()) {
                 ggml_init_params params = {
-                    /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_size   =*/ size_t(6u*n_layer*ggml_tensor_overhead()),
                     /*.mem_buffer =*/ NULL,
                     /*.no_alloc   =*/ true,
                 };
@@ -322,17 +343,29 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
             }
             ggml_context * ctx = it->second.get();
 
-            ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r_l[il], hparams.n_embd_r(), n_rows);
-            ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s_l[il], hparams.n_embd_s(), n_rows);
+            ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r_l[il], w_r_l[il], n_rows);
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s_l[il], w_s_l[il], n_rows);
             ggml_format_name(r, "cache_r_l%d", il);
             ggml_format_name(s, "cache_s_l%d", il);
             out_r[il] = r;
             out_s[il] = s;
 
-            if (hparams.ple_conv_state() > 0 && hparams.is_ple(il)) {
-                ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r_l[il], hparams.ple_conv_state(), n_rows);
+            if (w_p_l[il] > 0) {
+                ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r_l[il], w_p_l[il], n_rows);
                 ggml_format_name(p, "cache_ple_r_l%d", il);
                 out_p[il] = p;
+            }
+
+            if (w_spk_l[il] > 0) {
+                ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s_l[il], w_spk_l[il],  n_cells);
+                ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s_l[il], w_spv_l[il],  n_cells);
+                ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s_l[il], w_spgb_l[il], n_cells);
+                ggml_format_name(spk,  "cache_spk_l%d",  il);
+                ggml_format_name(spv,  "cache_spv_l%d",  il);
+                ggml_format_name(spgb, "cache_spgb_l%d", il);
+                new_spk[il]  = spk;
+                new_spv[il]  = spv;
+                new_spgb[il] = spgb;
             }
         }
 
@@ -427,6 +460,9 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
         std::fill(r_l.begin(), r_l.end(), nullptr);
         std::fill(s_l.begin(), s_l.end(), nullptr);
         std::fill(p_l.begin(), p_l.end(), nullptr);
+        std::fill(spk_l.begin(),  spk_l.end(),  nullptr);
+        std::fill(spv_l.begin(),  spv_l.end(),  nullptr);
+        std::fill(spgb_l.begin(), spgb_l.end(), nullptr);
 
         if (!build(n_new, new_ctxs_bufs, new_r, new_s, new_p)) {
             LLAMA_LOG_ERROR("%s: failed to allocate state buffers for %u cells, restoring the previous %u\n", __func__, n_new, size);
@@ -480,6 +516,11 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
         if (new_p[il]) {
             unstage(new_p[il], st_p[il]);
         }
+        if (new_spk[il]) {
+            unstage(new_spk[il],  st_spk[il]);
+            unstage(new_spv[il],  st_spv[il]);
+            unstage(new_spgb[il], st_spgb[il]);
+        }
     }
 
     // 5. install
@@ -487,6 +528,11 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
     r_l = std::move(new_r);
     s_l = std::move(new_s);
     p_l = std::move(new_p);
+    if (rs_replay) {
+        spk_l  = std::move(new_spk);
+        spv_l  = std::move(new_spv);
+        spgb_l = std::move(new_spgb);
+    }
 
     if (n_install != n_new) {
         return false; // restored the old layout after a refused allocation
@@ -506,9 +552,15 @@ bool llama_memory_recurrent::seq_max_resize(uint32_t n_new) {
             cells[j].src    = cells[i].src;
             cells[j].src0   = cells[i].src0;
             cells[j].seq_id = std::move(cells[i].seq_id);
+            cells[j].rs_max  = cells[i].rs_max;
+            cells[j].rs_pend = cells[i].rs_pend;
+            cells[j].rs_rep  = cells[i].rs_rep;
             cells[i].pos    = -1;
             cells[i].src    = -1;
             cells[i].src0   = -1;
+            cells[i].rs_max  = 0;
+            cells[i].rs_pend = 0;
+            cells[i].rs_rep  = 0;
             cells[i].seq_id.clear();
         }
         for (uint32_t c = 0; c < n_new; ++c) {
