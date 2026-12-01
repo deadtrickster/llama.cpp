@@ -790,7 +790,7 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
             ++it;
             continue;
         }
-        const int len = it->prompt.tokens.get_tokens().empty() ? 0 :
+        const int len = it->prompt.tokens.size() == 0 ? 0 :
             it->prompt.tokens.get_common_prefix(state.prompt.tokens);
         if (len != (int) it->prompt.tokens.size()) {
             ++it;
