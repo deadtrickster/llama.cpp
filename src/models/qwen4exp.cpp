@@ -849,6 +849,12 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
+    // the MTP graph has no QSA layer, so nothing reads these there
+    ggml_build_forward_expand(gf, inp->k_idxs);
+    ggml_build_forward_expand(gf, inp->new_pool_idxs);
+    ggml_build_forward_expand(gf, inp->new_pool_rep);
+    ggml_build_forward_expand(gf, inp->new_pool_pos);
+
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
