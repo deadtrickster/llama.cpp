@@ -7421,6 +7421,12 @@ private:
                             break;
                         }
 
+                        // the pool grows for text chunks in the prefill below; an image chunk needs the same
+                        const size_t n_chunk_tokens = mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(cur_token_idx).get());
+                        if (!pool_admit(slot, (int32_t) n_chunk_tokens, "an image chunk")) {
+                            return;
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -7670,6 +7676,11 @@ private:
     bool add_prompt_mixed(server_slot & slot) {
         const auto & input_tokens = slot.task->tokens;
         const auto n_tokens_prev = batch.size();
+
+        // the whole rest of the prompt goes in this batch; false without release means wait for the next tick
+        if (!pool_admit(slot, (int32_t) (slot.task->n_tokens() - slot.prompt.n_tokens()), "a mixed prompt")) {
+            return false;
+        }
 
         while (slot.prompt.n_tokens() < slot.task->n_tokens()) {
             const auto cur_token_idx = slot.prompt.n_tokens();
