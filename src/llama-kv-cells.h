@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
->>>>>>> 2ecb64c2b (glm5next: memoize the pooled-indexer scan; 7% of the decode thread was rescanning unchanged cells)
 #include <bitset>
 #include <cassert>
 #include <cstdint>
