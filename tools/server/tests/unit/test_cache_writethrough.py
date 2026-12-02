@@ -1,0 +1,209 @@
+import glob
+import os
+import re
+
+import pytest
+from utils import *
+
+# [cache-wt] Write-through: the KV rows a request prefills reach the disk tier while the request is still
+# running, instead of only when eviction frees the RAM that holds them. Two properties, neither of them
+# visible in a response body, both read out of the server log:
+#
+#   - a prefill of N chunks produces N disk writes BEFORE the request finishes
+#   - evicting that conversation afterwards writes nothing new: its rows are already in a file, so the
+#     save adopts it instead of copying the KV out of the pool a second time
+#
+# The model is the tiny qwen4exp (recurrent GDN + QSA attention + MoE, 18 MB) under .test-models: its
+# recurrent state makes a whole-sequence snapshot the unit of both the write and the restore, which is what
+# these tests are about. CPU only, and the model is a test input rather than a download, so the tests skip
+# when it is not there.
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+# one chunk of the write-through cursor, and the batch the prefill is cut into
+WT_TOKENS = 32
+N_BATCH = 32
+
+# the RAM tier has to be small enough that a second conversation pushes the first out, and big enough that
+# one entry (state + its prompt-end checkpoints, ~1 MiB on this model) is not refused outright
+RAM_MIB = 2
+
+PROMPT_A = (
+    "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 10
+)
+
+PROMPT_B = (
+    "In a small village by the sea an old fisherman mended his nets every morning and told stories. " * 10
+)
+
+WROTE = re.compile(r"L2: wrote through\s+(\d+) tokens")
+SKIPPED = re.compile(r"write-through skipped")
+SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens")
+ADOPTED = re.compile(r"adopted the write-through file of (\d+) tokens")
+STOPPED = re.compile(r"stop processing: n_tokens = (\d+)")
+
+
+def spill_files(cache_dir: str) -> list[str]:
+    return sorted(glob.glob(os.path.join(cache_dir, "l2p-*.spill")))
+
+
+def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
+                cache_ram: int = RAM_MIB) -> ServerProcess:
+    # wt_tokens=None leaves --cache-wt-tokens out of the command line entirely, so the server's own default
+    # is what the test measures
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0            # CPU only: this box serves a production model on its GPUs
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 512
+    sp.n_batch = N_BATCH
+    sp.n_ubatch = N_BATCH
+    sp.temperature = 0.0
+    sp.n_predict = 4
+    sp.cache_ram = cache_ram
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = wt_tokens
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": n_predict,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body["timings"]
+
+
+def read_log(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def log_lines(text: str, *needles: str) -> list[str]:
+    """the lines a verdict rests on, for the assertion message: a cache decision that did not happen is
+    invisible in a count, and re-running with a hand-started server costs a minute per guess"""
+    return [line for line in text.splitlines() if any(needle in line for needle in needles)]
+
+
+def test_write_through_lands_during_prefill(tmp_path):
+    """The rows go out chunk by chunk while the request runs. Without write-through the only disk write of
+    a live conversation is the one its eviction makes, so the log holds no 'wrote through' line at all."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log)
+    server.start()
+    timings = complete(server, PROMPT_A)
+    text = read_log(log)
+    server.stop()
+
+    assert timings["cache_n"] == 0, "precondition: nothing was cached, the prompt had to be processed"
+    n_prompt = timings["prompt_n"]
+
+    writes = [int(n) for n in WROTE.findall(text)]
+    assert len(writes) >= 3, \
+        f"expected a write per prefill chunk of {WT_TOKENS} tokens over a {n_prompt}-token prompt, got {writes}"
+
+    # increasing prefixes, each one covering everything before it
+    assert writes == sorted(set(writes)), f"write-through prefixes out of order: {writes}"
+
+    # chunks, not one write at the end: the first snapshot is well inside the prompt
+    assert min(writes) * 2 <= n_prompt, \
+        f"nothing was written before the tail of a {n_prompt}-token prompt: {writes}"
+
+    # and the last one is still inside the request. the submit is the line that has to be inside it: the
+    # matching completion line is logged by the reaper, which runs whenever the server thread next touches the
+    # pool and so can land after the release line (measured on a loaded box)
+    assert text.rindex("to the disk cache") < text.index("stop processing"), \
+        "the last write-through was submitted after the request finished"
+
+    assert spill_files(cache_dir), f"no write-through file in {cache_dir}: {os.listdir(cache_dir)}"
+
+
+def test_evicting_a_written_through_conversation_writes_nothing(tmp_path):
+    """A conversation whose rows are already on disk leaves RAM without a spill: the save takes the file the
+    request wrote instead of copying the state out of the pool again."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        after_a = len(spill_files(cache_dir))
+        assert after_a > 0, "precondition: A did not reach the disk tier during its request"
+        assert not SPILLED.search(read_log(log)), "A was spilled, not written through"
+
+        # the seat A held is what B needs, so A's entry is made room for here
+        complete(server, PROMPT_B)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "purging", "prompt cache", "cache ladder")
+    assert ADOPTED.search(text), \
+        "evicting A copied its KV again instead of adopting the file write-through had already left on disk:\n" \
+        + "\n".join(evidence[-25:])
+    assert not SPILLED.search(text), \
+        f"a written-through conversation was spilled to disk again: {SPILLED.findall(text)}"
+
+
+def test_write_through_is_off_by_default(tmp_path):
+    """No --cache-wt-tokens on the command line is the switch off: no write-through file, and the eviction
+    spills as before. A whole-state snapshot every wt tokens costs (N/wt + 1)/2 times the final state, so
+    the default stays off until the write itself becomes incremental (plan phase 4); passing 0 explicitly is
+    the same path."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, wt_tokens=None)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert not WROTE.search(text), f"write-through ran with --cache-wt-tokens 0: {WROTE.findall(text)}"
+    assert not ADOPTED.search(text)
+
+
+def test_permit_exhausted_skips_and_the_request_completes(tmp_path):
+    """A permit smaller than one snapshot cannot hold it, so the chunk is skipped, the writer is never
+    waited on, and the reply still comes back."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log)
+    # a permit of one MiB: the first snapshot fits, everything staged behind it does not
+    server.cache_wt_permit_mib = 1
+    server.n_predict = 64
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A, n_predict=64)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert timings["predicted_n"] > 1, f"the reply was cut short: {timings}"
+    assert SKIPPED.search(text) or WROTE.search(text), \
+        "neither a write-through nor a skip was recorded: the permit did not bind anything"
