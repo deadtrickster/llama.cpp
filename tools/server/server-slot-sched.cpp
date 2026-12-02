@@ -171,6 +171,7 @@ struct server_prompt_cache::l2_write_job {
     common_state_buf drft;
     size_t      bytes = 0;
     bool        release_ram = false;
+    bool        through     = false; // [cache-wt] a write-through copy: the entry never held these bytes
     int         n_tokens = 0;
     int64_t     t_start = 0;
     int         status = 0;       // 0 in flight, 1 written, -1 failed
@@ -430,6 +431,8 @@ size_t server_prompt_cache::disk_size() const {
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
     if (it->spilled()) {
+        SRV_INF(" - L2: dropping the file of %d tokens with the entry: %s\n",
+                (int) it->prompt.tokens.size(), it->spill_path.c_str());
         std::remove(it->spill_path.c_str());
     }
     return states.erase(it);
@@ -559,6 +562,21 @@ bool server_prompt_cache::degrade_one() {
     return degrade(*best) || best->degrade_level != level;
 }
 
+// [cache-wt] the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a
+// small box still pipelines a write and above so a big one does not stage gigabytes per writer
+size_t server_prompt_cache_wt_permit_default() {
+    const size_t mib = 1024ull * 1024ull;
+#if !defined(_WIN32)
+    const long pages   = sysconf(_SC_PHYS_PAGES);
+    const long page_sz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_sz > 0) {
+        const size_t phys = (size_t) pages * (size_t) page_sz;
+        return std::min<size_t>(1024ull * mib, std::max<size_t>(128ull * mib, phys / 128));
+    }
+#endif
+    return 128ull * mib;
+}
+
 bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
     if (disk_dir.empty()) {
         return false;
@@ -624,6 +642,184 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
     state.write_release = release_ram;
     l2_enqueue(std::move(job));
     return true;
+}
+
+// [cache-wt] stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier
+// while the request is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the
+// entry this creates holds neither buffers nor a share of the RAM tier's budget - it is the index entry
+// that names the file, and from the moment the write lands a prefix match can hit it.
+// 0 = skipped: the caller leaves its cursor where it is and the next boundary covers these rows again
+size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id) {
+    if (disk_dir.empty() || wt_tokens <= 0 || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
+        return 0;
+    }
+
+    server_prompt prefix;
+    prefix.tokens = prompt.tokens.clone();
+    prefix.lora   = prompt.lora;
+    try {
+        prefix.tokens.keep_first(n_tokens);
+    } catch (const std::exception & err) {
+        SRV_TRC(" - L2: cannot cut a write-through snapshot at %d tokens (%s)\n", n_tokens, err.what());
+        return 0;
+    }
+
+    // [cache-wt] the metadata says what is true *at that point*: the checkpoints the seat had reached, the
+    // pins and the turn starts that still describe this length. a header written without them restores a
+    // state that nothing can resume - a recurrent sequence is reused from a checkpoint and nowhere else, so
+    // the file reads back, the slot takes it, and the turn prefills anyway (measured: restored 231 tokens,
+    // cache_n 0 / prompt_n 231). points past this snapshot are dropped rather than clipped: they describe
+    // rows the snapshot does not hold.
+    for (const auto & c : prompt.checkpoints) {
+        if (c->n_tokens <= n_tokens) {
+            prefix.checkpoints.push_back(c);
+        }
+    }
+    for (const auto n : prompt.pinned_n_tokens) {
+        if (n <= n_tokens) {
+            prefix.pinned_n_tokens.push_back(n);
+        }
+    }
+    for (const auto n : prompt.turn_start_n_tokens) {
+        if (n <= n_tokens) {
+            prefix.turn_start_n_tokens.push_back(n);
+        }
+    }
+    prefix.deep_reuse = prompt.deep_reuse;
+
+    std::vector<char> packed;
+    try {
+        packed = prefix.tokens.serialize();
+    } catch (const std::exception & err) {
+        SRV_WRN(" - L2: cannot serialize the write-through prompt (%s), skipping\n", err.what());
+        return 0;
+    }
+
+    const size_t bytes_main =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+    const size_t bytes_drft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    const size_t bytes      = bytes_main + bytes_drft;
+
+    if (bytes == 0) {
+        return 0;
+    }
+
+    // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
+    // nothing else is staged - refusing it would switch write-through off for exactly the conversations it
+    // is worth most to, and one oversized job is still one job
+    if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes > wt_permit_bytes) {
+        SRV_INF(" - L2: write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
+                n_tokens, bytes / (1024.0 * 1024.0), wt_staged_bytes / (1024.0 * 1024.0), wt_permit_bytes / (1024.0 * 1024.0));
+        return 0;
+    }
+
+    auto job = std::make_shared<l2_write_job>();
+    job->path    = disk_dir + l2_spill_name(model_key, n_tokens, packed);
+    job->through = true;
+    {
+        server_prompt_cache_state hdr_state;
+        hdr_state.prompt = prefix.clone();
+
+        std::ostringstream hdr(std::ios::binary);
+        hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
+        hdr.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
+        l2_write_header(hdr, hdr_state, packed);
+        job->header = hdr.str();
+    }
+
+    try {
+        job->main.resize(bytes_main);
+        job->drft.resize(bytes_drft);
+    } catch (const std::bad_alloc & err) {
+        SRV_WRN(" - L2: cannot stage %.3f MiB for write-through (%s), skipping\n", bytes / (1024.0 * 1024.0), err.what());
+        return 0;
+    }
+
+    llama_state_seq_get_data_ext(ctx_tgt, job->main.data(), bytes_main, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+    if (bytes_drft > 0) {
+        llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+    }
+
+    server_prompt_cache_state state;
+    state.prompt      = std::move(prefix);
+    state.resident    = false;
+    state.writing     = true;
+    state.uid         = uid_next++;
+    state.t_last_used = ggml_time_us();
+    states.push_back(std::move(state));
+
+    job->uid      = states.back().uid;
+    job->bytes    = bytes;
+    job->n_tokens = n_tokens;
+    job->t_start  = ggml_time_us();
+
+    wt_staged_bytes += bytes;
+    l2_enqueue(std::move(job));
+
+    return bytes;
+}
+
+// [cache-wt] the seat is being saved and its rows are already in a file: the entry takes the prompt's
+// metadata and stays disk-only, so the eviction copies nothing. only the length the seat itself submitted
+// is trusted - a file written for a different number of tokens is a different state, whatever its tokens say
+bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_written) {
+    if (n_written <= 0 || n_written != (int) prompt.tokens.size()) {
+        return false;
+    }
+
+    // named by uid, not by iterator: settling the write below can drop the entry, and the queue holds writes
+    // for other entries too
+    uint64_t uid = 0;
+    for (const auto & state : states) {
+        if (state.resident || state.uid == 0) {
+            continue; // a resident entry is the normal save's business, not this one's
+        }
+        if (state.prompt.tokens.size() != prompt.tokens.size() ||
+            !are_lora_equal(state.prompt.lora, prompt.lora) ||
+            state.prompt.tokens.get_common_prefix(prompt.tokens) != prompt.tokens.size()) {
+            continue;
+        }
+        uid = state.uid;
+        break;
+    }
+
+    if (uid == 0) {
+        return false;
+    }
+
+    for (;;) {
+        auto it = states.begin();
+        for (; it != states.end(); ++it) {
+            if (it->uid == uid) {
+                break;
+            }
+        }
+        if (it == states.end()) {
+            return false; // its write failed and the entry went with it: the caller saves as usual
+        }
+
+        if (it->writing) {
+            // the seat's own snapshot is still on its way out. this is the point where waiting for it is
+            // cheap and the alternative is copying the same rows out of the pool again; the spill path
+            // waits here for the same reason
+            wait_write(*it);
+            continue;
+        }
+
+        if (!it->spilled() || it->spill_bytes == 0) {
+            return false;
+        }
+
+        it->prompt.checkpoints         = prompt.checkpoints;
+        it->prompt.pinned_n_tokens     = prompt.pinned_n_tokens;
+        it->prompt.turn_start_n_tokens = prompt.turn_start_n_tokens;
+        it->prompt.deep_reuse          = prompt.deep_reuse;
+        it->t_last_used                = ggml_time_us();
+
+        SRV_INF(" - L2: adopted the write-through file of %d tokens (%.3f MiB), nothing to spill\n",
+                (int) prompt.tokens.size(), it->spill_bytes / (1024.0 * 1024.0));
+
+        return true;
+    }
 }
 
 
@@ -698,6 +894,13 @@ void server_prompt_cache::poll_writes() {
         std::lock_guard<std::mutex> lk(l2_mtx);
         done.swap(l2_done);
     }
+    // a write-through job's staged bytes die with the job, whatever its result: this is where the permit is
+    // given back, on the server thread, so the charge and the release are in one place
+    for (const auto & job : done) {
+        if (job->through) {
+            wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes);
+        }
+    }
     for (auto & job : done) {
         auto it = states.begin();
         for (; it != states.end(); ++it) {
@@ -708,12 +911,21 @@ void server_prompt_cache::poll_writes() {
         if (it == states.end()) {
             // the entry went while its write was in flight (loaded into a slot and superseded, dropped):
             // the file is an orphan
+            SRV_INF(" - L2: dropping the orphaned file of %d tokens, its entry went: %s\n",
+                    job->n_tokens, job->path.c_str());
             std::remove(job->path.c_str());
             continue;
         }
         auto & state = *it;
         state.writing = false;
         if (job->status != 1) {
+            if (job->through) {
+                // the entry holds nothing but the tokens that name the file, and the seat still owns the KV:
+                // the next boundary's snapshot covers these rows again
+                SRV_WRN(" - L2: %s for the write-through file %s, the seat keeps its state\n", job->err.c_str(), job->path.c_str());
+                erase(it);
+                continue;
+            }
             SRV_WRN(" - L2: %s for %s, the entry stays in RAM\n", job->err.c_str(), job->path.c_str());
             state.data.main = std::move(job->main);
             state.data.drft = std::move(job->drft);
@@ -722,7 +934,10 @@ void server_prompt_cache::poll_writes() {
         }
         state.spill_path  = job->path;
         state.spill_bytes = job->bytes;
-        if (state.write_release) {
+        if (job->through) {
+            // the entry never held these bytes: the file is its only copy, so it is a disk-only index entry
+            state.resident = false;
+        } else if (state.write_release) {
             // the job's buffers are dropped with it: the mapping goes back to common_state_buf's pool
             state.resident = false;
         } else {
@@ -732,7 +947,7 @@ void server_prompt_cache::poll_writes() {
         }
         const double t_ms = (ggml_time_us() - job->t_start) / 1000.0;
         SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
-                state.write_release ? "spilled" : "mirrored",
+                job->through ? "wrote through" : state.write_release ? "spilled" : "mirrored",
                 job->n_tokens, job->bytes / (1024.0 * 1024.0), t_ms,
                 (job->bytes / 1e9) / (t_ms / 1000.0), job->path.c_str());
         state.write_release = false;
@@ -787,9 +1002,13 @@ size_t server_prompt_cache::pending_release_tokens() const {
 }
 
 void server_prompt_cache::release_superseded(const server_prompt_cache_state & state) {
+    // strictly shorter, never the same length: an entry with the same tokens names the same file, so
+    // releasing it here would unlink the file the entry that just landed is pointing at. The server does
+    // produce that pair - the write-through entry of a conversation and the one its shutdown spill makes
+    // for the same tokens - and the survivor kept promising a path that no longer existed.
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing ||
-            it->prompt.tokens.size() > state.prompt.tokens.size()) {
+            it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
         }
