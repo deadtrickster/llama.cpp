@@ -2278,6 +2278,13 @@ private:
             prompt_cache->wt_permit_bytes = params_base.cache_wt_permit_mib > 0
                 ? 1024ull*1024ull*(size_t) params_base.cache_wt_permit_mib
                 : server_prompt_cache_wt_permit_default();
+            // [cache-restore] the restore runs on the server thread, so it is read in units with the task
+            // queue drained around each one: a cancel or a /slots request is answered between units instead
+            // of after the whole state arrived
+            prompt_cache->restore_unit_mib = params_base.cache_restore_unit_mib;
+            prompt_cache->restore_yield    = [this](const std::function<void()> & work) {
+                queue_tasks.yield_to_queue(std::function<void()>(work));
+            };
             prompt_cache->sweep_orphans();
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)
@@ -4190,6 +4197,8 @@ private:
         }
 
         const size_t n_tokens = cand->prompt.tokens.size();
+        // taken now: the ladder below evicts entries and the one it prices can be one of them
+        const size_t entry_bytes = cand->spill_bytes;
 
         // found again on every step: an eviction on the way saves a state into the cache and can change the pick
         auto need_more = [&]() -> size_t {
@@ -4202,7 +4211,24 @@ private:
             return need > have ? need - have : 0;
         };
 
-        return pool_room_for(slot, need_more, n_tokens, "a cached conversation coming back");
+        if (!pool_room_for(slot, need_more, n_tokens, "a cached conversation coming back")) {
+            // the two ways these rows come back, in the units each is measured in: read the file, or compute
+            // the tokens again. the refusal is only reviewable if both numbers are in the log
+            const double tps = metrics.prompt.time > 0
+                ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                : 0.0;
+
+            if (tps > 0.0) {
+                SRV_WRN("[pool] restore refused: reading %.3f MiB vs prefilling %zu tokens at %.1f t/s (~%.1f s); the entry is kept on disk\n",
+                        entry_bytes / (1024.0 * 1024.0), n_tokens, tps, n_tokens / tps);
+            } else {
+                SRV_WRN("[pool] restore refused: reading %.3f MiB vs prefilling %zu tokens with no rate measured yet; the entry is kept on disk\n",
+                        entry_bytes / (1024.0 * 1024.0), n_tokens);
+            }
+            return false;
+        }
+
+        return true;
     }
 
     // [pool-restore] the same ladder for a state whose size is known up front: a slot file (SLOT_RESTORE)
@@ -4463,15 +4489,14 @@ private:
                     ret->prompt_save(*prompt_cache);
                 }
 
-                // the cells first, then the restore; a restore that cannot have them is still attempted, so
-                // that its failure is the KV cache's own line in the log
-                if (do_load) {
-                    pool_room_for_restore(*ret, task.tokens);
-                }
+                // [cache-restore] the cells are decided before any byte is read: a restore that cannot have
+                // them costs the comparison in the log and nothing else, and its entry stays on disk for the
+                // next turn instead of being read and then refused by the KV cache
+                bool load_now = do_load && pool_room_for_restore(*ret, task.tokens);
 
                 const auto lora = get_task_lora(task);
 
-                if (do_load && !ret->prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (load_now && !ret->prompt_load(*prompt_cache, task.tokens, lora)) {
                     ret->prompt_clear();
 
                     // with a unified KV cache, the restore can fail because idle sequences still hold the cells

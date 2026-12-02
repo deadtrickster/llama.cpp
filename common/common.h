@@ -687,6 +687,7 @@ struct common_params {
     // final state (~12.7x at wt=4096 over 100k tokens). phase 4's incremental row groups flip it on
     int32_t cache_wt_tokens      = 0;      // min tokens past the written point before a prefill chunk is written through (0 = off)
     int32_t cache_wt_permit_mib  = 0;    // [cache-wt] host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
+    int32_t cache_restore_unit_mib = 256; // [cache-restore] read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
 
     // llama-connect params
     bool        server_connect      = false;

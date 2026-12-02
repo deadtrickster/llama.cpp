@@ -5,6 +5,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -250,6 +251,12 @@ struct server_prompt_cache {
     // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is
     // trusted for the length the seat itself submitted, for nothing longer or shorter
     bool adopt_disk_copy(const server_prompt & prompt, int n_written);
+
+    // [cache-restore] a spilled state comes back in units of this many MiB, and `restore_yield` runs each
+    // unit with the task queue drained around it, so a multi-gigabyte read does not hold the server thread
+    // for its whole length. unit 0 = read it in one go; no callback = run the unit inline
+    int32_t restore_unit_mib = 0;
+    std::function<void(const std::function<void()> &)> restore_yield;
 
     // shed one rung of fidelity from `state`, freeing RAM without making it unusable. false once nothing
     // is left to shed, which is the caller's signal to spill it instead
