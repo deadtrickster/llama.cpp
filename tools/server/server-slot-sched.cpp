@@ -1696,6 +1696,14 @@ const server_prompt_cache_state * server_prompt_cache::find(const server_prompt 
     return it == states.end() ? nullptr : &*it;
 }
 
+// [cache-restore] a model whose sequence state is one position rather than per-token rows: recurrent or
+// hybrid. the same predicate the server uses to set n_swa_reuse to 0 (server-context.cpp), and the reason an
+// entry of one can resume only at the tip its state was written at
+static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
+    const llama_model * model = ctx_tgt ? llama_get_model(ctx_tgt) : nullptr;
+    return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
+}
+
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     int lcp_best = 0;
 
@@ -1705,6 +1713,25 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
+        // [cache-restore] a sequence state that lives in one position instead of in per-token rows resumes
+        // where it was written: the end of the entry. a request that does not go past that end has no position
+        // to resume at - re-evaluating an earlier token on a state that already consumed the tip would consume
+        // the tip a second time - so for these models opening the file buys a full prefill. measured on the
+        // recurrent test model with an entry of 199 tokens: the conversation plus one new token reused 199 of
+        // 200; the identical conversation, and a regeneration of its first 168, both read the state and then
+        // processed all of it (cache_n 0, prompt_n 199 / 168). the answer was still the one a server with an
+        // empty cache gives, so the read was pure cost. an entry that still holds context checkpoints has
+        // states below the tip and is left alone - those are what a regeneration lands on in a live slot.
+        // giving an entry that comes back from a file the same reach is phase 3's grid (docs/cache-tier-plan.md).
+        if (it_best->spilled() && it_best->prompt.checkpoints.empty()
+                && tokens_new.size() <= it_best->prompt.tokens.size()
+                && l2_state_is_recurrent(ctx_tgt)) {
+            SRV_INF(" - L2: restore refused: the entry holds a recurrent state at the end of %zu tokens and the request is %zu, so there is no position below the tip to resume at - the entry is kept and the prompt is processed in full\n",
+                    it_best->prompt.tokens.size(), tokens_new.size());
+
+            return true; // nothing read and nothing taken: the entry stays for a request that goes past its tip
+        }
+
         // [l2-spill] the winning entry may have its bulk on disk
         if (!unspill(*it_best)) {
             SRV_WRN("%s", " - L2: failed to read spilled entry back, discarding it\n");
