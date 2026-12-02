@@ -1806,6 +1806,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_REAP_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-wt-tokens"}, "N",
+        string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
+            "past the last written point, so the KV reaches disk during the request instead of at eviction. "
+            "0 = off, and off is the default (default: %d): each snapshot is the whole state, so a prefill "
+            "of N tokens writes (N/wt + 1)/2 times the final state - ~12.7x at wt=4096 over 100k tokens. "
+            "Requires --slot-save-path", params.cache_wt_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-wt-tokens must be non-negative");
+            }
+            params.cache_wt_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_WT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-wt-permit-mib"}, "N",
+        string_format("[cache-wt] host MiB the write-through writer may stage at once; past it a chunk is "
+            "skipped, never waited on. 0 = RAM/128 clamped to 128..1024 MiB (default: %d). "
+            "Requires --slot-save-path", params.cache_wt_permit_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-wt-permit-mib must be non-negative");
+            }
+            params.cache_wt_permit_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_WT_PERMIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

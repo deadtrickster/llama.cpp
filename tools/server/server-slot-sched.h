@@ -152,6 +152,9 @@ struct server_prompt_cache_state {
     }
 };
 
+// [cache-wt] the write-through permit used when --cache-wt-permit-mib is 0: RAM/128, clamped to 128 MiB..1 GiB
+size_t server_prompt_cache_wt_permit_default();
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : (size_t) limit_size_mib);
@@ -229,6 +232,24 @@ struct server_prompt_cache {
     bool spill(server_prompt_cache_state & state, bool release_ram = true);
 
     bool mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false); }
+
+    // [cache-wt] write-through during prefill. `wt_tokens` is the minimum distance past the seat's written
+    // point that makes a chunk worth a write (0 = off); `wt_permit_bytes` caps the host bytes the writer may
+    // hold at once and is charged at submit, released when the result is applied. 0 = unlimited
+    int32_t wt_tokens       = 0;
+    size_t  wt_permit_bytes = 0;
+    size_t  wt_staged_bytes = 0;
+
+    // stage a snapshot of a live sequence's state at `n_tokens` prompt tokens and queue it to the disk tier.
+    // the seat keeps its KV: the entry this creates holds no buffers, only the tokens that name the file.
+    // returns the bytes staged, 0 when the chunk was skipped (no disk tier, permit exhausted, tokens that
+    // cannot be serialized) - the caller leaves its cursor where it was and tries again at the next boundary
+    size_t write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id);
+
+    // true when the file of an entry already on disk holds exactly `prompt`'s state, so saving it is a
+    // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is
+    // trusted for the length the seat itself submitted, for nothing longer or shorter
+    bool adopt_disk_copy(const server_prompt & prompt, int n_written);
 
     // shed one rung of fidelity from `state`, freeing RAM without making it unusable. false once nothing
     // is left to shed, which is the caller's signal to spill it instead

@@ -683,6 +683,10 @@ struct common_params {
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
+    // [cache-wt] off by default: a snapshot is the whole state, so a prefill writes (N/wt + 1)/2 times the
+    // final state (~12.7x at wt=4096 over 100k tokens). phase 4's incremental row groups flip it on
+    int32_t cache_wt_tokens      = 0;      // min tokens past the written point before a prefill chunk is written through (0 = off)
+    int32_t cache_wt_permit_mib  = 0;    // [cache-wt] host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
 
     // llama-connect params
     bool        server_connect      = false;
