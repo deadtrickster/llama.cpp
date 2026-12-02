@@ -84,9 +84,40 @@ def spill_token_ids(path: str) -> list[int]:
     return list(words[3:3 + n_tokens])
 
 
+def spill_checkpoints(path: str) -> list[tuple[int, int]]:
+    """the context checkpoints a spill file carries, as (n_tokens, state_bytes) in the order the writer stored
+    them. after the packed tokens the header holds a u32 count and then, per checkpoint, an i64 n_tokens, an i32
+    id_task and two i32 positions - and since v4, a u64 saying how many bytes of that checkpoint's state follow
+    the payload.
+
+    This is the only way a test can ask where a conversation's resume points sit: the depths are what the grid
+    decides and what a request that diverges is measured against, and neither of those appears in a response."""
+    with open(path, "rb") as f:
+        magic, version = struct.unpack("<II", f.read(8))
+        assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
+        assert version == 4, f"{path}: spill format version {version}, expected 4 - the one that carries checkpoint states"
+        (header_bytes,) = struct.unpack("<Q", f.read(8))
+        hdr = f.read(header_bytes)
+
+    (packed_len,) = struct.unpack("<Q", hdr[:8])
+    off = 8 + packed_len
+    assert off + 4 <= len(hdr), f"{path}: header of {len(hdr)} bytes ends before the checkpoint count"
+    (n_ckpt,) = struct.unpack("<I", hdr[off:off + 4])
+    off += 4
+
+    out = []
+    for i in range(n_ckpt):
+        assert off + 28 <= len(hdr), f"{path}: checkpoint {i} of {n_ckpt} runs past the {len(hdr)}-byte header"
+        n_tokens, _id_task, _pos_min, _pos_max, state_bytes = struct.unpack("<qiiiq", hdr[off:off + 28])
+        out.append((n_tokens, state_bytes))
+        off += 28
+    assert off + 1 <= len(hdr), f"{path}: no deep_reuse flag after {n_ckpt} checkpoints"
+    return out
+
+
 def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int = N_CTX,
                 n_predict: int = 4, pool_static: bool = False,
-                spill_ckpt_mib: int | None = None,
+                spill_ckpt_mib: int | None = None, checkpoint_grid: int | None = None,
                 env: dict | None = None) -> ServerProcess:
     if attention:
         # an attention-only model, already in the test cache. the difference is not the size of the state but
@@ -129,6 +160,8 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     if spill_ckpt_mib is not None:
         # 0 = a spill file carries the checkpoints' metadata only, which is all a v3 file ever held
         sp.cache_spill_checkpoint_mib = spill_ckpt_mib
+    if checkpoint_grid is not None:
+        sp.checkpoint_grid = checkpoint_grid
     sp.server_metrics = True  # /metrics is the probe that asks the queue, and it needs the flag
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": "", **(env or {})}
@@ -174,7 +207,8 @@ def only_the_tip_entry(cache_dir: str) -> None:
 
 
 def leave_a_conversation_on_disk(tmp_path, n_predict: int = N_REPLY, attention: bool = False,
-                                 spill_ckpt_mib: int | None = None) -> tuple[str, int, list[int]]:
+                                 spill_ckpt_mib: int | None = None,
+                                 checkpoint_grid: int | None = None) -> tuple[str, int, list[int]]:
     """run one conversation on a server that writes it through, then shut that server down. the cache
     directory is left holding the state; with it, the token count of the prompt and the token ids of the
     conversation as the disk holds it - the follow-up turn re-sends those, which is the shape a restore can
@@ -183,7 +217,8 @@ def leave_a_conversation_on_disk(tmp_path, n_predict: int = N_REPLY, attention: 
     os.makedirs(cache_dir, exist_ok=True)
     log = str(tmp_path / "server_a.log")
 
-    server = make_server(cache_dir, log, n_predict=n_predict, attention=attention, spill_ckpt_mib=spill_ckpt_mib)
+    server = make_server(cache_dir, log, n_predict=n_predict, attention=attention, spill_ckpt_mib=spill_ckpt_mib,
+                         checkpoint_grid=checkpoint_grid)
     server.start()
     try:
         timings, _ = complete_turn(server, PROMPT_A, n_predict=n_predict)
@@ -471,3 +506,56 @@ def test_a_regeneration_after_a_restart_resumes_below_the_tip(tmp_path):
         assert answer == answer_empty[name], \
             f"the {name} shape answered differently from an empty cache - a resumed state at the wrong depth " \
             f"looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty[name]!r}"
+
+
+GRID = 64  # the test conversation is 231 tokens, so a production grid would never be reached by it
+
+
+def test_a_restored_conversation_has_a_resume_point_on_the_grid(tmp_path):
+    """Where a conversation's resume points sit is a property of the file, not of what the slot happened to do.
+
+    Placement before the grid measured from the last checkpoint (break when `n > last + min_step`), so a chain of
+    them drifted one token per step - measured on this model at 65, 130, 164 - and nothing about a conversation
+    read back from disk said how far below the point a request diverged the nearest state happened to be. On a
+    260k conversation that is the difference between re-prefilling 8k and re-prefilling everything below wherever
+    the chain landed.
+
+    `--checkpoint-grid N` (8192 by default) takes the mid-prompt checkpoints at absolute multiples of N, and with
+    the grid on adds the tail checkpoint at prompt end minus 30: the tip checkpoint sits above a request that
+    diverges inside the last few tokens of the prompt, so without that one the deepest thing such a request can
+    resume at is the last grid point. The states carried are the newest under --cache-spill-checkpoint-mib (the
+    test above), newest first, so the grid is what decides how deep a restored conversation reaches: one carried
+    checkpoint per grid span.
+
+    Read out of the file the conversation left, because the depths are the whole claim - and a request that
+    resumed from a shallower point than the grid promises still answers 200."""
+    cache_dir, n_prompt, _ = leave_a_conversation_on_disk(tmp_path, checkpoint_grid=GRID)
+    only_the_tip_entry(cache_dir)
+    tip = max(spill_files(cache_dir), key=lambda p: int(SPILL_NAME.search(p).group(1)))
+
+    carried = spill_checkpoints(tip)
+    depths = [n for n, state_bytes in carried if state_bytes > 0]
+    assert depths, f"{tip} carries no checkpoint state at all: {carried}"
+
+    on_grid = [d for d in depths if d % GRID == 0]
+    assert len(on_grid) >= 2, \
+        f"no absolute resume points: {tip} carries {carried} and only {on_grid} of those are multiples of the " \
+        f"grid ({GRID}). the relative chain lands one token past each multiple (65, 130, ...), which is a depth " \
+        f"no reader can price in advance"
+
+    spans = [b - a for a, b in zip(on_grid, on_grid[1:])]
+    assert GRID in spans, \
+        f"the grid points {tip} carries are {on_grid}, none two of them one grid span apart ({spans}) - a " \
+        f"divergence between two re-prefills more than the grid promises"
+
+    assert n_prompt - 30 in depths, \
+        f"no tail checkpoint 30 tokens before the end of the {n_prompt}-token prompt: {depths}. the tip " \
+        f"checkpoint sits above a request that diverges inside the last few tokens, so such a request has " \
+        f"nothing below it but the last grid point"
+
+    # and the tail checkpoint the fork already had is still there. the grid adds a resume point, it does not
+    # take one away - a third offset written over the second instead of beside it is exactly how this went
+    # missing the first time this ran: 64, 128, 136, 138 and nothing at the end of the prompt
+    assert n_prompt - 4 in depths, \
+        f"the checkpoint 4 tokens before the end of the {n_prompt}-token prompt is gone: {depths}. a request " \
+        f"that continues the prompt exactly now re-prefills a tail it used to resume above"

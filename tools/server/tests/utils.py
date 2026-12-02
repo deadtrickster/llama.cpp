@@ -138,6 +138,7 @@ class ServerProcess:
     n_cache_reuse: int | None = None
     n_ctx_checkpoints: int | None = None
     checkpoint_min_step: int | None = None
+    checkpoint_grid: int | None = None     # [cache-grid] --checkpoint-grid
     cache_disk: int | None = None
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None      # [cache-wt] --cache-wt-tokens
@@ -360,6 +361,8 @@ class ServerProcess:
             server_args.extend(["--ctx-checkpoints", self.n_ctx_checkpoints])
         if self.checkpoint_min_step is not None:
             server_args.extend(["--checkpoint-min-step", self.checkpoint_min_step])
+        if self.checkpoint_grid is not None:
+            server_args.extend(["--checkpoint-grid", self.checkpoint_grid])
         if self.cache_spill_seconds is not None:
             server_args.extend(["--cache-spill-seconds", self.cache_spill_seconds])
         if self.cache_disk is not None:
