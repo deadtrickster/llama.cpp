@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <system_error>
 
@@ -111,10 +112,10 @@ static const uint32_t L2_SPILL_MAGIC = 0x4C325350; // "L2SP"
 // file holds without touching the KV state behind it:
 //   u32 magic, u32 version, u64 header_bytes (size of everything below, seek target)
 //     u64 n_bytes + bytes           -- server_tokens::serialize()
-//     u32 n_ckpt, per checkpoint: i64 n_tokens, i32 id_task, i32 pos_min, i32 pos_max
-//   <bulk> data.main, data.drft
+//     u32 n_ckpt, per checkpoint: i64 n_tokens, i32 id_task, i32 pos_min, i32 pos_max, u64 state_bytes
+//   <bulk> data.main, data.drft, then the carried checkpoint states concatenated in header order
 // files of another version are ignored, not deleted
-static const uint32_t L2_SPILL_VERSION = 3; // v3 adds the deep_reuse flag to the header
+static const uint32_t L2_SPILL_VERSION = 4; // v3 adds the deep_reuse flag to the header; v4 adds each checkpoint's carried state size
 
 // append-only writer for the fixed-size header section, built in memory so its length is known first
 struct l2_header_writer {
@@ -169,6 +170,10 @@ struct server_prompt_cache::l2_write_job {
     std::string header;           // magic, version, identifying header
     common_state_buf main;
     common_state_buf drft;
+    // [cache-grid] the states of the checkpoints this file carries, concatenated in header order. the
+    // checkpoints themselves are not moved out of the entry: this is a copy of what they already hold, so a
+    // write-through snapshot and an evicted entry both keep working in RAM while the file lands
+    std::vector<char> ckpt;
     size_t      bytes = 0;
     bool        release_ram = false;
     bool        through     = false; // [cache-wt] a write-through copy: the entry never held these bytes
@@ -183,6 +188,10 @@ struct server_prompt_cache::l2_write_job {
 struct l2_spill_index_entry {
     server_tokens tokens;
     std::vector<common_prompt_checkpoint> checkpoints;
+    // [cache-grid] per checkpoint (same order): how many bytes of its state the payload carries, 0 for
+    // metadata only. a checkpoint with no state is not restorable - load_tgt() answers true for an empty
+    // buffer - so this is what tells a reader which of the metadata entries it may turn into a real one
+    std::vector<uint64_t> ckpt_state_bytes;
     bool deep_reuse = false; // persisted so granularity survives a restart
 };
 
@@ -216,18 +225,26 @@ static std::string l2_spill_name(const std::string & model_key, int n_tokens, co
          + ".spill";
 }
 
-static void l2_write_header(std::ostream & f, const server_prompt_cache_state & state, const std::vector<char> & packed) {
+static void l2_write_header(std::ostream & f, const server_prompt_cache_state & state, const std::vector<char> & packed,
+        const std::vector<uint64_t> & ckpt_bytes) {
     l2_header_writer w;
 
     w.put_bytes(packed.data(), packed.size());
 
     const uint32_t n_ckpt = (uint32_t) state.prompt.checkpoints.size();
     w.put(n_ckpt);
+
+    uint32_t i = 0;
     for (const auto & c : state.prompt.checkpoints) {
         w.put((int64_t)   c->n_tokens);
         w.put((int32_t)   c->id_task);
         w.put((llama_pos) c->pos_min);
         w.put((llama_pos) c->pos_max);
+
+        // [cache-grid] v4: how much of this checkpoint's state follows the payload, so a reader that only
+        // wants the metadata still knows which checkpoints it could restore from
+        w.put((uint64_t) (i < ckpt_bytes.size() ? ckpt_bytes[i] : 0));
+        i++;
     }
 
     // one flag byte after the checkpoint metadata
@@ -307,7 +324,15 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
             return false;
         }
 
+        // v2 and v3 files carry no checkpoint state at all
+        uint64_t state_bytes = 0;
+        if (version >= 4 && !r.get(state_bytes)) {
+            SRV_WRN(" - L2: malformed checkpoint state section in %s\n", path.c_str());
+            return false;
+        }
+
         out->checkpoints.push_back(std::move(c));
+        out->ckpt_state_bytes.push_back(state_bytes);
     }
 
     // v2 files predate the flag and read as false
@@ -594,6 +619,88 @@ size_t server_prompt_cache_wt_permit_default() {
     return 128ull * mib;
 }
 
+// [cache-grid] decide which checkpoints a spill file carries the state of, newest first, under the entry's
+// byte budget and the count cap, and return the per-checkpoint sizes in header order (0 = metadata only).
+// the newest are the useful ones: a regeneration diverges near the end of the conversation, and the reuse loop
+// lands on the deepest checkpoint at or below where it diverges. the first one that does not fit stops the
+// walk - an older checkpoint is a worse resume point, not a way to spend the rest of the budget - and a
+// checkpoint whose state the slot never took (data_tgt empty) is skipped. sized separately from collecting so
+// a caller can weigh the cost before it copies anything
+static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt) {
+    // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
+    // sort can order. ascending, as stored - which is the order the header lists them in
+    std::vector<const common_prompt_checkpoint *> ckpts;
+    ckpts.reserve(prompt.checkpoints.size());
+    for (const auto & c : prompt.checkpoints) {
+        ckpts.push_back(c.get());
+    }
+
+    std::vector<uint64_t> sizes(ckpts.size(), 0);
+
+    if (budget == 0 || max_ckpt <= 0) {
+        return sizes;
+    }
+
+    std::vector<size_t> order(ckpts.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return ckpts[a]->n_tokens > ckpts[b]->n_tokens;
+    });
+
+    size_t carried = 0;
+    size_t used    = 0;
+
+    for (const auto i : order) {
+        const size_t n = ckpts[i]->data_tgt.size();
+        if (n == 0) {
+            continue;
+        }
+        if ((int) carried >= max_ckpt || used + n > budget) {
+            break;
+        }
+
+        sizes[i]  = n;
+        used     += n;
+        carried++;
+    }
+
+    return sizes;
+}
+
+// the states themselves, concatenated in the order the header lists their checkpoints - which is what lets
+// unspill() slice the blob with only the sizes the header carried. copied, not aliased: the checkpoint objects
+// are shared with the slot and the entry can be erased while this write is in flight
+static void l2_collect_ckpt_state(const server_prompt & prompt, const std::vector<uint64_t> & sizes,
+        std::vector<char> & blob) {
+    size_t total = 0;
+    for (const auto n : sizes) {
+        total += n;
+    }
+
+    blob.clear();
+    blob.reserve(total);
+
+    size_t i = 0;
+    for (const auto & c : prompt.checkpoints) {
+        if (i >= sizes.size()) {
+            break;
+        }
+        if (sizes[i] != 0) {
+            const auto & d = c->data_tgt;
+            blob.insert(blob.end(), (const char *) d.data(), (const char *) d.data() + d.size());
+        }
+        i++;
+    }
+}
+
+static size_t l2_sum(const std::vector<uint64_t> & sizes) {
+    size_t res = 0;
+    for (const auto n : sizes) {
+        res += n;
+    }
+    return res;
+}
+
 bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
     if (disk_dir.empty()) {
         return false;
@@ -634,11 +741,17 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
     // poll_writes() brings them back for a mirror or a failed write
     auto job = std::make_shared<l2_write_job>();
     job->path = disk_dir + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
+
+    // [cache-grid] the checkpoint states travel with the entry's own state, so the conversation this file
+    // describes has somewhere below the tip to resume at after a restart
+    const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max);
+    l2_collect_ckpt_state(state.prompt, ckpt_bytes, job->ckpt);
+
     {
         std::ostringstream hdr(std::ios::binary);
         hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
         hdr.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
-        l2_write_header(hdr, state, packed);
+        l2_write_header(hdr, state, packed, ckpt_bytes);
         job->header = hdr.str();
     }
     job->main = std::move(state.data.main);
@@ -720,18 +833,27 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
         return 0;
     }
 
+    // [cache-grid] the checkpoints the snapshot can resume from, sized before the permit is weighed: a
+    // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
+    // them too. they are what makes a snapshot restored after a restart resumable below its tip
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max);
+    const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
+
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
     // nothing else is staged - refusing it would switch write-through off for exactly the conversations it
     // is worth most to, and one oversized job is still one job
-    if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes > wt_permit_bytes) {
+    if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes_all > wt_permit_bytes) {
         SRV_INF(" - L2: write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
-                n_tokens, bytes / (1024.0 * 1024.0), wt_staged_bytes / (1024.0 * 1024.0), wt_permit_bytes / (1024.0 * 1024.0));
+                n_tokens, bytes_all / (1024.0 * 1024.0), wt_staged_bytes / (1024.0 * 1024.0), wt_permit_bytes / (1024.0 * 1024.0));
         return 0;
     }
 
     auto job = std::make_shared<l2_write_job>();
     job->path    = disk_dir + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
+
+    l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+
     {
         server_prompt_cache_state hdr_state;
         hdr_state.prompt = prefix.clone();
@@ -739,7 +861,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
         std::ostringstream hdr(std::ios::binary);
         hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
         hdr.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
-        l2_write_header(hdr, hdr_state, packed);
+        l2_write_header(hdr, hdr_state, packed, ckpt_bytes);
         job->header = hdr.str();
     }
 
@@ -769,10 +891,10 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     job->n_tokens = n_tokens;
     job->t_start  = ggml_time_us();
 
-    wt_staged_bytes += bytes;
+    wt_staged_bytes += bytes_all;
     l2_enqueue(std::move(job));
 
-    return bytes;
+    return bytes_all;
 }
 
 // [cache-wt] the seat is being saved and its rows are already in a file: the entry takes the prompt's
@@ -861,6 +983,7 @@ void server_prompt_cache::l2_worker() {
             f.write(job->header.data(), (std::streamsize) job->header.size());
             l2_write_vec(f, job->main);
             l2_write_vec(f, job->drft);
+            l2_write_vec(f, job->ckpt); // [cache-grid] the carried checkpoint states, empty when none were picked
             f.flush();
             if (!f.good()) {
                 job->status = -1;
@@ -915,7 +1038,8 @@ void server_prompt_cache::poll_writes() {
     // given back, on the server thread, so the charge and the release are in one place
     for (const auto & job : done) {
         if (job->through) {
-            wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes);
+            // the checkpoint states were staged too, so they are given back too
+            wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes + job->ckpt.size());
         }
     }
     for (auto & job : done) {
@@ -950,7 +1074,7 @@ void server_prompt_cache::poll_writes() {
             continue;
         }
         state.spill_path  = job->path;
-        state.spill_bytes = job->bytes;
+        state.spill_bytes = job->bytes + job->ckpt.size(); // [cache-grid] the file's whole payload
         if (job->through) {
             // the entry never held these bytes: the file is its only copy, so it is a disk-only index entry
             state.resident = false;
@@ -963,10 +1087,11 @@ void server_prompt_cache::poll_writes() {
             state.data.drft = std::move(job->drft);
         }
         const double t_ms = (ggml_time_us() - job->t_start) / 1000.0;
+        const size_t written = job->bytes + job->ckpt.size();
         SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
                 job->through ? "wrote through" : state.write_release ? "spilled" : "mirrored",
-                job->n_tokens, job->bytes / (1024.0 * 1024.0), t_ms,
-                (job->bytes / 1e9) / (t_ms / 1000.0), job->path.c_str());
+                job->n_tokens, written / (1024.0 * 1024.0), t_ms,
+                (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
         state.write_release = false;
 
         // the longer snapshot of this conversation has landed: the older file it supersedes goes now, never before
@@ -1096,7 +1221,73 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         SRV_WRN(" - L2: truncated payload in %s\n", state.spill_path.c_str());
         return false;
     }
+
+    // [cache-grid] the checkpoint states this file carries, if it carries any. they are what turns a restored
+    // conversation from "readable only at its tip" into one a regeneration can land on: the reuse loop walks
+    // the checkpoints newest-first and stops at the first whose positions reach below where the prompt
+    // diverges. an entry this process spilled has its live checkpoint objects already, so it has none to read
+    // and spilled_ckpt_bytes is empty for it; a v2 or v3 file has no section at all, and index_disk read 0 for
+    // every checkpoint, so nothing is read here either
+    size_t ckpt_restored = 0;
+
+    if (!state.spilled_ckpt_bytes.empty()) {
+        std::vector<char> blob;
+        if (!l2_read_vec_units(f, blob, unit_bytes, run)) {
+            SRV_WRN(" - L2: truncated checkpoint states in %s\n", state.spill_path.c_str());
+            return false;
+        }
+
+        size_t off = 0;
+
+        for (size_t i = 0; i < state.spilled_checkpoints.size() && i < state.spilled_ckpt_bytes.size(); ++i) {
+            const uint64_t n = state.spilled_ckpt_bytes[i];
+            if (n == 0) {
+                continue;
+            }
+
+            if (off + n > blob.size()) {
+                SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, state.spill_path.c_str());
+                return false;
+            }
+
+            const auto & m = state.spilled_checkpoints[i];
+            off += n;
+
+            // a depth the entry already holds a checkpoint at keeps the one it has
+            const bool have = std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
+                    [&](const auto & c) { return c->n_tokens == m.n_tokens; });
+            if (have) {
+                continue;
+            }
+
+            auto ckpt           = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens      = m.n_tokens;
+            ckpt->pos_min       = m.pos_min;
+            ckpt->pos_max       = m.pos_max;
+            // not a task's checkpoint: the reuse loop aborts the server when a checkpoint belonging to a task
+            // fails to restore, and state read from a file the previous process wrote can legitimately fail
+            ckpt->id_task       = -1;
+            ckpt->data_tgt.resize(n);
+            std::memcpy(ckpt->data_tgt.data(), blob.data() + off - n, n);
+
+            // ascending by depth: the reuse loop walks this list backwards from the newest
+            auto at = state.prompt.checkpoints.begin();
+            while (at != state.prompt.checkpoints.end() && (*at)->n_tokens < ckpt->n_tokens) {
+                ++at;
+            }
+            state.prompt.checkpoints.insert(at, std::move(ckpt));
+
+            ckpt_restored++;
+        }
+    }
+
     f.close();
+
+    if (ckpt_restored > 0) {
+        SRV_INF(" - L2: restored %zu checkpoint state%s with the entry (%d tokens), the newest at %d tokens\n",
+                ckpt_restored, ckpt_restored == 1 ? "" : "s", (int) state.prompt.n_tokens(),
+                (int) state.prompt.checkpoints.back()->n_tokens);
+    }
 
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
     SRV_INF(" - L2: restored %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) from %s\n",
@@ -1434,10 +1625,24 @@ void server_prompt_cache::index_disk() {
         const candidate & c = found[i];
 
         // checkpoints are not spilled (they are shared with the slot and immutable), so the entry
-        // comes back with its final state only; the header keeps their metadata for a reader
+        // comes back with its final state only; the header keeps their metadata for a reader, and a v4 file
+        // carries the state of the newest ones - kept below
         server_prompt_cache_state state;
         state.prompt.tokens     = std::move(c.idx->tokens);
         state.prompt.deep_reuse = c.idx->deep_reuse;
+
+        // [cache-grid] keep the metadata of the checkpoints this file can actually restore from, in header
+        // order and with the byte counts unspill() slices by. a checkpoint whose state the file does not carry
+        // is not kept at all: an object with an empty buffer is worse than no object, because load_tgt()
+        // answers true for it and the reuse loop would then skip tokens nobody computed
+        for (size_t i = 0; i < c.idx->checkpoints.size() && i < c.idx->ckpt_state_bytes.size(); ++i) {
+            if (c.idx->ckpt_state_bytes[i] == 0) {
+                continue;
+            }
+
+            state.spilled_checkpoints.push_back(std::move(c.idx->checkpoints[i]));
+            state.spilled_ckpt_bytes.push_back(c.idx->ckpt_state_bytes[i]);
+        }
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
         state.resident          = false; // on disk, not in RAM
@@ -1602,6 +1807,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.uid         =*/ 0,
         /*.writing     =*/ false,
         /*.write_release =*/ false,
+        /*.degrade_level =*/ 0,
+        /*.spilled_checkpoints =*/ {},
+        /*.spilled_ckpt_bytes  =*/ {},
     });
 
     return &states.back();
@@ -1722,8 +1930,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // processed all of it (cache_n 0, prompt_n 199 / 168). the answer was still the one a server with an
         // empty cache gives, so the read was pure cost. an entry that still holds context checkpoints has
         // states below the tip and is left alone - those are what a regeneration lands on in a live slot.
-        // giving an entry that comes back from a file the same reach is phase 3's grid (docs/cache-tier-plan.md).
-        if (it_best->spilled() && it_best->prompt.checkpoints.empty()
+        // giving an entry that comes back from a file the same reach is phase 3's grid (docs/cache-tier-plan.md):
+        // a spill file now carries the state of its newest checkpoints, and an entry whose file carries them is
+        // read - unspill() turns those into real checkpoints, which is what the regeneration below the tip
+        // lands on. only a file with none of them left is still refused here.
+        if (it_best->spilled() && it_best->prompt.checkpoints.empty() && it_best->spilled_checkpoints.empty()
                 && tokens_new.size() <= it_best->prompt.tokens.size()
                 && l2_state_is_recurrent(ctx_tgt)) {
             SRV_INF(" - L2: restore refused: the entry holds a recurrent state at the end of %zu tokens and the request is %zu, so there is no position below the tip to resume at - the entry is kept and the prompt is processed in full\n",

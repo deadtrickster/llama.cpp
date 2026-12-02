@@ -688,6 +688,7 @@ struct common_params {
     int32_t cache_wt_tokens      = 0;      // min tokens past the written point before a prefill chunk is written through (0 = off)
     int32_t cache_wt_permit_mib  = 0;    // [cache-wt] host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
     int32_t cache_restore_unit_mib = 256; // [cache-restore] read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
+    int32_t cache_spill_ckpt_mib   = 512; // [cache-grid] spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
 
     // llama-connect params
     bool        server_connect      = false;
