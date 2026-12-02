@@ -96,3 +96,44 @@ before it.
 ## Decisions
 
 Recorded as each phase lands.
+
+### Phase 1: write-through with one bounded writer
+
+**Where the cursor lives**: on the seat, `server_slot::wt_n_tokens` - the number of prompt tokens whose KV
+rows have been handed to the writer and accepted. It is the seat's, not the cache entry's, because during
+prefill the conversation has no cache entry: the KV lives in the pool and the seat is the only thing that
+knows how far it has gone. The submitter advances it when the submit is accepted (not when the write
+lands), so a chunk skipped for the permit is retried against the same cursor at the next boundary and two
+submits never cover the same rows. Set to the restored prompt's length when a state is loaded into the
+seat, reset to 0 with the seat.
+
+**What is written**: one whole state snapshot of the sequence at `n_tokens` prompt tokens, taken with
+`llama_state_seq_get_data_ext` right after the `decode()` that placed those rows, through the existing
+L2 format. Not incremental rows - those are phase 4. The file is named by the hash of its tokens as every
+spill file is, so the snapshot of a prefix is the same file a later save of that prefix would write, and a
+restart finds it through `index_disk()` with no new format.
+
+**Which writer queue**: the one that exists. `l2_write_job` gains a `through` flag; the thread, the queue,
+`poll_writes()` and the disk budget are unchanged. A write-through job holds a *copy* of the state (the
+seat keeps its KV), so unlike a spill it hands nothing back to the entry when it lands.
+
+**The entry**: created at submit as a disk-only index entry (tokens resident, `resident = false`,
+`writing = true`, no buffers) so that `poll_writes()` can apply the landed file by uid, a prefix match can
+find it immediately, and `pool_room_for_restore` can plan for it. A failed write erases the entry; the
+cursor is not rewound, because a whole-state snapshot at the next boundary covers these rows anyway. It
+costs no RAM-tier budget: `size()` counts buffers and the entry has none.
+
+**The permit**: `wt_permit_bytes`, charged with the size of the staged buffers at submit and released in
+`poll_writes()` when the job's result is applied (the buffers die there, for a landed write and a failed
+one alike). Checked at submit only, never waited on: when it is exhausted the chunk is skipped and logged,
+and the request keeps running. Default `RAM/128` clamped to `128 MiB..1 GiB` over `_SC_PHYS_PAGES`,
+`--cache-wt-permit-mib` overrides it. `--cache-wt-tokens` (default 4096) is the minimum distance past the
+cursor; 0 disables write-through. With no `--slot-save-path` there is no disk tier and write-through is
+inert, so the default changes nothing for a server that does not use the disk cache.
+
+**Eviction of rows already on disk**: `prompt_state_save` asks the cache to adopt a write-through file
+before it copies the KV: if the seat's cursor says it wrote exactly this prompt length and an entry holds
+those tokens on disk, the entry takes the seat's prompt metadata (checkpoints, pins, turn starts) and
+stays disk-only. The RAM tier never sees those bytes and the eviction writes nothing new. Adoption is
+narrowed to the cursor match on purpose - the file is trusted only for the prefix the seat itself
+submitted.
