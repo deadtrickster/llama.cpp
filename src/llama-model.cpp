@@ -1490,6 +1490,7 @@ struct llama_model::impl {
     std::vector<layer_dev> dev_layer;
 
     bool has_tensor_overrides;
+    bool has_device_tensor_overrides; // an override that places tensors on a non-host buffer
 
     std::vector<float> tensor_split_owned;
 };
@@ -1564,6 +1565,12 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         this->params.tensor_split = pimpl->tensor_split_owned.data();
     }
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+    pimpl->has_device_tensor_overrides = false;
+    for (const auto * o = params.tensor_buft_overrides; o && o->pattern; ++o) {
+        if (o->buft == nullptr || !ggml_backend_buft_is_host(o->buft)) {
+            pimpl->has_device_tensor_overrides = true;
+        }
+    }
 }
 
 llama_model::~llama_model() {
@@ -2969,6 +2976,10 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
 
 bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
+}
+
+bool llama_model::has_device_tensor_overrides() const {
+    return pimpl->has_device_tensor_overrides;
 }
 
 const ggml_tensor * llama_model::get_tensor(const char * name) const {
