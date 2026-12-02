@@ -105,7 +105,20 @@ prefill the conversation has no cache entry: the KV lives in the pool and the se
 knows how far it has gone. The submitter advances it when the submit is accepted (not when the write
 lands), so a chunk skipped for the permit is retried against the same cursor at the next boundary and two
 submits never cover the same rows. Set to the restored prompt's length when a state is loaded into the
-seat, reset to 0 with the seat.
+seat.
+
+It is not cleared when the request ends. The written point describes the conversation, and the conversation
+outlives the request: the rows are on disk whether or not the seat is still busy. It goes to 0 when the
+prompt goes (prompt_clear, a lora change, a child or stateless task releasing its seat) and when the rows
+move out from under it (context shift, which rewrites the token list and shifts the positions). When a seat
+hands its sequence over, the cursor travels with the prompt - into the sequence record on `seat_release()`,
+back on `seat_acquire()` - so an idle conversation evicted much later is still known to be on disk.
+
+**When it writes**: every `--cache-wt-tokens` past the cursor, checked after a `decode()` that succeeded, so
+the snapshot is of rows the context has placed and not of a half-applied batch; and once more, forced,
+when the reply ends. The forced write is what makes the property worth having: the generated rows are part
+of the conversation the next turn restores, and a snapshot taken only at the end of the prompt would leave
+them to be written by the eviction after all.
 
 **What is written**: one whole state snapshot of the sequence at `n_tokens` prompt tokens, taken with
 `llama_state_seq_get_data_ext` right after the `decode()` that placed those rows, through the existing
@@ -127,9 +140,21 @@ costs no RAM-tier budget: `size()` counts buffers and the entry has none.
 `poll_writes()` when the job's result is applied (the buffers die there, for a landed write and a failed
 one alike). Checked at submit only, never waited on: when it is exhausted the chunk is skipped and logged,
 and the request keeps running. Default `RAM/128` clamped to `128 MiB..1 GiB` over `_SC_PHYS_PAGES`,
-`--cache-wt-permit-mib` overrides it. `--cache-wt-tokens` (default 4096) is the minimum distance past the
-cursor; 0 disables write-through. With no `--slot-save-path` there is no disk tier and write-through is
-inert, so the default changes nothing for a server that does not use the disk cache.
+`--cache-wt-permit-mib` overrides it. `--cache-wt-tokens` is the minimum distance past the cursor; 0 disables
+write-through. With no `--slot-save-path` there is no disk tier and write-through is inert, so the default
+changes nothing for a server that does not use the disk cache.
+
+**The default is 0 - write-through is off.** What it costs is not the request path but the disk: each snapshot
+is the whole state, so a prefill of N tokens with `wt = --cache-wt-tokens` writes N/wt snapshots whose sizes
+run from one chunk to the full state - `(N/wt + 1)/2` times the final state in bytes. Measured at `wt=32` over
+a 231-token conversation: writes of 0.217, 0.266, 0.314, 0.362, 0.417 and 0.518 MiB, 2.1 MiB total for a
+0.52 MiB state (4.1x, the formula's 4.1). At the 4096 that was written here first, a 100k-token conversation
+is ~12.7x its state - tens of gigabytes of NVMe written per long conversation, which is not a default anyone
+should ship. Off also keeps the cache's existing behaviour: with write-through on, the entry a conversation
+ends at covers its generated reply and the mirror pass finds the rows already on disk, and several tests of
+the ladder and of slot save/restore read those older shapes. The mechanism is complete and tested (the phase
+1 tests pass `--cache-wt-tokens` explicitly); **phase 4 - content-addressed row groups, which write only the
+rows that are new - is what flips this default on.**
 
 **Eviction of rows already on disk**: `prompt_state_save` asks the cache to adopt a write-through file
 before it copies the KV: if the seat's cursor says it wrote exactly this prompt length and an entry holds
@@ -137,3 +162,38 @@ those tokens on disk, the entry takes the seat's prompt metadata (checkpoints, p
 stays disk-only. The RAM tier never sees those bytes and the eviction writes nothing new. Adoption is
 narrowed to the cursor match on purpose - the file is trusted only for the prefix the seat itself
 submitted.
+
+The save settles the write queue first, and waits for that entry's own snapshot if it is still on its way
+out. Waiting looks like the thing phase 1 promised not to do, but the promise was about the request path:
+nobody is blocked behind a write-through job while it generates. An eviction is the opposite moment - the
+conversation is finished, the alternative is copying the same megabytes out of the pool a second time, and
+the spill path already waits for its own write for the same reason. The server thread is what applies a
+landed write and it does not run while every slot is idle, so without this the file of a conversation that
+ended two seconds ago is invisible to the eviction that wants it.
+
+**The flush adopts too**: `flush_prompt` saves a sequence with its own cursor (`seq_wt_written`), not with 0.
+Idle sleep and shutdown are the two moments a file has to be complete before the process or the model goes,
+and the flush is where the adoption matters most. Passing 0 there cost more than a duplicated write: the
+flush saw a disk-only entry as "not cached" (`contains()` looks at resident entries, deliberately), created a
+second entry for the same conversation, and the first entry went with it - so when the seat's snapshot landed,
+`poll_writes()` found no entry for its uid, applied its orphan rule and unlinked the file. The file a
+write-through snapshot writes and the file the flush writes for the same tokens are the *same path* - the name
+is the hash of the tokens - so the orphan rule deleted the state the flush had just written. Measured, one
+shutdown: `adopted the write-through file of 231 tokens (0.518 MiB), nothing to spill`, then
+`dropping the orphaned file of 171 tokens, its entry went: l2p-...-171-...spill`. Adoption is now on the
+flush path, one entry per conversation, and the sleep/wake test's conversation comes back.
+
+**`release_superseded` releases strictly shorter entries.** An entry with the same token count and the same
+tokens names the same file, so releasing it unlinks the state the entry that just landed is pointing at.
+
+**Every path that deletes a spill file says so.** `erase()` and the orphan rule in `poll_writes()` were
+silent, and a cache that loses bytes without a line in the log costs a minute of guessing per hypothesis;
+both now name the token count and the path.
+
+**What the entry covers**: the conversation as it ended - prompt and the reply generated from it. A follow-up
+that re-sends that history is served from the file; a request that re-sends only the prompt (a regeneration)
+finds nothing, because the entry is longer than the request and a prefix match needs the entry to be the
+shorter side. Before write-through that case sometimes hit a mid-conversation entry the eviction had left
+behind; the snapshot ladder keeps only its newest file precisely so that disk usage stays bounded, so the
+regeneration pays the prefill. This is the trade, made on purpose.
+
