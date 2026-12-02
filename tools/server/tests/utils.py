@@ -142,6 +142,7 @@ class ServerProcess:
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None      # [cache-wt] --cache-wt-tokens
     cache_wt_permit_mib: int | None = None  # [cache-wt] --cache-wt-permit-mib
+    cache_restore_unit_mib: int | None = None  # [cache-restore] --cache-restore-unit-mib
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static
@@ -363,6 +364,8 @@ class ServerProcess:
             server_args.extend(["--cache-wt-tokens", self.cache_wt_tokens])
         if self.cache_wt_permit_mib is not None:
             server_args.extend(["--cache-wt-permit-mib", self.cache_wt_permit_mib])
+        if self.cache_restore_unit_mib is not None:
+            server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.pool_min_ctx is not None:

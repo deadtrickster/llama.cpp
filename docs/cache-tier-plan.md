@@ -197,3 +197,62 @@ shorter side. Before write-through that case sometimes hit a mid-conversation en
 behind; the snapshot ladder keeps only its newest file precisely so that disk usage stays bounded, so the
 regeneration pays the prefill. This is the trade, made on purpose.
 
+### Phase 2: planned restore
+
+**The plan is asked before the file is opened.** `pool_room_for_restore` prices the entry that `find()` would
+pick - the same `find_better` `load()` uses, so the plan and the restore cannot disagree about which entry is
+being talked about - runs the existing ladder for it, and its answer is now acted on: a refusal skips the
+read. Before this the ladder ran for the restore and its answer was thrown away, with a comment saying a
+restore that could not have its cells should be attempted anyway "so that its failure is the KV cache's own
+line in the log". It got that line, and paid for it with the whole read: the file came into host buffers,
+was handed to `state_seq_set_data`, was refused there, and the turn prefilled anyway. Now the answer is a
+boolean the load obeys, and a refused restore costs one warning line.
+
+**What a refusal says**: both prices, in the units each is measured in - the bytes the read would have taken
+and the tokens the prefill will take at the rate the server has actually measured (`metrics.prompt`), with
+"no rate measured yet" on a server that has served nothing. The entry stays on disk. Measured, the first
+request of a fresh server against a 255-token entry and a static 256-cell pool:
+
+```
+[pool] a cached conversation coming back: 255 tokens, 1 more cells than the pool has free
+[pool] a cached conversation coming back: 255 tokens do not fit and the pool cannot grow (256 cells, 0 held, 256 free, 256 reachable); it will be prefilled
+[pool] restore refused: reading 0.555 MiB vs prefilling 255 tokens with no rate measured yet; the entry is kept on disk
+```
+
+and no `L2: restored` line, because nothing was read.
+
+**The units**: `--cache-restore-unit-mib` (default 256, 0 = read it in one go). The payload of a spill file
+is a length prefix and two blobs; each blob is read in units of N MiB and each unit runs inside
+`queue_tasks.yield_to_queue`. The phase said "yield to decode between units" and there is no decode to yield
+to: one server thread runs the loop, so nothing is decoding while a restore reads. What the yield does buy is
+the thing the same call buys the decode loop - the queue worker drains tasks while the server thread is busy,
+so a cancel, a `/slots` or a `/metrics` scrape is answered in the middle of a long read instead of after it.
+While yielding, `process_single_task` accepts only `METRICS` and `SLOT_GET`, which is also what makes the
+yield safe: `unspill()` holds a reference into `states` for the length of the read, and no task that could
+insert, erase or spill an entry runs. The buffers are resized before the first unit, so a reader that walks
+the cache during a unit sees a stable entry with its final size. `yield_to_queue` asserts that it is not
+nested; a completion task never reaches `get_available_slot` while another yield is in flight, because the
+worker declines every task but those two while a yield is active.
+
+**Test hooks**: `LLAMA_SERVER_RESTORE_UNIT_BYTES` and `LLAMA_SERVER_RESTORE_DELAY_MS`, the pair of
+`LLAMA_SERVER_L2_WRITE_DELAY_MS`. With 64 KiB units and 60 ms per unit, an 18 MB test model's state is a
+few hundred milliseconds of yield windows, which is what `test_a_long_restore_leaves_the_queue_moving`
+measures: the scrape returns while the request that triggered the restore is still running.
+
+**One constraint the tests found**: the spill file name carries a fingerprint of the model *and* of `n_ctx`
+and `kv_unified` (`build_prompt_cache_model_key`), so a server started with a different context size or a
+different pool layout does not see the previous run's entries at all - they are another layout's files, and
+the ladder never prices them. That is the right verdict - a state saved for another layout is not this pool's
+to read - and worth knowing for phase 5, where the namespace is made explicit instead of being hashed
+together with the model.
+
+**An entry longer than the request is read and then not used.** Measured the same on the pre-write-through
+server: a 231-token entry (a 168-token prompt plus its 63-token reply) and a request that re-sends the prompt
+give `L2: restored 231 tokens` and then `cache_n: 0, prompt_n: 168` - the bytes came in and the turn prefilled
+anyway. A full-attention KV cache can drop the extra cells and reuse the common prefix; a recurrent state
+resumes only where a snapshot was taken, and nowhere else - that is phase 3's grid. The planner does not price
+this today: it asks whether an entry can be *hosted*, not whether it can be *served from*, and for a state that
+cannot be truncated the check is cheap and the answer is "reading this cannot help". Until it exists, the
+restore tests re-send the conversation as the token ids the spill file's own header carries, which is the one
+shape both sides agree on (and the reply's text re-tokenizing to a different id count on the test model shows
+why a text handle would not do).

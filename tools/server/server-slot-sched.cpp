@@ -390,16 +390,33 @@ static void l2_write_vec(std::ostream & f, const V & v) {
     }
 }
 
+// [cache-restore] read a payload in units: each one is handed to `run`, which is where the caller yields to
+// the task queue, so a multi-gigabyte restore is a series of short stays on the server thread instead of one
+// long one. unit 0 = the whole payload in a single read. the length comes first either way: a truncated
+// file fails at the same place whatever the unit size
 template <typename V>
-static bool l2_read_vec(std::ifstream & f, V & v) {
+static bool l2_read_vec_units(std::ifstream & f, V & v, size_t unit_bytes,
+                              const std::function<void(const std::function<void()> &)> & run) {
     uint64_t n = 0;
     if (!f.read(reinterpret_cast<char *>(&n), sizeof(n))) {
         return false;
     }
+
     v.resize(n);
-    if (n > 0 && !f.read(reinterpret_cast<char *>(v.data()), n)) {
-        return false;
+
+    for (size_t off = 0; off < n;) {
+        const size_t len = unit_bytes > 0 ? std::min<size_t>(unit_bytes, n - off) : (size_t) (n - off);
+        char *       dst = reinterpret_cast<char *>(v.data()) + off;
+
+        bool ok = false;
+        run([&] { ok = (bool) f.read(dst, (std::streamsize) len); });
+
+        if (!ok) {
+            return false;
+        }
+        off += len;
     }
+
     return true;
 }
 
@@ -1045,7 +1062,37 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
-    if (!l2_read_vec(f, state.data.main) || !l2_read_vec(f, state.data.drft)) {
+    // [cache-restore] the units the payload comes back in, and how each one is run: with the task queue
+    // drained around it when the server wired a yield, inline otherwise (an entry read outside the server
+    // loop still has to happen)
+    size_t unit_bytes = restore_unit_mib > 0 ? 1024ull*1024ull*(size_t) restore_unit_mib : 0;
+
+    // test hooks, the pair of LLAMA_SERVER_L2_WRITE_DELAY_MS: a small unit and a slow disk let a test watch
+    // the queue being drained in the middle of a restore instead of after it
+    if (const char * b = std::getenv("LLAMA_SERVER_RESTORE_UNIT_BYTES")) {
+        unit_bytes = (size_t) std::strtoul(b, nullptr, 10);
+    }
+    const int delay_ms = std::getenv("LLAMA_SERVER_RESTORE_DELAY_MS")
+        ? std::atoi(std::getenv("LLAMA_SERVER_RESTORE_DELAY_MS"))
+        : 0;
+
+    const auto run = [&](const std::function<void()> & work) {
+        const auto read_unit = [&] {
+            work();
+            if (delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
+        };
+
+        if (restore_yield) {
+            restore_yield(read_unit);
+        } else {
+            read_unit();
+        }
+    };
+
+    if (!l2_read_vec_units(f, state.data.main, unit_bytes, run) ||
+        !l2_read_vec_units(f, state.data.drft, unit_bytes, run)) {
         SRV_WRN(" - L2: truncated payload in %s\n", state.spill_path.c_str());
         return false;
     }
