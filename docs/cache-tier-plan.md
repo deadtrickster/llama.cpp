@@ -67,10 +67,11 @@ before it.
 
 **3a is done** - a spill file carries the state of an entry's newest context checkpoints, so a conversation
 that comes back from a file resumes below its tip instead of only past it. See *Phase 3a* in the Decisions.
-What is left here is the grid itself and what it makes the ranking mean:
+**3b-1 is done** - `--checkpoint-grid` places them at absolute positions, so the depths a file carries are
+predictable. See *Phase 3b* below. What is left here is what the ranking means:
 
-- Take recurrent-state checkpoints at absolute positions (every `--checkpoint-grid`, default 8192)
-  and at prompt end minus 30. Keep the newest two in RAM; older ones exist only on disk.
+- ~~Take recurrent-state checkpoints at absolute positions (every `--checkpoint-grid`, default 8192)
+  and at prompt end minus 30.~~ Done. Keep the newest two in RAM; older ones exist only on disk - not done.
 - Rank cache matches by the deepest restorable checkpoint, not by raw token match.
 - Remove the ladder's checkpoint thinning (degrade levels 0 and 1); keep level 2 (drop draft state).
 - Test: a 3-turn conversation where turn 3 diverges mid-history re-prefills at most one grid
@@ -316,6 +317,10 @@ recurrent state is larger, the budget is what decides how deep a conversation st
 payload (state plus carried checkpoints) is what `spill_bytes` reports, so the disk budget, the write-through
 permit and the write-through log all count the same number.
 
+*Since 3b* the same entry carries a fifth (65, 130, 136, 138, 164 - the extra one is the prompt-end-30 checkpoint
+the grid's tail offset adds) and the file is 1.37 MiB: one more 173 KiB state, which is the per-checkpoint cost
+above, not a change in it.
+
 **What it buys**, same entry of 231 tokens, same requests, the tree before and after:
 
 | the request | metadata only | 4 checkpoint states carried |
@@ -333,7 +338,59 @@ nothing, because a state restored at the wrong depth returns 200 and text exactl
 a restart and not merely readable. It is also part of why write-through stays off by default until phase 4: the
 same 231-token snapshot went from 0.518 MiB to 1.194 MiB, and every boundary writes a whole snapshot.
 
-**Not done here**: the grid at absolute positions, ranking matches by the deepest restorable checkpoint, and
-retiring the ladder's checkpoint thinning. 3a carries the checkpoints the slot happened to take; a grid is what
-makes their depths predictable, and only then does "deepest restorable" become something the cache can be
-ranked on rather than stumbled into.
+**Not done here**: ranking matches by the deepest restorable checkpoint, and retiring the ladder's checkpoint
+thinning. 3a carries the checkpoints the slot happened to take and 3b puts their depths on a grid; only with the
+depths predictable does "deepest restorable" become something the cache can be ranked on rather than stumbled
+into.
+
+### Phase 3b: the grid, and what it makes the depths mean
+
+**`--checkpoint-grid N` (default 8192) places checkpoints at absolute positions.** The rule before it measured
+from the previous checkpoint (`break the batch when n > last + checkpoint_min_step`), so a chain of them drifted
+one token per step - measured on the recurrent test model at 65, 130, 136, 164 - and nothing about a conversation
+read back from disk said how far below the point a request diverged the nearest state happened to be. The prefill
+now also breaks at multiples of N, so the mid-prompt checkpoints are 8192, 16384, 24576... and the depth a reader
+can resume at follows from the token count. Two details decide whether it actually works:
+
+  - a grid point passes the *checkpoints too close together* test on `>=` rather than `>`:
+    `--checkpoint-min-step` is 8192 by default as well, and a strict test drops every other grid point
+    (`16384 > 8192 + 8192` is false).
+  - the grid **adds** a tail checkpoint instead of replacing one. The tail offsets gain `prompt end - 30` beside
+    `{4 + n_ubatch, 4}`: the tip checkpoint sits *above* a request that diverges inside the last few tokens of a
+    prompt, so without it the deepest thing such a request can resume at is the last grid point. The first version
+    of this change wrote the new offset over the `4` instead of beside it, and the entry lost its prompt-end-4
+    checkpoint - `test_a_restored_conversation_has_a_resume_point_on_the_grid` asserts all five depths, which is
+    how that was caught.
+
+Measured on the recurrent test model (a 168-token prompt, an entry of 231, `--checkpoint-min-step 64`), the entry
+carries **64, 128, 136, 138, 164** where it carried **65, 130, 136, 164**: two exact grid points one span apart,
+the prompt-end-30 resume point, and the prompt-end-4 one still there. One more carried state (173 KiB here),
+so the file went 1,224 KiB -> 1,397 KiB.
+
+**Grid x budget, measured for the production box** (POCKET-Darwin-180B - the same `qwen4exp` arch as the test
+model, read out of the GGUF metadata; the 8180 server's log is not reachable from this session and the server was
+not touched): 48 layers with `full_attention_interval = 4`, so 36 recurrent; `ssm.inner_size 6144`,
+`ssm.state_size 128`, `ssm.conv_kernel 4`, `ssm.group_count 16`. A checkpoint copies its state with
+`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` - the part of the memory that cannot be rolled back, i.e. the recurrent
+state - so its size does not grow with depth:
+
+```
+n_embd_r + n_embd_s = (conv_kernel - 1) * (inner + 2 * groups * state) + state * inner
+                    = 3 * (6144 + 2 * 16 * 128) + 128 * 6144 = 817,152 elements = 3.12 MiB f32 per layer
+36 recurrent layers                                            -> ~112 MiB per checkpoint
+```
+
+(The same formula on the test model predicts 137 KiB against the 173 KiB measured - the difference is the PLE conv
+row - so 110-140 MiB is the honest range for Darwin.)
+
+| `--cache-spill-checkpoint-mib` | `--checkpoint-grid` | carried (at ~112 MiB each) | resume depth below the tip |
+|---|---|---|---|
+| 512 (default) | 8192 (default) | 4 - the 5th does not fit and stops the walk | 32,768 tokens |
+| 512 | 32768 | 4 | 131,072 tokens |
+| 3,584 | 8192 | 8 - the `spill_ckpt_max` cap binds before the budget | 65,536 tokens; all 32 grid points of a 262,144-token context would need the cap raised too |
+
+So at the defaults a regenerated 262k conversation on Darwin re-prefills at most ~33k tokens instead of
+everything below wherever the relative chain happened to have landed, for 448 MiB added to an entry whose whole
+state on that box is already 3.2-8 GB (169 files, 525 GB against `--cache-disk 512000`). At 112 MiB a checkpoint
+is 2-3% of an entry: the byte budget is the dial that decides how deep a conversation stays resumable, not the
+count cap.

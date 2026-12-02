@@ -2290,8 +2290,8 @@ private:
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
         if (params_base.n_ctx_checkpoints > 0) {
-            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
-                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d, grid = %d\n",
+                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, params_base.checkpoint_grid);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -7596,6 +7596,16 @@ private:
                         return n_tokens > last + params_base.checkpoint_min_step;
                     };
 
+                    // [cache-grid] an absolute grid. the fallback above measures from the last checkpoint, so its
+                    // positions drift (a chain of min_step + 1) and nothing about a conversation read back from
+                    // disk says where a resume point sits. a multiple of checkpoint_grid does: a request that
+                    // diverges from a restored conversation at any depth has a checkpoint within one grid span
+                    // below the point it diverged at, which is what bounds its re-prefill
+                    const auto is_grid_point = [&](int n_tokens) {
+                        return params_base.checkpoint_grid > 0 && n_tokens > 0
+                            && n_tokens % params_base.checkpoint_grid == 0;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     // [scheduler] the chunk this prefill may add: what the batch has left, capped by what the
                     // pool can seat - made room for if it can be, else the prefill waits this tick
@@ -7659,6 +7669,12 @@ private:
                             break;
                         }
 
+                        // break on the grid, for the same reason: the checkpoint is taken at the start of the
+                        // next batch, so the batch has to end on the multiple for the checkpoint to land on it
+                        if (do_checkpoint && is_grid_point(slot.prompt.n_tokens())) {
+                            break;
+                        }
+
                         // [divergence-checkpoint] break where the prompt diverged from the cached one
                         if (do_checkpoint && slot.divergence_n > 0 && slot.prompt.n_tokens() == slot.divergence_n) {
                             break;
@@ -7668,13 +7684,20 @@ private:
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
                         //  - 4
+                        //  - 30, with the grid on: the tip checkpoint sits above a request that diverges inside
+                        //    the last few tokens of the prompt, so it cannot be used by that request, and without
+                        //    this the deepest thing it can resume at is the last grid point
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            int checkpoint_offsets[3] = { 4 + n_ubatch, 4, 0 };
+                            int n_offsets = 2;
+                            if (params_base.checkpoint_grid > 0) {
+                                checkpoint_offsets[n_offsets++] = 30;
+                            }
 
                             bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
+                            for (int i = 0; i < n_offsets; i++) {
+                                const int n_last = std::min(n_batch, checkpoint_offsets[i]);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
                                     break;
@@ -7696,6 +7719,7 @@ private:
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
                     const bool is_sched_start = is_checkpoint_due(n_tokens_start);
+                    const bool is_grid_start = is_grid_point(n_tokens_start);
                     const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
 
                     // entire prompt has been processed
@@ -7719,9 +7743,9 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message, is due on the checkpoint_min_step schedule, or we are near the
+                        // message, is due on the checkpoint_min_step schedule, sits on the grid, or we are near the
                         // end of the prompt
-                        if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start) {
+                        if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start) {
                             do_checkpoint = false;
                         }
                     }
@@ -7738,11 +7762,14 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // no need to create checkpoints that are too close together, unless it's the last user message.
+                    // a grid point is exactly checkpoint_min_step past the previous grid point when the two are set
+                    // equal (the default), so it passes on >=: requiring strictly more would drop every other one
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end || is_divergence_start ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
+                            (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

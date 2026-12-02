@@ -1605,7 +1605,7 @@ void server_prompt_cache::index_disk() {
             continue;
         }
         budget += c.bytes;
-        if (n_kept != &c - found.data()) {
+        if (n_kept != (size_t) (&c - found.data())) {
             found[n_kept] = std::move(c);
         }
         n_kept++;
