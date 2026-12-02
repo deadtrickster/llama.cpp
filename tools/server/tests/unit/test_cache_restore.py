@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import shutil
 import struct
 import threading
 import time
@@ -8,7 +9,7 @@ import time
 import pytest
 from utils import *
 
-# [cache-restore] Bringing a spilled conversation back. Three properties, none of them visible in a response
+# [cache-restore] Bringing a spilled conversation back. Four properties, none of them visible in a response
 # body on its own, all read out of the server log next to the timings that carry the reuse:
 #
 #   - a conversation the previous run left on disk comes back as state, not as a prefill
@@ -16,6 +17,8 @@ from utils import *
 #     the entry stays for the next turn, and the request is served by prefilling
 #   - the read is a series of units with the task queue drained between them, so a long restore does not hold
 #     the server thread for its whole length
+#   - a model that keeps recurrent state has that state at the tip of the entry, so an entry of one is refused
+#     (not read) for a request that does not go past the tip - see the last test for all three shapes
 #
 # Same tiny qwen4exp as the write-through tests (recurrent state, so one whole sequence is the unit of a
 # snapshot), CPU only, and the model is a test input rather than a download, so the tests skip when it is not
@@ -60,11 +63,10 @@ def spill_token_ids(path: str) -> list[int]:
 
     A test cannot hold a conversation by its text: the entry on disk ends with the tokens the model
     generated, and their text re-tokenizes to a different number of ids. The file's own list is the exact
-    handle, and the server takes a prompt as a list of token ids. Whether the request is the entry's length or
-    shorter than it is what the reuse then depends on: an attention sequence matches its cached rows and reuses
-    either way, a recurrent one resumes only at a context checkpoint, so a conversation restored to disk
-    prefills after the read whatever the request looks like (measured on the pre-write-through binary, with a
-    spilled entry whose header held four checkpoints: restored 199 tokens, then cache_n 0 / prompt_n 199)."""
+    handle, and the server takes a prompt as a list of token ids. What the request then reuses depends on the
+    model class: an attention sequence matches its cached rows and reuses whatever the request's length is, a
+    recurrent one keeps its state at the tip the entry was written at and resumes only for a request that goes
+    past it (the last test measures all three shapes)."""
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
@@ -88,9 +90,8 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     if attention:
         # an attention-only model, already in the test cache. the difference is not the size of the state but
         # what a restored state can be resumed at: an attention sequence matches its cached rows directly, so
-        # the reuse a restart earned shows up in the timings. a recurrent sequence is resumed at a context
-        # checkpoint and nowhere else, and none of the checkpoints a snapshot carries is the one the request
-        # diverges at - see the note on the third test.
+        # the reuse a restart earned shows up in the timings for any request length. a recurrent sequence keeps
+        # its state at one position - the tip the entry was written at - and resumes only for a request past it
         sp = ServerPreset.tinyllama2()
         sp.n_ctx = n_ctx
     else:
@@ -117,9 +118,9 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     sp.cache_wt_tokens = 32   # so the conversation is on disk before any eviction happens
     if not attention:
         # the checkpoint machinery a recurrent conversation needs to be offered reuse at all (the same trio
-        # unit/test_recurrent_cache_reuse.py sets). it changes nothing about these results - the restored
-        # recurrent state still prefills, see the note on the third test - but without it the server would
-        # refuse the request field and the tests would be measuring a refused path instead of a restore
+        # unit/test_recurrent_cache_reuse.py sets). it is what lets a regeneration reuse 164 of 168 inside a
+        # live slot; the disk tier carries only the checkpoints' metadata, so an entry that comes back from a
+        # file has nothing below its tip - that is the gap the last test measures
         sp.n_cache_reuse = N_CACHE_REUSE
         sp.n_ctx_checkpoints = 64
         sp.checkpoint_min_step = 64
@@ -242,7 +243,9 @@ def test_a_restore_the_pool_cannot_host_is_refused_without_reading(tmp_path):
         f"a refused restore still read {RESTORED.findall(text)} in for nothing:\n" \
         + "\n".join(evidence[-25:])
     # the plan says both prices, so the refusal can be reviewed without re-running it
-    refused_line = [line for line in text.splitlines() if REFUSED.search(line)][0]
+    refused = [line for line in text.splitlines() if REFUSED.search(line) and "vs prefilling" in line]
+    assert refused, f"no refusal line comparing the costs:\n" + "\n".join(evidence[-25:])
+    refused_line = refused[0]
     assert "reading" in refused_line and "vs prefilling" in refused_line, \
         f"the refusal does not compare the costs: {refused_line}"
     assert timings["cache_n"] == 0, f"the turn claims reuse it did not get: {timings}"
@@ -256,12 +259,10 @@ def test_a_long_restore_leaves_the_queue_moving(tmp_path):
     The disk is made slow and the units small (the pair of LLAMA_SERVER_L2_WRITE_DELAY_MS): with the state
     read in 64 KiB units at 60 ms each, a restore is a few hundred milliseconds of queue-yielding windows.
 
-    This one runs on the recurrent model, and asks nothing of the reuse accounting - which is honest, because
-    a recurrent conversation restored from disk prefills anyway: the state comes back (the log says so, in
-    tokens and MiB and milliseconds) but the sequence resumes only at a context checkpoint and the request
-    never lands on one. Measured identically on the pre-write-through binary with a spilled entry whose header
-    held four checkpoints: restored 199 tokens, then cache_n 0 / prompt_n 199. Making a restored recurrent
-    state a thing a turn is served from is phase 3's grid of snapshots, not this change's."""
+    This one runs on the recurrent model, with the request one token past the entry: a recurrent state resumes
+    for a request that goes past its tip (cache_n 199 of 200, measured) and that is the shape where a restore
+    - and therefore a read worth yielding between - exists. the shapes that are refused before the file is
+    opened are the last test's."""
     cache_dir, _, conversation = leave_a_conversation_on_disk(tmp_path)
     log = str(tmp_path / "server_b.log")
 
@@ -276,7 +277,9 @@ def test_a_long_restore_leaves_the_queue_moving(tmp_path):
     done_at: list[float] = []
 
     def run_request():
-        timings.update(complete(server, conversation))
+        # one token past the entry: a recurrent state resumes for a request that goes past its tip, and this
+        # test needs the read to actually happen (see the last test for the shapes that are refused instead)
+        timings.update(complete(server, conversation + [conversation[-1]]))
         done_at.append(time.monotonic())
 
     thread = threading.Thread(target=run_request, daemon=True)
@@ -311,3 +314,68 @@ def test_a_long_restore_leaves_the_queue_moving(tmp_path):
     assert scrape_at - t0 < 0.5 * restore_ms / 1000.0, \
         f"the scrape waited {scrape_at - t0:.3f} s of a {restore_ms} ms restore: no yield between units"
     assert done_at[0] - started_at > 0.1, "the request finished before the scrape could be mid-restore"
+
+
+def test_a_restored_recurrent_state_is_not_read_for_a_request_that_cannot_resume(tmp_path):
+    """A recurrent or hybrid model keeps its sequence state in ONE position: the tip the entry was written at.
+    So an entry of one resumes only for a request that goes past that tip - and reading it for a request that
+    does not is a file opened for a full prefill.
+
+    Measured on the pristine pre-write-through HEAD with an entry of 199 tokens, three shapes:
+
+      conversation + one new token : restored, cache_n 199 / prompt_n 1   <- a real next turn
+      the identical conversation   : restored, cache_n 0 / prompt_n 199   <- the read bought nothing
+      a regeneration (first 168)   : restored, cache_n 0 / prompt_n 168   <- same
+
+    The last two also answered exactly what a server with an empty cache answered, so nothing was served wrong -
+    the state was just never usable: re-evaluating an earlier token on a state that already consumed the tip
+    would consume the tip twice. In a live slot the same regeneration reuses 164 of 168, because the slot holds
+    context checkpoints - states below the tip - and index_disk carries only their metadata, not their state.
+    What this commit does is refuse the read up front and say why; what makes the two shapes reuse is phase 3's
+    grid of snapshots (docs/cache-tier-plan.md)."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path)
+    n_entry = len(conversation)
+
+    def shape(dir_name: str) -> str:
+        # each shape gets its own copy of the cache: the extend case leaves a longer entry behind, and the
+        # two refusal cases must be judged against the entry the conversation actually ended at
+        dst = str(tmp_path / dir_name)
+        shutil.copytree(cache_dir, dst)
+        return dst
+
+    def run(dir_name: str, prompt, log_name: str) -> tuple[dict, str]:
+        log = str(tmp_path / log_name)
+        server = make_server(dir_name, log)
+        server.start()
+        try:
+            timings = complete(server, prompt)
+            text = read_log(log)
+        finally:
+            server.stop()
+        return timings, text
+
+    # 1. one token past the tip: read, and the whole conversation reused
+    timings, text = run(shape("cache_extend"), conversation + [conversation[-1]], "extend.log")
+    evidence = log_lines(text, "L2:", "[pool]")
+    assert RESTORED.search(text), \
+        f"a request past the tip should read the entry and resume from it:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] == n_entry, \
+        f"the resume should cover the whole entry of {n_entry} tokens: {timings}"
+    assert timings["prompt_n"] == 1, f"only the new token should be processed: {timings}"
+
+    # 2 and 3. the identical conversation, and a regeneration of its first n_prompt tokens: no read, and the
+    # refusal says what it compared. the entry is kept - a later turn that does go past the tip wants it
+    for name, prompt in (("exact", conversation), ("prefix", conversation[:n_prompt])):
+        timings, text = run(shape(f"cache_{name}"), prompt, f"{name}.log")
+        evidence = log_lines(text, "L2:", "[pool]")
+        assert not RESTORED.search(text), \
+            f"the {name} shape read a state it cannot resume: {RESTORED.findall(text)}"
+        refused = [line for line in text.splitlines() if REFUSED.search(line)]
+        assert refused, \
+            f"the {name} shape prefilled without saying why the entry was not read:\n" + "\n".join(evidence[-25:])
+        assert "recurrent" in refused[0] and "below the tip" in refused[0], \
+            f"the refusal does not name the reason: {refused[0]}"
+        assert timings["cache_n"] == 0, f"the {name} shape claims reuse it cannot have had: {timings}"
+        assert timings["prompt_n"] == len(prompt), f"the {name} shape did not process its own prompt: {timings}"
+        assert spill_files(str(tmp_path / f"cache_{name}")), \
+            f"the refused {name} shape left the disk tier without an entry for the next turn"

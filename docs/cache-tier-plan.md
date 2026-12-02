@@ -246,13 +246,34 @@ the ladder never prices them. That is the right verdict - a state saved for anot
 to read - and worth knowing for phase 5, where the namespace is made explicit instead of being hashed
 together with the model.
 
-**An entry longer than the request is read and then not used.** Measured the same on the pre-write-through
-server: a 231-token entry (a 168-token prompt plus its 63-token reply) and a request that re-sends the prompt
-give `L2: restored 231 tokens` and then `cache_n: 0, prompt_n: 168` - the bytes came in and the turn prefilled
-anyway. A full-attention KV cache can drop the extra cells and reuse the common prefix; a recurrent state
-resumes only where a snapshot was taken, and nowhere else - that is phase 3's grid. The planner does not price
-this today: it asks whether an entry can be *hosted*, not whether it can be *served from*, and for a state that
-cannot be truncated the check is cheap and the answer is "reading this cannot help". Until it exists, the
-restore tests re-send the conversation as the token ids the spill file's own header carries, which is the one
-shape both sides agree on (and the reply's text re-tokenizing to a different id count on the test model shows
-why a text handle would not do).
+**A state that lives in one position resumes only past the tip it was written at.** Measured on the
+pre-write-through server with a 231-token entry (a 168-token prompt plus its reply) on the recurrent test
+model, and on the hybrid `pos_min` rule (`llama_memory_hybrid::seq_pos_min` is the *max* of its parts, so the
+recurrent part governs):
+
+| the request | read? | reused |
+|---|---|---|
+| the conversation plus one new token | yes | **199 of 200** |
+| the identical conversation | yes | **0 of 199** - full prefill |
+| a regeneration (its first 168 tokens) | yes | **0 of 168** - full prefill |
+
+The next turn of a conversation is the first shape, and it works. The other two have nowhere to resume: a
+recurrent state has already consumed its tip, and re-evaluating an earlier token on top of it would consume
+the tip a second time. (Both still answered exactly what a server with an empty cache answered, so the read
+was cost and not corruption.) A full-attention KV cache has no such limit - it drops the extra cells and
+reuses the common prefix, which is why the same tests on the attention preset reuse at any request length.
+
+`server_prompt_cache::load()` now refuses the read before opening the file for those two shapes - spilled,
+no checkpoints, model with recurrent state, request not longer than the entry - and says so; the entry stays
+for a request that does go past its tip. That is the planner answering the second question, not only the
+first: whether an entry can be *hosted* and whether it can be *served from*.
+
+What the live slot has and the disk tier does not is a state **below** the tip: a regeneration inside a slot
+that never lost its conversation reuses 164 of 168, because the slot holds context checkpoints and a
+checkpoint is a state at a depth. `index_disk` reads those checkpoints' metadata out of a spill header and
+then discards it (`server-slot-sched.cpp`, the `// checkpoints are not spilled` comment) - their state bytes
+were never written. **Phase 3's grid is what closes this**: snapshots at a depth grid, so a restored
+conversation has a resume point below its tip and the two shapes above reuse instead of prefilling. Until it
+exists, the restore tests re-send the conversation as the token ids the spill file's own header carries, which
+is the one handle both sides agree on (and the reply's text re-tokenizing to a different id count on the test
+model shows why a text handle would not do).
