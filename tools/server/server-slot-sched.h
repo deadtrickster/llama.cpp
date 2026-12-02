@@ -200,6 +200,12 @@ struct server_prompt_cache {
     // a spilled entry older than this many seconds is reaped from disk regardless of size; 0 = size-only
     int64_t reap_seconds = 0;
 
+    // [cache-rank] the model keeps its sequence state at one position per sequence instead of in per-token rows
+    // (a recurrent or hybrid model). such an entry can serve a request only from a depth where it holds a state:
+    // its own tip, or a context checkpoint whose state is really there. find_better() ranks on that depth; see
+    // l2_restorable_depth()
+    bool state_recurrent = false;
+
     size_t disk_size() const;
 
     // writes to disk run on one writer thread. spill() hands the entry's buffers to a job, enqueues it and
