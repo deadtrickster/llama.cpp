@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstring>
 #include <algorithm>
+#include <numeric>
 #include <sstream>
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
@@ -673,8 +674,18 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     llama_seq_id last_seq_id = -1;
 
+    // a sequential split needs consecutive seq ids; visit tokens in seq id order so that a batch whose
+    // sequences arrive in any order (the server adds them by slot, not by seq id) still forms one ubatch
+    std::vector<int32_t> order(batch.n_tokens);
+    std::iota(order.begin(), order.end(), 0);
+    if (sequential) {
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return batch.seq_id[a][0] < batch.seq_id[b][0];
+        });
+    }
+
     // determine the non-overlapping sequence sets participating in this ubatch
-    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+    for (const int32_t i : order) {
         if (used[i]) {
             continue;
         }
