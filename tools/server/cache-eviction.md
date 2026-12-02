@@ -29,9 +29,10 @@ granularity is one bit per conversation:
   `server_prompt`, and is persisted in the L2 spill header (v3; v2 files read
   as `false`).
 
-A never-rolled-back conversation is append-only, so its deep checkpoints are
-dead weight and shed first. A rolled-back conversation has proven it uses deep
-history, so it keeps granularity longer.
+A never-rolled-back conversation is append-only, so it is the one chosen first
+when something has to go. What it gives up is no longer its deep checkpoints:
+those are the states a restored conversation resumes at (see
+`docs/cache-tier-plan.md`, phase 3), and the ladder no longer sheds them.
 
 ## The ladder
 
@@ -39,14 +40,19 @@ Per entry, under RAM pressure, in increasing cost:
 
 | rung | what is shed | restore cost |
 |---|---|---|
-| 0→1 | middle checkpoints dropped, newest + oldest kept | a deep rollback reprocesses from the oldest anchor |
-| 1→2 | oldest anchor dropped, newest kept | a rollback past the tip reprocesses from 0 |
-| 2→3 | MTP draft state dropped | decode is unaccelerated until MTP warms up |
-| exhausted | entry evicted (RAM released; it was already mirrored to disk) | a disk read |
+| 0→1 | MTP draft state dropped | decode is unaccelerated until MTP warms up |
+| exhausted | entry spilled (RAM released; the disk copy is already there or is written now) | a disk read |
+
+The two checkpoint-thinning rungs this table used to lead with (drop the middle
+checkpoints, then the oldest anchor) are retired. They freed most of an entry —
+measured 66.8 MiB of a 72 MiB entry — by deleting the only states below its tip,
+and an entry whose file carries those states loses them from the disk copy too
+when the thinning makes its mirror stale. An entry now keeps every depth it has
+and goes to disk whole.
 
 The victim is the resident entry with the lowest `(deep_reuse, t_last_used,
 degrade_level)` — never-rolled-back before rolled-back, older before newer, so
-the busy conversation keeps its granularity and the loss spreads within a class.
+the busy conversation keeps its fidelity and the loss spreads within a class.
 
 ## Mirror: crash survivability without draining RAM
 
@@ -58,8 +64,8 @@ buffers on disk); they are no longer mutually exclusive.
   power cut / SIGKILL then loses at most one interval of the RAM tier, but the
   RAM tier stays full — the mirror is a safety net, not an eviction.
 - Eviction is the only thing that releases RAM: when the tier is full, the
-  ladder degrades, then the LRU entry is *spilled* (its RAM copy dropped; the
-  disk copy is already there or is written now).
+  ladder sheds the draft state of the LRU entry, then that entry is *spilled*
+  (its RAM copy dropped; the disk copy is already there or is written now).
 
 So the RAM tier is fully occupied, the disk tier is a write-through mirror plus
 the evicted overflow, and swap is the final OS backstop for anything beyond the
