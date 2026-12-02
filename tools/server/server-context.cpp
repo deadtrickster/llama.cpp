@@ -310,9 +310,21 @@ struct server_batch {
 
 // save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save,
 // already cached, or refused (state over the cache limit); the caller tells those apart with contains()
-static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt) {
+// n_written: the seat's write-through cursor, the length whose KV rows are already in a file
+static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0) {
     if (prompt.tokens.size() == 0) {
         return false;
+    }
+
+    // [cache-wt] a write-through file whose write has not been applied yet is not adoptable, and the server
+    // thread is what applies it: settle the queue first so the eviction takes the file instead of copying
+    // the same rows out of the pool a second time
+    prompt_cache.poll_writes();
+
+    // [cache-wt] the rows are already on disk: the entry takes this prompt's metadata and the eviction
+    // copies nothing out of the pool a second time
+    if (prompt_cache.adopt_disk_copy(prompt, n_written)) {
+        return true;
     }
 
     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -366,6 +378,10 @@ struct server_sequence {
 
     // valid while UNSEATED; a seated sequence's prompt is slot->prompt
     server_prompt prompt;
+
+    // [cache-wt] how far write-through had reached when the seat handed the prompt over; the seat's own count
+    // is the live one, this one waits with the prompt and returns on re-seat
+    int wt_n_tokens = 0;
 
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
@@ -540,13 +556,21 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // [cache-wt] how far this seat's prompt has been written through to the disk tier. the seat owns it
+    // because during prefill the conversation has no cache entry: the KV is in the pool
+    int wt_n_tokens = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt);
+        return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens);
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id);
-        if (!res) {
+        if (res) {
+            // [cache-wt] those rows are on disk (or came from an entry the seat wrote itself): the cursor
+            // starts where the state starts, not at 0, so a restored conversation does not rewrite its head
+            wt_n_tokens = prompt.n_tokens();
+        } else {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
 
@@ -562,6 +586,7 @@ struct server_slot {
         }
 
         prompt.clear();
+        wt_n_tokens = 0; // [cache-wt] the state is gone, so the written point is too
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -924,6 +949,9 @@ struct server_slot {
         prompt.clear();
         prompt.tokens.has_mtmd = mctx != nullptr;
 
+        s.wt_n_tokens = wt_n_tokens;    // [cache-wt] the written point belongs to the conversation, not the seat
+        wt_n_tokens   = 0;
+
         if (mid_flight) {
             // a clone, not a move: llama_set_sampler() initializes a backend sampler chain and asserts on a second
             // init, and seat_acquire() binds again. The clone starts uninitialized and carries the sampling state
@@ -1000,6 +1028,9 @@ struct server_slot {
         prompt = std::move(s.prompt);
         s.prompt.clear();
         prompt.tokens.has_mtmd = mctx != nullptr;
+
+        wt_n_tokens   = s.wt_n_tokens;  // [cache-wt] and it comes back with the prompt it describes
+        s.wt_n_tokens = 0;
 
         if (!s.mid_flight()) {
             return;
@@ -1658,7 +1689,11 @@ private:
             }
 
             n_live++;
-            if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt)) {
+            // the sequence's own write-through cursor: a conversation whose rows the request already wrote
+            // to disk is adopted here instead of copied out of the pool a second time, and the flush is
+            // exactly where that matters - idle sleep and shutdown are the two moments a file has to be
+            // complete before the process or the model goes
+            if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s))) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
                 // the normal case: this conversation is already in the cache, so declining
@@ -2238,6 +2273,11 @@ private:
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
+            // [cache-wt] inert without a disk tier: the writer has nowhere to write
+            prompt_cache->wt_tokens       = params_base.cache_wt_tokens;
+            prompt_cache->wt_permit_bytes = params_base.cache_wt_permit_mib > 0
+                ? 1024ull*1024ull*(size_t) params_base.cache_wt_permit_mib
+                : server_prompt_cache_wt_permit_default();
             prompt_cache->sweep_orphans();
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)
@@ -2441,6 +2481,12 @@ private:
         return s.slot != nullptr ? s.slot->prompt : s.prompt;
     }
 
+    // [cache-wt] how far this conversation is known to have reached the disk tier, from whichever side holds
+    // its prompt: the seat while it is driven, the record while it waits
+    int seq_wt_written(const server_sequence & s) const {
+        return s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
+    }
+
     // what the context says right now, never a cached copy: it moves
     uint32_t seq_ceiling() const {
         return llama_n_seq_max(ctx_tgt);
@@ -2504,6 +2550,7 @@ private:
             auto & slot = *s.slot;
             GGML_ASSERT(!slot.is_processing());
             slot.prompt.clear();
+            slot.wt_n_tokens = 0; // [cache-wt] the seat holds no conversation now, so it has written nothing
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
             slot.seq    = nullptr;
             slot.seq_id = -1;
@@ -2628,7 +2675,10 @@ private:
             }
 
             if (prompt_cache) {
-                const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt);
+                // [cache-wt] the seat's written point travels with the save: rows already on disk are adopted,
+                // not copied out of the pool a second time
+                const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
+                                                      seq_wt_written(s));
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4201,7 +4251,8 @@ private:
 
             SRV_TRC("saving idle sequence %d to prompt cache\n", s->seq_id);
 
-            const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, prompt);
+            const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, prompt,
+                                                 seq_wt_written(*s));
             if (saved) {
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                 prompt_cache->update();
@@ -6226,6 +6277,45 @@ private:
         return false;
     }
 
+    // [cache-wt] hand the KV rows a seat has just finished prefilling to the disk writer while its request
+    // runs. called after a view decoded, so the rows are whole; the writer is the cache's one thread and a
+    // full permit skips the chunk rather than making the request wait for it
+    void prompt_write_through_slot(server_slot & slot, bool force) {
+        if (!prompt_cache || params_base.cache_wt_tokens <= 0 || slot.seq_id < 0 || !slot.task ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+
+        // the prefix the state covers: positions run 0..n-1 through a prefill, and the prompt is the shorter
+        // of the two when the seat's KV holds rows past what it has been asked to write
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
+        const int       n       = std::min<int>((int) pos_max + 1, slot.prompt.n_tokens());
+
+        if (!force && n - slot.wt_n_tokens < params_base.cache_wt_tokens) {
+            return;
+        }
+
+        const size_t staged = prompt_cache->write_through(slot.prompt, n, ctx_tgt, ctx_dft, slot.seq_id);
+        if (staged == 0) {
+            return;
+        }
+
+        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", n, staged / (1024.0 * 1024.0));
+        slot.wt_n_tokens = n;
+    }
+
+    void prompt_write_through() {
+        if (!prompt_cache || params_base.cache_wt_tokens <= 0) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                prompt_write_through_slot(slot, /*force*/ false);
+            }
+        }
+    }
+
     void update_slots() {
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
@@ -6568,6 +6658,10 @@ private:
 
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
+
+                    // [cache-wt] the rows this view placed are the ones the writer may copy: nothing here is
+                    // half-written, so a snapshot taken now is a state the next turn can restore
+                    prompt_write_through();
                 } else {
                     // try again with the updated n_batch
                     continue;
@@ -6743,6 +6837,10 @@ private:
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
                 }
+
+                // [cache-wt] the rows moved: a file written before the shift describes positions that no longer
+                // exist, so nothing of this conversation is on disk any more
+                slot.wt_n_tokens = 0;
 
                 slot.truncated = true;
             }
@@ -8010,6 +8108,10 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                // [cache-wt] the reply is done and the conversation's rows are final: they go to disk now, so
+                // a later eviction of this entry has nothing left to write
+                prompt_write_through_slot(slot, /*force*/ true);
+
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
@@ -8176,6 +8278,9 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    // [cache-wt] the reply is done, the rows are final: through to disk before the seat lets go
+                    prompt_write_through_slot(slot, /*force*/ true);
+
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
