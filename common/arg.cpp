@@ -1832,6 +1832,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_WT_PERMIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-restore-unit-mib"}, "N",
+        string_format("[cache-restore] read a spilled prompt-cache state back in units of N MiB, yielding to "
+            "the task queue between them so a long restore does not hold the server thread. 0 = read it in one "
+            "go (default: %d). Requires --slot-save-path", params.cache_restore_unit_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-restore-unit-mib must be non-negative");
+            }
+            params.cache_restore_unit_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESTORE_UNIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
