@@ -191,13 +191,13 @@ def test_restored_conversation_survives_a_crash(tmp_path):
         f"A was prefilled from scratch after the crash: prompt_n={t_a3['prompt_n']}, cache_n={t_a3['cache_n']}"
 
 
-# [draft-state] The cache ladder's rung 3 drops an entry's draft state (test_cache_ladder.py). When such an
+# [draft-state] The cache ladder's one rung drops an entry's draft state (test_cache_ladder.py). When such an
 # entry comes back into a seat whose draft KV still holds the previous conversation, the target is restored
 # to the entry's N tokens, the draft KV stays at the old conversation's positions, and every speculative
 # batch on that sequence fails llama_batch_allocr's position check.
 #
 # Measured 2026-10-08 01:36+37 on GLM, the first hour of the rebased build: sequence 0 was re-seated
-# resident at 3489 tokens, the prompt cache then unspilled a longer level-3 entry (3511 tokens, draft
+# resident at 3489 tokens, the prompt cache then unspilled a longer degraded entry (3511 tokens, draft
 # state dropped the day before) over it, and the request ran with "the tokens of sequence 0 in the input
 # batch have inconsistent sequence positions", "llama_decode: failed to decode, ret = -1" and "failed to
 # process speculative batch - continuing without speculation" on every step. The draft is a copy of the
@@ -240,8 +240,8 @@ def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
     cache_dir = str(tmp_path)
     log_path = server_log_path()
     # a RAM tier that holds a conversation or two at full fidelity and not six (an entry here is ~1 MiB of
-    # target KV plus about as much draft KV): the first one walks the ladder to rung 3 (draft state
-    # dropped) and on to disk before its next turn
+    # target KV plus about as much draft KV): the first one takes the ladder's rung (draft state dropped)
+    # and goes on to disk before its next turn
     server = make_spec_server(cache_dir, log_path, cache_ram_mib=6)
     server.start(timeout_seconds=120)
     try:
@@ -250,7 +250,7 @@ def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
         first = _tok(server, _distinct_prompt(0), add_special=True)
 
         # turn 1: the conversation, prompt plus 8 generated tokens; it is pushed out by five others and
-        # walks the ladder to rung 3 and to disk
+        # takes the ladder's rung and goes to disk
         r1 = server.make_request("POST", "/completion", data={
             "prompt": first, "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True,
             "return_tokens": True})
@@ -286,8 +286,8 @@ def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
 
     # PRECONDITIONS: the entry lost its draft state on the ladder, and turn 3 loaded it over the shorter seat
     # (else the draft KV was never a stale prefix under a longer loaded target)
-    assert re.search(r"degraded entry \(\d+ tokens\) level 2 -> 3", text), (
-        "precondition: no entry reached rung 3, nothing was loaded without draft state")
+    assert re.search(r"degraded entry \(\d+ tokens\) level 0 -> 1", text), (
+        "precondition: no entry shed its draft state on the ladder, nothing was loaded without draft state")
     assert n_seat < n_entry, f"precondition: the seat ({n_seat}) was not shorter than the entry ({n_entry})"
     assert timings["cache_n"] >= n_entry - 1, (
         f"precondition: turn 3 did not load the longer entry over the seat: cache_n={timings['cache_n']}, entry={n_entry}, seat={n_seat}")
