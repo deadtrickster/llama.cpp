@@ -1,0 +1,313 @@
+import glob
+import os
+import re
+import struct
+import threading
+import time
+
+import pytest
+from utils import *
+
+# [cache-restore] Bringing a spilled conversation back. Three properties, none of them visible in a response
+# body on its own, all read out of the server log next to the timings that carry the reuse:
+#
+#   - a conversation the previous run left on disk comes back as state, not as a prefill
+#   - a restore the KV pool cannot host is refused before its file is opened: the refusal costs a log line,
+#     the entry stays for the next turn, and the request is served by prefilling
+#   - the read is a series of units with the task queue drained between them, so a long restore does not hold
+#     the server thread for its whole length
+#
+# Same tiny qwen4exp as the write-through tests (recurrent state, so one whole sequence is the unit of a
+# snapshot), CPU only, and the model is a test input rather than a download, so the tests skip when it is not
+# there.
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+RAM_MIB = 2
+
+# the pool is sized from --ctx-size and a sequence is capped at the model's train ctx (256 here). one
+# conversation that filled the context is then longer than the pool can host: its entry needs its own length
+# plus a token and a seat. at a larger --ctx-size nothing this model can produce is big enough to be refused
+N_CTX = 256
+
+PROMPT_A = (
+    "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 10
+)
+
+# server A's reply is long on purpose: the entry it leaves is prompt + reply, longer than the prompt the next
+# turn sends, which is what makes an entry the pool cannot host
+N_REPLY = 64
+
+# the deep-reuse window the requests ask for (see make_server: a recurrent state is reused from a checkpoint)
+N_CACHE_REUSE = 32
+
+RESTORED = re.compile(r"L2: restored\s+(\d+) tokens \(([\d.]+) MiB\) in (\d+) ms")
+REFUSED = re.compile(r"restore refused")
+SPILL_NAME = re.compile(r"-(\d+)-[0-9a-f]{16}\.spill$")
+
+
+def spill_files(cache_dir: str) -> list[str]:
+    return sorted(glob.glob(os.path.join(cache_dir, "l2p-*.spill")))
+
+
+def spill_token_ids(path: str) -> list[int]:
+    """the token list a spill file carries. the layout is the writer's: u32 magic, u32 version, u64
+    header_bytes, then the header section - u64 length and that many bytes of packed tokens, u32 checkpoint
+    count and the checkpoints, then the deep_reuse flag. the packed tokens are server_tokens::serialize():
+    a LLAMA_TOKEN_NULL marker, a state version, a count and that many u32 ids, then the media-key count and
+    any media chunks (0 here - a text prompt).
+
+    A test cannot hold a conversation by its text: the entry on disk ends with the tokens the model
+    generated, and their text re-tokenizes to a different number of ids. The file's own list is the exact
+    handle, and the server takes a prompt as a list of token ids. Whether the request is the entry's length or
+    shorter than it is what the reuse then depends on: an attention sequence matches its cached rows and reuses
+    either way, a recurrent one resumes only at a context checkpoint, so a conversation restored to disk
+    prefills after the read whatever the request looks like (measured on the pre-write-through binary, with a
+    spilled entry whose header held four checkpoints: restored 199 tokens, then cache_n 0 / prompt_n 199)."""
+    with open(path, "rb") as f:
+        magic, version = struct.unpack("<II", f.read(8))
+        assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
+        assert version in (2, 3), f"{path}: spill format version {version}, expected 2 or 3"
+        (header_bytes,) = struct.unpack("<Q", f.read(8))
+        hdr = f.read(header_bytes)
+
+    (packed_len,) = struct.unpack("<Q", hdr[:8])
+    assert 8 + packed_len <= len(hdr), f"{path}: token section of {packed_len} bytes past a {len(hdr)}-byte header"
+    words = struct.unpack(f"<{packed_len // 4}I", hdr[8:8 + packed_len])
+    assert words and words[0] == 0xFFFFFFFF, f"{path}: packed tokens start with {words[0]:#x}, not the LLAMA_TOKEN_NULL marker"
+    assert len(words) > 2, f"{path}: packed tokens hold no count"
+    n_tokens = words[2]
+    assert 3 + n_tokens <= len(words), f"{path}: the state claims {n_tokens} tokens, {len(words) - 3} ids follow"
+    return list(words[3:3 + n_tokens])
+
+
+def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int = N_CTX,
+                n_predict: int = 4, pool_static: bool = False,
+                env: dict | None = None) -> ServerProcess:
+    if attention:
+        # an attention-only model, already in the test cache. the difference is not the size of the state but
+        # what a restored state can be resumed at: an attention sequence matches its cached rows directly, so
+        # the reuse a restart earned shows up in the timings. a recurrent sequence is resumed at a context
+        # checkpoint and nowhere else, and none of the checkpoints a snapshot carries is the one the request
+        # diverges at - see the note on the third test.
+        sp = ServerPreset.tinyllama2()
+        sp.n_ctx = n_ctx
+    else:
+        if not os.path.exists(MODEL):
+            pytest.skip(f"test model not available: {MODEL}")
+        sp = ServerProcess()
+        sp.model_file = MODEL
+        sp.model_hf_repo = None
+        sp.model_hf_file = None
+        sp.model_alias = "qwen4exp"
+        sp.offline = True
+    sp.n_gpu_layer = 0            # CPU only: this box serves a production model on its GPUs
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.kv_unified = True      # the restore ladder prices cells only with a unified pool, and the pool
+                              # fingerprint is part of the spill file name: the same flag on both servers
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.n_predict = n_predict
+    sp.cache_ram = RAM_MIB
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = 32   # so the conversation is on disk before any eviction happens
+    if not attention:
+        # the checkpoint machinery a recurrent conversation needs to be offered reuse at all (the same trio
+        # unit/test_recurrent_cache_reuse.py sets). it changes nothing about these results - the restored
+        # recurrent state still prefills, see the note on the third test - but without it the server would
+        # refuse the request field and the tests would be measuring a refused path instead of a restore
+        sp.n_cache_reuse = N_CACHE_REUSE
+        sp.n_ctx_checkpoints = 64
+        sp.checkpoint_min_step = 64
+    sp.pool_static = pool_static
+    sp.server_metrics = True  # /metrics is the probe that asks the queue, and it needs the flag
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", **(env or {})}
+    return sp
+
+
+def complete_turn(server: ServerProcess, prompt, n_predict: int = 4) -> tuple[dict, str]:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": n_predict,
+        "cache_prompt": True,
+        "n_cache_reuse": N_CACHE_REUSE,
+    })
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body["timings"], res.body.get("content", "")
+
+
+def complete(server: ServerProcess, prompt, n_predict: int = 4) -> dict:
+    return complete_turn(server, prompt, n_predict)[0]
+
+
+def read_log(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def log_lines(text: str, *needles: str) -> list[str]:
+    """the lines a verdict rests on, for the assertion message"""
+    return [line for line in text.splitlines() if any(needle in line for needle in needles)]
+
+
+def leave_a_conversation_on_disk(tmp_path, n_predict: int = N_REPLY, attention: bool = False) -> tuple[str, int, list[int]]:
+    """run one conversation on a server that writes it through, then shut that server down. the cache
+    directory is left holding the state; with it, the token count of the prompt and the token ids of the
+    conversation as the disk holds it - the follow-up turn re-sends those, which is the shape a restore can
+    actually serve (see spill_token_ids)"""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    log = str(tmp_path / "server_a.log")
+
+    server = make_server(cache_dir, log, n_predict=n_predict, attention=attention)
+    server.start()
+    try:
+        timings, _ = complete_turn(server, PROMPT_A, n_predict=n_predict)
+    finally:
+        server.stop()
+
+    assert timings["cache_n"] == 0, "precondition: the first turn had nothing cached"
+    n_prompt = timings["prompt_n"]
+    files = spill_files(cache_dir)
+    assert files, f"nothing reached the disk tier: {os.listdir(cache_dir)}"
+    tip = max(files, key=lambda p: int(SPILL_NAME.search(p).group(1)))
+    ids = spill_token_ids(tip)
+    assert len(ids) >= n_prompt, f"the entry on disk ({len(ids)} ids) is shorter than the prompt ({n_prompt})"
+    return cache_dir, n_prompt, ids
+
+
+def test_a_conversation_left_on_disk_comes_back_after_restart(tmp_path):
+    """The point of the disk tier: a restart costs the process, not the conversation.
+
+    On the attention model, where a restored state is something a turn can be served from."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path, attention=True)
+    log = str(tmp_path / "server_b.log")
+
+    server = make_server(cache_dir, log, attention=True)
+    server.start()
+    try:
+        timings = complete(server, conversation)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    restored = RESTORED.findall(text)
+    evidence = log_lines(text, "L2:", "prompt cache", "cache_n", "[pool]")
+    assert restored, \
+        f"the conversation was prefilled instead of read from the disk tier:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, \
+        f"the state was read but nothing was reused ({timings}):\n" + "\n".join(evidence[-25:])
+    # the reuse is the conversation, not a token or two: the state came back and only the tail is processed
+    assert timings["prompt_n"] < len(conversation) // 4, \
+        f"only {timings['cache_n']} of {len(conversation)} tokens were reused after the restore: {timings}"
+
+
+def test_a_restore_the_pool_cannot_host_is_refused_without_reading(tmp_path):
+    """An entry that cannot get the cells no matter who gives theirs up is refused before its file is opened,
+    and the refusal says what it compared.
+
+    A conversation that filled the context needs its own length plus a token and a seat - more than a static
+    pool of that same size holds. Nothing is in the way to evict, the entry simply does not fit, so this is
+    the pass-0 answer: give up nothing, read nothing, keep the entry, serve the turn by prefilling what does
+    fit."""
+    cache_dir, _, _ = leave_a_conversation_on_disk(tmp_path, n_predict=200)
+
+    # leave exactly one entry, the one the conversation ended at. The shorter snapshots of the same
+    # conversation are prefixes of it, and find() takes one of those instead (f_keep 1.0 beats 0.64)
+    files = spill_files(cache_dir)
+    assert files, f"nothing reached the disk tier: {os.listdir(cache_dir)}"
+    tip = max(files, key=lambda p: int(SPILL_NAME.search(p).group(1)))
+    for path in files:
+        if path != tip:
+            os.remove(path)
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(cache_dir, log, pool_static=True)
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A)
+    finally:
+        server.stop()
+
+    text = read_log(log)
+    evidence = log_lines(text, "L2:", "[pool]", "prompt cache")
+    assert REFUSED.search(text), \
+        "the restore was attempted instead of refused up front:\n" + "\n".join(evidence[-25:])
+    assert not RESTORED.search(text), \
+        f"a refused restore still read {RESTORED.findall(text)} in for nothing:\n" \
+        + "\n".join(evidence[-25:])
+    # the plan says both prices, so the refusal can be reviewed without re-running it
+    refused_line = [line for line in text.splitlines() if REFUSED.search(line)][0]
+    assert "reading" in refused_line and "vs prefilling" in refused_line, \
+        f"the refusal does not compare the costs: {refused_line}"
+    assert timings["cache_n"] == 0, f"the turn claims reuse it did not get: {timings}"
+    assert timings["predicted_n"] >= 1, f"the refused restore broke the request: {timings}"
+
+
+def test_a_long_restore_leaves_the_queue_moving(tmp_path):
+    """The read is cut into units and each one runs with the queue drained around it, so a metrics scrape is
+    answered while a restore is in flight instead of after it.
+
+    The disk is made slow and the units small (the pair of LLAMA_SERVER_L2_WRITE_DELAY_MS): with the state
+    read in 64 KiB units at 60 ms each, a restore is a few hundred milliseconds of queue-yielding windows.
+
+    This one runs on the recurrent model, and asks nothing of the reuse accounting - which is honest, because
+    a recurrent conversation restored from disk prefills anyway: the state comes back (the log says so, in
+    tokens and MiB and milliseconds) but the sequence resumes only at a context checkpoint and the request
+    never lands on one. Measured identically on the pre-write-through binary with a spilled entry whose header
+    held four checkpoints: restored 199 tokens, then cache_n 0 / prompt_n 199. Making a restored recurrent
+    state a thing a turn is served from is phase 3's grid of snapshots, not this change's."""
+    cache_dir, _, conversation = leave_a_conversation_on_disk(tmp_path)
+    log = str(tmp_path / "server_b.log")
+
+    delay_ms = 60
+    server = make_server(cache_dir, log, env={
+        "LLAMA_SERVER_RESTORE_UNIT_BYTES": "65536",
+        "LLAMA_SERVER_RESTORE_DELAY_MS": str(delay_ms),
+    })
+    server.start()
+
+    timings: dict = {}
+    done_at: list[float] = []
+
+    def run_request():
+        timings.update(complete(server, conversation))
+        done_at.append(time.monotonic())
+
+    thread = threading.Thread(target=run_request, daemon=True)
+    started_at = time.monotonic()
+    thread.start()
+
+    # wait for the restore to be under way, then scrape while it runs
+    time.sleep(0.15)
+    t0 = time.monotonic()
+    res = server.make_request("GET", "/metrics")
+    scrape_at = time.monotonic()
+
+    thread.join(timeout=60)
+    try:
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    restored = RESTORED.findall(text)
+    evidence = log_lines(text, "L2:", "[pool]", "prompt cache")
+    assert restored, f"nothing was restored, the test proves nothing:\n" + "\n".join(evidence[-25:])
+
+    # the delays were paid: the read happened in units, not in one go
+    restore_ms = int(restored[-1][2])
+    assert restore_ms >= 3 * delay_ms, \
+        f"the restore took {restore_ms} ms, fewer than three units of {delay_ms} ms: {restored}"
+
+    assert timings and done_at, f"the completion never returned:\n" + "\n".join(evidence[-25:])
+    assert res.status_code == 200, f"the scrape failed: {res.body}"
+    assert scrape_at < done_at[0], \
+        f"the scrape waited for the whole restore ({scrape_at - t0:.3f} s), the queue was not drained"
+    assert scrape_at - t0 < 0.5 * restore_ms / 1000.0, \
+        f"the scrape waited {scrape_at - t0:.3f} s of a {restore_ms} ms restore: no yield between units"
+    assert done_at[0] - started_at > 0.1, "the request finished before the scrape could be mid-restore"
