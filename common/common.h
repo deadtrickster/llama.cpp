@@ -677,6 +677,9 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t checkpoint_max_gap  = 0;     // exponential thinning never leaves two kept checkpoints further apart than this (0 = no floor)
+    // [cache-grid] absolute placement: the schedule fallback measures from the last checkpoint, so its positions
+    // drift (a chain of min_step + 1) and nothing about a conversation on disk says where a resume point sits
+    int32_t checkpoint_grid     = 8192;  // take a context checkpoint at every multiple of N tokens, so a request that diverges from a restored conversation re-prefills at most N (0 = relative placement only)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited
