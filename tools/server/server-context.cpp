@@ -3141,6 +3141,7 @@ private:
             n_holders += s.seq_id >= 0 && !seq_prompt(s).tokens.empty();
         }
 
+        std::string last_str;
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i < targets.size(); ++i) {
                 const uint32_t n_new = targets[i];
@@ -3166,6 +3167,7 @@ private:
                     return false;
                 }
                 SRV_DBG("[pool] %u -> %u cells does not fit: %s\n", n_cur, n_new, str.c_str());
+                last_str = string_format("%u -> %u cells asked %s", n_cur, n_new, str.c_str());
             }
             // cells short, ids idle: give the idle ids back and ask once more
             if (pass == 0 && !seq_ceiling_shrink()) {
@@ -3173,7 +3175,7 @@ private:
             }
         }
 
-        SRV_INF("[pool] stays at %u cells: %zu more do not fit (%s)\n", n_cur, n_more, why);
+        SRV_INF("[pool] stays at %u cells: %zu more do not fit (%s): %s\n", n_cur, n_more, why, last_str.c_str());
         return false;
     }
 
