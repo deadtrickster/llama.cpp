@@ -1715,6 +1715,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MAX_GAP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-grid"}, "N",
+        string_format("take a context checkpoint at every multiple of N tokens, so a conversation restored from disk has a resume point "
+                      "within N of where a request diverges (default: %d, 0 = relative placement only)", params.checkpoint_grid),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-grid must be non-negative");
+            }
+            params.checkpoint_grid = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_GRID").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
