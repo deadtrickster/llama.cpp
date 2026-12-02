@@ -559,3 +559,98 @@ def test_a_restored_conversation_has_a_resume_point_on_the_grid(tmp_path):
     assert n_prompt - 4 in depths, \
         f"the checkpoint 4 tokens before the end of the {n_prompt}-token prompt is gone: {depths}. a request " \
         f"that continues the prompt exactly now re-prefills a tail it used to resume above"
+
+
+def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversation(tmp_path):
+    """Which entry a request is served from decides how much of it is re-prefilled, and the ranking was decided
+    by a fraction that measures something else.
+
+    `find_better` ordered the candidates with `f_keep = lcp / entry_len`: an entry had to preserve a larger
+    fraction of *itself* than the incumbent to be considered at all. That is the trap the plan records for the
+    shorter write-through snapshots, and a disk tier that outlives a change makes it expensive: an entry of 175
+    tokens written before checkpoint states were carried (a v3 file, or one written with
+    --cache-spill-checkpoint-mib 0) is 96% of itself against a 168-token request, so it wins the match from the
+    entry of 231 tokens that carries a checkpoint state at 164 - and then load() refuses it, because it holds
+    nothing below its tip. Measured on the tier this builds, before the change:
+
+        L2: restore refused: the entry holds a recurrent state at the end of 175 tokens and the request is 168
+        cache_n 0, prompt_n 168
+
+    The floor that keeps a large entry from being consumed by an unrelated short prompt (`f_keep < 0.25`) still
+    applies; what changed is that clearing it is enough, and what ranks is the depth the entry can serve this
+    request from - its tip when the request goes past it, otherwise its deepest checkpoint whose state is really
+    there, at or below where the request diverges.
+
+    The two entries are written by two servers with two different budgets over two directories and put in one,
+    because that is what a tier that survived the upgrade looks like - and because the write-through snapshots
+    of a single run are all released once its final entry lands, leaving one file and no ranking to test.
+    """
+    old_dir, n_prompt, _ = leave_a_conversation_on_disk(tmp_path / "old", n_predict=8,
+                                                        spill_ckpt_mib=0, checkpoint_grid=GRID)
+    new_dir, _, conversation = leave_a_conversation_on_disk(tmp_path / "new", n_predict=64,
+                                                            checkpoint_grid=GRID)
+
+    tier = str(tmp_path / "tier")
+    os.makedirs(tier, exist_ok=True)
+    for src in (new_dir, old_dir):  # the state-carrying files win a name collision
+        for name in os.listdir(src):
+            if name.endswith(".spill") and not os.path.exists(os.path.join(tier, name)):
+                shutil.copy(os.path.join(src, name), tier)
+
+    files      = spill_files(tier)
+    entries    = {int(SPILL_NAME.search(p).group(1)): p for p in files}
+    carried    = {int(SPILL_NAME.search(p).group(1)):
+                  [n for n, state_bytes in spill_checkpoints(p) if state_bytes > 0] for p in files}
+
+    # the request regenerates the prompt: below the tip of every entry of this conversation, so nothing but a
+    # checkpoint state can serve it
+    cut = n_prompt
+
+    shorter = max((n for n in entries if n < max(entries)), default=None)
+    assert shorter and shorter > cut, \
+        f"the tier needs an entry longer than the {cut}-token request and shorter than the tip: {sorted(entries)}"
+    assert not carried[shorter], \
+        f"the shorter entry of {shorter} tokens carries checkpoint states {carried[shorter]}, so it can resume " \
+        f"this request and the ranking question is gone"
+
+    deep = max((d for n, ds in carried.items() for d in ds if d <= cut), default=0)
+    assert deep > 0, f"no entry carries a state at or below {cut} tokens: {carried}"
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(tier, log)
+    server.start()
+    try:
+        timings, answer = complete_turn(server, conversation[:cut], n_predict=8)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "[pool]", "prompt cache", "checkpoint")
+    assert timings["cache_n"] == deep, \
+        f"a {cut}-token request should be served by the entry that carries a state at {deep} tokens, and got " \
+        f"cache_n {timings['cache_n']}. the entry of {shorter} tokens preserves {cut}/{shorter} of itself, so " \
+        f"f_keep put it first and it carries no state at all - the shallower resume point beat the deeper one. " \
+        f"entries {sorted(entries)}, carried states {carried}\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] + timings["prompt_n"] == cut, \
+        f"the resume and the prefill do not account for the request: {timings}"
+    assert timings["predicted_n"] >= 1, f"the request produced nothing: {timings}"
+
+    # the entry that could not serve the turn is skipped, not dropped: a later turn past its tip wants it
+    assert spill_files(tier) == files, \
+        f"the entry that lost the ranking is gone from the tier: {sorted(os.listdir(tier))}"
+
+    # the depth has to be the right depth, not merely a deeper one: a state restored from the wrong position
+    # answers 200 with plausible text. compare against the same turn on a server that cached nothing
+    empty_dir = str(tmp_path / "cache_empty")
+    os.makedirs(empty_dir, exist_ok=True)
+    empty_log = str(tmp_path / "empty.log")
+    server = make_server(empty_dir, empty_log)
+    server.start()
+    try:
+        _, answer_empty = complete_turn(server, conversation[:cut], n_predict=8, cache_prompt=False)
+    finally:
+        server.stop()
+
+    assert answer == answer_empty, \
+        f"resuming at {deep} answered differently from a full prefill of the same {cut} tokens - a state at the " \
+        f"wrong depth looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty!r}"

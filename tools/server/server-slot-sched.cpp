@@ -1815,6 +1815,43 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
+// [cache-rank] the depth an entry can serve this request from, which is what a match is worth - as opposed to
+// how many tokens it shares with it. for a model whose state is per-token rows every prefix is a state, so the
+// two are the same number. for a recurrent or hybrid model the state of a sequence lives at ONE position, so an
+// entry whose tip the request has not passed can only resume at a depth where the entry holds a state: a context
+// checkpoint whose bytes are really there. an entry with none of those below where the request diverges serves
+// nothing, and ranking it by its common prefix is how a useless entry won over a useful one - measured with a
+// 175-token entry written before checkpoint states were carried sitting next to a 231-token one that carries a
+// state at 164: against a 168-token request the first won on f_keep (168/175) and load() refused it, so the turn
+// prefilled 168 tokens while a resumable entry sat in the same directory.
+//
+// the estimate is by n_tokens; the reuse loop makes the real choice with the checkpoint positions, and falls
+// back to a prefill exactly as it did when it had nothing to pick.
+static int l2_restorable_depth(const server_prompt_cache_state & st, int lcp, bool state_recurrent) {
+    if (!state_recurrent || lcp >= (int) st.prompt.tokens.size()) {
+        return lcp; // the request reaches (or passes) the tip: the entry's own state is the resume point
+    }
+
+    int depth = 0;
+
+    for (const auto & ckpt : st.prompt.checkpoints) {
+        if ((int) ckpt->n_tokens > depth && (int) ckpt->n_tokens <= lcp) {
+            depth = (int) ckpt->n_tokens;
+        }
+    }
+
+    // an entry indexed from a file has no checkpoint objects. these are the ones its file carries the state of -
+    // index_disk() dropped the metadata of any checkpoint whose bytes the file does not have, precisely because
+    // an object with an empty buffer is worse than no object
+    for (const auto & ckpt : st.spilled_checkpoints) {
+        if ((int) ckpt.n_tokens > depth && (int) ckpt.n_tokens <= lcp) {
+            depth = (int) ckpt.n_tokens;
+        }
+    }
+
+    return depth;
+}
+
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
@@ -1823,6 +1860,11 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp) / tokens_new.size();
+
+    // the depth the slot's own prompt can serve from: it is live, so as far as the request diverges from it.
+    // -1 for an empty slot, where an entry wins even holding nothing below the tip - load() still refuses those,
+    // and the refusal is the line that says why (see below)
+    int restorable_best = is_empty ? -1 : lcp;
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -1852,10 +1894,36 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+        const int restorable_cur = l2_restorable_depth(*it, lcp_cur, state_recurrent);
+
+        SRV_TRC("   - prompt with length %7zu, lcp = %7d, resume = %7d, f_keep = %.3f, f_sim = %.3f\n",
+                it->prompt.tokens.size(), lcp_cur, restorable_cur, f_keep_cur, f_sim_cur);
 
         // don't trash large prompts
         if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (state_recurrent) {
+            // [cache-rank] rank by the depth the entry can serve from. the keep fraction used to order the
+            // candidates as well as gate them, and that is the trap: it asks how much of the *entry* survives,
+            // which says nothing about how much of the *request* is already computed. an entry that preserves
+            // every token it holds and can resume nothing beat one that resumes at 164 (measured above); the
+            // floor at 0.25 is what keeps a large entry from being spent on an unrelated short prompt, and
+            // clearing it is now enough - the entry's size is no longer held against it.
+            //
+            // on equal depth the wider overlap wins, which is the old rule and the reason two pure prefixes of
+            // different lengths still resolve to the longer one.
+            if (restorable_cur > restorable_best
+                    || (restorable_cur == restorable_best && f_sim_best < f_sim_cur)) {
+                restorable_best = restorable_cur;
+                f_keep_best     = f_keep_cur;
+                f_sim_best      = f_sim_cur;
+                lcp             = lcp_cur;
+
+                it_best = it;
+            }
+
             continue;
         }
 
@@ -1873,7 +1941,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     }
 
     if (it_best != states.cend()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f, resume = %d\n", f_keep_best, f_sim_best, restorable_best);
     } else if (tokens_new.size() >= 4096 && lcp < lcp_closest) {
         // a prompt served from its own seat is not a miss: the seat's prefix is at least as long as any entry's
         if (lcp_closest < 0) {

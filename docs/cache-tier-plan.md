@@ -72,7 +72,7 @@ predictable. See *Phase 3b* below. What is left here is what the ranking means:
 
 - ~~Take recurrent-state checkpoints at absolute positions (every `--checkpoint-grid`, default 8192)
   and at prompt end minus 30.~~ Done. Keep the newest two in RAM; older ones exist only on disk - not done.
-- Rank cache matches by the deepest restorable checkpoint, not by raw token match.
+- ~~Rank cache matches by the deepest restorable checkpoint, not by raw token match.~~ Done - see *3b-2* below.
 - Remove the ladder's checkpoint thinning (degrade levels 0 and 1); keep level 2 (drop draft state).
 - Test: a 3-turn conversation where turn 3 diverges mid-history re-prefills at most one grid
   span.
@@ -338,10 +338,10 @@ nothing, because a state restored at the wrong depth returns 200 and text exactl
 a restart and not merely readable. It is also part of why write-through stays off by default until phase 4: the
 same 231-token snapshot went from 0.518 MiB to 1.194 MiB, and every boundary writes a whole snapshot.
 
-**Not done here**: ranking matches by the deepest restorable checkpoint, and retiring the ladder's checkpoint
-thinning. 3a carries the checkpoints the slot happened to take and 3b puts their depths on a grid; only with the
-depths predictable does "deepest restorable" become something the cache can be ranked on rather than stumbled
-into.
+**Not done here**: ranking matches by the deepest restorable checkpoint (done in 3b-2, below), and retiring the
+ladder's checkpoint thinning. 3a carries the checkpoints the slot happened to take and 3b puts their depths on a
+grid; only with the depths predictable does "deepest restorable" become something the cache can be ranked on
+rather than stumbled into.
 
 ### Phase 3b: the grid, and what it makes the depths mean
 
@@ -366,6 +366,40 @@ Measured on the recurrent test model (a 168-token prompt, an entry of 231, `--ch
 carries **64, 128, 136, 138, 164** where it carried **65, 130, 136, 164**: two exact grid points one span apart,
 the prompt-end-30 resume point, and the prompt-end-4 one still there. One more carried state (173 KiB here),
 so the file went 1,224 KiB -> 1,397 KiB.
+
+**3b-2: a match ranks by the depth it can serve from.** `find_better` scored every entry on
+`f_keep = lcp / entry_len` and *ordered* on it too: an entry had to preserve a larger fraction of itself than the
+incumbent to be considered at all. For a model whose state is per-token rows that ordering costs nothing, because
+the common prefix **is** the depth the entry can be restored at. For a recurrent or hybrid model it answers the
+wrong question - the entry says "how much of me survives", the request wants "how much of you is already
+computed". `l2_restorable_depth()` answers the second one: the entry's tip when the request passes it, otherwise
+its deepest checkpoint - live, or carried by its file - at or below where the request diverges, and 0 when it
+holds no state there. Ordering is on that depth, with the old overlap as the tie-break.
+
+The case it fixes is a tier that outlived 3a, which is every tier written before this lands:
+
+```
+before  L2: restore refused: the entry holds a recurrent state at the end of 175 tokens and the request is 168
+        cache_n 0, prompt_n 168                                     <- the whole request prefilled
+after   L2: restored 5 checkpoint states with the entry (231 tokens), the newest at 164 tokens
+        cache_n 164, prompt_n 4
+```
+
+Both entries are the same conversation; the 175-token one was written with `--cache-spill-checkpoint-mib 0`, so it
+carries no checkpoint state at all. It won the match because 168/175 beat 168/231, and `load()` then refused it.
+Two consequences worth writing down:
+
+  - the keep ordering also decided which of two disagreeing entries was seen first, so the winner depended on the
+    order the directory was read in (`index_disk` inserts oldest-mtime first). Ranking on depth makes that choice
+    the same whichever order the entries arrive in.
+  - the `f_keep < 0.25` floor stays: it is what keeps a 200k-token entry from being spent on a 1k request that
+    shares a preamble with it. What changed is that clearing the floor is now enough - an entry's size is no
+    longer held against it afterwards.
+
+`load()`'s refusal for an entry with nothing below the tip is unchanged and still reachable: such an entry ranks
+at 0, so it wins only when there is no alternative, and the refusal stays the line that says why. The change is
+gated on the model class (`state_recurrent`): an attention cache keeps the old rule verbatim, because for it the
+depth and the overlap are the same number and re-ordering would buy nothing that a test could see.
 
 **Grid x budget, measured for the production box** (POCKET-Darwin-180B - the same `qwen4exp` arch as the test
 model, read out of the GGUF metadata; the 8180 server's log is not reachable from this session and the server was
