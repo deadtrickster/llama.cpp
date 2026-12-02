@@ -118,6 +118,16 @@ struct server_prompt_cache_state {
     //     refused, and the ladder removed a whole entry while its neighbours were still at 0)
     int degrade_level = 0;
 
+    // [cache-grid] the checkpoints whose *state* the spill file carries, in the order the file carries them,
+    // and how many bytes each one is. an entry indexed from disk at startup has no checkpoint objects in RAM,
+    // and a checkpoint object with no state is a trap: common_prompt_checkpoint::load_tgt() answers true for
+    // an empty buffer, so a reuse loop that picked one would skip tokens it never computed. these stay
+    // metadata until unspill() reads the bytes and turns them into real checkpoints. an entry this process
+    // spilled keeps its own live checkpoint objects, so for it this stays empty.
+    // after the positionally-initialized fields on purpose, like the block above
+    std::vector<common_prompt_checkpoint> spilled_checkpoints;
+    std::vector<uint64_t>                 spilled_ckpt_bytes;
+
     static constexpr int DEGRADE_MAX = 3;
 
     bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX; }
@@ -257,6 +267,14 @@ struct server_prompt_cache {
     // for its whole length. unit 0 = read it in one go; no callback = run the unit inline
     int32_t restore_unit_mib = 0;
     std::function<void(const std::function<void()> &)> restore_yield;
+
+    // [cache-grid] how many bytes of checkpoint state one spill file may carry (0 = metadata only), and how
+    // many checkpoints at most. the newest ones win, because the reuse loop looks for the deepest checkpoint
+    // below where the next request diverges, and a regeneration diverges near the end. the count bounds what
+    // one conversation costs a model whose recurrent state is large: for those, a checkpoint is a full copy
+    // of the state, not a slice of a KV cache
+    size_t spill_ckpt_bytes = 0;
+    int    spill_ckpt_max   = 8;
 
     // shed one rung of fidelity from `state`, freeing RAM without making it unusable. false once nothing
     // is left to shed, which is the caller's signal to spill it instead

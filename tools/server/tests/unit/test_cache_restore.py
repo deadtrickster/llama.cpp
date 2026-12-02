@@ -70,7 +70,7 @@ def spill_token_ids(path: str) -> list[int]:
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
-        assert version in (2, 3), f"{path}: spill format version {version}, expected 2 or 3"
+        assert version in (2, 3, 4), f"{path}: spill format version {version}, expected 2, 3 or 4"
         (header_bytes,) = struct.unpack("<Q", f.read(8))
         hdr = f.read(header_bytes)
 
@@ -86,6 +86,7 @@ def spill_token_ids(path: str) -> list[int]:
 
 def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int = N_CTX,
                 n_predict: int = 4, pool_static: bool = False,
+                spill_ckpt_mib: int | None = None,
                 env: dict | None = None) -> ServerProcess:
     if attention:
         # an attention-only model, already in the test cache. the difference is not the size of the state but
@@ -125,17 +126,20 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
         sp.n_ctx_checkpoints = 64
         sp.checkpoint_min_step = 64
     sp.pool_static = pool_static
+    if spill_ckpt_mib is not None:
+        # 0 = a spill file carries the checkpoints' metadata only, which is all a v3 file ever held
+        sp.cache_spill_checkpoint_mib = spill_ckpt_mib
     sp.server_metrics = True  # /metrics is the probe that asks the queue, and it needs the flag
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": "", **(env or {})}
     return sp
 
 
-def complete_turn(server: ServerProcess, prompt, n_predict: int = 4) -> tuple[dict, str]:
+def complete_turn(server: ServerProcess, prompt, n_predict: int = 4, cache_prompt: bool = True) -> tuple[dict, str]:
     res = server.make_request("POST", "/completion", data={
         "prompt": prompt,
         "n_predict": n_predict,
-        "cache_prompt": True,
+        "cache_prompt": cache_prompt,
         "n_cache_reuse": N_CACHE_REUSE,
     })
     assert res.status_code == 200, f"request failed: {res.body}"
@@ -156,7 +160,21 @@ def log_lines(text: str, *needles: str) -> list[str]:
     return [line for line in text.splitlines() if any(needle in line for needle in needles)]
 
 
-def leave_a_conversation_on_disk(tmp_path, n_predict: int = N_REPLY, attention: bool = False) -> tuple[str, int, list[int]]:
+def only_the_tip_entry(cache_dir: str) -> None:
+    """leave one spill file in the directory: the longest. Write-through leaves a snapshot at every boundary, and
+    a shorter one is a *better* match for a request that starts with it (f_keep 1.0 beats 168/231), so with them
+    present a request is served from a state shorter than itself - a different question, and one whose answer
+    depends on which snapshots the writer happened to release before it stopped."""
+    files = spill_files(cache_dir)
+    assert files, f"nothing reached the disk tier: {os.listdir(cache_dir)}"
+    tip = max(files, key=lambda p: int(SPILL_NAME.search(p).group(1)))
+    for path in files:
+        if path != tip:
+            os.remove(path)
+
+
+def leave_a_conversation_on_disk(tmp_path, n_predict: int = N_REPLY, attention: bool = False,
+                                 spill_ckpt_mib: int | None = None) -> tuple[str, int, list[int]]:
     """run one conversation on a server that writes it through, then shut that server down. the cache
     directory is left holding the state; with it, the token count of the prompt and the token ids of the
     conversation as the disk holds it - the follow-up turn re-sends those, which is the shape a restore can
@@ -165,7 +183,7 @@ def leave_a_conversation_on_disk(tmp_path, n_predict: int = N_REPLY, attention: 
     os.makedirs(cache_dir, exist_ok=True)
     log = str(tmp_path / "server_a.log")
 
-    server = make_server(cache_dir, log, n_predict=n_predict, attention=attention)
+    server = make_server(cache_dir, log, n_predict=n_predict, attention=attention, spill_ckpt_mib=spill_ckpt_mib)
     server.start()
     try:
         timings, _ = complete_turn(server, PROMPT_A, n_predict=n_predict)
@@ -218,14 +236,8 @@ def test_a_restore_the_pool_cannot_host_is_refused_without_reading(tmp_path):
     fit."""
     cache_dir, _, _ = leave_a_conversation_on_disk(tmp_path, n_predict=200)
 
-    # leave exactly one entry, the one the conversation ended at. The shorter snapshots of the same
-    # conversation are prefixes of it, and find() takes one of those instead (f_keep 1.0 beats 0.64)
-    files = spill_files(cache_dir)
-    assert files, f"nothing reached the disk tier: {os.listdir(cache_dir)}"
-    tip = max(files, key=lambda p: int(SPILL_NAME.search(p).group(1)))
-    for path in files:
-        if path != tip:
-            os.remove(path)
+    # leave exactly one entry, the one the conversation ended at (see only_the_tip_entry for why)
+    only_the_tip_entry(cache_dir)
 
     log = str(tmp_path / "server_b.log")
     server = make_server(cache_dir, log, pool_static=True)
@@ -330,22 +342,27 @@ def test_a_restored_recurrent_state_is_not_read_for_a_request_that_cannot_resume
     The last two also answered exactly what a server with an empty cache answered, so nothing was served wrong -
     the state was just never usable: re-evaluating an earlier token on a state that already consumed the tip
     would consume the tip twice. In a live slot the same regeneration reuses 164 of 168, because the slot holds
-    context checkpoints - states below the tip - and index_disk carries only their metadata, not their state.
-    What this commit does is refuse the read up front and say why; what makes the two shapes reuse is phase 3's
-    grid of snapshots (docs/cache-tier-plan.md)."""
-    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path)
+    context checkpoints - states below the tip. What this pins is the refusal for a file that carries their
+    metadata and not their state; what the states buy is the test after this one.
+
+    Pinned with --cache-spill-checkpoint-mib 0: that is a file carrying checkpoint metadata and no checkpoint
+    state, which is every file written before phase 3 and every file written with the budget switched off. With
+    the states carried, the same two shapes reuse - see the test after this one."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path, spill_ckpt_mib=0)
     n_entry = len(conversation)
 
     def shape(dir_name: str) -> str:
-        # each shape gets its own copy of the cache: the extend case leaves a longer entry behind, and the
-        # two refusal cases must be judged against the entry the conversation actually ended at
+        # each shape gets its own copy of the cache, holding only the entry the conversation ended at: the
+        # shorter write-through snapshots of the same conversation are prefixes of the request and would be
+        # matched instead, which is a different question from the one this test asks
         dst = str(tmp_path / dir_name)
         shutil.copytree(cache_dir, dst)
+        only_the_tip_entry(dst)
         return dst
 
     def run(dir_name: str, prompt, log_name: str) -> tuple[dict, str]:
         log = str(tmp_path / log_name)
-        server = make_server(dir_name, log)
+        server = make_server(dir_name, log, spill_ckpt_mib=0)
         server.start()
         try:
             timings = complete(server, prompt)
@@ -379,3 +396,78 @@ def test_a_restored_recurrent_state_is_not_read_for_a_request_that_cannot_resume
         assert timings["prompt_n"] == len(prompt), f"the {name} shape did not process its own prompt: {timings}"
         assert spill_files(str(tmp_path / f"cache_{name}")), \
             f"the refused {name} shape left the disk tier without an entry for the next turn"
+
+
+CKPT_STATES = re.compile(r"restored (\d+) checkpoint state")
+
+
+def test_a_regeneration_after_a_restart_resumes_below_the_tip(tmp_path):
+    """A conversation that comes back from a file resumes where a live slot would: below its tip.
+
+    The gap the test above pins is that a spill file carried the entry's state at one position and the metadata
+    of its context checkpoints without their state. A live slot has those states, which is why the same
+    regeneration reuses there and prefills here. So the file now carries the newest checkpoints' states with
+    the entry (--cache-spill-checkpoint-mib, 512 MiB per entry by default, at most 8 checkpoints), index_disk
+    keeps their metadata from the header, and unspill turns them back into checkpoints the reuse loop can pick.
+
+    Same two shapes, same entry, the states carried:
+
+      the identical conversation   : restored, cache_n > 0  <- was 0 with prompt_n 199
+      a regeneration (first 168)   : restored, cache_n > 0  <- was 0 with prompt_n 168
+
+    What a resumed turn answers is the check that matters more than the count: a checkpoint state is a state at
+    a depth, and if the bytes restored were the wrong depth the turn would still return 200 and text. So each
+    shape's answer is compared with the same turn on a server that cached nothing."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path)
+
+    def run(dir_name: str, prompt, log_name: str):
+        src = str(tmp_path / dir_name)
+        if not os.path.isdir(src):
+            shutil.copytree(cache_dir, src)
+            # the request must be served from the entry the conversation ended at, not from one of the shorter
+            # snapshots of it - those are a resume point the disk tier earned without the checkpoint states
+            only_the_tip_entry(src)
+        log = str(tmp_path / log_name)
+        server = make_server(src, log)
+        server.start()
+        try:
+            timings, answer = complete_turn(server, prompt, n_predict=8)
+            text = read_log(log)
+        finally:
+            server.stop()
+        return timings, answer, text
+
+    shapes = (("exact", conversation), ("prefix", conversation[:n_prompt]))
+
+    # what each turn says when nothing was cached: the answer a resume has to reproduce. cache_prompt=false
+    # takes the whole lookup out (server-context.cpp:7192), so the reference server prefills both prompts and
+    # the second one cannot be served off what the first left in a seat
+    empty_dir = str(tmp_path / "cache_empty")
+    os.makedirs(empty_dir, exist_ok=True)
+    empty_log = str(tmp_path / "empty.log")
+    answer_empty = {}
+    server = make_server(empty_dir, empty_log)
+    server.start()
+    try:
+        for name, prompt in shapes:
+            _, answer_empty[name] = complete_turn(server, prompt, n_predict=8, cache_prompt=False)
+    finally:
+        server.stop()
+
+    for name, prompt in shapes:
+        timings, answer, text = run(f"cache_carry_{name}", prompt, f"{name}-carry.log")
+        evidence = log_lines(text, "L2:", "[pool]", "checkpoint")
+
+        states = CKPT_STATES.search(text)
+        assert states, \
+            f"the {name} shape came back without any checkpoint state, so it had nothing to resume at:\n" \
+            + "\n".join(evidence[-25:])
+        assert timings["cache_n"] > 0, \
+            f"the {name} shape prefilled all {len(prompt)} tokens although the entry carries checkpoints: {timings}"
+        assert timings["cache_n"] + timings["prompt_n"] == len(prompt), \
+            f"the {name} shape accounts its tokens wrong (cache_n {timings['cache_n']} + prompt_n " \
+            f"{timings['prompt_n']} != {len(prompt)}): {timings}"
+        assert timings["predicted_n"] >= 1, f"the {name} shape produced nothing: {timings}"
+        assert answer == answer_empty[name], \
+            f"the {name} shape answered differently from an empty cache - a resumed state at the wrong depth " \
+            f"looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty[name]!r}"

@@ -1844,6 +1844,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RESTORE_UNIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-spill-checkpoint-mib"}, "N",
+        string_format("[cache-grid] spill an entry's newest context checkpoints with their state, up to N MiB "
+            "per entry, so a conversation that comes back from disk has a point below the tip of its state to "
+            "resume at - a regeneration after a restart reuses instead of prefilling. 0 = metadata only "
+            "(default: %d). Requires --slot-save-path", params.cache_spill_ckpt_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-spill-checkpoint-mib must be non-negative");
+            }
+            params.cache_spill_ckpt_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_SPILL_CHECKPOINT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
