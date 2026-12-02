@@ -461,8 +461,11 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
                     return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
                            std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
                 };
-                for (auto it = std::next(ckpts.begin()); it != std::prev(ckpts.end()); ) {
-                    it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
+                // a middle exists from three checkpoints on: with one, next(begin) is end() and the loop erased it
+                if (ckpts.size() > 2) {
+                    for (auto it = std::next(ckpts.begin()); it != std::prev(ckpts.end()); ) {
+                        it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
+                    }
                 }
             } break;
         case 1:
@@ -476,7 +479,7 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
                     return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
                            std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
                 };
-                for (auto it = ckpts.begin(); it != std::prev(ckpts.end()); ) {
+                for (auto it = ckpts.begin(); ckpts.size() > 1 && it != std::prev(ckpts.end()); ) {
                     it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
                 }
             } break;
