@@ -107,15 +107,18 @@ struct server_prompt_cache_state {
     bool     writing       = false;
     bool     write_release = false; // release the RAM copy once the file has landed
 
-    // how far this entry has been degraded under memory pressure. eviction used to be binary - the LRU entry
-    // was spilled whole, so one conversation lost everything while the next kept full fidelity. each rung
-    // drops state that costs performance on a later restore but never correctness:
-    //   0 full   checkpoints as placed
-    //   1 middle dropped newest + oldest kept
-    //   2 tip only     only the newest checkpoint kept
-    //   3 no draft MTP draft state dropped; restore loses acceptance. nothing left to shed - the caller
-    //     spills. (was 4 with no rung to it: an entry parked at 3 answered can_degrade() while degrade()
-    //     refused, and the ladder removed a whole entry while its neighbours were still at 0)
+    // how far this entry has been degraded under memory pressure. there is one rung:
+    //   0 full       nothing shed
+    //   1 no draft   MTP draft state dropped; a restore loses acceptance until MTP warms up again
+    // and after it nothing is left to shed, so the caller spills the entry.
+    //
+    // The two checkpoint-thinning rungs this used to have (1: drop the middle checkpoints, keep the newest and
+    // the oldest anchor; 2: keep only the newest) are retired. A checkpoint is no longer just a rollback point
+    // the slot happens to have: it is the only state below an entry's tip, the grid puts those depths somewhere
+    // the cache can plan around, and a spill file carries them - so thinning freed RAM by deleting the resume
+    // points of a conversation, made the entry's mirror stale (and the disk copy went with it), and left the
+    // next turn of that conversation re-prefilling. Shedding the draft state costs acceptance and nothing else;
+    // everything else is what the disk tier is for.
     int degrade_level = 0;
 
     // [cache-grid] the checkpoints whose *state* the spill file carries, in the order the file carries them,
@@ -128,7 +131,7 @@ struct server_prompt_cache_state {
     std::vector<common_prompt_checkpoint> spilled_checkpoints;
     std::vector<uint64_t>                 spilled_ckpt_bytes;
 
-    static constexpr int DEGRADE_MAX = 3;
+    static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
     bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX; }
 

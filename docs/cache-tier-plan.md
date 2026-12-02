@@ -73,9 +73,12 @@ predictable. See *Phase 3b* below. What is left here is what the ranking means:
 - ~~Take recurrent-state checkpoints at absolute positions (every `--checkpoint-grid`, default 8192)
   and at prompt end minus 30.~~ Done. Keep the newest two in RAM; older ones exist only on disk - not done.
 - ~~Rank cache matches by the deepest restorable checkpoint, not by raw token match.~~ Done - see *3b-2* below.
-- Remove the ladder's checkpoint thinning (degrade levels 0 and 1); keep level 2 (drop draft state).
+- ~~Remove the ladder's checkpoint thinning (degrade levels 0 and 1); keep level 2 (drop draft state).~~ Done -
+  see *3b-3* below.
 - Test: a 3-turn conversation where turn 3 diverges mid-history re-prefills at most one grid
-  span.
+  span. Measured in *3b-3* and not met: the divergence re-prefills the whole conversation. It is not the cache -
+  by that point the retry has taken the entry into the slot, so the in-slot regeneration path owns it and it is
+  not offered the checkpoint states the slot arrived with. Out of 3b's reach; written up under *3b-3*.
 
 ### 4. Content-addressed row groups
 
@@ -400,6 +403,32 @@ Two consequences worth writing down:
 at 0, so it wins only when there is no alternative, and the refusal stays the line that says why. The change is
 gated on the model class (`state_recurrent`): an attention cache keeps the old rule verbatim, because for it the
 depth and the overlap are the same number and re-ordering would buy nothing that a test could see.
+
+**3b-3: the ladder no longer thins checkpoints.** It had four rungs - full, middle checkpoints dropped, only
+the newest kept, draft state dropped - and the two in the middle are gone (`DEGRADE_MAX` is 1, `degrade()`
+sheds `data.drft` and nothing else). They were written when a checkpoint was a rollback convenience: freeing
+66.8 MiB of a 72 MiB entry looked like a cheap win. Since 3a and the grid a checkpoint is the only state an
+entry has below its tip, so thinning is not a cheaper rollback - it is the deletion of the conversation's
+resume points, measured on the ladder's own tier:
+
+```
+before  cache ladder: degraded entry (1610 tokens) level 0 -> 1, freed 66.811 MiB; checkpoints kept at [65 1603]
+        cache ladder: degraded entry (1610 tokens) level 1 -> 2, freed  2.672 MiB; checkpoints kept at [1603]
+        an 807-token regeneration of that conversation: cache_n 0, all 807 tokens processed
+after   (no degrade line: the entry goes to disk whole, with every checkpoint it had)
+```
+
+It was worse than the RAM figures suggest: `degrade()` also drops the entry's mirror, because the file holds the
+entry as it was written and the RAM copy no longer agrees with it - so thinning deleted the resume points from
+the disk copy too. That is also why the production bug the ladder test records (`checkpoint count mismatch`,
+four 240k-token conversations prefilled from zero) existed at all; with no checkpoint rung there is no path to
+it, and the test's guard stays for whatever rung comes next.
+
+What memory pressure does now: shed the draft state if the entry has one, then spill. The gradation for a
+server *without* a disk tier is gone - it goes from holding an entry to dropping it, which is what it did before
+the ladder existed and what `--cache-ram` is for. With a disk tier (the configuration this whole branch is
+about) the entry lands on disk intact and the next turn reads it back, which is strictly better than a thinned
+entry in RAM: `test_a_spilled_conversation_still_resumes_below_its_tip` pins exactly that turn.
 
 **Grid x budget, measured for the production box** (POCKET-Darwin-180B - the same `qwen4exp` arch as the test
 model, read out of the GGUF metadata; the 8180 server's log is not reachable from this session and the server was

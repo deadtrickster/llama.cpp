@@ -480,9 +480,17 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     return states.erase(it);
 }
 
-// every rung costs time on a later restore and none costs correctness: a thinned entry rolls back to a
-// coarser point, a skeletal one reprocesses from the start of the conversation, and one without draft
-// state decodes unaccelerated until MTP warms up again
+// the one rung: shed the MTP draft state. It costs acceptance on a later restore and nothing else - the entry
+// still resumes where it did, it only decodes unaccelerated until MTP warms up again.
+//
+// The two checkpoint-thinning rungs that used to sit in front of it (drop the middle checkpoints, then the
+// oldest anchor) are retired. They measured well against a 72 MiB entry - 66.8 MiB freed at the first rung, the
+// 1610-token entry left holding checkpoints at [1603] alone - and what they freed was the conversation's own
+// resume points: a checkpoint is the only state below an entry's tip, the grid puts those depths where the
+// cache can plan around them, and the spill file carries them. Thinning also made the entry's mirror stale, so
+// the disk copy went too, and the next turn of that conversation re-prefilled (measured: a 807-token
+// regeneration of a thinned entry reused nothing). What is left under pressure is the disk tier, which keeps
+// every depth the entry has.
 bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     if (!state.can_degrade()) {
         return false;
@@ -491,49 +499,7 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     const size_t before = state.size();
     const int    from   = state.degrade_level;
 
-    switch (state.degrade_level) {
-        case 0:
-            {
-                // thin: drop the middle checkpoints, keep the newest (a near-tip rollback lands there) and the
-                // oldest (a deep anchor still lets a rollback reach far back without reprocessing from 0)
-                auto & ckpts = state.prompt.checkpoints;
-                // the pinned and turn-start ones stay too: a divergence point and the last turn starts are where
-                // the next prompt of this conversation lands (measured: a pinned checkpoint at 103,866 dropped
-                // here, and the retry that diverged exactly there re-prefilled 12.3k tokens from 101,544)
-                auto is_kept = [&](const auto & c) {
-                    const auto & pins = state.prompt.pinned_n_tokens;
-                    const auto & turns = state.prompt.turn_start_n_tokens;
-                    return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
-                           std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
-                };
-                // a middle exists from three checkpoints on: with one, next(begin) is end() and the loop erased it
-                if (ckpts.size() > 2) {
-                    for (auto it = std::next(ckpts.begin()); it != std::prev(ckpts.end()); ) {
-                        it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
-                    }
-                }
-            } break;
-        case 1:
-            {
-                // drop the oldest anchor too, keeping only the newest checkpoint and the pinned and turn-start
-                // ones: still restorable near the tip and at its turn boundaries, anything older reprocesses from 0
-                auto & ckpts = state.prompt.checkpoints;
-                auto is_kept = [&](const auto & c) {
-                    const auto & pins = state.prompt.pinned_n_tokens;
-                    const auto & turns = state.prompt.turn_start_n_tokens;
-                    return std::find(pins.begin(), pins.end(), c->n_tokens) != pins.end() ||
-                           std::find(turns.begin(), turns.end(), c->n_tokens) != turns.end();
-                };
-                for (auto it = ckpts.begin(); ckpts.size() > 1 && it != std::prev(ckpts.end()); ) {
-                    it = is_kept(*it) ? std::next(it) : ckpts.erase(it);
-                }
-            } break;
-        case 2:
-            state.data.drft = common_state_buf();
-            break;
-        default:
-            return false;
-    }
+    state.data.drft = common_state_buf();
 
     state.degrade_level++;
 
@@ -558,10 +524,12 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
             (int) state.prompt.n_tokens(), from, state.degrade_level,
             (before - after) / (1024.0 * 1024.0), after / (1024.0 * 1024.0), kept.c_str());
 
-    // the file on disk holds the entry as it was mirrored - with the checkpoints or draft state this rung
-    // just dropped. the mirror is stale now: forget it. the next mirror pass writes the degraded entry; a
-    // release before that spills it whole. (my unspill() reads no checkpoint count, but a restored stale
-    // mirror would still bring back the dropped state and double the entry's RAM)
+    // the file on disk holds the entry as it was mirrored - with the draft state this rung just dropped. the
+    // mirror is stale now: forget it. the next mirror pass writes the degraded entry; a release before that
+    // spills it whole. (unspill() reads no checkpoint count, but a restored stale mirror would still bring back
+    // the dropped state and double the entry's RAM - which is the same disagreement, in the other direction,
+    // that made a production entry refuse to come back: see test_a_mirrored_entry_released_under_pressure_
+    // restores_from_disk)
     if (state.spilled() && state.resident) {
         std::remove(state.spill_path.c_str());
         state.spill_path.clear();
@@ -574,10 +542,10 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
 }
 
 // rung one of making room: shed fidelity before evicting anything. the victim is scored (deep_reuse,
-// t_last_used, degrade_level), lowest first: a conversation that never rolled back sheds its deep checkpoints
-// before one that has (dead weight in a pure append-only history), the oldest goes before the newest so the
-// busy conversation keeps its granularity, and degrade_level spreads the loss within a class so one entry is
-// not stripped while its equal keeps everything
+// t_last_used, degrade_level), lowest first: a conversation that still holds its draft state sheds that before
+// one that has already given it up, the oldest goes before the newest so the busy conversation keeps its
+// fidelity, and degrade_level spreads the loss within a class so one entry is not stripped while its equal
+// keeps everything
 bool server_prompt_cache::degrade_one() {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
