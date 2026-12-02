@@ -925,6 +925,16 @@ void llama_context::sched_reserve() {
         }
     }
 
+    if (!model.no_alloc() && cparams.n_ctx >= n_ctx_ceil) {
+        if (cparams.n_ctx > n_ctx_ceil || backend_buf_size_ceil.size() != backend_buf_exp_size.size()) {
+            backend_buf_size_ceil.assign(backend_buf_exp_size.size(), 0);
+        }
+        n_ctx_ceil = cparams.n_ctx;
+        for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+            backend_buf_size_ceil[i] = std::max(backend_buf_size_ceil[i], backend_buf_exp_size[i]);
+        }
+    }
+
     {
         const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
                           n_inputs_pp != n_inputs_tg || n_input_tensors_pp != n_input_tensors_tg;
@@ -1343,10 +1353,23 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::n_ctx_cost(uint32_t 
             }
         }
         if (backend_buf_ctx_cost_valid) {
+            // a slope measured between n/2 and n at a small pool is dominated by fixed costs, and stretched
+            // over a large grow it refused a 164k-cell restore with 45 GB free; within the ceiling measured
+            // at creation the line through the two real sizes bounds it
+            const bool have_ceil = n_ctx_ceil > n_ctx_cur && n_ctx_new <= n_ctx_ceil &&
+                                   backend_buf_size_ceil.size() == backend_ptrs.size();
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                if (backend_buf_ctx_cost[i] > 0) {
-                    res[backend_buft[i]] += (size_t) (backend_buf_ctx_cost[i] * (n_ctx_new - n_ctx_cur));
+                if (backend_buf_ctx_cost[i] <= 0) {
+                    continue;
                 }
+                double cost = backend_buf_ctx_cost[i] * (n_ctx_new - n_ctx_cur);
+                if (have_ceil) {
+                    const double span = backend_buf_size_ceil[i] > backend_buf_exp_size[i] ?
+                            (double) (backend_buf_size_ceil[i] - backend_buf_exp_size[i]) : 0.0;
+                    const double line = span * (double) (n_ctx_new - n_ctx_cur) / (double) (n_ctx_ceil - n_ctx_cur);
+                    cost = std::min(cost, line);
+                }
+                res[backend_buft[i]] += (size_t) cost;
             }
         }
     }

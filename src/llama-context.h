@@ -484,6 +484,11 @@ private:
     std::vector<double> backend_buf_ctx_cost;
     bool                backend_buf_ctx_cost_valid = false;
 
+    // [pool] compute buffer sizes at the largest n_ctx ever reserved (the ceiling, at creation): with the
+    // current sizes they bound a grow's cost by a line between two measurements instead of a local slope
+    std::vector<size_t> backend_buf_size_ceil;
+    uint32_t            n_ctx_ceil = 0;
+
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
