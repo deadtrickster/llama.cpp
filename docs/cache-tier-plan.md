@@ -65,6 +65,10 @@ before it.
 
 ### 3. Grid snapshots for recurrent state
 
+**3a is done** - a spill file carries the state of an entry's newest context checkpoints, so a conversation
+that comes back from a file resumes below its tip instead of only past it. See *Phase 3a* in the Decisions.
+What is left here is the grid itself and what it makes the ranking mean:
+
 - Take recurrent-state checkpoints at absolute positions (every `--checkpoint-grid`, default 8192)
   and at prompt end minus 30. Keep the newest two in RAM; older ones exist only on disk.
 - Rank cache matches by the deepest restorable checkpoint, not by raw token match.
@@ -150,7 +154,10 @@ run from one chunk to the full state - `(N/wt + 1)/2` times the final state in b
 a 231-token conversation: writes of 0.217, 0.266, 0.314, 0.362, 0.417 and 0.518 MiB, 2.1 MiB total for a
 0.52 MiB state (4.1x, the formula's 4.1). At the 4096 that was written here first, a 100k-token conversation
 is ~12.7x its state - tens of gigabytes of NVMe written per long conversation, which is not a default anyone
-should ship. Off also keeps the cache's existing behaviour: with write-through on, the entry a conversation
+should ship. (Those figures are the state alone: since phase 3a each snapshot also carries the state of the
+checkpoints it reached, so at `wt=32` over the same conversation the 231-token snapshot is 1.194 MiB rather than
+0.518 MiB and the run's total is 5.9 MiB. It makes the argument for waiting for phase 4 stronger, not weaker.)
+Off also keeps the cache's existing behaviour: with write-through on, the entry a conversation
 ends at covers its generated reply and the mirror pass finds the rows already on disk, and several tests of
 the ladder and of slot save/restore read those older shapes. The mechanism is complete and tested (the phase
 1 tests pass `--cache-wt-tokens` explicitly); **phase 4 - content-addressed row groups, which write only the
@@ -270,10 +277,63 @@ first: whether an entry can be *hosted* and whether it can be *served from*.
 
 What the live slot has and the disk tier does not is a state **below** the tip: a regeneration inside a slot
 that never lost its conversation reuses 164 of 168, because the slot holds context checkpoints and a
-checkpoint is a state at a depth. `index_disk` reads those checkpoints' metadata out of a spill header and
-then discards it (`server-slot-sched.cpp`, the `// checkpoints are not spilled` comment) - their state bytes
-were never written. **Phase 3's grid is what closes this**: snapshots at a depth grid, so a restored
-conversation has a resume point below its tip and the two shapes above reuse instead of prefilling. Until it
-exists, the restore tests re-send the conversation as the token ids the spill file's own header carries, which
-is the one handle both sides agree on (and the reply's text re-tokenizing to a different id count on the test
-model shows why a text handle would not do).
+checkpoint is a state at a depth. `index_disk` used to read those checkpoints' metadata out of a spill header
+and then discard it - their state bytes were never written. Phase 3a writes them (see *Phase 3a* below): a
+spill file now carries the state of an entry's newest checkpoints, the two shapes above reuse instead of
+prefilling, and the refusal in `load()` is left for the files that carry none. The restore tests still re-send
+the conversation as the token ids the spill file's own header carries, which is the one handle both sides agree
+on (and the reply's text re-tokenizing to a different id count on the test model shows why a text handle would
+not do).
+
+### Phase 3a: the checkpoint states a restored conversation resumes from
+
+**What a file carries** (format v4). After the entry's own state, the states of the entry's newest context
+checkpoints, concatenated in the order the header lists them. Each checkpoint's header record gained one `u64` -
+how many of its bytes follow the payload - so a reader that only indexes headers still knows which checkpoints
+it *could* restore from and which are metadata alone. `--cache-spill-checkpoint-mib` is the per-entry budget
+(default 512 MiB; 0 = the old metadata-only file) and at most 8 checkpoints are carried. Newest first, and the
+first one that does not fit stops the walk: a regeneration diverges near the end of a conversation, the reuse
+loop lands on the deepest checkpoint at or below where it diverges, and an older checkpoint is a worse resume
+point rather than a way to spend what is left of the budget.
+
+**Metadata without state is a trap, not a fallback.** `common_prompt_checkpoint::load_tgt()` returns true for an
+empty buffer, so a checkpoint object with no bytes - picked by the reuse loop, trusted by the loop - makes it
+skip those tokens and leave the state wherever it was: a wrong answer, served with a 200. So `index_disk` keeps
+only the checkpoints whose carried size is non-zero, and `load()`'s refusal looks at the spilled metadata as
+well as the live checkpoints: an entry whose file holds nothing restorable is still refused before it is
+opened.
+
+**`id_task = -1` on a checkpoint materialised from a file.** The prompt loop calls `GGML_ABORT` when a
+checkpoint belonging to a task fails to restore; state read back from a file another process wrote can fail
+legitimately (truncated, or written for a pool layout that no longer matches), and the loop's fallback - rebuild
+from the beginning - is only taken for `id_task == -1`.
+
+**Cost, measured** on the recurrent test model (qwen4exp hybrid, a 231-token entry whose own state is 0.518
+MiB): a checkpoint state is **173 KiB** - a partial snapshot, about a third of the entry's state, not a whole
+copy of it. The writer carried 4 checkpoints (at 65, 130, 136 and 164 tokens) and the file went from 0.518 MiB
+of state to **1.195 MiB** (2.3x). Two dials bound it: the count cap and the byte budget - for a model whose
+recurrent state is larger, the budget is what decides how deep a conversation stays resumable. The file's whole
+payload (state plus carried checkpoints) is what `spill_bytes` reports, so the disk budget, the write-through
+permit and the write-through log all count the same number.
+
+**What it buys**, same entry of 231 tokens, same requests, the tree before and after:
+
+| the request | metadata only | 4 checkpoint states carried |
+|---|---|---|
+| the conversation plus one new token | 231 reused, 1 processed | unchanged - the tip is a valid resume point |
+| the identical conversation | refused, 231 processed | **164 reused, 67 processed** |
+| a regeneration (its first 168 tokens) | refused, 168 processed | **164 reused, 4 processed** |
+
+164 is the depth the live slot reused in the measurement that opened this thread, which is the point: the entry
+that comes back from a file now has the reach the seat had. `test_a_regeneration_after_a_restart_resumes_below_the_tip`
+asserts the counts *and* the answer - each shape's text is compared with the same turn on a server that cached
+nothing, because a state restored at the wrong depth returns 200 and text exactly like a working one.
+
+**Write-through snapshots carry them too**, so a conversation written through during prefill is resumable after
+a restart and not merely readable. It is also part of why write-through stays off by default until phase 4: the
+same 231-token snapshot went from 0.518 MiB to 1.194 MiB, and every boundary writes a whole snapshot.
+
+**Not done here**: the grid at absolute positions, ranking matches by the deepest restorable checkpoint, and
+retiring the ladder's checkpoint thinning. 3a carries the checkpoints the slot happened to take; a grid is what
+makes their depths predictable, and only then does "deepest restorable" become something the cache can be
+ranked on rather than stumbled into.

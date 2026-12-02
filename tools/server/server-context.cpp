@@ -2282,6 +2282,11 @@ private:
             // queue drained around each one: a cancel or a /slots request is answered between units instead
             // of after the whole state arrived
             prompt_cache->restore_unit_mib = params_base.cache_restore_unit_mib;
+            // [cache-grid] a spill file carries this much checkpoint state per entry, and that state is what a
+            // conversation restored after a restart resumes from. the writer copies it out of the checkpoints
+            // the slot already holds, so the file's size is bounded here rather than by how many checkpoints a
+            // long conversation accumulated
+            prompt_cache->spill_ckpt_bytes = 1024ull*1024ull*(size_t) (params_base.cache_spill_ckpt_mib < 0 ? 0 : params_base.cache_spill_ckpt_mib);
             prompt_cache->restore_yield    = [this](const std::function<void()> & work) {
                 queue_tasks.yield_to_queue(std::function<void()>(work));
             };
