@@ -2257,6 +2257,9 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             prompt_cache->model_key      = build_prompt_cache_model_key();
             prompt_cache->has_mtmd       = mctx != nullptr;
+            // [cache-rank] what a match is worth depends on what the state is: per-token rows match at any
+            // prefix, one position per sequence only at a depth the entry holds a state at
+            prompt_cache->state_recurrent = ctx_tgt_has_recurrent_state;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
