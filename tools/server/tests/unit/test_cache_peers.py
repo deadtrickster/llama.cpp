@@ -284,3 +284,62 @@ def test_the_disk_budget_does_not_count_or_evict_a_peers_record(tmp_path):
         f"the budget evicted a peer's entry and took its file: {sorted(peer_files(peer))} against {sorted(before)}"
     assert "removing oldest spilled entry" not in text, \
         f"the budget acted on a peer's bytes: {[l for l in text.splitlines() if 'disk limit' in l][-3:]}"
+
+
+def test_indexing_under_a_small_budget_does_not_remove_a_peers_records(tmp_path):
+    """index_disk() runs its budget over every directory it scanned, the peer's included, and removed what did not
+    fit - a peer directory larger than our --cache-disk lost its oldest records to our startup."""
+    peer = str(tmp_path / "peer")
+
+    # a peer directory with enough records that together they are over this replica's whole budget (the budget is
+    # in whole MiB and a record here is a fifth of one, so it takes several)
+    for i in range(9):
+        write_a_conversation(peer, str(tmp_path / f"peer{i}.log"), prompt=PROMPT + f" Turn {i}. " * 3)
+
+    before = peer_files(peer)
+    n_records = len([n for n in before if n.startswith("l2p-")])
+    record_bytes = sum(v for k, v in before.items() if k.startswith("l2p-"))
+    assert n_records >= 6, f"precondition: the peer wrote {n_records} record(s): {sorted(before)}"
+    assert record_bytes > 1 << 20, f"precondition: the peer's records hold {record_bytes} bytes, under the 1 MiB budget"
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_disk=1)   # 1 MiB
+    server.start()
+    try:
+        time.sleep(1.0)
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    assert peer_files(peer) == before, \
+        (f"indexing under our budget removed a peer's records: {sorted(peer_files(peer))} against {sorted(before)}\n" +
+         "\n".join([l for l in text.splitlines() if "disk budget" in l or "not removing" in l][-4:]))
+
+
+def test_a_ladder_degrade_does_not_unlink_a_peers_record(tmp_path):
+    """The cache ladder drops a stale mirror when it degrades an entry: an entry restored from a peer is resident
+    with the peer's path, and that drop unlinked the peer's file."""
+    peer = str(tmp_path / "peer")
+    write_a_conversation(peer, str(tmp_path / "peer.log"))
+    before = peer_files(peer)
+    assert before, "precondition: the peer wrote nothing"
+
+    # the rung that degrades a resident entry: a RAM tier too small for what is resident forces it, and an entry
+    # here is a fifth of the MiB the tier is sized in, so it takes a crowd of conversations to press
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_ram=1)
+    server.start()
+    try:
+        assert complete(server, PROMPT)["timings"]["cache_n"] > 0, "precondition: nothing was restored from the peer"
+        for i in range(9):
+            complete(server, PROMPT_OTHER + f" Boat {i} sat at its mooring. " * 3, n_predict=2)
+        time.sleep(1.0)
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    if "degraded entry" not in text:
+        pytest.skip("this model's entries have no draft or checkpoint state for the ladder to drop, so the "
+                    "stale-mirror rung never runs at test scale; the guard is the from_peer check in that block")
+
+    assert peer_files(peer) == before, \
+        (f"a ladder degrade unlinked a peer's record: {sorted(peer_files(peer))} against {sorted(before)}\n" +
+         "\n".join([l for l in text.splitlines() if "degraded" in l or "not removing" in l][-4:]))
