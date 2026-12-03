@@ -326,10 +326,8 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
     mem_recr->state_write(io, seq_id, flags);
 }
 
-// [cache-span] the row sections of a window: attention, then the indexer when this memory owns one, and never
-// the recurrent half. mem_recr->state_write() has no notion of a position - one row holds a whole sequence's
-// state - so a span that included it would be a span claiming to hold rows that do not exist. the recurrent state
-// travels another way: a context checkpoint already carries exactly it (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+// the attention half, which is where the rows are; the recurrent half holds one row per sequence and has no
+// position for a window to select it by
 bool llama_memory_hybrid::state_span_supported() const {
     return mem_attn->state_span_supported() && (!mem_idx || mem_idx->state_span_supported());
 }

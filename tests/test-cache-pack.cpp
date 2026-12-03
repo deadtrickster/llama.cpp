@@ -1,21 +1,6 @@
 //
-// [cache-pack] tests for the content-addressed row-group store (phase 4 of docs/cache-tier-plan.md).
-//
-// the store is the part of phase 4 that has no dependency on a model: a group is bytes and a key, and everything
-// interesting about it - dedup, the journal, hole punching, what a crash costs - is answerable without a context.
-// what these cases hold the store to:
-//
-//   1. a group written twice costs one copy
-//   2. two conversations that share a prefix share the groups of that prefix, and each keeps its own tail
-//   3. a group reads back as what went in, and a byte changed under it is caught rather than restored
-//   4. the index comes back from the journals alone, with nothing else kept in RAM
-//   5. a torn journal tail costs the records after it and not the ones before
-//   6. a reclaimed group's space comes back, and the group next to it is untouched - which is what the 4 KiB
-//      padding in the pack is for, and the property that a punch is page-granular makes non-trivial
-//   7. a dead tail a crash left is returned and then reused
-//
-// the window length is part of a group's identity, so one case checks that too: the same bytes in another window
-// are another group.
+// the row-group store, with no model dependency: a group is bytes and a key, so dedup, the journal, hole punching
+// and what a crash costs are all answerable against a temp directory. Each case below pins one of those.
 //
 
 #include "cache-pack.h"
@@ -49,8 +34,8 @@ static int n_checks = 0;
 static const std::string MODEL = "test-model-aaaa";
 static const int32_t   WINDOW  = 8;
 
-// a payload that differs per window and per content version, and is long enough that a page-granular punch
-// clipped by a neighbour would be noticed: 5 KiB straddles two 4 KiB pages
+// a payload that differs per window and per version, and is long enough that a punch clipped by a neighbour would
+// show up: it straddles two pages
 static std::vector<uint8_t> make_payload(llama_pos pos_lo, int version, size_t n = 5120) {
     std::vector<uint8_t> out(n);
 
@@ -135,7 +120,7 @@ static void patch_byte(const std::filesystem::path & path, uint64_t offset) {
 }
 
 //
-// 1. one copy per group
+// a group written twice costs one copy
 //
 static void test_dedup(const std::string & dir) {
     SECTION("same group twice is one copy");
@@ -181,7 +166,7 @@ static void test_dedup(const std::string & dir) {
 }
 
 //
-// 2. a shared prefix is one set of groups
+// two records that share a prefix share its groups
 //
 static void test_shared_prefix(const std::string & dir) {
     SECTION("two records sharing a prefix share groups");
@@ -195,7 +180,7 @@ static void test_shared_prefix(const std::string & dir) {
         return;
     }
 
-    // record A is windows 0,8; record B is the same two windows plus 16 - a conversation that continues another
+    // record B is record A's windows plus one more - a conversation that continues another
     const std::vector<llama_pos> a_windows = { 0, WINDOW };
     const std::vector<llama_pos> b_windows = { 0, WINDOW, 2 * WINDOW };
 
@@ -240,7 +225,7 @@ static void test_shared_prefix(const std::string & dir) {
 }
 
 //
-// 3. a group is what went in, and a changed byte is caught
+// a group reads back as what went in, and a changed byte is caught
 //
 static void test_roundtrip_and_verify(const std::string & dir) {
     SECTION("read back, and a torn byte is caught");
@@ -299,7 +284,7 @@ static void test_roundtrip_and_verify(const std::string & dir) {
 }
 
 //
-// 4 and 5. the index is the journals
+// the index is the journals alone, and a torn tail costs only the records after it
 //
 static void test_rebuild_and_torn_tail(const std::string & dir) {
     SECTION("index rebuilt from journals");
@@ -422,7 +407,7 @@ static void test_rebuild_and_torn_tail(const std::string & dir) {
 }
 
 //
-// 6. reclaim returns space and leaves its neighbours alone
+// reclaim returns space and leaves its neighbours alone
 //
 static void test_punch(const std::string & dir) {
     SECTION("reclaim punches a hole, not a neighbour");
@@ -513,7 +498,7 @@ static void test_punch(const std::string & dir) {
 }
 
 //
-// 7. a dead tail is returned, then reused
+// a dead tail is returned, then reused
 //
 static void test_dead_tail(const std::string & dir) {
     SECTION("a dead tail is returned, then reused");

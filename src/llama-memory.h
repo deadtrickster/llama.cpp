@@ -206,32 +206,18 @@ struct llama_memory_i {
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
 
-    //
-    // [cache-span] a position window over the row-addressable part of the state
-    //
-    // state_write() above emits every cell of a sequence in ascending CELL index, and state_read() empties the
-    // destination sequence before placing anything. Both are right for a session file and wrong for a store that
-    // keeps pieces: the bytes of the same rows then depend on the pool's allocation history (a group written by
-    // one seat would not hash equal to the same group written by another, which is the whole point of storing it
-    // once), and a conversation assembled out of N pieces cannot be read back into a sequence that already holds
-    // N-1 of them.
-    //
-    // a span is the cells of seq_id whose absolute position is in [p0, p1), emitted in ascending POSITION order
-    // and read back without emptying the destination. a backend whose state is not row-addressed - a recurrent
-    // cache holds one row per sequence, not per token - refuses rather than emitting something else: a group that
-    // silently carries the wrong rows reads back as plausible KV and decodes as garbage with no error.
-    // llama_state_seq_span_supported() is the probe for a caller that wants to skip such a model instead.
-    //
+    // a position window over the row-addressable part of the state. Every wrapper must override and forward
+    // these - iswa, dsa, dsa_iswa, msa, hybrid, hybrid_idx, hybrid_iswa: one that forgets leaves the base
+    // answer, so every model reports "not supported" and the store skips silently.
 
+    // the cells of seq_id with absolute position in [p0, p1), in ascending POSITION order, read back without
+    // emptying the destination. state_write() orders by cell and clears it, so a store can neither share bytes
+    // across pools nor assemble a sequence from pieces. A backend with no rows aborts, so probe this flag first.
     virtual bool state_span_supported() const { return false; }
 
-    // whether state_write(STATE_PARTIAL_ONLY) reaches the row-addressable part of the sequence.
-    //
-    // A store that keeps the rows in one place and everything else a span cannot carry in another needs the two
-    // to be disjoint: with a sliding window the "partial" state is exactly the window's own rows, so installing
-    // the record's partial and then the group that covers the same positions would put two cells at one position
-    // - attention over a row twice. True by default: a memory that has not said otherwise is assumed to overlap,
-    // which costs the caller the optimisation and never the answer.
+    // whether state_write(STATE_PARTIAL_ONLY) reaches the rows. A store keeping rows and partial state apart can
+    // install both only if they are disjoint: with a sliding window the partial state IS the window's own rows.
+    // True by default, which costs the caller the optimisation and never the answer.
     virtual bool state_partial_has_rows() const { return true; }
 
     virtual void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
