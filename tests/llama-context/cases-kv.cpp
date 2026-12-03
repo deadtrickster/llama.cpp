@@ -1001,14 +1001,11 @@ private:
         return true;
     }
 
-    // the recurrent state first, then the rows: two different caches, and neither reads the other's bytes
+    // the rows first, then the partial state: the PARTIAL_ONLY read empties the sequence before it fills it, so a
+    // sliding-window model's window rows land once - installing them first and then appending the same window
+    // would leave two cells at one position and attention would count every row of the window twice
     static bool restore(llama_context * ctx, const std::vector<uint8_t> & recr,
                         const std::vector<uint8_t> & a, const std::vector<uint8_t> * b) {
-        if (!recr.empty() && llama_state_seq_set_data_ext(ctx, recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != recr.size()) {
-            TLOG_ERR("%s: failed to restore the partial (recurrent) state\n", __func__);
-            return false;
-        }
-
         if (llama_state_seq_set_data_span(ctx, a.data(), a.size(), 0) != a.size()) {
             TLOG_ERR("%s: failed to restore the first span (%zu bytes)\n", __func__, a.size());
             return false;
@@ -1016,6 +1013,11 @@ private:
 
         if (b != nullptr && llama_state_seq_set_data_span(ctx, b->data(), b->size(), 0) != b->size()) {
             TLOG_ERR("%s: failed to restore the second span (%zu bytes)\n", __func__, b->size());
+            return false;
+        }
+
+        if (!recr.empty() && llama_state_seq_set_data_ext(ctx, recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != recr.size()) {
+            TLOG_ERR("%s: failed to restore the partial (recurrent) state\n", __func__);
             return false;
         }
 

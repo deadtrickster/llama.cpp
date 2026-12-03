@@ -174,9 +174,9 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 // shares another one's cells. Check this instead of taking the abort the three functions below raise.
 LLAMA_API bool llama_state_seq_span_supported(struct llama_context * ctx);
 
-// whether the model's LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY state reaches the rows themselves. A store that keeps
-// rows and partial state apart can install both only if they are disjoint: a sliding window's partial state is
-// the window's own rows. True with no memory at all, the answer that declines the optimisation but never lies.
+// whether the model's LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY state reaches the rows themselves. A sliding window's
+// partial state is the window's own rows, so a store installs both by writing the spans first and the partial
+// state last - a PARTIAL_ONLY read empties the sequence, a span read only adds. True with no memory at all.
 LLAMA_API bool llama_state_seq_partial_has_rows(struct llama_context * ctx);
 
 // the size in bytes of the span [p0, p1) of seq_id, or 0 on error
