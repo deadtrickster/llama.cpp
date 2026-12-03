@@ -1032,7 +1032,7 @@ def test_the_same_conversation_on_another_seat_does_not_double_the_pack(tmp_path
     server = serve(str(tmp_path / "run_a.log"))
     try:
         complete_on_slot(server, 1, BOAT_SENTENCE, n_predict=2)   # takes the lowest free id
-        complete_on_slot(server, 0, PROMPT_A)                     # bound to id 1
+        complete_on_slot(server, 0, PROMPT_A + " And so the fox slept.")   # bound to id 1
         tick_writer(server)
 
         text_a = log_until_groups_written(str(tmp_path / "run_a.log"), cache_dir)
@@ -1044,12 +1044,10 @@ def test_the_same_conversation_on_another_seat_does_not_double_the_pack(tmp_path
 
     packs_a = settle_bytes(cache_dir, PACK_PREFIX)
 
-    # the whole-state records go, the pack stays. with a record on disk the second run adopts the first's by token
-    # prefix and never hashes its windows, so the group store is never asked and the test proves nothing; with them
-    # gone the only way run B can learn the store holds these rows is the hash of the bytes it is about to write -
-    # which is the question here, and what a reaped index leaves a restart with
-    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
-        os.remove(path)
+    # the records stay: a directory whose records are gone gives its groups back at startup now, so deleting them
+    # would leave nothing to dedup. Run B is given a request one token shorter than the record instead, so the
+    # record is not a prefix of it and the only way B can learn the store holds these rows is the hash of the bytes
+    # it is about to write - which is the question here
 
     server = serve(str(tmp_path / "run_b.log"))
     try:
@@ -1124,14 +1122,12 @@ def test_the_first_window_does_not_depend_on_which_cell_held_position_0(tmp_path
 
     packs_a = settle_bytes(cache_dir, PACK_PREFIX)
 
-    # as in the seat test above: with a whole-state record on disk run B adopts the first run by token
-    # prefix and never hashes its windows, so the records go and the hash is what answers
-    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
-        os.remove(path)
+    # as in the seat test above: the records stay (their groups would be punched at the next startup otherwise),
+    # and run B's request is shorter than the first run's record, so the hash of the bytes is what answers
 
     server = serve(str(tmp_path / "run_b.log"))
     try:
-        complete_on_slot(server, 0, PROMPT_A)                     # the first batch here: position 0 is cell 0
+        complete_on_slot(server, 0, PROMPT_A + " And so the fox slept.")   # the first batch here: position 0 is cell 0
         tick_writer(server)
 
         text_b = log_until_groups_written(str(tmp_path / "run_b.log"), cache_dir)
