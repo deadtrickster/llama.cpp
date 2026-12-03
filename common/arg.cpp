@@ -1853,6 +1853,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_GROUP_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-record-tokens"}, "N",
+        string_format("[cache-pack] write a snapshot's record only once the rows past the newest one reach N "
+            "tokens; between those points a pass stages its rows and names nothing, so the state a span cannot "
+            "carry is rewritten a fraction as often. What a crash keeps is the newest record, up to N tokens "
+            "below the conversation's tip. 0 = a record with every pass (default: %d). Requires "
+            "--cache-group-tokens", params.cache_record_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-record-tokens must be non-negative");
+            }
+            params.cache_record_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RECORD_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-wt-permit-mib"}, "N",
         string_format("[cache-wt] host MiB the write-through writer may stage at once; past it a chunk is "
             "skipped, never waited on. 0 = RAM/128 clamped to 128..1024 MiB (default: %d). "
