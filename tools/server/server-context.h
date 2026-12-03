@@ -76,6 +76,7 @@ struct server_context {
     void start_loop();
 
     // terminate main loop (will unblock start_loop)
+    void begin_shutdown();
     void terminate();
 
     // [l2-spill] flush the prompt cache to disk NOW, while the llama_context and
