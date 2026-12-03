@@ -309,11 +309,11 @@ struct server_batch {
     }
 };
 
-// save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save,
-// already cached, or refused (state over the cache limit); the caller tells those apart with contains()
-// n_written: the seat's write-through cursor, the length whose KV rows are already in a file
+// save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save, already
+// cached, or refused (over the limit, or the tier full of entries waiting for the disk unless must_save, for a
+// caller that cannot keep it otherwise); contains() tells the first two apart. n_written: rows already in a file
 static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0,
-        const std::vector<cache_group_id> * wt_groups = nullptr) {
+        const std::vector<cache_group_id> * wt_groups = nullptr, bool must_save = false) {
     if (prompt.tokens.size() == 0) {
         return false;
     }
@@ -349,7 +349,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
             (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-    auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+    auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, /*refuse_when_full*/ !must_save);
     if (cur == nullptr) {
         return false;
     }
@@ -581,9 +581,9 @@ struct server_slot {
     // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false) const {
         return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens,
-                wt_groups.empty() ? nullptr : &wt_groups);
+                wt_groups.empty() ? nullptr : &wt_groups, must_save);
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
@@ -1745,7 +1745,8 @@ private:
             // the sequence's own write-through cursor: a conversation whose rows the request already wrote to
             // disk is adopted here instead of copied out of the pool a second time, which is what makes the
             // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
-            if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s))) {
+            if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s),
+                                    /*must_save*/ true)) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
                 // the normal case: this conversation is already in the cache, so declining
@@ -2793,7 +2794,7 @@ private:
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
-                                                      seq_wt_written(s), seq_wt_groups(s));
+                                                      seq_wt_written(s), seq_wt_groups(s), /*must_save*/ force);
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4618,7 +4619,7 @@ private:
             const int64_t t_start = ggml_time_us();
 
             if (do_save) {
-                slot.prompt_save(*prompt_cache);
+                slot.prompt_save(*prompt_cache, /*must_save*/ true);
             }
 
             // the cells are decided before any byte is read: a restore that cannot have them costs the
@@ -6582,8 +6583,19 @@ private:
         // log line. RSS is split into the state-buffer slabs in use (the cache's, the slots' checkpoints, the
         // rest), slabs pooled, sequence copies, and the glibc heap, so growth has a name before it has a kill.
         {
+            // a minute in production; LLAMA_SERVER_MEM_LOG_MS lets a test read the line sooner
+            static const int64_t mem_log_ms = [] {
+                if (const char * v = std::getenv("LLAMA_SERVER_MEM_LOG_MS")) {
+                    const int64_t n = std::strtoll(v, nullptr, 10);
+                    if (n > 0) {
+                        return n;
+                    }
+                }
+                return (int64_t) 60000;
+            }();
+
             const int64_t now = ggml_time_ms();
-            if (t_last_mem_log_ms == 0 || now - t_last_mem_log_ms >= 60000) {
+            if (t_last_mem_log_ms == 0 || now - t_last_mem_log_ms >= mem_log_ms) {
                 t_last_mem_log_ms = now;
 
                 size_t rss = 0;
@@ -6597,7 +6609,7 @@ private:
                 size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0;
                 common_state_buf_live_stats(n_live, live);
                 common_state_buf_pool_stats(n_pooled, pooled);
-                const size_t cache_mapped = prompt_cache ? prompt_cache->mapped() : 0;
+                const size_t cache_mapped = prompt_cache ? prompt_cache->size_mapped() : 0;
                 size_t slot_ckpt = 0, n_slot_ckpt = 0;
                 for (const auto & slot : slots) {
                     for (const auto & c : slot.prompt.checkpoints) {
@@ -6619,10 +6631,12 @@ private:
                 const size_t owned = cache_mapped + slot_ckpt + seq_ckpt; // may exceed live: a slot and the cache can share a checkpoint payload
                 const struct mallinfo2 mi = mallinfo2();
                 const double G = 1024.0 * 1024.0 * 1024.0;
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f, slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB\n",
+                // the MiB tail is the same numbers at the resolution a small tier is read at
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f, slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
                         (live > owned ? live - owned : 0) / G, pooled / G, n_pooled,
-                        seq_copies / G, mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G);
+                        seq_copies / G, mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
+                        rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20);
             }
         }
 

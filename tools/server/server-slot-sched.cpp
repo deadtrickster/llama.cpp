@@ -19,6 +19,7 @@
 #include <numeric>
 #include <sstream>
 #include <system_error>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -2020,7 +2021,8 @@ size_t server_prompt_cache::pending_release_bytes() const {
     size_t res = 0;
     for (const auto & state : states) {
         if (state.writing && state.write_release) {
-            res += state.spill_bytes + state.size();
+            // the bulk that goes when the file lands, as the slab it maps: the checkpoints stay
+            res += state.data.main.capacity() + state.data.drft.capacity();
         }
     }
     return res;
@@ -2442,6 +2444,26 @@ size_t server_prompt_cache::mapped() const {
     return res;
 }
 
+size_t server_prompt_cache::size_mapped() const {
+    size_t res = 0;
+
+    // the checkpoints of one conversation are shared by every entry that carries them: counted per entry they
+    // would bill the tier for the same slab many times over
+    std::unordered_set<const common_prompt_checkpoint *> seen;
+
+    for (const auto & state : states) {
+        res += state.data.main.capacity() + state.data.drft.capacity() + state.data.tail.capacity();
+
+        for (const auto & c : state.prompt.checkpoints) {
+            if (seen.insert(c.get()).second) {
+                res += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
+            }
+        }
+    }
+
+    return res;
+}
+
 size_t server_prompt_cache::n_tokens_resident() const {
     size_t res = 0;
 
@@ -2838,7 +2860,18 @@ bool server_prompt_cache::contains(const server_prompt & prompt) const {
     return false;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+// the bytes a fresh buffer of `n` maps: the state-buf pool rounds a new slab to 64 MiB for a big state and to
+// 2 MiB otherwise, so this is what an entry about to be allocated will add to the tier's mapped size
+static size_t l2_slab_bytes(size_t n) {
+    if (n == 0) {
+        return 0;
+    }
+    const size_t unit = n >= (256ull<<20) ? (64ull<<20) : (2ull<<20);
+    return (n + unit - 1) / unit * unit;
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft,
+                                                        bool refuse_when_full) {
     // first check if the current state is contained fully in the cache
     if (contains(prompt)) {
         SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
@@ -2846,9 +2879,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
+    size_t checkpoints_size   = 0;
+    size_t checkpoints_mapped = 0;
     for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
+        checkpoints_size   += ckpt->size();
+        checkpoints_mapped += ckpt->data_tgt.capacity() + ckpt->data_dft.capacity() + ckpt->data_spec.capacity();
     }
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
@@ -2888,14 +2923,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit.
-        // [l2-spill] prefer moving the oldest resident entry to disk over destroying
-        // it; a spilled entry keeps its index in RAM but stops counting toward the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        // make room before allocating, measured as the slabs the tier maps: a buffer's capacity is what RSS sees
+        // and its size() can be a fraction of it. A spill frees nothing until its file lands, so its bytes count as
+        // pending, and the pending queue has a bound: past it there is no room left to make
+        const size_t state_mapped_new = l2_slab_bytes(state_size_tgt) + l2_slab_bytes(state_size_dft) + checkpoints_mapped;
+
+        while (!states.empty() &&
+               size_mapped() + state_mapped_new > limit_size + std::min(pending_release_bytes(), pending_release_cap())) {
             auto it = lru_find_inactive_first(states, active_seconds);
 
-            if (it == states.end()) {
-                break; // nothing resident left to free
+            if (it == states.end() || pending_release_bytes() >= pending_release_cap()) {
+                break; // nothing resident left to free, or the writer holds all it can be handed
             }
 
             if (degrade_one() || spill(*it)) {
@@ -2906,6 +2944,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                     it->size() / (1024.0 * 1024.0));
 
             erase(it);
+        }
+
+        // the writer is behind and the tier is full of entries waiting for it: one more would only grow the
+        // backlog. The caller keeps its conversation out of the cache (its cells stay in the pool) unless it
+        // has no other way to keep it
+        if (refuse_when_full && size_mapped() + state_mapped_new > limit_size + pending_release_cap()) {
+            SRV_WRN(" - prompt cache is full: %.3f MiB mapped under a %.3f MiB limit, %.3f MiB waiting for the disk - "
+                    "refusing a %.3f MiB entry\n",
+                    size_mapped() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0),
+                    pending_release_bytes() / (1024.0 * 1024.0), state_mapped_new / (1024.0 * 1024.0));
+            return nullptr;
         }
     }
 
@@ -3243,14 +3292,15 @@ void server_prompt_cache::update() {
     poll_writes();
 
     if (limit_size > 0) {
-        // [l2-spill] move the oldest resident entry to disk rather than destroying
-        // it; spilled entries stay in `states` (their token list is the index) but
-        // no longer count toward the RAM limit
-        while (!states.empty() && size() > limit_size + pending_release_bytes()) {
+        // [l2-spill] move the oldest resident entry to disk rather than destroying it; spilled entries stay in
+        // `states` (their token list is the index) but stop counting toward the RAM limit once their file lands.
+        // Measured as the slabs the tier maps, with the entries waiting for the disk bounded as in alloc()
+        while (!states.empty() &&
+               size_mapped() > limit_size + std::min(pending_release_bytes(), pending_release_cap())) {
             auto it = lru_find_inactive_first(states, active_seconds);
 
-            if (it == states.end()) {
-                break; // everything resident has already been spilled
+            if (it == states.end() || pending_release_bytes() >= pending_release_cap()) {
+                break; // everything resident has already been spilled, or the writer holds all it can be handed
             }
 
             if (degrade_one() || spill(*it)) {
@@ -3308,8 +3358,9 @@ void server_prompt_cache::update() {
         }
     }
 
-    SRV_TRC(" - cache state: %zu prompts, %.3f MiB RAM, %.3f MiB disk (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), size() / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
+    SRV_TRC(" - cache state: %zu prompts, %.3f MiB RAM (%.3f MiB mapped, %.3f MiB waiting for the disk), %.3f MiB disk (limits: %.3f MiB, %zu tokens, %zu est)\n",
+            states.size(), size() / (1024.0 * 1024.0), size_mapped() / (1024.0 * 1024.0), pending_release_bytes() / (1024.0 * 1024.0),
+            disk_size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB%s\n",

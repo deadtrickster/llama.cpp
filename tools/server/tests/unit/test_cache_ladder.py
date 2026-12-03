@@ -219,9 +219,10 @@ def test_a_mirrored_entry_released_under_pressure_restores_from_disk():
     """
     global server
     log = server_log_path()
-    # 90 MiB holds A alone at full fidelity (80 MiB): B's arrival saves A and the mirror pass writes it; the
-    # third conversation's save is what puts the tier over its limit, and the ladder spills the LRU - A
-    server = _mk(log, cache_ram_mib=90, disk=take_tmpdir("llama-spill-"))
+    # a tier that holds A and the conversation after it as the tier measures them, slabs and not bytes used: B's
+    # arrival saves A and the mirror pass writes it; the third conversation's save is what puts the tier over its
+    # limit, and the ladder spills the LRU - A
+    server = _mk(log, cache_ram_mib=300, disk=take_tmpdir("llama-spill-"))
     server.cache_spill_seconds = 1        # the mirror pass, normally every 60 s
     server.start(timeout_seconds=120)
     reader = LogReader(log)
