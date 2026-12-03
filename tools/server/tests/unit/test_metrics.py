@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 from utils import *
 
@@ -209,6 +212,62 @@ def test_metrics_slots_idle_after_completion():
             # the budget of the finished task must not leak into the idle slot
             assert slot["next_token"][0]["n_remain"] == -1
             assert slot["next_token"][0]["n_decoded"] == 0
+
+
+def test_the_batch_counters_move_while_a_prefill_runs():
+    """prompt_tokens_total and tokens_predicted_total only settle when a request finishes, so a long prefill reads
+    as one jump after it ends and a stalled server reads like an idle one. The batch counters move after every
+    successful decode: two reads of /metrics during one prefill see the prompt counter grow."""
+    global server
+    server = ServerPreset.tinyllama2()
+    server.server_metrics = True
+    server.n_threads = 1
+    server.n_slots = 1
+    server.n_batch = 8         # many small ubatches, so the prefill has several decodes to be seen in
+    server.n_ubatch = 8
+    server.n_ctx = 1024
+    server.start()
+
+    prompt = ("The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 18)
+    out = {}
+
+    def complete_it():
+        out["res"] = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": 1, "cache_prompt": False})
+
+    th = threading.Thread(target=complete_it)
+    th.start()
+
+    samples = []
+    deadline = time.time() + 10
+    while th.is_alive() and time.time() < deadline:
+        m = parse_metrics(fetch_metrics(server))
+        live = m.get("llamacpp:batch_prompt_tokens_total")
+        assert live is not None, \
+            ("the batch counters are not exposed: a prefill under way cannot be read from /metrics. "
+             f"counters seen: {sorted(k for k in m if k.startswith('llamacpp:batch') or 'prompt_tokens' in k)}")
+        samples.append(live[1])
+        time.sleep(0.01)
+
+    th.join(timeout=10)
+    res = out.get("res")
+    assert res is not None and res.status_code == 200, f"the request failed: {getattr(res, 'body', res)}"
+
+    metrics = parse_metrics(fetch_metrics(server))
+    n_prompt = metrics["llamacpp:prompt_tokens_total"][1]
+    assert n_prompt > 0, f"precondition: the prompt was not processed at all: {metrics}"
+
+    assert samples, "no sample was taken while the prefill ran"
+    assert max(samples) > 0, (
+        f"the batch prompt counter stayed at 0 through the prefill (samples {samples}): it moves with the request, "
+        f"not with the work")
+    assert max(samples) > min(samples), \
+        f"the batch prompt counter did not grow between two reads of /metrics during one prefill: {samples}"
+
+    assert metrics["llamacpp:batch_decode_seconds_total"][1] > 0, \
+        f"no decode time was counted: {metrics}"
+    assert metrics["llamacpp:server_loop_busy_seconds_total"][1] > 0, \
+        f"no loop time was counted: {metrics}"
 
 
 def test_metrics_embedding_prompt_is_counted():
