@@ -167,14 +167,14 @@ void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
     kv_idx ->state_read(io, seq_id, flags);
 }
 
-// [cache-span] see llama_memory_i. the index rows are keyed by the same positions as the rows they select, so a
-// window is both sections of that window and nothing else
+// the index rows are keyed by the same positions as the rows they select, so a window is both sections of that
+// window and nothing else
 bool llama_kv_cache_msa::state_span_supported() const {
     return kv_base->state_span_supported() && kv_idx->state_span_supported();
 }
 
-// the partial of the pair carries rows if either part's does: one is unwindowed and answers false, a windowed
-// part is exactly the window's rows and answers true
+// the partial carries rows if either part's does: the unwindowed part answers false, a windowed one is exactly
+// the window's rows
 bool llama_kv_cache_msa::state_partial_has_rows() const {
     return kv_base->state_partial_has_rows() || kv_idx->state_partial_has_rows();
 }

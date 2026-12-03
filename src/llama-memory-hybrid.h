@@ -89,9 +89,8 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
-    // [cache-span] the row sections of a position window - the attention cache and, when this memory owns one,
-    // the indexer cache. the recurrent half is skipped: it holds one row per sequence, so it has nothing that a
-    // group of token rows could name, and it is already carried by a context checkpoint
+    // a span is the attention cache and, when this memory owns one, the indexer cache. the recurrent half is
+    // skipped: it holds one row per sequence, which a group of token rows cannot name, and a checkpoint carries it
     bool state_span_supported() const override;
     bool state_partial_has_rows() const override;
 
