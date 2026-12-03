@@ -97,10 +97,11 @@ public:
     // bounds how much one file has to hold after a hole is punched, not how big a group can be. `prefix` names
     // the store's files, so two stores over one directory never read each other's packs
     cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes = 1ull << 30,
-                     std::string prefix = "pkp-");
+                     std::string prefix = "pkp-", bool read_only = false);
 
-    // rebuild the index from the journals. a directory that does not exist is created. a pack whose journal
-    // cannot be read is skipped and logged, never deleted: files of another version are not ours to interpret
+    // rebuild the index from the journals. a directory that does not exist is created, unless this store is
+    // read-only - a peer's directory is not ours to create. a pack whose journal cannot be read is skipped and
+    // logged, never deleted: files of another version are not ours to interpret
     bool open(std::string & err);
 
     // the hash the store keys on. exposed so a caller that has the bytes can name the group it means to write -
@@ -230,6 +231,7 @@ private:
     std::string dir_;
     std::string model_key_;
     std::string prefix_;    // "pkp-" for row groups, "pkc-" for checkpoint states
+    bool        read_only_ = false; // a peer's store: indexed and read, never written, punched or seeded
     int32_t     n_window_;
     size_t      pack_max_bytes_;
 
