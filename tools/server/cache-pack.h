@@ -128,6 +128,13 @@ public:
     // error, which the caller treats as "this snapshot did not land" - the conversation in RAM is unaffected
     bool append(const cache_group_key & key, const void * data, size_t n, cache_group_append & out, std::string & err);
 
+    // append a group whose hash the caller already computed. This is what a server wants: it hashes the payload
+    // while it has the bytes in hand, decides what to write, and the payload write and its journal record
+    // happen later on a writer thread. `deduped` says the store already held these bytes, in which case nothing
+    // was written. A hash the caller got wrong is caught by read()'s verify, not here - the store does not
+    // re-hash what it is handed, because that would be the cost this call exists to avoid
+    bool append_id(const cache_group_id & id, const void * data, size_t n, bool & deduped, std::string & err);
+
     bool exists(const cache_group_id & id) const;
 
     // read a group's payload. `verify` recomputes the hash and fails on a mismatch: a torn page then costs one
