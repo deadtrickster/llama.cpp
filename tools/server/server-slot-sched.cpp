@@ -3031,6 +3031,9 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     int lcp_best = 0;
 
+    loaded_groups.clear();
+    loaded_state = false;
+
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
@@ -3086,6 +3089,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // it: the two describe one written point, and a snapshot naming windows the loaded state does not have
         // would write rows it does not own. Whole windows only, so the cursor is the list's length in tokens
         loaded_groups = it_best->groups;
+        loaded_state  = true; // the seat's own state is replaced from here on, cursor included
 
         {
             const auto & data = it_best->data.drft;
