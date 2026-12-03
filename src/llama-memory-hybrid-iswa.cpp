@@ -246,6 +246,22 @@ void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq
     mem_recr->state_read(io, seq_id, flags);
 }
 
+// [cache-span] see llama_memory_i. the attention half, which is where the rows are; the recurrent half is one row
+// per sequence and has no position for a window to select it by
+bool llama_memory_hybrid_iswa::state_span_supported() const {
+    return mem_attn->state_span_supported();
+}
+
+void llama_memory_hybrid_iswa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    mem_attn->state_write_span(io, seq_id, p0, p1);
+}
+
+void llama_memory_hybrid_iswa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    // the attention half rolls its own two sections back to nothing and drops the sequence; the recurrent row is
+    // left alone on purpose - it is not part of a group, so a failed group says nothing about it
+    mem_attn->state_read_span(io, seq_id);
+}
+
 llama_kv_cache_iswa * llama_memory_hybrid_iswa::get_mem_attn() const {
     return mem_attn.get();
 }
