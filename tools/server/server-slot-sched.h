@@ -221,10 +221,9 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
-    // writes to disk run on one writer thread. spill() hands the entry's buffers to a job, enqueues it and
-    // returns; the server thread applies finished writes in poll_writes(): the path and size, the buffers
-    // (back, for a mirror or a failed write; dropped for a landed spill), the log line. a 17 GB spill took
-    // 4.5 s of the server thread before, and every generation stood still for it
+    // writes to disk run on one writer thread. spill() gives a job a shared view of the entry's buffers, enqueues
+    // it and returns; the server thread applies finished writes in poll_writes(): the path and size, the release of
+    // the entry's view once the file is the copy, the log line
     struct l2_write_job;
     std::thread                                 l2_thread;
     std::mutex                                  l2_mtx;
@@ -257,8 +256,9 @@ struct server_prompt_cache {
     // media chunks are only valid with one
     bool has_mtmd = false;
 
-    // write an entry to disk. with release_ram (the default) its bulk leaves RAM - the eviction; without,
-    // it is a write-through mirror that leaves the entry resident
+    // write an entry to disk. with release_ram (the default) the entry's bulk leaves RAM once the file lands - the
+    // eviction; without, it is a mirror that leaves the entry resident. Either way the entry keeps its copy while
+    // the write runs, so a load of an entry mid-spill is served from RAM and not from the file it is waiting for
     bool spill(server_prompt_cache_state & state, bool release_ram = true);
 
     bool mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false); }
