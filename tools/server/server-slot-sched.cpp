@@ -1175,9 +1175,9 @@ static size_t l2_sum(const std::vector<uint64_t> & sizes) {
     return res;
 }
 
-bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
+size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
     if (disk_dir.empty()) {
-        return false;
+        return 0;
     }
 
     if (state.main_is_partial) {
@@ -1186,27 +1186,28 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         // waiting for a restore. The file it already has is its complete representation
         SRV_DBG(" - L2: entry of %d tokens keeps its rows in the packs, no whole-state write\n",
                 (int) state.prompt.n_tokens());
-        return false;
+        return 0;
     }
 
     if (state.writing) {
-        return false; // a write is already in flight: the result arrives in poll_writes()
+        return 0; // a write is already in flight: the result arrives in poll_writes()
     }
 
     if (state.spilled()) {
-        // already on disk (mirrored): eviction only drops the RAM copy
+        // already on disk (mirrored): eviction only drops the RAM copy. The file's size stands in for staged
+        // bytes, so the caller sees the entry as handled
         if (release_ram && state.resident) {
             state.data.main = common_state_buf();
             state.data.drft = common_state_buf();
             state.resident  = false;
-            return true;
+            return state.spill_bytes;
         }
-        return false;
+        return 0;
     }
 
     const size_t bytes = state.data.size();
     if (bytes == 0) {
-        return false;
+        return 0;
     }
 
     // the tokens are needed twice: to name the file and to write its header. serializing once also means
@@ -1216,7 +1217,7 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         packed = state.prompt.tokens.serialize();
     } catch (const std::exception & err) {
         SRV_WRN(" - L2: cannot serialize prompt tokens (%s), dropping entry instead\n", err.what());
-        return false;
+        return 0;
     }
 
     // the header is built here, on the server thread, from the entry as it is now. the job takes the buffers as a
@@ -1251,8 +1252,9 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
 
     state.writing       = true;
     state.write_release = release_ram;
+    const size_t staged = bytes + job->ckpt.size();
     l2_enqueue(std::move(job));
-    return true;
+    return staged;
 }
 
 // stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier while the request
@@ -2581,30 +2583,26 @@ void server_prompt_cache::mirror_resident() {
         return;
     }
 
-    std::vector<uint64_t> uids;
+    // staged, not waited for: the pass hands the writer what it has and returns. Waiting here put every mirror's
+    // whole write on the server thread, the stall the spill path was made asynchronous to avoid; the next pass
+    // skips an entry still on its way, so passes never overlap on one entry
+    size_t n_entries = 0;
+    size_t n_bytes   = 0;
+
     for (auto & state : states) {
         if (!state.resident || state.spilled() || state.writing) {
             continue; // not in RAM, already on disk, or on its way
         }
-        if (mirror(state)) {
-            uids.push_back(state.uid);
+        const size_t staged = mirror(state);
+        if (staged > 0) {
+            n_entries++;
+            n_bytes += staged;
         }
     }
 
-    // the mirror pass runs only while the update loop turns, and the loop polls: wait here so a pass
-    // completes before the next one starts
-    wait_writes();
-
-    size_t n_bytes = 0;
-    for (const auto & state : states) {
-        if (state.mirrored() && std::find(uids.begin(), uids.end(), state.uid) != uids.end()) {
-            n_bytes += state.spill_bytes;
-        }
-    }
-
-    if (!uids.empty()) {
-        SRV_INF(" - L2: mirrored %zu resident cache entries (%.3f MiB) to %s\n",
-                uids.size(), n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
+    if (n_entries > 0) {
+        SRV_INF(" - L2: mirroring %zu resident cache entries (%.3f MiB) through the writer to %s\n",
+                n_entries, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
 }
 
