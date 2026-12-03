@@ -572,6 +572,19 @@ struct server_metrics {
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
 
+    // live counters, moved after every successful decode of the main batch: the totals above are only settled
+    // when a request finishes, so a long prefill would read as one jump instead of as work in progress
+    uint64_t batch_prompt_tokens = 0; // prompt tokens decoded
+    uint64_t batch_gen_tokens    = 0; // generated tokens decoded, the ones spec decoding accepted included
+    uint64_t batch_decode_us     = 0; // wall time inside llama_decode
+    uint64_t loop_busy_us        = 0; // wall time inside the update loop, the waits for work excluded
+
+    void add_decode(uint64_t n_prompt, uint64_t n_gen, uint64_t t_us) {
+        batch_prompt_tokens += n_prompt;
+        batch_gen_tokens    += n_gen;
+        batch_decode_us     += t_us;
+    }
+
     void init() {
         t_start = ggml_time_us();
     }
