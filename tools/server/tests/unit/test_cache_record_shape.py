@@ -116,3 +116,108 @@ def test_the_record_line_says_what_it_is_made_of(tmp_path):
     assert main > 0, f"the recurrent model's non-row state is missing from the record: {recs}"
     assert abs(total - (main + draft + ckpt + tail)) <= 0.1, \
         f"the sections do not add up to the record: {total} against {main} + {draft} + {ckpt} + {tail}"
+
+
+# a record naming its checkpoint states: how many it names, how many of those the store wrote for the first
+# time, and how many MiB that was
+NAMED = re.compile(r"\+ (\d+) checkpoint state\(s\) named, (\d+) new, ([0-9.]+) MiB written")
+RESTORED_CKPT = re.compile(r"restored (\d+) checkpoint state")
+
+
+def test_checkpoint_states_land_in_the_store_once(tmp_path):
+    """Every pass rewrote the carried checkpoint states with the record, though a state never changes once
+    captured. A record now names them in the checkpoint store and carries none of their bytes; the store
+    writes each state once, however many records name it, and a restart restores them from there."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "named.log")
+    server = record_server(cache_dir, log)
+    server.start()
+
+    try:
+        complete(server, PROMPT_A)
+        text = settle(server, log, lambda t: any(int(m[0]) >= 2 for m in NAMED.findall(t)))
+    finally:
+        server.stop()
+
+    recs = records(text)
+    assert recs, f"no record line carries a section breakdown: {[l for l in text.splitlines() if 'wrote through' in l][-3:]}"
+
+    # every record past the first checkpoint names its states: the inline section is empty from the first
+    # checkpoint on, where the checkpoints used to ride in every record
+    with_ckpt = [r for r in recs if r[0] >= MIN_STEP]
+    assert with_ckpt, f"precondition: no record covers a checkpoint: {recs}"
+    inline = [(r[0], r[4], r[5]) for r in with_ckpt if r[4] > 0.0]
+    assert not inline, \
+        (f"{len(inline)} record(s) carry their checkpoint states inline, {sum(m for _, m, _ in inline):.3f} MiB "
+         f"rewritten across the run where each state is written once: {inline}")
+
+    named = [(int(m[0]), int(m[1]), float(m[2])) for m in NAMED.findall(text)]
+    assert named, f"no record named a checkpoint state: {[l for l in text.splitlines() if 'checkpoint' in l][-3:]}"
+    assert all(n >= 1 for n, _, _ in named), f"a record named no state although it carries checkpoints: {named}"
+
+    # the states are written once: a record writes only the states the record before it did not already
+    # name, so across the run the store holds one copy of each and nothing more
+    per_state = named[0][2] / max(1, named[0][0])
+    assert per_state > 0, f"the first record named {named[0][0]} state(s) and wrote nothing: {named}"
+
+    expected = 0.0
+    prev = 0
+    for n, new, mib in named:
+        assert new <= max(0, n - prev), \
+            (f"a record naming {n} state(s) wrote {new} new where the record before it named {prev}: states the "
+             f"store already held were written again. {named}")
+        expected += max(0, n - prev) * per_state
+        prev = n
+
+    written = sum(m for _, _, m in named)
+    assert written <= expected + 0.05, \
+        f"{written:.3f} MiB of checkpoint states written across the run, where one copy of each is {expected:.3f} MiB: {named}"
+
+    # a restart reads the record back: its states come from the store, and the conversation is served from
+    # the cache with a resume point below its tip
+    log2 = str(tmp_path / "restart.log")
+    server = record_server(cache_dir, log2)
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A + "And then the fox went home. ", n_predict=4)
+        text2 = read_log(log2)
+    finally:
+        server.stop()
+
+    assert timings["cache_n"] > 0, f"the record did not restore after the restart: {[l for l in text2.splitlines() if 'L2:' in l][-4:]}"
+    restored = RESTORED_CKPT.search(text2)
+    assert restored and int(restored.group(1)) >= 1, \
+        f"no checkpoint state came back from the store with the entry: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"
+
+
+def test_an_inline_record_still_loads(tmp_path):
+    """A record written the v7 way, checkpoint states inline, by a build that had no checkpoint store or by
+    the version pin, restores under this build unchanged."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "inline.log")
+    server = record_server(cache_dir, log)
+    server.env["LLAMA_SERVER_L2_RECORD_VERSION"] = "7"
+    server.start()
+
+    try:
+        complete(server, PROMPT_A)
+        text = settle(server, log, lambda t: last_record_at_least(t, 2 * MIN_STEP))
+    finally:
+        server.stop()
+
+    recs = [r for r in records(text) if r[0] >= MIN_STEP]
+    assert recs and sum(r[4] for r in recs) > 0, f"precondition: the pinned layout did not put the states inline: {recs}"
+
+    server = record_server(cache_dir, str(tmp_path / "restart.log"))
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A + "And then the fox went home. ", n_predict=4)
+        text2 = read_log(server.log_path)
+    finally:
+        server.stop()
+
+    assert timings["cache_n"] > 0, f"the inline record did not restore: {[l for l in text2.splitlines() if 'L2:' in l][-4:]}"
+    assert RESTORED_CKPT.search(text2), \
+        f"the inline checkpoint states did not come back with the entry: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"

@@ -57,7 +57,7 @@ def spill_token_ids(path: str) -> list[int]:
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
-        assert version in (2, 3, 4), f"{path}: spill format version {version}, expected 2, 3 or 4"
+        assert version in (2, 3, 4, 8), f"{path}: spill format version {version}, expected 2, 3, 4 or 8"
         (header_bytes,) = struct.unpack("<Q", f.read(8))
         hdr = f.read(header_bytes)
 
@@ -82,7 +82,7 @@ def spill_checkpoints(path: str) -> list[tuple[int, int]]:
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
-        assert version == 4, f"{path}: spill format version {version}, expected 4 - the one that carries checkpoint states"
+        assert version in (4, 8), f"{path}: spill format version {version}, expected 4 or 8 - the ones that carry checkpoint states"
         (header_bytes,) = struct.unpack("<Q", f.read(8))
         hdr = f.read(header_bytes)
 
@@ -96,8 +96,15 @@ def spill_checkpoints(path: str) -> list[tuple[int, int]]:
     for i in range(n_ckpt):
         assert off + 28 <= len(hdr), f"{path}: checkpoint {i} of {n_ckpt} runs past the {len(hdr)}-byte header"
         n_tokens, _id_task, _pos_min, _pos_max, state_bytes = struct.unpack("<qiiiq", hdr[off:off + 28])
-        out.append((n_tokens, state_bytes))
         off += 28
+
+        # v8: a byte saying where the state lives, then the store entry's depth and hash when it is named
+        if version >= 8:
+            (where,) = struct.unpack("<B", hdr[off:off + 1])
+            assert where in (0, 1), f"{path}: checkpoint {i} names state location {where}, which this walk does not know"
+            off += 1 + (20 if where == 1 else 0)
+
+        out.append((n_tokens, state_bytes))
     assert off + 1 <= len(hdr), f"{path}: no deep_reuse flag after {n_ckpt} checkpoints"
     return out
 
@@ -560,7 +567,9 @@ def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversa
     os.makedirs(tier, exist_ok=True)
     for src in (new_dir, old_dir):  # the state-carrying files win a name collision
         for name in os.listdir(src):
-            if name.endswith(".spill") and not os.path.exists(os.path.join(tier, name)):
+            # the checkpoint states a v8 record names live in the store's packs, so the tier is the records and
+            # those together: an entry without its states is a shorter resume, which is what this test measures
+            if (name.endswith(".spill") or name.startswith("pkc-")) and not os.path.exists(os.path.join(tier, name)):
                 shutil.copy(os.path.join(src, name), tier)
 
     files      = spill_files(tier)
