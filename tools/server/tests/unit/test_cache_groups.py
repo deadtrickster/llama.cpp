@@ -1448,6 +1448,47 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
                  f"the rows are copied out, so those pages only charge the model's own")
 
 
+def test_orphan_groups_are_punched_at_startup(tmp_path):
+    """A directory left holding groups no record names - a crash between a record's write and its removal, or a
+    replica that was punched late - used to keep them until some request happened to run the disk trim, which on
+    an idle server is never. Seeding the store is the moment the records have spoken, so the punch belongs there."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    # a conversation with rows, then its records removed: the packs hold groups nothing names
+    server = make_server(cache_dir, str(tmp_path / "first.log"), group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        settle_bytes(cache_dir, "pkp-")
+    finally:
+        server.stop()
+
+    records = glob.glob(os.path.join(cache_dir, "l2p-*"))
+    assert records, f"precondition: the first run wrote no record: {sorted(os.listdir(cache_dir))}"
+    for path in records:
+        os.remove(path)
+
+    held_before = pack_bytes(cache_dir, allocated=True)
+    assert held_before > 0, f"precondition: the pack holds no blocks: {sorted(os.listdir(cache_dir))}"
+
+    # a server that is started and stopped without a single request
+    log = str(tmp_path / "second.log")
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+    server.start()
+    time.sleep(1.0)
+    server.stop()
+
+    text = read_log(log)
+    held_after = pack_bytes(cache_dir, allocated=True)
+
+    assert "punched" in text, \
+        (f"nothing was punched at startup, so the groups no record names are still on the disk "
+         f"({held_after} of {held_before} bytes held): {log_lines(text, 'pack', 'L2:')[-6:]}")
+    assert held_after < held_before, \
+        f"the punch was logged but the pack still holds {held_after} of its {held_before} bytes"
+
+
 def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
     """Over the disk budget the cache evicted the oldest spilled conversation while groups no record named any
     more still held their bytes on the same disk: the punch that would have paid for them ran only when there
