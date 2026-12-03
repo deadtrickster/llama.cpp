@@ -2,6 +2,7 @@
 
 #include "server-common.h"
 #include "server-task.h"
+#include "cache-pack.h"
 
 #include <condition_variable>
 #include <deque>
@@ -130,6 +131,14 @@ struct server_prompt_cache_state {
     // after the positionally-initialized fields on purpose, like the block above
     std::vector<common_prompt_checkpoint> spilled_checkpoints;
     std::vector<uint64_t>                 spilled_ckpt_bytes;
+
+    // [cache-pack] the groups this entry's record names, in window order, when the entry was written as groups
+    // (--cache-group-tokens). It is also the conversation's group cursor: a later write-through of the same
+    // seat continues at groups.size() instead of re-reading the rows that are already in a pack. An entry
+    // indexed from an older whole-state file has none, and an entry whose record went away has none either -
+    // which costs a re-extraction of the prefix and not the bytes, because the store dedups what is already
+    // there
+    std::vector<cache_group_id> groups;
 
     static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
@@ -260,11 +269,39 @@ struct server_prompt_cache {
     size_t  wt_permit_bytes = 0;
     size_t  wt_staged_bytes = 0;
 
+    // [cache-pack] the row-group window, in tokens. With it set, a write-through snapshot writes the groups of
+    // positions past the ones this conversation already has on disk - into append-only packs beside the spill
+    // files - and its record names those groups instead of carrying a copy of the whole state. 0 = off, which
+    // keeps the whole-state snapshot phase 1 measured at 4.1x. Set by --cache-group-tokens
+    int32_t group_tokens = 0;
+
+    // the group store, opened by open_packs() when the window and the disk tier are both set. Null when the
+    // feature is off, which is every path that is not a group write-through
+    std::unique_ptr<cache_pack_store> packs;
+
+    // open the pack store over disk_dir for this model. Called once at startup, after model_key is known; a
+    // store that cannot be opened is a logged failure and write-through falls back to whole-state snapshots
+    bool open_packs(std::string & err);
+
+    // [cache-pack] whether a snapshot of this context should be written as groups: the window, an open store,
+    // and a model whose serializer can produce a position window at all
+    bool groups_enabled(llama_context * ctx_tgt) const;
+
     // stage a snapshot of a live sequence's state at `n_tokens` prompt tokens and queue it to the disk tier.
     // the seat keeps its KV: the entry this creates holds no buffers, only the tokens that name the file.
     // returns the bytes staged, 0 when the chunk was skipped (no disk tier, permit exhausted, tokens that
     // cannot be serialized) - the caller leaves its cursor where it was and tries again at the next boundary
     size_t write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id);
+
+    // [cache-pack] the group form of the above: the groups of positions [groups_in.size() * group_tokens,
+    // n_groups * group_tokens) are read out of the sequence with the position-window serializer, appended to
+    // the pack store, and named in the record this writes. `groups_out` comes back as the whole list the record
+    // covers, in window order; an empty-hash entry means a window that held no rows, which is a thing a
+    // windowed cache does and not a gap to retry
+    size_t write_through_groups(const server_prompt & prompt, int n_tokens,
+                                const std::vector<cache_group_id> & groups_in,
+                                llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
+                                std::vector<cache_group_id> & groups_out);
 
     // true when the file of an entry already on disk holds exactly `prompt`'s state, so saving it is a
     // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is

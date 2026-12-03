@@ -312,28 +312,44 @@ bool cache_pack_store::journal_append(pack & p, const record & rec, std::string 
 bool cache_pack_store::append(const cache_group_key & key, const void * data, size_t n, cache_group_append & out, std::string & err) {
     out = cache_group_append {};
 
-    if (n == 0) {
-        err = "empty group";
-        return false;
-    }
-
-    if (key.n_window <= 0) {
-        err = "the group key needs a window length";
-        return false;
-    }
-
-    if (key.n_window != n_window_) {
-        // one pack holds one window size. a group of another width would be indexed under a key the next server
-        // reads back with this store's window, and the rows it restores would be the wrong span of positions
-        err = "group window " + std::to_string(key.n_window) + " does not match this store's " + std::to_string(n_window_);
-        return false;
-    }
-
     cache_group_id id;
 
     id.key = key;
 
     hash128(data, n, id.hash_hi, id.hash_lo);
+
+    bool deduped = false;
+
+    if (!append_id(id, data, n, deduped, err)) {
+        return false;
+    }
+
+    out.id            = std::move(id);
+    out.deduped       = deduped;
+    out.bytes_written = deduped ? 0 : n;
+
+    return true;
+}
+
+bool cache_pack_store::append_id(const cache_group_id & id, const void * data, size_t n, bool & deduped, std::string & err) {
+    deduped = false;
+
+    if (n == 0) {
+        err = "empty group";
+        return false;
+    }
+
+    if (id.key.n_window <= 0) {
+        err = "the group key needs a window length";
+        return false;
+    }
+
+    if (id.key.n_window != n_window_) {
+        // one pack holds one window size. a group of another width would be indexed under a key the next server
+        // reads back with this store's window, and the rows it restores would be the wrong span of positions
+        err = "group window " + std::to_string(id.key.n_window) + " does not match this store's " + std::to_string(n_window_);
+        return false;
+    }
 
     std::lock_guard<std::mutex> lock(mtx_);
 
@@ -341,9 +357,7 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
         // the same window with the same bytes. this is the case the store exists for, and the reason the hash is
         // over the whole span blob: the span stream carries no sequence id, so a shared prefix hashes the same
         // whoever held it (see llama_memory_i::state_write_span)
-        out.id        = std::move(id);
-        out.deduped   = true;
-        out.bytes_written = 0;
+        deduped = true;
 
         return true;
     }
@@ -417,8 +431,8 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 
     rec.magic      = REC_MAGIC;
     rec.type       = TYPE_APPEND;
-    rec.pos_lo     = key.pos_lo;
-    rec.n_window   = key.n_window;
+    rec.pos_lo     = id.key.pos_lo;
+    rec.n_window   = id.key.n_window;
     rec.model_hash = model_hash();
     rec.hash_hi    = id.hash_hi;
     rec.hash_lo    = id.hash_lo;
@@ -443,8 +457,7 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 
     p.cursor = padded;
 
-    out.id            = std::move(id);
-    out.bytes_written = n;
+    deduped = false;
 
     return true;
 }
