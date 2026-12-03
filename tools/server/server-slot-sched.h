@@ -124,6 +124,12 @@ struct server_prompt_cache_state {
     std::vector<common_prompt_checkpoint> spilled_checkpoints;
     std::vector<uint64_t>                 spilled_ckpt_bytes;
 
+    // the checkpoints of a v8 record whose state lives in the checkpoint store rather than in the file, in the
+    // same order: a zero hash says the state is inline. And every named state this entry keeps alive, whether the
+    // entry came from a write that just landed or from the index, since a record is what holds a state
+    std::vector<cache_group_id> spilled_ckpt_named;
+    std::vector<cache_group_id> ckpt_groups;
+
     // the record has a tail block after the checkpoint states: unspill() reads it into data.tail and
     // install_groups() installs it after the groups
     bool spilled_tail = false;
@@ -299,6 +305,12 @@ struct server_prompt_cache {
     // store that cannot be opened is a logged failure and write-through falls back to whole-state snapshots
     bool open_packs(std::string & err);
 
+    // the store for checkpoint states: a second pack store over the same directory under its own file prefix,
+    // holding each state once by content. A record then names them instead of carrying them. Opened whenever
+    // there is a disk tier, whatever the row-group setting; without one a record carries the states inline
+    std::unique_ptr<cache_pack_store> packs_ckpt;
+    bool open_ckpt_store(std::string & err);
+
     // whether a snapshot of this context should be written as groups: the window, an open store, and a model
     // whose serializer can produce a position window at all
     bool groups_enabled(llama_context * ctx_tgt) const;
@@ -370,6 +382,7 @@ struct server_prompt_cache {
     // point an entry at the groups its record names, taking the store's references on the new ones and dropping
     // the ones it named before. A group is alive for as long as a record names it
     void set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups);
+    void set_entry_ckpt_groups(server_prompt_cache_state & state, std::vector<cache_group_id> ids);
 
     // the groups of the entry load() put into a seat, for the seat to take as its write cursor: the record says
     // which windows are on disk and the seat continues from there. Set by a successful load and cleared by

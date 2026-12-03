@@ -2372,6 +2372,16 @@ private:
                             packs_err.c_str());
                 }
             }
+            {
+                // the checkpoint states have their own store, whatever the row-group setting: a record that
+                // names them carries none of their bytes
+                std::string ckpt_err;
+
+                if (!prompt_cache->open_ckpt_store(ckpt_err)) {
+                    SRV_WRN(" - L2: cannot open the checkpoint store (%s), records carry checkpoint states inline\n",
+                            ckpt_err.c_str());
+                }
+            }
             // the restore runs on the server thread, so it is read in units with the task queue drained around
             // each one: a cancel or a /slots request is answered between units, not after the whole state arrived
             prompt_cache->restore_unit_mib = params_base.cache_restore_unit_mib;
@@ -2394,6 +2404,9 @@ private:
             // referenced, because at startup every one of them looks free - punching then deletes conversations
             if (prompt_cache->packs) {
                 prompt_cache->packs->mark_seeded();
+            }
+            if (prompt_cache->packs_ckpt) {
+                prompt_cache->packs_ckpt->mark_seeded();
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
