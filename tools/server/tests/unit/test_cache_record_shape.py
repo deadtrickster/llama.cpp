@@ -221,3 +221,67 @@ def test_an_inline_record_still_loads(tmp_path):
     assert timings["cache_n"] > 0, f"the inline record did not restore: {[l for l in text2.splitlines() if 'L2:' in l][-4:]}"
     assert RESTORED_CKPT.search(text2), \
         f"the inline checkpoint states did not come back with the entry: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"
+
+
+# the draft's rows as their own groups: how many of its window list the store wrote for the first time, and their MiB
+DRAFT_GROUPS = re.compile(r"\+ (\d+) of (\d+) draft row groups new, ([0-9.]+) MiB written")
+
+DRAFT_MODEL = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "tmp", "stories15M-q4_0.gguf"))
+
+
+def draft_server(cache_dir: str, log: str) -> ServerProcess:
+    if not os.path.exists(DRAFT_MODEL):
+        pytest.skip(f"draft test model not available: {DRAFT_MODEL}")
+
+    # the draft is the stories15M q4_0 these tests already draft with, and the target is the model it shares a
+    # vocab with; 256 tokens is all that model trains for, so the prompts stay short
+    sp = ServerPreset.stories15m_moe()
+    sp.model_draft = DRAFT_MODEL
+    sp.spec_type = "draft-simple"
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 256
+    sp.n_predict = 8
+    sp.cache_ram = 16
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = WT_TOKENS
+    sp.cache_group_tokens = WT_TOKENS
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def test_the_draft_rows_are_written_once_not_with_every_record(tmp_path):
+    """The draft context's KV went into every record whole, and it grows with the conversation: a pass rewrote
+    it to add a few windows of rows. With a group list of its own the pass stores the new rows once, and the
+    record keeps only the draft state a span cannot carry."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "draft.log")
+    server = draft_server(cache_dir, log)
+    server.start()
+
+    try:
+        complete(server, PROMPT_A[:PROMPT_A.index(". ") + 2] * 4)
+        settle(server, log, lambda t: len(records(t)) >= 1)
+
+        # a second, longer turn on the same conversation: this pass adds windows, it does not rewrite them
+        complete(server, PROMPT_A[:PROMPT_A.index(". ") + 2] * 8)
+        text = settle(server, log, lambda t: len(records(t)) >= 2)
+    finally:
+        server.stop()
+
+    recs = records(text)
+    assert len(recs) >= 2, f"two passes made {len(recs)} record(s): {[l for l in text.splitlines() if 'wrote through' in l][-3:]}"
+
+    tokens, total, main, draft, ckpt, n_ckpt, tail = max(recs, key=lambda r: r[0])
+    assert tokens >= 2 * WT_TOKENS, f"precondition: the record covers only {tokens} tokens"
+
+    groups = DRAFT_GROUPS.findall(text)
+    assert groups, (f"the draft's rows went into the record again ({draft} MiB at {tokens} tokens): no line says "
+                    f"the store wrote any of them: {[l for l in text.splitlines() if 'L2:' in l][-6:]}")
+    assert float(draft) < 0.2, \
+        f"the record still carries {draft} MiB of draft state at {tokens} tokens, rows the store already has: {recs}"

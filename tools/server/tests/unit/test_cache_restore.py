@@ -57,7 +57,7 @@ def spill_token_ids(path: str) -> list[int]:
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
-        assert version in (2, 3, 4, 8), f"{path}: spill format version {version}, expected 2, 3, 4 or 8"
+        assert version in (2, 3, 4, 8, 9), f"{path}: spill format version {version}, expected 2, 3, 4, 8 or 9"
         (header_bytes,) = struct.unpack("<Q", f.read(8))
         hdr = f.read(header_bytes)
 
@@ -82,7 +82,7 @@ def spill_checkpoints(path: str) -> list[tuple[int, int]]:
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
-        assert version in (4, 8), f"{path}: spill format version {version}, expected 4 or 8 - the ones that carry checkpoint states"
+        assert version in (4, 8, 9), f"{path}: spill format version {version}, expected 4, 8 or 9 - the ones that carry checkpoint states"
         (header_bytes,) = struct.unpack("<Q", f.read(8))
         hdr = f.read(header_bytes)
 
