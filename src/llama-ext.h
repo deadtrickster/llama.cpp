@@ -185,6 +185,12 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 // the abort they raise on an unsupported backend
 LLAMA_API bool llama_state_seq_span_supported(struct llama_context * ctx);
 
+// whether the model's LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY state reaches the rows themselves. A store that keeps
+// rows in one place and the partial state in another can install both only if they are disjoint: with a sliding
+// window the partial state *is* the window's own rows, and installing the pair would put two cells at one
+// position. True when there is no memory at all - the safe answer is the one that declines the optimisation.
+LLAMA_API bool llama_state_seq_partial_has_rows(struct llama_context * ctx);
+
 // the size in bytes of the span [p0, p1) of seq_id, or 0 on error
 LLAMA_API size_t llama_state_seq_get_size_span(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 

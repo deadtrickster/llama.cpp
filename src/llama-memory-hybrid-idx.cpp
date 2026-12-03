@@ -325,6 +325,11 @@ bool llama_memory_hybrid_idx::state_span_supported() const {
     return llama_memory_hybrid::state_span_supported() && (!mem_idx || mem_idx->state_span_supported());
 }
 
+// the index part is a row cache like the attention part, so it answers the same way it does
+bool llama_memory_hybrid_idx::state_partial_has_rows() const {
+    return llama_memory_hybrid::state_partial_has_rows() || (mem_idx && mem_idx->state_partial_has_rows());
+}
+
 void llama_memory_hybrid_idx::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     llama_memory_hybrid::state_write_span(io, seq_id, p0, p1);
 

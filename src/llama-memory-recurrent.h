@@ -80,6 +80,10 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // one row per sequence, not per token: what the partial state carries is this sequence's slot and nothing
+    // else, so it cannot overlap a group of token rows. see llama_memory_i::state_partial_has_rows()
+    bool state_partial_has_rows() const override { return false; }
+
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
     uint32_t used = 0; // used cells (i.e. at least one seq_id)

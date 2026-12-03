@@ -80,8 +80,14 @@ struct server_prompt_data {
     common_state_buf main;
     common_state_buf drft;
 
+    // [cache-pack] a grouped record's rows between the last whole window and the tip: positions
+    // [groups.size()*window, n). Those rows belong to this conversation alone - a shorter prefix would name a
+    // different window - so they ride in the record instead of the pack store, which holds one window size and
+    // shares what it holds. Empty for a whole-state record and for a grouped one that lands on a boundary
+    common_state_buf tail;
+
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + tail.size();
     }
 };
 
@@ -132,6 +138,10 @@ struct server_prompt_cache_state {
     std::vector<common_prompt_checkpoint> spilled_checkpoints;
     std::vector<uint64_t>                 spilled_ckpt_bytes;
 
+    // [cache-pack] the record carries a tail block after the checkpoint states: the rows between the last whole
+    // window and the tip. Read by unspill() into data.tail, installed by install_groups() after the groups
+    bool spilled_tail = false;
+
     // [cache-pack] the groups this entry's record names, in window order, when the entry was written as groups
     // (--cache-group-tokens). It is also the conversation's group cursor: a later write-through of the same
     // seat continues at groups.size() instead of re-reading the rows that are already in a pack. An entry
@@ -140,9 +150,16 @@ struct server_prompt_cache_state {
     // there
     std::vector<cache_group_id> groups;
 
+    // [cache-pack] data.main of a restored grouped entry is the record's PARTIAL_ONLY payload - the state a span
+    // does not carry - and the rows are named by `groups` above. Its file is therefore already the complete
+    // representation of the conversation, and writing the entry out again as a v4 record would write that partial
+    // as if it were the KV. Set by the restore; nothing else clears it, because the only way to get whole rows
+    // into data.main is a fresh snapshot from a seat, which writes its own record
+    bool main_is_partial = false;
+
     static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
-    bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX; }
+    bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX && !main_is_partial; }
 
     bool spilled()  const { return !spill_path.empty(); }
     bool mirrored() const { return spilled() && resident; }
@@ -167,7 +184,7 @@ struct server_prompt_cache_state {
     // gap is the slab pool's rounding and reuse slack (measured: 146 GB of RSS behind a 55.5 GB size() total)
     size_t mapped() const {
         // resident or not: a slab an entry still owns is mapped (a released entry used to keep its slab)
-        size_t res = data.main.capacity() + data.drft.capacity();
+        size_t res = data.main.capacity() + data.drft.capacity() + data.tail.capacity();
         for (const auto & c : prompt.checkpoints) {
             res += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
         }
@@ -298,10 +315,14 @@ struct server_prompt_cache {
     // the pack store, and named in the record this writes. `groups_out` comes back as the whole list the record
     // covers, in window order; an empty-hash entry means a window that held no rows, which is a thing a
     // windowed cache does and not a gap to retry
+    //
+    // `tail` writes the record for the whole prompt instead of for the last whole window: the rows between
+    // n_groups * group_tokens and n_tokens ride in the record itself. A release asks for it, so a conversation's
+    // tip is a grouped record and not a whole-state copy of everything the groups already hold
     size_t write_through_groups(const server_prompt & prompt, int n_tokens,
                                 const std::vector<cache_group_id> & groups_in,
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-                                std::vector<cache_group_id> & groups_out);
+                                std::vector<cache_group_id> & groups_out, bool tail = false);
 
     // true when the file of an entry already on disk holds exactly `prompt`'s state, so saving it is a
     // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is
@@ -337,6 +358,26 @@ struct server_prompt_cache {
 
     // read an entry's bulk buffers back from disk
     bool unspill(server_prompt_cache_state & state);
+
+    // [cache-pack] put a grouped entry's state into a sequence: the record's partial first, then its groups in
+    // window order. The sequence is emptied first - a whole-state restore gets that from state_read(), a grouped
+    // one has to ask for it, because neither the partial nor a span clears what is there. False on a group that
+    // is gone or does not hash to what the record says, after rolling the sequence back to empty
+    bool install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_seq_id seq_id);
+
+    // [cache-pack] punch the row groups no record names any more. Driven by the disk budget (trim_disk), not by
+    // every drop: a punch costs a syscall per group and the moment it matters is the moment the tier is full.
+    // Nothing before mark_seeded() punches anything, because at startup every group looks unnamed
+    size_t reclaim_packs();
+
+    // [cache-pack] point an entry at the groups its record names, taking the store's references on the new ones
+    // and dropping the ones it named before. A group is alive for as long as a record names it
+    void set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups);
+
+    // [cache-pack] the groups of the entry load() put into a seat, for the seat to take as its write cursor: the
+    // record says which windows are on disk, and the seat continues from there instead of re-extracting the
+    // prefix. Set by a successful load and cleared by whoever reads it, so it cannot outlive the load it describes
+    std::vector<cache_group_id> loaded_groups;
 
     // delete spill files owned by processes that no longer exist
     void sweep_orphans() const;

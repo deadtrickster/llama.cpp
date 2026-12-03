@@ -307,7 +307,8 @@ struct server_batch {
 // save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save,
 // already cached, or refused (state over the cache limit); the caller tells those apart with contains()
 // n_written: the seat's write-through cursor, the length whose KV rows are already in a file
-static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0) {
+static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0,
+        const std::vector<cache_group_id> * wt_groups = nullptr) {
     if (prompt.tokens.size() == 0) {
         return false;
     }
@@ -321,6 +322,19 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // copies nothing out of the pool a second time
     if (prompt_cache.adopt_disk_copy(prompt, n_written)) {
         return true;
+    }
+
+    // [cache-pack] the seat's rows are already in the packs up to the last whole window. Its tip record names
+    // those groups and carries the rows past the boundary itself, so the release copies nothing that a group
+    // already holds. 0 = nothing to write this way (no new rows, no store, permit full) and the whole state
+    // below is saved exactly as it always was
+    if (wt_groups != nullptr) {
+        std::vector<cache_group_id> groups_out;
+
+        if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), *wt_groups,
+                    ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true) > 0) {
+            return true;
+        }
     }
 
     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -564,7 +578,8 @@ struct server_slot {
     std::vector<cache_group_id> wt_groups;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens);
+        return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens,
+                wt_groups.empty() ? nullptr : &wt_groups);
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
@@ -572,14 +587,15 @@ struct server_slot {
         if (res) {
             // [cache-wt] those rows are on disk (or came from an entry the seat wrote itself): the cursor
             // starts where the state starts, not at 0, so a restored conversation does not rewrite its head
-            wt_n_tokens = prompt.n_tokens();
 
-            // [cache-pack] but the groups of that head are not the ones this seat would name: the entry came
-            // from a file, and a list carried over from whoever last sat here would describe another
-            // conversation's rows. 4d seeds it from the record's own group list; until then the next snapshot
-            // re-extracts from window 0, which costs the extraction and not the write - the store dedups what
-            // is already there byte for byte
-            wt_groups.clear();
+            // [cache-pack] and when the entry names its groups, that list *is* part of the written point: take
+            // it. The cursor is the length of the state that came back, which for a record of whole windows is
+            // the list's own end and for one with a tail is past it - the tail rows are on disk too, in the
+            // record. A whole-state entry has no list and the cursor is the same length it always was
+            wt_groups = prompt_cache.loaded_groups;
+            prompt_cache.loaded_groups.clear();
+
+            wt_n_tokens = prompt.n_tokens();
         } else {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1697,7 +1713,7 @@ private:
             // to disk is adopted here instead of copied out of the pool a second time, and the flush is
             // exactly where that matters - idle sleep and shutdown are the two moments a file has to be
             // complete before the process or the model goes
-            if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s))) {
+            if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s))) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
                 // the normal case: this conversation is already in the cache, so declining
@@ -2317,6 +2333,14 @@ private:
             // left behind for this exact model. Only headers are read here; the KV
             // bulk stays on disk until an entry actually wins a prefix match.
             prompt_cache->index_disk();
+
+            // [cache-pack] every record on disk has now said which groups it names, so from here a group with no
+            // record naming it really is free, and trim_disk() may punch one. Until this line the store treats
+            // every group as referenced: at startup, before the records were read, every one of them looked free,
+            // and a store that punched on that would have deleted this server's conversations
+            if (prompt_cache->packs) {
+                prompt_cache->packs->mark_seeded();
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2520,6 +2544,14 @@ private:
         return s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
     }
 
+    // [cache-pack] the groups that written point was made of, or null when the conversation was written as whole
+    // states. The two travel together, and a save that had the count without the list would write a whole state
+    // over rows the packs already hold
+    const std::vector<cache_group_id> * seq_wt_groups(const server_sequence & s) const {
+        const std::vector<cache_group_id> & g = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
+        return g.empty() ? nullptr : &g;
+    }
+
     // what the context says right now, never a cached copy: it moves
     uint32_t seq_ceiling() const {
         return llama_n_seq_max(ctx_tgt);
@@ -2712,7 +2744,7 @@ private:
                 // [cache-wt] the seat's written point travels with the save: rows already on disk are adopted,
                 // not copied out of the pool a second time
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
-                                                      seq_wt_written(s));
+                                                      seq_wt_written(s), seq_wt_groups(s));
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4305,7 +4337,7 @@ private:
             SRV_TRC("saving idle sequence %d to prompt cache\n", s->seq_id);
 
             const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, prompt,
-                                                 seq_wt_written(*s));
+                                                 seq_wt_written(*s), seq_wt_groups(*s));
             if (saved) {
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                 prompt_cache->update();
@@ -6356,12 +6388,13 @@ private:
         // empty - which is a thing a group list says out loud, not a gap.
         const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_mtmd;
 
-        // [cache-pack] the two cursors describe one written point, so they have to agree: a group list is
-        // exactly the windows below it. They drift apart when the seat takes a state from somewhere the list
-        // was not computed over - a cache load, a seat reused without a clear - and naming those groups for
-        // this conversation would put another one's rows at these positions. Dropping the list costs a
-        // re-extraction; keeping a wrong one would cost the answer
-        if (grouped && slot.wt_groups.size() * (size_t) params_base.cache_group_tokens != (size_t) slot.wt_n_tokens) {
+        // [cache-pack] the two cursors describe one written point, so they have to agree: a group list is exactly
+        // the windows below it. Rows past the last boundary are not a window and are not in the list - they wait
+        // in RAM for the next one, or went into the tip record - so the test is the floor, not equality. They
+        // drift apart when the seat takes a state from somewhere the list was not computed over - a cache load, a
+        // seat reused without a clear - and naming those groups for this conversation would put another one's rows
+        // at these positions. Dropping the list costs a re-extraction; keeping a wrong one would cost the answer
+        if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) params_base.cache_group_tokens) {
             SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
                     slot.wt_n_tokens, slot.wt_groups.size());
             slot.wt_groups.clear();

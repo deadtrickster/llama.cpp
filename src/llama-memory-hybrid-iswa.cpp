@@ -252,6 +252,10 @@ bool llama_memory_hybrid_iswa::state_span_supported() const {
     return mem_attn->state_span_supported();
 }
 
+bool llama_memory_hybrid_iswa::state_partial_has_rows() const {
+    return mem_attn->state_partial_has_rows() || mem_recr->state_partial_has_rows();
+}
+
 void llama_memory_hybrid_iswa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     mem_attn->state_write_span(io, seq_id, p0, p1);
 }

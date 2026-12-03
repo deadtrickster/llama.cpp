@@ -225,6 +225,15 @@ struct llama_memory_i {
 
     virtual bool state_span_supported() const { return false; }
 
+    // whether state_write(STATE_PARTIAL_ONLY) reaches the row-addressable part of the sequence.
+    //
+    // A store that keeps the rows in one place and everything else a span cannot carry in another needs the two
+    // to be disjoint: with a sliding window the "partial" state is exactly the window's own rows, so installing
+    // the record's partial and then the group that covers the same positions would put two cells at one position
+    // - attention over a row twice. True by default: a memory that has not said otherwise is assumed to overlap,
+    // which costs the caller the optimisation and never the answer.
+    virtual bool state_partial_has_rows() const { return true; }
+
     virtual void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
         GGML_UNUSED(io);
         GGML_UNUSED(seq_id);
