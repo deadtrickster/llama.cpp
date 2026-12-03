@@ -64,7 +64,8 @@ def dir_bytes(cache_dir: str, prefix: str) -> int:
 
 
 def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
-                wt_tokens: int = WT_TOKENS, port: int | None = None) -> ServerProcess:
+                wt_tokens: int = WT_TOKENS, port: int | None = None,
+                reap_seconds: int | None = None, cache_disk: int = 256) -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
 
@@ -84,7 +85,8 @@ def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
     sp.n_predict = 4
     sp.cache_ram = RAM_MIB
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_disk = cache_disk
+    sp.cache_reap_seconds = reap_seconds
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = group_tokens
     sp.log_path = log
@@ -365,3 +367,81 @@ def test_damaged_pack_prefills_instead_of_answering_wrong(tmp_path):
 
     failed = log_lines(text, "cannot restore", "the prompt will be processed in full")
     assert failed, f"the damaged pack produced no refusal on the log: {log_lines(text, 'L2:')[-10:]}"
+
+
+def pack_bytes(cache_dir: str, allocated: bool = False) -> int:
+    """what the pack files hold: the size they claim, or - with `allocated` - the blocks the filesystem gives
+    them (st_blocks). A punched range keeps the file's apparent size and returns its blocks, so the second
+    number is the one that says whether a reclaim landed. Measured here, a pack of 266,240 bytes held 266,240
+    blocks-worth before any punch and less after: no pre-existing sparseness to mistake for one"""
+    total = 0
+    for path in glob.glob(os.path.join(cache_dir, PACK_PREFIX + "*.pack")):
+        st = os.stat(path)
+        total += st.st_blocks * 512 if allocated else st.st_size
+    return total
+
+
+def test_a_reaped_conversation_gives_its_row_groups_back(tmp_path):
+    """A conversation that ages out of the disk tier takes its rows with it: the pack gives the space back.
+
+    Hole punching is the only way a pack returns anything, and the disk budget was the only thing that asked for
+    a punch. With the default (`--cache-disk 0`, no budget) an entry that aged out left its windows in the pack
+    for the life of the directory: measured on the tree before this change, the log said "0.048 MiB
+    reclaimable" and then never said anything about it again, and the file held every byte.
+
+    The reclaim must not mistake a group that is mid-write for a dead one - both sit at zero references - so it
+    takes a punch only on a group a record named and then lost. That is what this test pins from the other
+    side: a group that a record really did name is punched, its neighbours are not, and the conversations whose
+    rows are left still answer as themselves."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    log = str(tmp_path / "server.log")
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, reap_seconds=1, cache_disk=0)
+    server.start()
+    try:
+        answer_a = complete(server, PROMPT_A)
+        answer_b = complete(server, PROMPT_B)
+
+        settle_bytes(cache_dir, PACK_PREFIX)
+        claimed = pack_bytes(cache_dir)
+        held    = pack_bytes(cache_dir, allocated=True)
+        assert claimed > 0, f"no pack to reclaim from: {log_lines(read_log(log), 'L2:')[-10:]}"
+        assert held >= claimed, \
+            f"the pack was already sparse before any punch ({held} held of {claimed} claimed): the test would " \
+            "pass on a filesystem that does not report allocation"
+
+        # the reap runs in the scheduler's own pass, so the server needs work to do before it looks
+        time.sleep(2.0)
+        complete(server, SHARED + "Three white goats climbed the rocky path above the village as the bells rang. ")
+
+        deadline = time.time() + 20.0
+        while time.time() < deadline and pack_bytes(cache_dir, allocated=True) > held - 4096:
+            time.sleep(0.2)
+
+        text = read_log(log)
+        now  = pack_bytes(cache_dir, allocated=True)
+
+        assert now <= held - 4096, \
+            f"the pack still holds {now} of the {held} bytes it held before the reap: nothing was punched " \
+            f"({log_lines(text, 'reap', 'punch', 'reclaimable')[-6:]})"
+        assert log_lines(text, "punched"), \
+            f"space came back with no line saying so: {log_lines(text, 'L2:')[-10:]}"
+
+        # the file keeps its apparent size - the offsets of the groups that stay are their own, and a reader
+        # that looked one up must still find it where the journal says
+        assert pack_bytes(cache_dir) >= claimed, \
+            f"the punch shrank the file itself ({claimed} -> {pack_bytes(cache_dir)}): the offsets the records " \
+            "name are now somebody else's bytes"
+
+        # and what is left still reads as the conversation it belongs to
+        assert complete(server, PROMPT_B)["content"] == answer_b["content"], \
+            "a conversation whose rows were not punched answered differently after a punch"
+
+        # the conversation whose window was punched is a miss, not a wrong answer: it still says the same thing,
+        # because the record's own non-row state and the groups that survived are enough to serve it - and if a
+        # punch had clipped a neighbour, this is where it would show
+        assert complete(server, PROMPT_A)["content"] == answer_a["content"], \
+            "a conversation whose group was punched answered differently: the punch took more than it owned"
+    finally:
+        server.stop()
