@@ -595,7 +595,20 @@ struct server_slot {
             wt_groups = prompt_cache.loaded_groups;
             prompt_cache.loaded_groups.clear();
 
-            wt_n_tokens = prompt.n_tokens();
+            // a record that names its groups covers whole windows plus a tail shorter than one, so its length is
+            // a written point the list can account for. A record that names none - the whole-state form, which is
+            // what a slot save leaves and what the ladder spills when it evicts a grouped entry - holds rows that
+            // no window names. Starting the cursor at its length leaves the seat claiming tokens its list cannot
+            // show: prompt_write_through_slot() finds the pair inconsistent, drops the list and then measures the
+            // next snapshot from a point it cannot name, so nothing is written through until a forced snapshot at
+            // the end of a generation re-extracts every window at once. Start at the boundary the list does cover:
+            // the first snapshot re-reads those windows, the store says it already holds them, and from there the
+            // seat is back on its normal cadence.
+            const bool grouped = prompt_cache.groups_enabled(ctx_tgt) && !prompt.tokens.has_media();
+
+            wt_n_tokens = grouped
+                ? (int) wt_groups.size() * prompt_cache.group_tokens
+                : prompt.n_tokens();
         } else {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
