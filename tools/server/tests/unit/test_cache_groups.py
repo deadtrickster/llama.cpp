@@ -37,6 +37,8 @@ PROMPT_B = SHARED + TAIL_B
 
 PACK_PREFIX = "pkp-"
 GROUPS_NEW = re.compile(r"row groups new")
+# the writer's verdict per grouped snapshot: how many of the windows it was handed the store had never seen
+GROUPS_NEW_COUNTS = re.compile(r"\+\s*(\d+) of (\d+) row groups new")
 WROTE = re.compile(r"L2: wrote through\s+(\d+) tokens")
 # the submit line, logged on the server thread when the snapshot is handed over - the completion line above is
 # the reaper's and can land after the reply, so a test about *when* something was written reads this one
@@ -103,6 +105,49 @@ def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
     })
     assert res.status_code == 200, f"request failed: {res.body}"
     return res.body
+
+
+def complete_on_slot(server: ServerProcess, id_slot: int, prompt: str, n_predict: int = 4) -> dict:
+    """the same request with a seat asked for by name - which seat holds a conversation is what some of
+    these tests are about, and the scheduler picks one on its own when this is not given"""
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": n_predict,
+        "cache_prompt": True,
+        "id_slot": id_slot,
+    })
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body
+
+
+def groups_new(text: str) -> int:
+    """how many row groups this run's snapshots put into the store that were not in it"""
+    return sum(int(new) for new, _ in GROUPS_NEW_COUNTS.findall(text))
+
+
+def log_until_groups_written(path: str, cache_dir: str, timeout_s: float = 30.0) -> str:
+    """the log once the writer has had its say. a snapshot is handed to the L2 thread and the reply goes out
+    first, so the line that carries the verdict - how many of the windows the store had never seen - can land
+    after the response. The pack directory cannot stand in for it: a run that dedups everything changes no
+    file, and a quiet directory is indistinguishable from a writer that has not started"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if GROUPS_NEW_COUNTS.search(read_log(path)):
+            break
+        time.sleep(0.05)
+    # whatever landed, let the writer finish the job it is on before the log is read for good
+    settle_bytes(cache_dir, PACK_PREFIX)
+    return read_log(path)
+
+
+def tick_writer(server: ServerProcess) -> None:
+    """give the server thread two turns. a snapshot's verdict is applied by poll_writes() on the server thread,
+    and a server with nothing to do does not spin: the writer's file can be on disk for tens of seconds before
+    anyone reports what it held. The prompts here are a couple of tokens - short enough to fall inside no
+    window - so these turns apply the pending verdict and add nothing of their own"""
+    complete_on_slot(server, 1, "Hi.", n_predict=1)
+    time.sleep(0.5)
+    complete_on_slot(server, 1, "Hi.", n_predict=1)
 
 
 def read_log(path: str) -> str:
@@ -940,3 +985,84 @@ def test_a_record_that_lost_its_manifest_still_gives_up_its_whole_windows(tmp_pa
     assert last_window - 1 <= warm["timings"]["cache_n"] < tip_tokens, \
         f"the salvaged entry reached {warm['timings']['cache_n']} tokens; the last whole window is " \
         f"{last_window} and the record held {tip_tokens}: {warm['timings']}\n" + "\n".join(evidence[-12:])
+
+
+def test_the_same_conversation_on_another_seat_does_not_double_the_pack(tmp_path):
+    """A row group is the rows, not the seat that happened to hold them.
+
+    A span writes the rows of a sequence in ascending position order, so two seats holding the same
+    conversation produce the same bytes - except for two stamps that name the seat: the rows go out in the
+    section of the seat's own row stream (state_write_span walks v_cells in stream order, and with --kv-unified
+    off each seat has its own), and each row carries the seat's sequence id (state_write_meta). The server hands
+    those ids out from the free list (seq_id_free), so a conversation that comes back after a restart lands on
+    whatever id is free, not on the one that wrote the groups: production re-wrote 153 groups for a prompt whose
+    153 groups were already in the store, under the same model key, in a run that had restored them.
+
+    Two servers, one cache directory, the same conversation prefilled cold on each. The first runs a filler
+    first, so its conversation is bound to the higher id; the second takes the conversation first, on the lowest
+    free id. The second snapshot must say the store already holds every one of those windows.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def serve(log: str) -> ServerProcess:
+        server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+        server.n_slots = 3          # spare seats, so the conversation can be bound to different ids in each run
+        server.n_ctx = 2048
+        server.start()
+        return server
+
+    # A short prompt before the conversation, in both runs. It holds the lowest id, so the conversation is bound to
+    # a different one in each run, and it is shorter than one window, so it writes no groups of its own. It also
+    # keeps the conversation from being the first batch of its process: measured on this model, the conversation's
+    # first window differs by 256 bytes (the QSA indexer's pool entry, landing in the first cell of the stream that
+    # ran the first batch) depending on whether it was that first batch - a row difference that has nothing to do
+    # with the seat, and which no amount of seat-independence in the framing can hash away.
+    server = serve(str(tmp_path / "run_a.log"))
+    try:
+        complete_on_slot(server, 1, BOAT_SENTENCE, n_predict=2)   # takes the lowest free id
+        complete_on_slot(server, 0, PROMPT_A)                     # bound to id 1
+        tick_writer(server)
+
+        text_a = log_until_groups_written(str(tmp_path / "run_a.log"), cache_dir)
+        assert groups_new(text_a) > 0, \
+            "the first run put no row groups in the pack, so there is nothing for the second to find:\n" + \
+            "\n".join(log_lines(text_a, "L2:")[-12:])
+    finally:
+        server.stop()
+
+    packs_a = settle_bytes(cache_dir, PACK_PREFIX)
+
+    # the whole-state records go, the pack stays. with a record on disk the second run adopts the first's by token
+    # prefix and never hashes its windows, so the group store is never asked and the test proves nothing; with them
+    # gone the only way run B can learn the store holds these rows is the hash of the bytes it is about to write -
+    # which is the question here, and what a reaped index leaves a restart with
+    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
+        os.remove(path)
+
+    server = serve(str(tmp_path / "run_b.log"))
+    try:
+        complete_on_slot(server, 1, BOAT_SENTENCE, n_predict=2)   # ids 0 and 1 taken, as in run A ...
+        complete_on_slot(server, 2, BOAT_SENTENCE, n_predict=2)
+        complete_on_slot(server, 0, PROMPT_A)                     # ... so the conversation is bound to id 2 here
+        tick_writer(server)
+
+        text_b = log_until_groups_written(str(tmp_path / "run_b.log"), cache_dir)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text_b, "L2:")
+
+    assert GROUPS_NEW_COUNTS.findall(text_b), \
+        "the second run never took a grouped snapshot, so it proved nothing about dedup:\n" + \
+        "\n".join(evidence[-12:])
+
+    packs_b = settle_bytes(cache_dir, PACK_PREFIX)
+
+    assert groups_new(text_b) == 0, \
+        f"the same conversation on another seat wrote {groups_new(text_b)} row groups that the store already " \
+        f"held ({packs_a} -> {packs_b} bytes):\n" + "\n".join(evidence[-12:])
+
+    assert packs_b == packs_a, \
+        f"the pack grew by {packs_b - packs_a} bytes for rows that were already in it: the seat a conversation " \
+        "happens to be on is not part of a row's identity"
