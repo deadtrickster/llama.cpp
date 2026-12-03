@@ -199,6 +199,11 @@ struct llama_context {
     // llama_state_seq_span_supported for the models that have no rows to group
     bool state_seq_span_supported() const;
 
+    // whether the model's PARTIAL_ONLY state reaches its rows. see llama_memory_i::state_partial_has_rows(): a
+    // store that keeps rows in one place and the partial state in another can only install both if they are
+    // disjoint, and a sliding-window model's partial state is the window's own rows
+    bool state_seq_partial_has_rows() const;
+
     size_t state_seq_get_size_span(llama_seq_id seq_id,                               llama_pos p0, llama_pos p1);
     size_t state_seq_get_data_span(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_pos p0, llama_pos p1);
     size_t state_seq_set_data_span(llama_seq_id seq_id, const uint8_t * src, size_t size);

@@ -187,6 +187,12 @@ public:
     }
 
 private:
+    // the store is one model's: a key's model_key is its own, whatever a caller put there. A record's group list
+    // carries the window and the hash and not the model - the file it comes from is already this model's - so a
+    // lookup that compared a caller's empty string against the journal's fingerprint would never find a group
+    // that came off disk
+    cache_group_id own(const cache_group_id & id) const;
+
     struct entry {
         cache_group_id id;
 
