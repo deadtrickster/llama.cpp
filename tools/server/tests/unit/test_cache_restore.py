@@ -658,3 +658,143 @@ def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversa
     assert answer == answer_empty, \
         f"resuming at {deep} answered differently from a full prefill of the same {cut} tokens - a state at the " \
         f"wrong depth looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty!r}"
+
+
+def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path):
+    """[cache-index] The disk cache is keyed by what the model file *is*, not only by where it is and what shape
+    it has.
+
+    Two GGUFs of the same architecture, geometry and quantization - a rebuild, a re-download, a different
+    fine-tune of the same base - produce state buffers that are the same size and unrelated in meaning. The
+    fingerprint that names the cache carried everything about the model except the file itself, and a foreign
+    state blob passes the size checks in llama_state_seq_set_data_ext and then decodes as garbage with no error.
+    So the key now carries the file's size and modification time, and it errs in the only direction that is free
+    to err in: a model that was re-copied rather than changed loses its cache and prefills again.
+
+    Three servers, one directory: the second must not read what the first wrote, and the third - with the
+    original stamp put back - must. That third run is what makes the second's refusal a fingerprint and not a
+    broken cache.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    model_copy = str(tmp_path / "model.gguf")
+    shutil.copyfile(MODEL, model_copy)
+
+    def serve(log: str) -> ServerProcess:
+        server = make_server(cache_dir, log)
+        server.model_file = model_copy   # the same path every time: only the file's own stamp moves
+        server.start()
+        return server
+
+    def keys() -> set:
+        # l2p-<alias>-<fingerprint>-<n_tokens>-<hash>.spill: the fingerprint is the namespace
+        return {"-".join(os.path.basename(p).split("-")[1:3]) for p in spill_files(cache_dir)}
+
+    server = serve(str(tmp_path / "server_a.log"))
+    try:
+        first = complete(server, PROMPT_A)
+    finally:
+        server.stop()
+
+    assert first["cache_n"] == 0, "precondition: the first turn had nothing cached"
+    written = keys()
+    assert len(written) == 1, f"one server wrote records under more than one key: {written}"
+
+    # a request a restore can actually serve: this model keeps its recurrent state at the entry's tip, so a
+    # re-send of the same prompt is refused (see the header of this file) and only a turn that goes past the tip
+    # reads the state back. both servers ask for the same thing, so the fingerprint is the only difference
+    tip = max(spill_files(cache_dir), key=lambda p: int(SPILL_NAME.search(p).group(1)))
+    ids = spill_token_ids(tip)
+    follow_up = ids + ids[-8:]
+
+    # the bytes are untouched; only what the filesystem says about the file changes. Nanoseconds, both ways: the
+    # fingerprint carries the timestamp at the resolution the filesystem reports, so a float-seconds round trip
+    # here would move it by itself and the "same stamp again" run below would look like a different model
+    st = os.stat(model_copy)
+    os.utime(model_copy, ns=(st.st_atime_ns, st.st_mtime_ns + 3_600_000_000_000))
+
+    server = serve(str(tmp_path / "server_b.log"))
+    try:
+        second = complete(server, follow_up)
+        text_b = read_log(str(tmp_path / "server_b.log"))
+    finally:
+        server.stop()
+
+    assert not RESTORED.search(text_b), \
+        "a server read the cache of a model file it is not keyed to:\n" \
+        + "\n".join(log_lines(text_b, "L2:")[-20:])
+    assert second["cache_n"] == 0, f"the turn was served from a foreign namespace: {second}"
+    assert keys() - written, \
+        f"the second server wrote under the first one's key ({written}) although the file's stamp moved"
+
+    os.utime(model_copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    server = serve(str(tmp_path / "server_c.log"))
+    try:
+        third = complete(server, follow_up)
+        text_c = read_log(str(tmp_path / "server_c.log"))
+    finally:
+        server.stop()
+
+    assert RESTORED.search(text_c), \
+        "with the original stamp back the records are still unreadable, so the miss above was not the " \
+        "fingerprint doing it:\n" + "\n".join(log_lines(text_c, "L2:")[-20:])
+    assert third["cache_n"] > 0, f"nothing was reused after the restore: {third}"
+
+
+def test_a_truncated_record_is_a_miss_and_not_a_wrong_answer(tmp_path):
+    """[cache-index] A record whose bytes run out is a miss: the conversation prefills and answers as itself.
+
+    The header is read at scan and the payload only at restore, so a file that lost its tail is indexed as
+    though it were whole and the failure surfaces in the middle of a read - the worst place for it, with the
+    seat already committed. What must not happen is a short state being installed: a state of the right shape and
+    the wrong length decodes as garbage with no error, which is the same failure a foreign model's blob is (see
+    the fingerprint test above).
+
+    Salvaging the record's valid prefix - the phase's other claim - is not available to this form: the payload of
+    a whole-state record is one opaque blob, and only a grouped record's parts verify by hash. So the property
+    asserted here is the one the format can actually offer, and it is the one nothing covered before: refuse,
+    prefill, answer.
+    """
+    cache_dir, n_prompt, ids = leave_a_conversation_on_disk(tmp_path)
+    only_the_tip_entry(cache_dir)
+    tip = spill_files(cache_dir)[0]
+    whole = os.path.getsize(tip)
+
+    # half of it, so the shortfall is in the main payload and not in whatever section happens to be last
+    with open(tip, "r+b") as f:
+        f.truncate(whole // 2)
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        timings, answer = complete_turn(server, ids + ids[-8:], n_predict=8)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "prompt cache")
+    assert not RESTORED.search(text), \
+        f"a record truncated to {whole // 2} of its {whole} bytes was restored anyway:\n" \
+        + "\n".join(evidence[-20:])
+    assert timings["cache_n"] == 0, \
+        f"the turn reused {timings['cache_n']} tokens of a record that is half a record:\n" \
+        + "\n".join(evidence[-20:])
+    assert log_lines(text, "truncated"), \
+        f"the read gave up without saying what it found:\n" + "\n".join(evidence[-20:])
+
+    # and the answer is the answer: the same turn against an empty cache, which is what a miss means
+    empty_dir = str(tmp_path / "empty")
+    os.makedirs(empty_dir)
+    server = make_server(empty_dir, str(tmp_path / "server_empty.log"))
+    server.start()
+    try:
+        _, answer_empty = complete_turn(server, ids + ids[-8:], n_predict=8, cache_prompt=False)
+    finally:
+        server.stop()
+
+    assert answer == answer_empty, \
+        f"a prefilled turn after the refused restore says something else than the same turn with nothing " \
+        f"cached:\n  refused: {answer!r}\n  empty:   {answer_empty!r}"
