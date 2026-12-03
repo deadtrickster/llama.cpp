@@ -2311,8 +2311,15 @@ private:
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
-            // [cache-wt] inert without a disk tier: the writer has nowhere to write
-            prompt_cache->wt_tokens       = params_base.cache_wt_tokens;
+            // [cache-wt] write-through is inert without a disk tier: the writer has nowhere to write.
+            // -1 means auto: the boundary is priced from the first grouped snapshot's own sizes (see
+            // server_prompt_cache::write_through_groups), and until then a start value keeps the cadence from
+            // being every group. Auto with no row groups writes nothing at all - a whole-state snapshot is the
+            // form the flag exists to avoid
+            prompt_cache->wt_auto         = params_base.cache_wt_tokens < 0;
+            prompt_cache->wt_tokens       = params_base.cache_wt_tokens >= 0
+                ? params_base.cache_wt_tokens
+                : server_prompt_cache::WT_AUTO_START;
             prompt_cache->wt_permit_bytes = params_base.cache_wt_permit_mib > 0
                 ? 1024ull*1024ull*(size_t) params_base.cache_wt_permit_mib
                 : server_prompt_cache_wt_permit_default();
@@ -6382,7 +6389,7 @@ private:
             return;
         }
 
-        if (params_base.cache_wt_tokens <= 0 && params_base.cache_group_tokens <= 0) {
+        if (prompt_cache->wt_tokens <= 0 && prompt_cache->group_tokens <= 0) {
             return; // neither form of write-through is on
         }
 
@@ -6403,23 +6410,31 @@ private:
         // empty - which is a thing a group list says out loud, not a gap.
         const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_mtmd;
 
+        // [cache-wt] auto (-1) is on only where the boundary can be priced, and pricing it means row groups:
+        // the rows are the part a snapshot writes once, and the whole-state form has no such term. A model that
+        // cannot be grouped - sliding-window, multimodal, a store that would not open - therefore keeps the
+        // behaviour of `--cache-wt-tokens 0` rather than getting the 12.7x snapshot instead
+        if (prompt_cache->wt_auto && !grouped) {
+            return;
+        }
+
         // [cache-pack] the two cursors describe one written point, so they have to agree: a group list is exactly
         // the windows below it. Rows past the last boundary are not a window and are not in the list - they wait
         // in RAM for the next one, or went into the tip record - so the test is the floor, not equality. They
         // drift apart when the seat takes a state from somewhere the list was not computed over - a cache load, a
         // seat reused without a clear - and naming those groups for this conversation would put another one's rows
         // at these positions. Dropping the list costs a re-extraction; keeping a wrong one would cost the answer
-        if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) params_base.cache_group_tokens) {
+        if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) prompt_cache->group_tokens) {
             SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
                     slot.wt_n_tokens, slot.wt_groups.size());
             slot.wt_groups.clear();
         }
 
         const int n_snap = grouped
-            ? (n / params_base.cache_group_tokens) * params_base.cache_group_tokens
+            ? (n / prompt_cache->group_tokens) * prompt_cache->group_tokens
             : n;
 
-        if (!force && n_snap - slot.wt_n_tokens < params_base.cache_wt_tokens) {
+        if (!force && n_snap - slot.wt_n_tokens < prompt_cache->wt_tokens) {
             return;
         }
 
@@ -6447,7 +6462,7 @@ private:
     }
 
     void prompt_write_through() {
-        if (!prompt_cache || (params_base.cache_wt_tokens <= 0 && params_base.cache_group_tokens <= 0)) {
+        if (!prompt_cache || (prompt_cache->wt_tokens <= 0 && prompt_cache->group_tokens <= 0)) {
             return;
         }
 
