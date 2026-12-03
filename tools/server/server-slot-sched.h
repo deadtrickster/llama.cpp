@@ -361,6 +361,10 @@ struct server_prompt_cache {
     // whoever reads it, so it cannot outlive the load it describes
     std::vector<cache_group_id> loaded_groups;
 
+    // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows
+    // and for a load that installed nothing, and the seat's cursor means different things in the two cases
+    bool loaded_state = false;
+
     // delete spill files owned by processes that no longer exist
     void sweep_orphans() const;
 
