@@ -5,23 +5,11 @@ import tempfile
 import pytest
 from utils import *
 
-# [cache-ladder] Prompt-cache eviction used to be binary: under memory pressure the
-# least-recently-used entry was spilled to disk WHOLE, so one conversation lost
-# everything while the next kept full fidelity. These tests pin the ladder that
-# replaced it - shed what costs time before evicting, keep LRU ordering.
-#
-# The ladder has one rung: drop the MTP draft state, which costs acceptance on a later
-# restore and nothing else. It used to have two checkpoint-thinning rungs before it
-# (drop the middle checkpoints, then the oldest anchor) and they are retired: a
-# checkpoint is the only thing that makes a conversation resumable below its tip, the
-# grid put those depths somewhere the cache can plan around, and the spill file now
-# carries their states - so thinning freed RAM by deleting the entry's own resume
-# points without even removing them from the disk copy. Pressure now spills, and an
-# entry keeps every depth it has.
-#
-# Checkpoints only exist for models whose sequence cannot be partially removed, so
-# a recurrent model is used throughout - the same reason test_checkpoint_schedule
-# uses one.
+# Prompt-cache eviction used to be binary: the LRU entry was spilled to disk WHOLE, so one conversation lost
+# everything while the next kept full fidelity. These tests pin the ladder that replaced it - shed what costs
+# time before evicting, keep LRU ordering. It has one rung (the MTP draft state): a checkpoint is the only state
+# below an entry's tip that makes it resumable, so no rung thins checkpoints. They exist only for models whose
+# sequence cannot be partially removed, hence the recurrent model used throughout.
 
 server: ServerProcess
 
@@ -47,10 +35,9 @@ SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens")
 MIN_STEP = 64
 N_BATCH = 32
 
-# what one entry weighs on mamba-130m: a 2.67 MiB recurrent state plus one checkpoint of the same size
-# every MIN_STEP tokens of a ~1600-token conversation, 72 MiB with them all. The tier has to hold a full
-# entry or two and not six: an entry over the limit on its own is refused outright, before the ladder, and
-# nothing is shed (the file was written against 8 MiB and never run; that was what it measured)
+# what one entry weighs on mamba-130m: a recurrent state plus one checkpoint of the same size every MIN_STEP
+# tokens, so a tier has to hold a full entry or two and not six - an entry over the limit on its own is
+# refused outright, before the ladder, and nothing is shed
 RAM_MIB = 200
 
 
@@ -104,15 +91,10 @@ def _evidence(text, *needles):
 def test_pressure_spills_rather_than_thinning_the_resume_points():
     """Memory pressure must not answer by deleting the depths a conversation resumes at.
 
-    The ladder took two rungs of checkpoint thinning before it spilled anything: the middle checkpoints, then
-    the oldest anchor. That freed roughly half of a 72 MiB entry by throwing away the states a later turn of
-    the same conversation lands on - the same states the grid places and the spill file carries - and it made
-    each entry's mirror stale, so the disk copy went too. Measured on this tier before the rungs were retired,
-    six conversations produced `degraded entry ... level 0 -> 1` and `1 -> 2` with a shrinking `checkpoints
-    kept at [...]` list.
-
-    What replaces the gradation is the disk tier: an entry with no draft state to shed is spilled whole,
-    checkpoints and all, and the next turn of that conversation still resumes from a state.
+    Thinning the middle checkpoints and then the oldest anchor freed RAM by throwing away the states a later
+    turn of the same conversation lands on - the same states the grid places and the spill file carries - and
+    it left each entry's mirror stale, so the disk copy went too. With nothing left to shed, an entry is
+    spilled whole, checkpoints and all, and the next turn of that conversation resumes from a state.
     """
     global server
     log = server_log_path()
@@ -127,8 +109,8 @@ def test_pressure_spills_rather_than_thinning_the_resume_points():
     spills   = SPILLED.findall(text)
     degraded = DEGRADED.findall(text)
 
-    # the thinning first, because that is what the rungs did: pressure stopped at the checkpoint rung and never
-    # reached the spill, so a precondition about spills would blame the test instead of the ladder
+    # the degraded check first: if a thinning rung came back, pressure would stop at it and never reach the
+    # spill, and a precondition about spills would blame the test instead of the ladder
     assert not degraded, \
         f"the ladder thinned an entry instead of spilling it: {degraded}. the checkpoint rungs are retired - " \
         f"a checkpoint is a resume point, and the state it holds is what a restored conversation lands on\n" \
@@ -139,12 +121,11 @@ def test_pressure_spills_rather_than_thinning_the_resume_points():
 
 
 def test_a_spilled_conversation_still_resumes_below_its_tip():
-    """The property the thinning rungs quietly cost: a conversation the ladder pushed to disk still resumes.
+    """A conversation the ladder pushed to disk still resumes below its tip.
 
-    A request that regenerates a conversation is shorter than its entry, so it can only be served from a
-    checkpoint state - the thing the old rungs dropped from the RAM copy, and (because a degraded entry's
-    mirror is stale) from the disk copy as well. Measured before the change: the entry came back with fewer
-    depths than it had, and a regeneration deep enough below the tip reprocessed everything.
+    A request that regenerates a conversation is shorter than its entry, so only a checkpoint state can serve
+    it - and a checkpoint is exactly what a thinning rung would drop from the RAM copy and, through a stale
+    mirror, from the disk copy too. This is what the spill has to carry across the round trip.
     """
     global server
     log = server_log_path()
@@ -178,9 +159,8 @@ def test_a_spilled_conversation_still_resumes_below_its_tip():
 
 
 def test_the_most_recently_used_entry_spills_last():
-    """LRU still decides who goes first. The conversation touched most recently must not be the one the tier
-    drops - the rule the ladder's victim choice is built on, now that it has one rung and the choice is
-    between spilling an entry and keeping it."""
+    """LRU still decides who goes first: the conversation touched most recently must not be the one the tier
+    drops, now that the only choice left is between spilling an entry and keeping it."""
     global server
     log = server_log_path()
     server = _mk(log, cache_ram_mib=RAM_MIB, disk=take_tmpdir("llama-spill-"))
@@ -208,11 +188,8 @@ def test_the_most_recently_used_entry_spills_last():
 
 
 def test_a_spilled_entry_still_restores():
-    """Every rung costs time, never correctness - and now the only rung is the spill. A conversation whose
-    entry the ladder pushed out of RAM must still come back from cache rather than reprocessing whole.
-
-    This was `test_a_degraded_entry_still_restores`, which proved that a thinned entry rolled back to a
-    coarser point and still beat a prefill. Nothing is thinned now, so what it pins is the spill itself."""
+    """Every rung costs time, never correctness - and the only rung left is the spill: a conversation whose
+    entry the ladder pushed out of RAM must still come back from cache rather than reprocessing whole."""
     global server
     log = server_log_path()
     server = _mk(log, cache_ram_mib=RAM_MIB, disk=take_tmpdir("llama-spill-"))
@@ -235,14 +212,10 @@ def test_a_spilled_entry_still_restores():
 def test_a_mirrored_entry_released_under_pressure_restores_from_disk():
     """An entry mirrored to disk, then released from RAM by the ladder, must come back from the file.
 
-    Measured 2026-09-18 on the production Qwen: the mirror held the entry's original checkpoints, degrade()
-    dropped some from the RAM copy without touching the file, the release kept only the file, and unspill
-    refused it - "L2: checkpoint count mismatch", "failed to read spilled entry back, discarding it" - four
-    times, each a 240k-token conversation prefilled from zero.
-
-    The ladder no longer drops checkpoints, so that particular disagreement has no path left. The assertions
-    stay: the bug was a mirror and a RAM copy disagreeing about what an entry holds, and any future rung that
-    sheds state walks into the same trap.
+    The trap this guards: the mirror held the entry's original checkpoints while degrade() dropped some from
+    the RAM copy without touching the file, so the release kept a file that unspill refused as a checkpoint
+    count mismatch, and the conversation prefilled from zero. No rung drops checkpoints now, but any future
+    rung that sheds state walks into the same disagreement between the mirror and the RAM copy.
     """
     global server
     log = server_log_path()

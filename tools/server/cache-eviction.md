@@ -30,9 +30,8 @@ granularity is one bit per conversation:
   as `false`).
 
 A never-rolled-back conversation is append-only, so it is the one chosen first
-when something has to go. What it gives up is no longer its deep checkpoints:
-those are the states a restored conversation resumes at (see
-`docs/cache-tier-plan.md`, phase 3), and the ladder no longer sheds them.
+when something has to go. Deep checkpoints are not what it gives up: they are the
+states a restored conversation resumes at (see `docs/cache-tier-plan.md`).
 
 ## The ladder
 
@@ -43,12 +42,10 @@ Per entry, under RAM pressure, in increasing cost:
 | 0→1 | MTP draft state dropped | decode is unaccelerated until MTP warms up |
 | exhausted | entry spilled (RAM released; the disk copy is already there or is written now) | a disk read |
 
-The two checkpoint-thinning rungs this table used to lead with (drop the middle
-checkpoints, then the oldest anchor) are retired. They freed most of an entry —
-measured 66.8 MiB of a 72 MiB entry — by deleting the only states below its tip,
-and an entry whose file carries those states loses them from the disk copy too
-when the thinning makes its mirror stale. An entry now keeps every depth it has
-and goes to disk whole.
+A checkpoint is the only state an entry has below its tip, and a spill file
+carries those states, so thinning deletes a conversation's resume points - from
+the disk copy too, when the thinning makes its mirror stale. There is no
+checkpoint rung: an entry keeps every depth it has and goes to disk whole.
 
 The victim is the resident entry with the lowest `(deep_reuse, t_last_used,
 degrade_level)` — never-rolled-back before rolled-back, older before newer, so

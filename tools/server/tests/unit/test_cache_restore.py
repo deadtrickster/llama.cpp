@@ -9,20 +9,10 @@ import time
 import pytest
 from utils import *
 
-# [cache-restore] Bringing a spilled conversation back. Four properties, none of them visible in a response
-# body on its own, all read out of the server log next to the timings that carry the reuse:
-#
-#   - a conversation the previous run left on disk comes back as state, not as a prefill
-#   - a restore the KV pool cannot host is refused before its file is opened: the refusal costs a log line,
-#     the entry stays for the next turn, and the request is served by prefilling
-#   - the read is a series of units with the task queue drained between them, so a long restore does not hold
-#     the server thread for its whole length
-#   - a model that keeps recurrent state has that state at the tip of the entry, so an entry of one is refused
-#     (not read) for a request that does not go past the tip - see the last test for all three shapes
-#
-# Same tiny qwen4exp as the write-through tests (recurrent state, so one whole sequence is the unit of a
-# snapshot), CPU only, and the model is a test input rather than a download, so the tests skip when it is not
-# there.
+# Bringing a spilled conversation back: it comes as state, not as a prefill; a restore the KV pool cannot host
+# is refused before its file is opened and the entry stays for the next turn; the read is units with the task
+# queue drained between them, so it never holds the server thread whole; and a recurrent model keeps its state
+# at the entry's tip, so an entry of one is refused for a request stopping short of it. All read from the log.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -62,11 +52,8 @@ def spill_token_ids(path: str) -> list[int]:
     any media chunks (0 here - a text prompt).
 
     A test cannot hold a conversation by its text: the entry on disk ends with the tokens the model
-    generated, and their text re-tokenizes to a different number of ids. The file's own list is the exact
-    handle, and the server takes a prompt as a list of token ids. What the request then reuses depends on the
-    model class: an attention sequence matches its cached rows and reuses whatever the request's length is, a
-    recurrent one keeps its state at the tip the entry was written at and resumes only for a request that goes
-    past it (the last test measures all three shapes)."""
+    generated, and their text re-tokenizes to a different number of ids, so the file's own list is the exact
+    handle the follow-up request has to send."""
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 spill file (magic {magic:#x}, expected 0x4C325350 'L2SP')"
@@ -122,8 +109,7 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     if attention:
         # an attention-only model, already in the test cache. the difference is not the size of the state but
         # what a restored state can be resumed at: an attention sequence matches its cached rows directly, so
-        # the reuse a restart earned shows up in the timings for any request length. a recurrent sequence keeps
-        # its state at one position - the tip the entry was written at - and resumes only for a request past it
+        # the reuse shows up in the timings for any length; a recurrent one resumes only past its tip
         sp = ServerPreset.tinyllama2()
         sp.n_ctx = n_ctx
     else:
@@ -148,15 +134,13 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     sp.slot_save_path = cache_dir
     sp.cache_disk = 256
     sp.cache_wt_tokens = 32   # so the conversation is on disk before any eviction happens
-    sp.cache_group_tokens = 0  # [cache-pack] this file reads the whole-state spill header (its versions, its
-                               # checkpoint list, the resume point it carries); row groups are on by default now
-                               # and write a record of a different shape. the grouped restore is
-                               # unit/test_cache_groups.py::test_grouped_server_restores_from_row_groups
+    sp.cache_group_tokens = 0  # this file reads the whole-state spill header (its versions, its checkpoint
+                               # list, the resume point it carries); a grouped record has a different shape
+                               # (unit/test_cache_groups.py)
     if not attention:
         # the checkpoint machinery a recurrent conversation needs to be offered reuse at all (the same trio
-        # unit/test_recurrent_cache_reuse.py sets). it is what lets a regeneration reuse 164 of 168 inside a
-        # live slot; the disk tier carries only the checkpoints' metadata, so an entry that comes back from a
-        # file has nothing below its tip - that is the gap the last test measures
+        # unit/test_recurrent_cache_reuse.py sets). the disk tier carries the checkpoints' metadata, so an
+        # entry that comes back from a file has nothing below its tip - the gap the last test measures
         sp.n_cache_reuse = N_CACHE_REUSE
         sp.n_ctx_checkpoints = 64
         sp.checkpoint_min_step = 64
@@ -198,10 +182,10 @@ def log_lines(text: str, *needles: str) -> list[str]:
 
 
 def only_the_tip_entry(cache_dir: str) -> None:
-    """leave one spill file in the directory: the longest. Write-through leaves a snapshot at every boundary, and
-    a shorter one is a *better* match for a request that starts with it (f_keep 1.0 beats 168/231), so with them
-    present a request is served from a state shorter than itself - a different question, and one whose answer
-    depends on which snapshots the writer happened to release before it stopped."""
+    """leave one spill file in the directory: the longest. Write-through leaves a snapshot at every boundary,
+    and a shorter one is a *better* match for a request that starts with it (f_keep 1.0 beats any fraction of
+    a longer entry), so with them present the request is served from a state shorter than itself - a different
+    question, and one whose answer depends on which snapshots the writer released before it stopped."""
     files = spill_files(cache_dir)
     assert files, f"nothing reached the disk tier: {os.listdir(cache_dir)}"
     tip = max(files, key=lambda p: int(SPILL_NAME.search(p).group(1)))
@@ -270,9 +254,8 @@ def test_a_restore_the_pool_cannot_host_is_refused_without_reading(tmp_path):
     and the refusal says what it compared.
 
     A conversation that filled the context needs its own length plus a token and a seat - more than a static
-    pool of that same size holds. Nothing is in the way to evict, the entry simply does not fit, so this is
-    the pass-0 answer: give up nothing, read nothing, keep the entry, serve the turn by prefilling what does
-    fit."""
+    pool of that same size holds. There is nothing in the way to evict, so this is the pass-0 answer: give up
+    nothing, read nothing, keep the entry, serve the turn by prefilling what does fit."""
     cache_dir, _, _ = leave_a_conversation_on_disk(tmp_path, n_predict=200)
 
     # leave exactly one entry, the one the conversation ended at (see only_the_tip_entry for why)
@@ -293,7 +276,7 @@ def test_a_restore_the_pool_cannot_host_is_refused_without_reading(tmp_path):
     assert not RESTORED.search(text), \
         f"a refused restore still read {RESTORED.findall(text)} in for nothing:\n" \
         + "\n".join(evidence[-25:])
-    # the plan says both prices, so the refusal can be reviewed without re-running it
+    # both prices are in the refusal line, so a refusal can be read from the log without re-running the test
     refused = [line for line in text.splitlines() if REFUSED.search(line) and "vs prefilling" in line]
     assert refused, f"no refusal line comparing the costs:\n" + "\n".join(evidence[-25:])
     refused_line = refused[0]
@@ -307,13 +290,10 @@ def test_a_long_restore_leaves_the_queue_moving(tmp_path):
     """The read is cut into units and each one runs with the queue drained around it, so a metrics scrape is
     answered while a restore is in flight instead of after it.
 
-    The disk is made slow and the units small (the pair of LLAMA_SERVER_L2_WRITE_DELAY_MS): with the state
-    read in 64 KiB units at 60 ms each, a restore is a few hundred milliseconds of queue-yielding windows.
-
-    This one runs on the recurrent model, with the request one token past the entry: a recurrent state resumes
-    for a request that goes past its tip (cache_n 199 of 200, measured) and that is the shape where a restore
-    - and therefore a read worth yielding between - exists. the shapes that are refused before the file is
-    opened are the last test's."""
+    The disk is made slow and the units small (LLAMA_SERVER_RESTORE_UNIT_BYTES and
+    LLAMA_SERVER_RESTORE_DELAY_MS), so a restore is a long series of queue-yielding windows. This one runs on
+    the recurrent model with the request one token past the entry: that is the shape where a restore, and so
+    a read worth yielding between, exists."""
     cache_dir, _, conversation = leave_a_conversation_on_disk(tmp_path)
     log = str(tmp_path / "server_b.log")
 
@@ -372,21 +352,14 @@ def test_a_restored_recurrent_state_is_not_read_for_a_request_that_cannot_resume
     So an entry of one resumes only for a request that goes past that tip - and reading it for a request that
     does not is a file opened for a full prefill.
 
-    Measured on the pristine pre-write-through HEAD with an entry of 199 tokens, three shapes:
+    Three shapes: the conversation plus one new token resumes, which is a real next turn, while the identical
+    conversation and a regeneration of its first tokens are refused. Both of those answer exactly what a server
+    with an empty cache answers, so nothing is served wrong - re-evaluating an earlier token on a state that
+    already consumed the tip would consume the tip twice. A live slot reuses that regeneration because it holds
+    context checkpoints, states below the tip; what this pins is the refusal for a file that carries their
+    metadata and not their state, and the test after it is what the states buy.
 
-      conversation + one new token : restored, cache_n 199 / prompt_n 1   <- a real next turn
-      the identical conversation   : restored, cache_n 0 / prompt_n 199   <- the read bought nothing
-      a regeneration (first 168)   : restored, cache_n 0 / prompt_n 168   <- same
-
-    The last two also answered exactly what a server with an empty cache answered, so nothing was served wrong -
-    the state was just never usable: re-evaluating an earlier token on a state that already consumed the tip
-    would consume the tip twice. In a live slot the same regeneration reuses 164 of 168, because the slot holds
-    context checkpoints - states below the tip. What this pins is the refusal for a file that carries their
-    metadata and not their state; what the states buy is the test after this one.
-
-    Pinned with --cache-spill-checkpoint-mib 0: that is a file carrying checkpoint metadata and no checkpoint
-    state, which is every file written before phase 3 and every file written with the budget switched off. With
-    the states carried, the same two shapes reuse - see the test after this one."""
+    Pinned with --cache-spill-checkpoint-mib 0: a file carrying checkpoint metadata and no checkpoint state."""
     cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path, spill_ckpt_mib=0)
     n_entry = len(conversation)
 
@@ -518,18 +491,12 @@ GRID = 64  # the test conversation is 231 tokens, so a production grid would nev
 def test_a_restored_conversation_has_a_resume_point_on_the_grid(tmp_path):
     """Where a conversation's resume points sit is a property of the file, not of what the slot happened to do.
 
-    Placement before the grid measured from the last checkpoint (break when `n > last + min_step`), so a chain of
-    them drifted one token per step - measured on this model at 65, 130, 164 - and nothing about a conversation
-    read back from disk said how far below the point a request diverged the nearest state happened to be. On a
-    260k conversation that is the difference between re-prefilling 8k and re-prefilling everything below wherever
-    the chain landed.
-
-    `--checkpoint-grid N` (8192 by default) takes the mid-prompt checkpoints at absolute multiples of N, and with
-    the grid on adds the tail checkpoint at prompt end minus 30: the tip checkpoint sits above a request that
-    diverges inside the last few tokens of the prompt, so without that one the deepest thing such a request can
-    resume at is the last grid point. The states carried are the newest under --cache-spill-checkpoint-mib (the
-    test above), newest first, so the grid is what decides how deep a restored conversation reaches: one carried
-    checkpoint per grid span.
+    Placement measured from the last checkpoint breaks when the chain has drifted, so nothing on disk says how
+    far below the point a request diverged its nearest state sits. `--checkpoint-grid N` takes the mid-prompt
+    checkpoints at absolute multiples of N, and with the grid on adds the tail checkpoint at prompt end minus
+    30: without it, a request diverging inside the last few tokens of the prompt has nothing below it but the
+    last grid point. A restored conversation carries the newest of those states, so the grid decides how deep
+    it reaches.
 
     Read out of the file the conversation left, because the depths are the whole claim - and a request that
     resumed from a shallower point than the grid promises still answers 200."""
@@ -557,33 +524,28 @@ def test_a_restored_conversation_has_a_resume_point_on_the_grid(tmp_path):
         f"checkpoint sits above a request that diverges inside the last few tokens, so such a request has " \
         f"nothing below it but the last grid point"
 
-    # and the tail checkpoint the fork already had is still there. the grid adds a resume point, it does not
-    # take one away - a third offset written over the second instead of beside it is exactly how this went
-    # missing the first time this ran: 64, 128, 136, 138 and nothing at the end of the prompt
+    # and the tail checkpoint the fork already had is still there: the grid adds a resume point, it does not
+    # take one away - writing a grid checkpoint over the tail one instead of beside it is how this went missing
+    # before
     assert n_prompt - 4 in depths, \
         f"the checkpoint 4 tokens before the end of the {n_prompt}-token prompt is gone: {depths}. a request " \
         f"that continues the prompt exactly now re-prefills a tail it used to resume above"
 
 
 def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversation(tmp_path):
-    """Which entry a request is served from decides how much of it is re-prefilled, and the ranking was decided
-    by a fraction that measures something else.
+    """Which entry a request is served from decides how much of it is re-prefilled, and the ranking was
+    decided by a fraction that measures something else.
 
     `find_better` ordered the candidates with `f_keep = lcp / entry_len`: an entry had to preserve a larger
-    fraction of *itself* than the incumbent to be considered at all. That is the trap the plan records for the
-    shorter write-through snapshots, and a disk tier that outlives a change makes it expensive: an entry of 175
-    tokens written before checkpoint states were carried (a v3 file, or one written with
-    --cache-spill-checkpoint-mib 0) is 96% of itself against a 168-token request, so it wins the match from the
-    entry of 231 tokens that carries a checkpoint state at 164 - and then load() refuses it, because it holds
-    nothing below its tip. Measured on the tier this builds, before the change:
+    fraction of *itself* than the incumbent to be considered at all. A shorter entry written before checkpoint
+    states were carried is nearly all of itself against a request it cannot serve, so it wins the match from
+    the longer entry that carries a checkpoint state below where the request diverges - and then load()
+    refuses it, because it holds nothing below its tip.
 
-        L2: restore refused: the entry holds a recurrent state at the end of 175 tokens and the request is 168
-        cache_n 0, prompt_n 168
-
-    The floor that keeps a large entry from being consumed by an unrelated short prompt (`f_keep < 0.25`) still
-    applies; what changed is that clearing it is enough, and what ranks is the depth the entry can serve this
-    request from - its tip when the request goes past it, otherwise its deepest checkpoint whose state is really
-    there, at or below where the request diverges.
+    The floor that keeps a large entry from being consumed by an unrelated short prompt (f_keep < 0.25) still
+    applies; what ranks now is the depth the entry can serve this request from - its tip when the request goes
+    past it, otherwise its deepest checkpoint whose state is really there, at or below where the request
+    diverges.
 
     The two entries are written by two servers with two different budgets over two directories and put in one,
     because that is what a tier that survived the upgrade looks like - and because the write-through snapshots
@@ -661,15 +623,13 @@ def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversa
 
 
 def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path):
-    """[cache-index] The disk cache is keyed by what the model file *is*, not only by where it is and what shape
-    it has.
+    """The disk cache is keyed by what the model file *is*, not only by where it is and what shape it has.
 
     Two GGUFs of the same architecture, geometry and quantization - a rebuild, a re-download, a different
-    fine-tune of the same base - produce state buffers that are the same size and unrelated in meaning. The
-    fingerprint that names the cache carried everything about the model except the file itself, and a foreign
-    state blob passes the size checks in llama_state_seq_set_data_ext and then decodes as garbage with no error.
-    So the key now carries the file's size and modification time, and it errs in the only direction that is free
-    to err in: a model that was re-copied rather than changed loses its cache and prefills again.
+    fine-tune of the same base - produce state buffers that are the same size and unrelated in meaning, and a
+    foreign state blob passes the size checks in llama_state_seq_set_data_ext and then decodes as garbage with
+    no error. So the key carries the file's size and modification time, and it errs in the only direction that
+    is free: a model that was re-copied rather than changed loses its cache and prefills again.
 
     Three servers, one directory: the second must not read what the first wrote, and the third - with the
     original stamp put back - must. That third run is what makes the second's refusal a fingerprint and not a
@@ -744,18 +704,16 @@ def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path):
 
 
 def test_a_truncated_record_is_a_miss_and_not_a_wrong_answer(tmp_path):
-    """[cache-index] A record whose bytes run out is a miss: the conversation prefills and answers as itself.
+    """A record whose bytes run out is a miss: the conversation prefills and answers as itself.
 
     The header is read at scan and the payload only at restore, so a file that lost its tail is indexed as
     though it were whole and the failure surfaces in the middle of a read - the worst place for it, with the
-    seat already committed. What must not happen is a short state being installed: a state of the right shape and
-    the wrong length decodes as garbage with no error, which is the same failure a foreign model's blob is (see
-    the fingerprint test above).
+    seat already committed. What must not happen is a short state being installed: a state of the right shape
+    and the wrong length decodes as garbage with no error, which is the same failure a foreign model's blob is.
 
-    Salvaging the record's valid prefix - the phase's other claim - is not available to this form: the payload of
-    a whole-state record is one opaque blob, and only a grouped record's parts verify by hash. So the property
-    asserted here is the one the format can actually offer, and it is the one nothing covered before: refuse,
-    prefill, answer.
+    Salvaging a valid prefix is not available to this form: the payload of a whole-state record is one opaque
+    blob, and only a grouped record's parts verify by hash, so the property asserted here is refuse, prefill,
+    answer.
     """
     cache_dir, n_prompt, ids = leave_a_conversation_on_disk(tmp_path)
     only_the_tip_entry(cache_dir)

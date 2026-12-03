@@ -4,16 +4,10 @@ import tempfile
 import pytest
 from utils import *
 
-# Context checkpoints are placed at user-message boundaries, with --checkpoint-min-step as a
-# floor between them. A prompt whose boundaries all sit near its end - or that has none, as
-# with a raw /completion - therefore gets checkpoints only in its last n_ubatch tokens, and a
-# later rollback to anywhere earlier finds nothing usable and reprocesses the whole prefix
-# (measured in production: 33k prompt, rollback to 18k, 18k tokens thrown away, GLM-TODO T3.5c).
-#
-# This test asserts the fallback: with no user boundary for checkpoint_min_step tokens, a
-# checkpoint is created on that schedule anyway. It reads placements from the server log
-# because the checkpoint list is not exposed over HTTP. Checkpoints exist only for models
-# whose sequence cannot be partially removed, so a recurrent model is used.
+# Checkpoints sit at user-message boundaries with --checkpoint-min-step as a floor, so a prompt whose
+# boundaries all fall near its end - or that has none, as with a raw /completion - gets them only in its last
+# n_ubatch tokens, and a rollback earlier than that reprocesses the whole prefix. This test pins the fallback:
+# no user boundary for checkpoint_min_step tokens means one is taken on that schedule anyway. From the log.
 
 server: ServerProcess
 
@@ -88,9 +82,8 @@ def test_checkpoints_follow_min_step_without_user_boundaries():
         f"first checkpoint only at {min(placements)} of {prompt_n}; nothing below covers an early rollback"
 
 
-CACHE_RAM_MIB = 56   # calibrated: our 4-turn entry is ~37 MiB and the newcomer ~29, so saving the newcomer
-                     # puts the tier over its limit and our entry goes to the disk tier (it no longer sheds its
-                     # middle checkpoints - the ladder's checkpoint rungs are retired)
+CACHE_RAM_MIB = 56   # calibrated: big enough for this 4-turn entry alone, small enough that saving the newcomer
+                     # puts the tier over its limit and our entry goes to the disk tier
 RESTORED = re.compile(r"restored context checkpoint \(pos_min = -?\d+, pos_max = -?\d+, n_tokens = (\d+)")
 DELIMS   = [{"role": "user", "delimiter": "USER:"}, {"role": "assistant", "delimiter": "ASSISTANT:"}]
 
@@ -105,18 +98,13 @@ def _turn(prompt: str, n_predict: int):
 
 
 def test_turn_start_checkpoints_survive_pressure():
-    """A client whose request failed recorded nothing and re-sends the conversation
-    without its last exchange, so its prompt diverges at the start of the PREVIOUS
-    reply. The checkpoint created at the start of that user message belonged to an
-    earlier task, and the ladder used to be free to drop it (measured on the
-    production server: divergence at 103,866, nearest checkpoint at 101,544, 12.3k
-    tokens re-prefilled).
+    """A client whose request failed recorded nothing and re-sends the conversation without its last exchange,
+    so its prompt diverges at the start of the PREVIOUS reply - and the checkpoint created at the start of that
+    user message sits below the tip, where only a checkpoint state can serve it.
 
-    It cannot any more - not because the turn-start ones are exempted, but because the ladder's checkpoint
-    rungs are retired: pressure spills the entry whole and the spill file carries the checkpoint states with it
-    (phase 3a). So this is now the same question asked across a spill: after our conversation has left RAM and
-    come back, does the retry still land inside its own turn, and does it cost that turn's user message rather
-    than the conversation?"""
+    Asked across a spill: pressure takes the entry out of RAM whole and the spill file carries the checkpoint
+    states with it, so after the conversation comes back the retry still has to land inside its own turn and
+    cost that turn's user message rather than the conversation."""
     global server
     server.n_ctx = 2048
     server.checkpoint_min_step = 16   # frequent schedule checkpoints, so a rollback anywhere has a state to land on
@@ -163,26 +151,18 @@ def test_turn_start_checkpoints_survive_pressure():
 
     restored = [int(m) for m in RESTORED.findall(text)]
     assert restored, f"the retry did not restore any checkpoint: {timings}"
-    # An identical retry lands on the deepest checkpoint the entry carries, which is not necessarily the turn
-    # start: the tail checkpoints of turn 3's own prompt (prompt end minus 4, and minus 30 with
-    # --checkpoint-grid on) are deeper, and for a request that shares the whole of turn 3 a deeper one is the
-    # better answer. What this test guards is that the resume stays *inside* turn 3 - that the round trip
-    # through the disk tier did not lose the checkpoints this turn's own request needs - and that the cost of
-    # the retry is bounded by that turn's user message rather than by the conversation.
+    # An identical retry lands on the deepest checkpoint the entry carries, which need not be the turn start: the
+    # tail checkpoints of turn 3's own prompt are deeper, and for a request sharing the whole of turn 3 a deeper
+    # one is the better answer. What is guarded here is that the resume stays *inside* turn 3.
     assert turn3_start <= restored[0] <= len(n_t3), (
         f"the retry restored from {restored[0]}, outside turn 3 ({turn3_start}..{len(n_t3)}): it resumed "
         f"above where its own prompt ends, or below the previous exchange")
     assert timings["prompt_n"] <= turn3_user_len + N_BATCH + 8, (
         f"the retry re-prefilled {timings['prompt_n']} tokens; turn 3's user message is {turn3_user_len}")
 
-    # An *edit* of turn 3 - the same history with that user message reworded a few tokens in - is still a gap,
-    # and it is not the ranking's. Measured again here after the ladder's checkpoint rungs went away and after
-    # matches started being ranked by the depth they can serve from (3b-2): the edit finds nothing and
-    # re-prefills all 360 tokens. There is no entry left holding this conversation by then - the retry above
-    # took the cached entry into the slot - so the thing that would have to answer is the slot's own state and
-    # its checkpoints, and it does not: the slot's prompt is the request it just served, and a request that
-    # diverges a few tokens into that prompt is not offered the states the slot arrived with. Pinning that
-    # needs the in-slot regeneration path, not the cache ranking.
+    # An *edit* of turn 3 finds nothing and re-prefills the conversation, and not because of the ranking: the
+    # retry above took the cached entry into the slot, so what would have to answer is the slot's own state, and
+    # a request diverging a few tokens into the slot's prompt is not offered the states the slot arrived with.
     t3_edit = t3.replace("And then?", "And then!!", 1)
     _, timings_edit = _turn(t3_edit, 8)
     edit_text = log.drain()
