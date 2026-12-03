@@ -263,10 +263,12 @@ struct server_prompt_cache {
 
     // write an entry to disk. with release_ram (the default) the entry's bulk leaves RAM once the file lands - the
     // eviction; without, it is a mirror that leaves the entry resident. Either way the entry keeps its copy while
-    // the write runs, so a load of an entry mid-spill is served from RAM and not from the file it is waiting for
-    bool spill(server_prompt_cache_state & state, bool release_ram = true);
+    // the write runs, so a load of an entry mid-spill is served from RAM and not from the file it is waiting for.
+    // Returns the bytes handed to the writer (an entry already on disk answers with its file's size), 0 = nothing
+    // was staged
+    size_t spill(server_prompt_cache_state & state, bool release_ram = true);
 
-    bool mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false); }
+    size_t mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false); }
 
     // write-through during prefill. `wt_tokens` is the minimum distance past the seat's written point that makes
     // a chunk worth a write (0 = off); `wt_permit_bytes` caps the host bytes the writer may hold at once, charged
