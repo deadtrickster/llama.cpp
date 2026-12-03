@@ -1820,12 +1820,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-wt-tokens"}, "N",
         string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
             "past the last written point, so the KV reaches disk during the request instead of at eviction. "
-            "0 = off, and off is the default (default: %d): each snapshot is the whole state, so a prefill "
-            "of N tokens writes (N/wt + 1)/2 times the final state - ~12.7x at wt=4096 over 100k tokens. "
-            "Requires --slot-save-path", params.cache_wt_tokens),
+            "-1 = auto (default: %d): the boundary is set from what one snapshot costs this model - the rows it "
+            "writes against the state a span does not carry - so the repeated part of a write stays the smaller "
+            "half. Measured on the qwen4exp dummy: 1.0x the state at the auto boundary, 3.9x at one snapshot per "
+            "row group. A boundary shorter than a row group takes effect at the group - a snapshot names whole "
+            "groups only - and auto aligns its boundary the same way. Auto needs row groups (see "
+            "--cache-group-tokens) and writes nothing without them, because "
+            "a whole-state snapshot is (N/wt + 1)/2 times the final state - ~12.7x at wt=4096 over 100k tokens. "
+            "0 = off. Requires --slot-save-path", params.cache_wt_tokens),
         [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("cache-wt-tokens must be non-negative");
+            if (value < -1) {
+                throw std::invalid_argument("cache-wt-tokens must be -1 (auto), 0 (off) or a positive distance");
             }
             params.cache_wt_tokens = value;
         }
@@ -1836,7 +1841,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "each, in append-only packs, instead of one whole-state file per snapshot: a snapshot writes only "
             "the groups past the seat's written point, so conversations that share a prefix share their bytes "
             "on disk and the write amplification of the whole-state snapshot (phase 1 measured 4.1x) goes away. "
-            "0 = off, and off is the default (default: %d). Requires --slot-save-path and --cache-wt-tokens",
+            "0 = off, which puts every snapshot back into one whole-state file (default: %d). A row group is the "
+            "smallest unit a write-through snapshot can name, so it is also the shortest boundary "
+            "--cache-wt-tokens can ask for. Requires --slot-save-path",
             params.cache_group_tokens),
         [](common_params & params, int value) {
             if (value < 0) {

@@ -286,6 +286,22 @@ struct server_prompt_cache {
     size_t  wt_permit_bytes = 0;
     size_t  wt_staged_bytes = 0;
 
+    // [cache-wt] `--cache-wt-tokens -1`: the boundary is a measurement and not a constant. A snapshot's rows are
+    // written once - the seat's cursor is the group list, so a window is never copied twice - and its non-row
+    // state (the part a span does not carry, plus the draft state and the checkpoint states the record travels
+    // with) is rewritten at every boundary. That second term is the whole of the amplification, so the boundary
+    // worth taking is the one where the rows written in a span are WT_AUTO_RATIO times the record's own bytes:
+    // an amplification of 1 + 1/RATIO, computed from this model's sizes. Measured on the qwen4exp dummy, one
+    // snapshot per 32-token group costs 3.9x the state and one per 128 tokens costs 1.0x - a constant that is
+    // right for one shape is wrong for the other, and a recurrent model with a 112 MiB state and 24 KiB/token
+    // rows is a third shape again. Auto is on only where row groups are: a whole-state snapshot cannot be
+    // priced this way, and the expensive form is exactly what the flag is meant to avoid
+    bool wt_auto = false;
+
+    // the cadence until the first grouped snapshot prices it, and the ratio the price is set at
+    static constexpr int32_t WT_AUTO_START = 4096;
+    static constexpr int32_t WT_AUTO_RATIO = 2;
+
     // [cache-pack] the row-group window, in tokens. With it set, a write-through snapshot writes the groups of
     // positions past the ones this conversation already has on disk - into append-only packs beside the spill
     // files - and its record names those groups instead of carrying a copy of the whole state. 0 = off, which
