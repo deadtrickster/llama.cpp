@@ -610,9 +610,15 @@ def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversa
         f"the resume and the prefill do not account for the request: {timings}"
     assert timings["predicted_n"] >= 1, f"the request produced nothing: {timings}"
 
-    # the entry that could not serve the turn is skipped, not dropped: a later turn past its tip wants it
-    assert spill_files(tier) == files, \
+    # the entry that could not serve the turn is skipped, not dropped: a later turn past its tip wants it. The
+    # turn wrote snapshots of its own into the tier, so what this asks is that none of the entries it found went
+    # away, not that the directory is the one it copied in
+    after = set(spill_files(tier))
+    assert entries[shorter] in after, \
         f"the entry that lost the ranking is gone from the tier: {sorted(os.listdir(tier))}"
+    lost = {p for p in files if p not in after} - {entries[shorter]}
+    assert not lost, \
+        f"entries the turn did not have to touch went from the tier: {sorted(os.path.basename(p) for p in lost)}"
 
     # the depth has to be the right depth, not merely a deeper one: a state restored from the wrong position
     # answers 200 with plausible text. compare against the same turn on a server that cached nothing
