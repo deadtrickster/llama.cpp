@@ -61,8 +61,10 @@ _PORTS_TAKEN: set[int] = set()
 
 
 def _port_block() -> range:
-    base = int(os.environ.get("LLAMA_SERVER_TEST_PORT_BASE", "8080"))
-    return range(base, base + 10)
+    # fifty ports, not ten: a session that shares this host with another one's servers cannot fit a suite into
+    # ten, and a block that collides with somebody else's listener makes every server start wait and retry
+    base = int(os.environ.get("LLAMA_SERVER_TEST_PORT_BASE", "8400"))
+    return range(base, base + 50)
 
 
 def _port_is_free(port: int) -> bool:
@@ -286,6 +288,26 @@ class ServerProcess:
                         raise
             return
         self._start_on_claimed_port(timeout_seconds)
+
+    def _owns_pid(self, pid: int, depth: int = 4) -> bool:
+        """whether `pid` is the child this call started, or descends from it: the listening socket belongs to the
+        server process, which is one level below a wrapper (strace, a shell) and must still count as ours"""
+        if self.process is None:
+            return False
+
+        try:
+            current = pid
+            for _ in range(depth):
+                if current == self.process.pid:
+                    return True
+                with open(f"/proc/{current}/stat") as f:
+                    current = int(f.read().rsplit(")", 1)[1].split()[1])
+                if current <= 1:
+                    break
+        except OSError:
+            pass
+
+        return False
 
     def _kill_child(self) -> None:
         if self.process is not None:
@@ -578,9 +600,10 @@ class ServerProcess:
                     "Authorization": f"Bearer {self.api_key}" if self.api_key else None
                 })
                 if response.status_code == 200:
-                    # and it is ours: the socket on this port must belong to the child this call started
+                    # and it is ours: the socket on this port must belong to the child this call started, or to a
+                    # grandchild of it - a server wrapped in a tracer or a shell is still the one we started
                     owner = listening_pid(self.server_port)
-                    if owner is not None and owner != self.process.pid:
+                    if owner is not None and not self._owns_pid(owner):
                         raise RuntimeError(f"port {self.server_port} is answered by pid {owner}, "
                                            f"not by this server (pid {self.process.pid})")
                     self.ready = True
