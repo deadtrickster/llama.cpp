@@ -4269,6 +4269,10 @@ bool llama_context::state_seq_span_supported() const {
     return memory != nullptr && memory->state_span_supported();
 }
 
+bool llama_context::state_seq_partial_has_rows() const {
+    return memory == nullptr || memory->state_partial_has_rows();
+}
+
 size_t llama_context::state_seq_get_size_span(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     llama_io_write_dummy io(0);
 
@@ -5568,6 +5572,10 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
 // [cache-span] see src/llama-ext.h
 bool llama_state_seq_span_supported(llama_context * ctx) {
     return ctx->state_seq_span_supported();
+}
+
+bool llama_state_seq_partial_has_rows(llama_context * ctx) {
+    return ctx->state_seq_partial_has_rows();
 }
 
 size_t llama_state_seq_get_size_span(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {

@@ -3034,6 +3034,12 @@ bool llama_kv_cache::state_span_supported() const {
     return other == nullptr;
 }
 
+// with no sliding window, PARTIAL_ONLY returns before it writes anything (see state_write_sinfo), so the partial
+// state and a span of rows are disjoint; with one, PARTIAL_ONLY is the window's own rows
+bool llama_kv_cache::state_partial_has_rows() const {
+    return swa_type != LLAMA_SWA_TYPE_NONE;
+}
+
 void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {

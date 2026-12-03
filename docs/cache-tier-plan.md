@@ -219,6 +219,69 @@ Items, in the order they can be landed and each one tested:
     after it has been quiet for 0.6 s.
 - **4d** - restore: assemble a record's groups into the seat, then the checkpoint state; the eviction and adopt paths take the same shape.
   Test: restart, and a conversation that diverges mid-history resumes at a group boundary.
+  - **As landed.** `install_groups()` puts a grouped entry into a sequence: it empties the sequence with
+    `llama_memory_seq_rm(mem, seq_id, -1, -1)` first (neither read does it, and a seat that still held its last
+    conversation would keep those rows under the new ones), installs the record's `PARTIAL_ONLY` payload, then the
+    groups in window order with `llama_state_seq_set_data_span`, then the record's tail block. The order is the
+    design: `state_read_sinfo` empties the destination, so the partial has to come first; `state_read_span_sinfo`
+    never empties, so spans land on top of it. Every group is read with `verify = true` - one that does not hash to
+    what the record says is not this conversation's rows - and a failure rolls the sequence back to empty and gives
+    up the restore rather than installing half. `load()` publishes `prompt_cache.loaded_groups` so the seat's cursor
+    becomes the record's own list, which is what 4c's invariant then checks.
+  - **Grouping is refused for a model whose `PARTIAL_ONLY` state carries rows.** New library probe
+    `llama_state_seq_partial_has_rows()` over `llama_memory_i::state_partial_has_rows()`: `llama_kv_cache` answers
+    true when `swa_type != LLAMA_SWA_TYPE_NONE` (its partial *is* the window's own rows), the recurrent memory
+    answers false (one slot per sequence, no token rows to overlap), iswa answers true if either half does, and the
+    interface default is true - the safe answer is the one that declines the optimisation. For a sliding-window
+    model the record's payload and the groups it names would overlap and installing both puts two cells at one
+    position, attention over a row twice; it is also the case where grouping buys nothing, because for such a model
+    the whole state *is* the window.
+  - **A conversation's tip is a grouped record (v6).** Without this the release wrote a v4 whole state, which
+    supersedes and deletes the shorter grouped records of the same conversation - so groups paid only while both
+    conversations were alive, and after a restart nothing used them. v6 is v5 plus one block after the checkpoint
+    states: the rows between the last whole window and the tip, read and installed as a span like any other. They
+    ride in the record because no group names them - the store refuses a window that is not its own, and two
+    conversations of different lengths would not share a short last window anyway. The version says the block is
+    there, rather than a flag or a remainder a reader has to infer, and a v5 record reads unchanged;
+    `l2_read_header` accepts 2..6. The seat's cursor invariant became `groups.size() == wt_n_tokens / window` (the
+    floor, not equality) because the cursor can now sit past the last boundary, and after a restore it is the length
+    of the state that came back.
+  - **A record's group list carries no model key, so the store owns it** (`cache_pack_store::own()`, applied at every
+    index lookup and insert): the journal indexes a group under the store's fingerprint, while an id read back from a
+    record header carries an empty one. Before that, a group written by one process was never found by the next
+    ("no group for /0+0").
+  - **Each header field is written as the type it is read back as.** `w.put((int64_t) g.key.pos_lo)` against
+    `r.get(g.key.pos_lo)` - `llama_pos` is 32 bits - desynced every entry after the first; see Failing before.
+  - **The refcounts and the budget.** A group list changes hands in one place, `set_entry_groups()` - called when a
+    grouped write lands in `poll_writes()` and by `index_disk()` - and is dropped in `erase()`. `mark_seeded()` runs
+    right after `index_disk()`, because until every record has said which groups it names, every group looks free and
+    a punch on that would delete a working server's conversations. `reclaim_packs()` is driven only by `trim_disk()`,
+    when the budget is over and nothing is left to drop, and a store that cannot punch returns 0 there so the loop
+    ends instead of spinning. `disk_size()` adds `packs->stats().bytes_payload`: a group two conversations share is
+    one copy on disk and is charged once.
+  - **`main_is_partial`** is set as soon as a grouped record's payload is read, and it blocks `spill()`, `mirror()`
+    and `can_degrade()`: the ladder's stale-mirror dance would write that partial out behind a v4 header that
+    promises the whole KV. `adopt_disk_copy()` still skips grouped records - an adopting seat would inherit a list it
+    did not compute - while the restore side reads them fine.
+  - **A grouped entry re-reads its own header on restore.** Records are named by their tokens, so a differently
+    encoded record of the same prompt lands on the same path; if the group list or the tail flag on disk no longer
+    matches the entry in RAM, the entry is a miss rather than a double install.
+  - **Test.** `test_grouped_server_restores_from_row_groups` and `test_damaged_pack_prefills_instead_of_answering_wrong`
+    in `tools/server/tests/unit/test_cache_groups.py` (now 4 cases, the qwen4exp dummy, CPU). Measured: after the
+    first run of two 169-token conversations sharing 134 tokens, the directory holds two **v6** records of 369,669
+    bytes each and one pack of 6 groups / 0.29052 MiB (A wrote 5 windows, B added 1). A second server process
+    indexes both, answers both byte-identically at temperature 0, logs
+    "restored 169 tokens as 5 row groups (0.242 MiB of rows) plus 0.169 MiB of non-row state" for each, and writes
+    "+ 0 of 5 row groups new" at its own releases - nothing new. Against the 0.931 MiB whole state per conversation
+    that phase 1 measured, the pair now leaves ~1.0 MiB on disk in total where the ungrouped path left 1.95 MiB.
+  - **Failing before.** Three, all of them the tests' doing. (1) The `pos_lo` width desync above: restoring a record
+    the same process had just written answered `no group for /0+0`. (2) With that fixed, the model_key gap: the same
+    line, from a second process whose index had been replayed under the store's fingerprint. (3) A failed grouped
+    install returned "nothing taken, the slot is untouched" when it had already emptied the sequence; the next request
+    landed on an empty sequence with a seat that believed it held a conversation and the server aborted in
+    `pre_decode` (`n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1`).
+    `test_damaged_pack_prefills_instead_of_answering_wrong` is that case - truncate the pack's payloads, ask for A and
+    then B - and before the fix the second request died with `RemoteDisconnected` instead of prefilling.
 - **4e** - flip `--cache-wt-tokens` to a measured default with the write amplification recorded per run (bytes written per conversation over
   the size of the state it describes), plus the phase's regression.
 

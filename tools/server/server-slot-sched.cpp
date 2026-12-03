@@ -128,6 +128,11 @@ static const uint32_t L2_SPILL_VERSION = 4; // v3 adds the deep_reuse flag to th
 // flag on v4: a reader that cannot fetch groups must not pretend it restored a conversation
 static const uint32_t L2_SPILL_VERSION_GROUPS = 5;
 
+// v6: a grouped record for a conversation's tip, carrying the rows between the last whole window and the tip in
+// the file itself. Same payload shape as v5 plus one block, so a v5 record reads unchanged and a reader that
+// stops at 5 refuses 6 the way it refuses an unknown version
+static const uint32_t L2_SPILL_VERSION_TAIL = 6;
+
 // append-only writer for the fixed-size header section, built in memory so its length is known first
 struct l2_header_writer {
     std::vector<char> buf;
@@ -199,6 +204,11 @@ struct server_prompt_cache::l2_write_job {
     std::vector<cache_group_id>                               groups;
     std::vector<std::pair<cache_group_id, std::vector<char>>> new_groups;
 
+    // [cache-pack] a v6 record's tail: the rows between the last whole window and the tip, which no group names.
+    // They follow the checkpoint states in the file, and only a record written for a conversation's tip has them
+    common_state_buf tail;
+    bool             has_tail = false;
+
     // the rows staged for the packs, and what the writer found it did not already hold. staged is charged to
     // the write-through permit and given back with the job; written is what reached the disk, which is what
     // the log line quotes - a shared prefix dedups to nothing, and that is the number worth seeing
@@ -221,6 +231,11 @@ struct l2_spill_index_entry {
     // [cache-pack] v5: the row groups the record's rows live in, in window order. Empty for a v2-v4 record,
     // whose bulk follows the header in the file itself
     std::vector<cache_group_id> groups;
+
+    // [cache-pack] v6: a grouped record for a conversation's tip carries the rows past the last whole window
+    // after the checkpoint states. The window is in the group list, the length is in the tokens, so a reader
+    // knows which positions the tail holds without being told - but only once it knows the block is there
+    bool has_tail = false;
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -286,8 +301,12 @@ static void l2_write_header(std::ostream & f, const server_prompt_cache_state & 
         w.put(n_groups);
 
         for (const auto & g : *groups) {
-            w.put((int64_t) g.key.pos_lo);
-            w.put((int32_t) g.key.n_window);
+            // each field is written as the type it is read back as. llama_pos is 32 bits: casting pos_lo to
+            // int64_t here wrote 8 bytes where the reader took 4, and every entry after it desynced - the first
+            // group read back with n_window 0 and the store answered "no group for /0+0" for a record whose rows
+            // it had just written
+            w.put(g.key.pos_lo);
+            w.put(g.key.n_window);
             w.put(g.hash_hi);
             w.put(g.hash_lo);
         }
@@ -361,10 +380,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_GROUPS) {
+    if (version < 2 || version > L2_SPILL_VERSION_TAIL) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_GROUPS);
+                path.c_str(), version, L2_SPILL_VERSION_TAIL);
         return false;
     }
 
@@ -461,6 +480,8 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
 
             out->groups.push_back(g);
         }
+
+        out->has_tail = version >= L2_SPILL_VERSION_TAIL;
     }
 
     return true;
@@ -592,7 +613,53 @@ size_t server_prompt_cache::disk_size() const {
             res += state.spill_bytes;
         }
     }
+
+    // [cache-pack] the packs count as what they hold, not as what the records that name them hold: a group two
+    // conversations share is one copy on disk and is charged once. Before a punch the payload is the file's own
+    // size; after one the two differ and the payload is the honest number, because the punched bytes are back
+    if (packs) {
+        res += packs->stats().bytes_payload;
+    }
+
     return res;
+}
+
+// [cache-pack] punch the groups no record names any more. returns the bytes the filesystem gave back, 0 when
+// there is no store, the store has not been seeded (every group looks free at startup, and punching on that
+// would delete a working server's conversations), or nothing was reclaimable
+size_t server_prompt_cache::reclaim_packs() {
+    if (!packs || !packs->seeded() || packs->bytes_reclaimable() == 0) {
+        return 0;
+    }
+
+    std::string err;
+    const size_t bytes = packs->reclaim(err);
+
+    if (!err.empty()) {
+        SRV_WRN(" - L2: reclaiming row groups: %s\n", err.c_str());
+    }
+    if (bytes > 0) {
+        SRV_INF(" - L2: punched %.3f MiB of row groups no record names (%s)\n",
+                bytes / (1024.0 * 1024.0), packs->summary().c_str());
+    }
+
+    return bytes;
+}
+
+// [cache-pack] make the entry's group list the one its record names, and the store's refcounts follow: the
+// groups the entry named before it are free to punch once no other record holds them, the ones it names now are
+// not. A record is what holds a group alive, so this is the only place the two change hands
+void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups) {
+    if (packs) {
+        for (const auto & g : state.groups) {
+            packs->unref(g);
+        }
+        for (const auto & g : groups) {
+            packs->ref(g);
+        }
+    }
+
+    state.groups = std::move(groups);
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
@@ -601,6 +668,17 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
                 (int) it->prompt.tokens.size(), it->spill_path.c_str());
         std::remove(it->spill_path.c_str());
     }
+
+    // [cache-pack] the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
+    // the disk budget's, in trim_disk() - but a group nobody names has to stop being counted as in use before
+    // that happens, or reclaim would never find anything
+    if (packs && !it->groups.empty()) {
+        for (const auto & g : it->groups) {
+            packs->unref(g);
+        }
+        it->groups.clear();
+    }
+
     return states.erase(it);
 }
 
@@ -798,6 +876,15 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         return false;
     }
 
+    if (state.main_is_partial) {
+        // [cache-pack] this entry's rows are in the packs and data.main is only the state a span cannot carry.
+        // Writing it out as a v4 record would put that partial behind a header that promises the whole KV, which
+        // is a wrong answer waiting for a restore. The file it already has is its complete representation
+        SRV_DBG(" - L2: entry of %d tokens keeps its rows in the packs, no whole-state write\n",
+                (int) state.prompt.n_tokens());
+        return false;
+    }
+
     if (state.writing) {
         return false; // a write is already in flight: the result arrives in poll_writes()
     }
@@ -988,14 +1075,22 @@ bool server_prompt_cache::open_packs(std::string & err) {
 // open, and the model's serializer can produce a position window at all. That last test is not ceremonial -
 // a model whose memory cannot answer one would otherwise fall back to writing the whole state under a v5
 // header that promises groups, which is a corrupt record rather than a slow one
+//
+// The third test is the one that decides which models get the feature at all: a sliding-window model's
+// PARTIAL_ONLY state *is* the window's own rows, so the record's payload and the groups it names would overlap,
+// and installing both puts two cells at one position - attention over a row twice. It is also the case where
+// grouping buys nothing: for such a model the whole state is the window, so there are no old rows to share.
+// Refusing it is both the safe answer and the honest one
 bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
-    return group_tokens > 0 && packs != nullptr && ctx_tgt != nullptr && llama_state_seq_span_supported(ctx_tgt);
+    return group_tokens > 0 && packs != nullptr && ctx_tgt != nullptr
+        && llama_state_seq_span_supported(ctx_tgt)
+        && !llama_state_seq_partial_has_rows(ctx_tgt);
 }
 
 size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, int n_tokens,
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-        std::vector<cache_group_id> & groups_out) {
+        std::vector<cache_group_id> & groups_out, bool tail) {
     groups_out.clear();
 
     if (!groups_enabled(ctx_tgt) || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
@@ -1010,7 +1105,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
-    const int n_snap = n_groups * group_tokens;
+    // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
+    // specific to be a window of their own, so they ride in the record. without them the tip would have to be
+    // saved as a whole state, which copies back every row the groups already hold
+    const int n_snap = tail ? n_tokens : n_groups * group_tokens;
 
     // continue from the groups this conversation already has on disk. a list longer than this snapshot means
     // the seat went backwards (an edit, a rollback into the history): the windows past the cut describe rows
@@ -1021,7 +1119,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         groups.resize(n_groups);
     }
 
-    if ((int) groups.size() == n_groups) {
+    if ((int) groups.size() == n_groups && !(tail && n_tokens > n_groups * group_tokens)) {
         // every whole window this snapshot could cover is already named. writing the list again would make a
         // new record naming the same groups for nothing, and the rows between the last boundary and the tip
         // are not a window yet
@@ -1057,7 +1155,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
     }
 
-    const size_t bytes_all = bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span;
+    // the rows past the last whole window, for a record that covers the conversation's tip. they are read like
+    // any other span and installed like one, but they live in this file because no group names them
+    const llama_pos p_tail0 = (llama_pos) n_groups * group_tokens;
+    const size_t    bytes_tail = (tail && n_tokens > n_groups * group_tokens)
+        ? llama_state_seq_get_size_span(ctx_tgt, seq_id, p_tail0, (llama_pos) n_tokens)
+        : 0;
+
+    const size_t bytes_all = bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail;
 
     if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes_all > wt_permit_bytes) {
         SRV_INF(" - L2: grouped write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
@@ -1127,7 +1232,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         server_prompt_cache_state hdr_state;
         hdr_state.prompt = prefix.clone();
 
-        job->header = l2_make_header(L2_SPILL_VERSION_GROUPS, hdr_state, packed, ckpt_bytes, &groups_out);
+        // a record with a tail is a v6: the block is behind the checkpoint states and a v5 reader would read
+        // past the end of what it knows to expect
+        const uint32_t version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
+
+        job->header = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out);
     }
 
     try {
@@ -1144,11 +1253,27 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
     }
 
+    if (bytes_tail > 0) {
+        job->tail.resize(bytes_tail);
+
+        const size_t got = llama_state_seq_get_data_span(ctx_tgt,
+                reinterpret_cast<uint8_t *>(job->tail.data()), bytes_tail, seq_id, p_tail0, (llama_pos) n_tokens);
+
+        if (got != bytes_tail) {
+            SRV_WRN(" - L2: the tail rows [%d, %d) read %zu of %zu bytes, skipping the snapshot\n",
+                    p_tail0, n_tokens, got, bytes_tail);
+            job->tail = common_state_buf();
+            groups_out.clear();
+            return 0;
+        }
+
+        job->has_tail = true;
+    }
+
     job->groups = groups_out;
 
     server_prompt_cache_state state;
     state.prompt      = std::move(prefix);
-    state.groups      = groups_out; // the cursor a later snapshot of this conversation continues from
     state.resident    = false;
     state.writing     = true;
     state.uid         = uid_next++;
@@ -1156,7 +1281,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     states.push_back(std::move(state));
 
     job->uid      = states.back().uid;
-    job->bytes    = bytes_part + bytes_drft; // the record itself; the rows it names go to the packs
+    job->bytes    = bytes_part + bytes_drft + bytes_tail; // the record itself; the rows it names go to the packs
     job->bytes_groups = bytes_span;          // staged against the permit, given back with the job
     job->n_tokens = n_snap;
     job->t_start  = ggml_time_us();
@@ -1183,9 +1308,11 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             continue; // a resident entry is the normal save's business, not this one's
         }
         if (!state.groups.empty()) {
-            // [cache-pack] a grouped record names rows in a pack rather than carrying them, and nothing can
-            // read it back yet - so an eviction over it writes the whole state as it always did. adopting the
-            // record would leave the conversation with a file it cannot restore
+            // [cache-pack] a grouped record names its rows in the pack store, and the seat adopting it would
+            // inherit a group list it did not compute: the record's windows belong to whoever wrote it, and a
+            // snapshot that continued from them could name another conversation's rows. Letting the eviction
+            // write the whole state, as it always did, is the honest cost of that. The restore side reads these
+            // records fine - it is the *seat's* cursor that must not be adopted from a file
             continue;
         }
         if (state.prompt.tokens.size() != prompt.tokens.size() ||
@@ -1286,6 +1413,11 @@ void server_prompt_cache::l2_worker() {
                 l2_write_vec(f, job->main);
                 l2_write_vec(f, job->drft);
                 l2_write_vec(f, job->ckpt); // [cache-grid] the carried checkpoint states, empty when none were picked
+                if (job->has_tail) {
+                    // [cache-pack] v6: the rows between the last whole window and the tip, after everything a v5
+                    // record carried. A reader that does not know the block is there stops one block short
+                    l2_write_vec(f, job->tail);
+                }
                 f.flush();
                 if (!f.good()) {
                     job->status = -1;
@@ -1379,6 +1511,7 @@ void server_prompt_cache::poll_writes() {
         }
         state.spill_path  = job->path;
         state.spill_bytes = job->bytes + job->ckpt.size(); // [cache-grid] the file's whole payload
+        state.spilled_tail = job->has_tail;                // [cache-pack] v6: one more block behind the checkpoints
         if (job->through) {
             // the entry never held these bytes: the file is its only copy, so it is a disk-only index entry
             state.resident = false;
@@ -1389,6 +1522,7 @@ void server_prompt_cache::poll_writes() {
             // a mirror: the entry stays resident, its buffers come back
             state.data.main = std::move(job->main);
             state.data.drft = std::move(job->drft);
+            state.data.tail = std::move(job->tail);
         }
         const double t_ms = (ggml_time_us() - job->t_start) / 1000.0;
         const size_t written = job->bytes + job->ckpt.size();
@@ -1401,6 +1535,10 @@ void server_prompt_cache::poll_writes() {
         // groups the store had never seen, and how many bytes they are. a run where this reads "+ 0 groups"
         // every time is the shared-prefix case doing its job
         if (!job->groups.empty()) {
+            // the entry now names these groups, and the store counts them as held: a group is alive for as long
+            // as a record names it, and this is where a record starts naming one
+            set_entry_groups(state, job->groups);
+
             SRV_INF(" - L2:   + %zu of %zu row groups new, %.3f MiB written (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
                     packs ? packs->summary().c_str() : "no store");
@@ -1487,12 +1625,13 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return true; // already in RAM, resident or mirrored
     }
 
-    if (!state.groups.empty()) {
-        // [cache-pack] the rows this record names live in the packs, and this build cannot fetch them: reading
-        // the payload behind the header would install the non-row state as if it were the whole conversation,
-        // which is a wrong answer rather than a missing one. so it is a miss - the caller prefills, exactly as
-        // if the record were not there
-        SRV_INF(" - L2: %d tokens are recorded as row groups, which this build cannot read back yet - treating it as a miss\n",
+    if (!state.groups.empty() && !packs) {
+        // [cache-pack] the rows this record names live in the packs. reading the payload behind the header would
+        // install the state a span cannot carry as if it were the whole conversation, which is a wrong answer
+        // rather than a missing one - so with no store open (the flag off, or a pack directory that would not
+        // open, or a server pointed at another model's cache) it is a miss and the caller prefills, exactly as if
+        // the record were not there
+        SRV_INF(" - L2: %d tokens are recorded as row groups and the pack store is not open - treating it as a miss\n",
                 (int) state.prompt.n_tokens());
         return false;
     }
@@ -1505,9 +1644,30 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
-    // the identifying header is already in RAM - skip straight to the bulk
-    if (!l2_read_header(f, state.spill_path, has_mtmd, nullptr)) {
+    // the identifying header is already in RAM - skip straight to the bulk, except for a grouped entry, which
+    // re-reads it: the file is named by its tokens, so a record of the same prompt written another way lands on
+    // the same path, and installing groups behind a payload that turned out to be a whole state would put two
+    // cells at every position
+    l2_spill_index_entry hdr_entry;
+
+    if (!l2_read_header(f, state.spill_path, has_mtmd, state.groups.empty() ? nullptr : &hdr_entry)) {
         return false;
+    }
+
+    if (!state.groups.empty()) {
+        if (!(hdr_entry.groups == state.groups) || hdr_entry.has_tail != state.spilled_tail) {
+            SRV_WRN(" - L2: %s no longer holds the %zu row groups this entry names - treating it as a miss\n",
+                    state.spill_path.c_str(), state.groups.size());
+            return false;
+        }
+    }
+
+    // [cache-pack] for a grouped record, what follows the header is the state a span cannot carry and not the KV.
+    // Marked before anything else can look at the entry: from here on a write of this entry as a v4 whole state
+    // would put a partial behind a header that promises the conversation, and the ladder drops and rewrites a
+    // stale mirror without asking
+    if (!state.groups.empty()) {
+        state.main_is_partial = true;
     }
 
     // [cache-restore] the units the payload comes back in, and how each one is run: with the task queue
@@ -1604,6 +1764,15 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         }
     }
 
+    // [cache-pack] v6: the rows between the last whole window and the tip. They come back as a span and are
+    // installed by install_groups() after the groups, which is the only order that puts one cell per position
+    if (state.spilled_tail) {
+        if (!l2_read_vec_units(f, state.data.tail, unit_bytes, run)) {
+            SRV_WRN(" - L2: truncated tail rows in %s\n", state.spill_path.c_str());
+            return false;
+        }
+    }
+
     f.close();
 
     if (ckpt_restored > 0) {
@@ -1623,6 +1792,109 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     // snapshot on disk - the periodic mirror writes cache entries, never live slots. kept, the file is what
     // a crash falls back to; the budget reaps it when it is superseded (release_superseded) or old
     state.resident = true;
+
+    return true;
+}
+
+// [cache-pack] put a grouped entry's state into a sequence: the record's partial first, then its groups.
+//
+// The order is the whole design. llama_kv_cache::state_read_sinfo() empties the destination sequence before it
+// fills it, so a PARTIAL_ONLY read that carried rows would erase the groups installed before it; the span read,
+// by contrast, never empties anything - that is the difference 4a wrote it for. A model whose partial state does
+// carry rows is refused grouping in the first place (groups_enabled() asks the library), so what arrives here is
+// the state a span cannot hold - the recurrent half of a hybrid, a few bytes of framing for a pure attention
+// model - and the rows land on top of it.
+//
+// The sequence is emptied here, not by either read: a whole-state restore gets that from state_read(), a grouped
+// one has to ask for it, or a seat that still held its last conversation would keep those rows under the new ones.
+bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_seq_id seq_id) {
+    if (!packs || ctx == nullptr || seq_id < 0) {
+        return false;
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    llama_memory_t mem = llama_get_memory(ctx);
+
+    llama_memory_seq_rm(mem, seq_id, -1, -1);
+
+    const auto rollback = [&](const std::string & why) {
+        // nothing half-installed is left behind: a sequence that comes back from a record is either that
+        // conversation or empty, and the caller prefills on false
+        llama_memory_seq_rm(mem, seq_id, -1, -1);
+        SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
+                (int) state.prompt.n_tokens(), state.groups.size(), why.c_str());
+    };
+
+    // the state a span does not carry. for a pure attention model this is a handful of framing bytes and the
+    // read is a no-op inside the cache; for a hybrid it is the recurrent state, which has no position to be a
+    // group of
+    if (!state.data.main.empty()) {
+        const size_t size = state.data.main.size();
+        const size_t n    = llama_state_seq_set_data_ext(ctx,
+                reinterpret_cast<const uint8_t *>(state.data.main.data()), size, seq_id,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (n != size) {
+            rollback("the non-row state did not install");
+            return false;
+        }
+    }
+
+    size_t n_fetched = 0;
+    size_t bytes     = 0;
+    size_t n_skipped = 0;
+
+    for (const auto & g : state.groups) {
+        if (g.hash_hi == 0 && g.hash_lo == 0) {
+            // a window this conversation held no rows in - the list says "nothing here", and there is nothing
+            // to fetch. it is not a gap: the positions are covered, they are just empty
+            n_skipped++;
+            continue;
+        }
+
+        std::vector<uint8_t> buf;
+        std::string          err;
+
+        // verify: a group that does not hash to what the record says is not this conversation's rows, and
+        // installing it would answer with somebody else's KV. measured at 245 us per 6 MiB (26 GB/s), against
+        // a disk read of the same bytes, so the check is not what a restore costs
+        if (!packs->read(g, buf, /*verify*/ true, err)) {
+            rollback(err.c_str());
+            return false;
+        }
+
+        if (llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id) != buf.size()) {
+            rollback("a group of rows did not install");
+            return false;
+        }
+
+        n_fetched++;
+        bytes += buf.size();
+    }
+
+    // [cache-pack] the rows past the last whole window, which no group names and this record carries. A span
+    // like any other, and installed after the groups for the same reason: it covers the positions after theirs
+    if (!state.data.tail.empty()) {
+        const size_t size = state.data.tail.size();
+
+        if (llama_state_seq_set_data_span(ctx, reinterpret_cast<const uint8_t *>(state.data.tail.data()),
+                                          size, seq_id) != size) {
+            rollback("the tail rows did not install");
+            return false;
+        }
+    }
+
+    // the entry's data.main is the partial, and was marked so when unspill() read it: nothing may write it out
+    // as a whole state again
+    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+    SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state in %.0f ms\n",
+            (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
+            state.data.main.size() / (1024.0 * 1024.0), t_ms);
+
+    if (n_skipped > 0) {
+        SRV_INF(" - L2:   %zu of those windows held no rows of this conversation\n", n_skipped);
+    }
 
     return true;
 }
@@ -1737,6 +2009,13 @@ void server_prompt_cache::trim_disk() {
         auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled() && !st.resident; });
 
         if (it == states.end()) {
+            // [cache-pack] with row groups there is a second kind of space to give back, and dropping entries
+            // only frees it: the groups they named stay in the packs until someone punches them. punch once and
+            // look again; a store that cannot punch (Windows, or a filesystem without hole punching) returns 0
+            // here and the loop ends, so this cannot spin
+            if (reclaim_packs() > 0) {
+                continue;
+            }
             break;
         }
 
@@ -1889,10 +2168,12 @@ void server_prompt_cache::index_disk() {
         }
         f.close();
 
-        if (grouped_record(*c.idx)) {
-            // [cache-pack] a record whose rows live in the packs. writing those is landed; reading them back is
-            // the next item, so the conversation it describes is a miss and the file is not indexed. it is not
-            // this build's to delete either - the next one reads it, and the rows it names are in the packs
+        if (grouped_record(*c.idx) && !packs) {
+            // [cache-pack] the rows this record names live in a pack store this server did not open: the flag is
+            // off, the directory would not open, or these are another model's files. The conversation is a miss
+            // and the file is not indexed - and it is not this build's to delete either, since the rows it names
+            // are in the packs next to it. With the store open the record indexes as well as any other and
+            // install_groups() fetches its rows when something asks for the conversation
             c.n_tokens = -1;
             n_grouped++;
             continue;
@@ -1918,8 +2199,8 @@ void server_prompt_cache::index_disk() {
     }
 
     if (n_grouped > 0) {
-        SRV_INF(" - L2: %zu record(s) on disk name row groups; their rows are in the packs and restoring them "
-                "is not implemented yet, so those conversations prefill\n", n_grouped);
+        SRV_INF(" - L2: %zu record(s) on disk name row groups and the pack store is not open; those conversations "
+                "prefill and their files are left alone\n", n_grouped);
     }
 
     // live snapshots newest first, so a budget smaller than what is on disk keeps the most recently used
@@ -1983,10 +2264,18 @@ void server_prompt_cache::index_disk() {
         }
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
+        state.spilled_tail      = c.idx->has_tail;
         state.resident          = false; // on disk, not in RAM
 
         // keep the relative order of the files, and every restored entry older than this run's
         state.t_last_used = t_now - (int64_t) (found.size() - i);
+
+        // [cache-pack] a record holds its groups: while this entry is indexed, the rows it names are not free to
+        // punch. index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the
+        // store that every record has now said which groups it names
+        if (!c.idx->groups.empty()) {
+            set_entry_groups(state, c.idx->groups);
+        }
 
         n_bytes          += c.bytes;
         n_tokens_indexed += state.prompt.n_tokens();
@@ -2360,7 +2649,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         const int64_t t_start = ggml_time_us();
 
-        {
+        if (!it_best->groups.empty()) {
+            // [cache-pack] the rows are in the packs and the payload is what a span cannot carry. A group that is
+            // gone, or that does not hash to what the record says, gives up the restore: the prompt is processed
+            // in full and never half-restored
+            if (!install_groups(*it_best, ctx_tgt, id_slot)) {
+                // false, not true: the sequence was emptied before the first group was fetched, so the seat is
+                // not "untouched" any more and its prompt has to go with the state - which is what a false return
+                // makes the caller do. Returning true here left the seat holding a prompt whose rows were gone and
+                // pre_decode aborted on it (measured: n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1)
+                return false;
+            }
+        } else {
             const auto & data = it_best->data.main;
 
             const size_t size = data.size();
@@ -2371,6 +2671,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 return false;
             }
         }
+
+        // [cache-pack] the seat's group cursor continues where this record's list ends, and the token cursor is
+        // set to match it: the two describe one written point, and a snapshot that names windows the loaded state
+        // does not have would write rows it does not own. Whole windows only, so the cursor is the list's length
+        // in tokens and not the entry's
+        loaded_groups = it_best->groups;
 
         {
             const auto & data = it_best->data.drft;

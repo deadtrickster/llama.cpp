@@ -77,6 +77,12 @@ std::string cache_pack_store::pack_path(const std::string & dir, const std::stri
     return dir + "/" + ss.str();
 }
 
+cache_group_id cache_pack_store::own(const cache_group_id & id) const {
+    cache_group_id out = id;
+    out.key.model_key  = model_key_;
+    return out;
+}
+
 bool cache_pack_store::parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq) {
     const std::string prefix = "pkp-" + model_key + "-";
     const std::string suffix = ".pack";
@@ -353,7 +359,11 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 
     std::lock_guard<std::mutex> lock(mtx_);
 
-    if (index_.count(id)) {
+    // the caller's model_key is not part of the identity it can see: a record's group list carries the window and
+    // the hash, and the model is this store's
+    const cache_group_id key = own(id);
+
+    if (index_.count(key)) {
         // the same window with the same bytes. this is the case the store exists for, and the reason the hash is
         // over the whole span blob: the span stream carries no sequence id, so a shared prefix hashes the same
         // whoever held it (see llama_memory_i::state_write_span)
@@ -448,12 +458,12 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 
     entry e;
 
-    e.id     = id;
+    e.id     = key;
     e.pack   = current_;
     e.offset = offset;
     e.size   = n;
 
-    index_.emplace(id, e);
+    index_.emplace(key, e);
 
     p.cursor = padded;
 
@@ -465,16 +475,16 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 bool cache_pack_store::exists(const cache_group_id & id) const {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    return index_.count(id) != 0;
+    return index_.count(own(id)) != 0;
 }
 
 bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & out, bool verify, std::string & err) {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    const auto it = index_.find(id);
+    const auto it = index_.find(own(id));
 
     if (it == index_.end()) {
-        err = "no group for " + id.key.to_string();
+        err = "no group for " + own(id).key.to_string();
         return false;
     }
 
@@ -521,7 +531,7 @@ bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & ou
 bool cache_pack_store::ref(const cache_group_id & id) {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    const auto it = index_.find(id);
+    const auto it = index_.find(own(id));
 
     if (it == index_.end()) {
         return false;
@@ -535,7 +545,7 @@ bool cache_pack_store::ref(const cache_group_id & id) {
 bool cache_pack_store::unref(const cache_group_id & id) {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    const auto it = index_.find(id);
+    const auto it = index_.find(own(id));
 
     if (it == index_.end()) {
         return false;

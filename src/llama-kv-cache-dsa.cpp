@@ -195,6 +195,12 @@ bool llama_kv_cache_dsa::state_span_supported() const {
     return kv_mla->state_span_supported() && kv_lid->state_span_supported();
 }
 
+// the partial of the pair carries rows if either part's does: one is unwindowed and answers false, a windowed
+// part is exactly the window's rows and answers true
+bool llama_kv_cache_dsa::state_partial_has_rows() const {
+    return kv_mla->state_partial_has_rows() || kv_lid->state_partial_has_rows();
+}
+
 void llama_kv_cache_dsa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     kv_mla->state_write_span(io, seq_id, p0, p1);
     kv_lid->state_write_span(io, seq_id, p0, p1);
