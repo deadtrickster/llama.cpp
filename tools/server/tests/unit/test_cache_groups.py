@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import struct
 import time
 
 import pytest
@@ -20,9 +21,11 @@ from utils import *
 # 18 MB), CPU only, so the recurrent half of the state is part of the picture too - a group carries rows, and
 # what a span does not carry travels in the record.
 #
-# Restoring a grouped record is 4d: a record that names groups is refused by the read paths and the
-# conversation is saved the old way as well, so these tests assert what 4c promises (writes) and that nothing
-# that worked before stopped working (test_grouped_server_still_serves_and_restores).
+# Restoring a grouped record is 4d: the record's payload is the state a span cannot carry, its rows are fetched
+# from the packs by (position window, hash) and installed as spans, and a conversation's tip record carries the
+# rows past the last whole window itself (v6) so a release never writes a whole state over rows the packs hold.
+# test_grouped_server_restores_from_row_groups is the end-to-end claim: a second server process, pointed at the
+# same directory, answers both conversations from the groups with nothing new written.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -133,6 +136,19 @@ def settle_bytes(cache_dir: str, prefix: str, quiet_s: float = 0.6, timeout_s: f
     return prev
 
 
+def record_versions(cache_dir: str) -> dict:
+    """the format version of every record in the cache directory: magic, version, then the header. A v4 record is
+    a whole state, a v5 names its rows in the packs, a v6 names them and carries the rows past the last whole
+    window. The file says which it is, which is a better answer than a log line about it"""
+    out = {}
+    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
+        with open(path, "rb") as f:
+            head = f.read(8)
+        if len(head) == 8:
+            out[os.path.basename(path)] = struct.unpack("<II", head)[1]
+    return out
+
+
 def test_groups_land_in_a_pack_during_prefill(tmp_path):
     """A prefill with --cache-group-tokens set puts the rows in a pack file beside the spill files, and says
     so on the log. Without the flag no pack file exists at all - that is the before-state of this test, and
@@ -227,43 +243,125 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
         f"groups changed the answer: {body_a_on['content']!r} != {body_a_off['content']!r}"
 
 
-def test_grouped_server_still_serves_and_restores(tmp_path):
-    """4c writes groups and 4d reads them, so a grouped record is refused by the restore paths - and the
-    conversation is still saved the whole-state way when its seat is released. That has to hold: a server with
-    the flag on must restart and pick its conversations up, and must never answer from half a state.
+def test_grouped_server_restores_from_row_groups(tmp_path):
+    """4d: a second server process, pointed at the same cache directory, answers both conversations from the row
+    groups - and writes nothing new doing it.
 
-    The line that says a record was refused by name appears only if something tried to restore one; a record
-    the indexer skipped is logged at startup instead. Either way the outcome under test is the response."""
+    This is the claim the phase exists for. A conversation's tip record names its groups and carries the rows past
+    the last whole window, so a release does not fall back to a whole-state copy; the shorter records the same
+    conversation left behind are superseded and dropped, and their groups stay alive because the tip names them.
+    After a restart the only thing left to restore from is a grouped record, so if the groups or the tail are
+    wrong, the answer is wrong too - which is what the two bodies below check, at temperature 0.
+    """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
-    log = str(tmp_path / "server.log")
+    log1 = str(tmp_path / "server1.log")
 
-    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+    server = make_server(cache_dir, log1, group_tokens=GROUP_TOKENS)
     server.start()
-    first = complete(server, PROMPT_A)
+    first_a = complete(server, PROMPT_A)
+    first_b = complete(server, PROMPT_B)
     server.stop()
 
-    # same directory, new process: whatever the run left behind is what a successor has to work with
+    packs_after_run1 = settle_bytes(cache_dir, PACK_PREFIX)
+    assert packs_after_run1 > 0, "the first run wrote no pack at all"
+
+    # what a release leaves behind is the claim: the conversation's tip record names its groups (v5, or v6 when
+    # the tip is past the last whole window) and no whole-state copy of rows the packs already hold
+    versions1 = record_versions(cache_dir)
+    whole1 = {name: v for name, v in versions1.items() if v < 5}
+    assert not whole1, \
+        f"the first run's releases wrote whole-state records over grouped rows: {whole1}" \
+        f" (versions seen: {sorted(set(versions1.values()))})"
+
+    # same directory, new process: the records left behind are grouped, and so is everything that comes back
     log2 = str(tmp_path / "server2.log")
     server = make_server(cache_dir, log2, group_tokens=GROUP_TOKENS)
     server.start()
-    second = complete(server, PROMPT_A)
+    second_a = complete(server, PROMPT_A)
+    second_b = complete(server, PROMPT_B)
     text = read_log(log2)
     server.stop()
 
-    assert second["content"] == first["content"], \
-        f"after a restart the answer changed: {second['content']!r} != {first['content']!r}"
+    assert second_a["content"] == first_a["content"], \
+        f"A changed after a restart from its groups: {second_a['content']!r} != {first_a['content']!r}"
+    assert second_b["content"] == first_b["content"], \
+        f"B changed after a restart from its groups: {second_b['content']!r} != {first_b['content']!r}"
 
-    # the grouped records are visible on the log and are not trusted: either the indexer skipped them at
-    # startup, or a load refused one - both say so
-    said = log_lines(text, GROUPED_ON_DISK.pattern, GROUPED_MISS.pattern)
-    restored = log_lines(text, "L2: restored")
+    # the restores came from groups: the line names the group count and the bytes of rows it fetched
+    row_group_restores = [line for line in log_lines(text, "L2: restored") if "row group" in line]
 
-    assert said or restored, \
-        f"after a restart the log says nothing about the records on disk: {log_lines(text, 'L2:')[-8:]}"
+    assert len(row_group_restores) >= 2, \
+        f"neither conversation came back from row groups: {log_lines(text, 'L2:')[-12:]}"
 
-    if restored:
-        # a whole-state restore happened (the seat's save wrote one): then it has to be a real restore, with
-        # the second run reusing the prefix rather than recomputing it
-        assert second["timings"]["cache_n"] > 0, \
-            f"a state was restored but the request processed everything: {second['timings']}"
+    # and nothing on disk is a whole state any more: a release whose rows are in the packs writes a record that
+    # names them, so a v4 file here would mean the tip fell back to copying every row the packs already hold
+    versions = record_versions(cache_dir)
+    whole_state = {name: v for name, v in versions.items() if v < 5}
+    assert not whole_state, \
+        f"whole-state records were written where the rows are in the packs: {whole_state}" \
+        f" (versions seen: {sorted(set(versions.values()))})"
+
+    # the request really was served from the cached prefix and not recomputed
+    assert second_a["timings"]["cache_n"] > 0, f"A prefilled everything after a grouped restore: {second_a['timings']}"
+    assert second_b["timings"]["cache_n"] > 0, f"B prefilled everything after a grouped restore: {second_b['timings']}"
+
+    # nothing new to write: the records name groups this run already had, and the cursor says the conversations
+    # are on disk in full, so the second server's releases write no rows and no new groups
+    assert settle_bytes(cache_dir, PACK_PREFIX) == packs_after_run1, \
+        "the second run wrote rows the first one had not"
+    new_rows = [line for line in log_lines(text, "row groups new") if not re.search(r"\b0 of \d+ row groups new", line)]
+    assert not new_rows, f"the second run wrote row groups that were already in the packs: {new_rows}"
+
+
+def test_damaged_pack_prefills_instead_of_answering_wrong(tmp_path):
+    """A pack whose bytes are gone is a miss, not a wrong answer and not a crash.
+
+    The record's header still names the groups and the journal still indexes them, so the failure surfaces at the
+    read - after install_groups() has emptied the seat's sequence. That ordering is the whole test: a restore that
+    gives up must tell the caller the seat's prompt is no longer backed by anything, or the next request lands on
+    an empty sequence with a seat that believes it holds a conversation (measured as an abort in pre_decode:
+    n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1).
+
+    Two requests, in this order, because the seat has to be holding something for the lie to matter: the first
+    fails its restore and prefills, the second fails its restore against a seat that has a prompt.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log1 = str(tmp_path / "server1.log")
+
+    server = make_server(cache_dir, log1, group_tokens=GROUP_TOKENS)
+    server.start()
+    first_a = complete(server, PROMPT_A)
+    first_b = complete(server, PROMPT_B)
+    server.stop()
+
+    assert dir_bytes(cache_dir, PACK_PREFIX) > 0, "nothing to damage: the first run wrote no pack"
+
+    # damage the payloads, leaving the journals and the records alone: the groups are still "there" as far as the
+    # index knows, and the bytes are not
+    for path in glob.glob(os.path.join(cache_dir, PACK_PREFIX + "*.pack")):
+        with open(path, "r+b") as f:
+            f.truncate(os.path.getsize(path) // 2)
+
+    log2 = str(tmp_path / "server2.log")
+    server = make_server(cache_dir, log2, group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        second_a = complete(server, PROMPT_A)
+        second_b = complete(server, PROMPT_B)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    assert second_a["content"] == first_a["content"], \
+        f"a damaged pack changed A's answer: {second_a['content']!r} != {first_a['content']!r}"
+    assert second_b["content"] == first_b["content"], \
+        f"a damaged pack changed B's answer: {second_b['content']!r} != {first_b['content']!r}"
+
+    # and it was a real prefill, not a restore of rows that hashed to something else
+    assert second_a["timings"]["cache_n"] == 0, f"A claims it reused a pack it could not read: {second_a['timings']}"
+    assert second_b["timings"]["cache_n"] == 0, f"B claims it reused a pack it could not read: {second_b['timings']}"
+
+    failed = log_lines(text, "cannot restore", "the prompt will be processed in full")
+    assert failed, f"the damaged pack produced no refusal on the log: {log_lines(text, 'L2:')[-10:]}"
