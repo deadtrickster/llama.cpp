@@ -3039,7 +3039,25 @@ void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id
 
     io.write(&n_stream, sizeof(n_stream));
 
+    // the sections go out with this sequence's own stream first. A sequence's rows live in one stream
+    // (seq_to_stream, and with --kv-unified there is only one), and the reader installs whatever section it finds
+    // into the destination sequence's stream, not the one the blob names (state_read_span_sinfo). So the section
+    // index says which seat held the rows, and nothing else - and the disk tier hashes these bytes, so a
+    // conversation restored onto another seat rehashed every window of itself as new. Emitting the rows in the
+    // first section makes the bytes say what they hold.
+    std::vector<uint32_t> order;
+    order.reserve(n_stream);
+
+    const uint32_t strm_self = seq_to_stream[seq_id];
+    order.push_back(strm_self);
+
     for (uint32_t s = 0; s < n_stream; ++s) {
+        if (s != strm_self) {
+            order.push_back(s);
+        }
+    }
+
+    for (const uint32_t s : order) {
         const auto & cells = v_cells[s];
 
         // (position, cell) so the emit order can be the position order
@@ -3270,8 +3288,18 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
                 io.write(&ext, sizeof(ext));
             }
 
-            for (const auto & seq_id : seq_ids) {
-                io.write(&seq_id, sizeof(seq_id));
+            for (const auto & seq_id_cur : seq_ids) {
+                // a single sequence's blob is read back by state_read_meta's single-sequence branch, which reads
+                // this field and discards it: the rows join dest_seq_id, whatever id wrote them. So the seat's id
+                // here is not information, it is a stamp - and the disk tier hashes these bytes. The server hands
+                // seq ids out from a free list, so a conversation that comes back on another id re-hashed every
+                // one of its windows as new and the store kept a second copy of rows it already had (measured: 5
+                // groups of a restored prompt became 10). Write a fixed id instead, so the bytes say what the
+                // rows are and nothing about who was holding them. A whole-cache write (-1) is the one case
+                // where the ids are read back, so those go out as they are.
+                const llama_seq_id stored = seq_id == -1 ? seq_id_cur : 0;
+
+                io.write(&stored, sizeof(stored));
             }
         }
     }
