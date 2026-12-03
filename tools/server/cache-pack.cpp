@@ -589,6 +589,31 @@ bool cache_pack_store::unref(const cache_group_id & id) {
 
 namespace {
 
+// whether a range of a file holds no allocated blocks: SEEK_DATA/SEEK_HOLE, with a fallback for the platforms
+// that do not have them (where the answer is "not a hole", which punches again, harmlessly)
+static bool l2_range_is_hole(const std::string & path, uint64_t offset, uint64_t len) {
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+    const int fd = ::open(path.c_str(), O_RDONLY);
+
+    if (fd < 0) {
+        return false;
+    }
+
+    const off_t data = ::lseek(fd, (off_t) offset, SEEK_DATA);
+    const bool  hole = data < 0 || (uint64_t) data >= offset + len;
+
+    ::close(fd);
+
+    return hole;
+#else
+    (void) path;
+    (void) offset;
+    (void) len;
+
+    return false;
+#endif
+}
+
 // punch one range out of one file, keeping the file's apparent size so the neighbours' offsets stay valid.
 // where the platform has no punch, the range is left alone and the caller reports the space as unrecoverable
 // rather than rewriting a whole pack to get it back
@@ -719,6 +744,13 @@ size_t cache_pack_store::reclaim(std::string & err) {
             std::string perr;
 
             const uint64_t len = align_up(it->second.size);
+
+            if (l2_range_is_hole(packs_[i].path, it->second.offset, len)) {
+                // punched by an earlier process, whose journal record outlived the punch: counting it again would
+                // report space that was already given back, and the bytes are not ours to count twice
+                gone.push_back(id);
+                continue;
+            }
 
             if (!pack_punch(packs_[i].path, it->second.offset, len, perr)) {
                 // one range that would not punch does not stop the others; the space shows up as unrecoverable

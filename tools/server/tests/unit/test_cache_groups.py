@@ -1490,6 +1490,49 @@ def test_a_hybrid_restore_prices_its_non_row_state(tmp_path):
     assert timings["cache_n"] > 0, f"the conversation was prefilled instead of restored: {timings}"
 
 
+def test_a_restart_does_not_punch_what_the_last_process_already_punched(tmp_path):
+    """A punch leaves the journal record that named the group, so the next process indexes the group again and
+    punishes it again - reporting MiB it did not give back (production logged the same figure twice, 126558 MiB of
+    row groups). A range that is already a hole counts as nothing and says nothing."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    server = make_server(cache_dir, str(tmp_path / "first.log"), group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        settle_bytes(cache_dir, "pkp-")
+    finally:
+        server.stop()
+
+    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
+        os.remove(path)
+
+    # the first start after the records were removed punches them
+    log1 = str(tmp_path / "second.log")
+    server = make_server(cache_dir, log1, group_tokens=GROUP_TOKENS)
+    server.start()
+    time.sleep(1.0)
+    server.stop()
+    text1 = read_log(log1)
+    assert "punched" in text1, f"precondition: nothing was punched at the first start: {log_lines(text1, 'pack')[-4:]}"
+
+    held = pack_bytes(cache_dir, allocated=True)
+
+    # and the next one finds holes where the groups were: it must not report them again
+    log2 = str(tmp_path / "third.log")
+    server = make_server(cache_dir, log2, group_tokens=GROUP_TOKENS)
+    server.start()
+    time.sleep(1.0)
+    server.stop()
+    text2 = read_log(log2)
+
+    assert "punched" not in text2, \
+        (f"a restart reported space the last process had already given back: "
+         f"{log_lines(text2, 'punched')[-4:]}")
+    assert pack_bytes(cache_dir, allocated=True) == held, "the second start changed what the pack holds"
+
+
 def test_a_grouped_record_restores_its_draft_state(tmp_path):
     """A v9 record carries the draft context's rows as groups and its non-row half as a partial. The partial was
     then installed a second time as a whole state, which a draft context refuses (its cells are not one sequence
