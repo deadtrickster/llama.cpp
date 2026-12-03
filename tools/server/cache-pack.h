@@ -94,8 +94,10 @@ class cache_pack_store {
 public:
     // `dir` is the cache directory - the same one the spill files live in, the file prefixes differ.
     // `n_window` is stamped into every key this store writes. `pack_max_bytes` rotates the pack files: it
-    // bounds how much one file has to hold after a hole is punched, not how big a group can be
-    cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes = 1ull << 30);
+    // bounds how much one file has to hold after a hole is punched, not how big a group can be. `prefix` names
+    // the store's files, so two stores over one directory never read each other's packs
+    cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes = 1ull << 30,
+                     std::string prefix = "pkp-");
 
     // rebuild the index from the journals. a directory that does not exist is created. a pack whose journal
     // cannot be read is skipped and logged, never deleted: files of another version are not ours to interpret
@@ -222,11 +224,12 @@ private:
     bool journal_append(pack & p, const record & rec, std::string & err);
     bool replay(pack & p);
 
-    static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq);
-    static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq);
+    static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
+    static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix);
 
     std::string dir_;
     std::string model_key_;
+    std::string prefix_;    // "pkp-" for row groups, "pkc-" for checkpoint states
     int32_t     n_window_;
     size_t      pack_max_bytes_;
 
