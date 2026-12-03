@@ -234,6 +234,10 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
+    // group space no record names, across both stores: the only bytes a punch can give back without losing a
+    // conversation. A punch is the cheap way to stay under the disk budget, an eviction is the expensive one
+    size_t bytes_reclaimable() const;
+
     // writes to disk run on one writer thread. spill() gives a job a shared view of the entry's buffers, enqueues
     // it and returns; the server thread applies finished writes in poll_writes(): the path and size, the release of
     // the entry's view once the file is the copy, the log line
