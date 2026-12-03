@@ -4965,8 +4965,19 @@ private:
             slot.smpl.reset();
         }
 
-        // the per-request limit takes priority over the global one
-        slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+        // the server's own -n is a cap, not a default: a request may ask for less, never for more, and -1 (no
+        // limit of its own) means the cap. A client that asks for everything used to run until it ran out of
+        // context, which on a long conversation is thousands of tokens. 0 is not a limit but a request for no
+        // generation at all, and keeps meaning that
+        const int32_t n_asked = task.params.n_predict;
+
+        if (n_asked == 0) {
+            slot.n_predict_max = 0;
+        } else if (params_base.n_predict > 0) {
+            slot.n_predict_max = n_asked > 0 ? std::min(n_asked, params_base.n_predict) : params_base.n_predict;
+        } else {
+            slot.n_predict_max = n_asked;
+        }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
