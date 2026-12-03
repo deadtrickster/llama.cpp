@@ -303,6 +303,17 @@ struct server_prompt_cache {
     // groups instead of carrying a copy of the whole state. 0 = off. Set by --cache-group-tokens
     int32_t group_tokens = 0;
 
+    // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
+    // seat, the pass reads it to decide whether another record is due and sets it when it writes one
+    struct wt_record {
+        int  n_recorded = 0;
+        bool written    = false;
+    };
+
+    // the distance past the newest record that makes another one worth writing, in tokens. 0 = every pass. Set
+    // by --cache-record-tokens: the rows are written once, the record's non-row state is not
+    int32_t record_tokens = 0;
+
     // the group store, opened by open_packs() when the window and the disk tier are both set. Null when the
     // feature is off, which is every path that is not a group write-through
     std::unique_ptr<cache_pack_store> packs;
@@ -338,7 +349,7 @@ struct server_prompt_cache {
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
                                 std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0,
                                 int n_whole_prev = -1, const std::vector<cache_group_id> & draft_in = {},
-                                std::vector<cache_group_id> * draft_out = nullptr);
+                                std::vector<cache_group_id> * draft_out = nullptr, wt_record * rec = nullptr);
 
     // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
     // that is far behind its list walks the distance in chunks instead of one copy of the conversation.
