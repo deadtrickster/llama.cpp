@@ -4261,10 +4261,9 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
-// [cache-span] see llama_memory_i::state_write_span. one section per row cache of the model (attention, then the
-// indexer when it has one), each in the framing state_write() uses, and deliberately no io_magic and no seq_id in
-// the stream: a group of rows belongs to a model and a window, not to a seat, and either identity in the bytes
-// would make the same KV hash differently - which is the whole point of storing it once
+// a span of state_write_span: one section per row cache of the model (attention, then the indexer when it has
+// one) in the framing state_write() uses, and no io_magic and no seq_id - a group belongs to a model and a window,
+// not to a seat, and either identity in the bytes would make the same KV hash differently
 bool llama_context::state_seq_span_supported() const {
     return memory != nullptr && memory->state_span_supported();
 }
@@ -5569,7 +5568,7 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
-// [cache-span] see src/llama-ext.h
+// a span over rows: see src/llama-ext.h
 bool llama_state_seq_span_supported(llama_context * ctx) {
     return ctx->state_seq_span_supported();
 }

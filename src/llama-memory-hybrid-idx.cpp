@@ -319,8 +319,8 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     }
 }
 
-// [cache-span] the base's row sections, then this class's indexer - the order state_write() uses, which the
-// reader has to follow byte for byte
+// the base's row sections, then this class's indexer - the order state_write() uses, which the reader has to
+// follow byte for byte
 bool llama_memory_hybrid_idx::state_span_supported() const {
     return llama_memory_hybrid::state_span_supported() && (!mem_idx || mem_idx->state_span_supported());
 }
@@ -357,9 +357,8 @@ void llama_memory_hybrid_idx::state_read_span(llama_io_read_i & io, llama_seq_id
             }
         }
     } catch (...) {
-        // a half-restored set of caches is the one state the indexer cannot repair on its own. a span restore
-        // gives up the conversation when a group fails and the seat prefills it, so dropping it here is the
-        // state the three caches do agree on
+        // a half-restored set of caches is the one state the indexer cannot repair on its own: a span restore
+        // gives up the conversation when a group fails and the seat prefills it, so this is the state all agree on
         state_drop(seq_id);
 
         throw;

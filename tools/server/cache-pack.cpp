@@ -26,20 +26,10 @@
 #endif
 
 //
-// [cache-pack] see cache-pack.h for what this store is for and which properties it owes the caller.
-//
-// the file layout, one pack:
-//
-//   pkp-<model_key>-<seq>.pack   the payloads, each at a 4 KiB aligned offset, zero-padded to the next
-//   pkp-<model_key>-<seq>.log    one fixed-size record per append, appended after the payload it describes
-//
-// the payload is written and flushed before its journal record, so a record is proof that the bytes are there.
-// the other order would let a record name bytes a crash never wrote, and a group that reads back short is worse
-// than a group that was never stored: the record that names it believes it has that part of the conversation.
-//
-// nothing is written back in place, so a crash costs the journal tail. the index is rebuilt from the journals at
-// open, and a record that fails its own checksum ends the replay - everything after it is untrustworthy, because
-// a torn write can land in the middle of a record and the records after it may be shifted rather than missing.
+// one pack is two files: pkp-<model_key>-<seq>.pack holds the payloads, each 4 KiB aligned and zero-padded, and
+// .log one fixed-size record per append, flushed after the payload it describes - so a record is proof the bytes
+// are there. Nothing is rewritten in place, so a crash costs the journal tail, and a record that fails its own
+// checksum ends the replay: a torn write can shift the records after it rather than drop them.
 //
 
 std::string cache_group_key::to_string() const {
@@ -364,9 +354,8 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
     const cache_group_id key = own(id);
 
     if (index_.count(key)) {
-        // the same window with the same bytes. this is the case the store exists for, and the reason the hash is
-        // over the whole span blob: the span stream carries no sequence id, so a shared prefix hashes the same
-        // whoever held it (see llama_memory_i::state_write_span)
+        // the same window with the same bytes: the case the store exists for. The hash is over the whole span
+        // blob because the span stream carries no sequence id, so a shared prefix hashes the same whoever held it
         deduped = true;
 
         return true;
@@ -379,12 +368,8 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 
     {
         // write at the cursor, not at the end: a dead tail a crash left before its journal record is exactly the
-        // space this reuses, and the padding keeps the next group's range off this one's punch hole.
-        //
-        // r+ and not out|ate: an ofstream opened for writing alone *truncates the file when it opens*, so an
-        // append would delete every group the pack already held and leave a sparse hole where they were - the
-        // journal would go on describing bytes that are gone. app mode creates the file without touching an
-        // existing one, and r+ cannot create, so the two in that order
+        // space this reuses, and the padding keeps the next group's range out of this one's punch hole. The file
+        // is created in app mode and then reopened in+out because opening for output alone truncates it
         {
             std::ofstream create(p.path, std::ios::binary | std::ios::app);
 
@@ -624,12 +609,9 @@ uint64_t cache_pack_store::bytes_allocated() const {
 void cache_pack_store::mark_seeded() {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    // "nothing has named this group" stops being an excuse here. The caller has said it is finished naming the
-    // groups it holds, so an entry still at zero references is one no record wants, and a store that never
-    // punched those would leak the space for the life of the directory. Marking them at this one moment is also
-    // what keeps a mid-write group safe: a group indexed a moment ago and not yet claimed sits at zero
-    // references for the same reason a dead one does, and it is the `lived` flag, not the count, that separates
-    // the two
+    // a zero reference stops being an excuse here: the caller has finished naming the groups it holds, so an
+    // entry still at zero is one no record wants. Marking the dead ones at this one moment is also what keeps a
+    // mid-write group safe - it sits at zero for the same reason - and `lived`, not the count, tells the two apart
     for (auto & [id, e] : index_) {
         if (e.refs == 0) {
             e.lived = true;
@@ -658,9 +640,8 @@ size_t cache_pack_store::reclaim(std::string & err) {
 
     size_t punched = 0;
 
-    // unreferenced groups, grouped by pack so each file is punched in one pass. the ids that actually went are
-    // collected and dropped from the index at the end: a range that would not punch keeps its entry, because a
-    // group whose bytes are still there is a group that can still be read, and losing a conversation to a
+    // unreferenced groups, grouped by pack so each file is punched in one pass. An id leaves the index only once
+    // its punch succeeded: a group whose bytes are still there can still be read, and losing a conversation to a
     // filesystem that refuses fallocate is not a trade worth making
     std::vector<std::vector<cache_group_id>> by_pack(packs_.size());
 

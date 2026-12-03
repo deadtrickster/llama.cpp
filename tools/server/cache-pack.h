@@ -10,32 +10,14 @@
 #include <vector>
 
 //
-// [cache-pack] content-addressed KV row groups in append-only packs
-//
-// phase 4 of docs/cache-tier-plan.md. a group is the rows one sequence's state holds for one window of absolute
-// positions - the bytes llama_state_seq_get_data_span() writes, which carry every row's position and no seat
-// identity. a conversation is then a list of (window, hash) pairs, and two conversations that share a prefix
-// share the groups of that prefix: one copy on disk, which is the thing write-through cannot do today (each
-// snapshot rewrites the whole state, so a 100k-token conversation costs ~12.7x its own size in writes).
-//
-// three properties the design rests on, and what each one costs:
-//
-//   - append-only. a group is written once at the end of a pack and never rewritten in place, so a crash costs a
-//     torn journal tail and not a corrupt middle. nothing here needs a lock across a read
-//   - content-addressed. a group's identity is its key (model, window) *and* the hash of its bytes. the same
-//     window with different KV is a different group, which is why a key can hold more than one entry
-//   - reclaim by punching. when the last record referencing a group goes, its range is punched out of the pack
-//     (FALLOC_FL_PUNCH_HOLE) and the file keeps its apparent size. the pack is the unit of the file, the group
-//     is the unit of the hole, and 4 KiB alignment is what makes the two not interfere
-//
-// what is deliberately not here: the store does not know what a KV row is, does not parse the span stream, and
-// does not decide when to write. the section order is the library's business (see llama_memory_i::state_write_span),
-// so a group is one span blob for one window and the store never splits it. refcounts are the caller's too: a
-// restart that has indexed no records yet must not punch a conversation it has not read.
+// content-addressed KV row groups in append-only packs. A group is the rows one sequence holds for one window of
+// absolute positions - the bytes llama_state_seq_get_data_span() writes - so a conversation is a list of
+// (window, hash) pairs and two that share a prefix share its groups, one copy on disk. The caller owns the
+// refcounts, and a restart that has read no records must not punch what it has not read.
 //
 
-// which window of which model a group covers. the window length is part of the identity on purpose: a store
-// that changed --cache-group-tokens would otherwise read a 128-token group as the first half of a 256-token one
+// which window of which model a group covers. the window length is part of the identity on purpose: a store run
+// with another window would otherwise read a short group as the first half of a longer one
 struct cache_group_key {
     std::string model_key;  // the same fingerprint the spill files carry, so one directory can hold several models
     llama_pos   pos_lo   = 0;
@@ -128,11 +110,9 @@ public:
     // error, which the caller treats as "this snapshot did not land" - the conversation in RAM is unaffected
     bool append(const cache_group_key & key, const void * data, size_t n, cache_group_append & out, std::string & err);
 
-    // append a group whose hash the caller already computed. This is what a server wants: it hashes the payload
-    // while it has the bytes in hand, decides what to write, and the payload write and its journal record
-    // happen later on a writer thread. `deduped` says the store already held these bytes, in which case nothing
-    // was written. A hash the caller got wrong is caught by read()'s verify, not here - the store does not
-    // re-hash what it is handed, because that would be the cost this call exists to avoid
+    // append a group whose hash the caller already computed, so the payload write and its journal record can
+    // happen later on a writer thread. The store does not re-hash what it is handed - a hash the caller got wrong
+    // is caught by read()'s verify - because re-hashing would be the cost this call exists to avoid
     bool append_id(const cache_group_id & id, const void * data, size_t n, bool & deduped, std::string & err);
 
     bool exists(const cache_group_id & id) const;
@@ -189,8 +169,7 @@ public:
 private:
     // the store is one model's: a key's model_key is its own, whatever a caller put there. A record's group list
     // carries the window and the hash and not the model - the file it comes from is already this model's - so a
-    // lookup that compared a caller's empty string against the journal's fingerprint would never find a group
-    // that came off disk
+    // lookup comparing a caller's empty string against the journal's fingerprint would never find a group on disk
     cache_group_id own(const cache_group_id & id) const;
 
     struct entry {

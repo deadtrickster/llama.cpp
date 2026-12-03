@@ -3015,21 +3015,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     }
 }
 
-// [cache-span] see llama_memory_i. the rows of seq_id whose absolute position is in [p0, p1), in the same
-// meta+data framing as state_write() so a reader needs nothing new to parse them, and the same SWA rule so a
-// window below a sliding window's reach selects what the cache actually holds - which can be nothing.
-//
-// two things differ from state_write() on purpose:
-//   - the rows come out in ascending ABSOLUTE POSITION order, not cell index order. the bytes of a set of rows
-//     then depend on the model layout and on the rows, and not on how the pool happened to place them, which is
-//     what lets two conversations that share a prefix share the stored groups (docs/cache-tier-plan.md, phase 4)
-//   - the ranges are rebuilt from that order and coalesce only runs that are also contiguous in the pool, so a
-//     scattered sequence becomes several ranges of the right rows instead of one range of the wrong ones
-//
-// a model with more than one row per position (M-RoPE, PLE) has no position order that is also independent of the
-// pool: those rows tie, and the tie breaks on cell index. such a group still round-trips correctly - the stream
-// carries its own order - it may simply fail to compare equal to an identical group written by another seat, and
-// the store keeps a second copy of it
+// a span writes the rows of seq_id whose absolute position is in [p0, p1) in state_write()'s meta+data framing,
+// but in ascending POSITION order, so the bytes depend on the rows and not on where the pool put them. Ranges
+// coalesce only pool-contiguous runs, so a scattered sequence becomes several ranges of the right rows.
 bool llama_kv_cache::state_span_supported() const {
     return other == nullptr;
 }
@@ -3076,9 +3064,8 @@ void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id
             rows.emplace_back(pos, i);
         }
 
-        // stable, so that a tie (a model with more than one row per position) keeps the cell order it came in
-        // with instead of an order introsort happens to produce - the group still round-trips, it just may not
-        // compare equal to the same group written by another seat
+        // stable: a tie (a model with more than one row per position) keeps the cell order it arrived in instead
+        // of an introsort order, so the group round-trips even if it does not compare equal across seats
         std::stable_sort(rows.begin(), rows.end(), [](const std::pair<llama_pos, uint32_t> & a, const std::pair<llama_pos, uint32_t> & b) {
             return a.first < b.first;
         });
@@ -3187,10 +3174,9 @@ const slot_info_vec_t *   sinfos_in) {
     }
 }
 
-// [cache-span] the read half of state_write_span. the same walk as state_read_sinfo() with two differences, both
-// of them the point: the destination sequence is not emptied (a conversation is assembled group by group, and a
-// group that wiped its neighbours would leave the last one read as the whole conversation), and a failed group
-// takes down only the cells it allocated, not the rows the sequence came with.
+// the read half of state_write_span: state_read_sinfo()'s walk, except that the destination sequence is not
+// emptied (a conversation arrives group by group, and a group that wiped its neighbours would leave the last one
+// read as the whole conversation) and a failed group rolls back only the cells it allocated
 void llama_kv_cache::state_read_span_sinfo(
         llama_io_read_i & io,
            llama_seq_id   seq_id,
@@ -3403,9 +3389,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        // a span restore adds rows to a sequence that already holds others, so it does not empty it first. the
-        // positions come from the stream and find_slot() below picks free cells for them, which is the same
-        // placement the reset path ends up with - just without the part where the conversation is erased
+        // a span restore (reset_seq == false) adds rows to a sequence that already holds others, so nothing is
+        // erased: the positions come from the stream and find_slot() below places them as the reset path would
         if (reset_seq) {
             seq_rm(dest_seq_id, -1, -1);
         }
@@ -3475,10 +3460,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo.s1 = strm;
             sinfo.strm[0] = strm;
 
-            // seq_rm above freed exactly the cells this sequence held, so the layout the caller hands us is free
-            // by construction. a span restore (reset_seq == false) did not run seq_rm, and the same check still
-            // holds: find_slot() in the cache we mirror picked free cells, and anything else in the way is a pair
-            // of caches that had already drifted, which this restore must not hide
+            // seq_rm above freed exactly the cells this sequence held, so this layout is free by construction. a
+            // span restore ran no seq_rm and the check still holds - find_slot() in the mirrored cache picked free
+            // cells - so anything else in the way is a pair of caches that had drifted, which this must not hide
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 

@@ -189,14 +189,14 @@ void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
     }
 }
 
-// [cache-span] see llama_memory_i. the indexer rows are keyed by the same positions as the MLA rows they score,
-// so a window is both sections of that window and nothing else
+// the indexer rows are keyed by the same positions as the MLA rows they score, so a window is both sections of
+// that window and nothing else
 bool llama_kv_cache_dsa::state_span_supported() const {
     return kv_mla->state_span_supported() && kv_lid->state_span_supported();
 }
 
-// the partial of the pair carries rows if either part's does: one is unwindowed and answers false, a windowed
-// part is exactly the window's rows and answers true
+// the partial carries rows if either part's does: the unwindowed part answers false, a windowed one is exactly
+// the window's rows
 bool llama_kv_cache_dsa::state_partial_has_rows() const {
     return kv_mla->state_partial_has_rows() || kv_lid->state_partial_has_rows();
 }
@@ -211,8 +211,8 @@ void llama_kv_cache_dsa::state_read_span(llama_io_read_i & io, llama_seq_id seq_
         kv_mla->state_read_span(io, seq_id);
         kv_lid->state_read_span(io, seq_id);
     } catch (...) {
-        // as in state_read(): the two sections are one window, and a window the indexer cannot score is not a
-        // window worth keeping. the caller gets the exception and prefills
+        // as in state_read(): the two sections are one window, and a window the indexer cannot score is not worth
+        // keeping. the caller gets the exception and prefills
         kv_mla->state_clear(seq_id);
         kv_lid->state_clear(seq_id);
 

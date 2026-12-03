@@ -185,9 +185,8 @@ llama_build(test-memory-cells-free.cpp)
 llama_build(test-kv-resize-tensor.cpp)
 llama_build(test-n-ctx-resize.cpp)
 
-# [cache-pack] the row-group store of the tier: dedup, journal, hole punching. no model and no server - a group is
-# bytes and a key, and the properties that matter (one copy per group, a torn journal tail costs only the records
-# after it, a punch that leaves its neighbour alone) are all answerable against a temp directory
+# the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
+# journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
 llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp LABEL behavior)
 target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash)

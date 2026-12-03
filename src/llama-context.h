@@ -195,14 +195,12 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
-    // [cache-span] a position window over the row-addressable part of one sequence's state, for a store that
-    // keeps rows in content-addressed groups. see llama_memory_i::state_write_span for the semantics and
-    // llama_state_seq_span_supported for the models that have no rows to group
+    // a position window over the row-addressable part of one sequence's state; see llama_memory_i::state_write_span
+    // for the semantics. false for a model with no rows to group, so callers skip it instead of aborting
     bool state_seq_span_supported() const;
 
-    // whether the model's PARTIAL_ONLY state reaches its rows. see llama_memory_i::state_partial_has_rows(): a
-    // store that keeps rows in one place and the partial state in another can only install both if they are
-    // disjoint, and a sliding-window model's partial state is the window's own rows
+    // whether the model's PARTIAL_ONLY state reaches its rows, so a store can install it beside the rows. see
+    // llama_memory_i::state_partial_has_rows()
     bool state_seq_partial_has_rows() const;
 
     size_t state_seq_get_size_span(llama_seq_id seq_id,                               llama_pos p0, llama_pos p1);

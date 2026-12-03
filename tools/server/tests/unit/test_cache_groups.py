@@ -7,25 +7,10 @@ import time
 import pytest
 from utils import *
 
-# [cache-pack] Write-through by row groups (phase 4c of docs/cache-tier-plan.md).
-#
-# Whole-state write-through copies a conversation's entire KV at every boundary, so a conversation that shares
-# its first 192 tokens with another one pays for those 192 tokens twice - and pays for them again at every
-# boundary it crosses. Phase 1 measured 4.1x the state's own size in writes for a 231-token conversation, and
-# phase 4's point is the number that matters: with --cache-group-tokens the rows go into append-only packs
-# keyed by (model, window, hash of the bytes), so the second conversation writes only the windows that
-# actually differ.
-#
-# These tests read the cache directory, not the response body: the property is "how many bytes moved", and the
-# answer is a file size. The model is the tiny qwen4exp dummy under .test-models (recurrent GDN + QSA + MoE,
-# 18 MB), CPU only, so the recurrent half of the state is part of the picture too - a group carries rows, and
-# what a span does not carry travels in the record.
-#
-# Restoring a grouped record is 4d: the record's payload is the state a span cannot carry, its rows are fetched
-# from the packs by (position window, hash) and installed as spans, and a conversation's tip record carries the
-# rows past the last whole window itself (v6) so a release never writes a whole state over rows the packs hold.
-# test_grouped_server_restores_from_row_groups is the end-to-end claim: a second server process, pointed at the
-# same directory, answers both conversations from the groups with nothing new written.
+# Write-through by row groups: with --cache-group-tokens the rows go into append-only packs keyed by (model,
+# position window, hash), so a conversation sharing a prefix writes only the windows that differ. A restore
+# installs those rows back as spans and the record carries only what a span cannot, plus the rows past the last
+# whole window. These tests read the cache directory rather than the response body: the property is a file size.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -64,7 +49,8 @@ GROUPED_ON_DISK = re.compile(r"name row groups")
 
 def dir_bytes(cache_dir: str, prefix: str) -> int:
     """what the store of this prefix holds, in bytes - the honest measure of a write: the file, not a log
-    line about it. packs are sparse only after 4d's reclaim, so an apparent size is the payload here"""
+    line about it. an apparent size is the payload here, because a pack goes sparse only when a reclaim
+    punches a hole in it"""
     total = 0
     for path in glob.glob(os.path.join(cache_dir, prefix + "*")):
         total += os.path.getsize(path)
@@ -130,13 +116,9 @@ def log_lines(text: str, *needles: str) -> list[str]:
 
 
 def settle_bytes(cache_dir: str, prefix: str, quiet_s: float = 0.6, timeout_s: float = 20.0) -> int:
-    """the size of the store once the writer has stopped moving.
-
-    a snapshot is handed to the L2 thread and the reply goes out first, so reading the directory straight after
-    the response races the write. Measured: this test passed on its own and failed inside the loaded regression
-    run, where A's last snapshot had not landed yet and its pack looked half-written. A quiet window is the
-    honest condition - the writes themselves measured 2-9 ms here, so half a second of no change is not a slow
-    write, it is a finished one"""
+    """the size of the store once the writer has stopped moving: a snapshot is handed to the L2 thread and the
+    reply goes out first, so reading the directory straight after the response races the write, and a quiet
+    window is what tells a finished write from a slow one"""
     deadline = time.time() + timeout_s
     prev = dir_bytes(cache_dir, prefix)
     quiet_until = time.time() + quiet_s
@@ -152,9 +134,9 @@ def settle_bytes(cache_dir: str, prefix: str, quiet_s: float = 0.6, timeout_s: f
 
 
 def record_versions(cache_dir: str) -> dict:
-    """the format version of every record in the cache directory: magic, version, then the header. A v4 record is
-    a whole state, a v5 names its rows in the packs, a v6 names them and carries the rows past the last whole
-    window. The file says which it is, which is a better answer than a log line about it"""
+    """the format version of every record in the cache directory: magic, version, then the header. A v4 record
+    is a whole state, a v5 names its rows in the packs, a v6 names them and also carries the rows past the last
+    whole window - the file says which, and no log line can be relied on for that"""
     out = {}
     for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
         with open(path, "rb") as f:
@@ -165,9 +147,8 @@ def record_versions(cache_dir: str) -> dict:
 
 
 def test_groups_land_in_a_pack_during_prefill(tmp_path):
-    """A prefill with --cache-group-tokens set puts the rows in a pack file beside the spill files, and says
-    so on the log. Without the flag no pack file exists at all - that is the before-state of this test, and
-    the reason it is written as a file check rather than a log check."""
+    """A prefill with --cache-group-tokens set puts the rows in a pack file beside the spill files and says so
+    on the log. The check is on the file and not only the log: bytes on disk are the property under test."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
@@ -198,10 +179,9 @@ def test_groups_land_in_a_pack_during_prefill(tmp_path):
 
 
 def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
-    """The point of the whole phase. Two conversations that share a prefix: with row groups the second one
-    writes the windows where they differ and nothing else, because the shared windows hash to what the store
-    already holds. With the flag off - what this branch did before phase 4, and what it still does when the
-    flag is 0 - the second conversation copies its whole state again at every boundary.
+    """Two conversations that share a prefix: with row groups the second one writes the windows where they
+    differ and nothing else, because the shared windows hash to what the store already holds. With the flag
+    off the second conversation copies its whole state again at every boundary.
 
     Both runs happen here so the assertion is a ratio and not a constant: the box, the model and the batch
     size are the same on both sides of it."""
@@ -247,15 +227,13 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
 
     # the yardstick is B's whole-state record, not the directory's growth: the whole-state path erases each
     # snapshot as the next one supersedes it (release_superseded), so the directory's delta depends on whether
-    # the erase happened before or after the measurement. Measured: the same test read +0.9 MiB on one run and
-    # -1.0 MiB on another. The tip record is what B costs in that form, and the intermediate snapshots it wrote
-    # on the way only make the comparison kinder to the group path
+    # the erase happened before or after the measurement
     whole_tip = max((os.path.getsize(p) for p in glob.glob(os.path.join(off_dir, "l2p-*"))), default=0)
     assert whole_tip > 0, \
         f"the whole-state path wrote nothing for conversation B: {log_lines(off_text, 'L2:')[-8:]}"
 
-    # the number phase 4 exists for. a shared prefix of most of the prompt means the group path should cost a
-    # small fraction of what copying the whole state again costs
+    # a shared prefix of most of the prompt means the group path should cost a small fraction of what copying
+    # the whole state again costs
     assert growth * 3 < whole_tip, \
         f"groups wrote {growth} bytes for the divergent tail where whole-state write-through wrote " \
         f"{whole_tip} for the same conversation: expected the group path to cost less than a third of it"
@@ -266,14 +244,14 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
 
 
 def test_grouped_server_restores_from_row_groups(tmp_path):
-    """4d: a second server process, pointed at the same cache directory, answers both conversations from the row
+    """A second server process, pointed at the same cache directory, answers both conversations from the row
     groups - and writes nothing new doing it.
 
-    This is the claim the phase exists for. A conversation's tip record names its groups and carries the rows past
-    the last whole window, so a release does not fall back to a whole-state copy; the shorter records the same
-    conversation left behind are superseded and dropped, and their groups stay alive because the tip names them.
-    After a restart the only thing left to restore from is a grouped record, so if the groups or the tail are
-    wrong, the answer is wrong too - which is what the two bodies below check, at temperature 0.
+    A conversation's tip record names its groups and carries the rows past the last whole window, so a release
+    does not fall back to a whole-state copy; the shorter records the same conversation left behind are
+    superseded and dropped, and their groups stay alive because the tip names them. After a restart the only
+    thing left to restore from is a grouped record, so if the groups or the tail are wrong the answer is wrong
+    too - which is what the two bodies below check, at temperature 0.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -339,14 +317,13 @@ def test_grouped_server_restores_from_row_groups(tmp_path):
 def test_damaged_pack_prefills_instead_of_answering_wrong(tmp_path):
     """A pack whose bytes are gone is a miss, not a wrong answer and not a crash.
 
-    The record's header still names the groups and the journal still indexes them, so the failure surfaces at the
-    read - after install_groups() has emptied the seat's sequence. That ordering is the whole test: a restore that
-    gives up must tell the caller the seat's prompt is no longer backed by anything, or the next request lands on
-    an empty sequence with a seat that believes it holds a conversation (measured as an abort in pre_decode:
-    n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1).
+    The record's header still names the groups and the journal still indexes them, so the failure surfaces at
+    the read - after install_groups() has emptied the seat's sequence. That ordering is the whole test: a
+    restore that gives up must tell the caller the seat's prompt is no longer backed by anything, or the next
+    request lands on an empty sequence with a seat that believes it holds a conversation.
 
     Two requests, in this order, because the seat has to be holding something for the lie to matter: the first
-    fails its restore and prefills, the second fails its restore against a seat that has a prompt.
+    fails its restore and prefills, the second fails it against a seat that has a prompt.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -392,8 +369,7 @@ def test_damaged_pack_prefills_instead_of_answering_wrong(tmp_path):
 def pack_bytes(cache_dir: str, allocated: bool = False) -> int:
     """what the pack files hold: the size they claim, or - with `allocated` - the blocks the filesystem gives
     them (st_blocks). A punched range keeps the file's apparent size and returns its blocks, so the second
-    number is the one that says whether a reclaim landed. Measured here, a pack of 266,240 bytes held 266,240
-    blocks-worth before any punch and less after: no pre-existing sparseness to mistake for one"""
+    number is the one that says whether a reclaim landed"""
     total = 0
     for path in glob.glob(os.path.join(cache_dir, PACK_PREFIX + "*.pack")):
         st = os.stat(path)
@@ -404,15 +380,10 @@ def pack_bytes(cache_dir: str, allocated: bool = False) -> int:
 def test_a_reaped_conversation_gives_its_row_groups_back(tmp_path):
     """A conversation that ages out of the disk tier takes its rows with it: the pack gives the space back.
 
-    Hole punching is the only way a pack returns anything, and the disk budget was the only thing that asked for
-    a punch. With the default (`--cache-disk 0`, no budget) an entry that aged out left its windows in the pack
-    for the life of the directory: measured on the tree before this change, the log said "0.048 MiB
-    reclaimable" and then never said anything about it again, and the file held every byte.
-
-    The reclaim must not mistake a group that is mid-write for a dead one - both sit at zero references - so it
-    takes a punch only on a group a record named and then lost. That is what this test pins from the other
-    side: a group that a record really did name is punched, its neighbours are not, and the conversations whose
-    rows are left still answer as themselves."""
+    Hole punching is the only way a pack returns anything. The reclaim must not mistake a group that is
+    mid-write for a dead one - both sit at zero references - so it punches only a group a record named and then
+    lost; this pins the other side of that: the groups that stay still answer as the conversations they were,
+    and the one that was punched answers as itself rather than wrongly."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
 
@@ -475,20 +446,13 @@ BOUNDARY = re.compile(r"write-through boundary set to (\d+) tokens")
 
 
 def test_the_default_server_writes_through_at_a_boundary_it_prices(tmp_path):
-    """4e: with `--cache-wt-tokens` left at its default (-1, auto), a prefill writes through - in the grouped
-    form, at a boundary chosen from what a snapshot costs this model.
+    """With `--cache-wt-tokens` at its default (-1, auto), a prefill writes through - in the grouped form, at
+    a boundary priced from what a snapshot costs this model.
 
-    Auto is the measured default and not a number chosen in a header: a snapshot writes its rows once and
-    rewrites its non-row state at every boundary, so the distance worth taking is where the rows are twice the
-    record's own bytes. Measured on this model at a 32-token window, one snapshot per group costs 3.9x the
-    state and one per 128 tokens costs 1.0x - no constant is right for both, and the production shape (a
-    112 MiB recurrent state, 24 KiB of rows per token) is a third shape again. The price is computed per model,
-    from the bytes the first snapshot is about to write.
-
-    Auto is grouped-only. A model whose state cannot be grouped keeps the old behaviour - which is what keeps
-    the default from switching on the whole-state snapshot phase 1 measured at 12.7x.
-
-    Before this change the flag's default was 0 (off) and this test's cache directory stayed empty.
+    Auto is computed per model, not chosen in a header: a snapshot writes its rows once and rewrites its non-row
+    state at every boundary, so the distance worth taking is where the rows are twice the record's own bytes,
+    and that ratio differs per model. Auto is grouped-only, which keeps the default off the whole-state snapshot
+    for a model whose state cannot be grouped.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -531,12 +495,10 @@ def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
     """What `--cache-wt-tokens` means once row groups are on: a snapshot names whole groups, so the shortest
     boundary that exists is one group, and a tighter number takes effect at the group.
 
-    This is the interaction the new `--cache-group-tokens 256` default makes load-bearing: a server that asks
-    for a snapshot every 32 tokens and leaves the window at its default gets one every 256, not every 32. The
-    help text says so; this says so where a build would otherwise quietly disagree. The whole-state form keeps
-    the tight boundary (unit/test_cache_writethrough.py, which pins `--cache-group-tokens 0`).
-
-    Documents rather than fails-before: this is what the grouped path has done since 4b.
+    This is the interaction the `--cache-group-tokens` default makes load-bearing: a server asking for a
+    snapshot every 32 tokens with the window left at its default gets one per window, not one per 32. The
+    whole-state form keeps the tight boundary - unit/test_cache_writethrough.py pins that with
+    --cache-group-tokens 0.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -552,9 +514,8 @@ def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
         text = read_log(log)
 
         # the snapshots the request took, read from the submit line: that one is logged on the server thread as
-        # the decision is made, while the completion line is the reaper's and lands whenever the pool is next
-        # touched - which can be after the reply, or not at all if the server goes quiet (measured: two submits,
-        # one completion, and the record files on disk for both)
+        # the decision is made, while the completion line is the reaper's and can land after the reply, or not
+        # at all if the server goes quiet
         snaps = [int(n) for n in SUBMITTED.findall(text)]
         assert len(snaps) >= 2, f"expected snapshots inside the request, got {snaps} over {n_prompt} tokens"
         off_grid = [n for n in snaps if n % TEST_WINDOW]
@@ -566,10 +527,9 @@ def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
         assert snaps[0] <= 2 * TEST_WINDOW, \
             f"the first snapshot was {snaps[0]} tokens in, more than a window's worth of waiting: {snaps}"
 
-        # what is on disk is a grouped record at the whole windows the prompt holds. the rows past the last
-        # window stay in RAM - the release save is what carries them, and that claim is
-        # test_grouped_server_restores_from_row_groups' - and nothing here is a whole state, which would copy
-        # back every row the packs already hold
+        # what is on disk is a grouped record at the whole windows the prompt holds, and nothing here is a whole
+        # state, which would copy back every row the packs already hold. the rows past the last window stay in
+        # RAM until the release save carries them
         windowed = (n_prompt // TEST_WINDOW) * TEST_WINDOW
         lengths = sorted(int(m.group(1)) for m in (SPILL_LEN.search(p) for p in glob.glob(
             os.path.join(cache_dir, "l2p-*"))) if m)
@@ -586,15 +546,14 @@ def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# The read path on a model whose state is only rows: a dense transformer has no context checkpoints, so its
-# records carry no checkpoint states, and a restore that reads short answers differently instead of refusing.
+# A dense transformer has no context checkpoints, so its records carry no checkpoint states - the shape the
+# read path has to answer differently instead of refusing.
 
 DENSE_REPO_DIR = "models--ggml-org-dev--test-model-stories260K"
 DENSE_ALIAS = "tinyllama-2"
 DENSE_WINDOW = 32
 
-# measured: 232 prompt tokens, a tip of 235 (three generated), so a record of 32-token windows names 7 of them
-# and carries 11 rows of tail
+# long enough to cross several 32-token windows, so its tip record carries a tail as well as whole windows
 DENSE_PROMPT = FOX_SENTENCE * 3 + OWL_SENTENCE * 2
 DENSE_TURN = DENSE_PROMPT + "Three white goats climbed the rocky path above the village as the bells rang. "
 
@@ -609,9 +568,9 @@ def dense_model_file() -> str | None:
 
 
 def record_sections(path: str) -> dict:
-    """[cache-index] a record's own shape: its version, the checkpoint states its header names, and the length of
-    every payload block. Only the version says whether the tail block is there. The walk must end exactly at the
-    end of the file, which is what makes it the writer's layout rather than a plausible one."""
+    """a record's own shape: its version, the checkpoint states its header names, and the length of every
+    payload block. Only the version says whether the tail block is there. The walk must end exactly at the end
+    of the file, which is what makes it the writer's layout rather than a plausible one."""
     with open(path, "rb") as f:
         magic, version = struct.unpack("<II", f.read(8))
         assert magic == 0x4C325350, f"{path}: not an L2 record (magic {magic:#x}, expected 0x4C325350 'L2SP')"
@@ -666,12 +625,12 @@ def record_sections(path: str) -> dict:
 
 
 def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_path):
-    """[cache-index] A record with no checkpoint states still has a checkpoint block, and a v6 read back must hand
-    over the rows past the last whole window. A dense transformer writes that shape with the shipped defaults, and
-    answers a restored turn wrongly (here: HTTP 500) rather than refusing the reuse the way a hybrid does.
+    """A record with no checkpoint states still has a checkpoint block, and a v6 read back must hand over the
+    rows past the last whole window. A dense transformer writes that shape with the shipped defaults, and
+    answers a restored turn wrongly rather than refusing the reuse the way a hybrid does.
 
-    The record is written when the next conversation takes the seat - cache_idle_slots is what saves a tip. The
-    shutdown flush does the same, and the harness's 5-second stop() kills that one often enough to test on.
+    The record is written when the next conversation takes the seat - cache_idle_slots is what saves a tip, not
+    the end of the conversation's own reply.
     """
     model = dense_model_file()
     if model is None:
@@ -683,8 +642,7 @@ def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_
     os.makedirs(warm_dir)
 
     # what the turn answers with nothing cached: a miss has to look like this, and so does a full restore. the
-    # first request also measures the conversation, which is what tells the last assertion how far a reuse that
-    # got its tail rows back has to reach
+    # first request also measures the conversation, which is how far the last assertion's reuse has to reach
     server = make_server(cold_dir, str(tmp_path / "cold.log"), group_tokens=DENSE_WINDOW,
                          model=model, alias=DENSE_ALIAS)
     server.start()
@@ -723,10 +681,9 @@ def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_
     assert not any(rec["states"]), \
         f"this record carries checkpoint states ({rec['states']}), which is the shape that hides the bug: {rec}"
 
-    # the whole-window records of the same conversation stay on disk until a reap takes them, and a load took the
-    # whole-window one rather than the longer record that has to be cut (measured: 224 of 235) - which answers
-    # right without reading a single tail row. the tip record alone is what a conversation looks like once its
-    # intermediates are gone, and the only shape where the tail is the difference between a reuse and a prefill
+    # the tip record alone is what a conversation looks like once its intermediates are gone, and the only shape
+    # where the tail is the difference between a reuse and a prefill: the whole-window prefixes of the same
+    # conversation answer right without reading a single tail row, so they would hide what this asks
     for path in recs:
         if path != tip:
             os.remove(path)
@@ -745,9 +702,9 @@ def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_
         f"the turn past a restored tip answers something else than the same turn with an empty cache: " \
         f"{warm['content']!r} != {cold['content']!r}\n" + "\n".join(evidence[-12:])
 
-    # the tail itself, and the reason it is not enough to answer right: the whole windows below the divergence are
-    # a shorter entry that restores cleanly, so a reuse that stopped at the last boundary looks like a correct
-    # answer with one whole window of the conversation re-processed. past that boundary is the tail
+    # the tail itself, and why reaching the last whole window would not be enough; the windows below the
+    # divergence are a shorter entry that restores cleanly, so a reuse that stopped at the last boundary looks
+    # like a correct answer with one window of the conversation re-processed. past that boundary is the tail
     last_window = (shared // DENSE_WINDOW) * DENSE_WINDOW
     assert warm["timings"]["cache_n"] > last_window, \
         f"the reuse reached {warm['timings']['cache_n']} tokens, no further than the last whole window " \
@@ -759,17 +716,16 @@ def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_
 
 
 def test_a_v7_record_with_one_wrong_byte_is_a_refusal(tmp_path):
-    """[cache-index] A record of exactly the right length with one wrong byte inside it is refused.
+    """A record of exactly the right length with one wrong byte inside it is refused.
 
-    A file that lost its tail is caught by its length, and that case is covered for the whole-state form in
-    unit/test_cache_restore.py. What a length cannot see is a section whose bytes are simply not what was
-    written: a page the driver handed back different, a write that landed in the wrong place. Such a record is
-    complete in every way its header can say - the manifest parses, every section is the length the manifest
-    names - and only a checksum over the bytes themselves stands between that and installing a state that
-    belongs to no conversation.
+    A file that lost its tail is caught by its length, which unit/test_cache_restore.py covers for the
+    whole-state form. What a length cannot see is a section whose bytes are not what was written, and such a
+    record is complete in every way its header can say - the manifest parses, every section is the length the
+    manifest names - so only a checksum over the bytes stands between that and installing a state that belongs
+    to no conversation.
 
     Every record in the directory is damaged, not only the tip's: a conversation leaves whole-window prefixes
-    behind as well, and a test that leaves one of them readable proves nothing about the record it broke.
+    behind as well, and a test that left one of them readable would prove nothing.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -837,16 +793,15 @@ def test_a_v7_record_with_one_wrong_byte_is_a_refusal(tmp_path):
 
 
 def test_a_v6_record_still_restores_after_the_format_changed(tmp_path):
-    """[cache-index] The reader still reads the envelope this build replaced.
+    """The reader still reads the envelope this build replaced.
 
-    A cache directory outlives the process that filled it: the records on disk were written by whatever was
-    running when those conversations ended, and a format change that cannot read the old shape turns every one of
-    them into a re-prefill of the whole conversation. So the claim is both halves - a directory of records from
-    before the change (v5 for its whole-window files, v6 for the tip that carries rows past the last boundary)
-    restores under a v7 reader, and the same directory goes on taking v7 records beside them.
+    A cache directory outlives the process that filled it, and a format change that cannot read the old shape
+    turns every record in it into a re-prefill of the whole conversation. Both halves are the claim: a
+    directory of v5 whole-window files and v6 tips restores under a v7 reader, and goes on taking v7 records
+    beside them.
 
-    The old envelope is written by the build's own hook, because a checked-in fixture cannot work: the model key
-    carries the model file's size and mtime (3743fbf46), so a captured record is not recognised on another box.
+    The old envelope is written by the build's own hook, because a checked-in fixture cannot work: the model
+    key carries the model file's size and mtime, so a captured record is not recognised on another box.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -897,28 +852,22 @@ def test_a_v6_record_still_restores_after_the_format_changed(tmp_path):
     assert 7 in after.values(), \
         f"the new server wrote nothing in the envelope it prefers: {after}"
     # 5 and 6 are the older run's records still there, 4 is a conversation with no whole window to name (the
-    # 17-token one that took the seat last): nothing goes in the packs, so the record stays a whole state. v7
-    # covers the grouped form with rows to name, and stops there
+    # short one that took the seat last): nothing goes in the packs, so the record stays a whole state
     assert set(after.values()) <= {4, 5, 6, 7}, \
         f"a record came out in a version none of these builds write: {after}"
 
 
 def test_a_record_that_lost_its_manifest_still_gives_up_its_whole_windows(tmp_path):
-    """[cache-index] A record whose write did not finish is a shorter conversation, not a lost one.
+    """A record whose write did not finish is a shorter conversation, not a lost one.
 
     The sections go down first and the manifest last, so a process that dies mid-write leaves a file whose
-    sections are all present and whose manifest is not. Everything needed to use it is in what landed: the header
-    names the row groups, the pack journal says which of them this store holds, and each section carries its own
-    length and checksum, so the reader can stop at the first one that does not verify and keep what came before.
-    What it gives up is the tail - the rows past the last whole window - and the entry's token count is cut to
-    the last boundary the record can honour.
+    sections are present and whose manifest is not. Everything needed is in what landed: the header names the
+    row groups, the pack journal says which of them this store holds, and each section carries its own length
+    and checksum, so the reader stops at the first one that does not verify and keeps what came before. What it
+    gives up is the tail, and the entry's token count is cut to the last boundary the record can honour.
 
     Salvage is the grouped form's, and only a model without recurrent state can have it: those rows are the
-    conversation, and no prefix of them means the same thing. The dense model here writes n_ckpt = 0 with the
-    shipped defaults, which is the shape where a prefix is exactly what it looks like.
-
-    Fails before the salvage: the scan refused the record for having no manifest and the turn prefilled from
-    zero (measured cache_n = 0 against a record whose whole windows were sitting in the packs).
+    conversation, and no prefix of them means the same thing.
     """
     model = dense_model_file()
     if model is None:

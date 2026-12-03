@@ -318,21 +318,19 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         return false;
     }
 
-    // [cache-wt] a write-through file whose write has not been applied yet is not adoptable, and the server
-    // thread is what applies it: settle the queue first so the eviction takes the file instead of copying
-    // the same rows out of the pool a second time
+    // a write-through file whose write has not been applied yet is not adoptable, and the server thread is
+    // what applies it: settle the queue first, so the eviction takes the file instead of copying the rows
     prompt_cache.poll_writes();
 
-    // [cache-wt] the rows are already on disk: the entry takes this prompt's metadata and the eviction
-    // copies nothing out of the pool a second time
+    // the rows are already on disk: the entry takes this prompt's metadata and the eviction copies nothing
+    // out of the pool a second time
     if (prompt_cache.adopt_disk_copy(prompt, n_written)) {
         return true;
     }
 
-    // [cache-pack] the seat's rows are already in the packs up to the last whole window. Its tip record names
-    // those groups and carries the rows past the boundary itself, so the release copies nothing that a group
-    // already holds. 0 = nothing to write this way (no new rows, no store, permit full) and the whole state
-    // below is saved exactly as it always was
+    // the seat's rows are already in the packs up to the last whole window; the tip record names those groups
+    // and carries the rows past the boundary itself, so the release copies nothing a group already holds.
+    // 0 = nothing to write this way and the whole state below is saved exactly as it always was
     if (wt_groups != nullptr) {
         std::vector<cache_group_id> groups_out;
 
@@ -394,12 +392,12 @@ struct server_sequence {
     // valid while UNSEATED; a seated sequence's prompt is slot->prompt
     server_prompt prompt;
 
-    // [cache-wt] how far write-through had reached when the seat handed the prompt over; the seat's own count
-    // is the live one, this one waits with the prompt and returns on re-seat
+    // how far write-through had reached when the seat handed the prompt over; the seat's own count is the
+    // live one, this one waits with the prompt and returns on re-seat
     int wt_n_tokens = 0;
 
-    // [cache-pack] the row groups of those same tokens, and therefore the window the next snapshot continues
-    // at. it travels with wt_n_tokens because both describe the same written point
+    // the row groups of those same tokens, and therefore the window the next snapshot continues at; it
+    // travels with wt_n_tokens because both describe the same written point
     std::vector<cache_group_id> wt_groups;
 
     // mid-flight generation: non-null while a yielded task waits for a seat
@@ -575,11 +573,11 @@ struct server_slot {
 
     server_prompt prompt;
 
-    // [cache-wt] how far this seat's prompt has been written through to the disk tier. the seat owns it
-    // because during prefill the conversation has no cache entry: the KV is in the pool
+    // how far this seat's prompt has been written through to the disk tier; the seat owns it because during
+    // prefill the conversation has no cache entry - the KV is in the pool
     int wt_n_tokens = 0;
 
-    // [cache-pack] the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
+    // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
@@ -590,13 +588,9 @@ struct server_slot {
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id);
         if (res) {
-            // [cache-wt] those rows are on disk (or came from an entry the seat wrote itself): the cursor
-            // starts where the state starts, not at 0, so a restored conversation does not rewrite its head
-
-            // [cache-pack] and when the entry names its groups, that list *is* part of the written point: take
-            // it. The cursor is the length of the state that came back, which for a record of whole windows is
-            // the list's own end and for one with a tail is past it - the tail rows are on disk too, in the
-            // record. A whole-state entry has no list and the cursor is the same length it always was
+            // those rows are on disk (or came from an entry the seat wrote itself), so the cursor starts where
+            // the state starts, not at 0; and when the entry names its groups, that list is part of the written
+            // point too: it ends at the cursor unless the record carries a tail, whose rows are on disk as well
             wt_groups = prompt_cache.loaded_groups;
             prompt_cache.loaded_groups.clear();
 
@@ -617,7 +611,7 @@ struct server_slot {
         }
 
         prompt.clear();
-        wt_n_tokens = 0; // [cache-wt] the state is gone, so the written point is too
+        wt_n_tokens = 0; // the state is gone, so the written point is too
         wt_groups.clear();
     }
 
@@ -981,7 +975,7 @@ struct server_slot {
         prompt.clear();
         prompt.tokens.has_mtmd = mctx != nullptr;
 
-        s.wt_n_tokens = wt_n_tokens;    // [cache-wt] the written point belongs to the conversation, not the seat
+        s.wt_n_tokens = wt_n_tokens;    // the written point belongs to the conversation, not the seat
         wt_n_tokens   = 0;
         s.wt_groups   = std::move(wt_groups);
         wt_groups.clear();
@@ -1063,7 +1057,7 @@ struct server_slot {
         s.prompt.clear();
         prompt.tokens.has_mtmd = mctx != nullptr;
 
-        wt_n_tokens   = s.wt_n_tokens;  // [cache-wt] and it comes back with the prompt it describes
+        wt_n_tokens   = s.wt_n_tokens;  // and it comes back with the prompt it describes
         s.wt_n_tokens = 0;
         wt_groups     = std::move(s.wt_groups);
         s.wt_groups.clear();
@@ -1725,10 +1719,9 @@ private:
             }
 
             n_live++;
-            // the sequence's own write-through cursor: a conversation whose rows the request already wrote
-            // to disk is adopted here instead of copied out of the pool a second time, and the flush is
-            // exactly where that matters - idle sleep and shutdown are the two moments a file has to be
-            // complete before the process or the model goes
+            // the sequence's own write-through cursor: a conversation whose rows the request already wrote to
+            // disk is adopted here instead of copied out of the pool a second time, which is what makes the
+            // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
             if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s))) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
@@ -1845,13 +1838,9 @@ private:
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
         fp += "|kvu="    + std::to_string((int) params_base.kv_unified);
 
-        // [cache-index] the file's own identity. Everything above describes the *shape* of a state buffer, and
-        // two files of the same architecture, geometry and quantization produce buffers that are identical in
-        // shape and unrelated in meaning: a re-download, a rebuild, or a different fine-tune of the same base all
-        // report the same desc and the same n_embd/n_layer/n_vocab. Their KV is not interchangeable, and a foreign
-        // state blob passes the size checks and decodes as garbage with no error - so the fingerprint carries what
-        // the filesystem knows about the file, its size and its modification time. It errs in the only direction
-        // that is free to err in: a model that was re-copied rather than changed loses its cache and prefills.
+        // the file's own identity. Everything above describes the shape of a state buffer, and two different
+        // models of the same architecture and geometry produce identical shapes whose KV is not interchangeable:
+        // a foreign blob passes the size checks and decodes as garbage, so size and mtime are in the key too.
         const auto stamp = [](const std::string & path) {
             std::error_code ec;
             const auto st = std::filesystem::status(path, ec);
@@ -2327,18 +2316,16 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             prompt_cache->model_key      = build_prompt_cache_model_key();
             prompt_cache->has_mtmd       = mctx != nullptr;
-            // [cache-rank] what a match is worth depends on what the state is: per-token rows match at any
-            // prefix, one position per sequence only at a depth the entry holds a state at
+            // what a match is worth depends on what the state is: per-token rows match at any prefix, one
+            // position per sequence only at a depth the entry holds a state at
             prompt_cache->state_recurrent = ctx_tgt_has_recurrent_state;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
-            // [cache-wt] write-through is inert without a disk tier: the writer has nowhere to write.
-            // -1 means auto: the boundary is priced from the first grouped snapshot's own sizes (see
-            // server_prompt_cache::write_through_groups), and until then a start value keeps the cadence from
-            // being every group. Auto with no row groups writes nothing at all - a whole-state snapshot is the
-            // form the flag exists to avoid
+            // write-through is inert without a disk tier: the writer has nowhere to write. -1 means auto: the
+            // boundary is priced from the first grouped snapshot's own sizes, and a start value keeps the cadence
+            // from being every group until then. Auto with no row groups writes nothing at all
             prompt_cache->wt_auto         = params_base.cache_wt_tokens < 0;
             prompt_cache->wt_tokens       = params_base.cache_wt_tokens >= 0
                 ? params_base.cache_wt_tokens
@@ -2346,8 +2333,8 @@ private:
             prompt_cache->wt_permit_bytes = params_base.cache_wt_permit_mib > 0
                 ? 1024ull*1024ull*(size_t) params_base.cache_wt_permit_mib
                 : server_prompt_cache_wt_permit_default();
-            // [cache-pack] the row-group store sits beside the spill files and needs the same disk tier. A
-            // store that will not open is a warning and a whole-state cache, not a failed start
+            // the row-group store sits beside the spill files and needs the same disk tier; a store that will
+            // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;
@@ -2357,14 +2344,12 @@ private:
                             packs_err.c_str());
                 }
             }
-            // [cache-restore] the restore runs on the server thread, so it is read in units with the task
-            // queue drained around each one: a cancel or a /slots request is answered between units instead
-            // of after the whole state arrived
+            // the restore runs on the server thread, so it is read in units with the task queue drained around
+            // each one: a cancel or a /slots request is answered between units, not after the whole state arrived
             prompt_cache->restore_unit_mib = params_base.cache_restore_unit_mib;
-            // [cache-grid] a spill file carries this much checkpoint state per entry, and that state is what a
-            // conversation restored after a restart resumes from. the writer copies it out of the checkpoints
-            // the slot already holds, so the file's size is bounded here rather than by how many checkpoints a
-            // long conversation accumulated
+            // a spill file carries this much checkpoint state per entry, and that is what a conversation restored
+            // after a restart resumes from; the writer copies it out of the checkpoints the slot already holds, so
+            // the file's size is bounded here, not by how many checkpoints the conversation accumulated
             prompt_cache->spill_ckpt_bytes = 1024ull*1024ull*(size_t) (params_base.cache_spill_ckpt_mib < 0 ? 0 : params_base.cache_spill_ckpt_mib);
             prompt_cache->restore_yield    = [this](const std::function<void()> & work) {
                 queue_tasks.yield_to_queue(std::function<void()>(work));
@@ -2376,10 +2361,9 @@ private:
             // bulk stays on disk until an entry actually wins a prefix match.
             prompt_cache->index_disk();
 
-            // [cache-pack] every record on disk has now said which groups it names, so from here a group with no
-            // record naming it really is free, and trim_disk() may punch one. Until this line the store treats
-            // every group as referenced: at startup, before the records were read, every one of them looked free,
-            // and a store that punched on that would have deleted this server's conversations
+            // every record on disk has now said which groups it names, so from here a group with no record naming
+            // it really is free and trim_disk() may punch one. Until this line the store treats every group as
+            // referenced, because at startup every one of them looks free - punching then deletes conversations
             if (prompt_cache->packs) {
                 prompt_cache->packs->mark_seeded();
             }
@@ -2580,15 +2564,15 @@ private:
         return s.slot != nullptr ? s.slot->prompt : s.prompt;
     }
 
-    // [cache-wt] how far this conversation is known to have reached the disk tier, from whichever side holds
-    // its prompt: the seat while it is driven, the record while it waits
+    // how far this conversation is known to have reached the disk tier, from whichever side holds its prompt:
+    // the seat while it is driven, the record while it waits
     int seq_wt_written(const server_sequence & s) const {
         return s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
     }
 
-    // [cache-pack] the groups that written point was made of, or null when the conversation was written as whole
-    // states. The two travel together, and a save that had the count without the list would write a whole state
-    // over rows the packs already hold
+    // the groups that written point was made of, or null when the conversation was written as whole states; the
+    // two travel together, and a save that had the count without the list would write a whole state over rows
+    // the packs already hold
     const std::vector<cache_group_id> * seq_wt_groups(const server_sequence & s) const {
         const std::vector<cache_group_id> & g = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
         return g.empty() ? nullptr : &g;
@@ -2657,7 +2641,7 @@ private:
             auto & slot = *s.slot;
             GGML_ASSERT(!slot.is_processing());
             slot.prompt.clear();
-            slot.wt_n_tokens = 0; // [cache-wt] the seat holds no conversation now, so it has written nothing
+            slot.wt_n_tokens = 0; // the seat holds no conversation now, so it has written nothing
             slot.wt_groups.clear();
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
             slot.seq    = nullptr;
@@ -2783,8 +2767,8 @@ private:
             }
 
             if (prompt_cache) {
-                // [cache-wt] the seat's written point travels with the save: rows already on disk are adopted,
-                // not copied out of the pool a second time
+                // the seat's written point travels with the save: rows already on disk are adopted, not copied
+                // out of the pool a second time
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
                                                       seq_wt_written(s), seq_wt_groups(s));
                 if (saved) {
@@ -4590,9 +4574,9 @@ private:
                     ret->prompt_save(*prompt_cache);
                 }
 
-                // [cache-restore] the cells are decided before any byte is read: a restore that cannot have
-                // them costs the comparison in the log and nothing else, and its entry stays on disk for the
-                // next turn instead of being read and then refused by the KV cache
+                // the cells are decided before any byte is read: a restore that cannot have them costs the
+                // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
+                // of being read and then refused by the KV cache
                 bool load_now = do_load && pool_room_for_restore(*ret, task.tokens);
 
                 const auto lora = get_task_lora(task);
@@ -6403,9 +6387,9 @@ private:
         return false;
     }
 
-    // [cache-wt] hand the KV rows a seat has just finished prefilling to the disk writer while its request
-    // runs. called after a view decoded, so the rows are whole; the writer is the cache's one thread and a
-    // full permit skips the chunk rather than making the request wait for it
+    // hand the KV rows a seat has just finished prefilling to the disk writer while its request runs; the call
+    // follows a decoded view, so the rows are whole. The writer is the cache's one thread: a full permit skips
+    // the chunk rather than making the request wait for it
     void prompt_write_through_slot(server_slot & slot, bool force) {
         if (!prompt_cache || slot.seq_id < 0 || !slot.task ||
             slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
@@ -6421,32 +6405,24 @@ private:
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
         const int       n       = std::min<int>((int) pos_max + 1, slot.prompt.n_tokens());
 
-        // [cache-pack] a grouped snapshot describes whole windows, so the seat's cursor is a group boundary:
-        // the rows between the boundary and the tip stay in the seat until the next one, and the written point
-        // must not claim them.
-        //
-        // The windows are windows of *positions* and the record's token cut is by index, so the two only line
-        // up while a position is a token index. That holds for a text prompt and fails for a multimodal one,
-        // where one chunk occupies several positions. It is not the sliding window that breaks it: a windowed
-        // cache legitimately reports its lowest retained row at position 31 while the conversation still runs
-        // from 0 (measured on the qwen4exp dummy), and the windows whose rows it dropped simply come back
-        // empty - which is a thing a group list says out loud, not a gap.
+        // a grouped snapshot describes whole windows, so the seat's cursor is a group boundary: the rows between it
+        // and the tip stay in the seat until the next one, and the written point must not claim them. The windows
+        // span *positions* while the record's token cut is by index, so the two line up only while a position is a
+        // token index - a text prompt yes, a multimodal one no, hence the multimodal test on the condition. A
+        // windowed cache reporting its lowest retained row above 0 is not a gap: the windows whose rows it dropped
+        // read back empty.
         const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_mtmd;
 
-        // [cache-wt] auto (-1) is on only where the boundary can be priced, and pricing it means row groups:
-        // the rows are the part a snapshot writes once, and the whole-state form has no such term. A model that
-        // cannot be grouped - sliding-window, multimodal, a store that would not open - therefore keeps the
-        // behaviour of `--cache-wt-tokens 0` rather than getting the 12.7x snapshot instead
+        // auto (-1) is on only where the boundary can be priced, and pricing it means row groups: the rows are
+        // the part a snapshot writes once, and the whole-state form has no such term. A model that cannot be
+        // grouped - sliding-window, multimodal, a store that would not open - keeps `--cache-wt-tokens 0` behaviour
         if (prompt_cache->wt_auto && !grouped) {
             return;
         }
 
-        // [cache-pack] the two cursors describe one written point, so they have to agree: a group list is exactly
-        // the windows below it. Rows past the last boundary are not a window and are not in the list - they wait
-        // in RAM for the next one, or went into the tip record - so the test is the floor, not equality. They
-        // drift apart when the seat takes a state from somewhere the list was not computed over - a cache load, a
-        // seat reused without a clear - and naming those groups for this conversation would put another one's rows
-        // at these positions. Dropping the list costs a re-extraction; keeping a wrong one would cost the answer
+        // the two cursors describe one written point, so they have to agree: rows past the last boundary are not
+        // a window and are not in the list, so the test is the floor, not equality. A list that drifted off the
+        // cursor names another conversation's rows at these positions: drop it, at the cost of a re-extraction
         if (grouped && slot.wt_groups.size() != (size_t) slot.wt_n_tokens / (size_t) prompt_cache->group_tokens) {
             SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
                     slot.wt_n_tokens, slot.wt_groups.size());
@@ -6839,8 +6815,8 @@ private:
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
 
-                    // [cache-wt] the rows this view placed are the ones the writer may copy: nothing here is
-                    // half-written, so a snapshot taken now is a state the next turn can restore
+                    // the rows this view placed are the ones the writer may copy: nothing here is half-written,
+                    // so a snapshot taken now is a state the next turn can restore
                     prompt_write_through();
                 } else {
                     // try again with the updated n_batch
@@ -7018,8 +6994,8 @@ private:
                     slot.prompt.tokens.insert(new_tokens);
                 }
 
-                // [cache-wt] the rows moved: a file written before the shift describes positions that no longer
-                // exist, so nothing of this conversation is on disk any more
+                // the rows moved: a file written before the shift describes positions that no longer exist, so
+                // nothing of this conversation is on disk any more - the cursor and the group list go with it
                 slot.wt_n_tokens = 0;
                 slot.wt_groups.clear();
 
@@ -7762,11 +7738,9 @@ private:
                         return n_tokens > last + params_base.checkpoint_min_step;
                     };
 
-                    // [cache-grid] an absolute grid. the fallback above measures from the last checkpoint, so its
-                    // positions drift (a chain of min_step + 1) and nothing about a conversation read back from
-                    // disk says where a resume point sits. a multiple of checkpoint_grid does: a request that
-                    // diverges from a restored conversation at any depth has a checkpoint within one grid span
-                    // below the point it diverged at, which is what bounds its re-prefill
+                    // an absolute grid: the fallback above measures from the last checkpoint, so its positions
+                    // drift and nothing read back from disk says where a resume point sits. A request that
+                    // diverges at any depth finds a grid point within one span, which bounds its re-prefill
                     const auto is_grid_point = [&](int n_tokens) {
                         return params_base.checkpoint_grid > 0 && n_tokens > 0
                             && n_tokens % params_base.checkpoint_grid == 0;
@@ -7846,8 +7820,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         //  - 30, with the grid on: the tip checkpoint sits above a request that diverges inside
-                        //    the last few tokens of the prompt, so it cannot be used by that request, and without
-                        //    this the deepest thing it can resume at is the last grid point
+                        //    the last few tokens, which then cannot use it and falls back to the last grid point
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
                             int checkpoint_offsets[3] = { 4 + n_ubatch, 4, 0 };
@@ -8316,8 +8289,8 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
-                // [cache-wt] the reply is done and the conversation's rows are final: they go to disk now, so
-                // a later eviction of this entry has nothing left to write
+                // the reply is done and the conversation's rows are final: they go to disk now, so a later
+                // eviction of this entry has nothing left to write
                 prompt_write_through_slot(slot, /*force*/ true);
 
                 slot.print_timings();
@@ -8486,7 +8459,7 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
-                    // [cache-wt] the reply is done, the rows are final: through to disk before the seat lets go
+                    // the reply is done, the rows are final: through to disk before the seat lets go
                     prompt_write_through_slot(slot, /*force*/ true);
 
                     slot.print_timings();
