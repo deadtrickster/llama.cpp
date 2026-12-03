@@ -309,7 +309,7 @@ struct server_batch {
 // cached, or refused (over the limit, or the tier full of entries waiting for the disk unless must_save, for a
 // caller that cannot keep it otherwise); contains() tells the first two apart. n_written: rows already in a file
 static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0,
-        const std::vector<cache_group_id> * wt_groups = nullptr, bool must_save = false) {
+        const std::vector<cache_group_id> * wt_groups = nullptr, const std::vector<cache_group_id> * wt_draft_groups = nullptr, bool must_save = false) {
     if (prompt.tokens.size() == 0) {
         return false;
     }
@@ -330,9 +330,12 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // A list can predate media that joined later; its windows no longer match the token indices.
     if (wt_groups != nullptr && !prompt.tokens.has_media()) {
         std::vector<cache_group_id> groups_out;
+        std::vector<cache_group_id> draft_out;
 
         if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), *wt_groups,
-                    ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true) > 0) {
+                    ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
+                    wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
+                    wt_draft_groups != nullptr ? &draft_out : nullptr) > 0) {
             return true;
         }
     }
@@ -400,6 +403,9 @@ struct server_sequence {
     // the row groups of those same tokens, and therefore the window the next snapshot continues at; it
     // travels with wt_n_tokens because both describe the same written point
     std::vector<cache_group_id> wt_groups;
+
+    // the draft's own cursor, in the same store
+    std::vector<cache_group_id> wt_draft_groups;
 
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
@@ -581,12 +587,16 @@ struct server_slot {
     // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
+    // the same cursor for the draft model's rows, which are their own groups in the same store
+    std::vector<cache_group_id> wt_draft_groups;
+
     // the whole windows seen at the last write-through pass, the line between the backlog and this pass's own windows
     int wt_n_whole = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false) const {
         return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens,
-                wt_groups.empty() ? nullptr : &wt_groups, must_save);
+                wt_groups.empty() ? nullptr : &wt_groups,
+                wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save);
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
@@ -600,6 +610,7 @@ struct server_slot {
                 // the state starts, not at 0; and when the entry names its groups, that list is part of the written
                 // point too: it ends at the cursor unless the record carries a tail, whose rows are on disk as well
                 wt_groups = prompt_cache.loaded_groups;
+                wt_draft_groups = prompt_cache.loaded_draft_groups;
 
                 // a record naming its groups covers whole windows plus a tail shorter than one, so its length is a
                 // written point the list can vouch for. One naming none (a slot save, a whole-state spill) holds
@@ -620,10 +631,12 @@ struct server_slot {
             if (!prompt_cache.loaded_state && prompt.tokens.get_common_prefix(tokens) < wt_n_tokens) {
                 wt_n_tokens = 0;
                 wt_groups.clear();
+                wt_draft_groups.clear();
                 wt_n_whole = 0;
             }
 
             prompt_cache.loaded_groups.clear();
+            prompt_cache.loaded_draft_groups.clear();
             prompt_cache.loaded_state = false;
         } else {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -643,6 +656,7 @@ struct server_slot {
         prompt.clear();
         wt_n_tokens = 0; // the state is gone, so the written point is too
         wt_groups.clear();
+        wt_draft_groups.clear();
         wt_n_whole = 0;
     }
 
@@ -999,6 +1013,8 @@ struct server_slot {
         wt_n_tokens   = 0;
         s.wt_groups   = std::move(wt_groups);
         wt_groups.clear();
+        s.wt_draft_groups = std::move(wt_draft_groups);
+        wt_draft_groups.clear();
         s.wt_n_whole  = wt_n_whole;
         wt_n_whole    = 0;
 
@@ -1083,6 +1099,8 @@ struct server_slot {
         s.wt_n_tokens = 0;
         wt_groups     = std::move(s.wt_groups);
         s.wt_groups.clear();
+        wt_draft_groups   = std::move(s.wt_draft_groups);
+        s.wt_draft_groups.clear();
         wt_n_whole    = s.wt_n_whole;
         s.wt_n_whole  = 0;
 
@@ -1747,7 +1765,7 @@ private:
             // disk is adopted here instead of copied out of the pool a second time, which is what makes the
             // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
             if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s),
-                                    /*must_save*/ true)) {
+                                    seq_wt_draft_groups(s), /*must_save*/ true)) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
                 // the normal case: this conversation is already in the cache, so declining
@@ -2619,6 +2637,11 @@ private:
         return g.empty() ? nullptr : &g;
     }
 
+    const std::vector<cache_group_id> * seq_wt_draft_groups(const server_sequence & s) const {
+        const std::vector<cache_group_id> & g = s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups;
+        return g.empty() ? nullptr : &g;
+    }
+
     // what the context says right now, never a cached copy: it moves
     uint32_t seq_ceiling() const {
         return llama_n_seq_max(ctx_tgt);
@@ -2684,6 +2707,7 @@ private:
             slot.prompt.clear();
             slot.wt_n_tokens = 0; // the seat holds no conversation now, so it has written nothing
             slot.wt_groups.clear();
+            slot.wt_draft_groups.clear();
             slot.wt_n_whole = 0;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
             slot.seq    = nullptr;
@@ -2812,7 +2836,7 @@ private:
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
-                                                      seq_wt_written(s), seq_wt_groups(s), /*must_save*/ force);
+                                                      seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force);
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4415,7 +4439,7 @@ private:
             SRV_TRC("saving idle sequence %d to prompt cache\n", s->seq_id);
 
             const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, prompt,
-                                                 seq_wt_written(*s), seq_wt_groups(*s));
+                                                 seq_wt_written(*s), seq_wt_groups(*s), seq_wt_draft_groups(*s));
             if (saved) {
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                 prompt_cache->update();
@@ -6488,6 +6512,7 @@ private:
         const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_media();
         if (!grouped) {
             slot.wt_groups.clear();
+            slot.wt_draft_groups.clear();
         }
 
         // auto (-1) is on only where the boundary can be priced, and pricing it means row groups: the rows are
@@ -6503,6 +6528,7 @@ private:
             SLT_WRN(slot, "%s", "a chunk did not land, forgetting the group list\n");
 
             slot.wt_groups.clear();
+            slot.wt_draft_groups.clear();
             slot.wt_n_tokens = 0;
         }
 
@@ -6532,13 +6558,15 @@ private:
             const int chunk_windows = prompt_cache->wt_chunk_windows(ctx_tgt, slot.seq_id);
 
             std::vector<cache_group_id> groups;
+            std::vector<cache_group_id> draft_groups;
 
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups,
-                /*tail*/ false, chunk_windows, slot.wt_n_whole);
+                /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups);
 
             if (staged > 0) {
-                slot.wt_groups = std::move(groups);
+                slot.wt_groups       = std::move(groups);
+                slot.wt_draft_groups = std::move(draft_groups);
             }
         } else {
             staged = prompt_cache->write_through(slot.prompt, n_snap, ctx_tgt, ctx_dft, slot.seq_id);
@@ -6634,13 +6662,21 @@ private:
         const bool tail          = remaining <= chunk_windows;
 
         std::vector<cache_group_id> out;
+        std::vector<cache_group_id> out_draft;
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
-                                                                s.seq_id, out, tail, chunk_windows, n_snap / gt);
+                                                                s.seq_id, out, tail, chunk_windows, n_snap / gt,
+                                                                s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
+                                                                &out_draft);
         if (staged == 0) {
             return false; // the permit is full: the next pass asks again
         }
 
         groups  = std::move(out);
+        if (s.slot != nullptr) {
+            s.slot->wt_draft_groups = std::move(out_draft);
+        } else {
+            s.wt_draft_groups = std::move(out_draft);
+        }
         written = (int) groups.size() * gt;
         if (s.slot != nullptr) {
             s.slot->wt_n_whole = n_snap / gt;
