@@ -201,6 +201,11 @@ private:
         uint64_t size   = 0;    // payload bytes, not padded
 
         int refs = 0;
+
+        // a group that a record has named at least once. refs alone cannot tell a dead group from one that is
+        // mid-write - both sit at zero - and punching the second one deletes a conversation that is being
+        // written right now. mark_seeded() says which zero-reference entries are dead, ref() marks the rest
+        bool lived = false;
     };
 
     struct pack {
