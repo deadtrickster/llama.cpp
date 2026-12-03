@@ -285,3 +285,75 @@ def test_the_draft_rows_are_written_once_not_with_every_record(tmp_path):
                     f"the store wrote any of them: {[l for l in text.splitlines() if 'L2:' in l][-6:]}")
     assert float(draft) < 0.2, \
         f"the record still carries {draft} MiB of draft state at {tokens} tokens, rows the store already has: {recs}"
+
+
+# a pass that put new rows in the store, whether or not it named them
+ROWS_NEW = re.compile(r"\+ (\d+) of (\d+) row groups new")
+
+
+
+def cadence_server(cache_dir: str, log: str, record_tokens: int) -> ServerProcess:
+    sp = ServerPreset.tinyllama2()
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 1024
+    sp.n_batch = N_BATCH
+    sp.n_ubatch = N_BATCH
+    sp.temperature = 0.0
+    sp.cache_ram = 16
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = WT_TOKENS
+    sp.cache_group_tokens = WT_TOKENS
+    sp.cache_record_tokens = record_tokens
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def run_cadence(cache_dir: str, log: str, record_tokens: int, prompt: str) -> str:
+    os.makedirs(cache_dir)
+    server = cadence_server(cache_dir, log, record_tokens)
+    server.start()
+
+    try:
+        complete(server, prompt)
+        text = settle(server, log, lambda t: len(records(t)) >= 1)
+    finally:
+        server.stop()
+
+    return text
+
+
+def test_a_record_lags_its_rows_by_the_cadence(tmp_path):
+    """The rows of a snapshot are written once and never again; its record - the state a span cannot carry -
+    is rewritten whole by every pass. With a cadence the passes in between stage their rows and name nothing,
+    so the same conversation is named 4 times instead of 17."""
+    prompt = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 12
+
+    every = run_cadence(str(tmp_path / "every"), str(tmp_path / "every.log"), 0, prompt)
+    lagged = run_cadence(str(tmp_path / "lagged"), str(tmp_path / "lagged.log"), 4 * WT_TOKENS, prompt)
+
+    rec_every = records(every)
+    rec_lagged = records(lagged)
+
+    assert rec_every, f"precondition: no record landed at all: {[l for l in every.splitlines() if 'L2:' in l][-4:]}"
+    assert int(max(r[0] for r in rec_every)) >= 4 * WT_TOKENS, \
+        f"precondition: the every-pass run made no record past the cadence: {rec_every}"
+
+    # every pass names the list, so its records sit one window apart; the cadence puts them a cadence apart,
+    # and the rows of the passes in between are in the store all the same
+    def gaps(recs: list) -> set:
+        lens = sorted(int(r[0]) for r in recs)
+        return {b - a for a, b in zip(lens, lens[1:])}
+
+    assert gaps(rec_lagged) == {4 * WT_TOKENS}, \
+        (f"the records of the lagged run came {sorted(gaps(rec_lagged))} tokens apart, not one per cadence of "
+         f"{4 * WT_TOKENS}: {rec_lagged}")
+    assert 4 * WT_TOKENS not in gaps(rec_every), \
+        f"the every-pass run skipped records it should have written: {rec_every}"
+
+    assert len(rec_lagged) * 2 <= len(rec_every), \
+        (f"the cadence barely moved the record count: {len(rec_lagged)} against {len(rec_every)} records for "
+         f"the same rows")
