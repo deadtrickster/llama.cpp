@@ -167,6 +167,31 @@ void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
     kv_idx ->state_read(io, seq_id, flags);
 }
 
+// [cache-span] see llama_memory_i. the index rows are keyed by the same positions as the rows they select, so a
+// window is both sections of that window and nothing else
+bool llama_kv_cache_msa::state_span_supported() const {
+    return kv_base->state_span_supported() && kv_idx->state_span_supported();
+}
+
+void llama_kv_cache_msa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    kv_base->state_write_span(io, seq_id, p0, p1);
+    kv_idx ->state_write_span(io, seq_id, p0, p1);
+}
+
+void llama_kv_cache_msa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    try {
+        kv_base->state_read_span(io, seq_id);
+        kv_idx ->state_read_span(io, seq_id);
+    } catch (...) {
+        // one window, two sections: rows the selector has no entry for are rows the model would attend to by
+        // accident, so the sequence goes with the exception and the caller prefills
+        kv_base->state_clear(seq_id);
+        kv_idx ->state_clear(seq_id);
+
+        throw;
+    }
+}
+
 llama_kv_cache * llama_kv_cache_msa::get_base() const {
     return kv_base.get();
 }

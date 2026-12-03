@@ -243,6 +243,32 @@ void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_
     kv_swa->state_read(io, seq_id, flags);
 }
 
+// [cache-span] see llama_memory_i. three row sections make one window here: the MLA rows, the indexer rows that
+// score them, and the sliding-window rows
+bool llama_kv_cache_dsa_iswa::state_span_supported() const {
+    return kv_dsa->state_span_supported() && kv_swa->state_span_supported();
+}
+
+void llama_kv_cache_dsa_iswa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    kv_dsa->state_write_span(io, seq_id, p0, p1);
+    kv_swa->state_write_span(io, seq_id, p0, p1);
+}
+
+void llama_kv_cache_dsa_iswa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    try {
+        kv_dsa->state_read_span(io, seq_id);
+        kv_swa->state_read_span(io, seq_id);
+    } catch (...) {
+        // one window, three sections: the inner dsa has already given up its own rows, so take the sequence from
+        // the SWA half too rather than leave layers with rows their selectors do not know about
+        kv_dsa->get_mla()->state_clear(seq_id);
+        kv_dsa->get_lid()->state_clear(seq_id);
+        kv_swa->state_clear(seq_id);
+
+        throw;
+    }
+}
+
 llama_kv_cache_dsa * llama_kv_cache_dsa_iswa::get_dsa() const {
     return kv_dsa.get();
 }

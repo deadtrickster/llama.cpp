@@ -326,6 +326,41 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
     mem_recr->state_write(io, seq_id, flags);
 }
 
+// [cache-span] the row sections of a window: attention, then the indexer when this memory owns one, and never
+// the recurrent half. mem_recr->state_write() has no notion of a position - one row holds a whole sequence's
+// state - so a span that included it would be a span claiming to hold rows that do not exist. the recurrent state
+// travels another way: a context checkpoint already carries exactly it (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+bool llama_memory_hybrid::state_span_supported() const {
+    return mem_attn->state_span_supported() && (!mem_idx || mem_idx->state_span_supported());
+}
+
+void llama_memory_hybrid::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    mem_attn->state_write_span(io, seq_id, p0, p1);
+
+    if (mem_idx) {
+        mem_idx->state_write_span(io, seq_id, p0, p1);
+    }
+}
+
+void llama_memory_hybrid::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    try {
+        mem_attn->state_read_span(io, seq_id);
+
+        if (mem_idx) {
+            mem_idx->state_read_span(io, seq_id);
+        }
+    } catch (...) {
+        // the indexer rows select the attention rows, so a window one of the two has and the other does not is a
+        // model attending to rows it cannot name. as in state_read(), the sequence is left empty in both
+        mem_attn->state_clear(seq_id);
+        if (mem_idx) {
+            mem_idx->state_clear(seq_id);
+        }
+
+        throw;
+    }
+}
+
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     mem_attn->state_read(io, seq_id, flags);
 

@@ -189,6 +189,31 @@ void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
     }
 }
 
+// [cache-span] see llama_memory_i. the indexer rows are keyed by the same positions as the MLA rows they score,
+// so a window is both sections of that window and nothing else
+bool llama_kv_cache_dsa::state_span_supported() const {
+    return kv_mla->state_span_supported() && kv_lid->state_span_supported();
+}
+
+void llama_kv_cache_dsa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    kv_mla->state_write_span(io, seq_id, p0, p1);
+    kv_lid->state_write_span(io, seq_id, p0, p1);
+}
+
+void llama_kv_cache_dsa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    try {
+        kv_mla->state_read_span(io, seq_id);
+        kv_lid->state_read_span(io, seq_id);
+    } catch (...) {
+        // as in state_read(): the two sections are one window, and a window the indexer cannot score is not a
+        // window worth keeping. the caller gets the exception and prefills
+        kv_mla->state_clear(seq_id);
+        kv_lid->state_clear(seq_id);
+
+        throw;
+    }
+}
+
 llama_kv_cache * llama_kv_cache_dsa::get_mla() const {
     return kv_mla.get();
 }

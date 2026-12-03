@@ -176,3 +176,33 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// [cache-span] a position window over the row-addressable part of one sequence's state
+//
+// for a store that keeps KV rows in content-addressed groups (docs/cache-tier-plan.md, phase 4). a span is the
+// rows of seq_id whose absolute position is in [p0, p1), written in ascending position order and read back into a
+// sequence that already holds other rows. llama_state_seq_get_data_ext does neither: it emits every row of the
+// sequence in cell-index order, so the bytes depend on the pool's history, and its read empties the destination
+// first, so a conversation cannot be assembled out of pieces.
+//
+// the stream is self-describing (each row carries its absolute position) but it is NOT a llama_state_seq_* stream:
+// no io_magic, no seq_id. a group of rows belongs to a model and a window, not to a seat, and putting either
+// identity in the bytes would make the same KV hash differently.
+//
+
+// false when the model has no row-addressable state to group - a recurrent-only model holds one row per sequence
+// - or its cache shares another one's cells. check this instead of calling the three functions below and taking
+// the abort they raise on an unsupported backend
+LLAMA_API bool llama_state_seq_span_supported(struct llama_context * ctx);
+
+// the size in bytes of the span [p0, p1) of seq_id, or 0 on error
+LLAMA_API size_t llama_state_seq_get_size_span(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
+// write that span into dst; returns the bytes written, 0 on error
+LLAMA_API size_t llama_state_seq_get_data_span(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
+// add the rows of a span written by the call above to seq_id, leaving the rows it already holds in place.
+// returns the bytes consumed, 0 on error - and on error only the rows of this span are rolled back, the
+// conversation the sequence came with survives
+LLAMA_API size_t llama_state_seq_set_data_span(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
