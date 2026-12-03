@@ -391,6 +391,58 @@ Items, in the order they can be landed and each one tested:
   prefix of a damaged record at scan.
 - Test: corrupt the tail of a record; restart; the valid prefix restores.
 
+- **5a** - the fingerprint carries the file, not only its shape.
+  - `build_prompt_cache_model_key()` hashed everything about a state buffer's *shape* - the architecture desc,
+    `n_embd`/`n_layer`/`n_vocab`, `n_params`, `n_ctx`, the KV element types, `kv_unified`, the draft model's desc -
+    and the path the model came from. Two GGUFs of the same architecture, geometry and quantization are
+    indistinguishable by every one of those and unrelated in meaning: a rebuild, a re-download, a different
+    fine-tune of the same base. Their KV is not interchangeable, and the comment above that function already says
+    what that costs - *a foreign KV blob passes the size checks in `llama_state_seq_set_data_ext` and then decodes
+    as garbage, with no error*. The key now also carries `|file=<size>:<mtime_ns>` for the model and, when one is
+    attached, for the draft.
+  - **What it costs.** A model file that is re-copied rather than changed - a plain `cp`, a re-download of the
+    same bytes, anything that rewrites the timestamp - loses its disk cache and prefills again. That is the only
+    direction this check can err in, and it is the cheap one: erring the other way costs the answer. Nothing in
+    the running server touches the model file's mtime, so within one process the key is stable, including across
+    a sleep/wake reload.
+  - **Test.** `test_a_replaced_model_file_starts_a_new_cache_namespace`: three servers, one model file at one
+    path, one cache directory. A conversation on the first; `os.utime` moves the file's mtime by an hour with the
+    bytes untouched; the second must not read what the first wrote (and must write under a key of its own); the
+    third, with the original stamp put back, must. Failing before, on a build of the committed tree:
+    `index_disk: - L2: indexed 1 cache entries from disk (171 tokens, 1.273 MiB)` and
+    `unspill: - L2: restored 171 tokens (1.273 MiB) ... from l2p-qwen4exp-5b098c779f1ad964-171-...spill`, the
+    follow-up turn served with `cache_n: 171, prompt_n: 8`. Two things the test had to learn, both recorded in it:
+    a re-send of the *same* prompt is refused for this model (its recurrent state sits at the entry's tip, so only
+    a turn that goes past the tip reads it - servers two and three ask for the entry's tokens plus eight more), and
+    the timestamp has to be restored in nanoseconds, because the fingerprint carries the filesystem's resolution
+    and a float-seconds round trip moves it by itself.
+  - **`test_a_truncated_record_is_a_miss_and_not_a_wrong_answer`** is the phase's corrupt-the-tail test, in the
+    form the current format supports: half of a whole-state record is removed, a server is started over the
+    directory and asks for a turn past the entry's tip. The header is read at scan and the payload only at
+    restore, so the file is indexed as though it were whole and the failure surfaces mid-read - the worst place
+    for it, with the seat already committed. It must be a miss: the read refuses with `truncated payload`, nothing
+    is restored, `cache_n` is 0, and the turn's answer is identical to the same turn against an empty cache.
+    Nothing pinned this before - the damaged-pack test covers the groups, whose bytes verify by hash.
+  - **Regression (5a).** The same nine cache/slot files: **51 passed, 9 failed**, and the nine are the known
+    ones - the five `test_slot_save.py` image cases (they download their media, and this box has no network),
+    `test_a_spill_does_not_stall_a_running_generation`, `test_prompt_cache_swa_window`, and both
+    `test_suspended_task_survives_shutdown` variants. The two shutdown variants failing together is load, not
+    the key: run alone they pass, as they have every other time. Nothing in the run touched the fingerprint
+    except through the file names, which is the point - every cache test that spans two server processes still
+    finds its own records, because the model file's stamp does not move under a running test.
+  - **What is left of the phase, and why it is a format change.** A versioned manifest written last; the tokens
+    re-verified at restore; salvage of a damaged record's *valid prefix*. Where the ground stands after 4d: a
+    group is read by hash and a mismatch is a miss; a record whose payload is shorter than its header promises is
+    refused by the read (now tested above); a grouped record re-reads its header and compares its group list
+    before installing anything (`no longer holds the N row groups this entry names`), which is the token
+    re-verification that matters for that form, because it is the one whose file can be replaced under an index
+    entry. What is not covered is a record whose payload is the right length and the wrong bytes - no checksum
+    covers it - and a *prefix* of an opaque state blob is not something that can be installed safely. Salvaging
+    the shorter prefix that a grouped record does have (its whole windows, in packs that verify) means a record
+    version that says what each of its parts is and how long it is: a new version, written with a length and a
+    checksum per section. That is the remaining work of phase 5, and it is the one thing in the plan so far that
+    changes the on-disk format rather than what is written into it.
+
 ## Out of scope
 
 - Cross-server cache sharing. The llama-router keeps each conversation on the server that holds
