@@ -693,6 +693,10 @@ struct common_params {
     // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state
     int32_t cache_group_tokens   = 256;
+    // a record names the whole window list, and the part of it a pass rewrites is the state a span cannot carry:
+    // writing that with every pass is the remaining amplification. N defers the record until the rows past the
+    // newest one reach N tokens; 0 = a record with every pass
+    int32_t cache_record_tokens  = 0;
     int32_t cache_wt_permit_mib  = 0;    // host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
     int32_t cache_restore_unit_mib = 256; // read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)

@@ -144,6 +144,7 @@ class ServerProcess:
     cache_wt_tokens: int | None = None
     cache_wt_permit_mib: int | None = None
     cache_group_tokens: int | None = None
+    cache_record_tokens: int | None = None
     cache_reap_seconds: int | None = None
     cache_restore_unit_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
@@ -374,6 +375,8 @@ class ServerProcess:
             server_args.extend(["--cache-wt-permit-mib", self.cache_wt_permit_mib])
         if self.cache_group_tokens is not None:
             server_args.extend(["--cache-group-tokens", self.cache_group_tokens])
+        if self.cache_record_tokens is not None:
+            server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
         if self.cache_restore_unit_mib is not None:
             server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
         if self.cache_spill_checkpoint_mib is not None:
