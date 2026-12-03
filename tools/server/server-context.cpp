@@ -2441,6 +2441,13 @@ private:
             if (prompt_cache->packs_ckpt) {
                 prompt_cache->packs_ckpt->mark_seeded();
             }
+
+            // and give back what no record names, now that the records have spoken: a directory that took a
+            // crash, or a replica that punched late, otherwise holds its dead groups until some request happens
+            // to run trim_disk() - which on an idle server is never
+            if (prompt_cache->bytes_reclaimable() > 0) {
+                prompt_cache->reclaim_packs();
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
