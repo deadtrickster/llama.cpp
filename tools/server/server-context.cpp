@@ -585,26 +585,41 @@ struct server_slot {
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id);
         if (res) {
-            // those rows are on disk (or came from an entry the seat wrote itself), so the cursor starts where
-            // the state starts, not at 0; and when the entry names its groups, that list is part of the written
-            // point too: it ends at the cursor unless the record carries a tail, whose rows are on disk as well
-            wt_groups = prompt_cache.loaded_groups;
+            // only a load that installed a state says where the seat's written point is: one that installed nothing
+            // leaves the KV as it was, and the cursor describing it has to stay put, or the next boundary
+            // re-extracts the whole conversation on the server thread to write nothing new
+            if (prompt_cache.loaded_state) {
+                // those rows are on disk (or came from an entry the seat wrote itself), so the cursor starts where
+                // the state starts, not at 0; and when the entry names its groups, that list is part of the written
+                // point too: it ends at the cursor unless the record carries a tail, whose rows are on disk as well
+                wt_groups = prompt_cache.loaded_groups;
+
+                // a record that names its groups covers whole windows plus a tail shorter than one, so its length is
+                // a written point the list can account for. A record that names none - the whole-state form, which is
+                // what a slot save leaves and what the ladder spills when it evicts a grouped entry - holds rows that
+                // no window names. Starting the cursor at its length leaves the seat claiming tokens its list cannot
+                // show: prompt_write_through_slot() finds the pair inconsistent, drops the list and then measures the
+                // next snapshot from a point it cannot name, so nothing is written through until a forced snapshot at
+                // the end of a generation re-extracts every window at once. Start at the boundary the list does cover:
+                // the first snapshot re-reads those windows, the store says it already holds them, and from there the
+                // seat is back on its normal cadence.
+                const bool grouped = prompt_cache.groups_enabled(ctx_tgt) && !prompt.tokens.has_media();
+
+                wt_n_tokens = grouped
+                    ? (int) wt_groups.size() * prompt_cache.group_tokens
+                    : prompt.n_tokens();
+            }
+
+            // a load that installed nothing leaves the KV where it was, so the written point may only survive as
+            // far as this request still agrees with that KV: past the shared prefix the rows the cursor names
+            // belong to a conversation this prompt never had
+            if (!prompt_cache.loaded_state && prompt.tokens.get_common_prefix(tokens) < wt_n_tokens) {
+                wt_n_tokens = 0;
+                wt_groups.clear();
+            }
+
             prompt_cache.loaded_groups.clear();
-
-            // a record that names its groups covers whole windows plus a tail shorter than one, so its length is
-            // a written point the list can account for. A record that names none - the whole-state form, which is
-            // what a slot save leaves and what the ladder spills when it evicts a grouped entry - holds rows that
-            // no window names. Starting the cursor at its length leaves the seat claiming tokens its list cannot
-            // show: prompt_write_through_slot() finds the pair inconsistent, drops the list and then measures the
-            // next snapshot from a point it cannot name, so nothing is written through until a forced snapshot at
-            // the end of a generation re-extracts every window at once. Start at the boundary the list does cover:
-            // the first snapshot re-reads those windows, the store says it already holds them, and from there the
-            // seat is back on its normal cadence.
-            const bool grouped = prompt_cache.groups_enabled(ctx_tgt) && !prompt.tokens.has_media();
-
-            wt_n_tokens = grouped
-                ? (int) wt_groups.size() * prompt_cache.group_tokens
-                : prompt.n_tokens();
+            prompt_cache.loaded_state = false;
         } else {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
