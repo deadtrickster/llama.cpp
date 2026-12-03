@@ -1,0 +1,781 @@
+#include "cache-pack.h"
+
+#include "log.h"
+
+#include "hash/xxhash/xxhash.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+#if defined(_WIN32)
+#  define LLAMA_PACK_PUNCH_SUPPORTED 0
+#else
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#  if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+#    define LLAMA_PACK_PUNCH_SUPPORTED 1
+#  else
+#    define LLAMA_PACK_PUNCH_SUPPORTED 0
+#  endif
+#endif
+
+//
+// [cache-pack] see cache-pack.h for what this store is for and which properties it owes the caller.
+//
+// the file layout, one pack:
+//
+//   pkp-<model_key>-<seq>.pack   the payloads, each at a 4 KiB aligned offset, zero-padded to the next
+//   pkp-<model_key>-<seq>.log    one fixed-size record per append, appended after the payload it describes
+//
+// the payload is written and flushed before its journal record, so a record is proof that the bytes are there.
+// the other order would let a record name bytes a crash never wrote, and a group that reads back short is worse
+// than a group that was never stored: the record that names it believes it has that part of the conversation.
+//
+// nothing is written back in place, so a crash costs the journal tail. the index is rebuilt from the journals at
+// open, and a record that fails its own checksum ends the replay - everything after it is untrustworthy, because
+// a torn write can land in the middle of a record and the records after it may be shifted rather than missing.
+//
+
+std::string cache_group_key::to_string() const {
+    std::ostringstream ss;
+
+    ss << model_key << "/" << pos_lo << "+" << n_window;
+
+    return ss.str();
+}
+
+cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes) :
+    dir_(std::move(dir)),
+    model_key_(std::move(model_key)),
+    n_window_(n_window),
+    pack_max_bytes_(pack_max_bytes < 1ull << 20 ? 1ull << 20 : pack_max_bytes) {
+    // a pack smaller than a MiB would rotate on every couple of groups and each rotation is a new pair of files
+}
+
+uint64_t cache_pack_store::model_hash() const {
+    return XXH64(model_key_.data(), model_key_.size(), 0);
+}
+
+void cache_pack_store::hash128(const void * data, size_t n, uint64_t & hash_hi, uint64_t & hash_lo) {
+    const XXH128_hash_t h = XXH3_128bits(data, n);
+
+    hash_lo = h.low64;
+    hash_hi = h.high64;
+}
+
+std::string cache_pack_store::pack_path(const std::string & dir, const std::string & model_key, uint64_t seq) {
+    std::ostringstream ss;
+
+    ss << "pkp-" << model_key << "-" << std::setfill('0') << std::setw(6) << seq << ".pack";
+
+    return dir + "/" + ss.str();
+}
+
+bool cache_pack_store::parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq) {
+    const std::string prefix = "pkp-" + model_key + "-";
+    const std::string suffix = ".pack";
+
+    if (name.size() <= prefix.size() + suffix.size() || name.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+
+    if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+
+    const std::string mid = name.substr(prefix.size(), name.size() - suffix.size() - prefix.size());
+
+    if (mid.empty() || mid.size() > 12) {
+        return false;
+    }
+
+    uint64_t v = 0;
+
+    for (const char c : mid) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+
+        v = v * 10 + (uint64_t) (c - '0');
+    }
+
+    seq = v;
+
+    return true;
+}
+
+bool cache_pack_store::open(std::string & err) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    index_.clear();
+    packs_.clear();
+    current_        = -1;
+    seeded_         = false;   // a fresh index has heard from no record yet
+    n_torn_records_ = 0;
+
+    std::error_code ec;
+
+    if (!std::filesystem::exists(dir_, ec)) {
+        std::filesystem::create_directories(dir_, ec);
+
+        if (ec) {
+            err = "cannot create " + dir_ + ": " + ec.message();
+            return false;
+        }
+    }
+
+    // collect this model's packs. the journal of a pack is its .log with the same stem, so a pack left behind
+    // by a version that named files differently is simply not seen - and not deleted either
+    std::vector<uint64_t> seqs;
+
+    for (const auto & item : std::filesystem::directory_iterator(dir_, ec)) {
+        if (!item.is_regular_file()) {
+            continue;
+        }
+
+        uint64_t seq = 0;
+
+        if (parse_pack_name(item.path().filename().string(), model_key_, seq)) {
+            seqs.push_back(seq);
+        }
+    }
+
+    std::sort(seqs.begin(), seqs.end());
+
+    for (const uint64_t seq : seqs) {
+        pack p;
+
+        p.path    = pack_path(dir_, model_key_, seq);
+        p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
+        p.seq     = seq;
+        p.file    = std::filesystem::file_size(p.path, ec);
+        p.cursor  = 0;
+
+        replay(p);
+
+        packs_.push_back(std::move(p));
+    }
+
+    // append to the newest pack until it passes the cap. an older pack with room left is not reused: a group
+    // written into the middle of a pack that has since been punched would make the pack's write cursor
+    // meaningless, and the cursor is what the dead-tail reclaim trusts
+    for (int i = (int) packs_.size() - 1; i >= 0; --i) {
+        if (packs_[i].cursor < pack_max_bytes_) {
+            current_ = i;
+            break;
+        }
+    }
+
+    return true;
+}
+
+bool cache_pack_store::replay(pack & p) {
+    std::ifstream f(p.journal, std::ios::binary);
+
+    if (!f) {
+        // a pack with no journal is a pack whose first append never landed. its bytes are unreachable, which is
+        // what the dead-tail pass in reclaim() is for, so the pack is kept and starts empty
+        return true;
+    }
+
+    while (true) {
+        record rec;
+
+        if (!f.read(reinterpret_cast<char *>(&rec), sizeof(rec))) {
+            // a clean end reads nothing; anything less than a whole record is a tail a crash left, which is worth
+            // saying out loud because it means a group was written and is now unreachable
+            if (f.gcount() > 0) {
+                n_torn_records_++;
+
+                LOG_WRN("cache pack: %s: journal ends with %lld of %zu bytes - ignoring the tail\n",
+                        p.journal.c_str(), (long long) f.gcount(), sizeof(rec));
+            }
+
+            break;
+        }
+
+        const uint64_t crc = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
+
+        if (rec.magic != REC_MAGIC || rec.type != TYPE_APPEND || rec.crc != crc) {
+            n_torn_records_++;
+            LOG_WRN("cache pack: %s: torn journal record at %llu - ignoring the rest of it\n",
+                    p.journal.c_str(), (unsigned long long) (f.tellg() - (std::streampos) sizeof(rec)));
+            break;
+        }
+
+        if (rec.model_hash != model_hash()) {
+            // another model's journal under a name this model owns. not ours to read, and not ours to keep:
+            // stop, because the records after it cannot be trusted to be any particular model's either
+            LOG_WRN("cache pack: %s: journal is for another model - ignoring it\n", p.journal.c_str());
+            break;
+        }
+
+        if (rec.n_window <= 0 || rec.size == 0 || rec.offset % ALIGN != 0) {
+            n_torn_records_++;
+            LOG_WRN("cache pack: %s: impossible record (window %d, size %llu, offset %llu) - ignoring the rest\n",
+                    p.journal.c_str(), rec.n_window, (unsigned long long) rec.size, (unsigned long long) rec.offset);
+            break;
+        }
+
+        if (rec.offset + rec.size > p.file) {
+            // the record says the bytes are there and the file says they are not. stop: the payload write is
+            // what precedes the record, so a record this far in means later records name later offsets that
+            // may well be intact, but a group that reads back short would be restored as the conversation
+            n_torn_records_++;
+            LOG_WRN("cache pack: %s: record names %llu bytes at %llu, the pack is %llu - ignoring the rest\n",
+                    p.journal.c_str(), (unsigned long long) rec.size, (unsigned long long) rec.offset,
+                    (unsigned long long) p.file);
+            break;
+        }
+
+        cache_group_id id;
+
+        id.key       = cache_group_key { model_key_, rec.pos_lo, rec.n_window };
+        id.hash_hi   = rec.hash_hi;
+        id.hash_lo   = rec.hash_lo;
+
+        entry e;
+
+        e.id     = id;
+        e.pack   = (int) packs_.size(); // the pack being replayed is not in packs_ yet - this is its index
+        e.offset = rec.offset;
+        e.size   = rec.size;
+
+        index_.emplace(std::move(id), e);
+
+        p.cursor = std::max(p.cursor, align_up(rec.offset + rec.size));
+    }
+
+    return true;
+}
+
+cache_pack_store::pack & cache_pack_store::current_pack() {
+    if (current_ >= 0 && packs_[current_].cursor < pack_max_bytes_) {
+        return packs_[current_];
+    }
+
+    pack p;
+
+    p.seq = packs_.empty() ? 0 : packs_.back().seq + 1;
+
+    for (;;) {
+        p.path    = pack_path(dir_, model_key_, p.seq);
+        p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
+
+        if (!std::filesystem::exists(p.path)) {
+            break;
+        }
+
+        p.seq++; // a pack was removed from the index but its file is still there: do not write over it
+    }
+
+    p.file   = 0;
+    p.cursor = 0;
+
+    packs_.push_back(p);
+    current_ = (int) packs_.size() - 1;
+
+    LOG_INF("cache pack: new pack %s\n", p.path.c_str());
+
+    return packs_.back();
+}
+
+bool cache_pack_store::journal_append(pack & p, const record & rec, std::string & err) {
+    std::ofstream f(p.journal, std::ios::binary | std::ios::app);
+
+    if (!f) {
+        err = "cannot open " + p.journal + " for append";
+        return false;
+    }
+
+    if (!f.write(reinterpret_cast<const char *>(&rec), sizeof(rec))) {
+        err = "cannot append to " + p.journal;
+        return false;
+    }
+
+    f.flush();
+
+    if (!f) {
+        err = "cannot flush " + p.journal;
+        return false;
+    }
+
+    return true;
+}
+
+bool cache_pack_store::append(const cache_group_key & key, const void * data, size_t n, cache_group_append & out, std::string & err) {
+    out = cache_group_append {};
+
+    if (n == 0) {
+        err = "empty group";
+        return false;
+    }
+
+    if (key.n_window <= 0) {
+        err = "the group key needs a window length";
+        return false;
+    }
+
+    if (key.n_window != n_window_) {
+        // one pack holds one window size. a group of another width would be indexed under a key the next server
+        // reads back with this store's window, and the rows it restores would be the wrong span of positions
+        err = "group window " + std::to_string(key.n_window) + " does not match this store's " + std::to_string(n_window_);
+        return false;
+    }
+
+    cache_group_id id;
+
+    id.key = key;
+
+    hash128(data, n, id.hash_hi, id.hash_lo);
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    if (index_.count(id)) {
+        // the same window with the same bytes. this is the case the store exists for, and the reason the hash is
+        // over the whole span blob: the span stream carries no sequence id, so a shared prefix hashes the same
+        // whoever held it (see llama_memory_i::state_write_span)
+        out.id        = std::move(id);
+        out.deduped   = true;
+        out.bytes_written = 0;
+
+        return true;
+    }
+
+    pack & p = current_pack();
+
+    const uint64_t offset = p.cursor;
+    const uint64_t padded = align_up(offset + n);
+
+    {
+        // write at the cursor, not at the end: a dead tail a crash left before its journal record is exactly the
+        // space this reuses, and the padding keeps the next group's range off this one's punch hole.
+        //
+        // r+ and not out|ate: an ofstream opened for writing alone *truncates the file when it opens*, so an
+        // append would delete every group the pack already held and leave a sparse hole where they were - the
+        // journal would go on describing bytes that are gone. app mode creates the file without touching an
+        // existing one, and r+ cannot create, so the two in that order
+        {
+            std::ofstream create(p.path, std::ios::binary | std::ios::app);
+
+            if (!create) {
+                err = "cannot create " + p.path;
+                return false;
+            }
+        }
+
+        std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
+
+        if (!f) {
+            err = "cannot open " + p.path + " for writing";
+            return false;
+        }
+
+        if (!f.seekp((std::streampos) offset)) {
+            err = "cannot seek " + p.path + " to " + std::to_string(offset);
+            return false;
+        }
+
+        if (!f.write(static_cast<const char *>(data), n)) {
+            err = "cannot write " + p.path;
+            return false;
+        }
+
+        if (padded > offset + n) {
+            static const char zeros[ALIGN] = {};
+
+            if (!f.write(zeros, padded - (offset + n))) {
+                err = "cannot pad " + p.path;
+                return false;
+            }
+        }
+
+        f.flush();
+
+        if (!f) {
+            err = "cannot flush " + p.path;
+            return false;
+        }
+
+        std::error_code ec;
+
+        p.file = std::filesystem::file_size(p.path, ec);
+
+        if (ec) {
+            err = "cannot stat " + p.path;
+            return false;
+        }
+    }
+
+    record rec;
+
+    rec.magic      = REC_MAGIC;
+    rec.type       = TYPE_APPEND;
+    rec.pos_lo     = key.pos_lo;
+    rec.n_window   = key.n_window;
+    rec.model_hash = model_hash();
+    rec.hash_hi    = id.hash_hi;
+    rec.hash_lo    = id.hash_lo;
+    rec.offset     = offset;
+    rec.size       = n;
+    rec.crc        = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
+
+    if (!journal_append(p, rec, err)) {
+        // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
+        // tail the index does not claim, and the conversation in RAM never learns the write was attempted
+        return false;
+    }
+
+    entry e;
+
+    e.id     = id;
+    e.pack   = current_;
+    e.offset = offset;
+    e.size   = n;
+
+    index_.emplace(id, e);
+
+    p.cursor = padded;
+
+    out.id            = std::move(id);
+    out.bytes_written = n;
+
+    return true;
+}
+
+bool cache_pack_store::exists(const cache_group_id & id) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    return index_.count(id) != 0;
+}
+
+bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & out, bool verify, std::string & err) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const auto it = index_.find(id);
+
+    if (it == index_.end()) {
+        err = "no group for " + id.key.to_string();
+        return false;
+    }
+
+    if (it->second.pack < 0 || (size_t) it->second.pack >= packs_.size()) {
+        err = "group points at a pack that is not open";
+        return false;
+    }
+
+    const pack & p = packs_[it->second.pack];
+
+    std::ifstream f(p.path, std::ios::binary);
+
+    if (!f) {
+        err = "cannot open " + p.path;
+        return false;
+    }
+
+    out.assign(it->second.size, 0);
+
+    f.seekg((std::streampos) it->second.offset);
+
+    if (!f.read(reinterpret_cast<char *>(out.data()), out.size())) {
+        err = "cannot read " + std::to_string(out.size()) + " bytes at " + std::to_string(it->second.offset) + " of " + p.path;
+        return false;
+    }
+
+    if (verify) {
+        uint64_t hi = 0;
+        uint64_t lo = 0;
+
+        hash128(out.data(), out.size(), hi, lo);
+
+        if (hi != id.hash_hi || lo != id.hash_lo) {
+            out.clear();
+
+            err = "group " + id.key.to_string() + " does not hash to what the journal says - it is not this conversation's rows";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool cache_pack_store::ref(const cache_group_id & id) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const auto it = index_.find(id);
+
+    if (it == index_.end()) {
+        return false;
+    }
+
+    it->second.refs++;
+
+    return true;
+}
+
+bool cache_pack_store::unref(const cache_group_id & id) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const auto it = index_.find(id);
+
+    if (it == index_.end()) {
+        return false;
+    }
+
+    if (it->second.refs > 0) {
+        it->second.refs--;
+    }
+
+    return true;
+}
+
+namespace {
+
+// punch one range out of one file, keeping the file's apparent size so the neighbours' offsets stay valid.
+// where the platform has no punch, the range is left alone and the caller reports the space as unrecoverable
+// rather than rewriting a whole pack to get it back
+bool pack_punch(const std::string & path, uint64_t offset, uint64_t len, std::string & err) {
+#if LLAMA_PACK_PUNCH_SUPPORTED
+    const int fd = ::open(path.c_str(), O_RDWR);
+
+    if (fd < 0) {
+        err = "cannot open " + path + " for punching";
+        return false;
+    }
+
+    const int res = ::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) offset, (off_t) len);
+
+    const int saved = errno;
+
+    ::close(fd);
+
+    if (res != 0) {
+        err = "cannot punch " + path + ": " + strerror(saved);
+        return false;
+    }
+
+    return true;
+#else
+    (void) path;
+    (void) offset;
+    (void) len;
+
+    err = "hole punching is not supported on this platform";
+    return false;
+#endif
+}
+
+} // namespace
+
+// bytes the file actually holds, not the size its directory entry claims. after a punch the two differ, and the
+// difference is the space the store gave back - the number worth checking a punch against
+uint64_t cache_pack_store::bytes_allocated() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+#if defined(_WIN32)
+    // no st_blocks here, and the store does not punch on Windows either: a caller that asks gets 0 and treats it
+    // as "this platform does not report allocation", the same way it treats a filesystem that refuses fallocate
+    return 0;
+#else
+    uint64_t res = 0;
+
+    for (const auto & p : packs_) {
+        struct stat st;
+
+        if (::stat(p.path.c_str(), &st) == 0) {
+            res += (uint64_t) st.st_blocks * 512ull;
+        }
+    }
+
+    return res;
+#endif
+}
+
+void cache_pack_store::mark_seeded() {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    seeded_ = true;
+}
+
+bool cache_pack_store::seeded() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    return seeded_;
+}
+
+size_t cache_pack_store::reclaim(std::string & err) {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    if (!seeded_) {
+        // the caller has not said it finished naming the groups it holds. at this point an unreferenced group
+        // means "nothing has told me about it yet" as often as it means "nothing holds it", and guessing wrong
+        // deletes a conversation
+        err = "the pack store has not been seeded with its references yet";
+        return 0;
+    }
+
+    size_t punched = 0;
+
+    // unreferenced groups, grouped by pack so each file is punched in one pass. the ids that actually went are
+    // collected and dropped from the index at the end: a range that would not punch keeps its entry, because a
+    // group whose bytes are still there is a group that can still be read, and losing a conversation to a
+    // filesystem that refuses fallocate is not a trade worth making
+    std::vector<std::vector<cache_group_id>> by_pack(packs_.size());
+
+    for (const auto & [id, e] : index_) {
+        if (e.refs > 0 || e.pack < 0 || (size_t) e.pack >= by_pack.size()) {
+            continue;
+        }
+
+        by_pack[e.pack].push_back(id);
+    }
+
+    std::vector<cache_group_id> gone;
+
+    for (size_t i = 0; i < by_pack.size(); ++i) {
+        for (const auto & id : by_pack[i]) {
+            const auto it = index_.find(id);
+
+            if (it == index_.end()) {
+                continue;
+            }
+
+            std::string perr;
+
+            const uint64_t len = align_up(it->second.size);
+
+            if (!pack_punch(packs_[i].path, it->second.offset, len, perr)) {
+                // one range that would not punch does not stop the others; the space shows up as unrecoverable
+                // in the summary and the caller decides whether to keep the pack around
+                LOG_WRN("cache pack: %s\n", perr.c_str());
+                err = perr;
+                continue;
+            }
+
+            punched += it->second.size;
+            gone.push_back(id);
+        }
+
+        // the dead tail: bytes a crash left after the last record the index trusts. truncating returns them on
+        // every platform that has it, punch or no punch, and the next append extends the file again
+#if !defined(_WIN32)
+        if (packs_[i].file > packs_[i].cursor) {
+            if (::truncate(packs_[i].path.c_str(), (off_t) packs_[i].cursor) == 0) {
+                punched += packs_[i].file - packs_[i].cursor;
+                packs_[i].file = packs_[i].cursor;
+            } else {
+                LOG_WRN("cache pack: cannot truncate the tail of %s\n", packs_[i].path.c_str());
+            }
+        }
+#endif
+    }
+
+    for (const auto & id : gone) {
+        index_.erase(id);
+    }
+
+    return punched;
+}
+
+size_t cache_pack_store::bytes_reclaimable() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    size_t res = 0;
+
+    for (const auto & [id, e] : index_) {
+        if (e.refs == 0) {
+            res += e.size;
+        }
+    }
+
+    for (const auto & p : packs_) {
+        if (p.file > p.cursor) {
+            res += p.file - p.cursor;
+        }
+    }
+
+    return res;
+}
+
+size_t cache_pack_store::n_groups() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    return index_.size();
+}
+
+size_t cache_pack_store::n_packs() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    return packs_.size();
+}
+
+cache_pack_stats cache_pack_store::stats() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    cache_pack_stats s;
+
+    s.n_packs  = packs_.size();
+    s.n_groups = index_.size();
+
+    for (const auto & [id, e] : index_) {
+        s.bytes_payload += e.size;
+
+        if (e.refs > 0) {
+            s.n_referenced++;
+        }
+    }
+
+    for (const auto & p : packs_) {
+        s.bytes_cursor += p.cursor;
+        s.bytes_file   += p.file;
+    }
+
+    s.n_torn_records = n_torn_records_;
+
+    for (const auto & [id, e] : index_) {
+        if (e.refs == 0) {
+            s.bytes_reclaimable += e.size;
+        }
+    }
+
+    for (const auto & p : packs_) {
+        if (p.file > p.cursor) {
+            s.bytes_reclaimable += p.file - p.cursor;
+        }
+    }
+
+#if !LLAMA_PACK_PUNCH_SUPPORTED
+    s.punch_supported = false;
+#endif
+
+    return s;
+}
+
+std::string cache_pack_store::summary() const {
+    const auto s = stats();
+
+    std::ostringstream ss;
+
+    ss << s.n_packs << " pack(s), " << s.n_groups << " group(s) (" << s.n_referenced << " referenced), "
+       << (double) s.bytes_payload / (1024.0 * 1024.0) << " MiB of payloads";
+
+    if (s.bytes_reclaimable > 0) {
+        ss << ", " << (double) s.bytes_reclaimable / (1024.0 * 1024.0) << " MiB reclaimable";
+    }
+
+    if (s.n_torn_records > 0) {
+        ss << ", " << s.n_torn_records << " torn journal record(s) ignored";
+    }
+
+    if (!s.punch_supported) {
+        ss << " (hole punching not supported here)";
+    }
+
+    return ss.str();
+}
