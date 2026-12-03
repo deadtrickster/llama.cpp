@@ -4376,14 +4376,24 @@ private:
 
     // save idle sequences (except the one on id_slot_keep) to the prompt cache; with a unified KV cache, also
     // drop their cells. With a unified cache this is the eager pressure valve: nothing stays resident past a
-    // launch (T2.5 makes it lazy); --no-cache-idle-slots keeps residents until an id or the pool is needed
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
+    // launch (T2.5 makes it lazy); --no-cache-idle-slots keeps residents until an id or the pool is needed.
+    // for_cells: the pool needs the cells now, so a conversation mid-walk is evicted like the rest; the eager
+    // valve leaves it for the walk to finish, see seq_walk_pending()
+    void cache_idle_slots(int32_t id_slot_keep = -1, bool for_cells = false) {
         if (!params_base.cache_idle_slots) {
             return;
         }
 
         for (auto * s : seq_evictable()) {
             if (s->slot != nullptr && s->slot->id == id_slot_keep) {
+                continue;
+            }
+
+            // evicting it now would walk what is left in one call on the server thread, at the launch of the
+            // next request; its cells are worth less than that until the pool needs them
+            if (!for_cells && seq_walk_pending(*s)) {
+                SRV_INF("sequence %d keeps its cells: its walk has %d window(s) left\n", s->seq_id,
+                        seq_windows_left(*s));
                 continue;
             }
 
@@ -4640,7 +4650,7 @@ private:
                 // with a unified KV cache, the restore can fail because idle sequences still hold the cells
                 // it needs; the cache entry is kept on failure, so free those and retry once
                 if (params_base.kv_unified && params_base.cache_idle_slots) {
-                    cache_idle_slots(slot.id);
+                    cache_idle_slots(slot.id, /*for_cells*/ true);
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
 
@@ -6549,6 +6559,85 @@ private:
                 prompt_write_through_slot(slot, /*force*/ false);
             }
         }
+
+        // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass
+        // is already paid for, and the chunk is bounded
+        for (auto * s : seq_evictable()) {
+            if (seq_walk_pending(*s) && prompt_walk_idle(*s)) {
+                break;
+            }
+        }
+    }
+
+    // a finished conversation whose group list is behind its windows: the rest of its walk is still to do, and
+    // its record lands once the list reaches the tip
+    bool seq_walk_pending(const server_sequence & s) const {
+        return seq_windows_left(s) > 0;
+    }
+
+    int seq_windows_left(const server_sequence & s) const {
+        if (!prompt_cache || s.seq_id < 0 || !prompt_cache->groups_enabled(ctx_tgt)) {
+            return 0;
+        }
+        const auto & prompt = seq_prompt(s);
+        if (prompt.tokens.has_media()) {
+            return 0;
+        }
+        const int gt = prompt_cache->group_tokens;
+        const auto & groups = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
+        return std::max(0, (int) prompt.n_tokens() / gt - (int) groups.size());
+    }
+
+    // walk one chunk of an idle conversation's windows, or write its record when the walk is within a chunk of
+    // the tip. The seat that drove it is gone, so the walk runs here, a chunk per pass while another request
+    // keeps the loop turning; an eviction that finds it mid-walk would pay the whole distance at once
+    bool prompt_walk_idle(server_sequence & s) {
+        auto & prompt = const_cast<server_prompt &>(seq_prompt(s));
+        const int gt = prompt_cache->group_tokens;
+
+        auto & groups  = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
+        auto & written = s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
+
+        if (prompt_cache->take_wt_chunk_failure(s.seq_id)) {
+            SRV_WRN("sequence %d: a chunk did not land, forgetting the group list\n", s.seq_id);
+            groups.clear();
+            written = 0;
+        }
+        if (groups.size() != (size_t) written / (size_t) gt) {
+            groups.clear(); // the two cursors describe one written point; a list that drifted off it names other rows
+        }
+
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
+        const int n             = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+        const int n_snap        = (n / gt) * gt;
+        const int remaining     = n_snap / gt - (int) groups.size();
+        if (remaining <= 0) {
+            return false;
+        }
+
+        // an idle sequence makes no window whole itself: everything left is backlog, and the last stretch goes
+        // out as the record, which names the whole list and carries the rows past the boundary
+        const int  chunk_windows = prompt_cache->wt_chunk_windows(ctx_tgt, s.seq_id);
+        const bool tail          = remaining <= chunk_windows;
+
+        std::vector<cache_group_id> out;
+        const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
+                                                                s.seq_id, out, tail, chunk_windows, n_snap / gt);
+        if (staged == 0) {
+            return false; // the permit is full: the next pass asks again
+        }
+
+        groups  = std::move(out);
+        written = (int) groups.size() * gt;
+        if (s.slot != nullptr) {
+            s.slot->wt_n_whole = n_snap / gt;
+        } else {
+            s.wt_n_whole = n_snap / gt;
+        }
+
+        SRV_INF(" - L2: sequence %d wrote through %d tokens (%.3f MiB) to the disk cache while idle%s\n", s.seq_id,
+                written, staged / (1024.0 * 1024.0), tail ? ", its record" : "");
+        return true;
     }
 
     void update_slots() {
