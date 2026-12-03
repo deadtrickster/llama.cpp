@@ -1288,9 +1288,12 @@ size_t server_prompt_cache_wt_permit_default() {
 }
 
 // decide which checkpoints a spill file carries the state of, newest first, under the entry's byte budget and the
-// count cap, and return the per-checkpoint sizes in header order (0 = metadata only). The first one that does not
-// fit stops the walk - an older checkpoint is a worse resume point, not a way to spend the rest of the budget
-static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt) {
+// count cap, and return the per-checkpoint sizes in header order (0 = metadata only). The newest one always: it is
+// the resume point a restore wants. An older one only when the store already holds its state, so naming it costs a
+// header entry and no bytes - the grid moves with every pass, and carrying four fresh states per record was 481
+// MiB of a 200k-token conversation's
+static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
+        cache_pack_store * store) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -1313,6 +1316,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
     size_t carried = 0;
     size_t used    = 0;
+    bool   newest  = true;
 
     for (const auto i : order) {
         const size_t n = ckpts[i]->data_tgt.size();
@@ -1323,6 +1327,22 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             break;
         }
 
+        if (!newest && store != nullptr) {
+            // a state the store holds is named, not carried: the id is the one the header would give it, and
+            // an older depth nobody can resume from when the store has nothing for it is not worth its bytes
+            cache_group_id id;
+
+            id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
+            id.key.n_window = 1;
+
+            cache_pack_store::hash128(ckpts[i]->data_tgt.data(), n, id.hash_hi, id.hash_lo);
+
+            if (!store->exists(id)) {
+                continue;
+            }
+        }
+
+        newest    = false;
         sizes[i]  = n;
         used     += n;
         carried++;
@@ -1435,7 +1455,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
-    const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max);
+    const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
+                                                  packs_ckpt.get());
     const uint32_t version = l2_record_version(packs_ckpt != nullptr);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -1503,7 +1524,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // the checkpoints the snapshot can resume from, sized before the permit is weighed: a
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max);
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get());
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
@@ -1729,7 +1750,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         ? llama_state_seq_get_size_ext(ctx_dft, seq_id, draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE)
         : 0;
 
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max);
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get());
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows

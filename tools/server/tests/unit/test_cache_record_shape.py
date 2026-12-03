@@ -191,6 +191,51 @@ def test_checkpoint_states_land_in_the_store_once(tmp_path):
         f"no checkpoint state came back from the store with the entry: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"
 
 
+def test_a_record_carries_only_the_newest_checkpoint_state(tmp_path):
+    """The checkpoint grid moves with every pass, so a record that carried up to four states found all of them
+    new: at 200k tokens that is 481 MiB of the record, every record. A record now carries the newest state and
+    names an older one only where the store already has it, so a pass writes one state's bytes at most."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "newest.log")
+    server = record_server(cache_dir, log)
+    server.start()
+
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_A + "And then the fox went home. ", n_predict=2)
+        text = settle(server, log, lambda t: len(NAMED.findall(t)) >= 2)
+    finally:
+        server.stop()
+
+    named = [(int(m[0]), int(m[1]), float(m[2])) for m in NAMED.findall(text)]
+    assert len(named) >= 2, \
+        f"precondition: {len(named)} record(s) named checkpoint states: {[l for l in text.splitlines() if 'checkpoint' in l][-4:]}"
+
+    # one state's bytes per record: what the store already holds is named, not carried, so the count of named
+    # states may be higher than one while the bytes are not
+    assert all(new <= 1 for _, new, _ in named), \
+        (f"a record wrote more than one checkpoint state's bytes: {named}")
+    assert sum(new for _, new, _ in named) <= len(named), \
+        (f"{sum(new for _, new, _ in named)} checkpoint states were written across {len(named)} records: a record "
+         f"carries the newest one's bytes and no more. {named}")
+
+    # and the resume point survives: a restart finds a state below its tip
+    log2 = str(tmp_path / "restart.log")
+    server = record_server(cache_dir, log2)
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A + "And then the fox went home. ", n_predict=4)
+        text2 = read_log(log2)
+    finally:
+        server.stop()
+
+    assert timings["cache_n"] > 0, f"the record did not restore after the restart: {[l for l in text2.splitlines() if 'L2:' in l][-4:]}"
+    restored = RESTORED_CKPT.search(text2)
+    assert restored and int(restored.group(1)) >= 1, \
+        f"the newest state did not come back with the entry: {[l for l in text2.splitlines() if 'checkpoint' in l][-4:]}"
+
+
 def test_an_inline_record_still_loads(tmp_path):
     """A record written the v7 way, checkpoint states inline, by a build that had no checkpoint store or by
     the version pin, restores under this build unchanged."""
