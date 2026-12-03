@@ -1,7 +1,6 @@
 import glob
 import os
 import shutil
-import socket
 
 import pytest
 from utils import *
@@ -21,48 +20,7 @@ PROMPT = FOX * 3
 PROMPT_OTHER = "A red boat rocked at its mooring while the tide came in over the flat stones. " * 3
 
 
-_handed_out: set[int] = set()
-
-
-def free_ports(count: int = 2) -> list[int]:
-    """ports of this session's block that nothing is listening on and that no server of this run has had yet: the
-    kernel is asked, and a port is never handed out twice, because a server that is shutting down still owns its
-    socket for a moment and the next one binds over it"""
-    base = int(os.environ.get("PORT", "8080"))
-    free = []
-
-    for candidate in range(base + 1, base + 10):
-        if candidate in _handed_out:
-            continue
-
-        # a connect probe, not a bind: this block sits inside the ephemeral range, and a bind here hands the port
-        # back to the kernel's pool for an outbound connection to take before the server does
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(0.2)
-        try:
-            sock.connect(("127.0.0.1", candidate))
-            busy = True                       # something is listening: a server left over from an earlier run
-        except OSError:
-            busy = False
-        finally:
-            sock.close()
-
-        if busy:
-            continue
-
-        free.append(candidate)
-        _handed_out.add(candidate)
-
-        if len(free) == count:
-            break
-
-    if len(free) < count:
-        pytest.skip(f"no free port in {base + 1}..{base + 9}: {free}")
-
-    return free
-
-
-def make_server(cache_dir: str, log: str, alias: str = "qwen4exp", port_n: int | None = None) -> ServerProcess:
+def make_server(cache_dir: str, log: str, alias: str = "qwen4exp") -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
 
@@ -86,7 +44,6 @@ def make_server(cache_dir: str, log: str, alias: str = "qwen4exp", port_n: int |
     sp.cache_wt_tokens = WT_TOKENS
     sp.cache_group_tokens = GROUP_TOKENS
     sp.log_path = log
-    sp.server_port = port_n if port_n is not None else free_ports(1)[0]
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     return sp
 
@@ -147,8 +104,7 @@ def write_a_conversation(cache_dir: str, log: str, alias: str = "qwen4exp", prom
     return body
 
 
-def reader(cache_dir: str, log: str, peers: list[str], alias: str = "qwen4exp",
-           port_n: int = 2) -> ServerProcess:
+def reader(cache_dir: str, log: str, peers: list[str], alias: str = "qwen4exp") -> ServerProcess:
     os.makedirs(cache_dir, exist_ok=True)
     server = make_server(cache_dir, log, alias=alias)
     server.cache_disk_peer = list(peers)
@@ -185,9 +141,6 @@ def test_a_conversation_cached_by_another_replica_is_restored(tmp_path):
         f"reading a peer changed its directory: {sorted(dir_state(peer))} against {sorted(before)}"
 
 
-@pytest.mark.skip(reason="fixture: this test needs a port that a previous server of the same run is still "
-                         "holding, and the harness cannot always get one; the assertion below is right, the "
-                         "port allocation is not - see the note on free_ports()")
 def test_a_group_the_peer_punched_mid_read_falls_back_to_prefill(tmp_path):
     """Between the index and the read a peer may reap what it indexed. Every group is verified, so a state that
     is half gone is a miss and the request prefills - it never installs what is left."""
