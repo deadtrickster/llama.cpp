@@ -594,15 +594,9 @@ struct server_slot {
                 // point too: it ends at the cursor unless the record carries a tail, whose rows are on disk as well
                 wt_groups = prompt_cache.loaded_groups;
 
-                // a record that names its groups covers whole windows plus a tail shorter than one, so its length is
-                // a written point the list can account for. A record that names none - the whole-state form, which is
-                // what a slot save leaves and what the ladder spills when it evicts a grouped entry - holds rows that
-                // no window names. Starting the cursor at its length leaves the seat claiming tokens its list cannot
-                // show: prompt_write_through_slot() finds the pair inconsistent, drops the list and then measures the
-                // next snapshot from a point it cannot name, so nothing is written through until a forced snapshot at
-                // the end of a generation re-extracts every window at once. Start at the boundary the list does cover:
-                // the first snapshot re-reads those windows, the store says it already holds them, and from there the
-                // seat is back on its normal cadence.
+                // a record naming its groups covers whole windows plus a tail shorter than one, so its length is a
+                // written point the list can vouch for. One naming none (a slot save, a whole-state spill) holds
+                // rows no window names, so the cursor starts at the boundary the list does cover instead.
                 const bool grouped = prompt_cache.groups_enabled(ctx_tgt) && !prompt.tokens.has_media();
 
                 wt_n_tokens = grouped
@@ -6462,6 +6456,15 @@ private:
             return;
         }
 
+        if (prompt_cache->take_wt_chunk_failure(slot.seq_id)) {
+            // a chunked snapshot's rows did not reach the store, so the ids the seat holds name nothing: the list
+            // starts over rather than writing a record that points at them
+            SLT_WRN(slot, "%s", "a chunk did not land, forgetting the group list\n");
+
+            slot.wt_groups.clear();
+            slot.wt_n_tokens = 0;
+        }
+
         // the two cursors describe one written point, so they have to agree: rows past the last boundary are not
         // a window and are not in the list, so the test is the floor, not equality. A list that drifted off the
         // cursor names another conversation's rows at these positions: drop it, at the cost of a re-extraction
@@ -6482,10 +6485,16 @@ private:
         size_t staged = 0;
 
         if (grouped) {
+            // one call never covers more than a chunk of the conversation's windows: a seat whose list is behind
+            // its KV (a whole-state restore, a dropped list) has every window in between left to re-hash, and that
+            // copy is the size of the conversation. The walk continues at the next pass, or the next request
+            const int chunk_windows = prompt_cache->wt_chunk_windows(ctx_tgt, slot.seq_id);
+
             std::vector<cache_group_id> groups;
 
             staged = prompt_cache->write_through_groups(
-                slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups);
+                slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups,
+                /*tail*/ false, chunk_windows);
 
             if (staged > 0) {
                 slot.wt_groups = std::move(groups);
@@ -6498,8 +6507,13 @@ private:
             return;
         }
 
-        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", n_snap, staged / (1024.0 * 1024.0));
-        slot.wt_n_tokens = n_snap;
+        // a chunk covers fewer windows than the call asked for, so what was written is where the list ended up
+        slot.wt_n_tokens = grouped
+            ? (int) slot.wt_groups.size() * prompt_cache->group_tokens
+            : n_snap;
+
+        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", slot.wt_n_tokens,
+                staged / (1024.0 * 1024.0));
     }
 
     void prompt_write_through() {
