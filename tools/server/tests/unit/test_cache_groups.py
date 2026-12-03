@@ -20,6 +20,9 @@ MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
 
 GROUP_TOKENS = 32
+
+DRAFT_MODEL = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "tmp", "stories15M-q4_0.gguf"))
 WT_TOKENS = 32
 N_BATCH = 32
 
@@ -1446,6 +1449,62 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
             assert resident * 4 < size, \
                 (f"the pack kept {resident} of its {size} bytes in the page cache after a restore read them: "
                  f"the rows are copied out, so those pages only charge the model's own")
+
+
+def test_a_grouped_record_restores_its_draft_state(tmp_path):
+    """A v9 record carries the draft context's rows as groups and its non-row half as a partial. The partial was
+    then installed a second time as a whole state, which a draft context refuses (its cells are not one sequence
+    per row): the target's rows came back, the draft's blob did not, and the whole restore was thrown away."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    # the pair the record shape tests draft with: the target and a draft model that shares its vocab, so the
+    # draft context really runs and its rows really become groups
+    def draft_server(log: str) -> ServerProcess:
+        sp = ServerPreset.stories15m_moe()
+        sp.model_draft = DRAFT_MODEL
+        sp.spec_type = "draft-simple"
+        sp.n_gpu_layer = 0
+        sp.n_threads = 2
+        sp.n_slots = 1
+        sp.n_ctx = 256
+        sp.n_predict = 4
+        sp.temperature = 0.0
+        sp.cache_ram = 16
+        sp.slot_save_path = cache_dir
+        sp.cache_disk = 256
+        sp.cache_wt_tokens = WT_TOKENS
+        sp.cache_group_tokens = GROUP_TOKENS
+        sp.log_path = log
+        sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+        return sp
+
+    if not os.path.exists(DRAFT_MODEL):
+        pytest.skip(f"draft test model not available: {DRAFT_MODEL}")
+
+    prompt = FOX_SENTENCE * 4
+
+    server = draft_server(str(tmp_path / "first.log"))
+    server.start()
+    try:
+        complete(server, prompt)
+        settle_bytes(cache_dir, "pkp-")
+    finally:
+        server.stop()
+
+    log2 = str(tmp_path / "second.log")
+    server = draft_server(log2)
+    server.start()
+    try:
+        timings = complete(server, prompt)["timings"]
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    assert "failed to restore state with size" not in text, \
+        (f"the restore threw the entry away on one of its parts: "
+         f"{log_lines(text, 'restore', 'draft', 'L2:')[-6:]}")
+    assert timings["cache_n"] > 0, f"a grouped record with a draft did not restore: {timings}"
 
 
 def test_orphan_groups_are_punched_at_startup(tmp_path):

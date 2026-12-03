@@ -3828,7 +3828,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             loaded_draft_groups.clear();
         }
 
-        {
+        // a grouped record names the draft's rows as groups of their own, and install_groups() has already put
+        // them and the draft's non-row half into the draft context - as a PARTIAL, which is what they are. A
+        // second install here would hand that partial to the whole-state reader, which refuses it and throws the
+        // restored conversation away
+        const bool draft_already_installed = !it_best->groups.empty() && !it_best->draft_groups.empty();
+
+        if (!draft_already_installed) {
             const auto & data = it_best->data.drft;
 
             // an entry written by a server that ran a draft context carries the draft's KV; a server without
