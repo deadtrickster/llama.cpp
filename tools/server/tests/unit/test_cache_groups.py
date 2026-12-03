@@ -1446,3 +1446,60 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
             assert resident * 4 < size, \
                 (f"the pack kept {resident} of its {size} bytes in the page cache after a restore read them: "
                  f"the rows are copied out, so those pages only charge the model's own")
+
+
+def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
+    """Over the disk budget the cache evicted the oldest spilled conversation while groups no record named any
+    more still held their bytes on the same disk: the punch that would have paid for them ran only when there
+    was nothing left to evict. The dead rows here are most of the overage, so a build that punches first keeps
+    the live conversation and one that evicts first loses it."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=1)
+    server.checkpoint_min_step = GROUP_TOKENS   # a checkpoint state at every window, so states go dead too
+    server.n_ctx = 256                          # the model's training context, and the server refuses more
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        # the same conversation, longer: its earlier record is superseded and the groups and states it named are
+        # nobody's, which is exactly the space a punch gives back
+        complete(server, PROMPT_A + "And then the fox went home. ")
+        settle_bytes(cache_dir, "pkp-")
+        tick_writer(server)     # apply the supersede: from here the old record's groups are reclaimable
+
+        # now spend the budget with live conversations, on a disk that already holds dead rows
+        last = "The last conversation. " + BOAT_SENTENCE
+        complete(server, last)
+        complete(server, BOAT_SENTENCE * 2)
+        settle_bytes(cache_dir, "pkp-")
+
+        tick_writer(server)
+        text = log_until_groups_written(log, cache_dir)
+    finally:
+        server.stop()
+
+    # the live conversation is on the disk or it is not: a second process can only answer from what the first
+    # left there, and no RAM tier stands in for it
+    server = make_server(cache_dir, str(tmp_path / "restart.log"), group_tokens=GROUP_TOKENS, cache_disk=1)
+    server.checkpoint_min_step = GROUP_TOKENS
+    server.n_ctx = 256
+    server.start()
+    try:
+        back = complete(server, "The last conversation. " + BOAT_SENTENCE)["timings"]
+    finally:
+        server.stop()
+
+    lines     = text.splitlines()
+    punches   = [i for i, line in enumerate(lines) if "punched" in line and ("row groups" in line or "checkpoint states" in line)]
+    evictions = [i for i, line in enumerate(lines) if "removing oldest spilled entry" in line]
+
+    assert punches, \
+        ("the disk budget was spent on groups no record names and nothing was punched: the cache evicted live "
+         f"conversations while dead rows sat on the same disk. {log_lines(text, 'L2:')[-8:]}")
+
+    assert back["cache_n"] > 0, \
+        (f"the live conversation did not survive the disk budget ({back['cache_n']} of {back['prompt_n']} tokens "
+         f"reused after a restart) while {len(punches)} punch(es) and {len(evictions)} eviction(s) ran: dead groups "
+         f"have to be given back before a conversation is. {[lines[i].strip()[19:120] for i in (punches + evictions)[:4]]}")

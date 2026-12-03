@@ -1071,6 +1071,20 @@ size_t server_prompt_cache::disk_size() const {
     return res;
 }
 
+// group space no record names, in either store: what a punch can give back without losing a conversation
+size_t server_prompt_cache::bytes_reclaimable() const {
+    size_t res = 0;
+
+    if (packs && packs->seeded()) {
+        res += packs->bytes_reclaimable();
+    }
+    if (packs_ckpt && packs_ckpt->seeded()) {
+        res += packs_ckpt->bytes_reclaimable();
+    }
+
+    return res;
+}
+
 // punch the groups no record names any more, in both stores. returns the bytes the filesystem gave back, 0 when
 // there is no store, the store has not been seeded (every group looks free at startup, and punching on that
 // would delete a working server's conversations), or nothing was reclaimable
@@ -2977,23 +2991,34 @@ void server_prompt_cache::trim_disk() {
         }
     }
 
-    // a group no record names is dead space, and a punch is the only way it comes back: with the default
-    // (`--cache-disk 0`) an entry that aged out would otherwise keep its windows for the life of the directory.
-    // Once per death, not per poll - reclaim() drops what it punched, so the next pass sees nothing
-    if (limit_disk == 0) {
-        if (packs && packs->bytes_reclaimable() > 0) {
+    // a group no record names is dead space, and a punch is the only way it comes back. Punch first, before any
+    // entry is evicted: a punch costs a syscall per group and returns the bytes at once, while evicting a live
+    // conversation costs its rows on the next request. The order used to be the other way round, so entries were
+    // erased while megabytes of unreferenced groups sat on the same disk
+    const size_t reclaimable = bytes_reclaimable();
+
+    if (reclaimable > 0) {
+        // under a budget, a punch is worth it once the dead part is a slice of it; without one, every death is
+        // worth a punch, so the directory does not keep a conversation's windows for its whole life
+        const size_t floor_bytes = limit_disk > 0 ? std::min<size_t>(limit_disk / 8, 128ull << 20) : 0;
+
+        if (limit_disk == 0 || disk_size() > limit_disk || reclaimable >= floor_bytes) {
             reclaim_packs();
         }
+    }
+
+    if (limit_disk == 0) {
         return;
     }
 
+    // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
+    // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
         auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled() && !st.resident; });
 
         if (it == states.end()) {
-            // with row groups there is a second kind of space to give back: dropping entries only frees it
-            // once the groups they named are punched. Punch once and look again; a store that cannot punch
-            // (Windows, or a filesystem without hole punching) returns 0 here and the loop ends, so no spin
+            // dropping entries only frees their groups once those are punched, which the loop below would then
+            // have to do; a store that cannot punch returns 0 and the loop ends, so no spin
             if (reclaim_packs() > 0) {
                 continue;
             }
@@ -3004,6 +3029,10 @@ void server_prompt_cache::trim_disk() {
                 disk_size() / (1024.0*1024.0*1024.0), limit_disk / (1024.0*1024.0*1024.0));
 
         erase(it);
+
+        // the entry's groups are free now: giving them back is what the budget asked for, and the record that
+        // named them may be the only thing that was holding the disk over the limit
+        reclaim_packs();
     }
 }
 
