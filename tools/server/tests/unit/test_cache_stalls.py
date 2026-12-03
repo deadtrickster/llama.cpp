@@ -6,9 +6,9 @@ import time
 import pytest
 from utils import *
 
-# A spill can put its own work in front of a request that wants the entry being spilled: in production a load waited
-# 11.9 s for the spill of the very entry it asked for, then read those same bytes back off the disk. It shows in the
-# log and in the time the request took, not in the response.
+# Two ways the cache tier puts its own work in front of a request: a load that waits for a spill of the very entry it
+# wants, and a seat that loses its write cursor and pulls its whole prefix out of the KV again on the server thread.
+# Neither shows in the response - only in the log, and in the time the request took.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -20,6 +20,9 @@ N_BATCH = 32
 WRITE_DELAY_MS = 8000
 REQUEST_BUDGET_S = 3.0
 
+GROUP_TOKENS = 32
+WT_TOKENS = 32
+
 SENTENCE = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 
 # one entry each, ~1.2 MiB of state on this model (the recurrent dummy caps its slot at the 256-token training
@@ -29,6 +32,17 @@ PROMPT_A = SENTENCE * 13
 PROMPT_B = "In a small village by the sea an old fisherman mended his nets every morning and told stories. " * 13
 PROMPT_C = "A white rocket left the pad at dawn and climbed through three layers of cloud toward the station. " * 13
 
+# the attention model tokenizes this at ~48 tokens a sentence and its entries carry rows and almost nothing
+# else: a snapshot's size is the windows it extracted, which is the number this test reads
+PROMPT_LONG = SENTENCE * 14
+
+# one turn of the same conversation, long enough to cross a row-group boundary past the tip
+EXTRA = ("Later the same fox returned to the bank and counted the boats going out. "
+         "A heron watched from the pile of nets by the jetty. ")
+
+# the submit line, logged on the server thread when a snapshot is queued. the MiB it prints is what that call
+# pulled out of the KV, which is the work a stall is made of
+SUBMITTED = re.compile(r"wrote through\s+(\d+) tokens \(([0-9.]+) MiB\) to the disk cache")
 # the read-back of a spilled entry: proof the bytes came off the disk rather than out of the writer's job
 RESTORED = re.compile(r"L2: restored\s+(\d+) tokens")
 # the completion of a spill, logged when the writer's result is applied
@@ -70,6 +84,14 @@ def recurrent_server(cache_dir: str, log: str, *, env: dict | None = None) -> Se
     sp.offline = True
     sp.n_ctx = 512
     return _tune(sp, cache_dir, log, group_tokens=0, wt_tokens=0, cache_ram=2, env=env)
+
+
+def attention_server(cache_dir: str, log: str) -> ServerProcess:
+    # stories260K, already in the test cache: attention-only, so a saved state is rows plus a handful of bytes
+    sp = ServerPreset.tinyllama2()
+    sp.n_ctx = 512
+    sp.kv_unified = True
+    return _tune(sp, cache_dir, log, group_tokens=GROUP_TOKENS, wt_tokens=WT_TOKENS, cache_ram=8, env=None)
 
 
 def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
@@ -156,3 +178,45 @@ def test_a_load_does_not_wait_for_an_in_flight_spill(tmp_path):
     assert dt < REQUEST_BUDGET_S, \
         (f"the request waited {dt:.2f} s for a spill of the entry it wanted, parked {WRITE_DELAY_MS} ms in the "
          f"writer: {log_lines(text, 'L2:', 'prompt cache')}")
+
+
+def test_a_continuation_does_not_recover_a_written_prefix(tmp_path):
+    """A seat that keeps its KV also keeps the list of row groups it has already written. A cache load that
+    installs nothing - a continuation on its own seat ranks nothing better - has to leave that cursor alone, or
+    the next boundary re-extracts and re-hashes the whole conversation on the server thread to write nothing new."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = attention_server(cache_dir, log)
+    server.start()
+
+    n_first = complete(server, PROMPT_LONG)["prompt_n"]
+    text = read_log(log)
+
+    snapshots = [(int(n), float(mib)) for n, mib in SUBMITTED.findall(text)]
+    assert len(snapshots) >= 8, \
+        (f"precondition: a {n_first}-token prompt had to cross several {GROUP_TOKENS}-token boundaries, got "
+         f"{[n for n, _ in snapshots]}; log: {log_lines(text, 'prompt_write', 'row groups')}")
+
+    # one boundary's worth of rows is the yardstick: the cadence writes one window per snapshot
+    unit      = min(mib for _, mib in snapshots)
+    n_written = max(n for n, _ in snapshots)
+
+    mark = len(text)
+    complete(server, PROMPT_LONG + EXTRA)
+    text = read_log(log)[mark:]
+
+    server.stop()
+
+    after = [(int(n), float(mib)) for n, mib in SUBMITTED.findall(text)]
+    assert after, f"the continuation should still write its own new window, log: {log_lines(text, 'prompt_write')}"
+    assert max(n for n, _ in after) > n_written, \
+        (f"precondition: the continuation had to pass the {n_written}-token boundary the first conversation "
+         f"stopped at, wrote {[n for n, _ in after]}")
+
+    n_worst, mib_worst = max(after, key=lambda x: x[1])
+    assert mib_worst <= 2.0 * unit, \
+        (f"a snapshot after the continuation pulled {mib_worst:.3f} MiB out of the KV to cover {n_worst} tokens, "
+         f"where one boundary of {WT_TOKENS} tokens costs {unit:.3f} MiB: the seat re-covered a prefix it had "
+         f"already written. log: {log_lines(text, 'prompt_write', 'row groups', 'prompt cache')}")
