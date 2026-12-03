@@ -1066,3 +1066,71 @@ def test_the_same_conversation_on_another_seat_does_not_double_the_pack(tmp_path
     assert packs_b == packs_a, \
         f"the pack grew by {packs_b - packs_a} bytes for rows that were already in it: the seat a conversation " \
         "happens to be on is not part of a row's identity"
+
+
+def test_a_reloaded_whole_state_leaves_no_cursor_the_groups_cannot_name(tmp_path):
+    """The cursor and the group list are one written point; a whole-state record must not break that pair.
+
+    A seat writes through on a cadence measured from its cursor (wt_n_tokens): a snapshot fires once the prompt
+    has grown --cache-wt-tokens past it. Under --cache-group-tokens the rows go out as windows and the seat keeps
+    the list of them, so what it can name as written is where that list ends. prompt_load() set the cursor to the
+    length of whatever it loaded. For a record that names its groups the two agree, because such a record covers
+    whole windows plus a tail shorter than one window. A record that names none - the whole-state form, which is
+    what the ladder spills on the way out and what a slot file restores - leaves the seat claiming every token of
+    the prompt as written while naming no window at all. The snapshot path sees the pair does not add up and drops
+    the list ("forgetting the group list"), then compares the new tip against a point the seat cannot name, so it
+    writes nothing through until a forced snapshot at the end of a generation re-extracts every window at once.
+
+    One cache directory, two servers. The first runs a conversation, saves the seat to a slot file and stops; the
+    second restores that file into a seat and answers the same prompt. After that restore the seat must still be
+    able to say where its windows end.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def serve(log: str) -> ServerProcess:
+        server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+        server.debug = True             # the pair is checked at trace level
+        server.n_slots = 2
+        server.n_ctx = 2048
+        server.start()
+        return server
+
+    server = serve(str(tmp_path / "run_a.log"))
+    try:
+        complete_on_slot(server, 1, BOAT_SENTENCE, n_predict=2)   # takes the lowest free id
+        complete_on_slot(server, 0, PROMPT_A)
+        tick_writer(server)
+
+        text_a = log_until_groups_written(str(tmp_path / "run_a.log"), cache_dir)
+        assert groups_new(text_a) > 0, \
+            "the first run put no row groups in the pack, so the second has no windows to name:\n" + \
+            "\n".join(log_lines(text_a, "L2:")[-12:])
+
+        res = server.make_request("POST", "/slots/0?action=save", data={"filename": "conv.bin"})
+        assert res.status_code == 200, f"the conversation could not be saved: {res.body}"
+    finally:
+        server.stop()
+
+    server = serve(str(tmp_path / "run_b.log"))
+    try:
+        res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "conv.bin"})
+        assert res.status_code == 200, f"the conversation did not come back: {res.body}"
+
+        complete_on_slot(server, 0, PROMPT_A)
+        tick_writer(server)
+
+        text_b = log_until_groups_written(str(tmp_path / "run_b.log"), cache_dir)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text_b, "L2:")
+
+    assert GROUPS_NEW_COUNTS.findall(text_b), \
+        "the second run never took a grouped snapshot, so it proved nothing about its cursor:\n" + \
+        "\n".join(evidence[-12:])
+
+    drifted = [line for line in text_b.splitlines() if "does not match" in line and "group" in line]
+    assert not drifted, \
+        "after restoring a slot file, the seat's cursor claimed tokens its group list cannot account for, and " \
+        "write-through stalled until a forced snapshot re-extracted every window:\n" + "\n".join(drifted[-4:])
