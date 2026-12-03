@@ -91,7 +91,7 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
-    // [cache-span] see llama_memory_i. both inner caches, in the order state_write() puts them
+    // a span is both inner caches, in the order state_write() puts them
     bool state_span_supported() const override;
     bool state_partial_has_rows() const override;
 

@@ -243,14 +243,14 @@ void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_
     kv_swa->state_read(io, seq_id, flags);
 }
 
-// [cache-span] see llama_memory_i. three row sections make one window here: the MLA rows, the indexer rows that
-// score them, and the sliding-window rows
+// three row sections make one window here: the MLA rows, the indexer rows that score them, and the
+// sliding-window rows
 bool llama_kv_cache_dsa_iswa::state_span_supported() const {
     return kv_dsa->state_span_supported() && kv_swa->state_span_supported();
 }
 
-// the partial of the pair carries rows if either part's does: one is unwindowed and answers false, a windowed
-// part is exactly the window's rows and answers true
+// the partial carries rows if either part's does: the unwindowed part answers false, a windowed one is exactly
+// the window's rows
 bool llama_kv_cache_dsa_iswa::state_partial_has_rows() const {
     return kv_dsa->state_partial_has_rows() || kv_swa->state_partial_has_rows();
 }

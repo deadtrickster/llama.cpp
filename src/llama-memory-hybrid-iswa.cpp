@@ -246,8 +246,7 @@ void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq
     mem_recr->state_read(io, seq_id, flags);
 }
 
-// [cache-span] see llama_memory_i. the attention half, which is where the rows are; the recurrent half is one row
-// per sequence and has no position for a window to select it by
+// a span is the attention half, which is where the rows are; the recurrent half has no position to select by
 bool llama_memory_hybrid_iswa::state_span_supported() const {
     return mem_attn->state_span_supported();
 }

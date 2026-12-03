@@ -120,25 +120,15 @@ static const uint32_t L2_SPILL_MAGIC = 0x4C325350; // "L2SP"
 // files of another version are ignored, not deleted
 static const uint32_t L2_SPILL_VERSION = 4; // v3 adds the deep_reuse flag to the header; v4 adds each checkpoint's carried state size
 
-// [cache-pack] version 5 is a record that names row groups instead of carrying the KV: the header gains
-//   u32 n_groups, per group: i64 pos_lo, i32 n_window, u64 hash_hi, u64 hash_lo
-// and the payload loses data.main - the rows live in the packs. what is left of the payload is the state a
-// span does not carry: the target context's non-row part (PARTIAL_ONLY: the recurrent state of a hybrid, and
-// 8 bytes of framing for a pure attention model), then the draft state, then the carried checkpoint states.
-// a v5 record is only readable with the pack store open, which is why it is a separate version rather than a
-// flag on v4: a reader that cannot fetch groups must not pretend it restored a conversation
+// v5 names row groups instead of carrying the KV: the header gains `u32 n_groups`, then per group
+//   i64 pos_lo, i32 n_window, u64 hash_hi, u64 hash_lo
+// and the payload holds only the state a span cannot carry. v6 adds the rows between the last whole window and
+// the tip; v7 lays the payload out as checksummed sections with a manifest at the END of the file - last on
+// purpose, so a writer that stopped half-way leaves no manifest rather than one that lies. Each is a separate
+// version and not a flag on the last, because a reader that cannot fetch groups must not pretend it restored a
+// conversation. Whole-state records stay v4.
 static const uint32_t L2_SPILL_VERSION_GROUPS = 5;
-
-// v6: a grouped record for a conversation's tip, carrying the rows between the last whole window and the tip in
-// the file itself. Same payload shape as v5 plus one block, so a v5 record reads unchanged and a reader that
-// stops at 5 refuses 6 the way it refuses an unknown version
-static const uint32_t L2_SPILL_VERSION_TAIL = 6;
-
-// v7: the grouped record with its payload as sections, each one {u64 len, bytes, u64 checksum}, and a manifest at
-// the END of the file listing them with their offsets, saying how long the record is and carrying a checksum of
-// itself. Last on purpose: nothing written before it can say the file is finished, so a writer that stopped
-// half-way leaves no manifest rather than a manifest that lies. Whole-state records stay v4 - a grouped record is
-// the one that can arrive half-written and still hold a conversation worth reading
+static const uint32_t L2_SPILL_VERSION_TAIL   = 6;
 static const uint32_t L2_SPILL_VERSION_SECTIONS = 7;
 
 // which section a manifest entry names, in the order the writer lays them down
@@ -161,10 +151,9 @@ struct l2_section_ref {
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
-// the envelope this build writes a grouped record in. 6 is a test hook: it puts a record down the way the build
-// before this one did, so the read path for an older record can be tested at all. A fixture could not do it - the
-// model key carries the model file's size and mtime, so a checked-in record would not be recognised on another
-// box - and a version below 6 would drop the tip's rows, which is a behaviour change, not an envelope
+// the envelope this build writes a grouped record in. 6 is a test hook: it writes a record the previous build's
+// way, so the read path for an older record can be tested at all. A checked-in fixture cannot do it - the model
+// key carries the model file's size and mtime - and a version below 6 would drop the tip's rows, a change in kind
 static uint32_t l2_record_version_want() {
     static const uint32_t want = []() {
         const char * e = std::getenv("LLAMA_SERVER_L2_RECORD_VERSION");
@@ -228,13 +217,13 @@ struct server_prompt_cache::l2_write_job {
     std::string header;           // magic, version, identifying header
     common_state_buf main;
     common_state_buf drft;
-    // [cache-grid] the states of the checkpoints this file carries, concatenated in header order. the
+    // the states of the checkpoints this file carries, concatenated in header order. the
     // checkpoints themselves are not moved out of the entry: this is a copy of what they already hold, so a
     // write-through snapshot and an evicted entry both keep working in RAM while the file lands
     std::vector<char> ckpt;
     size_t      bytes = 0;
     bool        release_ram = false;
-    bool        through     = false; // [cache-wt] a write-through copy: the entry never held these bytes
+    bool        through     = false; // a write-through copy: the entry never held these bytes
     int         n_tokens = 0;
     // the record's version, which decides how the payload behind the header is laid out: v4 back to back, v7 as
     // sections with a manifest. The header carries it too; the writer needs it before the header is on disk
@@ -243,13 +232,13 @@ struct server_prompt_cache::l2_write_job {
     int         status = 0;       // 0 in flight, 1 written, -1 failed
     std::string err;
 
-    // [cache-pack] a v5 record: the groups it names, and the payloads of the ones the store does not hold yet.
+    // a v5 record: the groups it names, and the payloads of the ones the store does not hold yet.
     // The bytes were read out of the sequence and hashed on the server thread, where they were in hand; the
     // writes to the packs happen here, with everything else that touches a disk
     std::vector<cache_group_id>                               groups;
     std::vector<std::pair<cache_group_id, std::vector<char>>> new_groups;
 
-    // [cache-pack] a v6 record's tail: the rows between the last whole window and the tip, which no group names.
+    // a v6 record's tail: the rows between the last whole window and the tip, which no group names.
     // They follow the checkpoint states in the file, and only a record written for a conversation's tip has them
     common_state_buf tail;
     bool             has_tail = false;
@@ -267,22 +256,22 @@ struct server_prompt_cache::l2_write_job {
 struct l2_spill_index_entry {
     server_tokens tokens;
     std::vector<common_prompt_checkpoint> checkpoints;
-    // [cache-grid] per checkpoint (same order): how many bytes of its state the payload carries, 0 for
+    // per checkpoint (same order): how many bytes of its state the payload carries, 0 for
     // metadata only. a checkpoint with no state is not restorable - load_tgt() answers true for an empty
     // buffer - so this is what tells a reader which of the metadata entries it may turn into a real one
     std::vector<uint64_t> ckpt_state_bytes;
     bool deep_reuse = false; // persisted so granularity survives a restart
 
-    // [cache-pack] v5: the row groups the record's rows live in, in window order. Empty for a v2-v4 record,
+    // v5: the row groups the record's rows live in, in window order. Empty for a v2-v4 record,
     // whose bulk follows the header in the file itself
     std::vector<cache_group_id> groups;
 
-    // [cache-pack] v6: a grouped record for a conversation's tip carries the rows past the last whole window
+    // v6: a grouped record for a conversation's tip carries the rows past the last whole window
     // after the checkpoint states. The window is in the group list, the length is in the tokens, so a reader
     // knows which positions the tail holds without being told - but only once it knows the block is there
     bool has_tail = false;
 
-    // [cache-index] v7: the record's sections as its manifest names them. Empty for a record that predates the
+    // v7: the record's sections as its manifest names them. Empty for a record that predates the
     // manifest, and a record whose manifest cannot be read is not indexed at all
     std::vector<l2_section_ref> sections;
 };
@@ -333,7 +322,7 @@ static void l2_write_header(std::ostream & f, const server_prompt_cache_state & 
         w.put((llama_pos) c->pos_min);
         w.put((llama_pos) c->pos_max);
 
-        // [cache-grid] v4: how much of this checkpoint's state follows the payload, so a reader that only
+        // v4: how much of this checkpoint's state follows the payload, so a reader that only
         // wants the metadata still knows which checkpoints it could restore from
         w.put((uint64_t) (i < ckpt_bytes.size() ? ckpt_bytes[i] : 0));
         i++;
@@ -342,7 +331,7 @@ static void l2_write_header(std::ostream & f, const server_prompt_cache_state & 
     // one flag byte after the checkpoint metadata
     w.put((uint8_t) (state.prompt.deep_reuse ? 1 : 0));
 
-    // [cache-pack] v5: the groups the rows live in. The record's own identity stays the tokens - the groups are
+    // v5: the groups the rows live in. The record's own identity stays the tokens - the groups are
     // how it gets to them, not what it is - so a reader that knows the tokens can find this record whether or
     // not it can fetch the groups (and one that cannot says so rather than restoring half a conversation)
     if (groups != nullptr) {
@@ -350,10 +339,9 @@ static void l2_write_header(std::ostream & f, const server_prompt_cache_state & 
         w.put(n_groups);
 
         for (const auto & g : *groups) {
-            // each field is written as the type it is read back as. llama_pos is 32 bits: casting pos_lo to
-            // int64_t here wrote 8 bytes where the reader took 4, and every entry after it desynced - the first
-            // group read back with n_window 0 and the store answered "no group for /0+0" for a record whose rows
-            // it had just written
+            // each field is written as the type it is read back as. llama_pos is 32 bits: writing pos_lo as
+            // int64_t puts 8 bytes where the reader takes 4 and desyncs every field after it, so the record
+            // reads back with no groups in it
             w.put(g.key.pos_lo);
             w.put(g.key.n_window);
             w.put(g.hash_hi);
@@ -378,14 +366,9 @@ static std::string l2_make_header(uint32_t version, const server_prompt_cache_st
     return hdr.str();
 }
 
-// [cache-pack] cut a prompt to the state it held at `n_tokens`: the tokens, and only the checkpoints, pins and
-// turn starts that still describe that length.
-//
-// The metadata has to say what is true *at that point*. A header written without them restores a state nothing
-// can resume - a recurrent sequence is reused from a checkpoint and nowhere else, so the file reads back, the
-// slot takes it, and the turn prefills anyway (measured in phase 1: restored 231 tokens, cache_n 0 / prompt_n
-// 231). Points past the cut are dropped rather than clipped: they describe rows the snapshot does not hold.
-// Both write-through paths make this cut.
+// cut a prompt to the state it held at `n_tokens`: the tokens, and only the checkpoints, pins and turn starts
+// that still describe that length. A file naming checkpoints past the cut restores a state nothing can resume
+// (a recurrent sequence is reused from a checkpoint and nowhere else), so those are dropped, not clipped
 static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prompt & out) {
     out.tokens = prompt.tokens.clone();
     out.lora   = prompt.lora;
@@ -514,7 +497,7 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         out->deep_reuse = dr != 0;
     }
 
-    // [cache-pack] v5: the groups the rows live in, and therefore the fact that the payload behind this header
+    // v5: the groups the rows live in, and therefore the fact that the payload behind this header
     // is not the KV. a reader that cannot fetch groups treats the record as a miss - see grouped_record()
     if (version >= L2_SPILL_VERSION_GROUPS) {
         uint32_t n_groups = 0;
@@ -545,8 +528,8 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
     return true;
 }
 
-// [cache-pack] whether a record's rows are in the packs rather than behind its header. one place asks, so no
-// path that restores a conversation can miss the question while --cache-group-tokens is landing
+// whether a record's rows are in the packs rather than behind its header. one place asks, so no path that
+// restores a conversation can miss the question
 static bool grouped_record(const l2_spill_index_entry & entry) {
     return !entry.groups.empty();
 }
@@ -618,10 +601,9 @@ static void l2_write_vec(std::ostream & f, const V & v) {
     }
 }
 
-// [cache-restore] read a payload in units: each one is handed to `run`, which is where the caller yields to
-// the task queue, so a multi-gigabyte restore is a series of short stays on the server thread instead of one
-// long one. unit 0 = the whole payload in a single read. the length comes first either way: a truncated
-// file fails at the same place whatever the unit size
+// read a payload in units: each one is handed to `run`, which is where the caller yields to the task queue, so a
+// multi-gigabyte restore is a series of short stays on the server thread instead of one long one. unit 0 = the
+// whole payload in a single read. the length comes first either way, so a truncated file fails in one place
 template <typename V>
 static bool l2_read_vec_units(std::ifstream & f, V & v, size_t unit_bytes,
                               const std::function<void(const std::function<void()> &)> & run) {
@@ -649,7 +631,7 @@ static bool l2_read_vec_units(std::ifstream & f, V & v, size_t unit_bytes,
 }
 
 //
-// [cache-index] v7: the record's payload as sections, and the manifest that closes the file.
+// v7: the record's payload as sections, and the manifest that closes the file.
 //
 
 // XXH64 over a byte range. xxhash does not read the pointer for a length of 0 and a declaration annotated
@@ -668,10 +650,9 @@ static const l2_section_ref * l2_find_section(const std::vector<l2_section_ref> 
     return nullptr;
 }
 
-// lays sections down at the current position - {u64 len, bytes, u64 crc}, the block a v6 record already writes
-// with a checksum on the end - and keeps the offsets the manifest has to name. The offset is carried rather than
-// asked for, because the caller knows where the payload starts and an ostream that has to seek to tell you is a
-// writer that can get out of step with itself
+// lays sections down at the current position - {u64 len, bytes, u64 crc} - and keeps the offsets the manifest has
+// to name. The offset is carried rather than asked for, because the caller knows where the payload starts and an
+// ostream that has to seek to tell you is a writer that can get out of step with itself
 struct l2_section_writer {
     std::ostream &              f;
     uint64_t                    offset;
@@ -815,14 +796,9 @@ static bool l2_read_manifest(std::ifstream & f, const std::string & path, uint32
     return true;
 }
 
-// [cache-index] a v7 record with no manifest is a write that stopped before the one thing that could say it was
-// finished. What landed is still a conversation: its whole windows are in the pack store, and each section carries
-// a length and a checksum of its own, so a reader can take them without the manifest vouching. Keep the leading
-// groups the store holds, cut the entry to that boundary, and give up the tail and the checkpoint states - the
-// tail is past the cut by definition, and the checkpoint block sits behind bytes nothing has verified.
-//
-// A recurrent model is refused: its state is one value for the whole sequence, so a prefix of the rows is a
-// different conversation rather than a shorter one.
+// a v7 record with no manifest is a write that stopped before the one thing that could say it finished. Keep the
+// leading groups the store holds and cut the entry there; the tail and the checkpoint states go, since they sit
+// behind bytes nothing has verified. A recurrent model is refused - a prefix of its rows is another conversation
 static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & entry,
         const cache_pack_store & packs, bool state_recurrent) {
     if (state_recurrent || entry.groups.empty()) {
@@ -870,10 +846,9 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
     return true;
 }
 
-// one section at the current position, read in units so that a section of several GiB yields to the task queue
-// the way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may
-// be null, in which case the file's own length/checksum pair is all there is to go on - which still says whether
-// the bytes landed
+// one section at the current position, read in units so that a section of several GiB yields to the task queue the
+// way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may be
+// null, in which case the file's own length/checksum pair is all there is to go on
 template <typename V>
 static bool l2_read_section_units(std::ifstream & f, const std::string & path, const char * name,
         const l2_section_ref * sec, V & v, size_t unit_bytes,
@@ -915,10 +890,8 @@ static bool l2_read_section_units(std::ifstream & f, const std::string & path, c
     }
 
     // two checks, because they catch different things: the bytes against the checksum that travelled with them
-    // says the write landed, and the bytes against the manifest's copy says this is the section that was meant to
-    // be here. A record that fails either one is not this conversation's state, and installing it would answer
-    // with somebody else's KV. Hashed over the whole buffer rather than as it arrived: the streaming handle is
-    // opaque in this xxhash and one pass at 20 GB/s is not what a restore costs
+    // says the write landed, and the bytes against the manifest's copy says this is the section meant to be
+    // here. A record that fails either one holds somebody else's KV. Hashed whole: the handle is opaque here
     if (with_crc && crc != l2_crc(v.data(), n)) {
         SRV_WRN(" - L2: %s section of %s does not match its checksum (%llu bytes)\n", name, path.c_str(),
                 (unsigned long long) n);
@@ -957,7 +930,7 @@ size_t server_prompt_cache::disk_size() const {
         }
     }
 
-    // [cache-pack] the packs count as what they hold, not as what the records that name them hold: a group two
+    // the packs count as what they hold, not as what the records that name them hold: a group two
     // conversations share is one copy on disk and is charged once. Before a punch the payload is the file's own
     // size; after one the two differ and the payload is the honest number, because the punched bytes are back
     if (packs) {
@@ -967,7 +940,7 @@ size_t server_prompt_cache::disk_size() const {
     return res;
 }
 
-// [cache-pack] punch the groups no record names any more. returns the bytes the filesystem gave back, 0 when
+// punch the groups no record names any more. returns the bytes the filesystem gave back, 0 when
 // there is no store, the store has not been seeded (every group looks free at startup, and punching on that
 // would delete a working server's conversations), or nothing was reclaimable
 size_t server_prompt_cache::reclaim_packs() {
@@ -989,7 +962,7 @@ size_t server_prompt_cache::reclaim_packs() {
     return bytes;
 }
 
-// [cache-pack] make the entry's group list the one its record names, and the store's refcounts follow: the
+// make the entry's group list the one its record names, and the store's refcounts follow: the
 // groups the entry named before it are free to punch once no other record holds them, the ones it names now are
 // not. A record is what holds a group alive, so this is the only place the two change hands
 void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups) {
@@ -1012,7 +985,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
         std::remove(it->spill_path.c_str());
     }
 
-    // [cache-pack] the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
+    // the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
     // the disk budget's, in trim_disk() - but a group nobody names has to stop being counted as in use before
     // that happens, or reclaim would never find anything
     if (packs && !it->groups.empty()) {
@@ -1026,16 +999,8 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
 }
 
 // the one rung: shed the MTP draft state. It costs acceptance on a later restore and nothing else - the entry
-// still resumes where it did, it only decodes unaccelerated until MTP warms up again.
-//
-// The two checkpoint-thinning rungs that used to sit in front of it (drop the middle checkpoints, then the
-// oldest anchor) are retired. They measured well against a 72 MiB entry - 66.8 MiB freed at the first rung, the
-// 1610-token entry left holding checkpoints at [1603] alone - and what they freed was the conversation's own
-// resume points: a checkpoint is the only state below an entry's tip, the grid puts those depths where the
-// cache can plan around them, and the spill file carries them. Thinning also made the entry's mirror stale, so
-// the disk copy went too, and the next turn of that conversation re-prefilled (measured: a 807-token
-// regeneration of a thinned entry reused nothing). What is left under pressure is the disk tier, which keeps
-// every depth the entry has.
+// still resumes where it did, it only decodes unaccelerated until MTP warms up again. Nothing else is sheddable:
+// a checkpoint is the only state below an entry's tip, so thinning them leaves the next turn re-prefilling
 bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     if (!state.can_degrade()) {
         return false;
@@ -1069,12 +1034,9 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
             (int) state.prompt.n_tokens(), from, state.degrade_level,
             (before - after) / (1024.0 * 1024.0), after / (1024.0 * 1024.0), kept.c_str());
 
-    // the file on disk holds the entry as it was mirrored - with the draft state this rung just dropped. the
-    // mirror is stale now: forget it. the next mirror pass writes the degraded entry; a release before that
-    // spills it whole. (unspill() reads no checkpoint count, but a restored stale mirror would still bring back
-    // the dropped state and double the entry's RAM - which is the same disagreement, in the other direction,
-    // that made a production entry refuse to come back: see test_a_mirrored_entry_released_under_pressure_
-    // restores_from_disk)
+    // the file on disk holds the entry as it was mirrored, with the draft state this rung just dropped: the mirror
+    // is stale, so forget it. The next mirror pass writes the degraded entry and a release before that spills it
+    // whole, where a restored stale mirror would bring the dropped state back and double the entry's RAM
     if (state.spilled() && state.resident) {
         std::remove(state.spill_path.c_str());
         state.spill_path.clear();
@@ -1086,11 +1048,9 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     return true;
 }
 
-// rung one of making room: shed fidelity before evicting anything. the victim is scored (deep_reuse,
-// t_last_used, degrade_level), lowest first: a conversation that still holds its draft state sheds that before
-// one that has already given it up, the oldest goes before the newest so the busy conversation keeps its
-// fidelity, and degrade_level spreads the loss within a class so one entry is not stripped while its equal
-// keeps everything
+// rung one of making room: shed fidelity before evicting anything. the victim is scored (deep_reuse, t_last_used,
+// degrade_level), lowest first: a conversation that still holds its draft state sheds that before one that has
+// already given it up, the oldest before the newest, and degrade_level spreads the loss within a class
 bool server_prompt_cache::degrade_one() {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -1117,7 +1077,7 @@ bool server_prompt_cache::degrade_one() {
     return degrade(*best) || best->degrade_level != level;
 }
 
-// [cache-wt] the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a
+// the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a
 // small box still pipelines a write and above so a big one does not stage gigabytes per writer
 size_t server_prompt_cache_wt_permit_default() {
     const size_t mib = 1024ull * 1024ull;
@@ -1132,13 +1092,9 @@ size_t server_prompt_cache_wt_permit_default() {
     return 128ull * mib;
 }
 
-// [cache-grid] decide which checkpoints a spill file carries the state of, newest first, under the entry's
-// byte budget and the count cap, and return the per-checkpoint sizes in header order (0 = metadata only).
-// the newest are the useful ones: a regeneration diverges near the end of the conversation, and the reuse loop
-// lands on the deepest checkpoint at or below where it diverges. the first one that does not fit stops the
-// walk - an older checkpoint is a worse resume point, not a way to spend the rest of the budget - and a
-// checkpoint whose state the slot never took (data_tgt empty) is skipped. sized separately from collecting so
-// a caller can weigh the cost before it copies anything
+// decide which checkpoints a spill file carries the state of, newest first, under the entry's byte budget and the
+// count cap, and return the per-checkpoint sizes in header order (0 = metadata only). The first one that does not
+// fit stops the walk - an older checkpoint is a worse resume point, not a way to spend the rest of the budget
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
@@ -1220,9 +1176,9 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
     }
 
     if (state.main_is_partial) {
-        // [cache-pack] this entry's rows are in the packs and data.main is only the state a span cannot carry.
-        // Writing it out as a v4 record would put that partial behind a header that promises the whole KV, which
-        // is a wrong answer waiting for a restore. The file it already has is its complete representation
+        // this entry's rows are in the packs and data.main is only the state a span cannot carry. Writing it
+        // out as a v4 record would put that partial behind a header that promises the whole KV, a wrong answer
+        // waiting for a restore. The file it already has is its complete representation
         SRV_DBG(" - L2: entry of %d tokens keeps its rows in the packs, no whole-state write\n",
                 (int) state.prompt.n_tokens());
         return false;
@@ -1264,8 +1220,8 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
     auto job = std::make_shared<l2_write_job>();
     job->path = disk_dir + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
 
-    // [cache-grid] the checkpoint states travel with the entry's own state, so the conversation this file
-    // describes has somewhere below the tip to resume at after a restart
+    // the checkpoint states travel with the entry's own state, so the conversation this file describes has
+    // somewhere below the tip to resume at after a restart
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max);
     l2_collect_ckpt_state(state.prompt, ckpt_bytes, job->ckpt);
 
@@ -1296,13 +1252,11 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
     return true;
 }
 
-// [cache-wt] stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier
-// while the request is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the
-// entry this creates holds neither buffers nor a share of the RAM tier's budget - it is the index entry
-// that names the file, and from the moment the write lands a prefix match can hit it.
-// 0 = skipped: the caller leaves its cursor where it is and the next boundary covers these rows again
+// stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier while the request
+// is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the entry this creates is
+// only the index entry that names the file. 0 = skipped: the caller leaves its cursor where it is
 size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id) {
-    // [cache-wt] auto prices a grouped snapshot against its rows; a whole-state snapshot has no rows term to
+    // auto prices a grouped snapshot against its rows; a whole-state snapshot has no rows term to
     // price it against, so the default that means "on where it is cheap" means "off here"
     if (wt_auto) {
         return 0;
@@ -1333,7 +1287,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
         return 0;
     }
 
-    // [cache-grid] the checkpoints the snapshot can resume from, sized before the permit is weighed: a
+    // the checkpoints the snapshot can resume from, sized before the permit is weighed: a
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max);
@@ -1393,10 +1347,9 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     return bytes_all;
 }
 
-// [cache-pack] open the group store over the cache directory, for this model. Called once at startup when
+// open the group store over the cache directory, for this model. Called once at startup when
 // --cache-group-tokens is set; a store that cannot be opened is a logged failure and write-through stays on
-// the whole-state path. A missing pack directory is a slower cache, and a server that refuses to start over
-// it is the worse failure
+// the whole-state path - a server that refuses to start over a missing pack directory is the worse failure
 bool server_prompt_cache::open_packs(std::string & err) {
     if (disk_dir.empty() || group_tokens <= 0) {
         err = "row groups need a cache directory (--slot-save-path) and a positive --cache-group-tokens";
@@ -1420,16 +1373,9 @@ bool server_prompt_cache::open_packs(std::string & err) {
     return true;
 }
 
-// [cache-pack] whether a snapshot of this context should be written as groups: the window is set, the store is
-// open, and the model's serializer can produce a position window at all. That last test is not ceremonial -
-// a model whose memory cannot answer one would otherwise fall back to writing the whole state under a v5
-// header that promises groups, which is a corrupt record rather than a slow one
-//
-// The third test is the one that decides which models get the feature at all: a sliding-window model's
-// PARTIAL_ONLY state *is* the window's own rows, so the record's payload and the groups it names would overlap,
-// and installing both puts two cells at one position - attention over a row twice. It is also the case where
-// grouping buys nothing: for such a model the whole state is the window, so there are no old rows to share.
-// Refusing it is both the safe answer and the honest one
+// whether a snapshot of this context should be written as groups: the window is set, the store is open, and the
+// model's serializer can produce a position window at all. A sliding-window model's PARTIAL_ONLY state is the
+// window's own rows, so groups would overlap it and put two cells at one position - that is refused, not written
 bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
     return group_tokens > 0 && packs != nullptr && ctx_tgt != nullptr
         && llama_state_seq_span_supported(ctx_tgt)
@@ -1504,14 +1450,9 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
     }
 
-    // [cache-wt] price the boundary, once, from the bytes this snapshot is about to write. The rows of these
-    // windows are written once and never again (the seat's cursor is the group list), while `bytes_record` - the
-    // state a span cannot carry, the draft state and the checkpoint states - is written again at every boundary.
-    // So a prefill of N tokens costs about N * row_bytes_per_token + (N / wt) * bytes_record, and the distance
-    // that makes the repeated term 1/WT_AUTO_RATIO of the whole is RATIO * bytes_record / row_bytes_per_token.
-    // Priced on the qwen4exp dummy at 32-token windows: one snapshot per group is 3.9x the state, one per 128
-    // tokens is 1.0x. The same two numbers on the production shape (a 112 MiB recurrent state, 24 KiB of rows per
-    // token) sit three orders away, which is why this is a measurement and not a constant
+    // price the boundary, once, from the bytes this snapshot is about to write. The rows of these windows are
+    // written once and never again (the seat's cursor is the group list), while the record - the state a span
+    // cannot carry, the draft state and the checkpoint states - is rewritten at every boundary
     if (wt_auto) {
         const size_t n_new      = (size_t) (n_groups - (int) groups.size());
         const size_t bytes_record = bytes_part + bytes_drft + l2_sum(ckpt_bytes);
@@ -1679,7 +1620,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     return bytes_all;
 }
 
-// [cache-wt] the seat is being saved and its rows are already in a file: the entry takes the prompt's
+// the seat is being saved and its rows are already in a file: the entry takes the prompt's
 // metadata and stays disk-only, so the eviction copies nothing. only the length the seat itself submitted
 // is trusted - a file written for a different number of tokens is a different state, whatever its tokens say
 bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_written) {
@@ -1695,11 +1636,9 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             continue; // a resident entry is the normal save's business, not this one's
         }
         if (!state.groups.empty()) {
-            // [cache-pack] a grouped record names its rows in the pack store, and the seat adopting it would
-            // inherit a group list it did not compute: the record's windows belong to whoever wrote it, and a
-            // snapshot that continued from them could name another conversation's rows. Letting the eviction
-            // write the whole state, as it always did, is the honest cost of that. The restore side reads these
-            // records fine - it is the *seat's* cursor that must not be adopted from a file
+            // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
+            // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
+            // eviction writes the whole state instead. The restore side reads these records fine
             continue;
         }
         if (state.prompt.tokens.size() != prompt.tokens.size() ||
@@ -1765,7 +1704,7 @@ void server_prompt_cache::l2_worker() {
             l2_queue.pop_front();
         }
 
-        // [cache-pack] the groups go first: a record must not name rows the store does not hold. a group that
+        // the groups go first: a record must not name rows the store does not hold. a group that
         // cannot land fails the snapshot the same way a failed record file does below, and the conversation in
         // RAM is unaffected - it never stopped owning its rows
         if (packs && !job->new_groups.empty()) {
@@ -1822,10 +1761,10 @@ void server_prompt_cache::l2_worker() {
                 } else {
                     l2_write_vec(f, job->main);
                     l2_write_vec(f, job->drft);
-                    l2_write_vec(f, job->ckpt); // [cache-grid] the carried checkpoint states, empty when none were picked
+                    l2_write_vec(f, job->ckpt); // the carried checkpoint states, empty when none were picked
 
                     if (job->has_tail) {
-                        // [cache-pack] v6: the rows between the last whole window and the tip, after everything a v5
+                        // v6: the rows between the last whole window and the tip, after everything a v5
                         // record carried. A reader that does not know the block is there stops one block short
                         l2_write_vec(f, job->tail);
                     }
@@ -1923,8 +1862,8 @@ void server_prompt_cache::poll_writes() {
             continue;
         }
         state.spill_path  = job->path;
-        state.spill_bytes = job->bytes + job->ckpt.size(); // [cache-grid] the file's whole payload
-        state.spilled_tail = job->has_tail;                // [cache-pack] v6: one more block behind the checkpoints
+        state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
+        state.spilled_tail = job->has_tail;                // v6: one more block behind the checkpoints
         if (job->through) {
             // the entry never held these bytes: the file is its only copy, so it is a disk-only index entry
             state.resident = false;
@@ -1944,7 +1883,7 @@ void server_prompt_cache::poll_writes() {
                 job->n_tokens, written / (1024.0 * 1024.0), t_ms,
                 (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
 
-        // [cache-pack] a grouped snapshot's rows are not in that file, so they get their own line: how many
+        // a grouped snapshot's rows are not in that file, so they get their own line: how many
         // groups the store had never seen, and how many bytes they are. a run where this reads "+ 0 groups"
         // every time is the shared-prefix case doing its job
         if (!job->groups.empty()) {
@@ -2008,10 +1947,9 @@ size_t server_prompt_cache::pending_release_tokens() const {
 }
 
 void server_prompt_cache::release_superseded(const server_prompt_cache_state & state) {
-    // strictly shorter, never the same length: an entry with the same tokens names the same file, so
-    // releasing it here would unlink the file the entry that just landed is pointing at. The server does
-    // produce that pair - the write-through entry of a conversation and the one its shutdown spill makes
-    // for the same tokens - and the survivor kept promising a path that no longer existed.
+    // strictly shorter, never the same length: an entry with the same tokens names the same file, so releasing it
+    // here would unlink the file the entry that just landed points at - the write-through entry of a conversation
+    // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
         if (&*it == &state || it->resident || !it->spilled() || it->writing ||
             it->prompt.tokens.size() >= state.prompt.tokens.size()) {
@@ -2039,11 +1977,9 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     }
 
     if (!state.groups.empty() && !packs) {
-        // [cache-pack] the rows this record names live in the packs. reading the payload behind the header would
-        // install the state a span cannot carry as if it were the whole conversation, which is a wrong answer
-        // rather than a missing one - so with no store open (the flag off, or a pack directory that would not
-        // open, or a server pointed at another model's cache) it is a miss and the caller prefills, exactly as if
-        // the record were not there
+        // the rows this record names live in the packs, and reading the payload behind the header would install the
+        // state a span cannot carry as if it were the whole conversation. With no store open - the flag off, the
+        // directory would not open, or another model's cache - it is a miss and the caller prefills
         SRV_INF(" - L2: %d tokens are recorded as row groups and the pack store is not open - treating it as a miss\n",
                 (int) state.prompt.n_tokens());
         return false;
@@ -2058,9 +1994,8 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     }
 
     // the identifying header is already in RAM - skip straight to the bulk, except for a grouped entry, which
-    // re-reads it: the file is named by its tokens, so a record of the same prompt written another way lands on
-    // the same path, and installing groups behind a payload that turned out to be a whole state would put two
-    // cells at every position
+    // re-reads it: the file is named by its tokens, so a record of the same prompt written another way lands on the
+    // same path, and installing groups behind a payload that was a whole state would put two cells at every position
     l2_spill_index_entry hdr_entry;
     uint32_t             version = 0;
 
@@ -2068,10 +2003,9 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
-    // [cache-index] v7: the manifest at the end of the file is what says the record was finished, and it is the
-    // only thing that names the sections inside it. Behind a manifest that is not there the bytes are whatever a
-    // write managed to land, so an entry the scan did not salvage is a miss and the caller prefills - the same
-    // verdict a torn file gets from every other reader here
+    // the manifest at the end of the file is what says the record was finished, and it is the only thing that names
+    // the sections inside it. Behind a missing one the bytes are whatever a write managed to land, so an entry the
+    // scan did not salvage is a miss and the caller prefills, as a torn file is everywhere else here
     std::vector<l2_section_ref> sections;
     const bool                  sectioned = version >= L2_SPILL_VERSION_SECTIONS;
     // a salvaged entry has no manifest to ask where its sections are. Each one carries its own length and checksum,
@@ -2104,15 +2038,14 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         }
     }
 
-    // [cache-pack] for a grouped record, what follows the header is the state a span cannot carry and not the KV.
-    // Marked before anything else can look at the entry: from here on a write of this entry as a v4 whole state
-    // would put a partial behind a header that promises the conversation, and the ladder drops and rewrites a
-    // stale mirror without asking
+    // for a grouped record, what follows the header is the state a span cannot carry and not the KV. Marked before
+    // anything else can look at the entry: from here a write of it as a v4 whole state would put a partial behind a
+    // header that promises the conversation, and the ladder drops and rewrites a stale mirror without asking
     if (!state.groups.empty()) {
         state.main_is_partial = true;
     }
 
-    // [cache-restore] the units the payload comes back in, and how each one is run: with the task queue
+    // the units the payload comes back in, and how each one is run: with the task queue
     // drained around it when the server wired a yield, inline otherwise (an entry read outside the server
     // loop still has to happen)
     size_t unit_bytes = restore_unit_mib > 0 ? 1024ull*1024ull*(size_t) restore_unit_mib : 0;
@@ -2167,7 +2100,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
-    // [cache-grid] the checkpoint states this file carries, if any: the reuse loop lands on one of them below the
+    // the checkpoint states this file carries, if any: the reuse loop lands on one of them below the
     // divergence. The block is read for every v4+ file even when this entry has no states to slice out of it - the
     // writer always writes it, and skipping it makes the next block's length come from this one's prefix.
     size_t ckpt_restored = 0;
@@ -2223,7 +2156,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         }
     }
 
-    // [cache-pack] v6: the rows between the last whole window and the tip. They come back as a span and are
+    // v6: the rows between the last whole window and the tip. They come back as a span and are
     // installed by install_groups() after the groups, which is the only order that puts one cell per position
     if (state.spilled_tail) {
         if (!block(L2_SECTION_TAIL, "tail", state.data.tail)) {
@@ -2255,17 +2188,9 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     return true;
 }
 
-// [cache-pack] put a grouped entry's state into a sequence: the record's partial first, then its groups.
-//
-// The order is the whole design. llama_kv_cache::state_read_sinfo() empties the destination sequence before it
-// fills it, so a PARTIAL_ONLY read that carried rows would erase the groups installed before it; the span read,
-// by contrast, never empties anything - that is the difference 4a wrote it for. A model whose partial state does
-// carry rows is refused grouping in the first place (groups_enabled() asks the library), so what arrives here is
-// the state a span cannot hold - the recurrent half of a hybrid, a few bytes of framing for a pure attention
-// model - and the rows land on top of it.
-//
-// The sequence is emptied here, not by either read: a whole-state restore gets that from state_read(), a grouped
-// one has to ask for it, or a seat that still held its last conversation would keep those rows under the new ones.
+// put a grouped entry's state into a sequence: the record's partial first, then its groups. The order is the
+// whole design - a PARTIAL_ONLY read empties the sequence before it fills it while the span read never does,
+// so the partial must land first, and the emptying is done here because only the span path has to ask for it
 bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_seq_id seq_id) {
     if (!packs || ctx == nullptr || seq_id < 0) {
         return false;
@@ -2315,8 +2240,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         std::string          err;
 
         // verify: a group that does not hash to what the record says is not this conversation's rows, and
-        // installing it would answer with somebody else's KV. measured at 245 us per 6 MiB (26 GB/s), against
-        // a disk read of the same bytes, so the check is not what a restore costs
+        // installing it would answer with somebody else's KV
         if (!packs->read(g, buf, /*verify*/ true, err)) {
             rollback(err.c_str());
             return false;
@@ -2331,8 +2255,8 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         bytes += buf.size();
     }
 
-    // [cache-pack] the rows past the last whole window, which no group names and this record carries. A span
-    // like any other, and installed after the groups for the same reason: it covers the positions after theirs
+    // the rows past the last whole window, which no group names and this record carries. A span like any
+    // other, installed after the groups because it covers the positions after theirs
     const size_t bytes_tail = state.data.tail.size();
 
     if (bytes_tail > 0) {
@@ -2465,11 +2389,9 @@ void server_prompt_cache::trim_disk() {
         }
     }
 
-    // [cache-pack] a group no record names is dead space and a punch is the only way it comes back. The budget is
-    // one reason to punch; with the default (`--cache-disk 0`, no budget) it would otherwise be the reason never
-    // to: an entry that aged out or was dropped leaves its windows in the pack for the life of the directory.
-    // Once per death and not once per poll - reclaim() drops what it punched from the index, so the next pass
-    // sees nothing, and a store that cannot punch returns 0 there
+    // a group no record names is dead space, and a punch is the only way it comes back: with the default
+    // (`--cache-disk 0`) an entry that aged out would otherwise keep its windows for the life of the directory.
+    // Once per death, not per poll - reclaim() drops what it punched, so the next pass sees nothing
     if (limit_disk == 0) {
         if (packs && packs->bytes_reclaimable() > 0) {
             reclaim_packs();
@@ -2481,10 +2403,9 @@ void server_prompt_cache::trim_disk() {
         auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled() && !st.resident; });
 
         if (it == states.end()) {
-            // [cache-pack] with row groups there is a second kind of space to give back, and dropping entries
-            // only frees it: the groups they named stay in the packs until someone punches them. punch once and
-            // look again; a store that cannot punch (Windows, or a filesystem without hole punching) returns 0
-            // here and the loop ends, so this cannot spin
+            // with row groups there is a second kind of space to give back: dropping entries only frees it
+            // once the groups they named are punched. Punch once and look again; a store that cannot punch
+            // (Windows, or a filesystem without hole punching) returns 0 here and the loop ends, so no spin
             if (reclaim_packs() > 0) {
                 continue;
             }
@@ -2643,10 +2564,9 @@ void server_prompt_cache::index_disk() {
             continue;
         }
 
-        // [cache-index] a v7 record is only a finished record when its manifest is there. Behind a missing one are
-        // the bytes a write managed to land, and the whole windows it names may still be in the pack store - which
-        // is a shorter conversation, not a lost one. What cannot be salvaged is left on disk: a later write to the
-        // same path replaces it
+        // a v7 record is only a finished record when its manifest is there. Behind a missing one are the bytes
+        // a write managed to land, whose whole windows may still be in the pack store - a shorter conversation,
+        // not a lost one. What cannot be salvaged stays on disk: a later write to the same path replaces it
         if (version >= L2_SPILL_VERSION_SECTIONS) {
             uint64_t record_bytes = 0;
 
@@ -2664,11 +2584,9 @@ void server_prompt_cache::index_disk() {
         f.close();
 
         if (grouped_record(*c.idx) && !packs) {
-            // [cache-pack] the rows this record names live in a pack store this server did not open: the flag is
-            // off, the directory would not open, or these are another model's files. The conversation is a miss
-            // and the file is not indexed - and it is not this build's to delete either, since the rows it names
-            // are in the packs next to it. With the store open the record indexes as well as any other and
-            // install_groups() fetches its rows when something asks for the conversation
+            // the rows this record names live in a pack store this server did not open: the flag is off, the
+            // directory would not open, or these are another model's files. The conversation is a miss and the
+            // file is not indexed - nor is it this build's to delete, since its rows are in the packs beside it
             c.n_tokens = -1;
             n_grouped++;
             continue;
@@ -2750,10 +2668,9 @@ void server_prompt_cache::index_disk() {
         state.prompt.tokens     = std::move(c.idx->tokens);
         state.prompt.deep_reuse = c.idx->deep_reuse;
 
-        // [cache-grid] keep the metadata of the checkpoints this file can actually restore from, in header
-        // order and with the byte counts unspill() slices by. a checkpoint whose state the file does not carry
-        // is not kept at all: an object with an empty buffer is worse than no object, because load_tgt()
-        // answers true for it and the reuse loop would then skip tokens nobody computed
+        // keep the metadata of the checkpoints this file can restore from, in header order with the byte
+        // counts unspill() slices by. a checkpoint whose state the file does not carry is dropped, not kept
+        // empty: load_tgt() answers true for an empty buffer and the reuse loop would skip tokens nobody computed
         for (size_t i = 0; i < c.idx->checkpoints.size() && i < c.idx->ckpt_state_bytes.size(); ++i) {
             if (c.idx->ckpt_state_bytes[i] == 0) {
                 continue;
@@ -2771,9 +2688,9 @@ void server_prompt_cache::index_disk() {
         // keep the relative order of the files, and every restored entry older than this run's
         state.t_last_used = t_now - (int64_t) (found.size() - i);
 
-        // [cache-pack] a record holds its groups: while this entry is indexed, the rows it names are not free to
-        // punch. index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the
-        // store that every record has now said which groups it names
+        // a record holds its groups: while this entry is indexed, the rows it names are not free to punch.
+        // index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the store
+        // that every record has now said which groups it names
         if (!c.idx->groups.empty()) {
             set_entry_groups(state, c.idx->groups);
         }
@@ -2943,18 +2860,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-// [cache-rank] the depth an entry can serve this request from, which is what a match is worth - as opposed to
-// how many tokens it shares with it. for a model whose state is per-token rows every prefix is a state, so the
-// two are the same number. for a recurrent or hybrid model the state of a sequence lives at ONE position, so an
-// entry whose tip the request has not passed can only resume at a depth where the entry holds a state: a context
-// checkpoint whose bytes are really there. an entry with none of those below where the request diverges serves
-// nothing, and ranking it by its common prefix is how a useless entry won over a useful one - measured with a
-// 175-token entry written before checkpoint states were carried sitting next to a 231-token one that carries a
-// state at 164: against a 168-token request the first won on f_keep (168/175) and load() refused it, so the turn
-// prefilled 168 tokens while a resumable entry sat in the same directory.
-//
-// the estimate is by n_tokens; the reuse loop makes the real choice with the checkpoint positions, and falls
-// back to a prefill exactly as it did when it had nothing to pick.
+// the depth an entry can serve this request from, which is what a match is worth - not its common prefix.
+// for per-token-row models every prefix is a state; for a recurrent or hybrid one the state lives at ONE
+// position, so an entry the request has not passed resumes only at a checkpoint whose bytes are there
 static int l2_restorable_depth(const server_prompt_cache_state & st, int lcp, bool state_recurrent) {
     if (!state_recurrent || lcp >= (int) st.prompt.tokens.size()) {
         return lcp; // the request reaches (or passes) the tip: the entry's own state is the resume point
@@ -3033,15 +2941,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         }
 
         if (state_recurrent) {
-            // [cache-rank] rank by the depth the entry can serve from. the keep fraction used to order the
-            // candidates as well as gate them, and that is the trap: it asks how much of the *entry* survives,
-            // which says nothing about how much of the *request* is already computed. an entry that preserves
-            // every token it holds and can resume nothing beat one that resumes at 164 (measured above); the
-            // floor at 0.25 is what keeps a large entry from being spent on an unrelated short prompt, and
-            // clearing it is now enough - the entry's size is no longer held against it.
-            //
-            // on equal depth the wider overlap wins, which is the old rule and the reason two pure prefixes of
-            // different lengths still resolve to the longer one.
+            // rank by the depth the entry can serve from: the keep fraction asks how much of the *entry*
+            // survives, which says nothing about how much of the *request* is already computed. On equal depth
+            // the wider overlap wins, so two pure prefixes of different lengths still resolve to the longer one
             if (restorable_cur > restorable_best
                     || (restorable_cur == restorable_best && f_sim_best < f_sim_cur)) {
                 restorable_best = restorable_cur;
@@ -3100,9 +3002,9 @@ const server_prompt_cache_state * server_prompt_cache::find(const server_prompt 
     return it == states.end() ? nullptr : &*it;
 }
 
-// [cache-restore] a model whose sequence state is one position rather than per-token rows: recurrent or
-// hybrid. the same predicate the server uses to set n_swa_reuse to 0 (server-context.cpp), and the reason an
-// entry of one can resume only at the tip its state was written at
+// a model whose sequence state is one position rather than per-token rows: recurrent or hybrid. the same
+// predicate the server uses to set n_swa_reuse to 0 (server-context.cpp), and the reason an entry of one can
+// resume only at the tip its state was written at
 static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     const llama_model * model = ctx_tgt ? llama_get_model(ctx_tgt) : nullptr;
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
@@ -3117,19 +3019,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
-        // [cache-restore] a sequence state that lives in one position instead of in per-token rows resumes
-        // where it was written: the end of the entry. a request that does not go past that end has no position
-        // to resume at - re-evaluating an earlier token on a state that already consumed the tip would consume
-        // the tip a second time - so for these models opening the file buys a full prefill. measured on the
-        // recurrent test model with an entry of 199 tokens: the conversation plus one new token reused 199 of
-        // 200; the identical conversation, and a regeneration of its first 168, both read the state and then
-        // processed all of it (cache_n 0, prompt_n 199 / 168). the answer was still the one a server with an
-        // empty cache gives, so the read was pure cost. an entry that still holds context checkpoints has
-        // states below the tip and is left alone - those are what a regeneration lands on in a live slot.
-        // giving an entry that comes back from a file the same reach is phase 3's grid (docs/cache-tier-plan.md):
-        // a spill file now carries the state of its newest checkpoints, and an entry whose file carries them is
-        // read - unspill() turns those into real checkpoints, which is what the regeneration below the tip
-        // lands on. only a file with none of them left is still refused here.
+        // a sequence state that lives in one position instead of in per-token rows resumes where it was written:
+        // at the entry's tip, and a request that does not go past it has no position to resume at (an earlier
+        // token would consume the tip twice). An entry whose file carries checkpoint states has a depth below the tip
         if (it_best->spilled() && it_best->prompt.checkpoints.empty() && it_best->spilled_checkpoints.empty()
                 && tokens_new.size() <= it_best->prompt.tokens.size()
                 && l2_state_is_recurrent(ctx_tgt)) {
@@ -3151,14 +3043,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int64_t t_start = ggml_time_us();
 
         if (!it_best->groups.empty()) {
-            // [cache-pack] the rows are in the packs and the payload is what a span cannot carry. A group that is
-            // gone, or that does not hash to what the record says, gives up the restore: the prompt is processed
-            // in full and never half-restored
+            // the rows are in the packs and the payload is what a span cannot carry. A group that is gone, or
+            // that does not hash to what the record says, gives up the restore: the prompt is processed in full
+            // and never half-restored
             if (!install_groups(*it_best, ctx_tgt, id_slot)) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
-                // not "untouched" any more and its prompt has to go with the state - which is what a false return
-                // makes the caller do. Returning true here left the seat holding a prompt whose rows were gone and
-                // pre_decode aborted on it (measured: n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1)
+                // not "untouched" any more and its prompt has to go with the state - which is what a false
+                // return makes the caller do, or the seat keeps a prompt whose rows are gone
                 return false;
             }
         } else {
@@ -3173,10 +3064,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
         }
 
-        // [cache-pack] the seat's group cursor continues where this record's list ends, and the token cursor is
-        // set to match it: the two describe one written point, and a snapshot that names windows the loaded state
-        // does not have would write rows it does not own. Whole windows only, so the cursor is the list's length
-        // in tokens and not the entry's
+        // the seat's group cursor continues where this record's list ends, and the token cursor is set to match
+        // it: the two describe one written point, and a snapshot naming windows the loaded state does not have
+        // would write rows it does not own. Whole windows only, so the cursor is the list's length in tokens
         loaded_groups = it_best->groups;
 
         {

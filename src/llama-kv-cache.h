@@ -164,9 +164,8 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
-    // [cache-span] see llama_memory_i: this cache's rows inside a position window, in ascending position order,
-    // read back into a sequence that already holds other rows. the rows are this cache's whole state as far as a
-    // row store is concerned - it is the recurrent half that has no rows to group
+    // a position window over this cache's rows, in ascending position order, read back into a sequence that already
+    // holds others: as far as a row store is concerned these rows are this cache's whole state
     bool state_span_supported() const override;
     bool state_partial_has_rows() const override;
 
@@ -217,9 +216,8 @@ public:
             slot_info_vec_t * sinfos_out,
       const slot_info_vec_t * sinfos_in);
 
-    // [cache-span] state_read_sinfo for a stream written by state_write_span: the destination sequence is NOT
-    // emptied, so a conversation can be assembled group by group. the rows carry their own absolute positions in
-    // the stream, which is what places them; sinfos_in is the same mirror-the-other-cache's-layout lever.
+    // state_read_sinfo for a stream written by state_write_span: the destination is NOT emptied, so a conversation
+    // can be assembled group by group. the rows carry their own positions; sinfos_in is the same layout lever
     void state_read_span_sinfo(
             llama_io_read_i & io,
                llama_seq_id   seq_id,

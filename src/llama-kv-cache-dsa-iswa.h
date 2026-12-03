@@ -65,7 +65,7 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
-    // [cache-span] see llama_memory_i. the dsa rows (MLA and indexer), then the SWA rows, in state_write()'s order
+    // a span is the dsa rows (MLA and indexer), then the SWA rows, in state_write()'s order
     bool state_span_supported() const override;
     bool state_partial_has_rows() const override;
 

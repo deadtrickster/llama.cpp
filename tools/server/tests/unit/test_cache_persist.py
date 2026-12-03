@@ -6,10 +6,8 @@ import time
 import pytest
 from utils import *
 
-# The prompt cache spills to disk when the server shuts down and indexes what it
-# finds there when it starts. These tests are about the seam between two server
-# processes, so each one starts a server, stops it, and starts another on the
-# same --slot-save-path.
+# The prompt cache spills to disk at shutdown and indexes what it finds there at startup. These tests are the
+# seam between two server processes: start one, stop it, start another on the same --slot-save-path.
 
 PROMPT_A = (
     "Once upon a time in a land far away, there lived a brave knight "
@@ -148,14 +146,11 @@ def test_prompt_cache_survives_sleep_wake(tmp_path):
 
 
 def test_restored_conversation_survives_a_crash(tmp_path):
-    """A conversation restored from disk lived only in its slot: the restore
-    was a move and the file was unlinked. Measured 2026-09-17 on GLM: a
-    144,700-token conversation came back from disk at 22:42, the server
-    crashed at 22:46, and its next turn found an 88k-token snapshot - the
-    60-second mirror writes cache entries, never live slots. The file stays
-    now: a restore is a copy, and the disk-only index entry that names the
-    file is released only once a longer snapshot of the conversation is on
-    disk (a later mirror, an eviction, a clean stop)."""
+    """A restored conversation must not live only in its slot: a restore is a copy, and the file stays.
+
+    The disk-only index entry that names the file is released only once a longer snapshot of the conversation
+    is on disk (a later mirror, an eviction, a clean stop), so a crash with the conversation live in its slot
+    costs the process and not the conversation - the mirror writes cache entries, never live slots."""
     cache_dir = str(tmp_path)
 
     server = make_server(cache_dir)
@@ -191,18 +186,9 @@ def test_restored_conversation_survives_a_crash(tmp_path):
         f"A was prefilled from scratch after the crash: prompt_n={t_a3['prompt_n']}, cache_n={t_a3['cache_n']}"
 
 
-# [draft-state] The cache ladder's one rung drops an entry's draft state (test_cache_ladder.py). When such an
-# entry comes back into a seat whose draft KV still holds the previous conversation, the target is restored
-# to the entry's N tokens, the draft KV stays at the old conversation's positions, and every speculative
-# batch on that sequence fails llama_batch_allocr's position check.
-#
-# Measured 2026-10-08 01:36+37 on GLM, the first hour of the rebased build: sequence 0 was re-seated
-# resident at 3489 tokens, the prompt cache then unspilled a longer degraded entry (3511 tokens, draft
-# state dropped the day before) over it, and the request ran with "the tokens of sequence 0 in the input
-# batch have inconsistent sequence positions", "llama_decode: failed to decode, ret = -1" and "failed to
-# process speculative batch - continuing without speculation" on every step. The draft is a copy of the
-# target's context, so a load that brings none must drop the stale one - as the speculative layer already
-# does for a skipped media span.
+# The ladder's one rung drops an entry's draft state (test_cache_ladder.py). Restoring such an entry into a seat
+# whose draft KV still holds the previous conversation leaves the draft at the old positions and every
+# speculative batch fails llama_batch_alloc's position check, so a load that brings no draft must drop the stale.
 
 MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
 
@@ -239,9 +225,9 @@ def _tok(server: ServerProcess, text: str, add_special: bool) -> list:
 def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
     cache_dir = str(tmp_path)
     log_path = server_log_path()
-    # a RAM tier that holds a conversation or two at full fidelity and not six (an entry here is ~1 MiB of
-    # target KV plus about as much draft KV): the first one takes the ladder's rung (draft state dropped)
-    # and goes on to disk before its next turn
+    # a RAM tier that holds a conversation or two at full fidelity and not six (an entry costs about as much
+    # draft KV as target KV): the first one takes the ladder's rung, its draft state dropped, and goes on to
+    # disk before its next turn
     server = make_spec_server(cache_dir, log_path, cache_ram_mib=6)
     server.start(timeout_seconds=120)
     try:
@@ -263,8 +249,7 @@ def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
 
         # turn 2: the same conversation, SHORTER than the entry on disk, prefilled fresh (cache_prompt off,
         # so the longer entry is not consumed into the seat). The seat now holds a prefix of the entry and
-        # the draft KV tracks the seat (production: a client re-sent a 3489-token transcript of a
-        # conversation whose disk entry, written the day before, held 3511)
+        # the draft KV tracks the seat, which is the state the rest of this test needs
         r2 = server.make_request("POST", "/completion", data={
             "prompt": first, "id_slot": 0, "n_predict": 1, "temperature": 0.0, "cache_prompt": False})
         assert r2.status_code == 200, r2.body
