@@ -2001,7 +2001,15 @@ void server_prompt_cache::trim_disk() {
         }
     }
 
+    // [cache-pack] a group no record names is dead space and a punch is the only way it comes back. The budget is
+    // one reason to punch; with the default (`--cache-disk 0`, no budget) it would otherwise be the reason never
+    // to: an entry that aged out or was dropped leaves its windows in the pack for the life of the directory.
+    // Once per death and not once per poll - reclaim() drops what it punched from the index, so the next pass
+    // sees nothing, and a store that cannot punch returns 0 there
     if (limit_disk == 0) {
+        if (packs && packs->bytes_reclaimable() > 0) {
+            reclaim_packs();
+        }
         return;
     }
 
