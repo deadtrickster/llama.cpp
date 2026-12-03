@@ -49,6 +49,10 @@ PROMPT_B = SHARED + TAIL_B
 PACK_PREFIX = "pkp-"
 GROUPS_NEW = re.compile(r"row groups new")
 WROTE = re.compile(r"L2: wrote through\s+(\d+) tokens")
+# the submit line, logged on the server thread when the snapshot is handed over - the completion line above is
+# the reaper's and can land after the reply, so a test about *when* something was written reads this one
+SUBMITTED = re.compile(r"wrote through\s+(\d+) tokens \([0-9.]+ MiB\) to the disk cache")
+SPILL_LEN = re.compile(r"l2p-.+-([0-9]+)-[0-9a-f]{16}\.spill")
 RESTORED = re.compile(r"L2: restored\s+(\d+) tokens")
 GROUPED_MISS = re.compile(r"recorded as row groups")
 GROUPED_ON_DISK = re.compile(r"name row groups")
@@ -64,7 +68,7 @@ def dir_bytes(cache_dir: str, prefix: str) -> int:
 
 
 def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
-                wt_tokens: int = WT_TOKENS, port: int | None = None,
+                wt_tokens: int | None = WT_TOKENS, port: int | None = None,
                 reap_seconds: int | None = None, cache_disk: int = 256) -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
@@ -223,22 +227,29 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
     server = make_server(off_dir, off_log, group_tokens=0)
     server.start()
     body_a_off = complete(server, PROMPT_A)
-    off_after_a = settle_bytes(off_dir, "l2p-")
+    settle_bytes(off_dir, "l2p-")
     complete(server, PROMPT_B)
-    off_after_b = settle_bytes(off_dir, "l2p-")
+    settle_bytes(off_dir, "l2p-")
     off_text = read_log(off_log)
     server.stop()
 
     assert dir_bytes(off_dir, PACK_PREFIX) == 0, \
         "--cache-group-tokens 0 wrote a pack file; the flag is not inert"
-    off_growth = off_after_b - off_after_a
-    assert off_growth > 0, f"the whole-state path wrote nothing for conversation B: {log_lines(off_text, 'L2:')[-8:]}"
+
+    # the yardstick is B's whole-state record, not the directory's growth: the whole-state path erases each
+    # snapshot as the next one supersedes it (release_superseded), so the directory's delta depends on whether
+    # the erase happened before or after the measurement. Measured: the same test read +0.9 MiB on one run and
+    # -1.0 MiB on another. The tip record is what B costs in that form, and the intermediate snapshots it wrote
+    # on the way only make the comparison kinder to the group path
+    whole_tip = max((os.path.getsize(p) for p in glob.glob(os.path.join(off_dir, "l2p-*"))), default=0)
+    assert whole_tip > 0, \
+        f"the whole-state path wrote nothing for conversation B: {log_lines(off_text, 'L2:')[-8:]}"
 
     # the number phase 4 exists for. a shared prefix of most of the prompt means the group path should cost a
     # small fraction of what copying the whole state again costs
-    assert growth * 3 < off_growth, \
-        f"groups wrote {growth} bytes where whole-state write-through wrote {off_growth}: " \
-        f"expected the group path to cost less than a third of it"
+    assert growth * 3 < whole_tip, \
+        f"groups wrote {growth} bytes for the divergent tail where whole-state write-through wrote " \
+        f"{whole_tip} for the same conversation: expected the group path to cost less than a third of it"
 
     # and the answers are the same either way: content-addressing rows must not change what the model says
     assert body_a_on["content"] == body_a_off["content"], \
@@ -443,5 +454,123 @@ def test_a_reaped_conversation_gives_its_row_groups_back(tmp_path):
         # punch had clipped a neighbour, this is where it would show
         assert complete(server, PROMPT_A)["content"] == answer_a["content"], \
             "a conversation whose group was punched answered differently: the punch took more than it owned"
+    finally:
+        server.stop()
+
+
+# a window small enough that this model's 256-token context holds two of them. the shipped default is 256
+# tokens, which is a production-scale choice the dummy cannot exercise: at 256 tokens the whole conversation is
+# one window and there is nothing for the boundary to be measured against
+TEST_WINDOW = 64
+BOUNDARY = re.compile(r"write-through boundary set to (\d+) tokens")
+
+
+def test_the_default_server_writes_through_at_a_boundary_it_prices(tmp_path):
+    """4e: with `--cache-wt-tokens` left at its default (-1, auto), a prefill writes through - in the grouped
+    form, at a boundary chosen from what a snapshot costs this model.
+
+    Auto is the measured default and not a number chosen in a header: a snapshot writes its rows once and
+    rewrites its non-row state at every boundary, so the distance worth taking is where the rows are twice the
+    record's own bytes. Measured on this model at a 32-token window, one snapshot per group costs 3.9x the
+    state and one per 128 tokens costs 1.0x - no constant is right for both, and the production shape (a
+    112 MiB recurrent state, 24 KiB of rows per token) is a third shape again. The price is computed per model,
+    from the bytes the first snapshot is about to write.
+
+    Auto is grouped-only. A model whose state cannot be grouped keeps the old behaviour - which is what keeps
+    the default from switching on the whole-state snapshot phase 1 measured at 12.7x.
+
+    Before this change the flag's default was 0 (off) and this test's cache directory stayed empty.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, group_tokens=TEST_WINDOW, wt_tokens=None)
+    server.start()
+    try:
+        answer = complete(server, PROMPT_A)
+        settle_bytes(cache_dir, PACK_PREFIX)
+        text = read_log(log)
+
+        assert dir_bytes(cache_dir, PACK_PREFIX) > 0, \
+            f"a default server wrote no rows to a pack: {log_lines(text, 'L2:')[-10:]}"
+
+        versions = record_versions(cache_dir)
+        assert versions, f"a default server wrote no record at all: {log_lines(text, 'L2:')[-10:]}"
+        whole = {name: v for name, v in versions.items() if v < 5}
+        assert not whole, \
+            f"the default wrote whole-state records ({whole}); auto is grouped-only and must not fall back " \
+            f"to the 12.7x form"
+
+        priced = BOUNDARY.search(text)
+        assert priced, \
+            f"the boundary was never priced: {log_lines(text, 'write-through', 'boundary')[-6:]}"
+        boundary = int(priced.group(1))
+        assert boundary >= TEST_WINDOW and boundary % TEST_WINDOW == 0, \
+            f"the priced boundary is {boundary} tokens, not a multiple of the {TEST_WINDOW}-token window it " \
+            "writes: a snapshot between windows would name rows the record cannot"
+
+        # and the conversation is served from what it wrote, unchanged: a default that writes is only safe if
+        # the write is readable by the same server and by the next one
+        assert complete(server, PROMPT_A)["content"] == answer["content"], \
+            "a conversation re-asked in the same server answered differently once write-through was on"
+    finally:
+        server.stop()
+
+
+def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
+    """What `--cache-wt-tokens` means once row groups are on: a snapshot names whole groups, so the shortest
+    boundary that exists is one group, and a tighter number takes effect at the group.
+
+    This is the interaction the new `--cache-group-tokens 256` default makes load-bearing: a server that asks
+    for a snapshot every 32 tokens and leaves the window at its default gets one every 256, not every 32. The
+    help text says so; this says so where a build would otherwise quietly disagree. The whole-state form keeps
+    the tight boundary (unit/test_cache_writethrough.py, which pins `--cache-group-tokens 0`).
+
+    Documents rather than fails-before: this is what the grouped path has done since 4b.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, group_tokens=TEST_WINDOW, wt_tokens=WT_TOKENS)
+    assert WT_TOKENS < TEST_WINDOW, "the point of the test is a boundary inside one window"
+    server.start()
+    try:
+        body = complete(server, PROMPT_A)
+        n_prompt = body["timings"]["prompt_n"]
+        settle_bytes(cache_dir, "l2p-")
+        text = read_log(log)
+
+        # the snapshots the request took, read from the submit line: that one is logged on the server thread as
+        # the decision is made, while the completion line is the reaper's and lands whenever the pool is next
+        # touched - which can be after the reply, or not at all if the server goes quiet (measured: two submits,
+        # one completion, and the record files on disk for both)
+        snaps = [int(n) for n in SUBMITTED.findall(text)]
+        assert len(snaps) >= 2, f"expected snapshots inside the request, got {snaps} over {n_prompt} tokens"
+        off_grid = [n for n in snaps if n % TEST_WINDOW]
+        assert not off_grid, \
+            f"snapshots at {off_grid} tokens name rows outside a {TEST_WINDOW}-token window: {snaps}"
+
+        # and the tight number still means the request is written as it goes: at the coarsest grid it can be
+        # written on, which is one window in
+        assert snaps[0] <= 2 * TEST_WINDOW, \
+            f"the first snapshot was {snaps[0]} tokens in, more than a window's worth of waiting: {snaps}"
+
+        # what is on disk is a grouped record at the whole windows the prompt holds. the rows past the last
+        # window stay in RAM - the release save is what carries them, and that claim is
+        # test_grouped_server_restores_from_row_groups' - and nothing here is a whole state, which would copy
+        # back every row the packs already hold
+        windowed = (n_prompt // TEST_WINDOW) * TEST_WINDOW
+        lengths = sorted(int(m.group(1)) for m in (SPILL_LEN.search(p) for p in glob.glob(
+            os.path.join(cache_dir, "l2p-*"))) if m)
+        assert windowed in lengths, \
+            f"no record at the {windowed} whole windows the prompt holds: {lengths} of {n_prompt} tokens"
+
+        versions = record_versions(cache_dir)
+        whole = {name: v for name, v in versions.items() if v < 5}
+        assert not whole, \
+            f"a grouped server wrote a whole-state record ({whole}); a snapshot is supposed to name its rows " \
+            f"in the packs, not copy them"
     finally:
         server.stop()
