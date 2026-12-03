@@ -225,6 +225,10 @@ struct server_prompt_cache::l2_write_job {
     bool        release_ram = false;
     bool        through     = false; // a write-through copy: the entry never held these bytes
     int         n_tokens = 0;
+    // a chunked snapshot: the rows go to the packs and nothing else. no file, no header, no index entry, so the
+    // result is routed back to the sequence that walked them rather than to an entry
+    bool        groups_only = false;
+    int         seq         = -1;
     // the record's version, which decides how the payload behind the header is laid out: v4 back to back, v7 as
     // sections with a manifest. The header carries it too; the writer needs it before the header is on disk
     uint32_t    version  = L2_SPILL_VERSION;
@@ -1383,7 +1387,7 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
 size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, int n_tokens,
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-        std::vector<cache_group_id> & groups_out, bool tail) {
+        std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows) {
     groups_out.clear();
 
     if (!groups_enabled(ctx_tgt) || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
@@ -1392,32 +1396,43 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     // whole windows only: a record names the groups it holds, so a snapshot covers the positions it can name
     // and the rows between the last boundary and the tip stay in RAM for the next one
-    const int n_groups = n_tokens / group_tokens;
+    const int n_groups_all = n_tokens / group_tokens;
 
-    if (n_groups <= 0) {
+    if (n_groups_all <= 0) {
         return 0;
     }
-
-    // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
-    // specific to be a window of their own, so they ride in the record. without them the tip would have to be
-    // saved as a whole state, which copies back every row the groups already hold
-    const int n_snap = tail ? n_tokens : n_groups * group_tokens;
 
     // continue from the groups this conversation already has on disk. a list longer than this snapshot means
     // the seat went backwards (an edit, a rollback into the history): the windows past the cut describe rows
     // that are gone, so the record covers fewer windows
     std::vector<cache_group_id> groups = groups_in;
 
-    if ((int) groups.size() > n_groups) {
-        groups.resize(n_groups);
+    if ((int) groups.size() > n_groups_all) {
+        groups.resize(n_groups_all);
     }
 
-    if ((int) groups.size() == n_groups && !(tail && n_tokens > n_groups * group_tokens)) {
+    if ((int) groups.size() == n_groups_all && !(tail && n_tokens > n_groups_all * group_tokens)) {
         // every whole window this snapshot could cover is already named. writing the list again would make a
         // new record naming the same groups for nothing, and the rows between the last boundary and the tip
         // are not a window yet
         return 0;
     }
+
+    // a seat whose record named no windows (a slot save, a whole-state spill) has every window of the conversation
+    // left to re-hash, and that copy is the size of the conversation. It walks a chunk of windows per pass and hands
+    // each chunk's rows to the writer; the record lands at the tip
+    bool chunk      = false;
+    int    n_groups = n_groups_all;
+
+    if (!tail && chunk_windows > 0 && n_groups_all - (int) groups.size() > chunk_windows) {
+        n_groups = (int) groups.size() + chunk_windows;
+        chunk    = true;
+    }
+
+    // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
+    // specific to be a window of their own, so they ride in the record. without them the tip would have to be
+    // saved as a whole state, which copies back every row the groups already hold
+    const int n_snap = tail ? n_tokens : n_groups * group_tokens;
 
     server_prompt prefix;
     if (!l2_prefix_at(prompt, n_snap, prefix)) {
@@ -1477,12 +1492,15 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     // the rows past the last whole window, for a record that covers the conversation's tip. they are read like
     // any other span and installed like one, but they live in this file because no group names them
-    const llama_pos p_tail0 = (llama_pos) n_groups * group_tokens;
-    const size_t    bytes_tail = (tail && n_tokens > n_groups * group_tokens)
+    const llama_pos p_tail0 = (llama_pos) n_groups_all * group_tokens;
+    const size_t    bytes_tail = (tail && n_tokens > n_groups_all * group_tokens)
         ? llama_state_seq_get_size_span(ctx_tgt, seq_id, p_tail0, (llama_pos) n_tokens)
         : 0;
 
-    const size_t bytes_all = bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail;
+    // a chunk stages nothing but its rows: no record, no checkpoint states, no tail
+    const size_t bytes_all = chunk
+        ? bytes_span
+        : bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail;
 
     if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes_all > wt_permit_bytes) {
         SRV_INF(" - L2: grouped write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
@@ -1491,10 +1509,16 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     auto job = std::make_shared<l2_write_job>();
-    job->path    = disk_dir + l2_spill_name(model_key, n_snap, packed);
     job->through = true;
 
-    l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+    if (!chunk) {
+        job->path = disk_dir + l2_spill_name(model_key, n_snap, packed);
+
+        l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+    } else {
+        job->groups_only = true;
+        job->seq         = seq_id;
+    }
 
     groups_out = groups;
 
@@ -1546,6 +1570,20 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
         groups_out.push_back(id);
         job->new_groups.emplace_back(id, std::move(buf));
+    }
+
+    if (chunk) {
+        // a chunk is rows and nothing else: no file, no header, no entry - the record naming them lands at the tip.
+        // the permit was charged bytes_span, and bytes_groups is what gives it back
+        job->groups       = groups_out;
+        job->bytes        = 0;
+        job->bytes_groups = bytes_span;
+        job->t_start      = ggml_time_us();
+
+        wt_staged_bytes += bytes_all;
+        l2_enqueue(std::move(job));
+
+        return bytes_all;
     }
 
     {
@@ -1616,6 +1654,29 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     l2_enqueue(std::move(job));
 
     return bytes_all;
+}
+
+int server_prompt_cache::wt_chunk_windows(llama_context * ctx_tgt, llama_seq_id seq_id) const {
+    static constexpr size_t WT_CHUNK_BYTES = 32ull * 1024 * 1024; // one writer submission's worth of rows
+
+    // read once: the pin is a test hook, and this runs on every write-through pass
+    static const int pin = [] {
+        const char * e = std::getenv("LLAMA_SERVER_L2_WT_CHUNK_WINDOWS");
+
+        return e != nullptr ? std::max(1, std::atoi(e)) : 0;
+    }();
+
+    if (pin > 0) {
+        return pin;
+    }
+
+    if (ctx_tgt == nullptr || group_tokens <= 0) {
+        return 1;
+    }
+
+    const size_t per_window = llama_state_seq_get_size_span(ctx_tgt, seq_id, 0, (llama_pos) group_tokens);
+
+    return per_window > 0 ? (int) std::max<size_t>(1, WT_CHUNK_BYTES / per_window) : 1;
 }
 
 // the seat is being saved and its rows are already in a file: the entry takes the prompt's
@@ -1727,7 +1788,11 @@ void server_prompt_cache::l2_worker() {
             job->new_groups.clear();
         }
 
-        if (job->status == 0) {
+        if (job->groups_only && job->status == 0) {
+            job->status = 1; // the groups above are the whole job: there is no record behind them
+        }
+
+        if (job->status == 0 && !job->groups_only) {
             std::ofstream f(job->path, std::ios::binary);
             if (!f) {
                 job->status = -1;
@@ -1833,6 +1898,19 @@ void server_prompt_cache::poll_writes() {
     std::vector<std::string> orphans;
 
     for (auto & job : done) {
+        if (job->groups_only) {
+            // a chunk has no entry to update: it only moved rows into the store. one that did not land leaves its
+            // seat's list naming rows that are not there, so the seat is told to drop the list
+            if (job->status != 1) {
+                wt_chunk_failed_seqs.push_back(job->seq);
+            }
+
+            SRV_INF(" - L2:   + %zu of %zu chunk row group(s), %.3f MiB written, %.3f MiB still staged (%s)\n",
+                    job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
+                    wt_staged_bytes / (1024.0 * 1024.0), packs ? packs->summary().c_str() : "no store");
+            continue;
+        }
+
         auto it = states.begin();
         for (; it != states.end(); ++it) {
             if (it->uid == job->uid) {

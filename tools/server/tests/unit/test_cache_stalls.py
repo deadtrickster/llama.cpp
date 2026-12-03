@@ -36,6 +36,10 @@ PROMPT_C = "A white rocket left the pad at dawn and climbed through three layers
 # else: a snapshot's size is the windows it extracted, which is the number this test reads
 PROMPT_LONG = SENTENCE * 14
 
+# the seat's re-hash walk is capped at this many windows per writer submission by
+# LLAMA_SERVER_L2_WT_CHUNK_WINDOWS; the test pins it so the chunk count does not depend on the model's sizes
+CHUNK_WINDOWS = 4
+
 # one turn of the same conversation, long enough to cross a row-group boundary past the tip
 EXTRA = ("Later the same fox returned to the bank and counted the boats going out. "
          "A heron watched from the pile of nets by the jetty. ")
@@ -43,8 +47,9 @@ EXTRA = ("Later the same fox returned to the bank and counted the boats going ou
 # the submit line, logged on the server thread when a snapshot is queued. the MiB it prints is what that call
 # pulled out of the KV, which is the work a stall is made of
 SUBMITTED = re.compile(r"wrote through\s+(\d+) tokens \(([0-9.]+) MiB\) to the disk cache")
-# the read-back of a spilled entry: proof the bytes came off the disk rather than out of the writer's job
-RESTORED = re.compile(r"L2: restored\s+(\d+) tokens")
+# the read-back of a spilled entry: proof the bytes came off the disk rather than out of the writer's job. A record
+# that names its groups logs a different line, so this one is also the sign of a whole-state restore
+RESTORED = re.compile(r"L2: restored\s+(\d+) tokens \(([0-9.]+) MiB\)")
 # the completion of a spill, logged when the writer's result is applied
 SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens")
 # the seat's conversation going into the cache: its length is the length of the entry the tier then spills
@@ -220,3 +225,103 @@ def test_a_continuation_does_not_recover_a_written_prefix(tmp_path):
         (f"a snapshot after the continuation pulled {mib_worst:.3f} MiB out of the KV to cover {n_worst} tokens, "
          f"where one boundary of {WT_TOKENS} tokens costs {unit:.3f} MiB: the seat re-covered a prefix it had "
          f"already written. log: {log_lines(text, 'prompt_write', 'row groups', 'prompt cache')}")
+
+
+def walk_server(cache_dir: str, log: str, *, group_tokens: int, wt_tokens: int, cache_ram: int) -> ServerProcess:
+    """The attention model, CPU-only. With group_tokens 0 it is the shape that produces a whole-state record - no
+    window is ever named; with the window set it is the shape that has to walk one."""
+    sp = ServerPreset.tinyllama2()
+    sp.n_ctx = 1024
+    sp.kv_unified = True
+    return _tune(sp, cache_dir, log, group_tokens=group_tokens, wt_tokens=wt_tokens, cache_ram=cache_ram,
+                 env={"LLAMA_SERVER_L2_WT_CHUNK_WINDOWS": str(CHUNK_WINDOWS)})
+
+
+# the completion of a chunk: how many of its windows the store had never seen, and what is still charged to the
+# write-through permit after this job's bytes were given back
+CHUNK_DONE = re.compile(r"chunk row group\(s\), [0-9.]+ MiB written, ([0-9.]+) MiB still staged")
+
+
+def test_a_restored_seat_walks_its_windows_a_chunk_at_a_time(tmp_path):
+    """A conversation that comes back as a whole state - a slot save, or an eviction from before row groups were on -
+    names no windows, so its seat has every window of the conversation left to re-hash. That copy is the size of the
+    conversation and it ran on the server thread in one call; it walks a chunk of windows per pass instead."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log_whole = str(tmp_path / "whole-state.log")
+    log_walk = str(tmp_path / "walk.log")
+
+    # first server: no row groups, so every snapshot it writes is a whole-state record - no window is ever named.
+    # That is the shape a conversation arrives in from a slot save, or from a tier written before groups were on
+    writer = walk_server(cache_dir, log_whole, group_tokens=0, wt_tokens=WT_TOKENS, cache_ram=16)
+    writer.start()
+
+    n_long = complete(writer, PROMPT_LONG)["prompt_n"]
+
+    text = read_log(log_whole)
+    writer.stop()
+
+    whole = [float(mib) for _, mib in SUBMITTED.findall(text)]
+    assert whole, \
+        (f"precondition: the {n_long}-token conversation never reached the disk tier as a whole state; "
+         f"log: {log_lines(text, 'L2:', 'alloc', 'seq_evict')}")
+
+    # second server: the window is on, the tier already holds that record. the seat it restores has 21 windows of KV
+    # and no list to say so. the new turn adds sentences, so the request prefills them one ubatch at a time and the
+    # walk has a pass per ubatch to spread itself over
+    server = walk_server(cache_dir, log_walk, group_tokens=GROUP_TOKENS, wt_tokens=WT_TOKENS, cache_ram=16)
+    server.start()
+
+    timings = complete(server, PROMPT_LONG + SENTENCE * 5, n_predict=4)
+    text = read_log(log_walk)
+
+    server.stop()
+
+    assert timings["cache_n"] > 0, \
+        f"precondition: the request was not served from the cache at all: {log_lines(text, 'prompt cache')}"
+
+    installed = RESTORED.findall(text)
+    assert installed, \
+        (f"precondition: the request was not served by a whole-state read-back, so there was no walk to measure; "
+         f"log: {log_lines(text, 'L2:', 'prompt cache')}")
+
+    n_state, mib_state = int(installed[-1][0]), float(installed[-1][1])
+    n_groups = n_state // GROUP_TOKENS
+    assert n_groups >= 3 * CHUNK_WINDOWS, \
+        (f"precondition: the restored state covered only {n_groups} window(s) of rows, not enough for the walk to "
+         f"be seen split up at {CHUNK_WINDOWS} per submission")
+
+    # what one window's rows cost on this model: the restored state divided by the windows it covers
+    unit = mib_state / n_groups
+    assert max(whole) >= 10 * unit, \
+        (f"precondition: the whole-state records were at most {max(whole):.3f} MiB, not a conversation's worth of "
+         f"rows at {unit:.3f} MiB a window: {[round(m, 3) for m in whole]}")
+
+    after = [(int(n), float(mib)) for n, mib in SUBMITTED.findall(text)]
+    assert after, f"the restored seat wrote nothing through at all: {log_lines(text, 'prompt_write', 'L2:')}"
+
+    assert len(after) >= 3, \
+        (f"the restored seat re-hashed {n_groups} windows in {len(after)} submission(s) of "
+         f"{[round(m, 3) for _, m in after]} MiB, where one submission covers {CHUNK_WINDOWS} windows "
+         f"({CHUNK_WINDOWS * unit:.3f} MiB): {log_lines(text, 'prompt_write', 'row groups')}")
+
+    n_worst, mib_worst = max(after, key=lambda x: x[1])
+    assert mib_worst <= (CHUNK_WINDOWS + 2) * unit, \
+        (f"one submission pulled {mib_worst:.3f} MiB out of the KV to cover {n_worst} tokens, where "
+         f"{CHUNK_WINDOWS} windows cost {CHUNK_WINDOWS * unit:.3f} MiB and one costs {unit:.3f} MiB: a whole "
+         f"conversation's windows went through the server thread in one call. log: "
+         f"{log_lines(text, 'prompt_write', 'row groups', 'prompt cache')}")
+
+    assert max(n for n, _ in after) >= n_groups * GROUP_TOKENS, \
+        (f"the walk stopped at {max(n for n, _ in after)} tokens, short of the {n_groups * GROUP_TOKENS} the "
+         f"conversation already had: {[n for n, _ in after]}")
+
+    # a chunk is charged against the write-through permit when it is staged and given back when it lands. A chunk
+    # that keeps its charge leaves the permit reading fuller with every chunk until write-through stops: the walk
+    # holds at most the chunk in flight and the one submitted after it, so staged stays flat instead of climbing
+    staged = [float(s) for s in CHUNK_DONE.findall(text)]
+    assert staged, f"the walk reported no chunk completion: {log_lines(text, 'chunk row group')}"
+    assert max(staged) <= 2 * CHUNK_WINDOWS * unit, \
+        (f"{max(staged):.3f} MiB was still charged to the write-through permit while the walk ran, where a chunk is "
+         f"{CHUNK_WINDOWS * unit:.3f} MiB: the chunks took their bytes and did not give them back, so the permit "
+         f"fills and write-through stops. staged: {staged}")
