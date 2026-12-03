@@ -112,9 +112,15 @@ void server_queue::pop_deferred_task(int id_slot) {
     condition_tasks.notify_one();
 }
 
+void server_queue::begin_shutdown() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    shutting_down = true;
+    condition_tasks.notify_all();
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (sleeping) {
+    if (sleeping && !shutting_down) {
         if (!req_stop_sleeping) {
             QUE_DBG("%s", "requesting to stop sleeping\n");
             req_stop_sleeping = true;
@@ -339,24 +345,32 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
+                // the callbacks tear the context down, which waits on the cache's writer and on the backends: run
+                // them without the queue's lock, or a shutdown that needs it waits for the teardown it asked for
+                lock.unlock();
                 // Call order cb0 -> cb1 -> cb{N}
                 for (auto & cb : callback_sleeping_state) {
                     cb(true);
                 }
+                lock.lock();
                 req_stop_sleeping = false;
                 // wait until we are requested to exit sleeping state
                 condition_tasks.wait(lock, [&]{
-                    return (!running || req_stop_sleeping);
+                    return (!running || req_stop_sleeping || shutting_down);
                 });
-                if (!running) { // may changed during sleep
-                    break; // terminate
+                if (!running || shutting_down) { // may have changed during sleep
+                    sleeping = false;
+                    break; // terminate: the spill is on disk, nothing is loaded again
                 }
                 QUE_INF("%s", "exiting sleeping state\n");
                 req_stop_sleeping = false;
+                // and the wake loads the model: same reason, no lock held while it runs
+                lock.unlock();
                 // Call order cb{N} -> cb1 -> cb0
                 for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
                     callback_sleeping_state[i - 1](false);
                 }
+                lock.lock();
                 sleeping = false;
                 time_last_task = ggml_time_ms();
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()

@@ -21,6 +21,7 @@ private:
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
+    bool shutting_down = false; // set once, before the cache is flushed on the way out
 
     // queues
     std::deque<server_task> queue_tasks;
@@ -72,6 +73,9 @@ public:
     // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
 
+    // a request that arrives while the server is stopping must not wake it: the wake loads the model, and the
+    // stop then spends its timeout loading a model it is about to free
+    void begin_shutdown();
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
 

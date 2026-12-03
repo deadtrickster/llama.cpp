@@ -9035,6 +9035,10 @@ void server_context::start_loop() {
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure);
 }
 
+void server_context::begin_shutdown() {
+    impl->queue_tasks.begin_shutdown();
+}
+
 void server_context::terminate() {
     impl->queue_tasks.terminate();
 }
