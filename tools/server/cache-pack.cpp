@@ -25,6 +25,30 @@
 #  endif
 #endif
 
+// the tier's bytes belong to the disk, not to the page cache: a pack is written once and read once, and either
+// leaves the model's own pages competing for memory on a box that has none to spare. Returns false when there
+// was nothing to ask the kernel about, for the caller that cares
+static bool l2_drop_page_cache(const std::string & path, uint64_t offset, size_t n) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    const int fd = ::open(path.c_str(), O_RDWR);
+
+    if (fd < 0) {
+        return false;
+    }
+
+    ::posix_fadvise(fd, (off_t) offset, (off_t) n, POSIX_FADV_DONTNEED);
+    ::close(fd);
+
+    return true;
+#else
+    (void) path;
+    (void) offset;
+    (void) n;
+
+    return false;
+#endif
+}
+
 //
 // one pack is two files: pkp-<model_key>-<seq>.pack holds the payloads, each 4 KiB aligned and zero-padded, and
 // .log one fixed-size record per append, flushed after the payload it describes - so a record is proof the bytes
@@ -511,6 +535,11 @@ bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & ou
         }
     }
 
+    // the group is copied out and every layer above works from the copy: the pack's own pages are dead weight.
+    // The write side is left alone on purpose: dropping a range the writer just filled was measured to break the
+    // pack's space accounting, and those pages are the kernel's to reclaim anyway
+    l2_drop_page_cache(p.path, it->second.offset, out.size());
+
     return true;
 }
 
@@ -558,6 +587,12 @@ bool pack_punch(const std::string & path, uint64_t offset, uint64_t len, std::st
         err = "cannot open " + path + " for punching";
         return false;
     }
+
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    // a page of this range that is still dirty when the hole is cut is written back afterwards, and that write
+    // allocates the range again: the hole is only a hole once nothing cached can land in it
+    l2_drop_page_cache(path, offset, len);
+#endif
 
     const int res = ::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) offset, (off_t) len);
 
