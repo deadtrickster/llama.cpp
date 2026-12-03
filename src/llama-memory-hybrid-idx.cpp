@@ -960,9 +960,30 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
-    // the reps of all pools, the padded new entries must not write them
+    // what a padded scatter may write: 0 = no sequence holds this cell, 1 = a sequence holds it, 2 = the rep
+    // of a complete pool. a padded entry re-pools a cell whose pooled slot is never read (only reps are, via
+    // pool_cells), but a held row is serialised like any other and a row group is named by the hash of those
+    // bytes - dirtying one re-keys a window of a conversation that did not change. that is what starting the
+    // scan at 0 cost: cell 0 belongs to whoever ran the first batch of the process, so the conversation that
+    // ran first published a window 0 the same conversation could not reproduce behind a filler (measured on
+    // qwen4exp: 256 bytes at offset 34652 of a 32-token window's blob - the indexer's row 0, the pooled half
+    // of a 512-byte row - and one duplicate group per run of the same conversation)
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    std::vector<uint8_t> cell_state(n_new_g > n_new ? n_cells : 0, 0);
+
+    if (!cell_state.empty()) {
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            const auto & sq = lay.seqs[s];
+
+            for (const auto & held : sq.cells) {
+                const int64_t g = gcell(sq, held.second);
+
+                if (g >= 0 && g < n_cells) {
+                    cell_state[g] = 1;
+                }
+            }
+        }
+    }
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -975,8 +996,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
+            if (!cell_state.empty()) {
+                cell_state[gcell(sq, rep)] = 2;
             }
 
             if (st.is_new[ip_all] == st.generation) {
@@ -1017,13 +1038,32 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+    // Cells that no sequence holds come first - nobody serialises those, so the write cannot move what a window
+    // hashes to. Only when every cell is held does it fall back to a held non-rep cell, where the cost is a
+    // re-keyed window for that run, not a wrong answer.
     if (n_new_g > n_new) {
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
-                ++pad_cell;
+        const size_t n_pad = n_new_g - n_new;
+
+        std::vector<int64_t> pad;
+        pad.reserve(n_pad);
+
+        for (int stage = 0; stage < 2 && pad.size() < n_pad; ++stage) {
+            const uint8_t want = stage == 0 ? 0 : 1;
+
+            for (int64_t c = 0; c < n_cells && pad.size() < n_pad; ++c) {
+                if (cell_state[c] == want) {
+                    pad.push_back(c);
+                }
             }
-            GGML_ASSERT(pad_cell < n_cells);
+        }
+
+        // with kpool > 1 at most one cell in kpool is a rep, so a cell that is not one always exists;
+        // running out means the layout is broken, not that the cache is full
+        GGML_ASSERT(pad.size() == n_pad && "k-pool: no cell to absorb the padded scatter");
+
+        for (uint32_t i = n_new; i < n_new_g; ++i) {
+            const int64_t pad_cell = pad[i - n_new];
+
             for (uint32_t k = 0; k < kpool; ++k) {
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }
