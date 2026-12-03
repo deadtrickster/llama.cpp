@@ -1606,6 +1606,22 @@ std::string server_task_result_metrics::to_metrics() {
             "Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding",
             (double) metrics.n_decode
         }, {
+            "batch_prompt_tokens_total",
+            "Prompt tokens decoded by the main batch, moved after every successful decode",
+            (double) metrics.batch_prompt_tokens
+        }, {
+            "batch_gen_tokens_total",
+            "Generation tokens decoded by the main batch, speculative ones accepted included, moved after every successful decode",
+            (double) metrics.batch_gen_tokens
+        }, {
+            "batch_decode_seconds_total",
+            "Wall time spent inside llama_decode",
+            metrics.batch_decode_us / 1.e6
+        }, {
+            "server_loop_busy_seconds_total",
+            "Wall time the update loop spent running work, the waits for new work excluded",
+            metrics.loop_busy_us / 1.e6
+        }, {
             "n_tokens_max",
             "Largest observed sequence length (prompt + generation)",
             (double) metrics.n_tokens_max

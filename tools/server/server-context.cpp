@@ -6654,6 +6654,18 @@ private:
     }
 
     void update_slots() {
+        // one pass of the loop is one unit of work (the loop waits for tasks outside it), so its wall time is the
+        // busy time a rate can be taken against
+        struct loop_busy_guard {
+            server_metrics & m;
+            int64_t          t0;
+
+            loop_busy_guard(server_metrics & m_, int64_t t0_) : m(m_), t0(t0_) {}
+            ~loop_busy_guard() {
+                m.loop_busy_us += (uint64_t) (ggml_time_us() - t0);
+            }
+        } busy_guard(metrics, ggml_time_us());
+
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
             prompt_cache->poll_writes();
@@ -6997,12 +7009,30 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+                const int64_t t_decode_us = ggml_time_us();
                 bool ok = decode(n_batch, off);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
 
                 if (ok) {
+                    // the live counters move with the work, not with the request: a prefill under way reads
+                    // through /metrics instead of appearing as one jump when it ends
+                    {
+                        uint64_t n_prompt = 0;
+                        uint64_t n_gen    = 0;
+
+                        for (int32_t i = off; i < off + n_tokens; ++i) {
+                            if (batch.tokens[i].is_prompt) {
+                                n_prompt++;
+                            } else {
+                                n_gen++;
+                            }
+                        }
+
+                        metrics.add_decode(n_prompt, n_gen, (uint64_t) (ggml_time_us() - t_decode_us));
+                    }
+
                     // move the head of the batch forward with the number of tokens we just processed
                     off_next = off + n_tokens;
 
