@@ -379,6 +379,10 @@ struct server_sequence {
     // is the live one, this one waits with the prompt and returns on re-seat
     int wt_n_tokens = 0;
 
+    // [cache-pack] the row groups of those same tokens, and therefore the window the next snapshot continues
+    // at. it travels with wt_n_tokens because both describe the same written point
+    std::vector<cache_group_id> wt_groups;
+
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
 
@@ -556,6 +560,9 @@ struct server_slot {
     // because during prefill the conversation has no cache entry: the KV is in the pool
     int wt_n_tokens = 0;
 
+    // [cache-pack] the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
+    std::vector<cache_group_id> wt_groups;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens);
     }
@@ -566,6 +573,13 @@ struct server_slot {
             // [cache-wt] those rows are on disk (or came from an entry the seat wrote itself): the cursor
             // starts where the state starts, not at 0, so a restored conversation does not rewrite its head
             wt_n_tokens = prompt.n_tokens();
+
+            // [cache-pack] but the groups of that head are not the ones this seat would name: the entry came
+            // from a file, and a list carried over from whoever last sat here would describe another
+            // conversation's rows. 4d seeds it from the record's own group list; until then the next snapshot
+            // re-extracts from window 0, which costs the extraction and not the write - the store dedups what
+            // is already there byte for byte
+            wt_groups.clear();
         } else {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -583,6 +597,7 @@ struct server_slot {
 
         prompt.clear();
         wt_n_tokens = 0; // [cache-wt] the state is gone, so the written point is too
+        wt_groups.clear();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -936,6 +951,8 @@ struct server_slot {
 
         s.wt_n_tokens = wt_n_tokens;    // [cache-wt] the written point belongs to the conversation, not the seat
         wt_n_tokens   = 0;
+        s.wt_groups   = std::move(wt_groups);
+        wt_groups.clear();
 
         if (mid_flight) {
             // a clone, not a move: llama_set_sampler() initializes a backend sampler chain and asserts on a second
@@ -1016,6 +1033,8 @@ struct server_slot {
 
         wt_n_tokens   = s.wt_n_tokens;  // [cache-wt] and it comes back with the prompt it describes
         s.wt_n_tokens = 0;
+        wt_groups     = std::move(s.wt_groups);
+        s.wt_groups.clear();
 
         if (!s.mid_flight()) {
             return;
@@ -2269,6 +2288,17 @@ private:
             prompt_cache->wt_permit_bytes = params_base.cache_wt_permit_mib > 0
                 ? 1024ull*1024ull*(size_t) params_base.cache_wt_permit_mib
                 : server_prompt_cache_wt_permit_default();
+            // [cache-pack] the row-group store sits beside the spill files and needs the same disk tier. A
+            // store that will not open is a warning and a whole-state cache, not a failed start
+            prompt_cache->group_tokens = params_base.cache_group_tokens;
+            if (prompt_cache->group_tokens > 0) {
+                std::string packs_err;
+
+                if (!prompt_cache->open_packs(packs_err)) {
+                    SRV_WRN(" - L2: cannot open the row-group store (%s), write-through keeps whole states\n",
+                            packs_err.c_str());
+                }
+            }
             // [cache-restore] the restore runs on the server thread, so it is read in units with the task
             // queue drained around each one: a cancel or a /slots request is answered between units instead
             // of after the whole state arrived
@@ -2554,6 +2584,7 @@ private:
             GGML_ASSERT(!slot.is_processing());
             slot.prompt.clear();
             slot.wt_n_tokens = 0; // [cache-wt] the seat holds no conversation now, so it has written nothing
+            slot.wt_groups.clear();
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
             slot.seq    = nullptr;
             slot.seq_id = -1;
@@ -6299,9 +6330,13 @@ private:
     // runs. called after a view decoded, so the rows are whole; the writer is the cache's one thread and a
     // full permit skips the chunk rather than making the request wait for it
     void prompt_write_through_slot(server_slot & slot, bool force) {
-        if (!prompt_cache || params_base.cache_wt_tokens <= 0 || slot.seq_id < 0 || !slot.task ||
+        if (!prompt_cache || slot.seq_id < 0 || !slot.task ||
             slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
             return;
+        }
+
+        if (params_base.cache_wt_tokens <= 0 && params_base.cache_group_tokens <= 0) {
+            return; // neither form of write-through is on
         }
 
         // the prefix the state covers: positions run 0..n-1 through a prefill, and the prompt is the shorter
@@ -6309,21 +6344,62 @@ private:
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
         const int       n       = std::min<int>((int) pos_max + 1, slot.prompt.n_tokens());
 
-        if (!force && n - slot.wt_n_tokens < params_base.cache_wt_tokens) {
+        // [cache-pack] a grouped snapshot describes whole windows, so the seat's cursor is a group boundary:
+        // the rows between the boundary and the tip stay in the seat until the next one, and the written point
+        // must not claim them.
+        //
+        // The windows are windows of *positions* and the record's token cut is by index, so the two only line
+        // up while a position is a token index. That holds for a text prompt and fails for a multimodal one,
+        // where one chunk occupies several positions. It is not the sliding window that breaks it: a windowed
+        // cache legitimately reports its lowest retained row at position 31 while the conversation still runs
+        // from 0 (measured on the qwen4exp dummy), and the windows whose rows it dropped simply come back
+        // empty - which is a thing a group list says out loud, not a gap.
+        const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_mtmd;
+
+        // [cache-pack] the two cursors describe one written point, so they have to agree: a group list is
+        // exactly the windows below it. They drift apart when the seat takes a state from somewhere the list
+        // was not computed over - a cache load, a seat reused without a clear - and naming those groups for
+        // this conversation would put another one's rows at these positions. Dropping the list costs a
+        // re-extraction; keeping a wrong one would cost the answer
+        if (grouped && slot.wt_groups.size() * (size_t) params_base.cache_group_tokens != (size_t) slot.wt_n_tokens) {
+            SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
+                    slot.wt_n_tokens, slot.wt_groups.size());
+            slot.wt_groups.clear();
+        }
+
+        const int n_snap = grouped
+            ? (n / params_base.cache_group_tokens) * params_base.cache_group_tokens
+            : n;
+
+        if (!force && n_snap - slot.wt_n_tokens < params_base.cache_wt_tokens) {
             return;
         }
 
-        const size_t staged = prompt_cache->write_through(slot.prompt, n, ctx_tgt, ctx_dft, slot.seq_id);
+        size_t staged = 0;
+
+        if (grouped) {
+            std::vector<cache_group_id> groups;
+
+            staged = prompt_cache->write_through_groups(
+                slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups);
+
+            if (staged > 0) {
+                slot.wt_groups = std::move(groups);
+            }
+        } else {
+            staged = prompt_cache->write_through(slot.prompt, n_snap, ctx_tgt, ctx_dft, slot.seq_id);
+        }
+
         if (staged == 0) {
             return;
         }
 
-        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", n, staged / (1024.0 * 1024.0));
-        slot.wt_n_tokens = n;
+        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", n_snap, staged / (1024.0 * 1024.0));
+        slot.wt_n_tokens = n_snap;
     }
 
     void prompt_write_through() {
-        if (!prompt_cache || params_base.cache_wt_tokens <= 0) {
+        if (!prompt_cache || (params_base.cache_wt_tokens <= 0 && params_base.cache_group_tokens <= 0)) {
             return;
         }
 
@@ -6859,6 +6935,7 @@ private:
                 // [cache-wt] the rows moved: a file written before the shift describes positions that no longer
                 // exist, so nothing of this conversation is on disk any more
                 slot.wt_n_tokens = 0;
+                slot.wt_groups.clear();
 
                 slot.truncated = true;
             }

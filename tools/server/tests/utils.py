@@ -143,6 +143,7 @@ class ServerProcess:
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None      # [cache-wt] --cache-wt-tokens
     cache_wt_permit_mib: int | None = None  # [cache-wt] --cache-wt-permit-mib
+    cache_group_tokens: int | None = None   # [cache-pack] --cache-group-tokens
     cache_restore_unit_mib: int | None = None  # [cache-restore] --cache-restore-unit-mib
     cache_spill_checkpoint_mib: int | None = None  # [cache-grid] --cache-spill-checkpoint-mib
     no_cache_idle_slots: bool = False
@@ -368,6 +369,8 @@ class ServerProcess:
             server_args.extend(["--cache-wt-tokens", self.cache_wt_tokens])
         if self.cache_wt_permit_mib is not None:
             server_args.extend(["--cache-wt-permit-mib", self.cache_wt_permit_mib])
+        if self.cache_group_tokens is not None:
+            server_args.extend(["--cache-group-tokens", self.cache_group_tokens])
         if self.cache_restore_unit_mib is not None:
             server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
         if self.cache_spill_checkpoint_mib is not None:
