@@ -450,3 +450,71 @@ def test_a_seat_mid_walk_does_not_pay_the_rest_at_release(tmp_path):
     assert records, (
         f"no record names the {n_groups} windows of the restored conversation: the walk did not finish while the "
          f"next request ran. writes: {landed}")
+
+
+def test_a_walk_keeps_writing_through_past_the_permit(tmp_path):
+    """A restored seat's walk longer than the write-through permit, with a writer slow enough for the permit to
+    fill. A chunk that is skipped for a full permit is retried at a later pass and the record still lands: the
+    permit is given back as chunks land, it does not leak into a permanent 'full'."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log_whole = str(tmp_path / "whole-state.log")
+    log_walk = str(tmp_path / "walk.log")
+    long_prompt = SENTENCE * 34
+    chunk = 12
+    # the record has to name every window of the restored conversation; the restore's own length is read back
+    # below, this is what the wait loop knows before that
+    n_groups_target = (34 * 48) // GROUP_TOKENS
+
+    def server_for(log: str, *, group_tokens: int, env: dict | None = None) -> ServerProcess:
+        sp = walk_server(cache_dir, log, group_tokens=group_tokens, wt_tokens=WT_TOKENS, cache_ram=16)
+        sp.n_ctx = 2048            # the model's training context; the window rows are what has to exceed the permit
+        sp.cache_wt_permit_mib = 1
+        sp.env["LLAMA_SERVER_L2_WT_CHUNK_WINDOWS"] = str(chunk)
+        if env:
+            sp.env.update(env)
+        return sp
+
+    writer = server_for(log_whole, group_tokens=0)
+    writer.start()
+    complete(writer, long_prompt)
+    writer.stop()
+
+    # the writer parks on every write, so chunks staged faster than they land fill the one-MiB permit; the turn
+    # is long enough in passes for the walk to be skipped, waited for and finished
+    server = server_for(log_walk, group_tokens=GROUP_TOKENS, env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "50"})
+    server.start()
+    complete(server, long_prompt + SENTENCE * 7, n_predict=4)
+
+    # the writer lands the last writes long after the response, and the server only applies a write's result
+    # while a request runs: keep the loop turning until the walk's record is in the log
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        text = read_log(log_walk)
+        if any(m >= n_groups_target for _, _, m in landed_records(text.splitlines())):
+            break
+        complete(server, "tick", n_predict=1)
+        time.sleep(0.2)
+    server.stop()
+
+    installed = RESTORED.findall(text)
+    assert installed, \
+        f"precondition: the request was not served by a whole-state read-back: {log_lines(text, 'L2:', 'prompt cache')}"
+    n_groups = int(installed[-1][0]) // GROUP_TOKENS
+    assert n_groups >= 4 * chunk, \
+        f"precondition: {n_groups} window(s) restored, under the {4 * chunk} a walk past the permit needs"
+
+    full = [i for i, line in enumerate(text.splitlines()) if "permit full" in line]
+    assert full, (
+        f"the permit never filled: the walk was not longer than the writer could keep up with, so nothing here "
+         f"shows it recovers. log: {log_lines(text, 'permit', 'chunk row group', 'L2: wrote through')[-6:]}")
+
+    # after the last skip, the walk went on and its record landed
+    tail = text.splitlines()[full[-1] + 1:]
+    assert log_lines("\n".join(tail), "chunk row group(s)", "L2: wrote through"), (
+        f"nothing landed after the permit filled: the chunks kept their charge and the permit stayed full. "
+         f"log: {log_lines(text, 'permit full', 'still staged')[-6:]}")
+    records = landed_records(tail)
+    assert any(m >= n_groups for _, _, m in records), \
+        f"no record naming the {n_groups} windows landed after the permit filled: {records}"
+

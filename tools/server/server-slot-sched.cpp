@@ -1850,17 +1850,19 @@ void server_prompt_cache::l2_worker() {
                 } else {
                     f.close();
 
-                    // test hook: a slow disk. LLAMA_SERVER_L2_WRITE_DELAY_MS sleeps after every write, so a
-                    // test can see whether a write blocks the server thread
-                    if (const char * d = std::getenv("LLAMA_SERVER_L2_WRITE_DELAY_MS")) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(d)));
-                    }
-
                     // the bytes are on NVMe now and will not be read again unless this entry is restored, so
                     // do not let them sit in the page cache
                     l2_drop_page_cache(job->path, /*flush_first*/ true);
                     job->status = 1;
                 }
+            }
+        }
+
+        // test hook: a slow disk. LLAMA_SERVER_L2_WRITE_DELAY_MS sleeps after every write, a chunk's pack append
+        // or a record's file, so a test can see whether a write blocks the server thread or fills the permit
+        if (job->status == 1) {
+            if (const char * d = std::getenv("LLAMA_SERVER_L2_WRITE_DELAY_MS")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(d)));
             }
         }
 
