@@ -185,6 +185,13 @@ llama_build(test-memory-cells-free.cpp)
 llama_build(test-kv-resize-tensor.cpp)
 llama_build(test-n-ctx-resize.cpp)
 
+# [cache-pack] the row-group store of the tier: dedup, journal, hole punching. no model and no server - a group is
+# bytes and a key, and the properties that matter (one copy per group, a torn journal tail costs only the records
+# after it, a punch that leaves its neighbour alone) are all answerable against a temp directory
+llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp LABEL behavior)
+target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-cache-pack PRIVATE vendor::hash)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
