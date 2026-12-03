@@ -411,6 +411,9 @@ struct server_sequence {
     // the draft's own cursor, in the same store
     std::vector<cache_group_id> wt_draft_groups;
 
+    // tokens the conversation's newest record names
+    int wt_n_recorded = 0;
+
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
 
@@ -594,6 +597,9 @@ struct server_slot {
     // the same cursor for the draft model's rows, which are their own groups in the same store
     std::vector<cache_group_id> wt_draft_groups;
 
+    // tokens the conversation's newest record names, which is where the next one starts counting from
+    int wt_n_recorded = 0;
+
     // the whole windows seen at the last write-through pass, the line between the backlog and this pass's own windows
     int wt_n_whole = 0;
 
@@ -627,6 +633,9 @@ struct server_slot {
 
                 // the windows the state arrived with were whole before the seat's first pass: they are the backlog
                 wt_n_whole = grouped ? (int) prompt.n_tokens() / prompt_cache.group_tokens : 0;
+
+                // the record this came from is the newest one there is
+                wt_n_recorded = grouped ? (int) wt_groups.size() * prompt_cache.group_tokens : prompt.n_tokens();
             }
 
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
@@ -661,6 +670,7 @@ struct server_slot {
         wt_n_tokens = 0; // the state is gone, so the written point is too
         wt_groups.clear();
         wt_draft_groups.clear();
+        wt_n_recorded = 0;
         wt_n_whole = 0;
     }
 
@@ -1030,6 +1040,8 @@ struct server_slot {
         wt_groups.clear();
         s.wt_draft_groups = std::move(wt_draft_groups);
         wt_draft_groups.clear();
+        s.wt_n_recorded = wt_n_recorded;
+        wt_n_recorded   = 0;
         s.wt_n_whole  = wt_n_whole;
         wt_n_whole    = 0;
 
@@ -1116,6 +1128,8 @@ struct server_slot {
         s.wt_groups.clear();
         wt_draft_groups   = std::move(s.wt_draft_groups);
         s.wt_draft_groups.clear();
+        wt_n_recorded = s.wt_n_recorded;   // and the record the conversation's rows were named by
+        s.wt_n_recorded = 0;
         wt_n_whole    = s.wt_n_whole;
         s.wt_n_whole  = 0;
 
@@ -2394,6 +2408,7 @@ private:
             // the row-group store sits beside the spill files and needs the same disk tier; a store that will
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
+            prompt_cache->record_tokens = params_base.cache_record_tokens;
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;
 
@@ -6574,14 +6589,19 @@ private:
 
             std::vector<cache_group_id> groups;
             std::vector<cache_group_id> draft_groups;
+            server_prompt_cache::wt_record rec;
+            rec.n_recorded = slot.wt_n_recorded;
 
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups,
-                /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups);
+                /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec);
 
             if (staged > 0) {
                 slot.wt_groups       = std::move(groups);
                 slot.wt_draft_groups = std::move(draft_groups);
+                if (rec.written) {
+                    slot.wt_n_recorded = rec.n_recorded;
+                }
             }
         } else {
             staged = prompt_cache->write_through(slot.prompt, n_snap, ctx_tgt, ctx_dft, slot.seq_id);
@@ -6678,10 +6698,12 @@ private:
 
         std::vector<cache_group_id> out;
         std::vector<cache_group_id> out_draft;
+        server_prompt_cache::wt_record rec;
+        rec.n_recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
                                                                 s.seq_id, out, tail, chunk_windows, n_snap / gt,
                                                                 s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
-                                                                &out_draft);
+                                                                &out_draft, &rec);
         if (staged == 0) {
             return false; // the permit is full: the next pass asks again
         }
@@ -6689,8 +6711,14 @@ private:
         groups  = std::move(out);
         if (s.slot != nullptr) {
             s.slot->wt_draft_groups = std::move(out_draft);
+            if (rec.written) {
+                s.slot->wt_n_recorded = rec.n_recorded;
+            }
         } else {
             s.wt_draft_groups = std::move(out_draft);
+            if (rec.written) {
+                s.wt_n_recorded = rec.n_recorded;
+            }
         }
         written = (int) groups.size() * gt;
         if (s.slot != nullptr) {

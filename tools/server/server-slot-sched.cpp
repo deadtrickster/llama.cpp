@@ -1619,7 +1619,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
         std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev,
-        const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr) {
+        const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr,
+        wt_record * rec) {
     groups_out.clear();
 
     // the draft list comes back only to a caller that keeps one; a caller without a draft context, or one
@@ -1672,6 +1673,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     if (!tail && chunk_windows > 0 && backlog > chunk_windows) {
         n_groups = n_have + fresh + chunk_windows;
         chunk    = true;
+    }
+
+    // the cadence: the rows go to the store every pass and are never rewritten, while a record's non-row state is
+    // rewritten whole by every pass. A pass short of --cache-record-tokens stages only its rows (the chunk path:
+    // no record, no checkpoint states) and the record that names them comes at the next cadence point
+    if (!tail && record_tokens > 0 && rec != nullptr &&
+        (int64_t) n_groups * group_tokens - rec->n_recorded < (int64_t) record_tokens) {
+        chunk = true;
     }
 
     // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
@@ -1949,6 +1958,12 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     job->bytes_groups = bytes_span;          // staged against the permit, given back with the job
     job->n_tokens = n_snap;
     job->t_start  = ggml_time_us();
+
+    if (rec != nullptr) {
+        // the newest record this conversation has is the one being written now
+        rec->n_recorded = n_snap;
+        rec->written    = true;
+    }
 
     // charged what was staged: a checkpoint state the store already holds copied nothing
     const size_t bytes_staged = bytes_part + bytes_drft + bytes_drft_tail + job->ckpt.size() + job->bytes_ckpt + bytes_span + bytes_tail;
