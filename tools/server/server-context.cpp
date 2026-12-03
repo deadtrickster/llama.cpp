@@ -326,8 +326,9 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     // the seat's rows are already in the packs up to the last whole window; the tip record names those groups
     // and carries the rows past the boundary itself, so the release copies nothing a group already holds.
-    // 0 = nothing to write this way and the whole state below is saved exactly as it always was
-    if (wt_groups != nullptr) {
+    // 0 = nothing to write this way and the whole state below is saved exactly as it always was.
+    // A list can predate media that joined later; its windows no longer match the token indices.
+    if (wt_groups != nullptr && !prompt.tokens.has_media()) {
         std::vector<cache_group_id> groups_out;
 
         if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), *wt_groups,
@@ -6393,10 +6394,12 @@ private:
         // a grouped snapshot describes whole windows, so the seat's cursor is a group boundary: the rows between it
         // and the tip stay in the seat until the next one, and the written point must not claim them. The windows
         // span *positions* while the record's token cut is by index, so the two line up only while a position is a
-        // token index - a text prompt yes, a multimodal one no, hence the multimodal test on the condition. A
-        // windowed cache reporting its lowest retained row above 0 is not a gap: the windows whose rows it dropped
-        // read back empty.
-        const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_mtmd;
+        // token index - a text prompt yes, a prompt with media no. has_mtmd only says a projector is loaded, so
+        // the test is has_media(). A windowed cache reporting its lowest retained row above 0 is not a gap.
+        const bool grouped = prompt_cache->groups_enabled(ctx_tgt) && !slot.prompt.tokens.has_media();
+        if (!grouped) {
+            slot.wt_groups.clear();
+        }
 
         // auto (-1) is on only where the boundary can be priced, and pricing it means row groups: the rows are
         // the part a snapshot writes once, and the whole-state form has no such term. A model that cannot be
