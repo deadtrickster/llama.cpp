@@ -66,19 +66,14 @@ before it.
 ### 3. Grid snapshots for recurrent state
 
 **3a is done** - a spill file carries the state of an entry's newest context checkpoints, so a conversation
-that comes back from a file resumes below its tip instead of only past it. See *Phase 3a* in the Decisions.
-**3b-1 is done** - `--checkpoint-grid` places them at absolute positions, so the depths a file carries are
-predictable. See *Phase 3b* below. What is left here is what the ranking means:
+that comes back from a file resumes below its tip instead of only past it (see *Phase 3a* in the Decisions).
+**3b is done** - `--checkpoint-grid` puts those depths at absolute positions (3b-1), a match ranks by the
+deepest restorable one (3b-2), and the ladder no longer thins checkpoints (3b-3). Two things are still open:
 
-- ~~Take recurrent-state checkpoints at absolute positions (every `--checkpoint-grid`, default 8192)
-  and at prompt end minus 30.~~ Done. Keep the newest two in RAM; older ones exist only on disk - not done.
-- ~~Rank cache matches by the deepest restorable checkpoint, not by raw token match.~~ Done - see *3b-2* below.
-- ~~Remove the ladder's checkpoint thinning (degrade levels 0 and 1); keep level 2 (drop draft state).~~ Done -
-  see *3b-3* below.
-- Test: a 3-turn conversation where turn 3 diverges mid-history re-prefills at most one grid
-  span. Measured in *3b-3* and not met: the divergence re-prefills the whole conversation. It is not the cache -
-  by that point the retry has taken the entry into the slot, so the in-slot regeneration path owns it and it is
-  not offered the checkpoint states the slot arrived with. Out of 3b's reach; written up under *3b-3*.
+- keep the newest two checkpoints in RAM and let older ones exist only on disk;
+- the phase's test - a 3-turn conversation where turn 3 diverges mid-history re-prefills at most one grid
+  span. Measured in *3b-3* and not met: by that point the retry has taken the entry into the slot, so the
+  in-slot regeneration path owns it and is not offered the checkpoint states the slot arrived with.
 
 ### 4. Content-addressed row groups
 
@@ -165,11 +160,10 @@ Items, in the order they can be landed and each one tested:
     the index says; a journal cut 20 bytes from the end loses that last group and keeps the four before it; punching
     the middle of three groups returns its space, keeps the pack's apparent size, and leaves both neighbours reading
     as themselves; a 42-byte dead tail is reported, returned, and then written into.
-  - **Failing before.** Two things, both caught by these cases rather than argued. The first draft opened the pack
-    with `ofstream(out|ate)`, which truncates on open, so every append deleted the groups before it: 6 of 46 checks,
-    `the pack held 8192 bytes before the punch and 8192 after` and `group test-model-aaaa/0+8 does not hash to what
-    the journal says - it is not this conversation's rows`. And with `ALIGN` dropped to 1 the punch reclaims nothing
-    (`16384 before, 16384 after`), which is the padding's whole reason for existing.
+  - **Failing before.** Two, both caught by these cases rather than argued. The first draft opened the pack with
+    `ofstream(out|ate)`, which truncates on open, so every append deleted the groups before it (6 of 46 checks).
+    And with `ALIGN` dropped to 1 the punch reclaims nothing (`16384 before, 16384 after`), which is the padding's
+    whole reason for existing.
 - **4c** - write-through writes groups. The seat's cursor becomes a group boundary and a snapshot writes only the groups past it, which ends
   the `(N/wt + 1)/2` cost recorded in phase 1. Test: the one this phase was written for - two conversations sharing a prefix, bytes on disk
   growing by the divergent part only (scaled to the test model: a shared prefix of several groups).
@@ -180,11 +174,10 @@ Items, in the order they can be landed and each one tested:
     the whole-state `main`: the rows are the groups. `L2_SPILL_VERSION` stays 4 and `L2_SPILL_VERSION_GROUPS = 5` is what a group record
     carries; `l2_read_header` accepts 2..5 and parses the list. A window that comes back with no bytes is named with hash 0, which says
     "nothing here" rather than "not covered".
-  - **Restore is 4d, so every read path refuses a v5 record** rather than reading half a state: `index_disk()` skips those records (logged -
-    "%zu record(s) on disk name row groups; ... those conversations prefill"), `unspill()` treats one as a miss ("%d tokens are recorded as
-    row groups, which this build cannot read back yet"), `adopt_disk_copy()` skips one. An eviction over a grouped conversation still writes a
-    v4 whole state. Packs are therefore not counted in `disk_size()` and not budgeted in 4c - 4d brings the accounting together with the
-    reclaim that makes it honest. A store that will not open is a warning and not a failed start: "write-through keeps whole states".
+  - **An intermediate landing, and what survived it.** While restore was 4d's work, every read path refused a v5
+    record rather than reading half a state, and packs were not counted in `disk_size()` or budgeted. The refusal
+    that is still there is `adopt_disk_copy()`'s - an adopting seat would inherit a group list it did not compute.
+    A store that will not open stays a warning and not a failed start: "write-through keeps whole states".
   - **The seat's cursor becomes a group boundary**: `n_snap = (n / group) * group` is what the distance test sees and what a snapshot covers,
     and `wt_n_tokens = n_snap` on success, so a record never claims rows it did not write. The rows between the boundary and the tip stay in
     the seat. Hashing happens on the server thread (`append_id` - the caller already holds the bytes); the payload write and the journal record
@@ -208,15 +201,14 @@ Items, in the order they can be landed and each one tested:
     of records + 0.24 MiB of rows). **Without groups** the same pair wrote 7.55 MiB and left 1.95 MiB on disk. The divergent conversation
     therefore costs 0.048 MiB of rows instead of 2.84 MiB of whole-state snapshots. The residual 0.169 MiB per record is the recurrent GDN
     state and the checkpoint states, which a span does not carry; 4e reports write amplification per run.
-  - **Failing before.** Three, all of them the test's doing rather than an argument. The first guard for "positions run from 0" was
-    `llama_memory_seq_pos_min(...) == 0`, and on the qwen4exp dummy that returned **31**: no pack file was created at all ("the rows went
-    somewhere else"), because a sliding-window cache legitimately reports its lowest retained row at 31 while the conversation still runs from
-    0 - the windows whose rows it dropped come back empty, which is representable. Second, with that fixed, the shared-prefix test failed
-    `266560 -> 266560`: the seat carried the *previous* conversation's group list across a cache load, because `prompt_load()` moved
-    `wt_n_tokens` and not `wt_groups`. The visible symptom was B writing nothing; the real one is that a longer B would have written a record
-    naming A's rows for the window where the two diverge - a cache that restores the wrong KV. Third, in the loaded regression run the same
-    test reported `growth 213248 over A's 106624`, which was the measurement racing the asynchronous writer; it now reads the directory only
-    after it has been quiet for 0.6 s.
+  - **Failing before.** Three, all of them the test's doing rather than an argument. The guard for "positions run
+    from 0" was `llama_memory_seq_pos_min(...) == 0`, and on the qwen4exp dummy that returned **31**, so no pack
+    file was created at all: a sliding-window cache legitimately reports its lowest retained row at 31 while the
+    conversation still runs from 0. Then the shared-prefix test failed `266560 -> 266560`, because `prompt_load()`
+    moved `wt_n_tokens` and not `wt_groups` - the visible symptom was B writing nothing, the real one that a longer
+    B would have written a record naming A's rows for the window where the two diverge. And a loaded regression run
+    reported `growth 213248 over A's 106624`: the measurement was racing the asynchronous writer, and it now reads
+    the directory only after it has been quiet for 0.6 s.
 - **4d** - restore: assemble a record's groups into the seat, then the checkpoint state; the eviction and adopt paths take the same shape.
   Test: restart, and a conversation that diverges mid-history resumes at a group boundary.
   - **As landed.** `install_groups()` puts a grouped entry into a sequence: it empties the sequence with
@@ -274,14 +266,13 @@ Items, in the order they can be landed and each one tested:
     "restored 169 tokens as 5 row groups (0.242 MiB of rows) plus 0.169 MiB of non-row state" for each, and writes
     "+ 0 of 5 row groups new" at its own releases - nothing new. Against the 0.931 MiB whole state per conversation
     that phase 1 measured, the pair now leaves ~1.0 MiB on disk in total where the ungrouped path left 1.95 MiB.
-  - **Failing before.** Three, all of them the tests' doing. (1) The `pos_lo` width desync above: restoring a record
-    the same process had just written answered `no group for /0+0`. (2) With that fixed, the model_key gap: the same
-    line, from a second process whose index had been replayed under the store's fingerprint. (3) A failed grouped
-    install returned "nothing taken, the slot is untouched" when it had already emptied the sequence; the next request
-    landed on an empty sequence with a seat that believed it held a conversation and the server aborted in
-    `pre_decode` (`n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1`).
-    `test_damaged_pack_prefills_instead_of_answering_wrong` is that case - truncate the pack's payloads, ask for A and
-    then B - and before the fix the second request died with `RemoteDisconnected` instead of prefilling.
+  - **Failing before.** Three: the `pos_lo` width desync above (restoring a record the same process had just
+    written answered `no group for /0+0`); then the model_key gap, the same line from a second process whose index
+    had been replayed under the store's fingerprint; and a failed grouped install that reported "nothing taken, the
+    slot is untouched" after it had already emptied the sequence - the next request landed on an empty sequence in
+    a seat that believed it held a conversation, and the server aborted in `pre_decode`. That last one is what
+    `test_damaged_pack_prefills_instead_of_answering_wrong` pins (truncate the pack's payloads, ask for A then B):
+    before the fix the second request died with `RemoteDisconnected` instead of prefilling.
 - **4d-2** - a dead group is punched whether or not there is a disk budget.
   - **As landed.** `trim_disk()` reclaims when the tier holds dead groups and `--cache-disk 0` (the default):
     the budget was the only thing that asked for a punch, so with no budget an entry that aged out or was
@@ -301,11 +292,9 @@ Items, in the order they can be landed and each one tested:
     not (a punch keeps the size, so the offsets the records name stay valid), the log says so, and both
     conversations still answer as themselves - a punch that clipped a neighbour would show there.
   - **Failing before.** The same test against a binary built from the committed tree: `the pack still holds
-    319488 of the 319488 bytes it held before the reap: nothing was punched`, with the reaps in the log
-    (`reaping spilled entry idle for 3 s (169 tokens)`, then the erase of its file) and no punch line at all.
-    The same shape appeared in a hand run of the pre-change server: `0.048 MiB reclaimable` on the log at the
-    reap, and `size=266240 blocks=520` before and after - the store knew what it could give back and had no
-    reason to.
+    319488 of the 319488 bytes it held before the reap: nothing was punched`, with the reaps in the log and no punch
+    line at all. A hand run of the pre-change server showed the same shape - `0.048 MiB reclaimable` at the reap,
+    `size=266240 blocks=520` before and after - the store knew what it could give back and had no reason to.
 - **4e** - flip `--cache-wt-tokens` to a measured default with the write amplification recorded per run (bytes written per conversation over
   the size of the state it describes), plus the phase's regression.
   - **What was measured, first.** One 166-token conversation on the qwen4exp dummy, CPU, each configuration in a
@@ -347,28 +336,20 @@ Items, in the order they can be landed and each one tested:
     256-token context cannot exercise a 256-token window - the whole conversation is one window - so the test
     prices at 64 and the default stays a production-scale number.
   - **Test.** `test_the_default_server_writes_through_at_a_boundary_it_prices`: with `--cache-wt-tokens` at its
-    default, a prefill leaves a pack and a v5-or-v6 record (never a v4), the log names the priced boundary and it
-    is a multiple of the window, and the conversation re-asked in the same server answers identically. Failing
-    before: the default was 0 and the cache directory stayed empty. Two companions came out of running the
-    regression:
-    `test_a_boundary_shorter_than_the_window_lands_on_the_window` - with grouping on, `--cache-wt-tokens 32` and
-    a 64-token window produce snapshots at 64 and 128 and a record at the whole windows, never between windows.
-    This is what the default flip makes load-bearing (a tight boundary is now bounded below by a window), so it
-    is pinned where the help text claims it. It documents rather than fails-before: the grouped path has behaved
-    this way since 4b, and the read is the *submit* line, since the completion line is the reaper's and lands
-    whenever the pool is next touched (measured: two submits, one completion, both files).
-    `test_auto_writes_no_whole_state` (was `test_write_through_is_off_by_default`) - auto with the store closed
-    writes nothing, and the test now proves the cache was running by hitting the RAM tier on a repeat, so the
-    negatives say "no snapshot", not "nothing happened".
-  - **What the flip cost the tests that were already there.** Three files had pinned the whole-state form:
-    `test_cache_writethrough.py` (the cadence, the adoption, the permit) and `test_cache_restore.py` (which
-    reads the spill header: its versions, its checkpoint list, its resume point) now pass
-    `--cache-group-tokens 0` explicitly, because that is the form they are about and the grouped form has its own
-    file. `test_shared_prefix_grows_the_pack_by_the_divergent_part_only` was measuring the whole-state side as a
-    *delta of the directory*, and the whole-state path erases each snapshot as the next supersedes it: the same
-    test read +0.9 MiB on one run and -1.0 MiB on another. It now measures B's tip record, which is what B costs
-    in that form, and the intermediate snapshots it wrote on the way only make the comparison kinder to the
-    groups.
+    default, a prefill leaves a pack and a v5-or-v6 record (never a v4), the priced boundary is a multiple of the
+    window, and the conversation re-asked in the same server answers identically. Failing before: the default was 0
+    and the cache directory stayed empty. Two companions: `test_a_boundary_shorter_than_the_window_lands_on_the_window`
+    pins what the flip makes load-bearing - with `--cache-wt-tokens 32` and a 64-token window the
+    snapshots land at 64 and 128, never between windows (it documents rather than fails-before: the grouped path
+    has done this since 4b, and the line a test can read is the *submit*, because the completion is the reaper's).
+    `test_auto_writes_no_whole_state` - auto with the store closed writes nothing, and proves the cache was running
+    by hitting the RAM tier on a repeat, so the negative says "no snapshot" and not "nothing happened".
+  - **What the flip cost the tests already there.** `test_cache_writethrough.py` and `test_cache_restore.py` had
+    pinned the whole-state form and now pass `--cache-group-tokens 0` explicitly - that is the form they are about,
+    and the grouped form has its own file. `test_shared_prefix_grows_the_pack_by_the_divergent_part_only` measured
+    the whole-state side as a *delta of the directory*, and that path erases each snapshot as the next supersedes
+    it: the same test read +0.9 MiB on one run and -1.0 MiB on another. It measures B's tip record now, which is
+    what B costs in that form.
   - **Regression (phase 4e).** `unit/test_cache_ladder.py test_cache_persist.py test_cache_sleep.py
     test_recurrent_cache_reuse.py test_slot_save.py test_slot_preempt_lifecycle.py test_cache_writethrough.py
     test_cache_restore.py test_cache_groups.py`: **52 passed, 7 failed**, and every failure is a known one -
@@ -408,40 +389,79 @@ Items, in the order they can be landed and each one tested:
   - **Test.** `test_a_replaced_model_file_starts_a_new_cache_namespace`: three servers, one model file at one
     path, one cache directory. A conversation on the first; `os.utime` moves the file's mtime by an hour with the
     bytes untouched; the second must not read what the first wrote (and must write under a key of its own); the
-    third, with the original stamp put back, must. Failing before, on a build of the committed tree:
-    `index_disk: - L2: indexed 1 cache entries from disk (171 tokens, 1.273 MiB)` and
-    `unspill: - L2: restored 171 tokens (1.273 MiB) ... from l2p-qwen4exp-5b098c779f1ad964-171-...spill`, the
-    follow-up turn served with `cache_n: 171, prompt_n: 8`. Two things the test had to learn, both recorded in it:
-    a re-send of the *same* prompt is refused for this model (its recurrent state sits at the entry's tip, so only
-    a turn that goes past the tip reads it - servers two and three ask for the entry's tokens plus eight more), and
-    the timestamp has to be restored in nanoseconds, because the fingerprint carries the filesystem's resolution
-    and a float-seconds round trip moves it by itself.
-  - **`test_a_truncated_record_is_a_miss_and_not_a_wrong_answer`** is the phase's corrupt-the-tail test, in the
-    form the current format supports: half of a whole-state record is removed, a server is started over the
-    directory and asks for a turn past the entry's tip. The header is read at scan and the payload only at
-    restore, so the file is indexed as though it were whole and the failure surfaces mid-read - the worst place
-    for it, with the seat already committed. It must be a miss: the read refuses with `truncated payload`, nothing
-    is restored, `cache_n` is 0, and the turn's answer is identical to the same turn against an empty cache.
-    Nothing pinned this before - the damaged-pack test covers the groups, whose bytes verify by hash.
-  - **Regression (5a).** The same nine cache/slot files: **51 passed, 9 failed**, and the nine are the known
-    ones - the five `test_slot_save.py` image cases (they download their media, and this box has no network),
+    third, with the original stamp put back, must. Failing before, on a build of the committed tree: the second
+    server indexed the first one's record and restored 171 tokens of it, serving the follow-up turn with
+    `cache_n: 171, prompt_n: 8`. Two things the test had to learn: a re-send of the *same* prompt is refused for
+    this model (its recurrent state sits at the entry's tip, so only a turn that goes past the tip reads it), and
+    the timestamp has to be restored in nanoseconds - the fingerprint carries the filesystem's resolution, so a
+    float-seconds round trip moves it by itself.
+  - **`test_a_truncated_record_is_a_miss_and_not_a_wrong_answer`** is the phase's corrupt-the-tail test: half of a
+    whole-state record is removed, a server starts over the directory and asks for a turn past the entry's tip.
+    The header is read at scan and the payload only at restore, so the file is indexed as though it were whole and
+    the failure surfaces mid-read - the worst place for it, with the seat already committed. It must be a miss:
+    the read refuses with `truncated payload`, nothing is restored, `cache_n` is 0, and the answer is identical to
+    the same turn against an empty cache.
+  - **Regression (5a).** The same nine cache/slot files: **51 passed, 9 failed**, and the nine are the known ones
+    - the five `test_slot_save.py` image cases (they fetch their media, and this box has no network),
     `test_a_spill_does_not_stall_a_running_generation`, `test_prompt_cache_swa_window`, and both
-    `test_suspended_task_survives_shutdown` variants. The two shutdown variants failing together is load, not
-    the key: run alone they pass, as they have every other time. Nothing in the run touched the fingerprint
-    except through the file names, which is the point - every cache test that spans two server processes still
-    finds its own records, because the model file's stamp does not move under a running test.
-  - **What is left of the phase, and why it is a format change.** A versioned manifest written last; the tokens
-    re-verified at restore; salvage of a damaged record's *valid prefix*. Where the ground stands after 4d: a
-    group is read by hash and a mismatch is a miss; a record whose payload is shorter than its header promises is
-    refused by the read (now tested above); a grouped record re-reads its header and compares its group list
-    before installing anything (`no longer holds the N row groups this entry names`), which is the token
-    re-verification that matters for that form, because it is the one whose file can be replaced under an index
-    entry. What is not covered is a record whose payload is the right length and the wrong bytes - no checksum
-    covers it - and a *prefix* of an opaque state blob is not something that can be installed safely. Salvaging
-    the shorter prefix that a grouped record does have (its whole windows, in packs that verify) means a record
-    version that says what each of its parts is and how long it is: a new version, written with a length and a
-    checksum per section. That is the remaining work of phase 5, and it is the one thing in the plan so far that
-    changes the on-disk format rather than what is written into it.
+    `test_suspended_task_survives_shutdown` variants, which pass alone.
+
+- **5b** - the payload becomes sections, and the manifest is written last.
+  - A grouped record's payload was a walk - length, bytes, length, bytes - and "did the write finish" was answered
+    by reaching the end of the file and finding the arithmetic honest. Two failures come of that. A file that lost
+    its last bytes is indexed as though it were whole, because the header is read at scan and the payload only at
+    restore, so the shortfall surfaces mid-read with the seat already emptied. A file whose bytes are simply
+    different - a page the driver handed back changed, a write that landed somewhere else - fails nothing at all:
+    the lengths agree, the state has the right shape, and it decodes as a conversation that never happened.
+  - **v7**: the payload is `main`, `drft`, `ckpt` and `tail`, each one `{u64 len, bytes, u64 crc}`, and the file
+    ends with a manifest naming them with their offsets, carrying the record's total length and a checksum of
+    itself, plus a 12-byte trailer. The manifest is last because nothing written before it can say the file is
+    finished: a scan that finds no trailer has found an unfinished write, the conversation prefills, its file is
+    left alone, and the scan says how many records were in that state. Whole-state records stay v4 - there are no
+    groups to name in one, and `test_cache_restore.py` reads that shape directly. Version 6 stays reachable
+    through `LLAMA_SERVER_L2_RECORD_VERSION` so the reader for the envelope this one replaced can be tested at
+    all; a checked-in fixture cannot, because the model key carries the model file's size and mtime (3743fbf46).
+  - **The checksum is one XXH64 over the whole section**, not a streaming pass: the vendored `xxhash.h` declares
+    `XXH64_state_t` opaque, so the streaming API is not usable from that header - and one pass at 20 GB/s is not
+    what a restore costs. It is also what the salvage wants: a section either verifies as a whole or is not there.
+  - **Two bugs, both reading as "no restore at all".** The manifest checksum's length was recomputed by hand in
+    the reader and missed the trailing `u64 record_bytes`, so *every* v7 record was refused
+    (`manifest of ... does not match its checksum`) - the fix takes the length from the reader's own cursor rather
+    than from a second formula for the same bytes. And `has_tail` must come from the manifest, not from
+    `spilled_tail.size() > 0`: an empty `std::vector` is not a zero-length section.
+  - **Test.** `test_a_v7_record_with_one_wrong_byte_is_a_refusal` is the case a length cannot see: one byte
+    flipped in the middle of the largest section of every record in the directory, file size unchanged, so the
+    manifest parses and every section is exactly the length its manifest entry names. The read refuses with
+    `checkpoint section of ... does not match its checksum`, nothing is restored, `cache_n` is 0, and the answer
+    matches the same turn against an empty cache. `test_a_v6_record_still_restores_after_the_format_changed` is
+    the other half: records from before the change restore under this reader with the same answer, and the same
+    directory goes on taking v7 records beside them. `record_sections()` walks a record the way the writer lays it
+    out and asserts the walk ends at the end of the file, which is what catches a writer and a reader drifting one
+    field at a time.
+  - **Regression (5b).** The nine cache/slot files: **55 passed, 9 failed**, and the nine are the known set above
+    - nothing new by test id.
+
+- **5c** - salvage: a record whose manifest never landed is read as the whole windows its row groups hold.
+  - The manifest says the file is finished; it does not say the part that landed is useless. Everything needed to
+    read that part is in what landed: the header names the row groups, the pack store says which of them it holds,
+    and each section carries a length and a checksum of its own. So the scan keeps the leading groups
+    `packs->exists` returns true for, cuts the entry's tokens to that boundary, and gives up the tail (past the cut
+    by definition) and the checkpoint states (behind bytes nothing has verified). `unspill()` then walks the
+    sections from the start of the payload instead of asking the manifest where they are, and its group-list check
+    accepts an entry that is a prefix of its own record.
+  - **A recurrent model is refused.** Its state is one value for the whole sequence, so a prefix of the rows is a
+    different conversation rather than a shorter one. The grouped form of a model with per-token rows is where a
+    prefix is exactly what it looks like, and there `n_ckpt` is 0 with the shipped defaults.
+  - **Test.** `test_a_record_that_lost_its_manifest_still_gives_up_its_whole_windows`: a 235-token record naming
+    seven 32-token windows is truncated halfway through its tail section - the manifest and its trailer go with it
+    - and every other record in the directory is removed, so nothing else can answer. Measured:
+    `salvaged ...: the record is read as the 224 tokens its 7 whole row groups hold, of 235 - no tail, no
+    checkpoint states`, then `restored 224 tokens as 7 row groups (0.140 MiB of rows) plus 0.000 MiB of non-row
+    state`, and the turn past the boundary answers identically to the same turn against an empty cache. Failing
+    before: `no manifest trailer`, the record not indexed, `cache_n 0` and the whole 279-token prompt processed.
+  - **Regression (5c).** The same nine files: **57 passed, 8 failed**, and the eight are a subset of the known set
+    above (only `test_suspended_task_survives_shutdown[False]` of the two shutdown variants) - nothing new by test
+    id.
 
 ## Out of scope
 
