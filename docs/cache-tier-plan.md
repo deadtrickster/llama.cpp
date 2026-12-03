@@ -138,6 +138,38 @@ Items, in the order they can be landed and each one tested:
     one row per position) break on cell index, so such a group round-trips but may fail to dedup; the code says so where it sorts.
 - **4b** - the pack store in `tools/server`: append, look up by key, journal, rebuild the index at start, punch holes. Test: storing the same
   group twice grows the pack by nothing, and two records that share a prefix share their groups.
+  - **As landed.** `tools/server/cache-pack.{h,cpp}`, in `server-context`: `cache_pack_store` over
+    `pkp-<model_key>-<seq6>.pack` with one `.log` journal per pack, keyed by `(model_key, pos_lo, n_window)` and
+    identified by `XXH3-128(payload)`. A group is one span blob for one window - the library frames the sections, so
+    the store never parses KV bytes and `section` is not in the key; and since a span stream carries no `seq_id`
+    (4a), hashing the whole blob is safe, which supersedes this plan's "hash the data section only". Journal records
+    are fixed 64 bytes (`magic, type, pos_lo, n_window, model_hash, hash_hi, hash_lo, offset, size, crc`, the last
+    an XXH64 of the others) appended **after** the payload is flushed, so a record is proof that the bytes are there.
+    A bad CRC, another model's hash, an impossible record or a record naming bytes past the pack's end ends the
+    replay - a torn write shifts what follows rather than removing it - and the count surfaces as
+    `stats().n_torn_records`. Ranges are 4 KiB aligned and zero-padded: Linux punches only fully covered blocks, and
+    a 5120-byte range at an unaligned offset was measured reclaiming nothing. Refcounts live in RAM and are the
+    caller's; `reclaim()` is explicit (never from `unref()`, never at `open()`) and `mark_seeded()` gates it, because
+    at startup every group looks unreferenced and a store that punched on that would delete a working server's
+    conversations. A dead tail - payload written, record lost - comes back via `truncate` to the cursor, which needs
+    no punch support, and the next append reuses that space because appends seek to the cursor rather than appending.
+    `verify = true` on read recomputes the hash and fails as a lost group: restoring rows that are not this
+    conversation's is worse than a miss, and one pass measured 245 us per 6 MiB (26 GB/s, and 6 MiB is a
+    256-token group on the Darwin arch) against a disk read of the same bytes. Packs rotate at `pack_max_bytes`
+    (1 GiB, floored at 1 MiB) and only the newest is appended to. Where `FALLOC_FL_PUNCH_HOLE` is missing the
+    store still dedups and reclaim is a no-op.
+  - **Test.** `tests/test-cache-pack.cpp` (ctest `test-cache-pack`, `LABEL behavior`, no model, no server, ~0.1 s):
+    seven cases, 46 checks - the same group twice grows the pack by nothing; a record continuing another adds one
+    group and reuses the shared ones; a byte flipped inside a group's own range fails verification while the
+    unverified read shows the patch reached the file; the index comes back from the journals with the cursor where
+    the index says; a journal cut 20 bytes from the end loses that last group and keeps the four before it; punching
+    the middle of three groups returns its space, keeps the pack's apparent size, and leaves both neighbours reading
+    as themselves; a 42-byte dead tail is reported, returned, and then written into.
+  - **Failing before.** Two things, both caught by these cases rather than argued. The first draft opened the pack
+    with `ofstream(out|ate)`, which truncates on open, so every append deleted the groups before it: 6 of 46 checks,
+    `the pack held 8192 bytes before the punch and 8192 after` and `group test-model-aaaa/0+8 does not hash to what
+    the journal says - it is not this conversation's rows`. And with `ALIGN` dropped to 1 the punch reclaims nothing
+    (`16384 before, 16384 after`), which is the padding's whole reason for existing.
 - **4c** - write-through writes groups. The seat's cursor becomes a group boundary and a snapshot writes only the groups past it, which ends
   the `(N/wt + 1)/2` cost recorded in phase 1. Test: the one this phase was written for - two conversations sharing a prefix, bytes on disk
   growing by the divergent part only (scaled to the test model: a shared prefix of several groups).
