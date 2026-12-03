@@ -157,6 +157,12 @@ struct server_prompt_cache_state {
     // into data.main is a fresh snapshot from a seat, which writes its own record
     bool main_is_partial = false;
 
+    // [cache-index] this entry came from a record whose manifest never landed: the scan kept only the whole row
+    // groups the pack store still held and cut the tokens to that boundary, so the file names more groups than the
+    // entry does and its tail section is not part of this conversation. Read-path only - a salvaged entry writes a
+    // record of its own, with a manifest, when it is next saved
+    bool salvaged = false;
+
     static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
     bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX && !main_is_partial; }
