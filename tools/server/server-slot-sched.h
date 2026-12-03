@@ -145,6 +145,10 @@ struct server_prompt_cache_state {
     common_state_buf            drft_tail;
     bool                        spilled_drft_tail = false;
 
+    // the record came from a peer's directory: its rows and checkpoint states are read from that peer's stores,
+    // and nothing about it is ours to write, refcount or punch
+    bool                        from_peer = false;
+
     // data.main is the record's PARTIAL_ONLY payload rather than whole rows, so saving the entry again as a v4
     // record would write that partial as if it were the KV. Only a fresh snapshot from a seat puts whole rows
     // back, and it writes its own record - so nothing here clears this.
@@ -307,6 +311,22 @@ struct server_prompt_cache {
     // groups instead of carrying a copy of the whole state. 0 = off. Set by --cache-group-tokens
     int32_t group_tokens = 0;
 
+    // directories another replica writes for this same model: read on a local miss, never written, punched or
+    // evicted. Their records are indexed beside ours and their packs are opened read-only
+    std::vector<std::string> disk_peers;
+
+    // a peer's stores, opened on first use. Two stores per directory, as for our own: row groups and checkpoint
+    // states
+    struct peer_stores {
+        std::string dir;
+        std::unique_ptr<cache_pack_store> rows;
+        std::unique_ptr<cache_pack_store> ckpt;
+        bool        tried = false;
+    };
+    std::vector<peer_stores> peer_dirs;
+
+    cache_pack_store * peer_store(const std::string & dir, bool ckpt);
+
     // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
     // seat, the pass reads it to decide whether another record is due and sets it when it writes one
     struct wt_record {
@@ -414,6 +434,10 @@ struct server_prompt_cache {
     // which windows are on disk and the seat continues from there. Set by a successful load and cleared by
     // whoever reads it, so it cannot outlive the load it describes. The draft's list travels with it
     std::vector<cache_group_id> loaded_groups;
+
+    // the entry that was installed came from a peer's directory: the rows are a peer's, so nothing here names
+    // them and the seat's write-through copies its windows into this replica's own store
+    bool loaded_from_peer = false;
     std::vector<cache_group_id> loaded_draft_groups;
 
     // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows

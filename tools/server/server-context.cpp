@@ -622,6 +622,13 @@ struct server_slot {
                 wt_groups = prompt_cache.loaded_groups;
                 wt_draft_groups = prompt_cache.loaded_draft_groups;
 
+                // a peer's groups are the peer's: our records name none of them, so our write-through copies the
+                // windows into our own store instead of pointing at a pack we do not own
+                if (prompt_cache.loaded_from_peer) {
+                    wt_groups.clear();
+                    wt_draft_groups.clear();
+                }
+
                 // a record naming its groups covers whole windows plus a tail shorter than one, so its length is a
                 // written point the list can vouch for. One naming none (a slot save, a whole-state spill) holds
                 // rows no window names, so the cursor starts at the boundary the list does cover instead.
@@ -2408,6 +2415,7 @@ private:
             // the row-group store sits beside the spill files and needs the same disk tier; a store that will
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
+            prompt_cache->disk_peers   = params_base.cache_disk_peer;
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;

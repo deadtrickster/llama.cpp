@@ -693,6 +693,9 @@ struct common_params {
     // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state
     int32_t cache_group_tokens   = 256;
+    // directories other replicas of this model write their cache into: read on a local miss, never written to.
+    // --cache-disk-peer, repeatable
+    std::vector<std::string> cache_disk_peer;
     // a record names the whole window list, and the part of it a pass rewrites is the state a span cannot carry:
     // writing that with every pass is the remaining amplification. N defers the record until the rows past the
     // newest one reach N tokens; 0 = a record with every pass

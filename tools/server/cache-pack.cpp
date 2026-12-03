@@ -64,10 +64,12 @@ std::string cache_group_key::to_string() const {
     return ss.str();
 }
 
-cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes, std::string prefix) :
+cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes,
+                     std::string prefix, bool read_only) :
     dir_(std::move(dir)),
     model_key_(std::move(model_key)),
     prefix_(std::move(prefix)),
+    read_only_(read_only),
     n_window_(n_window),
     pack_max_bytes_(pack_max_bytes < 1ull << 20 ? 1ull << 20 : pack_max_bytes) {
     // a pack smaller than a MiB would rotate on every couple of groups and each rotation is a new pair of files
@@ -143,6 +145,12 @@ bool cache_pack_store::open(std::string & err) {
     std::error_code ec;
 
     if (!std::filesystem::exists(dir_, ec)) {
+        if (read_only_) {
+            // a peer's directory that is not there yet is a miss, not something this process creates
+            err = "no such directory " + dir_;
+            return false;
+        }
+
         std::filesystem::create_directories(dir_, ec);
 
         if (ec) {
@@ -354,6 +362,11 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 
 bool cache_pack_store::append_id(const cache_group_id & id, const void * data, size_t n, bool & deduped, std::string & err) {
     deduped = false;
+
+    if (read_only_) {
+        err = "the store at " + dir_ + " is read-only";
+        return false;
+    }
 
     if (n == 0) {
         err = "empty group";
@@ -665,6 +678,10 @@ bool cache_pack_store::seeded() const {
 
 size_t cache_pack_store::reclaim(std::string & err) {
     std::lock_guard<std::mutex> lock(mtx_);
+
+    if (read_only_) {
+        return 0; // a peer's packs are the peer's to punch
+    }
 
     if (!seeded_) {
         // the caller has not said it finished naming the groups it holds. at this point an unreferenced group

@@ -1072,6 +1072,40 @@ size_t server_prompt_cache::disk_size() const {
 }
 
 // group space no record names, in either store: what a punch can give back without losing a conversation
+// a peer's store over its own directory, opened read-only the first time a record from there is read. A directory
+// that is gone, unreadable or another model's is a miss: nothing here creates, writes or punches in it
+cache_pack_store * server_prompt_cache::peer_store(const std::string & dir, bool ckpt) {
+    auto it = std::find_if(peer_dirs.begin(), peer_dirs.end(),
+            [&](const peer_stores & p) { return p.dir == dir; });
+
+    if (it == peer_dirs.end()) {
+        peer_dirs.push_back(peer_stores{dir, nullptr, nullptr, false});
+        it = peer_dirs.end() - 1;
+    }
+
+    if (!it->tried) {
+        std::string err;
+
+        it->rows = std::make_unique<cache_pack_store>(dir, model_key, group_tokens > 0 ? group_tokens : 1,
+                                                      1ull << 30, "pkp-", /*read_only*/ true);
+        if (!it->rows->open(err)) {
+            SRV_INF(" - L2: peer %s has no row store (%s)\n", dir.c_str(), err.c_str());
+            it->rows.reset();
+        }
+
+        it->ckpt = std::make_unique<cache_pack_store>(dir, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
+        if (!it->ckpt->open(err)) {
+            it->ckpt.reset();
+        }
+
+        it->tried = true;
+    }
+
+    cache_pack_store * store = ckpt ? it->ckpt.get() : it->rows.get();
+
+    return store;
+}
+
 size_t server_prompt_cache::bytes_reclaimable() const {
     size_t res = 0;
 
@@ -2492,7 +2526,18 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return true; // already in RAM, resident or mirrored
     }
 
-    if (!state.groups.empty() && !packs) {
+    // a record from a peer is read from that peer's packs: read-only, and a group the peer punched since the
+    // index was built simply fails its read below, which is a miss
+    cache_pack_store * rows = packs.get();
+    cache_pack_store * ckpt = packs_ckpt.get();
+
+    if (state.from_peer) {
+        const std::string dir = std::filesystem::path(state.spill_path).parent_path().string();
+        rows = peer_store(dir, false);
+        ckpt = peer_store(dir, true);
+    }
+
+    if (!state.groups.empty() && rows == nullptr) {
         // the rows this record names live in the packs, and reading the payload behind the header would install the
         // state a span cannot carry as if it were the whole conversation. With no store open - the flag off, the
         // directory would not open, or another model's cache - it is a miss and the caller prefills
@@ -2649,11 +2694,11 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
 
             if (named) {
                 std::string err;
-                if (!packs_ckpt || !packs_ckpt->read(state.spilled_ckpt_named[i], fetched, /*verify*/ true, err) ||
+                if (ckpt == nullptr || !ckpt->read(state.spilled_ckpt_named[i], fetched, /*verify*/ true, err) ||
                     fetched.size() != n) {
                     SRV_WRN(" - L2: the checkpoint state at %d tokens of %s is not in the checkpoint store (%s): "
                             "no resume point there\n", (int) m.n_tokens, state.spill_path.c_str(),
-                            packs_ckpt ? err.c_str() : "no store");
+                            ckpt != nullptr ? err.c_str() : "no store");
                     continue;
                 }
                 src = reinterpret_cast<const char *>(fetched.data());
@@ -2731,7 +2776,17 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
 // so the partial must land first, and the emptying is done here because only the span path has to ask for it
 bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
         llama_context * ctx_dft, llama_seq_id seq_id) {
-    if (!packs || ctx == nullptr || seq_id < 0) {
+    if (ctx == nullptr || seq_id < 0) {
+        return false;
+    }
+
+    cache_pack_store * rows = packs.get();
+
+    if (state.from_peer) {
+        rows = peer_store(std::filesystem::path(state.spill_path).parent_path().string(), false);
+    }
+
+    if (rows == nullptr) {
         return false;
     }
 
@@ -2780,7 +2835,8 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
 
         // verify: a group that does not hash to what the record says is not this conversation's rows, and
         // installing it would answer with somebody else's KV
-        if (!packs->read(g, buf, /*verify*/ true, err)) {
+        // verify: a group the peer punched since the index was built fails here, and the caller prefills
+        if (!rows->read(g, buf, /*verify*/ true, err)) {
             rollback(err.c_str());
             return false;
         }
@@ -2844,9 +2900,9 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                     if (g.hash_hi == 0 && g.hash_lo == 0) {
                         continue;
                     }
-                    if (!packs || !packs->read(g, buf, /*verify*/ true, err) ||
+                    if (!rows->read(g, buf, /*verify*/ true, err) ||
                         llama_state_seq_set_data_span(ctx_dft, buf.data(), buf.size(), seq_id) != buf.size()) {
-                        draft_rollback(packs ? err.c_str() : "no store");
+                        draft_rollback(err.c_str());
                         ok = false;
                         break;
                     }
@@ -3135,8 +3191,19 @@ void server_prompt_cache::index_disk() {
 
     std::vector<candidate> found;
 
+    size_t n_indexed        = 0;
+    size_t n_bytes          = 0;
+    size_t n_tokens_indexed = 0;
+
+    std::vector<std::string> scan_dirs = { disk_dir };
+    scan_dirs.insert(scan_dirs.end(), disk_peers.begin(), disk_peers.end());
+
+
+    for (const auto & scan_dir : scan_dirs) {
+    const bool scan_peer = scan_dir != disk_dir;
+
     std::error_code ec;
-    for (const auto & entry : std::filesystem::directory_iterator(disk_dir, ec)) {
+    for (const auto & entry : std::filesystem::directory_iterator(scan_dir, ec)) {
         if (ec) {
             break;
         }
@@ -3173,9 +3240,6 @@ void server_prompt_cache::index_disk() {
         found.push_back(std::move(c));
     }
 
-    if (found.empty()) {
-        return;
-    }
 
     // longest first, so the longest snapshot of a token prefix is a root and every strictly shorter one
     // with that prefix is a superseded intermediate depth of the same conversation. a mirror writes a
@@ -3289,9 +3353,6 @@ void server_prompt_cache::index_disk() {
 
     const int64_t t_now = ggml_time_us();
 
-    size_t n_indexed        = 0;
-    size_t n_bytes          = 0;
-    size_t n_tokens_indexed = 0;
 
     for (size_t i = 0; i < found.size(); ++i) {
         const candidate & c = found[i];
@@ -3316,8 +3377,9 @@ void server_prompt_cache::index_disk() {
             state.spilled_ckpt_named.push_back(i < c.idx->ckpt_named.size() ? c.idx->ckpt_named[i] : cache_group_id());
         }
 
-        // a v8 record holds its named checkpoint states the same way it holds its rows
-        if (packs_ckpt) {
+        // a v8 record holds its named checkpoint states the same way it holds its rows. A peer's states live in
+        // the peer's own store, so they are named for the read and never counted as held here
+        if (packs_ckpt && !scan_peer) {
             std::vector<cache_group_id> named;
             for (const auto & id : state.spilled_ckpt_named) {
                 if (id.hash_hi != 0 || id.hash_lo != 0) {
@@ -3330,6 +3392,7 @@ void server_prompt_cache::index_disk() {
         }
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
+        state.from_peer         = scan_peer;
         state.spilled_tail      = c.idx->has_tail;
         state.spilled_drft_tail = c.idx->draft_tail;
         state.salvaged          = c.salvaged;
@@ -3350,6 +3413,11 @@ void server_prompt_cache::index_disk() {
         n_indexed++;
 
         states.push_back(std::move(state));
+    }
+    }
+
+    if (found.empty()) {
+        return;
     }
 
     if (n_indexed > 0) {
@@ -3692,6 +3760,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     loaded_groups.clear();
     loaded_state = false;
+    loaded_from_peer = false;
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
@@ -3750,6 +3819,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         loaded_groups = it_best->groups;
         loaded_draft_groups = it_best->draft_groups;
         loaded_state  = true; // the seat's own state is replaced from here on, cursor included
+
+        // a record read from a peer's directory names that peer's groups: installed here, but never carried into
+        // a record of ours
+        if (it_best->from_peer) {
+            loaded_from_peer = true;
+            loaded_groups.clear();
+            loaded_draft_groups.clear();
+        }
 
         {
             const auto & data = it_best->data.drft;

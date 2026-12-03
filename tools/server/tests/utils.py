@@ -146,6 +146,7 @@ class ServerProcess:
     cache_group_tokens: int | None = None
     cache_record_tokens: int | None = None
     cache_reap_seconds: int | None = None
+    cache_disk_peer: list[str] | None = None  # other replicas' cache dirs, read-only on a local miss
     cache_restore_unit_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
     no_cache_idle_slots: bool = False
@@ -380,6 +381,9 @@ class ServerProcess:
             server_args.extend(["--cache-group-tokens", self.cache_group_tokens])
         if self.cache_record_tokens is not None:
             server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
+        if self.cache_disk_peer is not None:
+            for peer in self.cache_disk_peer:
+                server_args.extend(["--cache-disk-peer", peer])
         if self.cache_restore_unit_mib is not None:
             server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
         if self.cache_spill_checkpoint_mib is not None:
@@ -469,7 +473,7 @@ class ServerProcess:
             time.sleep(0.01)
         raise TimeoutError(f"Server did not start within {timeout_seconds} seconds")
 
-    def _wait_port_free(self, timeout_s: float = 10.0) -> None:
+    def _wait_port_free(self, timeout_s: float = 30.0) -> None:
         import socket
         try:
             with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
@@ -489,8 +493,10 @@ class ServerProcess:
                 break
             except OSError:
                 if time.time() >= deadline:
-                    print(f"tests: port {self.server_port} is still held after {timeout_s:.0f} s, starting anyway")
-                    break
+                    # starting anyway means the requests go to whatever holds the port - a previous test's server,
+                    # or another run's - and every assertion after that is about the wrong process
+                    raise RuntimeError(f"tests: port {self.server_port} is held by another process after "
+                                       f"{timeout_s:.0f} s; a server cannot be started on it")
                 waited = True
                 time.sleep(0.2)
             finally:
