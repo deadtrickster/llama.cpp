@@ -238,6 +238,10 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
+    // unlink a file of this tier, and refuse one that is not in this replica's directory: a peer's records are
+    // read, never removed, and every path that drops a file goes through here
+    bool unlink_own(const std::string & path, const char * why);
+
     // group space no record names, across both stores: the only bytes a punch can give back without losing a
     // conversation. A punch is the cheap way to stay under the disk budget, an eviction is the expensive one
     size_t bytes_reclaimable() const;
@@ -460,7 +464,7 @@ struct server_prompt_cache {
     }
 
     // delete spill files owned by processes that no longer exist
-    void sweep_orphans() const;
+    void sweep_orphans();
 
     // drop least-recently-used spilled entries until limit_disk holds
     void trim_disk();

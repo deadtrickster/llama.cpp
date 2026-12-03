@@ -1207,7 +1207,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     if (it->spilled()) {
         SRV_INF(" - L2: dropping the file of %d tokens with the entry: %s\n",
                 (int) it->prompt.tokens.size(), it->spill_path.c_str());
-        std::remove(it->spill_path.c_str());
+        unlink_own(it->spill_path, "dropped with its entry");
     }
 
     // the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
@@ -1275,7 +1275,10 @@ bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     // is stale, so forget it. The next mirror pass writes the degraded entry and a release before that spills it
     // whole, where a restored stale mirror would bring the dropped state back and double the entry's RAM
     if (state.spilled() && state.resident) {
-        std::remove(state.spill_path.c_str());
+        if (!state.from_peer) {
+            unlink_own(state.spill_path, "a stale mirror of a degraded entry");
+        }
+        // a peer's entry keeps nothing of the peer's file either way: it is a view, and the view ends here
         state.spill_path.clear();
         state.spill_bytes = 0;
         SRV_INF(" - cache ladder: the mirror of the degraded entry (%d tokens) is stale, dropped; it is mirrored again on the next pass\n",
@@ -2269,7 +2272,7 @@ void server_prompt_cache::l2_worker() {
                     job->status = -1;
                     job->err = "write failed";
                     f.close();
-                    std::remove(job->path.c_str());
+                    unlink_own(job->path, "a write that did not finish");
                 } else {
                     f.close();
 
@@ -2448,7 +2451,7 @@ void server_prompt_cache::poll_writes() {
         SRV_INF(" - L2: dropping the orphaned file, its entry went%s: %s\n",
                 held ? " (kept: another entry names it)" : "", path.c_str());
         if (!held) {
-            std::remove(path.c_str());
+            unlink_own(path, "an orphaned file");
         }
     }
 }
@@ -2957,7 +2960,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
 // remove LEGACY "l2-<pid>-<seq>.spill" scratch files left behind by processes that are no longer
 // running: those were process-local and unreadable by anyone else, so an orphan was pure waste. Files
 // written by this version are named "l2p-", are meant to outlive their writer, and are never swept here
-void server_prompt_cache::sweep_orphans() const {
+void server_prompt_cache::sweep_orphans() {
     if (disk_dir.empty()) {
         return;
     }
@@ -2999,7 +3002,7 @@ void server_prompt_cache::sweep_orphans() const {
 #endif
 
         SRV_WRN(" - L2: removing orphaned spill file %s\n", entry.path().c_str());
-        std::filesystem::remove(entry.path(), ec);
+        unlink_own(entry.path().string(), "a legacy scratch file");
     }
 }
 
@@ -3195,6 +3198,7 @@ void server_prompt_cache::index_disk() {
         int                  n_tokens   = 0; // parsed from the filename
         bool                 superseded = false;
         bool                 salvaged   = false; // no manifest: the entry is the whole windows, not the record
+        bool                 from_peer  = false; // indexed from a peer's directory: not ours to remove
         // shared: server_tokens is move-only, and the sort below wants the candidate copy-assignable
         std::shared_ptr<l2_spill_index_entry> idx = std::make_shared<l2_spill_index_entry>();
     };
@@ -3247,6 +3251,7 @@ void server_prompt_cache::index_disk() {
                 c.n_tokens = std::atoi(name.substr(p, q - p).c_str());
             }
         }
+        c.from_peer = scan_peer;
         found.push_back(std::move(c));
     }
 
@@ -3345,9 +3350,12 @@ void server_prompt_cache::index_disk() {
             continue;
         }
         if (limit_disk > 0 && budget + c.bytes > limit_disk) {
-            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
-                    c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
-            std::remove(c.path.c_str());
+            // the budget is this replica's: a peer's record is dropped from the index and stays on the peer's disk
+            if (!c.from_peer) {
+                SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
+                        c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
+                unlink_own(c.path, "over the budget while indexing");
+            }
             continue;
         }
         budget += c.bytes;
@@ -3442,6 +3450,29 @@ void server_prompt_cache::index_disk() {
         SRV_INF(" - L2: indexed %zu cache entries from disk (%zu tokens, %.3f MiB) in %s\n",
                 n_indexed, n_tokens_indexed, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
+}
+
+// unlink one file of this tier, unless it is not ours. A peer's directory is read end to end and never written:
+// every path that drops a record goes through here, so a new one cannot delete a peer's file by forgetting the
+// check. Returns false, and leaves the file where it is, when the path is outside disk_dir
+bool server_prompt_cache::unlink_own(const std::string & path, const char * why) {
+    if (path.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+
+    if (!parent.empty() && !std::filesystem::equivalent(parent, disk_dir, ec)) {
+        SRV_WRN(" - L2: not removing %s: it is not in %s (%s)\n", path.c_str(), disk_dir.c_str(), why);
+        return false;
+    }
+
+    if (std::remove(path.c_str()) != 0) {
+        return false;
+    }
+
+    return true;
 }
 
 // spill files deliberately survive a clean shutdown: they are named after the model and the prompt, so
