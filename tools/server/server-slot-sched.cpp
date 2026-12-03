@@ -222,6 +222,7 @@ struct server_prompt_cache::l2_write_job {
     // checkpoints themselves are not moved out of the entry: this is a copy of what they already hold, so a
     // write-through snapshot and an evicted entry both keep working in RAM while the file lands
     std::vector<char> ckpt;
+    size_t      n_ckpt_states = 0; // how many of those states the ckpt section carries, the rest being metadata only
     size_t      bytes = 0;
     bool        release_ram = false;
     bool        through     = false; // a write-through copy: the entry never held these bytes
@@ -1143,8 +1144,9 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
 // the states themselves, concatenated in the order the header lists their checkpoints - which is what lets
 // unspill() slice the blob with only the sizes the header carried. copied, not aliased: the checkpoint objects
-// are shared with the slot and the entry can be erased while this write is in flight
-static void l2_collect_ckpt_state(const server_prompt & prompt, const std::vector<uint64_t> & sizes,
+// are shared with the slot and the entry can be erased while this write is in flight. Returns how many
+// checkpoint states went in
+static size_t l2_collect_ckpt_state(const server_prompt & prompt, const std::vector<uint64_t> & sizes,
         std::vector<char> & blob) {
     size_t total = 0;
     for (const auto n : sizes) {
@@ -1154,7 +1156,8 @@ static void l2_collect_ckpt_state(const server_prompt & prompt, const std::vecto
     blob.clear();
     blob.reserve(total);
 
-    size_t i = 0;
+    size_t i        = 0;
+    size_t n_carried = 0;
     for (const auto & c : prompt.checkpoints) {
         if (i >= sizes.size()) {
             break;
@@ -1162,9 +1165,12 @@ static void l2_collect_ckpt_state(const server_prompt & prompt, const std::vecto
         if (sizes[i] != 0) {
             const auto & d = c->data_tgt;
             blob.insert(blob.end(), (const char *) d.data(), (const char *) d.data() + d.size());
+            n_carried++;
         }
         i++;
     }
+
+    return n_carried;
 }
 
 static size_t l2_sum(const std::vector<uint64_t> & sizes) {
@@ -1229,7 +1235,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max);
-    l2_collect_ckpt_state(state.prompt, ckpt_bytes, job->ckpt);
+    job->n_ckpt_states = l2_collect_ckpt_state(state.prompt, ckpt_bytes, job->ckpt);
 
     {
         std::ostringstream hdr(std::ios::binary);
@@ -1311,7 +1317,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     job->path    = disk_dir + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
 
-    l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+    job->n_ckpt_states = l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
 
     {
         server_prompt_cache_state hdr_state;
@@ -1524,7 +1530,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     if (!chunk) {
         job->path = disk_dir + l2_spill_name(model_key, n_snap, packed);
 
-        l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+        job->n_ckpt_states = l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
     } else {
         job->groups_only = true;
         job->seq         = seq_id;
@@ -1965,10 +1971,14 @@ void server_prompt_cache::poll_writes() {
         // else a mirror: the entry kept its buffers through the write, which is the point of a mirror
         const double t_ms = (ggml_time_us() - job->t_start) / 1000.0;
         const size_t written = job->bytes + job->ckpt.size();
-        SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
+        // what the record is made of, section by section: the sum is the payload, and seeing the parts is how a
+        // reader tells a conversation's rows from the state every pass rewrites
+        SRV_INF(" - L2: %s %7d tokens (%.3f MiB: main %.1f, draft %.1f, checkpoints %.1f in %zu, tail %.1f) in %.0f ms (%.2f GB/s) to %s\n",
                 job->through ? "wrote through" : state.write_release ? "spilled" : "mirrored",
-                job->n_tokens, written / (1024.0 * 1024.0), t_ms,
-                (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
+                job->n_tokens, written / (1024.0 * 1024.0),
+                job->main.size() / (1024.0 * 1024.0), job->drft.size() / (1024.0 * 1024.0),
+                job->ckpt.size() / (1024.0 * 1024.0), job->n_ckpt_states, job->tail.size() / (1024.0 * 1024.0),
+                t_ms, (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
 
         // a grouped snapshot's rows are not in that file, so they get their own line: how many
         // groups the store had never seen, and how many bytes they are. a run where this reads "+ 0 groups"
