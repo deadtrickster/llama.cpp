@@ -40,9 +40,10 @@ std::string cache_group_key::to_string() const {
     return ss.str();
 }
 
-cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes) :
+cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes, std::string prefix) :
     dir_(std::move(dir)),
     model_key_(std::move(model_key)),
+    prefix_(std::move(prefix)),
     n_window_(n_window),
     pack_max_bytes_(pack_max_bytes < 1ull << 20 ? 1ull << 20 : pack_max_bytes) {
     // a pack smaller than a MiB would rotate on every couple of groups and each rotation is a new pair of files
@@ -59,10 +60,10 @@ void cache_pack_store::hash128(const void * data, size_t n, uint64_t & hash_hi, 
     hash_hi = h.high64;
 }
 
-std::string cache_pack_store::pack_path(const std::string & dir, const std::string & model_key, uint64_t seq) {
+std::string cache_pack_store::pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix) {
     std::ostringstream ss;
 
-    ss << "pkp-" << model_key << "-" << std::setfill('0') << std::setw(6) << seq << ".pack";
+    ss << prefix << model_key << "-" << std::setfill('0') << std::setw(6) << seq << ".pack";
 
     return dir + "/" + ss.str();
 }
@@ -73,11 +74,11 @@ cache_group_id cache_pack_store::own(const cache_group_id & id) const {
     return out;
 }
 
-bool cache_pack_store::parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq) {
-    const std::string prefix = "pkp-" + model_key + "-";
+bool cache_pack_store::parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix) {
+    const std::string want = prefix + model_key + "-";
     const std::string suffix = ".pack";
 
-    if (name.size() <= prefix.size() + suffix.size() || name.compare(0, prefix.size(), prefix) != 0) {
+    if (name.size() <= want.size() + suffix.size() || name.compare(0, want.size(), want) != 0) {
         return false;
     }
 
@@ -85,7 +86,7 @@ bool cache_pack_store::parse_pack_name(const std::string & name, const std::stri
         return false;
     }
 
-    const std::string mid = name.substr(prefix.size(), name.size() - suffix.size() - prefix.size());
+    const std::string mid = name.substr(want.size(), name.size() - suffix.size() - want.size());
 
     if (mid.empty() || mid.size() > 12) {
         return false;
@@ -137,7 +138,7 @@ bool cache_pack_store::open(std::string & err) {
 
         uint64_t seq = 0;
 
-        if (parse_pack_name(item.path().filename().string(), model_key_, seq)) {
+        if (parse_pack_name(item.path().filename().string(), model_key_, seq, prefix_)) {
             seqs.push_back(seq);
         }
     }
@@ -147,7 +148,7 @@ bool cache_pack_store::open(std::string & err) {
     for (const uint64_t seq : seqs) {
         pack p;
 
-        p.path    = pack_path(dir_, model_key_, seq);
+        p.path    = pack_path(dir_, model_key_, seq, prefix_);
         p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
         p.seq     = seq;
         p.file    = std::filesystem::file_size(p.path, ec);
@@ -261,7 +262,7 @@ cache_pack_store::pack & cache_pack_store::current_pack() {
     p.seq = packs_.empty() ? 0 : packs_.back().seq + 1;
 
     for (;;) {
-        p.path    = pack_path(dir_, model_key_, p.seq);
+        p.path    = pack_path(dir_, model_key_, p.seq, prefix_);
         p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
 
         if (!std::filesystem::exists(p.path)) {

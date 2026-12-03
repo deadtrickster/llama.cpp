@@ -131,6 +131,10 @@ static const uint32_t L2_SPILL_VERSION = 4; // v3 adds the deep_reuse flag to th
 static const uint32_t L2_SPILL_VERSION_GROUPS = 5;
 static const uint32_t L2_SPILL_VERSION_TAIL   = 6;
 static const uint32_t L2_SPILL_VERSION_SECTIONS = 7;
+// v8: a checkpoint's state may live in the checkpoint store rather than behind the header. The per-checkpoint
+// entry of the header gains a byte saying which, and the id of the state when it is named. A record of every
+// earlier version reads as before, and the payload is laid out as at v7
+static const uint32_t L2_SPILL_VERSION_NAMED = 8;
 
 // which section a manifest entry names, in the order the writer lays them down
 enum l2_section_id : uint32_t {
@@ -152,17 +156,21 @@ struct l2_section_ref {
 static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
 static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
 
-// the envelope this build writes a grouped record in. 6 is a test hook: it writes a record the previous build's
-// way, so the read path for an older record can be tested at all. A checked-in fixture cannot do it - the model
-// key carries the model file's size and mtime - and a version below 6 would drop the tip's rows, a change in kind
-static uint32_t l2_record_version_want() {
-    static const uint32_t want = []() {
+// the envelope this build writes a record in: v8 when the checkpoint store is open, v7 otherwise. 6 and 7 are
+// test hooks: they write a record the previous layout's way, so the read path for an older record can be tested
+// at all. A checked-in fixture cannot do it - the model key carries the model file's size and mtime - and a
+// version below 6 would drop the tip's rows, a change in kind
+static uint32_t l2_record_version(bool named) {
+    static const uint32_t pin = []() {
         const char * e = std::getenv("LLAMA_SERVER_L2_RECORD_VERSION");
-        return (e != nullptr && std::atoi(e) == (int) L2_SPILL_VERSION_TAIL)
-            ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_SECTIONS;
+        return e != nullptr ? (uint32_t) std::atoi(e) : 0;
     }();
 
-    return want;
+    if (pin == L2_SPILL_VERSION_TAIL || pin == L2_SPILL_VERSION_SECTIONS) {
+        return pin;
+    }
+
+    return named ? L2_SPILL_VERSION_NAMED : L2_SPILL_VERSION_SECTIONS;
 }
 
 // append-only writer for the fixed-size header section, built in memory so its length is known first
@@ -223,6 +231,14 @@ struct server_prompt_cache::l2_write_job {
     // write-through snapshot and an evicted entry both keep working in RAM while the file lands
     std::vector<char> ckpt;
     size_t      n_ckpt_states = 0; // how many of those states the ckpt section carries, the rest being metadata only
+    // v8: the selected checkpoints' states by id, in checkpoint order (a zero hash = inline or absent), and the
+    // payloads of the ones the checkpoint store does not hold yet. Hashed and copied on the server thread, where
+    // the bytes are in hand; appended to the store by the writer, with everything else that touches a disk
+    std::vector<cache_group_id>                               ckpt_named;
+    std::vector<std::pair<cache_group_id, std::vector<char>>> new_ckpt_states;
+    size_t      bytes_ckpt = 0;          // staged against the permit, given back with the job
+    size_t      n_ckpt_new = 0;
+    size_t      bytes_ckpt_written = 0;
     size_t      bytes = 0;
     bool        release_ram = false;
     bool        through     = false; // a write-through copy: the entry never held these bytes
@@ -280,6 +296,9 @@ struct l2_spill_index_entry {
     // v7: the record's sections as its manifest names them. Empty for a record that predates the
     // manifest, and a record whose manifest cannot be read is not indexed at all
     std::vector<l2_section_ref> sections;
+
+    // v8: per checkpoint, the store entry holding its state; a zero hash says the state is inline or absent
+    std::vector<cache_group_id> ckpt_named;
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -312,8 +331,9 @@ static std::string l2_spill_name(const std::string & model_key, int n_tokens, co
          + ".spill";
 }
 
-static void l2_write_header(std::ostream & f, const server_prompt_cache_state & state, const std::vector<char> & packed,
-        const std::vector<uint64_t> & ckpt_bytes, const std::vector<cache_group_id> * groups = nullptr) {
+static void l2_write_header(std::ostream & f, uint32_t version, const server_prompt_cache_state & state,
+        const std::vector<char> & packed, const std::vector<uint64_t> & ckpt_bytes,
+        const std::vector<cache_group_id> * groups = nullptr, const std::vector<cache_group_id> * ckpt_named = nullptr) {
     l2_header_writer w;
 
     w.put_bytes(packed.data(), packed.size());
@@ -331,6 +351,21 @@ static void l2_write_header(std::ostream & f, const server_prompt_cache_state & 
         // v4: how much of this checkpoint's state follows the payload, so a reader that only
         // wants the metadata still knows which checkpoints it could restore from
         w.put((uint64_t) (i < ckpt_bytes.size() ? ckpt_bytes[i] : 0));
+
+        // v8: where that state is. Named, the store entry is the checkpoint's depth and the state's hash, and
+        // the size above still says how many bytes to expect from it
+        if (version >= L2_SPILL_VERSION_NAMED) {
+            const cache_group_id id = (ckpt_named != nullptr && i < ckpt_named->size()) ? (*ckpt_named)[i] : cache_group_id();
+            const bool          named = id.hash_hi != 0 || id.hash_lo != 0;
+
+            w.put((uint8_t) (named ? 1 : 0));
+
+            if (named) {
+                w.put(id.key.pos_lo);
+                w.put(id.hash_hi);
+                w.put(id.hash_lo);
+            }
+        }
         i++;
     }
 
@@ -362,12 +397,13 @@ static void l2_write_header(std::ostream & f, const server_prompt_cache_state & 
 
 // the whole record prefix: magic, the version this record is written as, then its identifying header
 static std::string l2_make_header(uint32_t version, const server_prompt_cache_state & state, const std::vector<char> & packed,
-        const std::vector<uint64_t> & ckpt_bytes, const std::vector<cache_group_id> * groups = nullptr) {
+        const std::vector<uint64_t> & ckpt_bytes, const std::vector<cache_group_id> * groups = nullptr,
+        const std::vector<cache_group_id> * ckpt_named = nullptr) {
     std::ostringstream hdr(std::ios::binary);
 
     hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC), sizeof(L2_SPILL_MAGIC));
     hdr.write(reinterpret_cast<const char *>(&version),         sizeof(version));
-    l2_write_header(hdr, state, packed, ckpt_bytes, groups);
+    l2_write_header(hdr, version, state, packed, ckpt_bytes, groups, ckpt_named);
 
     return hdr.str();
 }
@@ -420,10 +456,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_SECTIONS) {
+    if (version < 2 || version > L2_SPILL_VERSION_NAMED) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_SECTIONS);
+                path.c_str(), version, L2_SPILL_VERSION_NAMED);
         return false;
     }
 
@@ -489,8 +525,31 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
             return false;
         }
 
+        // v8: a named state is fetched from the checkpoint store by depth and hash, and the size above is what
+        // to expect from it; anything but 0 and 1 is a layout this reader does not know
+        cache_group_id named;
+        if (version >= L2_SPILL_VERSION_NAMED) {
+            uint8_t where = 0;
+            if (!r.get(where)) {
+                SRV_WRN(" - L2: malformed checkpoint state section in %s\n", path.c_str());
+                return false;
+            }
+            if (where == 1) {
+                named.key.n_window = 1;
+                if (!r.get(named.key.pos_lo) || !r.get(named.hash_hi) || !r.get(named.hash_lo)) {
+                    SRV_WRN(" - L2: malformed checkpoint state section in %s\n", path.c_str());
+                    return false;
+                }
+            } else if (where != 0) {
+                SRV_WRN(" - L2: %s names a checkpoint state location %u this reader does not know - ignoring the file\n",
+                        path.c_str(), where);
+                return false;
+            }
+        }
+
         out->checkpoints.push_back(std::move(c));
         out->ckpt_state_bytes.push_back(state_bytes);
+        out->ckpt_named.push_back(named);
     }
 
     // v2 files predate the flag and read as false
@@ -842,6 +901,7 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
     entry.groups.resize(n_keep);
     entry.checkpoints.clear();
     entry.ckpt_state_bytes.clear();
+    entry.ckpt_named.clear();
     entry.has_tail  = false;
     entry.sections.clear();
 
@@ -942,27 +1002,45 @@ size_t server_prompt_cache::disk_size() const {
     if (packs) {
         res += packs->stats().bytes_payload;
     }
+    if (packs_ckpt) {
+        res += packs_ckpt->stats().bytes_payload;
+    }
 
     return res;
 }
 
-// punch the groups no record names any more. returns the bytes the filesystem gave back, 0 when
+// punch the groups no record names any more, in both stores. returns the bytes the filesystem gave back, 0 when
 // there is no store, the store has not been seeded (every group looks free at startup, and punching on that
 // would delete a working server's conversations), or nothing was reclaimable
 size_t server_prompt_cache::reclaim_packs() {
-    if (!packs || !packs->seeded() || packs->bytes_reclaimable() == 0) {
-        return 0;
+    size_t bytes = 0;
+
+    if (packs && packs->seeded() && packs->bytes_reclaimable() > 0) {
+        std::string err;
+        const size_t got = packs->reclaim(err);
+
+        if (!err.empty()) {
+            SRV_WRN(" - L2: reclaiming row groups: %s\n", err.c_str());
+        }
+        if (got > 0) {
+            SRV_INF(" - L2: punched %.3f MiB of row groups no record names (%s)\n",
+                    got / (1024.0 * 1024.0), packs->summary().c_str());
+        }
+        bytes += got;
     }
 
-    std::string err;
-    const size_t bytes = packs->reclaim(err);
+    if (packs_ckpt && packs_ckpt->seeded() && packs_ckpt->bytes_reclaimable() > 0) {
+        std::string err;
+        const size_t got = packs_ckpt->reclaim(err);
 
-    if (!err.empty()) {
-        SRV_WRN(" - L2: reclaiming row groups: %s\n", err.c_str());
-    }
-    if (bytes > 0) {
-        SRV_INF(" - L2: punched %.3f MiB of row groups no record names (%s)\n",
-                bytes / (1024.0 * 1024.0), packs->summary().c_str());
+        if (!err.empty()) {
+            SRV_WRN(" - L2: reclaiming checkpoint states: %s\n", err.c_str());
+        }
+        if (got > 0) {
+            SRV_INF(" - L2: punched %.3f MiB of checkpoint states no record names (%s)\n",
+                    got / (1024.0 * 1024.0), packs_ckpt->summary().c_str());
+        }
+        bytes += got;
     }
 
     return bytes;
@@ -984,6 +1062,20 @@ void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, st
     state.groups = std::move(groups);
 }
 
+// the same hand-over for the checkpoint states a record names, in the checkpoint store
+void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & state, std::vector<cache_group_id> ids) {
+    if (packs_ckpt) {
+        for (const auto & g : state.ckpt_groups) {
+            packs_ckpt->unref(g);
+        }
+        for (const auto & g : ids) {
+            packs_ckpt->ref(g);
+        }
+    }
+
+    state.ckpt_groups = std::move(ids);
+}
+
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
     if (it->spilled()) {
         SRV_INF(" - L2: dropping the file of %d tokens with the entry: %s\n",
@@ -999,6 +1091,12 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             packs->unref(g);
         }
         it->groups.clear();
+    }
+    if (packs_ckpt && !it->ckpt_groups.empty()) {
+        for (const auto & g : it->ckpt_groups) {
+            packs_ckpt->unref(g);
+        }
+        it->ckpt_groups.clear();
     }
 
     return states.erase(it);
@@ -1142,21 +1240,20 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
     return sizes;
 }
 
-// the states themselves, concatenated in the order the header lists their checkpoints - which is what lets
-// unspill() slice the blob with only the sizes the header carried. copied, not aliased: the checkpoint objects
-// are shared with the slot and the entry can be erased while this write is in flight. Returns how many
-// checkpoint states went in
-static size_t l2_collect_ckpt_state(const server_prompt & prompt, const std::vector<uint64_t> & sizes,
-        std::vector<char> & blob) {
-    size_t total = 0;
-    for (const auto n : sizes) {
-        total += n;
-    }
+// the selected checkpoints' states, in the order the header lists their checkpoints. With a checkpoint store each
+// state is named by its depth and its hash, and only the ones the store does not hold yet are copied for the
+// writer to append: a state is written once however many records name it. Without one they go inline into the
+// record's ckpt section, which is what unspill() slices by the sizes the header carried. copied, not aliased: the
+// checkpoint objects are shared with the slot and the entry can be erased while this write is in flight.
+// Returns how many checkpoint states went in
+static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vector<uint64_t> & sizes,
+        cache_pack_store * store, server_prompt_cache::l2_write_job & job) {
+    job.ckpt.clear();
+    job.ckpt_named.assign(prompt.checkpoints.size(), cache_group_id());
+    job.new_ckpt_states.clear();
+    job.bytes_ckpt = 0;
 
-    blob.clear();
-    blob.reserve(total);
-
-    size_t i        = 0;
+    size_t i         = 0;
     size_t n_carried = 0;
     for (const auto & c : prompt.checkpoints) {
         if (i >= sizes.size()) {
@@ -1164,7 +1261,20 @@ static size_t l2_collect_ckpt_state(const server_prompt & prompt, const std::vec
         }
         if (sizes[i] != 0) {
             const auto & d = c->data_tgt;
-            blob.insert(blob.end(), (const char *) d.data(), (const char *) d.data() + d.size());
+
+            if (store != nullptr) {
+                cache_group_id & id = job.ckpt_named[i];
+                id.key.pos_lo   = (llama_pos) c->n_tokens;
+                id.key.n_window = 1;
+                cache_pack_store::hash128(d.data(), d.size(), id.hash_hi, id.hash_lo);
+
+                if (!store->exists(id)) {
+                    job.new_ckpt_states.emplace_back(id, std::vector<char>(d.data(), d.data() + d.size()));
+                    job.bytes_ckpt += d.size();
+                }
+            } else {
+                job.ckpt.insert(job.ckpt.end(), d.data(), d.data() + d.size());
+            }
             n_carried++;
         }
         i++;
@@ -1235,15 +1345,16 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max);
-    job->n_ckpt_states = l2_collect_ckpt_state(state.prompt, ckpt_bytes, job->ckpt);
+    const uint32_t version = l2_record_version(packs_ckpt != nullptr);
+    job->version        = version;
+    job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
+                                              version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
 
-    {
-        std::ostringstream hdr(std::ios::binary);
-        hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC),   sizeof(L2_SPILL_MAGIC));
-        hdr.write(reinterpret_cast<const char *>(&L2_SPILL_VERSION), sizeof(L2_SPILL_VERSION));
-        l2_write_header(hdr, state, packed, ckpt_bytes);
-        job->header = hdr.str();
-    }
+    // a reader takes a group list after the checkpoint metadata at every version from v5 on, so a whole-state
+    // record at v7 or v8 carries an empty one
+    static const std::vector<cache_group_id> no_groups;
+    job->header         = l2_make_header(version, state, packed, ckpt_bytes, &no_groups, &job->ckpt_named);
+
     job->main = state.data.main;
     job->drft = state.data.drft;
 
@@ -1258,7 +1369,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     state.writing       = true;
     state.write_release = release_ram;
-    const size_t staged = bytes + job->ckpt.size();
+    const size_t staged = bytes + job->ckpt.size() + job->bytes_ckpt;
     l2_enqueue(std::move(job));
     return staged;
 }
@@ -1316,14 +1427,19 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     auto job = std::make_shared<l2_write_job>();
     job->path    = disk_dir + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
+    job->version = l2_record_version(packs_ckpt != nullptr);
 
-    job->n_ckpt_states = l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+    job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
+                                              job->version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
 
     {
         server_prompt_cache_state hdr_state;
         hdr_state.prompt = prefix.clone();
 
-        job->header = l2_make_header(L2_SPILL_VERSION, hdr_state, packed, ckpt_bytes);
+        // a reader takes a group list after the checkpoint metadata at every version from v5 on, so a whole-state
+        // record at v7 or v8 carries an empty one
+        static const std::vector<cache_group_id> no_groups;
+        job->header = l2_make_header(job->version, hdr_state, packed, ckpt_bytes, &no_groups, &job->ckpt_named);
     }
 
     try {
@@ -1352,10 +1468,13 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     job->n_tokens = n_tokens;
     job->t_start  = ggml_time_us();
 
-    wt_staged_bytes += bytes_all;
+    // charged what was staged: a checkpoint state the store already holds copied nothing
+    const size_t bytes_staged = bytes + job->ckpt.size() + job->bytes_ckpt;
+
+    wt_staged_bytes += bytes_staged;
     l2_enqueue(std::move(job));
 
-    return bytes_all;
+    return bytes_staged;
 }
 
 // open the group store over the cache directory, for this model. Called once at startup when
@@ -1380,6 +1499,32 @@ bool server_prompt_cache::open_packs(std::string & err) {
     }
 
     SRV_INF(" - L2: %s\n", packs->summary().c_str());
+
+    return true;
+}
+
+// the checkpoint store over the same directory: its own file prefix keeps its packs and journals apart from the
+// row groups', and its window is one position, the checkpoint's depth. A store that cannot be opened is a
+// logged failure and records carry their checkpoint states inline, as they did before v8
+bool server_prompt_cache::open_ckpt_store(std::string & err) {
+    if (disk_dir.empty()) {
+        err = "checkpoint states need a cache directory (--slot-save-path)";
+        return false;
+    }
+
+    std::string dir = disk_dir;
+    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) {
+        dir.pop_back();
+    }
+
+    packs_ckpt = std::make_unique<cache_pack_store>(dir, model_key, 1, 1ull << 30, "pkc-");
+
+    if (!packs_ckpt->open(err)) {
+        packs_ckpt.reset();
+        return false;
+    }
+
+    SRV_INF(" - L2: checkpoint store: %s\n", packs_ckpt->summary().c_str());
 
     return true;
 }
@@ -1527,10 +1672,18 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     auto job = std::make_shared<l2_write_job>();
     job->through = true;
 
-    if (!chunk) {
-        job->path = disk_dir + l2_spill_name(model_key, n_snap, packed);
+    // the envelope: v8 when the checkpoint store is open, else a test hook's older layout
+    uint32_t version = l2_record_version(packs_ckpt != nullptr);
+    if (version < L2_SPILL_VERSION_SECTIONS) {
+        version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
+    }
 
-        job->n_ckpt_states = l2_collect_ckpt_state(prefix, ckpt_bytes, job->ckpt);
+    if (!chunk) {
+        job->path   = disk_dir + l2_spill_name(model_key, n_snap, packed);
+        job->version = version;
+
+        job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
+                                                  version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
     } else {
         job->groups_only = true;
         job->seq         = seq_id;
@@ -1609,14 +1762,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         // at v7 the tail is a section like any other, so the version says how the payload is laid out and the
         // manifest says what is in it. Below v7 the shape decided the version, because a v6 reader expects a tail
         // block and a v5 reader stops before one
-        uint32_t version = l2_record_version_want();
-
-        if (version < L2_SPILL_VERSION_SECTIONS) {
-            version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
-        }
-
-        job->version = version;
-        job->header  = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out);
+        job->header  = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out, &job->ckpt_named);
     }
 
     try {
@@ -1666,10 +1812,13 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     job->n_tokens = n_snap;
     job->t_start  = ggml_time_us();
 
-    wt_staged_bytes += bytes_all;
+    // charged what was staged: a checkpoint state the store already holds copied nothing
+    const size_t bytes_staged = bytes_part + bytes_drft + job->ckpt.size() + job->bytes_ckpt + bytes_span + bytes_tail;
+
+    wt_staged_bytes += bytes_staged;
     l2_enqueue(std::move(job));
 
-    return bytes_all;
+    return bytes_staged;
 }
 
 int server_prompt_cache::wt_chunk_windows(llama_context * ctx_tgt, llama_seq_id seq_id) const {
@@ -1804,6 +1953,28 @@ void server_prompt_cache::l2_worker() {
             job->new_groups.clear();
         }
 
+        // the checkpoint states go the same way, and for the same reason: a record must not name a state the
+        // store does not hold. One that cannot land fails the record like a row group does
+        if (packs_ckpt && !job->new_ckpt_states.empty()) {
+            for (const auto & cs : job->new_ckpt_states) {
+                bool   deduped = false;
+                std::string err;
+
+                if (!packs_ckpt->append_id(cs.first, cs.second.data(), cs.second.size(), deduped, err)) {
+                    job->status = -1;
+                    job->err    = err;
+                    break;
+                }
+
+                if (!deduped) {
+                    job->n_ckpt_new++;
+                    job->bytes_ckpt_written += cs.second.size();
+                }
+            }
+
+            job->new_ckpt_states.clear();
+        }
+
         if (job->groups_only && job->status == 0) {
             job->status = 1; // the groups above are the whole job: there is no record behind them
         }
@@ -1908,7 +2079,7 @@ void server_prompt_cache::poll_writes() {
         if (job->through) {
             // the checkpoint states were staged too, so they are given back too - and so were the row groups
             // of a grouped snapshot, whose payload sat in RAM until the writer thread ran
-            wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes + job->ckpt.size() + job->bytes_groups);
+            wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes + job->ckpt.size() + job->bytes_groups + job->bytes_ckpt);
         }
     }
     // writes whose entry went while they were running. their files go after the batch: the file is named by its
@@ -1991,6 +2162,24 @@ void server_prompt_cache::poll_writes() {
             SRV_INF(" - L2:   + %zu of %zu row groups new, %.3f MiB written (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
                     packs ? packs->summary().c_str() : "no store");
+        }
+
+        // a v8 record names its checkpoint states instead of carrying them: the ones the store had never seen
+        // were written once here, and every later record of the conversation names them for nothing
+        if (packs_ckpt && !job->ckpt_named.empty()) {
+            std::vector<cache_group_id> named;
+            for (const auto & id : job->ckpt_named) {
+                if (id.hash_hi != 0 || id.hash_lo != 0) {
+                    named.push_back(id);
+                }
+            }
+            if (!named.empty()) {
+                set_entry_ckpt_groups(state, std::move(named));
+
+                SRV_INF(" - L2:   + %zu checkpoint state(s) named, %zu new, %.3f MiB written (%s)\n",
+                        state.ckpt_groups.size(), job->n_ckpt_new, job->bytes_ckpt_written / (1024.0 * 1024.0),
+                        packs_ckpt->summary().c_str());
+            }
         }
         state.write_release = false;
 
@@ -2239,13 +2428,34 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
                 continue;
             }
 
-            if (off + n > blob.size()) {
-                SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, state.spill_path.c_str());
-                return false;
-            }
-
             const auto & m = state.spilled_checkpoints[i];
-            off += n;
+
+            // where the bytes are: a v8 record names the store entry and the inline blob holds only the states
+            // it does not name. A named state the store cannot produce is a resume point lost, not a conversation
+            // lost: the entry restores from its tip and says so
+            const bool    named = i < state.spilled_ckpt_named.size()
+                && (state.spilled_ckpt_named[i].hash_hi != 0 || state.spilled_ckpt_named[i].hash_lo != 0);
+            const char *  src   = nullptr;
+            std::vector<uint8_t> fetched;
+
+            if (named) {
+                std::string err;
+                if (!packs_ckpt || !packs_ckpt->read(state.spilled_ckpt_named[i], fetched, /*verify*/ true, err) ||
+                    fetched.size() != n) {
+                    SRV_WRN(" - L2: the checkpoint state at %d tokens of %s is not in the checkpoint store (%s): "
+                            "no resume point there\n", (int) m.n_tokens, state.spill_path.c_str(),
+                            packs_ckpt ? err.c_str() : "no store");
+                    continue;
+                }
+                src = reinterpret_cast<const char *>(fetched.data());
+            } else {
+                if (off + n > blob.size()) {
+                    SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, state.spill_path.c_str());
+                    return false;
+                }
+                src = blob.data() + off;
+                off += n;
+            }
 
             // a depth the entry already holds a checkpoint at keeps the one it has
             const bool have = std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
@@ -2262,7 +2472,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
             // fails to restore, and state read from a file the previous process wrote can legitimately fail
             ckpt->id_task       = -1;
             ckpt->data_tgt.resize(n);
-            std::memcpy(ckpt->data_tgt.data(), blob.data() + off - n, n);
+            std::memcpy(ckpt->data_tgt.data(), src, n);
 
             // ascending by depth: the reuse loop walks this list backwards from the newest
             auto at = state.prompt.checkpoints.begin();
@@ -2813,6 +3023,20 @@ void server_prompt_cache::index_disk() {
 
             state.spilled_checkpoints.push_back(std::move(c.idx->checkpoints[i]));
             state.spilled_ckpt_bytes.push_back(c.idx->ckpt_state_bytes[i]);
+            state.spilled_ckpt_named.push_back(i < c.idx->ckpt_named.size() ? c.idx->ckpt_named[i] : cache_group_id());
+        }
+
+        // a v8 record holds its named checkpoint states the same way it holds its rows
+        if (packs_ckpt) {
+            std::vector<cache_group_id> named;
+            for (const auto & id : state.spilled_ckpt_named) {
+                if (id.hash_hi != 0 || id.hash_lo != 0) {
+                    named.push_back(id);
+                }
+            }
+            if (!named.empty()) {
+                set_entry_ckpt_groups(state, std::move(named));
+            }
         }
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
