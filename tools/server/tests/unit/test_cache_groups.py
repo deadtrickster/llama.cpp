@@ -901,3 +901,93 @@ def test_a_v6_record_still_restores_after_the_format_changed(tmp_path):
     # covers the grouped form with rows to name, and stops there
     assert set(after.values()) <= {4, 5, 6, 7}, \
         f"a record came out in a version none of these builds write: {after}"
+
+
+def test_a_record_that_lost_its_manifest_still_gives_up_its_whole_windows(tmp_path):
+    """[cache-index] A record whose write did not finish is a shorter conversation, not a lost one.
+
+    The sections go down first and the manifest last, so a process that dies mid-write leaves a file whose
+    sections are all present and whose manifest is not. Everything needed to use it is in what landed: the header
+    names the row groups, the pack journal says which of them this store holds, and each section carries its own
+    length and checksum, so the reader can stop at the first one that does not verify and keep what came before.
+    What it gives up is the tail - the rows past the last whole window - and the entry's token count is cut to
+    the last boundary the record can honour.
+
+    Salvage is the grouped form's, and only a model without recurrent state can have it: those rows are the
+    conversation, and no prefix of them means the same thing. The dense model here writes n_ckpt = 0 with the
+    shipped defaults, which is the shape where a prefix is exactly what it looks like.
+
+    Fails before the salvage: the scan refused the record for having no manifest and the turn prefilled from
+    zero (measured cache_n = 0 against a record whose whole windows were sitting in the packs).
+    """
+    model = dense_model_file()
+    if model is None:
+        pytest.skip(f"{DENSE_REPO_DIR} is not in the test cache; run the suite once without LLAMA_TESTS_SKIP_LOAD_ALL")
+
+    cold_dir = str(tmp_path / "cold")
+    warm_dir = str(tmp_path / "warm")
+    os.makedirs(cold_dir)
+    os.makedirs(warm_dir)
+
+    server = make_server(cold_dir, str(tmp_path / "cold.log"), group_tokens=DENSE_WINDOW,
+                         model=model, alias=DENSE_ALIAS)
+    server.start()
+    try:
+        shared = complete(server, DENSE_PROMPT)["timings"]["prompt_n"]
+        cold = complete(server, DENSE_TURN)
+    finally:
+        server.stop()
+
+    last_window = (shared // DENSE_WINDOW) * DENSE_WINDOW
+    assert last_window < shared, \
+        f"the conversation is {shared} tokens and does not cross a {DENSE_WINDOW}-token window, so there is no " \
+        "tail for the salvage to give up and no boundary to cut at"
+
+    server = make_server(warm_dir, str(tmp_path / "warm1.log"), group_tokens=DENSE_WINDOW,
+                         model=model, alias=DENSE_ALIAS)
+    server.start()
+    try:
+        complete(server, DENSE_PROMPT)
+        complete(server, BOAT_SENTENCE, n_predict=2)      # takes the seat, so the tip record lands
+        settle_bytes(warm_dir, "l2p-")
+    finally:
+        server.stop()
+
+    recs = {path: record_sections(path) for path in glob.glob(os.path.join(warm_dir, "l2p-*"))}
+    tip = max(recs, key=lambda path: int(os.path.basename(path).split("-")[-2]))
+    rec = recs[tip]
+    tip_tokens = int(os.path.basename(tip).split("-")[-2])
+    assert rec["version"] == 7 and rec["blocks"].get("tail", 0) > 0, \
+        f"the tip record is not the shape the salvage reads: {rec}"
+
+    # everything from halfway through the tail section on is gone: the manifest and its trailer with it, which is
+    # what a write interrupted mid-section looks like on disk
+    cut = rec["payloads"]["tail"] + rec["blocks"]["tail"] // 2
+    with open(tip, "r+b") as f:
+        f.truncate(cut)
+    for path in recs:
+        if path != tip:
+            os.remove(path)                               # the whole-window prefixes would answer without the salvage
+
+    log2 = str(tmp_path / "warm2.log")
+    server = make_server(warm_dir, log2, group_tokens=DENSE_WINDOW, model=model, alias=DENSE_ALIAS)
+    server.start()
+    try:
+        warm = complete(server, DENSE_TURN)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:")
+    assert log_lines(text, "salvaged"), \
+        f"a record truncated to {cut} of its bytes was neither salvaged nor said so:\n" + \
+        "\n".join(evidence[-12:])
+    assert warm["content"] == cold["content"], \
+        f"the turn past the salvaged boundary answers something else than the same turn with an empty cache: " \
+        f"{warm['content']!r} != {cold['content']!r}\n" + "\n".join(evidence[-12:])
+
+    # the whole windows came back and the tail did not. one token of slack at the bottom is the convention, not
+    # the salvage: the last token of a reused prefix is always re-processed
+    assert last_window - 1 <= warm["timings"]["cache_n"] < tip_tokens, \
+        f"the salvaged entry reached {warm['timings']['cache_n']} tokens; the last whole window is " \
+        f"{last_window} and the record held {tip_tokens}: {warm['timings']}\n" + "\n".join(evidence[-12:])
