@@ -54,10 +54,95 @@ class ServerError(Exception):
         self.body = body
 
 
+# Every server of a run takes a port of its own from the session's block (LLAMA_SERVER_TEST_PORT_BASE..+9). The
+# harness used to give a whole run one port, so two servers overlapped within a test, a leftover from an earlier
+# test answered a later one, and a test could "pass" against a process it never started.
+_PORTS_TAKEN: set[int] = set()
+
+
+def _port_block() -> range:
+    base = int(os.environ.get("LLAMA_SERVER_TEST_PORT_BASE", "8080"))
+    return range(base, base + 10)
+
+
+def _port_is_free(port: int) -> bool:
+    # a bind, not a connect: what matters is that this process can bind the port, and a connect probe can answer
+    # "free" for a socket that is listening but not accepting (or that the sandbox maps differently)
+    import socket as _socket
+    sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def claim_port() -> int:
+    for port in _port_block():
+        if port in _PORTS_TAKEN or not _port_is_free(port):
+            continue
+        _PORTS_TAKEN.add(port)
+        return port
+    raise RuntimeError(f"no free port in {_port_block().start}..{_port_block().stop - 1} for a server")
+
+
+def release_port(port: int) -> None:
+    _PORTS_TAKEN.discard(port)
+
+
+def listening_pid(port: int) -> int | None:
+    """the pid that owns the listening socket on this port, from /proc: the harness must know that the server it
+    started is the one answering, not a leftover from an earlier test"""
+    inode = None
+    try:
+        with open("/proc/net/tcp") as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                if len(fields) < 10:
+                    continue
+                local, state, sock_inode = fields[1], fields[3], fields[9]
+                if state != "0A":                      # 0A = LISTEN
+                    continue
+                if int(local.split(":")[1], 16) == port:
+                    inode = sock_inode
+                    break
+    except OSError:
+        return None
+
+    if inode is None:
+        return None
+
+    want = f"socket:[{inode}]"
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        fd_dir = f"/proc/{entry}/fd"
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    if os.readlink(f"{fd_dir}/{fd}") == want:
+                        return int(entry)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+
+    return None
+
+
+class _PortTaken(Exception):
+    """the port this server was given is held by something else: take another one"""
+
+
 class ServerProcess:
     # default options
     debug: bool = False
     server_port: int = 8080
+    _port_claimed: bool = False
     server_host: str = "127.0.0.1"
     model_hf_repo: str | None = "ggml-org-dev/stories260K"
     model_hf_file: str | None = "stories260K.gguf"
@@ -182,7 +267,40 @@ class ServerProcess:
             self.server_port = int(os.environ["PORT"])
         self.external_server = "DEBUG_EXTERNAL" in os.environ
 
-    def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT) -> None:
+    def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT, port_attempts: int = 5) -> None:
+        if not self.external_server:
+            # a port that turns out to be taken is not this server's problem: take another one. A test never gets a
+            # server it did not start, and it never silently runs against somebody else's
+            for attempt in range(port_attempts):
+                if not self._port_claimed:
+                    self.server_port = claim_port()
+                    self._port_claimed = True
+                try:
+                    self._start_on_claimed_port(timeout_seconds)
+                    return
+                except _PortTaken:
+                    self._kill_child()
+                    release_port(self.server_port)
+                    self._port_claimed = False
+                    if attempt + 1 == port_attempts:
+                        raise
+            return
+        self._start_on_claimed_port(timeout_seconds)
+
+    def _kill_child(self) -> None:
+        if self.process is not None:
+            self.process.kill()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        self.process = None
+
+    def _start_on_claimed_port(self, timeout_seconds: int) -> None:
+        if self.external_server:
+            print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
+            return
+
         env = {
             **os.environ,
             "LLAMA_SERVER_DEBUG_FAKE_TIMING": "1",
@@ -193,9 +311,6 @@ class ServerProcess:
             env["LLAMA_CACHE"] = "tmp"
         if self.env:
             env.update(self.env)
-        if self.external_server:
-            print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
-            return
         if self.server_path is not None:
             server_path = self.server_path
         elif "LLAMA_SERVER_BIN_PATH" in os.environ:
@@ -425,7 +540,10 @@ class ServerProcess:
         # port (load_all() starts them back-to-back) had not let go yet, and a port inside the kernel's ephemeral
         # range was taken by somebody's outbound connection. Either way the server died with "couldn't bind" and
         # the test read as "Server process died with return code 1" - 298 verdicts in one run. Wait for it.
-        self._wait_port_free()
+        try:
+            self._wait_port_free()
+        except RuntimeError as err:
+            raise _PortTaken(str(err)) from err
 
         flags = 0
         if "nt" == os.name:
@@ -450,7 +568,8 @@ class ServerProcess:
 
         print(f"server pid={self.process.pid}, pytest pid={os.getpid()}")
 
-        # wait for server to start
+        # wait for server to start. Readiness alone is not enough: a 200 from whatever answers is exactly how a
+        # leftover server from an earlier test made a later test pass against a process it never started
         start_time = time.time()
         last_print_time = start_time
         while time.time() - start_time < timeout_seconds:
@@ -459,8 +578,13 @@ class ServerProcess:
                     "Authorization": f"Bearer {self.api_key}" if self.api_key else None
                 })
                 if response.status_code == 200:
+                    # and it is ours: the socket on this port must belong to the child this call started
+                    owner = listening_pid(self.server_port)
+                    if owner is not None and owner != self.process.pid:
+                        raise RuntimeError(f"port {self.server_port} is answered by pid {owner}, "
+                                           f"not by this server (pid {self.process.pid})")
                     self.ready = True
-                    return  # server is ready
+                    return  # server is ready, and it is the one we started
             except Exception as e:
                 pass
             # Check if process died
@@ -473,7 +597,7 @@ class ServerProcess:
             time.sleep(0.01)
         raise TimeoutError(f"Server did not start within {timeout_seconds} seconds")
 
-    def _wait_port_free(self, timeout_s: float = 30.0) -> None:
+    def _wait_port_free(self, timeout_s: float = 2.0) -> None:
         import socket
         try:
             with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
@@ -505,6 +629,10 @@ class ServerProcess:
             print(f"tests: waited for port {self.server_port} to be free")
 
     def stop(self) -> None:
+        if self._port_claimed:
+            release_port(self.server_port)
+            self._port_claimed = False
+
         if self.external_server:
             print("[external_server]: Not stopping external server")
             return
