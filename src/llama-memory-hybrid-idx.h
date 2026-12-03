@@ -83,6 +83,14 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    // [cache-span] same sections as state_write(): the base's row caches, then this class's indexer. the indexer
+    // span adopts the attention span's cell layout, exactly as the whole-state path does - two searches for the
+    // same rows agree only by luck
+    bool state_span_supported() const override;
+
+    void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const override;
+    void state_read_span (llama_io_read_i  & io, llama_seq_id seq_id) override;
+
     //
     // llama_memory_hybrid_idx specific API
     //
