@@ -1388,7 +1388,7 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
 size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, int n_tokens,
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-        std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows) {
+        std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev) {
     groups_out.clear();
 
     if (!groups_enabled(ctx_tgt) || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
@@ -1419,14 +1419,21 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
-    // a seat whose record named no windows (a slot save, a whole-state spill) has every window of the conversation
-    // left to re-hash, and that copy is the size of the conversation. It walks a chunk of windows per pass and hands
-    // each chunk's rows to the writer; the record lands at the tip
+    // the windows still to write split in two: the backlog, whole at the seat's last pass and still unwritten (a
+    // state that came back as a whole record has all of it there), and the ones this pass made whole. A cold
+    // prefill has no backlog, and capping its windows left the rest for the release to write in one call
+    const int n_have   = (int) groups.size();
+    const int n_prev   = n_whole_prev < 0 ? n_groups_all : n_whole_prev;
+    const int backlog  = std::max(0, std::min(n_prev, n_groups_all) - n_have);
+    const int fresh    = std::max(0, n_groups_all - std::max(n_prev, n_have));
+
+    // only the backlog is capped: a pass covers every window it made whole, plus a chunk of the backlog, and the
+    // walk continues at the next pass; the record lands at the tip
     bool chunk      = false;
     int    n_groups = n_groups_all;
 
-    if (!tail && chunk_windows > 0 && n_groups_all - (int) groups.size() > chunk_windows) {
-        n_groups = (int) groups.size() + chunk_windows;
+    if (!tail && chunk_windows > 0 && backlog > chunk_windows) {
+        n_groups = n_have + fresh + chunk_windows;
         chunk    = true;
     }
 

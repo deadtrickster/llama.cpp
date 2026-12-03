@@ -325,3 +325,72 @@ def test_a_restored_seat_walks_its_windows_a_chunk_at_a_time(tmp_path):
         (f"{max(staged):.3f} MiB was still charged to the write-through permit while the walk ran, where a chunk is "
          f"{CHUNK_WINDOWS * unit:.3f} MiB: the chunks took their bytes and did not give them back, so the permit "
          f"fills and write-through stops. staged: {staged}")
+
+
+# a record as it lands: its length, and how many of its windows the store had never seen
+RECORD = re.compile(r"L2: wrote through\s+(\d+) tokens")
+GROUPS_NEW = re.compile(r"\+ (\d+) of (\d+) row groups new")
+
+
+def landed_records(lines: list[str]) -> list[tuple[int, int, int]]:
+    """(tokens, windows new, windows named) for every record that landed, in order"""
+    res = []
+    for i, line in enumerate(lines):
+        m = RECORD.search(line)
+        if m and i + 1 < len(lines):
+            g = GROUPS_NEW.search(lines[i + 1])
+            if g:
+                res.append((int(m.group(1)), int(g.group(1)), int(g.group(2))))
+    return res
+
+
+def test_a_cold_prefill_keeps_the_cadence_under_a_small_chunk(tmp_path):
+    """A fresh conversation prefilled in several ubatches, the chunk pinned below the windows a pass makes whole.
+    The cap is for the backlog behind the list, never for the windows the pass itself made whole: the walk reaches
+    the tip with the prefill, and the release record carries no more than the tail window."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "cadence.log")
+    server = walk_server(cache_dir, log, group_tokens=GROUP_TOKENS, wt_tokens=WT_TOKENS, cache_ram=16)
+    server.n_ctx = 2048
+    server.n_batch = 128          # four windows a pass, twice the pinned chunk
+    server.n_ubatch = 128
+    chunk = CHUNK_WINDOWS // 2
+    server.env["LLAMA_SERVER_L2_WT_CHUNK_WINDOWS"] = str(chunk)
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={"prompt": SENTENCE * 17, "n_predict": 1,
+                                                              "cache_prompt": True})
+    assert res.status_code == 200, res.body
+    n_prompt = res.body["timings"]["prompt_n"] + res.body["timings"]["cache_n"]
+    n_whole = n_prompt // GROUP_TOKENS
+
+    # two unrelated requests: the first one's launch saves the finished conversation - the release record - and
+    # the second one's passes let it land
+    for prompt in (PROMPT_B, PROMPT_C):
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 8,
+                                                                "cache_prompt": True})
+        assert res.status_code == 200, res.body
+    text = read_log(log)
+    server.stop()
+
+    assert n_whole >= 6 * chunk, \
+        f"precondition: the prompt is {n_whole} window(s), too few for a pass to make more than the {chunk}-window chunk"
+
+    submitted = [int(n) for n, _ in SUBMITTED.findall(text)]
+    assert submitted, f"the seat wrote nothing through during the prefill: {log_lines(text, 'prompt_write')}"
+    assert max(submitted) >= n_whole * GROUP_TOKENS, \
+        (f"the walk stood at {max(submitted)} tokens when the prefill ended, {n_whole} windows whole and a chunk of "
+         f"{chunk}: the cap was applied to the windows the passes made whole, not to a backlog behind the list. "
+         f"submissions: {submitted}")
+
+    # the records as they landed: A's is the one that names every window of the prompt. The follow-up requests
+    # write their own, so the last record in the log is not necessarily A's
+    records = landed_records(text.splitlines())
+    assert records, f"no record landed during the run: {log_lines(text, 'L2: wrote through')}"
+    a_records = [r for r in records if r[2] >= n_whole]
+    assert a_records, f"no record names the {n_whole} windows of the prompt: {records}"
+    n_last, k_last, m_last = a_records[-1]
+    assert k_last <= 1, \
+        (f"the release record covered {k_last} of {m_last} windows as new: the prefill left the windows it made "
+         f"whole for the release to write in one call, where the tail is at most one window. records: {records}")
