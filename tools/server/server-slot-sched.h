@@ -4,6 +4,7 @@
 #include "server-task.h"
 #include "cache-pack.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -307,7 +308,12 @@ struct server_prompt_cache {
     size_t write_through_groups(const server_prompt & prompt, int n_tokens,
                                 const std::vector<cache_group_id> & groups_in,
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-                                std::vector<cache_group_id> & groups_out, bool tail = false);
+                                std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0);
+
+    // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
+    // that is far behind its list walks the distance in chunks instead of one copy of the conversation.
+    // LLAMA_SERVER_L2_WT_CHUNK_WINDOWS pins it, which is how a test asks for a walk without sizing a model to it
+    int wt_chunk_windows(llama_context * ctx_tgt, llama_seq_id seq_id) const;
 
     // true when the file of an entry already on disk holds exactly `prompt`'s state, so saving it is a
     // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is
@@ -364,6 +370,21 @@ struct server_prompt_cache {
     // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows
     // and for a load that installed nothing, and the seat's cursor means different things in the two cases
     bool loaded_state = false;
+
+    // sequences whose last chunked snapshot did not land: their seats roll the list back, because the ids it
+    // hashed name rows the store never got
+    std::vector<int> wt_chunk_failed_seqs;
+
+    bool take_wt_chunk_failure(int seq) {
+        auto it = std::find(wt_chunk_failed_seqs.begin(), wt_chunk_failed_seqs.end(), seq);
+
+        if (it == wt_chunk_failed_seqs.end()) {
+            return false;
+        }
+
+        wt_chunk_failed_seqs.erase(it);
+        return true;
+    }
 
     // delete spill files owned by processes that no longer exist
     void sweep_orphans() const;
