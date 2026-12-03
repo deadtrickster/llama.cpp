@@ -1831,6 +1831,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_WT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-group-tokens"}, "N",
+        string_format("[cache-pack] write write-through snapshots as content-addressed row groups of N tokens "
+            "each, in append-only packs, instead of one whole-state file per snapshot: a snapshot writes only "
+            "the groups past the seat's written point, so conversations that share a prefix share their bytes "
+            "on disk and the write amplification of the whole-state snapshot (phase 1 measured 4.1x) goes away. "
+            "0 = off, and off is the default (default: %d). Requires --slot-save-path and --cache-wt-tokens",
+            params.cache_group_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-group-tokens must be non-negative");
+            }
+            params.cache_group_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_GROUP_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-wt-permit-mib"}, "N",
         string_format("[cache-wt] host MiB the write-through writer may stage at once; past it a chunk is "
             "skipped, never waited on. 0 = RAM/128 clamped to 128..1024 MiB (default: %d). "
