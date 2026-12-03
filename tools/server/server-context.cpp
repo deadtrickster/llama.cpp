@@ -4397,7 +4397,15 @@ private:
         }
     }
 
-    server_slot * get_available_slot(const server_task & task) {
+    // what selecting a seat decided about the prompt cache, so that the work itself can wait until the
+    // caller has committed to launching on that seat - see launch_prompt_cache()
+    struct slot_cache_io {
+        bool  update_cache = false;   // the seat is about to lose context worth keeping
+        float f_keep_sel   = -1.0f;   // carried out only so the decision can be logged
+        float f_sim_sel    = -1.0f;
+    };
+
+    server_slot * get_available_slot(const server_task & task, slot_cache_io * io = nullptr) {
         server_slot     * ret   = nullptr;
         server_sequence * match = nullptr;
 
@@ -4547,77 +4555,90 @@ private:
             return nullptr;
         }
 
-        if (ret) {
-            // cache prompts only for completion tasks
-            const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
-
-            // THESE ARE TWO DIFFERENT QUESTIONS and they had one answer.
-            //
-            //   do_save: is this slot about to lose context worth keeping?
-            //   do_load: is there something in the cache better than what it holds?
-            //
-            // sharing a flag meant a high f_keep silently skipped the LOOKUP as
-            // well as the save, so a conversation could sit in the cache, be a
-            // perfect match for the incoming prompt, and never be consulted.
-            //
-            // consulting is unconditionally safe: load() seeds its comparison with
-            // the slot's OWN f_keep/f_sim and only replaces the prompt if some
-            // entry strictly beats it on both.
-            const bool do_save = cache_usable && update_cache;
-            const bool do_load = cache_usable;
-
-            // the save/load decision is otherwise invisible below INFO: every step of
-            // it logs at SRV_TRC (verbosity 4), and when update_cache is false
-            // NOTHING is emitted at all - the skip has to be inferred from the
-            // absence of a line. That made a regression costing 72% of all prefill
-            // indistinguishable from the cache simply not being there.
-            if (cache_usable) {
-                SLT_INF(*ret, "prompt cache: save = %d, load = %d, f_keep = %.3f, f_sim = %.3f, %zu entries / %.1f MiB (%.1f MiB mapped)\n",
-                        do_save, do_load, f_keep_sel, f_sim_sel,
-                        prompt_cache->states.size(),
-                        prompt_cache->size() / 1048576.0,
-                        prompt_cache->mapped() / 1048576.0);
-            }
-
-            if (do_save || do_load) {
-                SRV_TRC("%s", "updating prompt cache\n");
-
-                const int64_t t_start = ggml_time_us();
-
-                if (do_save) {
-                    ret->prompt_save(*prompt_cache);
-                }
-
-                // the cells are decided before any byte is read: a restore that cannot have them costs the
-                // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
-                // of being read and then refused by the KV cache
-                bool load_now = do_load && pool_room_for_restore(*ret, task.tokens);
-
-                const auto lora = get_task_lora(task);
-
-                if (load_now && !ret->prompt_load(*prompt_cache, task.tokens, lora)) {
-                    ret->prompt_clear();
-
-                    // with a unified KV cache, the restore can fail because idle sequences still hold the cells
-                    // it needs; the cache entry is kept on failure, so free those and retry once
-                    if (params_base.kv_unified && params_base.cache_idle_slots) {
-                        cache_idle_slots(ret->id);
-
-                        SLT_INF(*ret, "%s", "retrying prompt restore after clearing idle sequences\n");
-
-                        if (!ret->prompt_load(*prompt_cache, task.tokens, lora)) {
-                            ret->prompt_clear();
-                        }
-                    }
-                }
-
-                prompt_cache->update();
-
-                SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
-            }
+        if (ret && io) {
+            io->update_cache = update_cache;
+            io->f_keep_sel   = f_keep_sel;
+            io->f_sim_sel    = f_sim_sel;
         }
 
         return ret;
+    }
+
+    // The prompt cache is consulted here and not inside get_available_slot(), because the caller can still
+    // defer the task after the seat has been chosen: a parent task whose child completions cannot all be
+    // seated is deferred at the scheduling check below. Restoring before that installs the whole
+    // conversation into a seat the task then hands back, and every later pass that finds a seat for the
+    // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
+    // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
+    // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
+    void launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io) {
+        // cache prompts only for completion tasks
+        const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+
+        // THESE ARE TWO DIFFERENT QUESTIONS and they had one answer.
+        //
+        //   do_save: is this slot about to lose context worth keeping?
+        //   do_load: is there something in the cache better than what it holds?
+        //
+        // sharing a flag meant a high f_keep silently skipped the LOOKUP as
+        // well as the save, so a conversation could sit in the cache, be a
+        // perfect match for the incoming prompt, and never be consulted.
+        //
+        // consulting is unconditionally safe: load() seeds its comparison with
+        // the slot's OWN f_keep/f_sim and only replaces the prompt if some
+        // entry strictly beats it on both.
+        const bool do_save = cache_usable && io.update_cache;
+        const bool do_load = cache_usable;
+
+        // the save/load decision is otherwise invisible below INFO: every step of
+        // it logs at SRV_TRC (verbosity 4), and when update_cache is false
+        // NOTHING is emitted at all - the skip has to be inferred from the
+        // absence of a line. That made a regression costing 72% of all prefill
+        // indistinguishable from the cache simply not being there.
+        if (cache_usable) {
+            SLT_INF(slot, "prompt cache: save = %d, load = %d, f_keep = %.3f, f_sim = %.3f, %zu entries / %.1f MiB (%.1f MiB mapped)\n",
+                    do_save, do_load, io.f_keep_sel, io.f_sim_sel,
+                    prompt_cache->states.size(),
+                    prompt_cache->size() / 1048576.0,
+                    prompt_cache->mapped() / 1048576.0);
+        }
+
+        if (do_save || do_load) {
+            SRV_TRC("%s", "updating prompt cache\n");
+
+            const int64_t t_start = ggml_time_us();
+
+            if (do_save) {
+                slot.prompt_save(*prompt_cache);
+            }
+
+            // the cells are decided before any byte is read: a restore that cannot have them costs the
+            // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
+            // of being read and then refused by the KV cache
+            bool load_now = do_load && pool_room_for_restore(slot, task.tokens);
+
+            const auto lora = get_task_lora(task);
+
+            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                slot.prompt_clear();
+
+                // with a unified KV cache, the restore can fail because idle sequences still hold the cells
+                // it needs; the cache entry is kept on failure, so free those and retry once
+                if (params_base.kv_unified && params_base.cache_idle_slots) {
+                    cache_idle_slots(slot.id);
+
+                    SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
+
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        slot.prompt_clear();
+                    }
+                }
+            }
+
+            prompt_cache->update();
+
+            SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        }
     }
 
     // the pool has no room for even one token (n_batch == 1, ret == 1). fail ONE slot and let the others retry.
@@ -5850,8 +5871,11 @@ private:
 
                     const int id_task = task.id;
 
-                    // selects the seat, binds a sequence to it and consults the prompt cache
-                    server_slot * slot = get_available_slot(task);
+                    // selects the seat and binds a sequence to it. the prompt cache is NOT consulted here:
+                    // every check below can still defer this task, and a restore before them installs the
+                    // conversation into a seat that is then handed back - see launch_prompt_cache()
+                    slot_cache_io cache_io;
+                    server_slot * slot = get_available_slot(task, &cache_io);
 
                     //
                     // slot scheduling logic
@@ -5884,6 +5908,8 @@ private:
                     }
 
                     // the task is not deferred past this point
+
+                    launch_prompt_cache(*slot, task, cache_io);
 
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {

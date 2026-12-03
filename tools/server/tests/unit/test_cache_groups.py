@@ -5,6 +5,7 @@ import struct
 import time
 
 import pytest
+import requests
 from utils import *
 
 # Write-through by row groups: with --cache-group-tokens the rows go into append-only packs keyed by (model,
@@ -1142,6 +1143,120 @@ def test_the_first_window_does_not_depend_on_which_cell_held_position_0(tmp_path
 
     assert packs_b == packs_a, \
         f"the pack grew by {packs_b - packs_a} bytes for rows that were already in it"
+
+
+def test_a_deferred_request_does_not_install_the_conversation_it_will_not_run(tmp_path):
+    """The prompt cache is paid for by the task that launches, not by the search for a seat.
+
+    get_available_slot() used to consult the prompt cache inside itself, while its caller makes the
+    scheduling decisions after it returns. One of those decisions defers the task: a parent task - a
+    request with n > 1, whose children are made in the completion handler for n_cmpl > 1 - is deferred
+    when its child completions cannot all be seated. So a request that could not seat its children
+    restored the whole conversation into a seat it then handed back, and restored it again on every later
+    pass that found a seat for the parent. Production logged "restored 30720 tokens as 120 row groups ...
+    in 581 ms" and the same line again 479 ms later for one request, and the reason -
+    "not enough free slots for child tasks" - is debug level, so at INFO the two installs have no cause.
+
+    A seat cap of one makes it deterministic: the parent takes the only seat, its child cannot be seated,
+    the task is deferred, and no install line may appear. The other half is that the work is not skipped
+    for a task that does launch: the same request on a server with two seats must install the conversation
+    no more times than the same conversation costs for one completion. The ladder's own restores - an
+    unspill of the whole state and then the row groups - belong to the cache, not to the scheduling.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    # both restore paths say "restored <n> tokens" - install_groups adds "as <k> row groups", the spill
+    # path adds a size - and either one is the work this commit moved
+    INSTALLED = re.compile(r"restored\s+\d+ tokens")
+
+    def serve(log: str, *, n_slots: int, parallel_max: int | None = None) -> ServerProcess:
+        server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+        server.n_slots = n_slots
+        server.n_ctx = 2048
+        server.parallel_max = parallel_max
+        server.start()
+        return server
+
+    def ask_n2(server: ServerProcess, timeout: float | None):
+        return server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_A,
+            "n_predict": 4,
+            "n": 2,
+            "cache_prompt": True,
+        }, timeout=timeout)
+
+    # the conversation's windows and its record, from a server with room for both seats
+    server = serve(str(tmp_path / "publish.log"), n_slots=2)
+    try:
+        complete(server, PROMPT_A)
+        tick_writer(server)
+
+        text = log_until_groups_written(str(tmp_path / "publish.log"), cache_dir)
+        assert groups_new(text) > 0, \
+            "the publisher put no row groups in the pack, so a restore has nothing to install:\n" + \
+            "\n".join(log_lines(text, "L2:")[-12:])
+    finally:
+        server.stop()
+
+    # one seat, two completions wanted: the parent is seated, the child is not, the task is deferred
+    server = serve(str(tmp_path / "deferred.log"), n_slots=1, parallel_max=1)
+    body = None
+    try:
+        try:
+            res = ask_n2(server, timeout=6)
+            body = res.body if isinstance(res.body, dict) else None
+        except requests.exceptions.RequestException:
+            pass    # the request waits for a seat that never comes; the client giving up is the point
+
+        tick_writer(server)
+        text_def = read_log(str(tmp_path / "deferred.log"))
+    finally:
+        server.stop()
+
+    # the deferral has a witness the test can see: nothing came back. the reason line is debug level, and
+    # the servers here log at info, so it is not the proof - and a request that was served would have
+    # answered in milliseconds at this size.
+    assert not (body or {}).get("content"), \
+        "the n=2 request was served on one seat, so nothing was deferred and the test proves nothing:\n" + \
+        "\n".join(log_lines(text_def, "restored")[-6:])
+
+    installed = INSTALLED.findall(text_def)
+    assert not installed, \
+        f"a task that never launched installed the conversation {len(installed)} time(s): the prompt cache " \
+        "is consulted while searching for a seat, before the caller decides whether the task can run:\n" + \
+        "\n".join(log_lines(text_def, "restored")[-6:])
+
+    # the other half: a task that does launch still gets its state, and asks for it no more often than
+    # the same conversation costs for a single completion
+    server = serve(str(tmp_path / "launched.log"), n_slots=2)
+    try:
+        ask_n2(server, timeout=120)
+
+        tick_writer(server)
+        text_run = read_log(str(tmp_path / "launched.log"))
+    finally:
+        server.stop()
+
+    server = serve(str(tmp_path / "single.log"), n_slots=2)
+    try:
+        complete(server, PROMPT_A)
+
+        tick_writer(server)
+        text_one = read_log(str(tmp_path / "single.log"))
+    finally:
+        server.stop()
+
+    installed = INSTALLED.findall(text_run)
+    once    = INSTALLED.findall(text_one)
+
+    assert installed, \
+        "a launched n=2 request never installed the conversation it asked for:\n" + \
+        "\n".join(log_lines(text_run, "restored")[-6:])
+    assert len(installed) <= len(once), \
+        f"two completions installed the conversation {len(installed)} time(s), one completion " \
+        f"{len(once)}: the parent / child scheduling asks the cache for the state again:\n" + \
+        "\n".join(log_lines(text_run, "restored")[-6:])
 
 
 def test_a_reloaded_whole_state_leaves_no_cursor_the_groups_cannot_name(tmp_path):
