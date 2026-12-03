@@ -815,6 +815,61 @@ static bool l2_read_manifest(std::ifstream & f, const std::string & path, uint32
     return true;
 }
 
+// [cache-index] a v7 record with no manifest is a write that stopped before the one thing that could say it was
+// finished. What landed is still a conversation: its whole windows are in the pack store, and each section carries
+// a length and a checksum of its own, so a reader can take them without the manifest vouching. Keep the leading
+// groups the store holds, cut the entry to that boundary, and give up the tail and the checkpoint states - the
+// tail is past the cut by definition, and the checkpoint block sits behind bytes nothing has verified.
+//
+// A recurrent model is refused: its state is one value for the whole sequence, so a prefix of the rows is a
+// different conversation rather than a shorter one.
+static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & entry,
+        const cache_pack_store & packs, bool state_recurrent) {
+    if (state_recurrent || entry.groups.empty()) {
+        return false;
+    }
+
+    size_t depth  = 0;
+    size_t n_keep = 0;
+
+    for (const auto & g : entry.groups) {
+        // a window with no rows in it covers its positions with nothing for the store to hold
+        if (g.hash_hi != 0 || g.hash_lo != 0) {
+            if (!packs.exists(g)) {
+                break;
+            }
+        }
+
+        depth += (size_t) g.key.n_window;
+        n_keep++;
+    }
+
+    const size_t n_tokens = entry.tokens.size();
+
+    if (n_keep == 0 || depth > n_tokens) {
+        return false;
+    }
+
+    try {
+        entry.tokens.keep_first(depth);
+    } catch (const std::exception & e) {
+        SRV_WRN(" - L2: cannot salvage %s to %zu tokens: %s\n", path.c_str(), depth, e.what());
+        return false;
+    }
+
+    entry.groups.resize(n_keep);
+    entry.checkpoints.clear();
+    entry.ckpt_state_bytes.clear();
+    entry.has_tail  = false;
+    entry.sections.clear();
+
+    SRV_INF(" - L2: salvaged %s: its manifest did not land, so the record is read as the %zu tokens its %zu "
+            "whole row group%s hold, of %zu - no tail, no checkpoint states\n",
+            path.c_str(), depth, n_keep, n_keep == 1 ? "" : "s", n_tokens);
+
+    return true;
+}
+
 // one section at the current position, read in units so that a section of several GiB yields to the task queue
 // the way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may
 // be null, in which case the file's own length/checksum pair is all there is to go on - which still says whether
@@ -2015,12 +2070,15 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
 
     // [cache-index] v7: the manifest at the end of the file is what says the record was finished, and it is the
     // only thing that names the sections inside it. Behind a manifest that is not there the bytes are whatever a
-    // write managed to land, so this conversation is a miss and the caller prefills - the same verdict a torn
-    // file gets from every other reader here, and the one that keeps a half-written record from answering
+    // write managed to land, so an entry the scan did not salvage is a miss and the caller prefills - the same
+    // verdict a torn file gets from every other reader here
     std::vector<l2_section_ref> sections;
     const bool                  sectioned = version >= L2_SPILL_VERSION_SECTIONS;
+    // a salvaged entry has no manifest to ask where its sections are. Each one carries its own length and checksum,
+    // so the read walks them from the start of the payload and stops at the first that does not verify
+    const bool                  walked    = sectioned && state.salvaged;
 
-    if (sectioned) {
+    if (sectioned && !walked) {
         uint64_t record_bytes = 0;
 
         if (!l2_read_manifest(f, state.spill_path, version, sections, record_bytes)) {
@@ -2032,7 +2090,14 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     }
 
     if (!state.groups.empty()) {
-        if (!(hdr_entry.groups == state.groups) || hdr_entry.has_tail != state.spilled_tail) {
+        // a salvaged entry is a prefix of the record it was read from: the file still names the groups the cut
+        // gave up, and it keeps a tail section this entry no longer has tokens for
+        const bool groups_match = state.salvaged
+            ? state.groups.size() <= hdr_entry.groups.size() &&
+              std::equal(state.groups.begin(), state.groups.end(), hdr_entry.groups.begin())
+            : hdr_entry.groups == state.groups;
+
+        if (!groups_match || hdr_entry.has_tail != state.spilled_tail) {
             SRV_WRN(" - L2: %s no longer holds the %zu row groups this entry names - treating it as a miss\n",
                     state.spill_path.c_str(), state.groups.size());
             return false;
@@ -2082,7 +2147,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     const auto block = [&](uint32_t id, const char * name, auto & v) {
         const l2_section_ref * sec = nullptr;
 
-        if (sectioned) {
+        if (sectioned && !walked) {
             sec = l2_find_section(sections, id);
 
             if (sec == nullptr) {
@@ -2107,7 +2172,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     // writer always writes it, and skipping it makes the next block's length come from this one's prefix.
     size_t ckpt_restored = 0;
 
-    if (version >= 4) {
+    if (version >= 4 && !walked) {
         std::vector<char> blob;
         if (!block(L2_SECTION_CKPT, "checkpoint", blob)) {
             SRV_WRN(" - L2: truncated checkpoint states in %s\n", state.spill_path.c_str());
@@ -2508,6 +2573,7 @@ void server_prompt_cache::index_disk() {
         int64_t              mtime;
         int                  n_tokens   = 0; // parsed from the filename
         bool                 superseded = false;
+        bool                 salvaged   = false; // no manifest: the entry is the whole windows, not the record
         // shared: server_tokens is move-only, and the sort below wants the candidate copy-assignable
         std::shared_ptr<l2_spill_index_entry> idx = std::make_shared<l2_spill_index_entry>();
     };
@@ -2577,19 +2643,22 @@ void server_prompt_cache::index_disk() {
             continue;
         }
 
-        // [cache-index] a v7 record is only a record when its manifest is there: it is the last thing the writer
-        // puts down, so a file that stopped half-way has none - and behind it are the bytes it managed to land,
-        // which are not a conversation. Left on disk (a later write to the same path replaces it) and not indexed
+        // [cache-index] a v7 record is only a finished record when its manifest is there. Behind a missing one are
+        // the bytes a write managed to land, and the whole windows it names may still be in the pack store - which
+        // is a shorter conversation, not a lost one. What cannot be salvaged is left on disk: a later write to the
+        // same path replaces it
         if (version >= L2_SPILL_VERSION_SECTIONS) {
             uint64_t record_bytes = 0;
 
-            if (!l2_read_manifest(f, c.path, version, c.idx->sections, record_bytes)) {
+            if (l2_read_manifest(f, c.path, version, c.idx->sections, record_bytes)) {
+                c.idx->has_tail = l2_find_section(c.idx->sections, L2_SECTION_TAIL) != nullptr;
+            } else if (packs && l2_salvage_grouped(c.path, *c.idx, *packs, state_recurrent)) {
+                c.salvaged = true;
+            } else {
                 c.n_tokens = -1;
                 n_torn++;
                 continue;
             }
-
-            c.idx->has_tail = l2_find_section(c.idx->sections, L2_SECTION_TAIL) != nullptr;
         }
 
         f.close();
@@ -2696,6 +2765,7 @@ void server_prompt_cache::index_disk() {
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
         state.spilled_tail      = c.idx->has_tail;
+        state.salvaged          = c.salvaged;
         state.resident          = false; // on disk, not in RAM
 
         // keep the relative order of the files, and every restored entry older than this run's
