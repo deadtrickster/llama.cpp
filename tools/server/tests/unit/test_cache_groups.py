@@ -39,9 +39,13 @@ N_BATCH = 32
 RAM_MIB = 2
 
 # the prefix two conversations share, and the tails where they part company
-SHARED = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 8
-TAIL_A = "A grey owl watched from the barn roof as the last light went out of the sky. " * 2
-TAIL_B = "A red boat rocked at its mooring while the tide came in over the flat stones. " * 2
+FOX_SENTENCE = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
+OWL_SENTENCE = "A grey owl watched from the barn roof as the last light went out of the sky. "
+BOAT_SENTENCE = "A red boat rocked at its mooring while the tide came in over the flat stones. "
+
+SHARED = FOX_SENTENCE * 8
+TAIL_A = OWL_SENTENCE * 2
+TAIL_B = BOAT_SENTENCE * 2
 
 PROMPT_A = SHARED + TAIL_A
 PROMPT_B = SHARED + TAIL_B
@@ -69,15 +73,17 @@ def dir_bytes(cache_dir: str, prefix: str) -> int:
 
 def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
                 wt_tokens: int | None = WT_TOKENS, port: int | None = None,
-                reap_seconds: int | None = None, cache_disk: int = 256) -> ServerProcess:
-    if not os.path.exists(MODEL):
-        pytest.skip(f"test model not available: {MODEL}")
+                reap_seconds: int | None = None, cache_disk: int = 256,
+                model: str | None = None, alias: str = "qwen4exp") -> ServerProcess:
+    model = MODEL if model is None else model
+    if not os.path.exists(model):
+        pytest.skip(f"test model not available: {model}")
 
     sp = ServerProcess()
-    sp.model_file = MODEL
+    sp.model_file = model
     sp.model_hf_repo = None
     sp.model_hf_file = None
-    sp.model_alias = "qwen4exp"
+    sp.model_alias = alias
     sp.offline = True
     sp.n_gpu_layer = 0            # CPU only: this box serves a production model on its GPUs
     sp.n_threads = 2
@@ -574,3 +580,154 @@ def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
             f"in the packs, not copy them"
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# The read path on a model whose state is only rows: a dense transformer has no context checkpoints, so its
+# records carry no checkpoint states, and a restore that reads short answers differently instead of refusing.
+
+DENSE_REPO_DIR = "models--ggml-org-dev--test-model-stories260K"
+DENSE_ALIAS = "tinyllama-2"
+DENSE_WINDOW = 32
+
+# measured: 232 prompt tokens, a tip of 235 (three generated), so a record of 32-token windows names 7 of them
+# and carries 11 rows of tail
+DENSE_PROMPT = FOX_SENTENCE * 3 + OWL_SENTENCE * 2
+DENSE_TURN = DENSE_PROMPT + "Three white goats climbed the rocky path above the village as the bells rang. "
+
+
+def dense_model_file() -> str | None:
+    """the suite's cached copy of the dense preset, or None. With --offline an uncached --hf-repo is a server that
+    dies at load, which reads as a regression when it is the box"""
+    cache = os.environ.get("LLAMA_CACHE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "tmp")
+    hits = sorted(glob.glob(os.path.join(cache, DENSE_REPO_DIR, "snapshots", "*", "*.gguf")))
+    return hits[0] if hits else None
+
+
+def record_sections(path: str) -> dict:
+    """[cache-index] a record's own shape: its version, the checkpoint states its header names, and the length of
+    every payload block. Only the version says whether the tail block is there. The walk must end exactly at the
+    end of the file, which is what makes it the writer's layout rather than a plausible one."""
+    with open(path, "rb") as f:
+        magic, version = struct.unpack("<II", f.read(8))
+        assert magic == 0x4C325350, f"{path}: not an L2 record (magic {magic:#x}, expected 0x4C325350 'L2SP')"
+        assert version >= 4, f"{path}: version {version} predates the checkpoint block this walk needs"
+        (header_bytes,) = struct.unpack("<Q", f.read(8))
+        hdr = f.read(header_bytes)
+        body = f.read()
+
+    off = 8 + struct.unpack("<Q", hdr[:8])[0]          # the packed tokens
+    (n_ckpt,) = struct.unpack("<I", hdr[off:off + 4])
+    off += 4
+    states = []
+    for _ in range(n_ckpt):
+        off += 8 + 4 + 4 + 4                          # n_tokens, id_task, pos_min, pos_max
+        states.append(struct.unpack("<Q", hdr[off:off + 8])[0])
+        off += 8
+
+    names = ["main", "drft", "ckpt"] + (["tail"] if version >= 6 else [])
+    blocks, pos = {}, 0
+    for name in names:
+        (n,) = struct.unpack("<Q", body[pos:pos + 8])
+        pos += 8 + n
+        blocks[name] = n
+
+    assert pos == len(body), \
+        f"{path}: the block walk ended at {pos} of a {len(body)}-byte payload - the reader and the writer " \
+        f"disagree about the layout (version {version})"
+
+    return {"version": version, "states": states, "blocks": blocks}
+
+
+def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_path):
+    """[cache-index] A record with no checkpoint states still has a checkpoint block, and a v6 read back must hand
+    over the rows past the last whole window. A dense transformer writes that shape with the shipped defaults, and
+    answers a restored turn wrongly (here: HTTP 500) rather than refusing the reuse the way a hybrid does.
+
+    The record is written when the next conversation takes the seat - cache_idle_slots is what saves a tip. The
+    shutdown flush does the same, and the harness's 5-second stop() kills that one often enough to test on.
+    """
+    model = dense_model_file()
+    if model is None:
+        pytest.skip(f"{DENSE_REPO_DIR} is not in the test cache; run the suite once without LLAMA_TESTS_SKIP_LOAD_ALL")
+
+    cold_dir = str(tmp_path / "cold")
+    warm_dir = str(tmp_path / "warm")
+    os.makedirs(cold_dir)
+    os.makedirs(warm_dir)
+
+    # what the turn answers with nothing cached: a miss has to look like this, and so does a full restore. the
+    # first request also measures the conversation, which is what tells the last assertion how far a reuse that
+    # got its tail rows back has to reach
+    server = make_server(cold_dir, str(tmp_path / "cold.log"), group_tokens=DENSE_WINDOW,
+                         model=model, alias=DENSE_ALIAS)
+    server.start()
+    try:
+        shared = complete(server, DENSE_PROMPT)["timings"]["prompt_n"]
+        cold = complete(server, DENSE_TURN)
+    finally:
+        server.stop()
+
+    log1 = str(tmp_path / "warm1.log")
+    server = make_server(warm_dir, log1, group_tokens=DENSE_WINDOW, model=model, alias=DENSE_ALIAS)
+    server.start()
+    try:
+        complete(server, DENSE_PROMPT)
+        # the conversation that gets the tip record is saved when something else takes the seat, not when its own
+        # reply finishes. too short to write a record of its own, so the store holds one conversation's records
+        complete(server, BOAT_SENTENCE, n_predict=2)
+        settle_bytes(warm_dir, "l2p-")
+    finally:
+        server.stop()
+
+    recs = {path: record_sections(path) for path in sorted(glob.glob(os.path.join(warm_dir, "l2p-*")))}
+    assert recs, f"the conversation left no record in {warm_dir}"
+
+    # the conversation's own record is the longest one in the store: what else is there are its whole-window
+    # prefixes and the short conversation that took the seat afterwards. the name carries the token count
+    tip = max(recs, key=lambda path: int(os.path.basename(path).split("-")[-2]))
+    rec = recs[tip]
+
+    # the preconditions: the bug needs this shape, and a record with checkpoint states would test nothing
+    assert rec["version"] == 6, \
+        f"{os.path.basename(tip)} is a v{rec['version']} record, and only a v6 carries the rows past the window: " \
+        f"{rec['blocks']}"
+    assert rec["blocks"]["tail"] > 0, \
+        f"the record has no tail block to lose: {rec['blocks']}"
+    assert not any(rec["states"]), \
+        f"this record carries checkpoint states ({rec['states']}), which is the shape that hides the bug: {rec}"
+
+    # the whole-window records of the same conversation stay on disk until a reap takes them, and a load took the
+    # whole-window one rather than the longer record that has to be cut (measured: 224 of 235) - which answers
+    # right without reading a single tail row. the tip record alone is what a conversation looks like once its
+    # intermediates are gone, and the only shape where the tail is the difference between a reuse and a prefill
+    for path in recs:
+        if path != tip:
+            os.remove(path)
+
+    log2 = str(tmp_path / "warm2.log")
+    server = make_server(warm_dir, log2, group_tokens=DENSE_WINDOW, model=model, alias=DENSE_ALIAS)
+    server.start()
+    try:
+        warm = complete(server, DENSE_TURN)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "Invalid")
+    assert warm["content"] == cold["content"], \
+        f"the turn past a restored tip answers something else than the same turn with an empty cache: " \
+        f"{warm['content']!r} != {cold['content']!r}\n" + "\n".join(evidence[-12:])
+
+    # the tail itself, and the reason it is not enough to answer right: the whole windows below the divergence are
+    # a shorter entry that restores cleanly, so a reuse that stopped at the last boundary looks like a correct
+    # answer with one whole window of the conversation re-processed. past that boundary is the tail
+    last_window = (shared // DENSE_WINDOW) * DENSE_WINDOW
+    assert warm["timings"]["cache_n"] > last_window, \
+        f"the reuse reached {warm['timings']['cache_n']} tokens, no further than the last whole window " \
+        f"({last_window} of the {shared} shared tokens) - the record's rows past it did not come back: " \
+        f"{warm['timings']}\n" + "\n".join(evidence[-12:])
+
+    assert log_lines(text, "tail rows"), \
+        f"nothing says the record's tail block was installed: " + "\n".join(evidence[-12:])
