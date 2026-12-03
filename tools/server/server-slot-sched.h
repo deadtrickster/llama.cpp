@@ -242,11 +242,15 @@ struct server_prompt_cache {
     size_t pending_release_bytes()  const;                // RAM that in-flight spills will release
     size_t pending_release_tokens() const;
 
+    // how much resident RAM may sit in entries queued for the disk and still count as made room: a spill frees
+    // nothing until its file lands, so a writer that is behind must not be handed the whole tier to queue
+    size_t pending_release_cap() const { return limit_size / 2; }
+
     // whether the RAM tier holds enough of its limit that an idle sleep would reclaim something worth the
     // reload it costs: >= 3/4 of the limit, and only when a limit is set. draining a few-GiB cache against
     // an 80-GiB budget evicts the only resident conversation for nothing
     bool under_ram_pressure() const {
-        return limit_size > 0 && size() * 4 >= limit_size * 3;
+        return limit_size > 0 && size_mapped() * 4 >= limit_size * 3;
     }
 
     // sanitized model tag + fingerprint, e.g. "tinyllama_2-3fa1...". part of every spill file name, so two
@@ -414,6 +418,10 @@ struct server_prompt_cache {
     // slab capacity behind size(): the RSS the resident entries cost
     size_t mapped() const;
 
+    // the tier as RSS sees it: the slabs its entries map, resident or spilled, a checkpoint counted once however
+    // many entries share it. This is what limit_size bounds
+    size_t size_mapped() const;
+
     // tokens held by the entries that still count toward limit_size, which is what the token limit is about.
     // n_tokens() also counts the spilled ones, and those are the disk budget's business
     size_t n_tokens_resident() const;
@@ -426,7 +434,10 @@ struct server_prompt_cache {
     // so a caller can tell "already cached" (fine) from "refused for size" (a conversation about to be lost)
     bool contains(const server_prompt & prompt) const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // refuse_when_full: false when the caller cannot keep the conversation otherwise (a flush, a forced
+    // eviction), where an entry over the pending bound is better than one the tier never saw
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft,
+                                      bool refuse_when_full = true);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
