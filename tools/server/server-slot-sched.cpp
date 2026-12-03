@@ -370,8 +370,10 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
 }
 
 // read magic + version + header section from an open file, leaving the stream at the first byte
-// of the bulk. `out` may be null when the caller only needs to skip the header
-static bool l2_read_header(std::ifstream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out) {
+// of the bulk. `out` may be null when the caller only needs to skip the header; `version_out` is what a caller
+// that skips it still needs to know, because the layout of the bulk depends on it
+static bool l2_read_header(std::ifstream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out,
+        uint32_t * version_out = nullptr) {
     uint32_t magic = 0, version = 0;
     if (!f.read(reinterpret_cast<char *>(&magic),   sizeof(magic)) ||
         !f.read(reinterpret_cast<char *>(&version), sizeof(version)) ||
@@ -385,6 +387,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
                 path.c_str(), version, L2_SPILL_VERSION_TAIL);
         return false;
+    }
+
+    if (version_out != nullptr) {
+        *version_out = version;
     }
 
     uint64_t header_bytes = 0;
@@ -1687,8 +1693,9 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     // the same path, and installing groups behind a payload that turned out to be a whole state would put two
     // cells at every position
     l2_spill_index_entry hdr_entry;
+    uint32_t             version = 0;
 
-    if (!l2_read_header(f, state.spill_path, has_mtmd, state.groups.empty() ? nullptr : &hdr_entry)) {
+    if (!l2_read_header(f, state.spill_path, has_mtmd, state.groups.empty() ? nullptr : &hdr_entry, &version)) {
         return false;
     }
 
@@ -1743,15 +1750,12 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
-    // [cache-grid] the checkpoint states this file carries, if it carries any. they are what turns a restored
-    // conversation from "readable only at its tip" into one a regeneration can land on: the reuse loop walks
-    // the checkpoints newest-first and stops at the first whose positions reach below where the prompt
-    // diverges. an entry this process spilled has its live checkpoint objects already, so it has none to read
-    // and spilled_ckpt_bytes is empty for it; a v2 or v3 file has no section at all, and index_disk read 0 for
-    // every checkpoint, so nothing is read here either
+    // [cache-grid] the checkpoint states this file carries, if any: the reuse loop lands on one of them below the
+    // divergence. The block is read for every v4+ file even when this entry has no states to slice out of it - the
+    // writer always writes it, and skipping it makes the next block's length come from this one's prefix.
     size_t ckpt_restored = 0;
 
-    if (!state.spilled_ckpt_bytes.empty()) {
+    if (version >= 4) {
         std::vector<char> blob;
         if (!l2_read_vec_units(f, blob, unit_bytes, run)) {
             SRV_WRN(" - L2: truncated checkpoint states in %s\n", state.spill_path.c_str());
@@ -1912,11 +1916,11 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
 
     // [cache-pack] the rows past the last whole window, which no group names and this record carries. A span
     // like any other, and installed after the groups for the same reason: it covers the positions after theirs
-    if (!state.data.tail.empty()) {
-        const size_t size = state.data.tail.size();
+    const size_t bytes_tail = state.data.tail.size();
 
+    if (bytes_tail > 0) {
         if (llama_state_seq_set_data_span(ctx, reinterpret_cast<const uint8_t *>(state.data.tail.data()),
-                                          size, seq_id) != size) {
+                                          bytes_tail, seq_id) != bytes_tail) {
             rollback("the tail rows did not install");
             return false;
         }
@@ -1929,6 +1933,11 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state in %.0f ms\n",
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), t_ms);
+
+    if (bytes_tail > 0) {
+        SRV_INF(" - L2:   +%.3f MiB of tail rows past the last whole window, carried by the record itself\n",
+                bytes_tail / (1024.0 * 1024.0));
+    }
 
     if (n_skipped > 0) {
         SRV_INF(" - L2:   %zu of those windows held no rows of this conversation\n", n_skipped);
