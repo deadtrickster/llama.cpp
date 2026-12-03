@@ -205,6 +205,41 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    //
+    // [cache-span] a position window over the row-addressable part of the state
+    //
+    // state_write() above emits every cell of a sequence in ascending CELL index, and state_read() empties the
+    // destination sequence before placing anything. Both are right for a session file and wrong for a store that
+    // keeps pieces: the bytes of the same rows then depend on the pool's allocation history (a group written by
+    // one seat would not hash equal to the same group written by another, which is the whole point of storing it
+    // once), and a conversation assembled out of N pieces cannot be read back into a sequence that already holds
+    // N-1 of them.
+    //
+    // a span is the cells of seq_id whose absolute position is in [p0, p1), emitted in ascending POSITION order
+    // and read back without emptying the destination. a backend whose state is not row-addressed - a recurrent
+    // cache holds one row per sequence, not per token - refuses rather than emitting something else: a group that
+    // silently carries the wrong rows reads back as plausible KV and decodes as garbage with no error.
+    // llama_state_seq_span_supported() is the probe for a caller that wants to skip such a model instead.
+    //
+
+    virtual bool state_span_supported() const { return false; }
+
+    virtual void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+        GGML_UNUSED(io);
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(p0);
+        GGML_UNUSED(p1);
+
+        GGML_ABORT("%s: state spans are not supported by this memory backend", __func__);
+    }
+
+    virtual void state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+        GGML_UNUSED(io);
+        GGML_UNUSED(seq_id);
+
+        GGML_ABORT("%s: state spans are not supported by this memory backend", __func__);
+    }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

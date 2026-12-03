@@ -2996,6 +2996,94 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     }
 }
 
+// [cache-span] see llama_memory_i. the rows of seq_id whose absolute position is in [p0, p1), in the same
+// meta+data framing as state_write() so a reader needs nothing new to parse them, and the same SWA rule so a
+// window below a sliding window's reach selects what the cache actually holds - which can be nothing.
+//
+// two things differ from state_write() on purpose:
+//   - the rows come out in ascending ABSOLUTE POSITION order, not cell index order. the bytes of a set of rows
+//     then depend on the model layout and on the rows, and not on how the pool happened to place them, which is
+//     what lets two conversations that share a prefix share the stored groups (docs/cache-tier-plan.md, phase 4)
+//   - the ranges are rebuilt from that order and coalesce only runs that are also contiguous in the pool, so a
+//     scattered sequence becomes several ranges of the right rows instead of one range of the wrong ones
+//
+// a model with more than one row per position (M-RoPE, PLE) has no position order that is also independent of the
+// pool: those rows tie, and the tie breaks on cell index. such a group still round-trips correctly - the stream
+// carries its own order - it may simply fail to compare equal to an identical group written by another seat, and
+// the store keeps a second copy of it
+bool llama_kv_cache::state_span_supported() const {
+    return other == nullptr;
+}
+
+void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return;
+    }
+
+    GGML_ASSERT(seq_id >= 0);
+    GGML_ASSERT(p0 <= p1);
+
+    io.write(&n_stream, sizeof(n_stream));
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells[s];
+
+        // (position, cell) so the emit order can be the position order
+        std::vector<std::pair<llama_pos, uint32_t>> rows;
+
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+                continue;
+            }
+
+            const llama_pos pos = cells.pos_get(i);
+
+            if (pos < p0 || pos >= p1) {
+                continue;
+            }
+
+            // the rule state_write() applies, kept identical: a masked cell is not part of this sequence's state
+            if (llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(seq_id))) {
+                continue;
+            }
+
+            rows.emplace_back(pos, i);
+        }
+
+        // stable, so that a tie (a model with more than one row per position) keeps the cell order it came in
+        // with instead of an order introsort happens to produce - the group still round-trips, it just may not
+        // compare equal to the same group written by another seat
+        std::stable_sort(rows.begin(), rows.end(), [](const std::pair<llama_pos, uint32_t> & a, const std::pair<llama_pos, uint32_t> & b) {
+            return a.first < b.first;
+        });
+
+        const uint32_t cell_count = (uint32_t) rows.size();
+
+        io.write(&cell_count, sizeof(cell_count));
+
+        if (cell_count == 0) {
+            continue;
+        }
+
+        cell_ranges_t cr { s, {} };
+
+        for (size_t i = 0; i < rows.size();) {
+            size_t j = i + 1;
+
+            while (j < rows.size() && rows[j].second == rows[j - 1].second + 1) {
+                ++j;
+            }
+
+            cr.data.emplace_back(rows[i].second, rows[j - 1].second + 1);
+            i = j;
+        }
+
+        state_write_meta(io, cr, seq_id);
+        state_write_data(io, cr);
+    }
+}
+
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
@@ -3072,6 +3160,77 @@ const slot_info_vec_t *   sinfos_in) {
             (*sinfos_out)[s] = sinfo;
         }
     }
+}
+
+// [cache-span] the read half of state_write_span. the same walk as state_read_sinfo() with two differences, both
+// of them the point: the destination sequence is not emptied (a conversation is assembled group by group, and a
+// group that wiped its neighbours would leave the last one read as the whole conversation), and a failed group
+// takes down only the cells it allocated, not the rows the sequence came with.
+void llama_kv_cache::state_read_span_sinfo(
+        llama_io_read_i & io,
+           llama_seq_id   seq_id,
+       slot_info_vec_t *  sinfos_out,
+const slot_info_vec_t *   sinfos_in) {
+    // a span belongs to one sequence. a whole-cache span (-1) has no meaning: the window is a sequence's window
+    GGML_ASSERT(seq_id >= 0);
+
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return;
+    }
+
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream, slot_info{});
+    }
+
+    if (sinfos_in && sinfos_in->size() != n_stream) {
+        throw std::runtime_error("failed to restore kv span: mirrored slot layout has the wrong stream count");
+    }
+
+    uint32_t n_stream_cur;
+    io.read(&n_stream_cur, sizeof(n_stream_cur));
+    if (n_stream_cur != n_stream) {
+        throw std::runtime_error("n_stream mismatch");
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        uint32_t cell_count;
+        io.read(&cell_count, sizeof(cell_count));
+
+        if (cell_count == 0) {
+            // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
+            if (sinfos_in && !(*sinfos_in)[s].empty()) {
+                throw std::runtime_error("failed to restore kv span: mirrored cache holds cells this one does not");
+            }
+            continue;
+        }
+
+        const uint32_t strm = seq_to_stream[seq_id];
+
+        slot_info sinfo;
+
+        bool res = true;
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr, /*reset_seq*/ false);
+
+        try {
+            res = res && state_read_data(io, strm, cell_count, sinfo);
+        } catch (...) {
+            res = false;
+        }
+
+        if (!res) {
+            state_clear(seq_id, strm, sinfo, /*rm_seq*/ false);
+            throw std::runtime_error("failed to restore kv span");
+        }
+
+        if (sinfos_out) {
+            (*sinfos_out)[s] = sinfo;
+        }
+    }
+}
+
+void llama_kv_cache::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    state_read_span_sinfo(io, seq_id, nullptr, nullptr);
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
@@ -3208,7 +3367,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in, bool reset_seq) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -3219,7 +3378,12 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        seq_rm(dest_seq_id, -1, -1);
+        // a span restore adds rows to a sequence that already holds others, so it does not empty it first. the
+        // positions come from the stream and find_slot() below picks free cells for them, which is the same
+        // placement the reset path ends up with - just without the part where the conversation is erased
+        if (reset_seq) {
+            seq_rm(dest_seq_id, -1, -1);
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -3286,8 +3450,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo.s1 = strm;
             sinfo.strm[0] = strm;
 
-            // seq_rm above freed exactly the cells this sequence held
-            // anything else in the way is a cache that had already drifted, which this restore must not hide
+            // seq_rm above freed exactly the cells this sequence held, so the layout the caller hands us is free
+            // by construction. a span restore (reset_seq == false) did not run seq_rm, and the same check still
+            // holds: find_slot() in the cache we mirror picked free cells, and anything else in the way is a pair
+            // of caches that had already drifted, which this restore must not hide
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
@@ -3585,13 +3751,27 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 }
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
-void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
+void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo, bool rm_seq) {
     if (seq_id == -1) {
         clear(true);
         return;
     }
 
-    seq_rm(seq_id, -1, -1);
+    if (rm_seq) {
+        seq_rm(seq_id, -1, -1);
+    } else if (!sinfo.empty()) {
+        // a span restore added these cells to a sequence that already held others. removing the sequence here
+        // would take the conversation down with the group that failed, so drop only what this attempt allocated
+        auto & cells_attempted = v_cells[strm];
+
+        for (uint32_t i = 0; i < sinfo.size(); ++i) {
+            const uint32_t idx = sinfo.idxs[0][i];
+
+            if (cells_attempted.seq_has(idx, seq_id) && cells_attempted.seq_count(idx) == 1) {
+                cells_attempted.rm(idx);
+            }
+        }
+    }
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
     if (sinfo.empty() || sinfo.size() == 0) {

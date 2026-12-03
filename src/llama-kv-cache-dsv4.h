@@ -140,6 +140,11 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // [cache-span] deliberately not overridden: this cache keeps a compressed state of its own (magic, version,
+    // mode, and rows that are summaries rather than positions), so its bytes are not a set of rows a position
+    // window can name. the base probe returns false and llama_state_seq_span_supported says so to the caller - a
+    // store that asked this cache for a group would otherwise be hashing summaries and calling them KV
+
     //
     // llama_kv_cache_dsv4 specific API
     //

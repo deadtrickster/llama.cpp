@@ -4184,6 +4184,53 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
+// [cache-span] see llama_memory_i::state_write_span. one section per row cache of the model (attention, then the
+// indexer when it has one), each in the framing state_write() uses, and deliberately no io_magic and no seq_id in
+// the stream: a group of rows belongs to a model and a window, not to a seat, and either identity in the bytes
+// would make the same KV hash differently - which is the whole point of storing it once
+bool llama_context::state_seq_span_supported() const {
+    return memory != nullptr && memory->state_span_supported();
+}
+
+size_t llama_context::state_seq_get_size_span(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    llama_io_write_dummy io(0);
+
+    try {
+        memory->state_write_span(io, seq_id, p0, p1);
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting span state size: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_span(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_pos p0, llama_pos p1) {
+    llama_io_write_host io(dst, size);
+
+    try {
+        memory->state_write_span(io, seq_id, p0, p1);
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting span state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_set_data_span(llama_seq_id seq_id, const uint8_t * src, size_t size) {
+    llama_io_read_host io(src, size);
+
+    try {
+        memory->state_read_span(io, seq_id);
+
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error restoring span state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
@@ -5433,6 +5480,29 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+// [cache-span] see src/llama-ext.h
+bool llama_state_seq_span_supported(llama_context * ctx) {
+    return ctx->state_seq_span_supported();
+}
+
+size_t llama_state_seq_get_size_span(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_size_span(seq_id, p0, p1);
+}
+
+size_t llama_state_seq_get_data_span(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data_span(seq_id, dst, size, p0, p1);
+}
+
+size_t llama_state_seq_set_data_span(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
+    ctx->synchronize();
+
+    return ctx->state_seq_set_data_span(seq_id, src, size);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

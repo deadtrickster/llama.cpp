@@ -844,6 +844,201 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// [cache-span] the row store's round trip: read the KV rows of a position window, write them into a sequence
+// that already holds other rows, and generate from the result. this is what phase 4 of docs/cache-tier-plan.md
+// asks the library for - the server writes a conversation to disk in 256-token groups and reads them back, so a
+// window has to select exactly its own rows and reading one has to ADD to a sequence instead of replacing it.
+//
+// three properties, in the order the store needs them:
+//   1. a conversation restored from one span replays the baseline. the window is not a session file: no recurrent
+//      state travels in it (one row per sequence, no position to file it under), so a hybrid needs its
+//      PARTIAL_ONLY state alongside - which is exactly what a context checkpoint already carries
+//   2. the order the groups arrive in does not matter. a record reads its groups in whatever order the store
+//      finds them in, and a group that replaced its neighbours would leave the last one read as the conversation
+//   3. the bytes of a window do not depend on how the pool placed the rows. that is what lets two conversations
+//      sharing a prefix share the stored groups - read the same window out of a context whose cells hold it in
+//      the other order and the two buffers must be equal, byte for byte, or the content hash keys the same KV
+//      to two groups and the phase buys nothing
+struct case_kv_span : ctx_test {
+    const char * name() const override { return "kv_span"; }
+
+    const char * description() const override {
+        return "rows moved through a position window: whole, in reverse order, and byte-stable across cell order";
+    }
+
+    bool needs_baseline() const override { return true; }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_seq_max = 2;
+
+        auto ctx_src = mr.ctx(opts);
+        if (!ctx_src) {
+            return case_result::fail();
+        }
+
+        if (!llama_state_seq_span_supported(ctx_src.get())) {
+            return case_result::skip("the model has no row-addressable state to group");
+        }
+
+        // decode everything but the last token. that is the depth a record is written at: the rows it holds and
+        // the recurrent state it carries are both the state after these tokens and before the next one. the last
+        // token is replayed after each restore, the way load_state_replay_last() replays it for a session file -
+        // a replay is also what produces the logits buffer that generate_tokens_compare() reads, because a
+        // restore does not run a forward pass and cannot produce one
+        //
+        // not common_prompt_batch_decode: it takes the *last* n_new tokens of the list, and what is wanted here
+        // is the first n-1
+        llama_tokens prefix(mr.tokens.begin(), mr.tokens.end() - 1);
+
+        {
+            common_batch batch = common_batch_get_one(ctx_src.get(), prefix);
+
+            if (llama_process(ctx_src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                return case_result::fail("failed to decode the prompt");
+            }
+        }
+
+        const int n_past = (int) prefix.size();
+
+        if (n_past < 4) {
+            return case_result::skip("the prompt is too short to split into two windows");
+        }
+
+        const llama_pos p1 = n_past;
+        const llama_pos ph = p1 / 2;
+
+        // the recurrent half of the state, which a span never carries. an attention-only model has none, and
+        // PARTIAL_ONLY over its cache writes nothing at all
+        std::vector<uint8_t> recr;
+        {
+            const size_t n_recr = llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (n_recr > 0) {
+                recr.resize(n_recr);
+                if (llama_state_seq_get_data_ext(ctx_src.get(), recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != n_recr) {
+                    return case_result::fail("failed to read the partial (recurrent) state");
+                }
+            }
+        }
+
+        std::vector<uint8_t> span_all, span_lo, span_hi;
+        if (!span_get_range(ctx_src.get(), 0, 0, p1, span_all) ||
+            !span_get_range(ctx_src.get(), 0, 0,  ph, span_lo) ||
+            !span_get_range(ctx_src.get(), 0, ph, p1, span_hi)) {
+            return case_result::fail("failed to read the spans");
+        }
+
+        TLOG_INF("%s: n_past = %d; [%d,%d) = %zu B, [%d,%d) = %zu B, [%d,%d) = %zu B, partial = %zu B\n",
+                __func__, n_past, 0, p1, span_all.size(), 0, ph, span_lo.size(), ph, p1, span_hi.size(), recr.size());
+
+        // 1. one span, and the conversation comes back
+        {
+            auto ctx  = mr.ctx(opts);
+            auto smpl = mr.sampler();
+            if (!ctx) {
+                return case_result::fail();
+            }
+
+            if (!restore(ctx.get(), recr, span_all, nullptr)) {
+                return case_result::fail("failed to restore the whole span");
+            }
+
+            if (!common_replay_last_token(ctx.get(), mr.tokens.back(), p1)) {
+                return case_result::fail("failed to replay the last token over the restored rows");
+            }
+
+            int np = n_past + 1;
+            if (!generate_tokens_compare(ctx.get(), smpl.get(), np, mr.params.n_predict, 0, mr.baseline, NMSE_THRESHOLD)) {
+                return case_result::fail("a conversation restored from one span did not replay the baseline");
+            }
+        }
+
+        // 2. the same rows in the other order
+        {
+            auto ctx  = mr.ctx(opts);
+            auto smpl = mr.sampler();
+            if (!ctx) {
+                return case_result::fail();
+            }
+
+            if (!restore(ctx.get(), recr, span_hi, &span_lo)) {
+                return case_result::fail("failed to restore the spans in reverse order");
+            }
+
+            if (!common_replay_last_token(ctx.get(), mr.tokens.back(), p1)) {
+                return case_result::fail("failed to replay the last token over the restored rows");
+            }
+
+            int np = n_past + 1;
+            if (!generate_tokens_compare(ctx.get(), smpl.get(), np, mr.params.n_predict, 0, mr.baseline, NMSE_THRESHOLD)) {
+                return case_result::fail("a conversation restored from two spans in reverse order did not replay the baseline");
+            }
+        }
+
+        // 3. the bytes of a window are the conversation's, not the pool's
+        {
+            auto ctx = mr.ctx(opts);
+            if (!ctx) {
+                return case_result::fail();
+            }
+
+            if (!restore(ctx.get(), recr, span_hi, &span_lo)) {
+                return case_result::fail("failed to rebuild the conversation from two spans");
+            }
+
+            std::vector<uint8_t> again;
+            if (!span_get_range(ctx.get(), 0, 0, p1, again)) {
+                return case_result::fail("failed to re-read the whole span");
+            }
+
+            if (!blobs_equal(again, span_all)) {
+                return case_result::fail("the same window read from a context whose rows were placed in the other "
+                        "order differs byte for byte: a content-addressed store would keep two copies of one conversation");
+            }
+        }
+
+        return case_result::pass();
+    }
+
+private:
+    static bool span_get_range(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, std::vector<uint8_t> & out) {
+        const size_t n = llama_state_seq_get_size_span(ctx, seq_id, p0, p1);
+        if (n == 0) {
+            TLOG_ERR("%s: span [%d, %d) is empty\n", __func__, p0, p1);
+            return false;
+        }
+
+        out.resize(n);
+        if (llama_state_seq_get_data_span(ctx, out.data(), out.size(), seq_id, p0, p1) != out.size()) {
+            TLOG_ERR("%s: span [%d, %d) did not write the promised %zu bytes\n", __func__, p0, p1, out.size());
+            return false;
+        }
+
+        return true;
+    }
+
+    // the recurrent state first, then the rows: two different caches, and neither reads the other's bytes
+    static bool restore(llama_context * ctx, const std::vector<uint8_t> & recr,
+                        const std::vector<uint8_t> & a, const std::vector<uint8_t> * b) {
+        if (!recr.empty() && llama_state_seq_set_data_ext(ctx, recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != recr.size()) {
+            TLOG_ERR("%s: failed to restore the partial (recurrent) state\n", __func__);
+            return false;
+        }
+
+        if (llama_state_seq_set_data_span(ctx, a.data(), a.size(), 0) != a.size()) {
+            TLOG_ERR("%s: failed to restore the first span (%zu bytes)\n", __func__, a.size());
+            return false;
+        }
+
+        if (b != nullptr && llama_state_seq_set_data_span(ctx, b->data(), b->size(), 0) != b->size()) {
+            TLOG_ERR("%s: failed to restore the second span (%zu bytes)\n", __func__, b->size());
+            return false;
+        }
+
+        return true;
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -859,6 +1054,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_kv_span>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 
