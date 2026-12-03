@@ -135,13 +135,18 @@ static const uint32_t L2_SPILL_VERSION_SECTIONS = 7;
 // entry of the header gains a byte saying which, and the id of the state when it is named. A record of every
 // earlier version reads as before, and the payload is laid out as at v7
 static const uint32_t L2_SPILL_VERSION_NAMED = 8;
+// v9: the draft context's rows are row groups like the target's, named in a second list after the target's, and
+// the drft section holds only what a span cannot carry. The rows past the draft's last whole window ride in a
+// drft_tail section. A record without a draft context is laid out exactly as a v8 one
+static const uint32_t L2_SPILL_VERSION_DRAFT = 9;
 
 // which section a manifest entry names, in the order the writer lays them down
 enum l2_section_id : uint32_t {
     L2_SECTION_MAIN = 1, // the state a span does not carry: a hybrid's recurrent half, a dense model's framing
-    L2_SECTION_DRFT = 2, // the draft model's state
+    L2_SECTION_DRFT = 2, // the draft model's state a span does not carry
     L2_SECTION_CKPT = 3, // the carried checkpoint states, concatenated in header order
     L2_SECTION_TAIL = 4, // the rows past the last whole window, which only a conversation's tip record has
+    L2_SECTION_DRFT_TAIL = 5, // v9: the draft's rows past its last whole window, which only a tip record has
 };
 
 // one section as the manifest describes it. The offset is from the start of the file, so a reader goes straight
@@ -170,7 +175,7 @@ static uint32_t l2_record_version(bool named) {
         return pin;
     }
 
-    return named ? L2_SPILL_VERSION_NAMED : L2_SPILL_VERSION_SECTIONS;
+    return named ? L2_SPILL_VERSION_DRAFT : L2_SPILL_VERSION_SECTIONS;
 }
 
 // append-only writer for the fixed-size header section, built in memory so its length is known first
@@ -265,6 +270,14 @@ struct server_prompt_cache::l2_write_job {
     common_state_buf tail;
     bool             has_tail = false;
 
+    // v9: the draft context's rows as groups, window for window with `groups`, and the draft's own tail rows
+    // past its last whole window. The payloads go through `new_groups` with the target's
+    std::vector<cache_group_id> draft_groups;
+    common_state_buf            drft_tail;
+    size_t      bytes_drft_tail = 0;     // staged against the permit, given back with the job
+    size_t      n_draft_new = 0;
+    size_t      bytes_draft_written = 0;
+
     // the rows staged for the packs, and what the writer found it did not already hold. staged is charged to
     // the write-through permit and given back with the job; written is what reached the disk, which is what
     // the log line quotes - a shared prefix dedups to nothing, and that is the number worth seeing
@@ -293,12 +306,19 @@ struct l2_spill_index_entry {
     // knows which positions the tail holds without being told - but only once it knows the block is there
     bool has_tail = false;
 
+    // v9: the record carries the draft's rows past its last whole window in a section of their own
+    bool draft_tail = false;
+
     // v7: the record's sections as its manifest names them. Empty for a record that predates the
     // manifest, and a record whose manifest cannot be read is not indexed at all
     std::vector<l2_section_ref> sections;
 
     // v8: per checkpoint, the store entry holding its state; a zero hash says the state is inline or absent
     std::vector<cache_group_id> ckpt_named;
+
+    // v9: the draft context's rows per window, in the same window order as `groups`; a zero hash is a window the
+    // draft held no rows in
+    std::vector<cache_group_id> draft_groups;
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -333,7 +353,8 @@ static std::string l2_spill_name(const std::string & model_key, int n_tokens, co
 
 static void l2_write_header(std::ostream & f, uint32_t version, const server_prompt_cache_state & state,
         const std::vector<char> & packed, const std::vector<uint64_t> & ckpt_bytes,
-        const std::vector<cache_group_id> * groups = nullptr, const std::vector<cache_group_id> * ckpt_named = nullptr) {
+        const std::vector<cache_group_id> * groups = nullptr, const std::vector<cache_group_id> * ckpt_named = nullptr,
+        const std::vector<cache_group_id> * draft_groups = nullptr) {
     l2_header_writer w;
 
     w.put_bytes(packed.data(), packed.size());
@@ -390,6 +411,21 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
         }
     }
 
+    // v9: the draft context's rows, window for window with the list above. The count is always there, so an
+    // empty list is a record without a draft context and not a truncated one
+    if (version >= L2_SPILL_VERSION_DRAFT) {
+        w.put((uint32_t) (draft_groups != nullptr ? draft_groups->size() : 0));
+
+        if (draft_groups != nullptr) {
+            for (const auto & g : *draft_groups) {
+                w.put(g.key.pos_lo);
+                w.put(g.key.n_window);
+                w.put(g.hash_hi);
+                w.put(g.hash_lo);
+            }
+        }
+    }
+
     const uint64_t header_bytes = w.buf.size();
     f.write(reinterpret_cast<const char *>(&header_bytes), sizeof(header_bytes));
     f.write(w.buf.data(), w.buf.size());
@@ -398,12 +434,12 @@ static void l2_write_header(std::ostream & f, uint32_t version, const server_pro
 // the whole record prefix: magic, the version this record is written as, then its identifying header
 static std::string l2_make_header(uint32_t version, const server_prompt_cache_state & state, const std::vector<char> & packed,
         const std::vector<uint64_t> & ckpt_bytes, const std::vector<cache_group_id> * groups = nullptr,
-        const std::vector<cache_group_id> * ckpt_named = nullptr) {
+        const std::vector<cache_group_id> * ckpt_named = nullptr, const std::vector<cache_group_id> * draft_groups = nullptr) {
     std::ostringstream hdr(std::ios::binary);
 
     hdr.write(reinterpret_cast<const char *>(&L2_SPILL_MAGIC), sizeof(L2_SPILL_MAGIC));
     hdr.write(reinterpret_cast<const char *>(&version),         sizeof(version));
-    l2_write_header(hdr, version, state, packed, ckpt_bytes, groups, ckpt_named);
+    l2_write_header(hdr, version, state, packed, ckpt_bytes, groups, ckpt_named, draft_groups);
 
     return hdr.str();
 }
@@ -456,10 +492,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_NAMED) {
+    if (version < 2 || version > L2_SPILL_VERSION_DRAFT) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_NAMED);
+                path.c_str(), version, L2_SPILL_VERSION_DRAFT);
         return false;
     }
 
@@ -588,6 +624,29 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         // section - the version says how the payload is laid out, not what is in it - so the caller that reads the
         // manifest sets this
         out->has_tail = version == L2_SPILL_VERSION_TAIL;
+    }
+
+    // v9: the draft's rows, window for window with the target's. A v9 record always carries the count, so an
+    // empty list is a record without a draft context and not a truncated one
+    if (version >= L2_SPILL_VERSION_DRAFT) {
+        uint32_t n_draft = 0;
+        if (!r.get(n_draft)) {
+            SRV_WRN(" - L2: malformed draft group section in %s\n", path.c_str());
+            return false;
+        }
+
+        out->draft_groups.reserve(n_draft);
+
+        for (uint32_t i = 0; i < n_draft; ++i) {
+            cache_group_id g;
+
+            if (!r.get(g.key.pos_lo) || !r.get(g.key.n_window) || !r.get(g.hash_hi) || !r.get(g.hash_lo)) {
+                SRV_WRN(" - L2: malformed draft group entry in %s\n", path.c_str());
+                return false;
+            }
+
+            out->draft_groups.push_back(g);
+        }
     }
 
     return true;
@@ -899,6 +958,9 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
     }
 
     entry.groups.resize(n_keep);
+    if (entry.draft_groups.size() > n_keep) {
+        entry.draft_groups.resize(n_keep);
+    }
     entry.checkpoints.clear();
     entry.ckpt_state_bytes.clear();
     entry.ckpt_named.clear();
@@ -1049,7 +1111,8 @@ size_t server_prompt_cache::reclaim_packs() {
 // make the entry's group list the one its record names, and the store's refcounts follow: the
 // groups the entry named before it are free to punch once no other record holds them, the ones it names now are
 // not. A record is what holds a group alive, so this is the only place the two change hands
-void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups) {
+void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
+        std::vector<cache_group_id> draft_groups) {
     if (packs) {
         for (const auto & g : state.groups) {
             packs->unref(g);
@@ -1057,9 +1120,17 @@ void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, st
         for (const auto & g : groups) {
             packs->ref(g);
         }
+        // the draft's rows sit in the same store, so they hold their groups alive the same way
+        for (const auto & g : state.draft_groups) {
+            packs->unref(g);
+        }
+        for (const auto & g : draft_groups) {
+            packs->ref(g);
+        }
     }
 
-    state.groups = std::move(groups);
+    state.groups       = std::move(groups);
+    state.draft_groups = std::move(draft_groups);
 }
 
 // the same hand-over for the checkpoint states a record names, in the checkpoint store
@@ -1091,6 +1162,12 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             packs->unref(g);
         }
         it->groups.clear();
+    }
+    if (packs && !it->draft_groups.empty()) {
+        for (const auto & g : it->draft_groups) {
+            packs->unref(g);
+        }
+        it->draft_groups.clear();
     }
     if (packs_ckpt && !it->ckpt_groups.empty()) {
         for (const auto & g : it->ckpt_groups) {
@@ -1541,8 +1618,15 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
 size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, int n_tokens,
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-        std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev) {
+        std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev,
+        const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr) {
     groups_out.clear();
+
+    // the draft list comes back only to a caller that keeps one; a caller without a draft context, or one
+    // walking a list it does not own, still gets a record whose lists agree window for window
+    std::vector<cache_group_id> draft_local;
+    std::vector<cache_group_id> & draft_out = draft_out_ptr != nullptr ? *draft_out_ptr : draft_local;
+    draft_out.clear();
 
     if (!groups_enabled(ctx_tgt) || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
         return 0;
@@ -1608,10 +1692,19 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
+    // the envelope: v9 when the checkpoint store is open, else a test hook's older layout. Decided before the
+    // sizes, because the draft's rows are groups only in a record that can name them
+    uint32_t version = l2_record_version(packs_ckpt != nullptr);
+
     // the state a span does not carry: the recurrent half of a hybrid's sequence state, and 8 bytes of framing
-    // for a pure attention model. the rows themselves are the groups
+    // for a pure attention model. the rows themselves are the groups. The draft context's rows are groups too when
+    // its serializer can produce a window; otherwise its whole state rides in the record, as before v9
     const size_t bytes_part =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    const size_t bytes_drft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    const bool    draft_rows = ctx_dft != nullptr && version >= L2_SPILL_VERSION_DRAFT
+        && llama_state_seq_span_supported(ctx_dft) && !llama_state_seq_partial_has_rows(ctx_dft);
+    const size_t bytes_drft = ctx_dft
+        ? llama_state_seq_get_size_ext(ctx_dft, seq_id, draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE)
+        : 0;
 
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max);
 
@@ -1622,6 +1715,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     for (int g = (int) groups.size(); g < n_groups; ++g) {
         const llama_pos p0 = (llama_pos) g * group_tokens;
         bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
+
+        if (draft_rows) {
+            bytes_span += llama_state_seq_get_size_span(ctx_dft, seq_id, p0, p0 + group_tokens);
+        }
     }
 
     // price the boundary, once, from the bytes this snapshot is about to write. The rows of these windows are
@@ -1658,10 +1755,22 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         ? llama_state_seq_get_size_span(ctx_tgt, seq_id, p_tail0, (llama_pos) n_tokens)
         : 0;
 
+    // the draft's own rows past its last whole window: the draft has to reach as far as the target or every
+    // speculative batch fails its position check, so a tip record carries them in a section of their own
+    const size_t bytes_drft_tail = (draft_rows && tail && n_tokens > n_groups_all * group_tokens)
+        ? llama_state_seq_get_size_span(ctx_dft, seq_id, p_tail0, (llama_pos) n_tokens)
+        : 0;
+
+    // a pinned layout below v7 has its shape decide its version, because a v6 reader expects a tail block and a
+    // v5 reader stops before one
+    if (version < L2_SPILL_VERSION_SECTIONS) {
+        version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
+    }
+
     // a chunk stages nothing but its rows: no record, no checkpoint states, no tail
     const size_t bytes_all = chunk
         ? bytes_span
-        : bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail;
+        : bytes_part + bytes_drft + l2_sum(ckpt_bytes) + bytes_span + bytes_tail + bytes_drft_tail;
 
     if (wt_staged_bytes > 0 && wt_permit_bytes > 0 && wt_staged_bytes + bytes_all > wt_permit_bytes) {
         SRV_INF(" - L2: grouped write-through skipped for %d tokens (%.3f MiB), permit full (%.3f / %.3f MiB staged)\n",
@@ -1671,12 +1780,6 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     auto job = std::make_shared<l2_write_job>();
     job->through = true;
-
-    // the envelope: v8 when the checkpoint store is open, else a test hook's older layout
-    uint32_t version = l2_record_version(packs_ckpt != nullptr);
-    if (version < L2_SPILL_VERSION_SECTIONS) {
-        version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
-    }
 
     if (!chunk) {
         job->path   = disk_dir + l2_spill_name(model_key, n_snap, packed);
@@ -1690,24 +1793,23 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     groups_out = groups;
+    draft_out  = draft_in;
 
-    for (int g = (int) groups_out.size(); g < n_groups; ++g) {
-        const llama_pos p0 = (llama_pos) g * group_tokens;
-        const llama_pos p1 = p0 + group_tokens;
+    // one window's worth of rows out of one context, named by the window and the bytes: the id is pushed to
+    // `list`, and the payload staged unless the store already holds it. 0 = the window held no rows
+    const auto stage_window = [&](llama_context * ctx, llama_pos p0, std::vector<cache_group_id> & list) -> size_t {
+        cache_group_id id;
+        id.key.pos_lo   = p0;
+        id.key.n_window = group_tokens;
 
-        const size_t sz = llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p1);
+        const size_t sz = llama_state_seq_get_size_span(ctx, seq_id, p0, p0 + group_tokens);
 
         if (sz == 0) {
             // a window holding no rows of this sequence, which a windowed cache does routinely. it is named by
             // an id with no hash so the cursor still advances and the record says "nothing here" rather than
             // "not covered yet" - the difference is what tells a restore to skip it instead of retry it
-            cache_group_id empty;
-
-            empty.key.pos_lo   = p0;
-            empty.key.n_window = group_tokens;
-
-            groups_out.push_back(empty);
-            continue;
+            list.push_back(id);
+            return 0;
         }
 
         std::vector<char> buf;
@@ -1716,35 +1818,51 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             buf.resize(sz);
         } catch (const std::bad_alloc & err) {
             SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", sz / (1024.0 * 1024.0), err.what());
-            groups_out.clear();
-            return 0;
+            return (size_t) -1;
         }
 
-        const size_t got = llama_state_seq_get_data_span(ctx_tgt, reinterpret_cast<uint8_t *>(buf.data()), sz, seq_id, p0, p1);
-
-        if (got != sz) {
+        if (llama_state_seq_get_data_span(ctx, reinterpret_cast<uint8_t *>(buf.data()), sz, seq_id, p0, p0 + group_tokens) != sz) {
             // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
             // which is what the caller was told to expect from any 0 return
-            SRV_WRN(" - L2: row group [%d, %d) read %zu of %zu bytes, skipping the snapshot\n", p0, p1, got, sz);
-            groups_out.clear();
-            return 0;
+            SRV_WRN(" - L2: row group [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
+                    p0, p0 + group_tokens, seq_id);
+            return (size_t) -1;
         }
-
-        cache_group_id id;
-
-        id.key.pos_lo   = p0;
-        id.key.n_window = group_tokens;
 
         cache_pack_store::hash128(buf.data(), buf.size(), id.hash_hi, id.hash_lo);
 
-        groups_out.push_back(id);
-        job->new_groups.emplace_back(id, std::move(buf));
+        list.push_back(id);
+
+        if (!packs->exists(id)) {
+            job->new_groups.emplace_back(id, std::move(buf));
+        }
+
+        return sz;
+    };
+
+    for (int g = (int) groups_out.size(); g < n_groups; ++g) {
+        const llama_pos p0 = (llama_pos) g * group_tokens;
+
+        if (stage_window(ctx_tgt, p0, groups_out) == (size_t) -1) {
+            groups_out.clear();
+            return 0;
+        }
+
+        // the draft's rows for the same window, so a record's two lists stay window for window. A draft
+        // serializer that cannot produce a window leaves the list empty and the record carries the whole
+        // draft state instead
+        if (draft_rows && stage_window(ctx_dft, p0, draft_out) == (size_t) -1) {
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
     }
 
     if (chunk) {
         // a chunk is rows and nothing else: no file, no header, no entry - the record naming them lands at the tip.
         // the permit was charged bytes_span, and bytes_groups is what gives it back
         job->groups       = groups_out;
+        job->draft_groups = draft_rows ? draft_out : std::vector<cache_group_id>();
         job->bytes        = 0;
         job->bytes_groups = bytes_span;
         job->t_start      = ggml_time_us();
@@ -1755,6 +1873,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return bytes_all;
     }
 
+    job->draft_groups = draft_rows ? draft_out : std::vector<cache_group_id>();
+
     {
         server_prompt_cache_state hdr_state;
         hdr_state.prompt = prefix.clone();
@@ -1762,12 +1882,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         // at v7 the tail is a section like any other, so the version says how the payload is laid out and the
         // manifest says what is in it. Below v7 the shape decided the version, because a v6 reader expects a tail
         // block and a v5 reader stops before one
-        job->header  = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out, &job->ckpt_named);
+        job->header  = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out, &job->ckpt_named,
+                                      draft_rows ? &job->draft_groups : nullptr);
     }
 
     try {
         job->main.resize(bytes_part);
         job->drft.resize(bytes_drft);
+        job->drft_tail.resize(bytes_drft_tail);
     } catch (const std::bad_alloc & err) {
         SRV_WRN(" - L2: cannot stage %.3f MiB for grouped write-through (%s), skipping\n", bytes_all / (1024.0 * 1024.0), err.what());
         groups_out.clear();
@@ -1776,7 +1898,23 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     llama_state_seq_get_data_ext(ctx_tgt, job->main.data(), bytes_part, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     if (bytes_drft > 0) {
-        llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id,
+                                     draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE);
+    }
+
+    if (bytes_drft_tail > 0) {
+        const size_t got = llama_state_seq_get_data_span(ctx_dft,
+                reinterpret_cast<uint8_t *>(job->drft_tail.data()), bytes_drft_tail, seq_id, p_tail0, (llama_pos) n_tokens);
+
+        if (got != bytes_drft_tail) {
+            SRV_WRN(" - L2: the draft's tail rows [%d, %d) read %zu of %zu bytes, skipping the snapshot\n",
+                    p_tail0, n_tokens, got, bytes_drft_tail);
+            job->drft_tail = common_state_buf();
+            groups_out.clear();
+            return 0;
+        }
+
+        job->bytes_drft_tail = bytes_drft_tail;
     }
 
     if (bytes_tail > 0) {
@@ -1807,13 +1945,13 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     states.push_back(std::move(state));
 
     job->uid      = states.back().uid;
-    job->bytes    = bytes_part + bytes_drft + bytes_tail; // the record itself; the rows it names go to the packs
+    job->bytes    = bytes_part + bytes_drft + bytes_tail + bytes_drft_tail; // the record itself; the rows it names go to the packs
     job->bytes_groups = bytes_span;          // staged against the permit, given back with the job
     job->n_tokens = n_snap;
     job->t_start  = ggml_time_us();
 
     // charged what was staged: a checkpoint state the store already holds copied nothing
-    const size_t bytes_staged = bytes_part + bytes_drft + job->ckpt.size() + job->bytes_ckpt + bytes_span + bytes_tail;
+    const size_t bytes_staged = bytes_part + bytes_drft + bytes_drft_tail + job->ckpt.size() + job->bytes_ckpt + bytes_span + bytes_tail;
 
     wt_staged_bytes += bytes_staged;
     l2_enqueue(std::move(job));
@@ -1943,8 +2081,18 @@ void server_prompt_cache::l2_worker() {
                 }
 
                 if (!deduped) {
-                    job->n_groups_new++;
-                    job->bytes_groups_written += g.second.size();
+                    // the draft's rows are staged in the same list: which of them a group is decides where the
+                    // count goes, not the store
+                    const bool is_draft = std::find_if(job->draft_groups.begin(), job->draft_groups.end(),
+                            [&](const cache_group_id & id) { return id == g.first; }) != job->draft_groups.end();
+
+                    if (is_draft) {
+                        job->n_draft_new++;
+                        job->bytes_draft_written += g.second.size();
+                    } else {
+                        job->n_groups_new++;
+                        job->bytes_groups_written += g.second.size();
+                    }
                 }
             }
 
@@ -1999,6 +2147,10 @@ void server_prompt_cache::l2_worker() {
 
                     if (job->has_tail) {
                         sec.put(L2_SECTION_TAIL, job->tail);
+                    }
+
+                    if (job->bytes_drft_tail > 0) {
+                        sec.put(L2_SECTION_DRFT_TAIL, job->drft_tail);
                     }
 
                     const std::string manifest = l2_make_manifest(job->version, sec.refs, sec.offset);
@@ -2079,7 +2231,8 @@ void server_prompt_cache::poll_writes() {
         if (job->through) {
             // the checkpoint states were staged too, so they are given back too - and so were the row groups
             // of a grouped snapshot, whose payload sat in RAM until the writer thread ran
-            wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes + job->ckpt.size() + job->bytes_groups + job->bytes_ckpt);
+            wt_staged_bytes -= std::min(wt_staged_bytes,
+                                         job->bytes + job->ckpt.size() + job->bytes_groups + job->bytes_ckpt + job->bytes_drft_tail);
         }
     }
     // writes whose entry went while they were running. their files go after the batch: the file is named by its
@@ -2129,6 +2282,7 @@ void server_prompt_cache::poll_writes() {
         state.spill_path  = job->path;
         state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
         state.spilled_tail = job->has_tail;                // v6: one more block behind the checkpoints
+        state.spilled_drft_tail = job->bytes_drft_tail > 0;   // v9: the draft's own tail block
         if (job->through) {
             // the entry never held these bytes: the file is its only copy, so it is a disk-only index entry
             state.resident = false;
@@ -2154,14 +2308,18 @@ void server_prompt_cache::poll_writes() {
         // a grouped snapshot's rows are not in that file, so they get their own line: how many
         // groups the store had never seen, and how many bytes they are. a run where this reads "+ 0 groups"
         // every time is the shared-prefix case doing its job
-        if (!job->groups.empty()) {
+        if (!job->groups.empty() || !job->draft_groups.empty()) {
             // the entry now names these groups, and the store counts them as held: a group is alive for as long
             // as a record names it, and this is where a record starts naming one
-            set_entry_groups(state, job->groups);
+            set_entry_groups(state, job->groups, job->draft_groups);
 
             SRV_INF(" - L2:   + %zu of %zu row groups new, %.3f MiB written (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
                     packs ? packs->summary().c_str() : "no store");
+            if (!job->draft_groups.empty()) {
+                SRV_INF(" - L2:   + %zu of %zu draft row groups new, %.3f MiB written\n",
+                        job->n_draft_new, job->draft_groups.size(), job->bytes_draft_written / (1024.0 * 1024.0));
+            }
         }
 
         // a v8 record names its checkpoint states instead of carrying them: the ones the store had never seen
@@ -2403,7 +2561,8 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     };
 
     if (!block(L2_SECTION_MAIN, "main", state.data.main) ||
-        !block(L2_SECTION_DRFT, "drft", state.data.drft)) {
+        !block(L2_SECTION_DRFT, "drft", state.data.drft) ||
+        (state.spilled_drft_tail && !block(L2_SECTION_DRFT_TAIL, "draft tail", state.drft_tail))) {
         SRV_WRN(" - L2: truncated payload in %s\n", state.spill_path.c_str());
         return false;
     }
@@ -2520,7 +2679,8 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
 // put a grouped entry's state into a sequence: the record's partial first, then its groups. The order is the
 // whole design - a PARTIAL_ONLY read empties the sequence before it fills it while the span read never does,
 // so the partial must land first, and the emptying is done here because only the span path has to ask for it
-bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_seq_id seq_id) {
+bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
+        llama_context * ctx_dft, llama_seq_id seq_id) {
     if (!packs || ctx == nullptr || seq_id < 0) {
         return false;
     }
@@ -2593,6 +2753,70 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                                           bytes_tail, seq_id) != bytes_tail) {
             rollback("the tail rows did not install");
             return false;
+        }
+    }
+
+    // the draft's rows are its own sequence in its own context, and their own list. A failure here costs the
+    // speculation a prefill, not the conversation: the target's state is in and stays
+    size_t n_draft_fetched = 0;
+    size_t bytes_draft     = 0;
+    const size_t bytes_drft_tail = state.drft_tail.size();
+
+    if (!state.draft_groups.empty() || !state.data.drft.empty() || bytes_drft_tail > 0) {
+        llama_memory_t mem_dft = ctx_dft != nullptr ? llama_get_memory(ctx_dft) : nullptr;
+
+        const auto draft_rollback = [&](const std::string & why) {
+            if (mem_dft != nullptr) {
+                llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+            }
+            SRV_WRN(" - L2: cannot restore the draft of %d tokens from %zu row groups: %s - it will be prefilled again\n",
+                    (int) state.prompt.n_tokens(), state.draft_groups.size(), why.c_str());
+        };
+
+        if (ctx_dft == nullptr) {
+            draft_rollback("this server has no draft context");
+        } else if (state.data.drft.empty()) {
+            draft_rollback("the record carries no draft state to install the rows on");
+        } else {
+            const size_t size = state.data.drft.size();
+
+            // PARTIAL_ONLY for the draft as for the target: the rows in its own sections are the rest
+            if (llama_state_seq_set_data_ext(ctx_dft, reinterpret_cast<const uint8_t *>(state.data.drft.data()),
+                    size, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+                draft_rollback("the non-row draft state did not install");
+            } else {
+                bool ok = true;
+
+                for (const auto & g : state.draft_groups) {
+                    std::vector<uint8_t> buf;
+                    std::string          err;
+
+                    if (g.hash_hi == 0 && g.hash_lo == 0) {
+                        continue;
+                    }
+                    if (!packs || !packs->read(g, buf, /*verify*/ true, err) ||
+                        llama_state_seq_set_data_span(ctx_dft, buf.data(), buf.size(), seq_id) != buf.size()) {
+                        draft_rollback(packs ? err.c_str() : "no store");
+                        ok = false;
+                        break;
+                    }
+
+                    n_draft_fetched++;
+                    bytes_draft += buf.size();
+                }
+
+                if (ok && bytes_drft_tail > 0 &&
+                    llama_state_seq_set_data_span(ctx_dft, reinterpret_cast<const uint8_t *>(state.drft_tail.data()),
+                            bytes_drft_tail, seq_id) != bytes_drft_tail) {
+                    draft_rollback("the draft tail rows did not install");
+                    ok = false;
+                }
+
+                if (ok && n_draft_fetched > 0) {
+                    SRV_INF(" - L2:   + the draft came back as %zu row group%s (%.3f MiB)\n", n_draft_fetched,
+                            n_draft_fetched == 1 ? "" : "s", bytes_draft / (1024.0 * 1024.0));
+                }
+            }
         }
     }
 
@@ -2917,6 +3141,7 @@ void server_prompt_cache::index_disk() {
 
             if (l2_read_manifest(f, c.path, version, c.idx->sections, record_bytes)) {
                 c.idx->has_tail = l2_find_section(c.idx->sections, L2_SECTION_TAIL) != nullptr;
+                c.idx->draft_tail = l2_find_section(c.idx->sections, L2_SECTION_DRFT_TAIL) != nullptr;
             } else if (packs && l2_salvage_grouped(c.path, *c.idx, *packs, state_recurrent)) {
                 c.salvaged = true;
             } else {
@@ -3041,6 +3266,7 @@ void server_prompt_cache::index_disk() {
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
         state.spilled_tail      = c.idx->has_tail;
+        state.spilled_drft_tail = c.idx->draft_tail;
         state.salvaged          = c.salvaged;
         state.resident          = false; // on disk, not in RAM
 
@@ -3050,8 +3276,8 @@ void server_prompt_cache::index_disk() {
         // a record holds its groups: while this entry is indexed, the rows it names are not free to punch.
         // index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the store
         // that every record has now said which groups it names
-        if (!c.idx->groups.empty()) {
-            set_entry_groups(state, c.idx->groups);
+        if (!c.idx->groups.empty() || !c.idx->draft_groups.empty()) {
+            set_entry_groups(state, c.idx->groups, c.idx->draft_groups);
         }
 
         n_bytes          += c.bytes;
@@ -3435,7 +3661,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // the rows are in the packs and the payload is what a span cannot carry. A group that is gone, or
             // that does not hash to what the record says, gives up the restore: the prompt is processed in full
             // and never half-restored
-            if (!install_groups(*it_best, ctx_tgt, id_slot)) {
+            if (!install_groups(*it_best, ctx_tgt, ctx_dft, id_slot)) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
                 // not "untouched" any more and its prompt has to go with the state - which is what a false
                 // return makes the caller do, or the seat keeps a prompt whose rows are gone
@@ -3457,6 +3683,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // it: the two describe one written point, and a snapshot naming windows the loaded state does not have
         // would write rows it does not own. Whole windows only, so the cursor is the list's length in tokens
         loaded_groups = it_best->groups;
+        loaded_draft_groups = it_best->draft_groups;
         loaded_state  = true; // the seat's own state is replaced from here on, cursor included
 
         {

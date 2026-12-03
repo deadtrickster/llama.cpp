@@ -647,7 +647,7 @@ def record_sections(path: str) -> dict:
         man = body[-12 - manifest_len:-12]
         (man_magic, _, n_sec) = struct.unpack("<III", man[:12])
         assert man_magic == 0x4C324D46, f"{path}: manifest magic {man_magic:#x}, expected 0x4C324D46 'L2MF'"
-        names = {1: "main", 2: "drft", 3: "ckpt", 4: "tail"}
+        names = {1: "main", 2: "drft", 3: "ckpt", 4: "tail", 5: "drft_tail"}
         blocks, payloads, pos = {}, {}, 0
         for i in range(n_sec):
             sid, offset, blen, _crc = struct.unpack("<IQQQ", man[12 + 28 * i:40 + 28 * i])
@@ -899,11 +899,11 @@ def test_a_v6_record_still_restores_after_the_format_changed(tmp_path):
         server.stop()
 
     after = record_versions(cache_dir)
-    assert 8 in after.values(), \
+    assert 9 in after.values(), \
         f"the new server wrote nothing in the envelope it prefers: {after}"
     # 5 and 6 are the older run's records still there; a conversation with no whole window to name (the short
     # one that took the seat last) is a whole state, which this build writes in its own envelope too
-    assert set(after.values()) <= {5, 6, 7, 8}, \
+    assert set(after.values()) <= {5, 6, 7, 8, 9}, \
         f"a record came out in a version none of these builds write: {after}"
 
 

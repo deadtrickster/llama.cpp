@@ -139,6 +139,12 @@ struct server_prompt_cache_state {
     // holds. Empty for an entry indexed from a whole-state file, or whose record went away.
     std::vector<cache_group_id> groups;
 
+    // v9: the draft context's rows the record names, window for window with `groups`, and the draft's own tail
+    // rows which the record carries in a section of their own. Empty for a record without a draft context
+    std::vector<cache_group_id> draft_groups;
+    common_state_buf            drft_tail;
+    bool                        spilled_drft_tail = false;
+
     // data.main is the record's PARTIAL_ONLY payload rather than whole rows, so saving the entry again as a v4
     // record would write that partial as if it were the KV. Only a fresh snapshot from a seat puts whole rows
     // back, and it writes its own record - so nothing here clears this.
@@ -324,12 +330,15 @@ struct server_prompt_cache {
     // the pack store and the record names them; an empty hash in `groups_out` is a window that held no rows.
     // `tail` writes the rows up to the prompt end into the record, so a released tip stays grouped. The chunk cap
     // bounds only the backlog: windows whole at the seat's last pass (`n_whole_prev`, -1 = all of them) and still
-    // unwritten, never the ones the pass itself made whole
+    // unwritten, never the ones the pass itself made whole. The draft context's rows are groups too, carried in
+    // `draft_in` / `draft_out` window for window with the target's; a draft that cannot be windowed leaves them
+    // untouched and rides in the record whole
     size_t write_through_groups(const server_prompt & prompt, int n_tokens,
                                 const std::vector<cache_group_id> & groups_in,
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
                                 std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0,
-                                int n_whole_prev = -1);
+                                int n_whole_prev = -1, const std::vector<cache_group_id> & draft_in = {},
+                                std::vector<cache_group_id> * draft_out = nullptr);
 
     // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
     // that is far behind its list walks the distance in chunks instead of one copy of the conversation.
@@ -372,7 +381,8 @@ struct server_prompt_cache {
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
     // restore gets that from state_read(). False on a missing or mis-hashing group, after a rollback to empty.
-    bool install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_seq_id seq_id);
+    bool install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_context * ctx_dft,
+            llama_seq_id seq_id);
 
     // punch the row groups no record names any more. Driven by the disk budget (trim_disk), not by every drop:
     // a punch costs a syscall per group and the moment it matters is when the tier is full. Nothing before
@@ -381,13 +391,15 @@ struct server_prompt_cache {
 
     // point an entry at the groups its record names, taking the store's references on the new ones and dropping
     // the ones it named before. A group is alive for as long as a record names it
-    void set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups);
+    void set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
+            std::vector<cache_group_id> draft_groups);
     void set_entry_ckpt_groups(server_prompt_cache_state & state, std::vector<cache_group_id> ids);
 
     // the groups of the entry load() put into a seat, for the seat to take as its write cursor: the record says
     // which windows are on disk and the seat continues from there. Set by a successful load and cleared by
-    // whoever reads it, so it cannot outlive the load it describes
+    // whoever reads it, so it cannot outlive the load it describes. The draft's list travels with it
     std::vector<cache_group_id> loaded_groups;
+    std::vector<cache_group_id> loaded_draft_groups;
 
     // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows
     // and for a load that installed nothing, and the seat's cursor means different things in the two cases
