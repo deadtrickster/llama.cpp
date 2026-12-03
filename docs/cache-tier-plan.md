@@ -173,6 +173,50 @@ Items, in the order they can be landed and each one tested:
 - **4c** - write-through writes groups. The seat's cursor becomes a group boundary and a snapshot writes only the groups past it, which ends
   the `(N/wt + 1)/2` cost recorded in phase 1. Test: the one this phase was written for - two conversations sharing a prefix, bytes on disk
   growing by the divergent part only (scaled to the test model: a shared prefix of several groups).
+  - **As landed.** `--cache-group-tokens N` (default **0 = off**, `LLAMA_ARG_CACHE_GROUP_TOKENS`). A grouped snapshot writes the whole windows
+    past the seat's written point into the 4b store and then a **v5** record, whose header gains `u32 n_groups` and then
+    `i64 pos_lo, i32 n_window, u64 hash_hi, u64 hash_lo` per group - the list is the whole list from window 0, in order, and it is also the
+    cursor. The payload keeps the target context's `PARTIAL_ONLY` non-row state, the draft state and the carried checkpoint states, and loses
+    the whole-state `main`: the rows are the groups. `L2_SPILL_VERSION` stays 4 and `L2_SPILL_VERSION_GROUPS = 5` is what a group record
+    carries; `l2_read_header` accepts 2..5 and parses the list. A window that comes back with no bytes is named with hash 0, which says
+    "nothing here" rather than "not covered".
+  - **Restore is 4d, so every read path refuses a v5 record** rather than reading half a state: `index_disk()` skips those records (logged -
+    "%zu record(s) on disk name row groups; ... those conversations prefill"), `unspill()` treats one as a miss ("%d tokens are recorded as
+    row groups, which this build cannot read back yet"), `adopt_disk_copy()` skips one. An eviction over a grouped conversation still writes a
+    v4 whole state. Packs are therefore not counted in `disk_size()` and not budgeted in 4c - 4d brings the accounting together with the
+    reclaim that makes it honest. A store that will not open is a warning and not a failed start: "write-through keeps whole states".
+  - **The seat's cursor becomes a group boundary**: `n_snap = (n / group) * group` is what the distance test sees and what a snapshot covers,
+    and `wt_n_tokens = n_snap` on success, so a record never claims rows it did not write. The rows between the boundary and the tip stay in
+    the seat. Hashing happens on the server thread (`append_id` - the caller already holds the bytes); the payload write and the journal record
+    happen in `l2_worker`, and the groups are appended **before** the record file, so a record cannot name rows the store does not hold. The
+    group bytes are charged to the write-through permit and given back in `poll_writes`.
+  - **Groups are windows of positions and the record cuts tokens by index**, so the two line up only while a position is a token index. That
+    holds for a text prompt and fails for a multimodal one, where one chunk occupies several positions - those keep whole states. It is not the
+    sliding window that breaks it (see Failing before), and `n_window` in the record is the store's window, which `append` refuses anything
+    else about.
+  - **The group list must never survive into another conversation.** `prompt_load()` clears it along with moving `wt_n_tokens`, and
+    `prompt_write_through_slot()` drops it whenever `wt_groups.size() * group_tokens != wt_n_tokens` - the two cursors describe one written
+    point, and a list carried over from a state the seat did not extract would name another conversation's rows at these positions. 4d seeds
+    it from the record's own list instead. Dropping it costs a re-extraction and not a write, because the store dedups byte-identical rows.
+  - **Test.** `tools/server/tests/unit/test_cache_groups.py` (3 cases, the qwen4exp dummy, CPU, 2 MiB RAM tier): a prefill with the flag puts
+    the rows in a `pkp-*` file and says so on the log, and with the flag at 0 no pack file exists at all; two conversations sharing 134 of
+    their 166 tokens grow the pack by the divergent window only and by well under a third of what the same pair costs with the flag off; and a
+    grouped server still serves, still restores a whole-state record, and reports a grouped one as "recorded as row groups" instead of
+    restoring half a state.
+    Measured on that model, two 169-token conversations sharing 134: **with groups** the pack holds 319,488 bytes for both - A wrote 5 groups
+    (0.242 MiB of payloads) and B added **1 group, 0.048 MiB**, against a 0.931 MiB whole state - and 5.46 MiB was written in total (5.22 MiB
+    of records + 0.24 MiB of rows). **Without groups** the same pair wrote 7.55 MiB and left 1.95 MiB on disk. The divergent conversation
+    therefore costs 0.048 MiB of rows instead of 2.84 MiB of whole-state snapshots. The residual 0.169 MiB per record is the recurrent GDN
+    state and the checkpoint states, which a span does not carry; 4e reports write amplification per run.
+  - **Failing before.** Three, all of them the test's doing rather than an argument. The first guard for "positions run from 0" was
+    `llama_memory_seq_pos_min(...) == 0`, and on the qwen4exp dummy that returned **31**: no pack file was created at all ("the rows went
+    somewhere else"), because a sliding-window cache legitimately reports its lowest retained row at 31 while the conversation still runs from
+    0 - the windows whose rows it dropped come back empty, which is representable. Second, with that fixed, the shared-prefix test failed
+    `266560 -> 266560`: the seat carried the *previous* conversation's group list across a cache load, because `prompt_load()` moved
+    `wt_n_tokens` and not `wt_groups`. The visible symptom was B writing nothing; the real one is that a longer B would have written a record
+    naming A's rows for the window where the two diverge - a cache that restores the wrong KV. Third, in the loaded regression run the same
+    test reported `growth 213248 over A's 106624`, which was the measurement racing the asynchronous writer; it now reads the directory only
+    after it has been quiet for 0.6 s.
 - **4d** - restore: assemble a record's groups into the seat, then the checkpoint state; the eviction and adopt paths take the same shape.
   Test: restart, and a conversation that diverges mid-history resumes at a group boundary.
 - **4e** - flip `--cache-wt-tokens` to a measured default with the write amplification recorded per run (bytes written per conversation over
