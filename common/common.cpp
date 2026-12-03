@@ -2563,13 +2563,13 @@ struct state_buf_pool {
         return 32ull<<30;
     }
 
-    // Best fit, and never a slab much bigger than the request: first fit handed a 300 MB checkpoint a 24 GB
-    // slab, which then sat resident behind a 300 MB size() for the checkpoint's whole life. The bound is an
-    // eighth (a conversation re-saved a turn later fits its old slab): at 2x the lab box held 146 GB of RSS
-    // behind a 55.5 GB cache and a 32 GiB pool - the slack was the slabs' capacity over their size().
+    // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
+    // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
+    // conversation keeps its 256 MiB floor so the next turn reuses its slab (the 4x DMA path)
     uint8_t * take(size_t need, size_t & cap_out) {
         std::lock_guard<std::mutex> lk(mtx);
-        const size_t waste_bound = need + std::max<size_t>(need / 8, 256ull<<20);
+        const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
+        const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
         auto best = slabs.end();
         for (auto it = slabs.begin(); it != slabs.end(); ++it) {
             if (it->cap >= need && it->cap <= waste_bound && (best == slabs.end() || it->cap < best->cap)) {
