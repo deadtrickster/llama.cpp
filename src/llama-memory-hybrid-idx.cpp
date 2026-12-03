@@ -319,6 +319,48 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     }
 }
 
+// [cache-span] the base's row sections, then this class's indexer - the order state_write() uses, which the
+// reader has to follow byte for byte
+bool llama_memory_hybrid_idx::state_span_supported() const {
+    return llama_memory_hybrid::state_span_supported() && (!mem_idx || mem_idx->state_span_supported());
+}
+
+void llama_memory_hybrid_idx::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    llama_memory_hybrid::state_write_span(io, seq_id, p0, p1);
+
+    // [TAG_HYBRID_IDX_STATE] last, so the indexer stays a pure suffix of the stream here as well
+    if (mem_idx) {
+        mem_idx->state_write_span(io, seq_id, p0, p1);
+    }
+}
+
+void llama_memory_hybrid_idx::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    // [TAG_HYBRID_IDX_SINFO] the indexer adopts the attention cache's cells for these rows: two find_slot calls
+    // over the same window agree only while both caches see the same occupancy, which a restore cannot promise
+    llama_kv_cache::slot_info_vec_t sinfos_attn;
+
+    try {
+        get_mem_attn()->state_read_span_sinfo(io, seq_id, mem_idx ? &sinfos_attn : nullptr, nullptr);
+
+        // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write_span
+        if (mem_idx) {
+            mem_idx->state_read_span_sinfo(io, seq_id, nullptr, &sinfos_attn);
+
+            // these are new cells, so whatever the pooled indexer remembered about them no longer holds
+            if (!sinfos_attn.empty()) {
+                mem_idx_stale_set(seq_id, 0);
+            }
+        }
+    } catch (...) {
+        // a half-restored set of caches is the one state the indexer cannot repair on its own. a span restore
+        // gives up the conversation when a group fails and the seat prefills it, so dropping it here is the
+        // state the three caches do agree on
+        state_drop(seq_id);
+
+        throw;
+    }
+}
+
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike

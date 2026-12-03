@@ -88,6 +88,64 @@ predictable. See *Phase 3b* below. What is left here is what the ranking means:
 - Test: two conversations sharing a 100k-token prefix store it once (bytes on disk grow by the
   divergent part only).
 
+**The design, as read from the tree (2026-12-03).** Three facts from the serializer decide the shape:
+
+- `llama_kv_cache::state_write` (src/llama-kv-cache.cpp:2927) selects cells with an inline predicate over the whole pool and emits them in
+  ascending **cell index**, not by position; the absolute position is in the per-row meta (:3254) and the stream prologue carries the source
+  `seq_id` (src/llama-context.cpp:4210). So the bytes of a set of rows depend on the pool's allocation history and on which seat held the
+  conversation - hashing the blob as it stands today would key the same KV to different groups. A group write has to select a position window
+  and emit the rows sorted by position.
+- The read side empties the destination first - `seq_rm(dest_seq_id, -1, -1)`, src/llama-kv-cache.cpp:3385 - and takes positions from the
+  stream. Assembling a record out of N groups therefore needs a read that does not wipe.
+- This model family's memory is three sections (src/llama-model.cpp:3511): attention KV, the recurrent state, and the QSA indexer KV.
+  Attention and indexer rows are one per token; the recurrent state is one row per sequence (src/llama-memory-recurrent.cpp:997) and cannot
+  be grouped at all. It is already what a context checkpoint carries (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`), so a record is groups for the row
+  sections plus a checkpoint state for the recurrent one - phase 3a's payload, unchanged.
+
+So:
+
+- **Group** - the rows of one section whose absolute positions are in `[g*256, (g+1)*256)`, in ascending position order, in the existing
+  meta+data framing (K row-contiguous, V as the transposed writer lays it out). Keyed by `(model_key, section, pos_lo)`; the identity of the
+  bytes is `XXH3-128` over the data section, which is seq-id-free, while the positions live in the store header. A record reuses a group only
+  when the key and the hash both match - that is what makes a shared prefix one copy on disk.
+- **Pack** - an append-only file of group payloads, 4 KiB-aligned, with one journal record per append: `(group key, hash, pack, offset, size)`.
+  The index is rebuilt from the journals at start. Nothing is ever written back, so a crash costs a torn journal tail and not a corrupt middle.
+- **Record** - what a spill file is today (the v4 header: tokens, checkpoints, pins, turn starts) plus the list of `(group key, hash)` it needs
+  and the checkpoint state for the recurrent part. v4 files stay readable, and a record with no groups is a v4 file.
+- **Reclaim** - when the last record referencing a group goes, `fallocate(FALLOC_FL_PUNCH_HOLE)` over its range. The pack is the unit of the
+  file, the group is the unit of the hole.
+
+One consequence of the SWA mask: `state_write` skips SWA-masked cells (:2957), so for a sliding-window cache a window below the live window
+selects no rows at all. Those groups simply do not exist for such a model and its record leans on its checkpoint state - which is what the
+record already carries.
+
+Items, in the order they can be landed and each one tested:
+
+- **4a** - the position-windowed row serializer, in the library: `llama_state_seq_get_data_span()` / `llama_state_seq_set_data_span()` in
+  `src/llama-ext.h` (the staging header - no public-API churn), backed by a `state_write_span` / `state_read_span` pair on `llama_memory` that
+  **refuses by default**, so no backend can silently emit the wrong bytes. Implemented for `llama_kv_cache` (window, position order, a read
+  that does not wipe) and forwarded by the hybrid memories to their row sections only. Test: a `test-llama-context` case that moves a
+  conversation's rows through a span buffer - whole, and in two halves inserted in reverse order - and matches the baseline logits; a model
+  with no row sections skips with a reason.
+  - **As landed.** `llama_state_seq_span_supported` / `_get_size_span` / `_get_data_span` / `_set_data_span` in `src/llama-ext.h`, over
+    `state_span_supported` / `state_write_span` / `state_read_span` on `llama_memory_i`; the two serializers `GGML_ABORT` there, so a backend
+    that has not said yes cannot produce a group of the wrong bytes and callers use the probe. `llama_kv_cache` implements them (window,
+    ascending absolute position, a read that does not wipe, a failed attempt giving back only the cells it allocated), and `llama_kv_cache_iswa`,
+    `llama_kv_cache_dsa`, `llama_kv_cache_dsa_iswa`, `llama_kv_cache_msa`, `llama_memory_hybrid`, `llama_memory_hybrid_idx` and
+    `llama_memory_hybrid_iswa` forward to their row sections in `state_write()`'s order. `llama_kv_cache_dsv4` keeps the refusal: its state is a
+    compressed summary plus a magic/version/mode header, and hashing summaries and calling them KV is not what a group is for. A span stream
+    carries neither `io_magic` nor a `seq_id`, so it is not a `llama_state_seq_*` stream - see the header comment. Ties (a model with more than
+    one row per position) break on cell index, so such a group round-trips but may fail to dedup; the code says so where it sorts.
+- **4b** - the pack store in `tools/server`: append, look up by key, journal, rebuild the index at start, punch holes. Test: storing the same
+  group twice grows the pack by nothing, and two records that share a prefix share their groups.
+- **4c** - write-through writes groups. The seat's cursor becomes a group boundary and a snapshot writes only the groups past it, which ends
+  the `(N/wt + 1)/2` cost recorded in phase 1. Test: the one this phase was written for - two conversations sharing a prefix, bytes on disk
+  growing by the divergent part only (scaled to the test model: a shared prefix of several groups).
+- **4d** - restore: assemble a record's groups into the seat, then the checkpoint state; the eviction and adopt paths take the same shape.
+  Test: restart, and a conversation that diverges mid-history resumes at a group boundary.
+- **4e** - flip `--cache-wt-tokens` to a measured default with the write amplification recorded per run (bytes written per conversation over
+  the size of the state it describes), plus the phase's regression.
+
 ### 5. Restart-safe index
 
 - Namespace the cache directory by a stat-based fingerprint of the model files and the state

@@ -164,6 +164,14 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // [cache-span] see llama_memory_i: this cache's rows inside a position window, in ascending position order,
+    // read back into a sequence that already holds other rows. the rows are this cache's whole state as far as a
+    // row store is concerned - it is the recurrent half that has no rows to group
+    bool state_span_supported() const override;
+
+    void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const override;
+    void state_read_span (llama_io_read_i  & io, llama_seq_id seq_id) override;
+
     //
     // llama_kv_cache specific API
     //
@@ -205,6 +213,15 @@ public:
             llama_io_read_i & io,
                llama_seq_id   seq_id,
       llama_state_seq_flags   flags,
+            slot_info_vec_t * sinfos_out,
+      const slot_info_vec_t * sinfos_in);
+
+    // [cache-span] state_read_sinfo for a stream written by state_write_span: the destination sequence is NOT
+    // emptied, so a conversation can be assembled group by group. the rows carry their own absolute positions in
+    // the stream, which is what places them; sinfos_in is the same mirror-the-other-cache's-layout lever.
+    void state_read_span_sinfo(
+            llama_io_read_i & io,
+               llama_seq_id   seq_id,
             slot_info_vec_t * sinfos_out,
       const slot_info_vec_t * sinfos_in);
 
@@ -419,10 +436,13 @@ private:
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    // reset_seq is false for a span restore, which adds rows to a sequence that already holds others
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr, bool reset_seq = true);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
-    void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+    // rm_seq is false for a failed span restore: the sequence held rows before the attempt, so undo the attempt
+    // (drop and zero the cells it allocated) instead of dropping the sequence
+    void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo, bool rm_seq = true);
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {

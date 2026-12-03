@@ -317,6 +317,32 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
     kv_swa ->state_read(io, seq_id, flags);
 }
 
+// [cache-span] see llama_memory_i. the two inner caches in the order state_write() puts them: a model whose layers
+// are split between them has one window per half, and a reader that asked for the window gets both
+bool llama_kv_cache_iswa::state_span_supported() const {
+    return kv_base->state_span_supported() && kv_swa->state_span_supported();
+}
+
+void llama_kv_cache_iswa::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    kv_base->state_write_span(io, seq_id, p0, p1);
+    kv_swa ->state_write_span(io, seq_id, p0, p1);
+}
+
+void llama_kv_cache_iswa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
+    try {
+        kv_base->state_read_span(io, seq_id);
+        kv_swa ->state_read_span(io, seq_id);
+    } catch (...) {
+        // the two halves are one group's bytes. rows in one half and not the other is a set of layers attending
+        // to rows the other half does not have, and nothing later detects that - so the sequence goes, which is
+        // the rule state_read() follows for the same reason. the caller gets the exception and prefills
+        kv_base->state_clear(seq_id);
+        kv_swa ->state_clear(seq_id);
+
+        throw;
+    }
+}
+
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {
     return kv_base.get();
 }
