@@ -1853,6 +1853,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_GROUP_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-peer"}, "DIR",
+        "[cache-pack] a cache directory another replica of this model writes: on a local miss its records are "
+        "searched too, and a conversation found there is restored from its rows and checkpoint states. Never "
+        "written, punched or evicted by this process. Repeatable. Requires --slot-save-path",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_peer.push_back(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-record-tokens"}, "N",
         string_format("[cache-pack] write a snapshot's record only once the rows past the newest one reach N "
             "tokens; between those points a pass stages its rows and names nothing, so the state a span cannot "
