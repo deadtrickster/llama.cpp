@@ -308,11 +308,14 @@ struct server_prompt_cache {
 
     // the group form of the above: the groups past `groups_in` go through the position-window serializer into
     // the pack store and the record names them; an empty hash in `groups_out` is a window that held no rows.
-    // `tail` writes the rows up to the prompt end into the record, so a released tip stays grouped.
+    // `tail` writes the rows up to the prompt end into the record, so a released tip stays grouped. The chunk cap
+    // bounds only the backlog: windows whole at the seat's last pass (`n_whole_prev`, -1 = all of them) and still
+    // unwritten, never the ones the pass itself made whole
     size_t write_through_groups(const server_prompt & prompt, int n_tokens,
                                 const std::vector<cache_group_id> & groups_in,
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-                                std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0);
+                                std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0,
+                                int n_whole_prev = -1);
 
     // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
     // that is far behind its list walks the distance in chunks instead of one copy of the conversation.
