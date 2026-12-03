@@ -203,3 +203,84 @@ def test_a_peer_of_another_model_key_is_never_restored_from(tmp_path):
 
     assert timings["cache_n"] == 0, \
         f"a peer written by another model key was restored from: {timings}"
+
+
+def peer_files(peer_dir: str) -> dict:
+    return {os.path.basename(p): os.path.getsize(p) for p in sorted(glob.glob(os.path.join(peer_dir, "*")))}
+
+
+def replica_with_a_peer(tmp_path, peer: str, log: str, **knobs) -> ServerProcess:
+    """this replica, reading that peer, with whatever budget or reaper the path under test needs"""
+    cache_dir = str(tmp_path / "mine")
+    os.makedirs(cache_dir, exist_ok=True)
+    sp = make_server(cache_dir, log)
+    sp.cache_disk_peer = [peer]
+    for name, value in knobs.items():
+        setattr(sp, name, value)
+    return sp
+
+
+def test_the_reaper_does_not_unlink_a_peers_record(tmp_path):
+    """A peer's entry is a view of a file this replica does not own, but it sat in the same list as our own, so the
+    reaper erased it and erase() unlinked the file - production had darwin@1 delete darwin@0's records."""
+    peer = str(tmp_path / "peer")
+    write_a_conversation(peer, str(tmp_path / "peer.log"))
+    before = peer_files(peer)
+    assert before, "precondition: the peer wrote nothing"
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_reap_seconds=1)
+    server.start()
+    try:
+        timings = complete(server, PROMPT)["timings"]
+        assert timings["cache_n"] > 0, f"precondition: the peer's conversation was not restored: {timings}"
+        time.sleep(3.0)          # the reaper's threshold is one second
+    finally:
+        server.stop()
+
+    assert peer_files(peer) == before, \
+        f"the reaper unlinked a peer's record: {sorted(peer_files(peer))} against {sorted(before)}"
+
+
+def test_a_superseding_write_does_not_unlink_a_peers_record(tmp_path):
+    """The same list is walked by release_superseded: a longer snapshot of the conversation made this replica
+    release the peer's shorter record - which deleted the peer's file."""
+    peer = str(tmp_path / "peer")
+    write_a_conversation(peer, str(tmp_path / "peer.log"))
+    before = peer_files(peer)
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"))
+    server.start()
+    try:
+        assert complete(server, PROMPT)["timings"]["cache_n"] > 0, "precondition: nothing was restored from the peer"
+        complete(server, PROMPT + " And so the fox slept. ", n_predict=2)   # longer, so it supersedes
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    assert peer_files(peer) == before, \
+        f"a superseding write unlinked a peer's record: {sorted(peer_files(peer))} against {sorted(before)}"
+
+
+def test_the_disk_budget_does_not_count_or_evict_a_peers_record(tmp_path):
+    """disk_size() sums every spilled entry, the peer's included, so a budget far below the peer's own directory
+    was spent on bytes this replica does not hold - and the eviction that followed deleted the peer's file."""
+    peer = str(tmp_path / "peer")
+    write_a_conversation(peer, str(tmp_path / "peer.log"))
+    before = peer_files(peer)
+    peer_bytes = sum(before.values())
+    assert peer_bytes > 0
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_disk=1)   # 1 MiB, below the peer's
+    server.start()
+    try:
+        assert complete(server, PROMPT)["timings"]["cache_n"] > 0, "precondition: nothing was restored from the peer"
+        complete(server, PROMPT_OTHER, n_predict=2)      # would put this replica over its budget, if it counted
+        time.sleep(1.0)
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    assert peer_files(peer) == before, \
+        f"the budget evicted a peer's entry and took its file: {sorted(peer_files(peer))} against {sorted(before)}"
+    assert "removing oldest spilled entry" not in text, \
+        f"the budget acted on a peer's bytes: {[l for l in text.splitlines() if 'disk limit' in l][-3:]}"

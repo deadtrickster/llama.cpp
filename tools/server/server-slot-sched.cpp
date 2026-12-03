@@ -1053,7 +1053,9 @@ static std::list<server_prompt_cache_state>::iterator lru_find(
 size_t server_prompt_cache::disk_size() const {
     size_t res = 0;
     for (const auto & state : states) {
-        if (state.spilled()) {
+        // a peer's file sits on the peer's disk: it is not this replica's budget, and evicting it would only drop
+        // a view of a file we do not own
+        if (state.spilled() && !state.from_peer) {
             res += state.spill_bytes;
         }
     }
@@ -1196,6 +1198,12 @@ void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & stat
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
+    if (it->from_peer) {
+        // a peer's record is the peer's: this entry is a view of it, and dropping the view unlinks nothing and
+        // touches no store of ours. Everything below is an owner's work
+        return states.erase(it);
+    }
+
     if (it->spilled()) {
         SRV_INF(" - L2: dropping the file of %d tokens with the entry: %s\n",
                 (int) it->prompt.tokens.size(), it->spill_path.c_str());
@@ -2472,7 +2480,7 @@ void server_prompt_cache::wait_writes() {
 size_t server_prompt_cache::pending_release_bytes() const {
     size_t res = 0;
     for (const auto & state : states) {
-        if (state.writing && state.write_release) {
+        if (state.writing && state.write_release && !state.from_peer) {
             // the bulk that goes when the file lands, as the slab it maps: the checkpoints stay
             res += state.data.main.capacity() + state.data.drft.capacity();
         }
@@ -2495,7 +2503,7 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
     // here would unlink the file the entry that just landed points at - the write-through entry of a conversation
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
-        if (&*it == &state || it->resident || !it->spilled() || it->writing ||
+        if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer ||
             it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
@@ -3058,7 +3066,7 @@ void server_prompt_cache::trim_disk() {
         const int64_t now       = ggml_time_us();
         const int64_t threshold = reap_seconds * 1000000;
         for (auto it = states.begin(); it != states.end(); ) {
-            if (it->spilled() && !it->resident && now - it->t_last_used > threshold) {
+            if (it->spilled() && !it->resident && !it->from_peer && now - it->t_last_used > threshold) {
                 SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
                         (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
                 it = erase(it);
@@ -3091,7 +3099,9 @@ void server_prompt_cache::trim_disk() {
     // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
-        auto it = lru_find(states, [](const server_prompt_cache_state & st) { return st.spilled() && !st.resident; });
+        auto it = lru_find(states, [](const server_prompt_cache_state & st) {
+            return st.spilled() && !st.resident && !st.from_peer;
+        });
 
         if (it == states.end()) {
             // dropping entries only frees their groups once those are punched, which the loop below would then
@@ -3405,7 +3415,15 @@ void server_prompt_cache::index_disk() {
         // index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the store
         // that every record has now said which groups it names
         if (!c.idx->groups.empty() || !c.idx->draft_groups.empty()) {
-            set_entry_groups(state, c.idx->groups, c.idx->draft_groups);
+            if (scan_peer) {
+                // a peer's groups are not in our stores: the list is kept so the entry can be restored from, but
+                // taking references on ids our packs never held would invent them - and a punch would then find
+                // them "unreferenced" in a store that does not contain them
+                state.groups       = c.idx->groups;
+                state.draft_groups = c.idx->draft_groups;
+            } else {
+                set_entry_groups(state, c.idx->groups, c.idx->draft_groups);
+            }
         }
 
         n_bytes          += c.bytes;
