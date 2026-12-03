@@ -959,6 +959,12 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
 // that names the file, and from the moment the write lands a prefix match can hit it.
 // 0 = skipped: the caller leaves its cursor where it is and the next boundary covers these rows again
 size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id) {
+    // [cache-wt] auto prices a grouped snapshot against its rows; a whole-state snapshot has no rows term to
+    // price it against, so the default that means "on where it is cheap" means "off here"
+    if (wt_auto) {
+        return 0;
+    }
+
     if (disk_dir.empty() || wt_tokens <= 0 || n_tokens <= 0 || n_tokens > (int) prompt.tokens.size()) {
         return 0;
     }
@@ -1153,6 +1159,38 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     for (int g = (int) groups.size(); g < n_groups; ++g) {
         const llama_pos p0 = (llama_pos) g * group_tokens;
         bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
+    }
+
+    // [cache-wt] price the boundary, once, from the bytes this snapshot is about to write. The rows of these
+    // windows are written once and never again (the seat's cursor is the group list), while `bytes_record` - the
+    // state a span cannot carry, the draft state and the checkpoint states - is written again at every boundary.
+    // So a prefill of N tokens costs about N * row_bytes_per_token + (N / wt) * bytes_record, and the distance
+    // that makes the repeated term 1/WT_AUTO_RATIO of the whole is RATIO * bytes_record / row_bytes_per_token.
+    // Priced on the qwen4exp dummy at 32-token windows: one snapshot per group is 3.9x the state, one per 128
+    // tokens is 1.0x. The same two numbers on the production shape (a 112 MiB recurrent state, 24 KiB of rows per
+    // token) sit three orders away, which is why this is a measurement and not a constant
+    if (wt_auto) {
+        const size_t n_new      = (size_t) (n_groups - (int) groups.size());
+        const size_t bytes_record = bytes_part + bytes_drft + l2_sum(ckpt_bytes);
+
+        if (n_new > 0 && bytes_span > 0 && bytes_record > 0) {
+            const uint64_t per_window = bytes_span / n_new;
+            const uint64_t want       = (uint64_t) WT_AUTO_RATIO * bytes_record * (uint64_t) group_tokens / per_window;
+
+            uint64_t aligned = ((want + (uint64_t) group_tokens - 1) / (uint64_t) group_tokens) * (uint64_t) group_tokens;
+
+            aligned = std::min<uint64_t>(std::max<uint64_t>(aligned, (uint64_t) group_tokens), 1u << 20);
+
+            wt_tokens = (int32_t) aligned;
+            wt_auto   = false;
+
+            SRV_INF(" - L2: write-through boundary set to %d tokens: a snapshot writes %.3f MiB of rows and "
+                    "rewrites %.3f MiB of state a span cannot carry (%zu window(s) of %d tokens, %.1f KiB each)\n",
+                    wt_tokens,
+                    (double) wt_tokens * per_window / (double) group_tokens / (1024.0 * 1024.0),
+                    bytes_record / (1024.0 * 1024.0), n_new, group_tokens,
+                    per_window / 1024.0);
+        }
     }
 
     // the rows past the last whole window, for a record that covers the conversation's tip. they are read like

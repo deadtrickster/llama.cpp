@@ -308,6 +308,81 @@ Items, in the order they can be landed and each one tested:
     reason to.
 - **4e** - flip `--cache-wt-tokens` to a measured default with the write amplification recorded per run (bytes written per conversation over
   the size of the state it describes), plus the phase's regression.
+  - **What was measured, first.** One 166-token conversation on the qwen4exp dummy, CPU, each configuration in a
+    fresh directory; the bytes are the L2 writer's own log lines (the record it wrote plus the group payloads it
+    appended), and the yardstick is one whole-state snapshot of the same conversation (0.362 MiB). The sweep is
+    the script `wa-sweep.py` (its table is in the run's `wa-sweep.json`):
+
+    | `--cache-wt-tokens` | window | snapshots | record MiB | rows MiB | total MiB | x the state |
+    |---|---|---|---|---|---|---|
+    | 32  | whole state | 2 | 0.483 | -     | 0.483 | 1.33 |
+    | 64  | whole state | 2 | 0.628 | -     | 0.628 | 1.73 |
+    | 32  | 32          | 5 | 1.183 | 0.240 | 1.423 | 3.93 |
+    | 64  | 32          | 2 | 0.338 | 0.194 | 0.532 | 1.47 |
+    | 128 | 32          | 1 | 0.169 | 0.194 | 0.363 | 1.00 |
+    | 64  | 64          | 2 | 0.338 | 0.194 | 0.532 | 1.47 |
+
+  - **The finding that decides the default: the rows are already 1x.** Whatever the cadence, the pack holds one
+    copy of each window (0.194-0.240 MiB here) - the seat's cursor is the group list, so a window is never
+    written twice. Everything above 1x is the record's non-row part - the state a span does not carry, the draft
+    state and the checkpoint states - rewritten at every boundary: 0.17-0.24 MiB per snapshot on this model. So
+    the question is not whether to write through but how far apart the boundaries are, and its answer is a ratio
+    of the model's own sizes: 1.5 KiB of rows per token against a 0.17 MiB state here, about 24 KiB per token
+    against a 112 MiB recurrent state (plus the checkpoint states it carries) on the production shape. A constant
+    that is near 1x on one shape is far from it on the other.
+  - **As landed: the default is a measurement.** `--cache-wt-tokens` is **-1 = auto**, and auto prices the
+    boundary at the first grouped snapshot from the bytes that snapshot is about to write -
+    `WT_AUTO_RATIO * bytes_record / row_bytes_per_token` - so the repeated part of a write is at most half the
+    total, an amplification of `1 + 1/ratio` = 1.5, on any model's numbers. Measured on the dummy at a 64-token
+    window: `write-through boundary set to 256 tokens: a snapshot writes 0.387 MiB of rows and rewrites 0.169
+    MiB of state a span cannot carry` - 1.44x, against 3.9x for a boundary at every window. The result is aligned
+    up to the window (a snapshot between windows would name rows its record cannot) and clamped to
+    [window, 1048576 tokens].
+  - **Auto is grouped-only, which is the conservative half of the change.** A model whose state cannot be
+    grouped - sliding window, multimodal, a store that would not open - writes nothing, exactly what
+    `--cache-wt-tokens 0` did, rather than getting the whole-state snapshot phase 1 measured at 12.7x.
+    `write_through()` refuses while auto is unsettled and `prompt_write_through_slot()` returns before it decides
+    a form, so there is no path from the default to a whole-state snapshot.
+  - **`--cache-group-tokens` now defaults to 256**, the window the store was designed around. The dummy's
+    256-token context cannot exercise a 256-token window - the whole conversation is one window - so the test
+    prices at 64 and the default stays a production-scale number.
+  - **Test.** `test_the_default_server_writes_through_at_a_boundary_it_prices`: with `--cache-wt-tokens` at its
+    default, a prefill leaves a pack and a v5-or-v6 record (never a v4), the log names the priced boundary and it
+    is a multiple of the window, and the conversation re-asked in the same server answers identically. Failing
+    before: the default was 0 and the cache directory stayed empty. Two companions came out of running the
+    regression:
+    `test_a_boundary_shorter_than_the_window_lands_on_the_window` - with grouping on, `--cache-wt-tokens 32` and
+    a 64-token window produce snapshots at 64 and 128 and a record at the whole windows, never between windows.
+    This is what the default flip makes load-bearing (a tight boundary is now bounded below by a window), so it
+    is pinned where the help text claims it. It documents rather than fails-before: the grouped path has behaved
+    this way since 4b, and the read is the *submit* line, since the completion line is the reaper's and lands
+    whenever the pool is next touched (measured: two submits, one completion, both files).
+    `test_auto_writes_no_whole_state` (was `test_write_through_is_off_by_default`) - auto with the store closed
+    writes nothing, and the test now proves the cache was running by hitting the RAM tier on a repeat, so the
+    negatives say "no snapshot", not "nothing happened".
+  - **What the flip cost the tests that were already there.** Three files had pinned the whole-state form:
+    `test_cache_writethrough.py` (the cadence, the adoption, the permit) and `test_cache_restore.py` (which
+    reads the spill header: its versions, its checkpoint list, its resume point) now pass
+    `--cache-group-tokens 0` explicitly, because that is the form they are about and the grouped form has its own
+    file. `test_shared_prefix_grows_the_pack_by_the_divergent_part_only` was measuring the whole-state side as a
+    *delta of the directory*, and the whole-state path erases each snapshot as the next supersedes it: the same
+    test read +0.9 MiB on one run and -1.0 MiB on another. It now measures B's tip record, which is what B costs
+    in that form, and the intermediate snapshots it wrote on the way only make the comparison kinder to the
+    groups.
+  - **Regression (phase 4e).** `unit/test_cache_ladder.py test_cache_persist.py test_cache_sleep.py
+    test_recurrent_cache_reuse.py test_slot_save.py test_slot_preempt_lifecycle.py test_cache_writethrough.py
+    test_cache_restore.py test_cache_groups.py`: **52 passed, 7 failed**, and every failure is a known one -
+    `test_a_spill_does_not_stall_a_running_generation` and `test_prompt_cache_swa_window` (both flaky on the
+    branch and on HEAD) and the five `test_slot_save.py` image cases, which fetch their media from
+    huggingface.co and fail with a name-resolution error on a box that has no network. Everything the default
+    flip actually touches is green: the four write-through cases, the whole restore file, and the seven
+    row-group cases. What the run is really testing is that these defaults turn write-through
+    on for *any* server test that passes `--slot-save-path` and can group, which is the exposure a production
+    server will have too.
+  - **What the default costs.** A server with `--slot-save-path` now writes during every prefill where grouping
+    works. The disk budget is unchanged (`--cache-disk 0` is still "no limit"), so the cache directory grows as
+    it already grew at eviction - only earlier, and with the rows shared instead of copied. The write-through
+    permit still bounds the host bytes the writer stages, and a skipped chunk costs a retry at the next boundary.
 
 ### 5. Restart-safe index
 

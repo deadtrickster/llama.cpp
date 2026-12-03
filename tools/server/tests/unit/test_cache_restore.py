@@ -148,6 +148,10 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     sp.slot_save_path = cache_dir
     sp.cache_disk = 256
     sp.cache_wt_tokens = 32   # so the conversation is on disk before any eviction happens
+    sp.cache_group_tokens = 0  # [cache-pack] this file reads the whole-state spill header (its versions, its
+                               # checkpoint list, the resume point it carries); row groups are on by default now
+                               # and write a record of a different shape. the grouped restore is
+                               # unit/test_cache_groups.py::test_grouped_server_restores_from_row_groups
     if not attention:
         # the checkpoint machinery a recurrent conversation needs to be offered reuse at all (the same trio
         # unit/test_recurrent_cache_reuse.py sets). it is what lets a regeneration reuse 164 of 168 inside a

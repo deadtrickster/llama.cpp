@@ -29,6 +29,12 @@ N_BATCH = 32
 # one entry (state + its prompt-end checkpoints, ~1 MiB on this model) is not refused outright
 RAM_MIB = 2
 
+# [cache-pack] these are the whole-state write-through tests: one file per snapshot, which is the form phase
+# 1 measured and the form the spill header layout here (see test_cache_restore.py) reads. row groups are on by
+# default now, and a grouped snapshot names whole groups instead of a token count, so this file asks for the
+# whole state explicitly. the grouped form has its own file, unit/test_cache_groups.py.
+GROUP_OFF = 0
+
 PROMPT_A = (
     "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 10
 )
@@ -49,7 +55,7 @@ def spill_files(cache_dir: str) -> list[str]:
 
 
 def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
-                cache_ram: int = RAM_MIB) -> ServerProcess:
+                group_tokens: int = GROUP_OFF, cache_ram: int = RAM_MIB) -> ServerProcess:
     # wt_tokens=None leaves --cache-wt-tokens out of the command line entirely, so the server's own default
     # is what the test measures
     if not os.path.exists(MODEL):
@@ -73,6 +79,7 @@ def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
     sp.slot_save_path = cache_dir
     sp.cache_disk = 256
     sp.cache_wt_tokens = wt_tokens
+    sp.cache_group_tokens = group_tokens
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     return sp
@@ -164,11 +171,14 @@ def test_evicting_a_written_through_conversation_writes_nothing(tmp_path):
         f"a written-through conversation was spilled to disk again: {SPILLED.findall(text)}"
 
 
-def test_write_through_is_off_by_default(tmp_path):
-    """No --cache-wt-tokens on the command line is the switch off: no write-through file, and the eviction
-    spills as before. A whole-state snapshot every wt tokens costs (N/wt + 1)/2 times the final state, so
-    the default stays off until the write itself becomes incremental (plan phase 4); passing 0 explicitly is
-    the same path."""
+def test_auto_writes_no_whole_state(tmp_path):
+    """The default (--cache-wt-tokens -1, auto) never falls back to the whole-state snapshot: with row groups
+    turned off there is nothing for auto to price, and writing a whole state every wt tokens is the 12.7x form
+    phase 1 measured - which is why the default is not simply "on". Passing 0 explicitly is the same path.
+
+    The other half - that auto does write, in the grouped form, at a boundary it measures - is
+    unit/test_cache_groups.py::test_the_default_server_writes_through_at_a_boundary_it_prices.
+    """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
@@ -178,11 +188,19 @@ def test_write_through_is_off_by_default(tmp_path):
     try:
         complete(server, PROMPT_A)
         complete(server, PROMPT_B)
+        # a repeat of A hits the RAM tier, so the cache is demonstrably running while nothing above it reaches
+        # disk: the assertions below say the snapshot is not happening, not that nothing is
+        hit = server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_A, "n_predict": 4, "cache_prompt": True})
+        assert hit.body["timings"]["cache_n"] > 0, \
+            f"precondition: even the prompt cache was cold on a repeat, so nothing here proves anything: " \
+            f"{hit.body}"
         text = read_log(log)
     finally:
         server.stop()
 
-    assert not WROTE.search(text), f"write-through ran with --cache-wt-tokens 0: {WROTE.findall(text)}"
+    assert not WROTE.search(text), \
+        f"auto wrote a whole state (it prices a boundary only for row groups): {WROTE.findall(text)}"
     assert not ADOPTED.search(text)
 
 
