@@ -394,3 +394,59 @@ def test_a_cold_prefill_keeps_the_cadence_under_a_small_chunk(tmp_path):
     assert k_last <= 1, \
         (f"the release record covered {k_last} of {m_last} windows as new: the prefill left the windows it made "
          f"whole for the release to write in one call, where the tail is at most one window. records: {records}")
+
+
+def test_a_seat_mid_walk_does_not_pay_the_rest_at_release(tmp_path):
+    """A conversation restored as a whole state, whose request ends before its walk reaches the tip. The eviction
+    at the next launch used to write every window still unwritten in one call on the server thread; now the
+    conversation keeps its cells and the walk goes a chunk per pass while the next request runs."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log_whole = str(tmp_path / "whole-state.log")
+    log_walk = str(tmp_path / "walk.log")
+
+    writer = walk_server(cache_dir, log_whole, group_tokens=0, wt_tokens=WT_TOKENS, cache_ram=16)
+    writer.start()
+    complete(writer, PROMPT_LONG)
+    writer.stop()
+
+    server = walk_server(cache_dir, log_walk, group_tokens=GROUP_TOKENS, wt_tokens=WT_TOKENS, cache_ram=16)
+    server.start()
+
+    # one short turn: a pass or two of prefill, so the walk is a few chunks in when the request ends
+    timings = complete(server, PROMPT_LONG + SENTENCE, n_predict=1)
+    n_state = int(RESTORED.findall(read_log(log_walk))[-1][0])
+    n_groups = n_state // GROUP_TOKENS
+
+    # an unrelated request on the same seat: its launch is where the finished conversation used to be evicted,
+    # and its decode passes are what the walk now spreads over
+    complete(server, PROMPT_B, n_predict=24)
+    text = read_log(log_walk)
+    server.stop()
+
+    assert timings["cache_n"] > 0, \
+        f"precondition: the request was not served from the cache at all: {log_lines(text, 'prompt cache')}"
+    assert n_groups >= 4 * CHUNK_WINDOWS, \
+        (f"precondition: the restored state covered only {n_groups} window(s), not enough for a walk to be left "
+         f"unfinished after a short turn")
+
+    kept = log_lines(text, "keeps its cells")
+    assert kept, (
+        f"the finished conversation was evicted with its walk unfinished: nothing kept its cells for the walk to "
+         f"finish, so its remaining windows went through the server thread in one call. log: "
+         f"{log_lines(text, 'purging', 'saving idle', 'L2: wrote through')[-4:]}")
+
+    # what landed, in order: no write may cover more windows than a chunk, the walk's last stretch included
+    landed = landed_records(text.splitlines())
+    landed += [(0, CHUNK_WINDOWS, CHUNK_WINDOWS) for _ in CHUNK_DONE.findall(text)]
+    assert landed, f"nothing landed after the restore: {log_lines(text, 'L2:')}"
+    worst = max(k for _, k, _ in landed)
+    assert worst <= CHUNK_WINDOWS, (
+        f"one write covered {worst} windows where a chunk is {CHUNK_WINDOWS}: the rest of the walk went through "
+         f"the server thread in one call at the conversation's eviction. writes: {landed}")
+
+    # the walk finished while the other request ran: its record names every window of the conversation
+    records = [r for r in landed if r[2] >= n_groups and r[0] > 0]
+    assert records, (
+        f"no record names the {n_groups} windows of the restored conversation: the walk did not finish while the "
+         f"next request ran. writes: {landed}")
