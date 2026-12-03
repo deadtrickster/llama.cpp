@@ -1214,9 +1214,9 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         return false;
     }
 
-    // the header is built here, on the server thread, from the entry as it is now; the buffers move into
-    // the job (a copy of common_state_buf deep-copies, a move swaps), so the entry holds none until
-    // poll_writes() brings them back for a mirror or a failed write
+    // the header is built here, on the server thread, from the entry as it is now. the job takes the buffers as a
+    // shared view (common_state_buf copies by refcount, it does not deep-copy) and the entry keeps its own until
+    // the file lands, so an entry that is on its way to disk is still readable from RAM while the write runs
     auto job = std::make_shared<l2_write_job>();
     job->path = disk_dir + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
 
@@ -1232,10 +1232,8 @@ bool server_prompt_cache::spill(server_prompt_cache_state & state, bool release_
         l2_write_header(hdr, state, packed, ckpt_bytes);
         job->header = hdr.str();
     }
-    job->main = std::move(state.data.main);
-    job->drft = std::move(state.data.drft);
-    state.data.main = common_state_buf();
-    state.data.drft = common_state_buf();
+    job->main = state.data.main;
+    job->drft = state.data.drft;
 
     if (state.uid == 0) {
         state.uid = uid_next++;
@@ -1830,6 +1828,10 @@ void server_prompt_cache::poll_writes() {
             wt_staged_bytes -= std::min(wt_staged_bytes, job->bytes + job->ckpt.size() + job->bytes_groups);
         }
     }
+    // writes whose entry went while they were running. their files go after the batch: the file is named by its
+    // tokens, so the entry that replaced this one may be landing in this very batch, behind the orphan
+    std::vector<std::string> orphans;
+
     for (auto & job : done) {
         auto it = states.begin();
         for (; it != states.end(); ++it) {
@@ -1838,11 +1840,9 @@ void server_prompt_cache::poll_writes() {
             }
         }
         if (it == states.end()) {
-            // the entry went while its write was in flight (loaded into a slot and superseded, dropped):
-            // the file is an orphan
-            SRV_INF(" - L2: dropping the orphaned file of %d tokens, its entry went: %s\n",
-                    job->n_tokens, job->path.c_str());
-            std::remove(job->path.c_str());
+            // the entry went while its write was in flight (loaded into a slot and superseded, dropped): the file
+            // has no index entry any more
+            orphans.push_back(job->path);
             continue;
         }
         auto & state = *it;
@@ -1856,9 +1856,7 @@ void server_prompt_cache::poll_writes() {
                 continue;
             }
             SRV_WRN(" - L2: %s for %s, the entry stays in RAM\n", job->err.c_str(), job->path.c_str());
-            state.data.main = std::move(job->main);
-            state.data.drft = std::move(job->drft);
-            state.write_release = false;
+            state.write_release = false; // the entry never gave its buffers up: the shared view was all there was
             continue;
         }
         state.spill_path  = job->path;
@@ -1868,14 +1866,13 @@ void server_prompt_cache::poll_writes() {
             // the entry never held these bytes: the file is its only copy, so it is a disk-only index entry
             state.resident = false;
         } else if (state.write_release) {
-            // the job's buffers are dropped with it: the mapping goes back to common_state_buf's pool
-            state.resident = false;
-        } else {
-            // a mirror: the entry stays resident, its buffers come back
-            state.data.main = std::move(job->main);
-            state.data.drft = std::move(job->drft);
-            state.data.tail = std::move(job->tail);
+            // the file is the copy now: the entry gives its view back and the mapping returns to
+            // common_state_buf's pool
+            state.data.main = common_state_buf();
+            state.data.drft = common_state_buf();
+            state.resident  = false;
         }
+        // else a mirror: the entry kept its buffers through the write, which is the point of a mirror
         const double t_ms = (ggml_time_us() - job->t_start) / 1000.0;
         const size_t written = job->bytes + job->ckpt.size();
         SRV_INF(" - L2: %s %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) to %s\n",
@@ -1899,6 +1896,21 @@ void server_prompt_cache::poll_writes() {
 
         // the longer snapshot of this conversation has landed: the older file it supersedes goes now, never before
         release_superseded(state);
+    }
+
+    for (const auto & path : orphans) {
+        bool held = false;
+        for (const auto & state : states) {
+            if (state.spill_path == path) {
+                held = true;
+                break;
+            }
+        }
+        SRV_INF(" - L2: dropping the orphaned file, its entry went%s: %s\n",
+                held ? " (kept: another entry names it)" : "", path.c_str());
+        if (!held) {
+            std::remove(path.c_str());
+        }
     }
 }
 
@@ -1969,8 +1981,14 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
 }
 
 bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
+    // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
+    // conversation is still readable from RAM and the load need not wait for the file
+    if (state.resident && state.size() > 0) {
+        return true;
+    }
+
     if (state.writing) {
-        wait_write(state); // its file is being written right now: let it land
+        wait_write(state); // the bytes are in the writer's hands, not the entry's: let the file land
     }
     if (state.resident) {
         return true; // already in RAM, resident or mirrored
