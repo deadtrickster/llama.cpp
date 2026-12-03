@@ -742,6 +742,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // setup clean up function, to be called before exit
     auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
+        // a sleeping server must not be woken on the way out: the wake loads the model, and a stop that spends
+        // minutes loading the model it is about to free is a stop the supervisor kills
+        ctx_server.begin_shutdown();
         // first, while the llama_context and backend are still up: the destructor runs after
         // llama_backend_free() below, and not at all when killed during shutdown (router children)
         ctx_server.flush_prompt_cache();

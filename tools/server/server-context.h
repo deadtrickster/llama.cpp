@@ -75,6 +75,8 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
 
+    // tell the queue a stop is coming, before anything that can block is torn down
+    void begin_shutdown();
     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
