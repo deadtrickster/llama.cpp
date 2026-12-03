@@ -677,8 +677,8 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t checkpoint_max_gap  = 0;     // exponential thinning never leaves two kept checkpoints further apart than this (0 = no floor)
-    // [cache-grid] absolute placement: the schedule fallback measures from the last checkpoint, so its positions
-    // drift (a chain of min_step + 1) and nothing about a conversation on disk says where a resume point sits
+    // absolute placement: the schedule fallback measures from the last checkpoint, so its positions drift
+    // (a chain of min_step + 1) and nothing about a conversation on disk says where a resume point sits
     int32_t checkpoint_grid     = 8192;  // take a context checkpoint at every multiple of N tokens, so a request that diverges from a restored conversation re-prefills at most N (0 = relative placement only)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
@@ -686,19 +686,16 @@ struct common_params {
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
-    // [cache-wt] -1 = auto: the boundary is chosen from what a snapshot costs this model, and write-through is
-    // on only where that computation is possible - which means row groups. A whole-state snapshot writes
-    // (N/wt + 1)/2 times the final state (~12.7x at wt=4096 over 100k tokens), so auto turns itself off for a
-    // model that cannot be grouped instead of turning on the expensive form. 0 = off, N = that many tokens
+    // -1 = auto: on only where a snapshot of this model can be priced, which means row groups; a whole-state
+    // snapshot writes (N/wt + 1)/2 times the final state, so auto declines that form rather than pay it
     int32_t cache_wt_tokens      = -1;      // min tokens past the written point before a prefill chunk is written through (-1 = auto, 0 = off)
-    // [cache-pack] the row-group window. With it on, a write-through snapshot writes the groups past the seat's
-    // written point instead of the whole state, and its file names those groups (docs/cache-tier-plan.md phase 4).
-    // 256 tokens is the window the store was designed around: one copy of a shared prefix, and a group small
-    // enough that a divergent conversation adds one of them rather than a state
+    // the row-group window: with it on, a write-through snapshot writes only the groups past the seat's written
+    // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
+    // prefix, and small enough that a divergent conversation adds a group rather than a whole state
     int32_t cache_group_tokens   = 256;
-    int32_t cache_wt_permit_mib  = 0;    // [cache-wt] host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
-    int32_t cache_restore_unit_mib = 256; // [cache-restore] read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
-    int32_t cache_spill_ckpt_mib   = 512; // [cache-grid] spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
+    int32_t cache_wt_permit_mib  = 0;    // host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
+    int32_t cache_restore_unit_mib = 256; // read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
+    int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
 
     // llama-connect params
     bool        server_connect      = false;

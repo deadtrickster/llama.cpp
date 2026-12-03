@@ -5,18 +5,10 @@ import re
 import pytest
 from utils import *
 
-# [cache-wt] Write-through: the KV rows a request prefills reach the disk tier while the request is still
-# running, instead of only when eviction frees the RAM that holds them. Two properties, neither of them
-# visible in a response body, both read out of the server log:
-#
-#   - a prefill of N chunks produces N disk writes BEFORE the request finishes
-#   - evicting that conversation afterwards writes nothing new: its rows are already in a file, so the
-#     save adopts it instead of copying the KV out of the pool a second time
-#
-# The model is the tiny qwen4exp (recurrent GDN + QSA attention + MoE, 18 MB) under .test-models: its
-# recurrent state makes a whole-sequence snapshot the unit of both the write and the restore, which is what
-# these tests are about. CPU only, and the model is a test input rather than a download, so the tests skip
-# when it is not there.
+# Write-through: the KV rows a request prefills reach the disk tier while the request is still running, not
+# only when eviction frees the RAM holding them. Two properties, both read out of the server log: a prefill of
+# N chunks produces N disk writes BEFORE the request finishes, and evicting it afterwards writes nothing new -
+# the save adopts the file instead of copying the KV out of the pool a second time.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -26,13 +18,12 @@ WT_TOKENS = 32
 N_BATCH = 32
 
 # the RAM tier has to be small enough that a second conversation pushes the first out, and big enough that
-# one entry (state + its prompt-end checkpoints, ~1 MiB on this model) is not refused outright
+# one entry (state + its prompt-end checkpoints) is not refused outright
 RAM_MIB = 2
 
-# [cache-pack] these are the whole-state write-through tests: one file per snapshot, which is the form phase
-# 1 measured and the form the spill header layout here (see test_cache_restore.py) reads. row groups are on by
-# default now, and a grouped snapshot names whole groups instead of a token count, so this file asks for the
-# whole state explicitly. the grouped form has its own file, unit/test_cache_groups.py.
+# whole-state write-through: one file per snapshot, the form the spill header layout reads (see
+# test_cache_restore.py). Row groups are on by default, so these tests ask for the whole state explicitly; the
+# grouped form has its own file, unit/test_cache_groups.py.
 GROUP_OFF = 0
 
 PROMPT_A = (
@@ -102,7 +93,7 @@ def read_log(path: str) -> str:
 
 def log_lines(text: str, *needles: str) -> list[str]:
     """the lines a verdict rests on, for the assertion message: a cache decision that did not happen is
-    invisible in a count, and re-running with a hand-started server costs a minute per guess"""
+    invisible in a count, so the failure has to say which lines the verdict was taken from"""
     return [line for line in text.splitlines() if any(needle in line for needle in needles)]
 
 
@@ -135,7 +126,7 @@ def test_write_through_lands_during_prefill(tmp_path):
 
     # and the last one is still inside the request. the submit is the line that has to be inside it: the
     # matching completion line is logged by the reaper, which runs whenever the server thread next touches the
-    # pool and so can land after the release line (measured on a loaded box)
+    # pool, so it can land after the release line
     assert text.rindex("to the disk cache") < text.index("stop processing"), \
         "the last write-through was submitted after the request finished"
 
@@ -173,10 +164,10 @@ def test_evicting_a_written_through_conversation_writes_nothing(tmp_path):
 
 def test_auto_writes_no_whole_state(tmp_path):
     """The default (--cache-wt-tokens -1, auto) never falls back to the whole-state snapshot: with row groups
-    turned off there is nothing for auto to price, and writing a whole state every wt tokens is the 12.7x form
-    phase 1 measured - which is why the default is not simply "on". Passing 0 explicitly is the same path.
+    turned off there is nothing for auto to price, and a whole state every wt tokens is what the whole-state
+    path costs, which is why the default is not simply "on". Passing 0 explicitly is the same path.
 
-    The other half - that auto does write, in the grouped form, at a boundary it measures - is
+    The other half - that auto does write, in the grouped form, at a boundary it prices - is
     unit/test_cache_groups.py::test_the_default_server_writes_through_at_a_boundary_it_prices.
     """
     cache_dir = str(tmp_path / "cache")

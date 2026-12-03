@@ -844,21 +844,9 @@ struct case_comp_padding : ctx_test {
     }
 };
 
-// [cache-span] the row store's round trip: read the KV rows of a position window, write them into a sequence
-// that already holds other rows, and generate from the result. this is what phase 4 of docs/cache-tier-plan.md
-// asks the library for - the server writes a conversation to disk in 256-token groups and reads them back, so a
-// window has to select exactly its own rows and reading one has to ADD to a sequence instead of replacing it.
-//
-// three properties, in the order the store needs them:
-//   1. a conversation restored from one span replays the baseline. the window is not a session file: no recurrent
-//      state travels in it (one row per sequence, no position to file it under), so a hybrid needs its
-//      PARTIAL_ONLY state alongside - which is exactly what a context checkpoint already carries
-//   2. the order the groups arrive in does not matter. a record reads its groups in whatever order the store
-//      finds them in, and a group that replaced its neighbours would leave the last one read as the conversation
-//   3. the bytes of a window do not depend on how the pool placed the rows. that is what lets two conversations
-//      sharing a prefix share the stored groups - read the same window out of a context whose cells hold it in
-//      the other order and the two buffers must be equal, byte for byte, or the content hash keys the same KV
-//      to two groups and the phase buys nothing
+// the row store's round trip: read a position window's rows, write them into a sequence that already holds other
+// rows, generate, compare. A span carries no recurrent state (a hybrid needs its PARTIAL_ONLY state alongside),
+// arrival order must not matter, and a window's bytes must not depend on how the pool placed the rows.
 struct case_kv_span : ctx_test {
     const char * name() const override { return "kv_span"; }
 
@@ -881,14 +869,10 @@ struct case_kv_span : ctx_test {
             return case_result::skip("the model has no row-addressable state to group");
         }
 
-        // decode everything but the last token. that is the depth a record is written at: the rows it holds and
-        // the recurrent state it carries are both the state after these tokens and before the next one. the last
-        // token is replayed after each restore, the way load_state_replay_last() replays it for a session file -
-        // a replay is also what produces the logits buffer that generate_tokens_compare() reads, because a
-        // restore does not run a forward pass and cannot produce one
-        //
-        // not common_prompt_batch_decode: it takes the *last* n_new tokens of the list, and what is wanted here
-        // is the first n-1
+        // decode everything but the last token: a record is written at that depth, where its rows and its
+        // recurrent state both sit. The last token is replayed after each restore, which is also what produces
+        // the logits buffer generate_tokens_compare() reads. Not common_prompt_batch_decode: it takes the LAST
+        // n_new tokens of the list.
         llama_tokens prefix(mr.tokens.begin(), mr.tokens.end() - 1);
 
         {
