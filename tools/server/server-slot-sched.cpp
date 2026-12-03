@@ -5,6 +5,7 @@
 #include "common.h"
 #include "llama.h"
 #include "log.h"
+#include "hash/xxhash/xxhash.h" // the record sections' checksums, the same hash the row groups are named by
 
 #include <algorithm>
 #include <chrono>
@@ -133,6 +134,47 @@ static const uint32_t L2_SPILL_VERSION_GROUPS = 5;
 // stops at 5 refuses 6 the way it refuses an unknown version
 static const uint32_t L2_SPILL_VERSION_TAIL = 6;
 
+// v7: the grouped record with its payload as sections, each one {u64 len, bytes, u64 checksum}, and a manifest at
+// the END of the file listing them with their offsets, saying how long the record is and carrying a checksum of
+// itself. Last on purpose: nothing written before it can say the file is finished, so a writer that stopped
+// half-way leaves no manifest rather than a manifest that lies. Whole-state records stay v4 - a grouped record is
+// the one that can arrive half-written and still hold a conversation worth reading
+static const uint32_t L2_SPILL_VERSION_SECTIONS = 7;
+
+// which section a manifest entry names, in the order the writer lays them down
+enum l2_section_id : uint32_t {
+    L2_SECTION_MAIN = 1, // the state a span does not carry: a hybrid's recurrent half, a dense model's framing
+    L2_SECTION_DRFT = 2, // the draft model's state
+    L2_SECTION_CKPT = 3, // the carried checkpoint states, concatenated in header order
+    L2_SECTION_TAIL = 4, // the rows past the last whole window, which only a conversation's tip record has
+};
+
+// one section as the manifest describes it. The offset is from the start of the file, so a reader goes straight
+// to what it wants instead of walking past everything before it
+struct l2_section_ref {
+    uint32_t id     = 0;
+    uint64_t offset = 0;
+    uint64_t len    = 0;
+    uint64_t crc    = 0;
+};
+
+static const uint32_t L2_MANIFEST_MAGIC = 0x4C324D46; // "L2MF", the manifest at the end of a v7 record
+static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 bytes a v7 record ends with
+
+// the envelope this build writes a grouped record in. 6 is a test hook: it puts a record down the way the build
+// before this one did, so the read path for an older record can be tested at all. A fixture could not do it - the
+// model key carries the model file's size and mtime, so a checked-in record would not be recognised on another
+// box - and a version below 6 would drop the tip's rows, which is a behaviour change, not an envelope
+static uint32_t l2_record_version_want() {
+    static const uint32_t want = []() {
+        const char * e = std::getenv("LLAMA_SERVER_L2_RECORD_VERSION");
+        return (e != nullptr && std::atoi(e) == (int) L2_SPILL_VERSION_TAIL)
+            ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_SECTIONS;
+    }();
+
+    return want;
+}
+
 // append-only writer for the fixed-size header section, built in memory so its length is known first
 struct l2_header_writer {
     std::vector<char> buf;
@@ -194,6 +236,9 @@ struct server_prompt_cache::l2_write_job {
     bool        release_ram = false;
     bool        through     = false; // [cache-wt] a write-through copy: the entry never held these bytes
     int         n_tokens = 0;
+    // the record's version, which decides how the payload behind the header is laid out: v4 back to back, v7 as
+    // sections with a manifest. The header carries it too; the writer needs it before the header is on disk
+    uint32_t    version  = L2_SPILL_VERSION;
     int64_t     t_start = 0;
     int         status = 0;       // 0 in flight, 1 written, -1 failed
     std::string err;
@@ -236,6 +281,10 @@ struct l2_spill_index_entry {
     // after the checkpoint states. The window is in the group list, the length is in the tokens, so a reader
     // knows which positions the tail holds without being told - but only once it knows the block is there
     bool has_tail = false;
+
+    // [cache-index] v7: the record's sections as its manifest names them. Empty for a record that predates the
+    // manifest, and a record whose manifest cannot be read is not indexed at all
+    std::vector<l2_section_ref> sections;
 };
 
 // FNV-1a over a byte range, used for both the model fingerprint and the per-prompt part of a file name
@@ -382,10 +431,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_TAIL) {
+    if (version < 2 || version > L2_SPILL_VERSION_SECTIONS) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_TAIL);
+                path.c_str(), version, L2_SPILL_VERSION_SECTIONS);
         return false;
     }
 
@@ -487,7 +536,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
             out->groups.push_back(g);
         }
 
-        out->has_tail = version >= L2_SPILL_VERSION_TAIL;
+        // a v6 record always carries the tail block. A v7 one carries it only when the manifest names a tail
+        // section - the version says how the payload is laid out, not what is in it - so the caller that reads the
+        // manifest sets this
+        out->has_tail = version == L2_SPILL_VERSION_TAIL;
     }
 
     return true;
@@ -591,6 +643,236 @@ static bool l2_read_vec_units(std::ifstream & f, V & v, size_t unit_bytes,
             return false;
         }
         off += len;
+    }
+
+    return true;
+}
+
+//
+// [cache-index] v7: the record's payload as sections, and the manifest that closes the file.
+//
+
+// XXH64 over a byte range. xxhash does not read the pointer for a length of 0 and a declaration annotated
+// nonnull says otherwise, so an empty section hashes a byte nobody looks at
+static uint64_t l2_crc(const void * p, uint64_t n) {
+    static const char none = 0;
+    return XXH64(n > 0 ? p : (const void *) &none, n, 0);
+}
+
+static const l2_section_ref * l2_find_section(const std::vector<l2_section_ref> & sections, uint32_t id) {
+    for (const auto & s : sections) {
+        if (s.id == id) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
+// lays sections down at the current position - {u64 len, bytes, u64 crc}, the block a v6 record already writes
+// with a checksum on the end - and keeps the offsets the manifest has to name. The offset is carried rather than
+// asked for, because the caller knows where the payload starts and an ostream that has to seek to tell you is a
+// writer that can get out of step with itself
+struct l2_section_writer {
+    std::ostream &              f;
+    uint64_t                    offset;
+    std::vector<l2_section_ref> refs;
+
+    l2_section_writer(std::ostream & f_, uint64_t offset_) : f(f_), offset(offset_) {}
+
+    template <typename V>
+    void put(uint32_t id, const V & v) {
+        const uint64_t n   = v.size();
+        const uint64_t crc = l2_crc(v.data(), n);
+
+        f.write(reinterpret_cast<const char *>(&n), sizeof(n));
+        if (n > 0) {
+            f.write(reinterpret_cast<const char *>(v.data()), (std::streamsize) n);
+        }
+        f.write(reinterpret_cast<const char *>(&crc), sizeof(crc));
+
+        refs.push_back({ id, offset, n, crc });
+        offset += sizeof(uint64_t) + n + sizeof(uint64_t);
+    }
+};
+
+// the manifest: what sections the file holds, where they are, how long the record is. Built in memory so its own
+// checksum covers everything in it, and its length is what the trailer carries - which is how a reader finds it
+// without knowing how many sections to expect
+static std::string l2_make_manifest(uint32_t version, const std::vector<l2_section_ref> & sections,
+        uint64_t record_bytes) {
+    std::string out;
+
+    const auto put = [&out](uint32_t v) { out.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
+    const auto put64 = [&out](uint64_t v) { out.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
+
+    put(L2_MANIFEST_MAGIC);
+    put(version);
+    put((uint32_t) sections.size());
+
+    for (const auto & s : sections) {
+        put(s.id);
+        put64(s.offset);
+        put64(s.len);
+        put64(s.crc);
+    }
+
+    put64(record_bytes);
+    put64(l2_crc(out.data(), out.size()));
+
+    return out;
+}
+
+// the manifest a v7 record ends with, found from the end of the file. false means the record is not a finished
+// record: no trailer, a manifest that does not hash, a file shorter than the manifest says it is. That is the
+// whole reason the manifest is written last - it is the only thing in the file that can say the file is complete
+static bool l2_read_manifest(std::ifstream & f, const std::string & path, uint32_t version_want,
+        std::vector<l2_section_ref> & sections, uint64_t & record_bytes) {
+    const uint64_t trailer_bytes = sizeof(uint64_t) + sizeof(uint32_t);
+
+    f.seekg(0, std::ios::end);
+    const uint64_t size = (uint64_t) f.tellg();
+    if (size < trailer_bytes) {
+        return false;
+    }
+
+    f.seekg((std::streamoff) (size - trailer_bytes));
+
+    uint64_t manifest_len = 0;
+    uint32_t trailer      = 0;
+    // 4 bytes of magic, 4 of version, 4 of count, 8 of length, 8 of checksum: a manifest smaller than that is
+    // not a manifest, and one that runs off the start of the file is a torn write rather than a puzzle
+    if (!f.read(reinterpret_cast<char *>(&manifest_len), sizeof(manifest_len)) ||
+        !f.read(reinterpret_cast<char *>(&trailer), sizeof(trailer)) ||
+        trailer != L2_TRAILER_MAGIC ||
+        manifest_len < 3 * sizeof(uint32_t) + 2 * sizeof(uint64_t) ||
+        manifest_len > size - trailer_bytes) {
+        SRV_WRN(" - L2: no manifest trailer in %s\n", path.c_str());
+        return false;
+    }
+
+    std::vector<char> buf(manifest_len);
+    f.seekg((std::streamoff) (size - trailer_bytes - manifest_len));
+    if (!f.read(buf.data(), (std::streamsize) manifest_len)) {
+        SRV_WRN(" - L2: truncated manifest in %s\n", path.c_str());
+        return false;
+    }
+
+    l2_header_reader r(buf);
+
+    uint32_t magic = 0, version = 0, n_sections = 0;
+    uint64_t crc = 0;
+
+    if (!r.get(magic) || magic != L2_MANIFEST_MAGIC || !r.get(version) || version != version_want ||
+        !r.get(n_sections) || n_sections > 8) {
+        SRV_WRN(" - L2: malformed manifest in %s\n", path.c_str());
+        return false;
+    }
+
+    std::vector<l2_section_ref> parsed;
+    parsed.reserve(n_sections);
+
+    for (uint32_t i = 0; i < n_sections; ++i) {
+        l2_section_ref s;
+        if (!r.get(s.id) || !r.get(s.offset) || !r.get(s.len) || !r.get(s.crc)) {
+            SRV_WRN(" - L2: malformed manifest entry in %s\n", path.c_str());
+            return false;
+        }
+        parsed.push_back(s);
+    }
+
+    uint64_t bytes = 0;
+    if (!r.get(bytes) || !r.get(crc)) {
+        SRV_WRN(" - L2: truncated manifest in %s\n", path.c_str());
+        return false;
+    }
+
+    // everything up to the checksum the writer put there - taken from the cursor rather than recomputed, so the
+    // two ends of the format cannot drift apart one field at a time
+    if (crc != l2_crc(buf.data(), (uint64_t) (r.p - buf.data()) - sizeof(uint64_t))) {
+        SRV_WRN(" - L2: manifest of %s does not match its checksum\n", path.c_str());
+        return false;
+    }
+
+    // the manifest's word on the record's length is the one that decides whether the file is finished, so it is
+    // checked against the file before anything inside it is trusted
+    if (bytes > size) {
+        SRV_WRN(" - L2: %s is %llu bytes, the manifest says %llu - the write did not finish\n",
+                path.c_str(), (unsigned long long) size, (unsigned long long) bytes);
+        return false;
+    }
+
+    for (const auto & s : parsed) {
+        if (s.offset + s.len > bytes) {
+            SRV_WRN(" - L2: manifest of %s names section %u past the end of the record\n",
+                    path.c_str(), s.id);
+            return false;
+        }
+    }
+
+    sections      = std::move(parsed);
+    record_bytes  = bytes;
+
+    return true;
+}
+
+// one section at the current position, read in units so that a section of several GiB yields to the task queue
+// the way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may
+// be null, in which case the file's own length/checksum pair is all there is to go on - which still says whether
+// the bytes landed
+template <typename V>
+static bool l2_read_section_units(std::ifstream & f, const std::string & path, const char * name,
+        const l2_section_ref * sec, V & v, size_t unit_bytes,
+        const std::function<void(const std::function<void()> &)> & run, bool with_crc) {
+    uint64_t n = 0;
+    if (!f.read(reinterpret_cast<char *>(&n), sizeof(n))) {
+        SRV_WRN(" - L2: truncated %s section in %s\n", name, path.c_str());
+        return false;
+    }
+
+    if (sec != nullptr && n != sec->len) {
+        SRV_WRN(" - L2: %s section of %s is %llu bytes, the manifest says %llu\n", name, path.c_str(),
+                (unsigned long long) n, (unsigned long long) sec->len);
+        return false;
+    }
+
+    v.resize(n);
+
+    for (size_t off = 0; off < n;) {
+        const size_t len = unit_bytes > 0 ? std::min<size_t>(unit_bytes, n - off) : (size_t) (n - off);
+        char *       dst = reinterpret_cast<char *>(v.data()) + off;
+
+        bool ok = false;
+        run([&] { ok = (bool) f.read(dst, (std::streamsize) len); });
+
+        if (!ok) {
+            SRV_WRN(" - L2: truncated %s section in %s (%zu of %llu bytes)\n", name, path.c_str(), off,
+                    (unsigned long long) n);
+            return false;
+        }
+
+        off += len;
+    }
+
+    uint64_t crc = 0;
+    if (with_crc && !f.read(reinterpret_cast<char *>(&crc), sizeof(crc))) {
+        SRV_WRN(" - L2: truncated %s section in %s: no checksum\n", name, path.c_str());
+        return false;
+    }
+
+    // two checks, because they catch different things: the bytes against the checksum that travelled with them
+    // says the write landed, and the bytes against the manifest's copy says this is the section that was meant to
+    // be here. A record that fails either one is not this conversation's state, and installing it would answer
+    // with somebody else's KV. Hashed over the whole buffer rather than as it arrived: the streaming handle is
+    // opaque in this xxhash and one pass at 20 GB/s is not what a restore costs
+    if (with_crc && crc != l2_crc(v.data(), n)) {
+        SRV_WRN(" - L2: %s section of %s does not match its checksum (%llu bytes)\n", name, path.c_str(),
+                (unsigned long long) n);
+        return false;
+    }
+
+    if (sec != nullptr && crc != sec->crc) {
+        SRV_WRN(" - L2: %s section of %s is not the one its manifest names\n", name, path.c_str());
+        return false;
     }
 
     return true;
@@ -1276,11 +1558,17 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         server_prompt_cache_state hdr_state;
         hdr_state.prompt = prefix.clone();
 
-        // a record with a tail is a v6: the block is behind the checkpoint states and a v5 reader would read
-        // past the end of what it knows to expect
-        const uint32_t version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
+        // at v7 the tail is a section like any other, so the version says how the payload is laid out and the
+        // manifest says what is in it. Below v7 the shape decided the version, because a v6 reader expects a tail
+        // block and a v5 reader stops before one
+        uint32_t version = l2_record_version_want();
 
-        job->header = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out);
+        if (version < L2_SPILL_VERSION_SECTIONS) {
+            version = bytes_tail > 0 ? L2_SPILL_VERSION_TAIL : L2_SPILL_VERSION_GROUPS;
+        }
+
+        job->version = version;
+        job->header  = l2_make_header(version, hdr_state, packed, ckpt_bytes, &groups_out);
     }
 
     try {
@@ -1454,14 +1742,40 @@ void server_prompt_cache::l2_worker() {
                 job->err = "cannot open for writing";
             } else {
                 f.write(job->header.data(), (std::streamsize) job->header.size());
-                l2_write_vec(f, job->main);
-                l2_write_vec(f, job->drft);
-                l2_write_vec(f, job->ckpt); // [cache-grid] the carried checkpoint states, empty when none were picked
-                if (job->has_tail) {
-                    // [cache-pack] v6: the rows between the last whole window and the tip, after everything a v5
-                    // record carried. A reader that does not know the block is there stops one block short
-                    l2_write_vec(f, job->tail);
+
+                if (job->version >= L2_SPILL_VERSION_SECTIONS) {
+                    // the payload as sections, then the manifest that says where they are and how long the file
+                    // is, then the fixed trailer that says where the manifest is. Last, so that a write which did
+                    // not finish has no manifest to be believed by
+                    l2_section_writer sec(f, (uint64_t) job->header.size());
+
+                    sec.put(L2_SECTION_MAIN, job->main);
+                    sec.put(L2_SECTION_DRFT, job->drft);
+                    sec.put(L2_SECTION_CKPT, job->ckpt);
+
+                    if (job->has_tail) {
+                        sec.put(L2_SECTION_TAIL, job->tail);
+                    }
+
+                    const std::string manifest = l2_make_manifest(job->version, sec.refs, sec.offset);
+
+                    f.write(manifest.data(), (std::streamsize) manifest.size());
+
+                    const uint64_t manifest_len = manifest.size();
+                    f.write(reinterpret_cast<const char *>(&manifest_len), sizeof(manifest_len));
+                    f.write(reinterpret_cast<const char *>(&L2_TRAILER_MAGIC), sizeof(L2_TRAILER_MAGIC));
+                } else {
+                    l2_write_vec(f, job->main);
+                    l2_write_vec(f, job->drft);
+                    l2_write_vec(f, job->ckpt); // [cache-grid] the carried checkpoint states, empty when none were picked
+
+                    if (job->has_tail) {
+                        // [cache-pack] v6: the rows between the last whole window and the tip, after everything a v5
+                        // record carried. A reader that does not know the block is there stops one block short
+                        l2_write_vec(f, job->tail);
+                    }
                 }
+
                 f.flush();
                 if (!f.good()) {
                     job->status = -1;
@@ -1699,6 +2013,24 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return false;
     }
 
+    // [cache-index] v7: the manifest at the end of the file is what says the record was finished, and it is the
+    // only thing that names the sections inside it. Behind a manifest that is not there the bytes are whatever a
+    // write managed to land, so this conversation is a miss and the caller prefills - the same verdict a torn
+    // file gets from every other reader here, and the one that keeps a half-written record from answering
+    std::vector<l2_section_ref> sections;
+    const bool                  sectioned = version >= L2_SPILL_VERSION_SECTIONS;
+
+    if (sectioned) {
+        uint64_t record_bytes = 0;
+
+        if (!l2_read_manifest(f, state.spill_path, version, sections, record_bytes)) {
+            return false; // l2_read_manifest said which of its checks the record failed
+        }
+
+        // the version says how the payload is laid out at v7, not what is in it, so the tail comes from the manifest
+        hdr_entry.has_tail = l2_find_section(sections, L2_SECTION_TAIL) != nullptr;
+    }
+
     if (!state.groups.empty()) {
         if (!(hdr_entry.groups == state.groups) || hdr_entry.has_tail != state.spilled_tail) {
             SRV_WRN(" - L2: %s no longer holds the %zu row groups this entry names - treating it as a miss\n",
@@ -1744,8 +2076,28 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         }
     };
 
-    if (!l2_read_vec_units(f, state.data.main, unit_bytes, run) ||
-        !l2_read_vec_units(f, state.data.drft, unit_bytes, run)) {
+    // one payload block. For a v7 record the manifest names its offset, its length and the checksum its bytes have
+    // to match, and a block the manifest does not name is not in the file; for a v4-v6 record the blocks follow one
+    // another and only their length prefixes say where one ends
+    const auto block = [&](uint32_t id, const char * name, auto & v) {
+        const l2_section_ref * sec = nullptr;
+
+        if (sectioned) {
+            sec = l2_find_section(sections, id);
+
+            if (sec == nullptr) {
+                SRV_WRN(" - L2: the manifest of %s names no %s section\n", state.spill_path.c_str(), name);
+                return false;
+            }
+
+            f.seekg((std::streamoff) sec->offset);
+        }
+
+        return l2_read_section_units(f, state.spill_path, name, sec, v, unit_bytes, run, sectioned);
+    };
+
+    if (!block(L2_SECTION_MAIN, "main", state.data.main) ||
+        !block(L2_SECTION_DRFT, "drft", state.data.drft)) {
         SRV_WRN(" - L2: truncated payload in %s\n", state.spill_path.c_str());
         return false;
     }
@@ -1757,7 +2109,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
 
     if (version >= 4) {
         std::vector<char> blob;
-        if (!l2_read_vec_units(f, blob, unit_bytes, run)) {
+        if (!block(L2_SECTION_CKPT, "checkpoint", blob)) {
             SRV_WRN(" - L2: truncated checkpoint states in %s\n", state.spill_path.c_str());
             return false;
         }
@@ -1809,7 +2161,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     // [cache-pack] v6: the rows between the last whole window and the tip. They come back as a span and are
     // installed by install_groups() after the groups, which is the only order that puts one cell per position
     if (state.spilled_tail) {
-        if (!l2_read_vec_units(f, state.data.tail, unit_bytes, run)) {
+        if (!block(L2_SECTION_TAIL, "tail", state.data.tail)) {
             SRV_WRN(" - L2: truncated tail rows in %s\n", state.spill_path.c_str());
             return false;
         }
@@ -2215,12 +2567,31 @@ void server_prompt_cache::index_disk() {
     std::vector<llama_tokens> roots;
     size_t n_superseded = 0;
     size_t n_grouped    = 0;
+    size_t n_torn       = 0;
     for (auto & c : found) {
         std::ifstream f(c.path, std::ios::binary);
-        if (!f || !l2_read_header(f, c.path, has_mtmd, c.idx.get()) || c.idx->tokens.size() == 0) {
+        uint32_t      version = 0;
+
+        if (!f || !l2_read_header(f, c.path, has_mtmd, c.idx.get(), &version) || c.idx->tokens.size() == 0) {
             c.n_tokens = -1; // unreadable or empty: left where it is, not judged, not indexed
             continue;
         }
+
+        // [cache-index] a v7 record is only a record when its manifest is there: it is the last thing the writer
+        // puts down, so a file that stopped half-way has none - and behind it are the bytes it managed to land,
+        // which are not a conversation. Left on disk (a later write to the same path replaces it) and not indexed
+        if (version >= L2_SPILL_VERSION_SECTIONS) {
+            uint64_t record_bytes = 0;
+
+            if (!l2_read_manifest(f, c.path, version, c.idx->sections, record_bytes)) {
+                c.n_tokens = -1;
+                n_torn++;
+                continue;
+            }
+
+            c.idx->has_tail = l2_find_section(c.idx->sections, L2_SECTION_TAIL) != nullptr;
+        }
+
         f.close();
 
         if (grouped_record(*c.idx) && !packs) {
@@ -2256,6 +2627,11 @@ void server_prompt_cache::index_disk() {
     if (n_grouped > 0) {
         SRV_INF(" - L2: %zu record(s) on disk name row groups and the pack store is not open; those conversations "
                 "prefill and their files are left alone\n", n_grouped);
+    }
+
+    if (n_torn > 0) {
+        SRV_INF(" - L2: %zu record(s) on disk have no usable manifest - their write did not finish; those "
+                "conversations prefill and their files are left alone\n", n_torn);
     }
 
     // live snapshots newest first, so a budget smaller than what is on disk keeps the most recently used
