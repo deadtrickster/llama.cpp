@@ -397,6 +397,10 @@ struct server_sequence {
     // live one, this one waits with the prompt and returns on re-seat
     int wt_n_tokens = 0;
 
+    // the whole windows the seat had seen at its last write-through pass: the ones it has written fewer than are
+    // its backlog, which a pass walks a chunk of; the rest it made whole itself and writes in full
+    int wt_n_whole = 0;
+
     // the row groups of those same tokens, and therefore the window the next snapshot continues at; it
     // travels with wt_n_tokens because both describe the same written point
     std::vector<cache_group_id> wt_groups;
@@ -581,6 +585,9 @@ struct server_slot {
     // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
+    // the whole windows seen at the last write-through pass, the line between the backlog and this pass's own windows
+    int wt_n_whole = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false) const {
         return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens,
                 wt_groups.empty() ? nullptr : &wt_groups, must_save);
@@ -606,6 +613,9 @@ struct server_slot {
                 wt_n_tokens = grouped
                     ? (int) wt_groups.size() * prompt_cache.group_tokens
                     : prompt.n_tokens();
+
+                // the windows the state arrived with were whole before the seat's first pass: they are the backlog
+                wt_n_whole = grouped ? (int) prompt.n_tokens() / prompt_cache.group_tokens : 0;
             }
 
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
@@ -614,6 +624,7 @@ struct server_slot {
             if (!prompt_cache.loaded_state && prompt.tokens.get_common_prefix(tokens) < wt_n_tokens) {
                 wt_n_tokens = 0;
                 wt_groups.clear();
+                wt_n_whole = 0;
             }
 
             prompt_cache.loaded_groups.clear();
@@ -636,6 +647,7 @@ struct server_slot {
         prompt.clear();
         wt_n_tokens = 0; // the state is gone, so the written point is too
         wt_groups.clear();
+        wt_n_whole = 0;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1002,6 +1014,8 @@ struct server_slot {
         wt_n_tokens   = 0;
         s.wt_groups   = std::move(wt_groups);
         wt_groups.clear();
+        s.wt_n_whole  = wt_n_whole;
+        wt_n_whole    = 0;
 
         if (mid_flight) {
             // a clone, not a move: llama_set_sampler() initializes a backend sampler chain and asserts on a second
@@ -1084,6 +1098,8 @@ struct server_slot {
         s.wt_n_tokens = 0;
         wt_groups     = std::move(s.wt_groups);
         s.wt_groups.clear();
+        wt_n_whole    = s.wt_n_whole;
+        s.wt_n_whole  = 0;
 
         if (!s.mid_flight()) {
             return;
@@ -2667,6 +2683,7 @@ private:
             slot.prompt.clear();
             slot.wt_n_tokens = 0; // the seat holds no conversation now, so it has written nothing
             slot.wt_groups.clear();
+            slot.wt_n_whole = 0;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
             slot.seq    = nullptr;
             slot.seq_id = -1;
@@ -6510,7 +6527,7 @@ private:
 
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups,
-                /*tail*/ false, chunk_windows);
+                /*tail*/ false, chunk_windows, slot.wt_n_whole);
 
             if (staged > 0) {
                 slot.wt_groups = std::move(groups);
@@ -6527,6 +6544,11 @@ private:
         slot.wt_n_tokens = grouped
             ? (int) slot.wt_groups.size() * prompt_cache->group_tokens
             : n_snap;
+        if (grouped) {
+            // what this pass saw whole is the next pass's backlog; a pass that staged nothing keeps the old line,
+            // so its windows still count as the backlog rather than as fresh ones
+            slot.wt_n_whole = n_snap / prompt_cache->group_tokens;
+        }
 
         SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", slot.wt_n_tokens,
                 staged / (1024.0 * 1024.0));
@@ -7083,6 +7105,7 @@ private:
                 // nothing of this conversation is on disk any more - the cursor and the group list go with it
                 slot.wt_n_tokens = 0;
                 slot.wt_groups.clear();
+                slot.wt_n_whole = 0;
 
                 slot.truncated = true;
             }
