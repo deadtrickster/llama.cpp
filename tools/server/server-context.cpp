@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
+#include <chrono>
 #include <deque>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -1829,11 +1830,33 @@ private:
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
         fp += "|kvu="    + std::to_string((int) params_base.kv_unified);
 
+        // [cache-index] the file's own identity. Everything above describes the *shape* of a state buffer, and
+        // two files of the same architecture, geometry and quantization produce buffers that are identical in
+        // shape and unrelated in meaning: a re-download, a rebuild, or a different fine-tune of the same base all
+        // report the same desc and the same n_embd/n_layer/n_vocab. Their KV is not interchangeable, and a foreign
+        // state blob passes the size checks and decodes as garbage with no error - so the fingerprint carries what
+        // the filesystem knows about the file, its size and its modification time. It errs in the only direction
+        // that is free to err in: a model that was re-copied rather than changed loses its cache and prefills.
+        const auto stamp = [](const std::string & path) {
+            std::error_code ec;
+            const auto st = std::filesystem::status(path, ec);
+            if (ec || !std::filesystem::is_regular_file(st)) {
+                return std::string("unreadable");
+            }
+            const auto mt = std::filesystem::last_write_time(path, ec);
+            const long long ns = ec ? 0
+                : (long long) std::chrono::duration_cast<std::chrono::nanoseconds>(mt.time_since_epoch()).count();
+            return std::to_string((long long) std::filesystem::file_size(path, ec)) + ":" + std::to_string(ns);
+        };
+
+        fp += "|file=" + stamp(params_base.model.path);
+
         if (model_dft) {
             char buf[256] = {0};
             llama_model_desc(model_dft, buf, sizeof(buf));
             fp += "|dft=";
             fp += buf;
+            fp += "|dffile=" + stamp(params_base.speculative.draft.mparams.path);
         }
 
         // FNV-1a, same as the spill-name hash
