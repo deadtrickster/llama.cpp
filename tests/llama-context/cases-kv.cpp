@@ -892,16 +892,37 @@ struct case_kv_span : ctx_test {
         const llama_pos p1 = n_past;
         const llama_pos ph = p1 / 2;
 
-        // the recurrent half of the state, which a span never carries. an attention-only model has none, and
-        // PARTIAL_ONLY over its cache writes nothing at all
+        // PARTIAL_ONLY is only "the half a span never carries" where it carries no rows. a windowed cache
+        // puts the window's own rows in it - llama_state_seq_partial_has_rows is true for any sliding window,
+        // not only for a recurrent model - so composing it with spans over the same positions writes those
+        // rows twice, and the conversation attends its window twice. that composition is what the grouped
+        // store would have to write, which is why server_prompt_cache::groups_enabled() refuses to save both
+        // halves of a cache whose partial has rows. mirror that decision here.
+        const llama_model * model = llama_get_model(ctx_src.get());
+        const bool          partial_has_rows = llama_state_seq_partial_has_rows(ctx_src.get());
+
+        if (partial_has_rows && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model))) {
+            // the partial is the recurrent state AND the window rows at once, so there is nothing to name
+            // "the rows-free half" - and dropping it would compare a conversation with no recurrent state.
+            // a recurrent state is covered by the whole-blob cases (state_load, seq_cp).
+            return case_result::skip("the partial carries both the recurrent state and the window rows, so it cannot be composed with spans");
+        }
+
+        // the source's cell census, as the size of its whole-state blob: a restore that covers a position
+        // twice makes a bigger one, and a conversation with its window doubled still decodes to plausible
+        // tokens, so the logits alone do not say so
+        const size_t n_full_src = llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+
+        // the recurrent half of the state, which a span never carries - only where that is what it is. an
+        // attention-only model has none, and PARTIAL_ONLY over its cache writes nothing at all; a windowed
+        // one has the window's rows there, and the spans below already carry them.
         std::vector<uint8_t> recr;
-        {
-            const size_t n_recr = llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            if (n_recr > 0) {
-                recr.resize(n_recr);
-                if (llama_state_seq_get_data_ext(ctx_src.get(), recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != n_recr) {
-                    return case_result::fail("failed to read the partial (recurrent) state");
-                }
+        const size_t n_recr_src = llama_state_seq_get_size_ext(ctx_src.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+        if (!partial_has_rows && n_recr_src > 0) {
+            recr.resize(n_recr_src);
+            if (llama_state_seq_get_data_ext(ctx_src.get(), recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != n_recr_src) {
+                return case_result::fail("failed to read the partial (recurrent) state");
             }
         }
 
@@ -912,8 +933,9 @@ struct case_kv_span : ctx_test {
             return case_result::fail("failed to read the spans");
         }
 
-        TLOG_INF("%s: n_past = %d; [%d,%d) = %zu B, [%d,%d) = %zu B, [%d,%d) = %zu B, partial = %zu B\n",
-                __func__, n_past, 0, p1, span_all.size(), 0, ph, span_lo.size(), ph, p1, span_hi.size(), recr.size());
+        TLOG_INF("%s: n_past = %d; [%d,%d) = %zu B, [%d,%d) = %zu B, [%d,%d) = %zu B, partial = %zu B (%s)\n",
+                __func__, n_past, 0, p1, span_all.size(), 0, ph, span_lo.size(), ph, p1, span_hi.size(), n_recr_src,
+                partial_has_rows ? "the window's own rows, left to the spans" : "composed with the spans");
 
         // 1. one span, and the conversation comes back
         {
@@ -923,7 +945,7 @@ struct case_kv_span : ctx_test {
                 return case_result::fail();
             }
 
-            if (!restore(ctx.get(), recr, span_all, nullptr)) {
+            if (!restore(ctx.get(), recr, span_all, nullptr, n_full_src)) {
                 return case_result::fail("failed to restore the whole span");
             }
 
@@ -945,7 +967,7 @@ struct case_kv_span : ctx_test {
                 return case_result::fail();
             }
 
-            if (!restore(ctx.get(), recr, span_hi, &span_lo)) {
+            if (!restore(ctx.get(), recr, span_hi, &span_lo, n_full_src)) {
                 return case_result::fail("failed to restore the spans in reverse order");
             }
 
@@ -966,7 +988,7 @@ struct case_kv_span : ctx_test {
                 return case_result::fail();
             }
 
-            if (!restore(ctx.get(), recr, span_hi, &span_lo)) {
+            if (!restore(ctx.get(), recr, span_hi, &span_lo, n_full_src)) {
                 return case_result::fail("failed to rebuild the conversation from two spans");
             }
 
@@ -1001,9 +1023,11 @@ private:
         return true;
     }
 
-    // the recurrent state first, then the rows: two different caches, and neither reads the other's bytes
+    // the recurrent state first, then the rows: two different caches, and neither reads the other's bytes.
+    // n_full_src is the census of the context those bytes came from: the destination must hold the same
+    // cells, and no position twice.
     static bool restore(llama_context * ctx, const std::vector<uint8_t> & recr,
-                        const std::vector<uint8_t> & a, const std::vector<uint8_t> * b) {
+                        const std::vector<uint8_t> & a, const std::vector<uint8_t> * b, size_t n_full_src) {
         if (!recr.empty() && llama_state_seq_set_data_ext(ctx, recr.data(), recr.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != recr.size()) {
             TLOG_ERR("%s: failed to restore the partial (recurrent) state\n", __func__);
             return false;
@@ -1016,6 +1040,13 @@ private:
 
         if (b != nullptr && llama_state_seq_set_data_span(ctx, b->data(), b->size(), 0) != b->size()) {
             TLOG_ERR("%s: failed to restore the second span (%zu bytes)\n", __func__, b->size());
+            return false;
+        }
+
+        const size_t n_full_dst = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (n_full_dst != n_full_src) {
+            TLOG_ERR("%s: the restored sequence holds %zu B of state where the source held %zu B - some positions are covered twice\n",
+                     __func__, n_full_dst, n_full_src);
             return false;
         }
 
