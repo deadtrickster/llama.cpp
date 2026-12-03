@@ -74,7 +74,8 @@ def dir_bytes(cache_dir: str, prefix: str) -> int:
 def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
                 wt_tokens: int | None = WT_TOKENS, port: int | None = None,
                 reap_seconds: int | None = None, cache_disk: int = 256,
-                model: str | None = None, alias: str = "qwen4exp") -> ServerProcess:
+                model: str | None = None, alias: str = "qwen4exp",
+                extra_env: dict | None = None) -> ServerProcess:
     model = MODEL if model is None else model
     if not os.path.exists(model):
         pytest.skip(f"test model not available: {model}")
@@ -101,6 +102,8 @@ def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
     sp.cache_group_tokens = group_tokens
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    if extra_env:
+        sp.env.update(extra_env)
     if port is not None:
         sp.server_port = port
     return sp
@@ -626,6 +629,28 @@ def record_sections(path: str) -> dict:
         states.append(struct.unpack("<Q", hdr[off:off + 8])[0])
         off += 8
 
+    if version >= 7:
+        # each section carries its own length and checksum, so the payload cannot be walked without the manifest -
+        # and the manifest is the last thing written, found from the end of the file by its trailer
+        (manifest_len, trailer_magic) = struct.unpack("<QI", body[-12:])
+        assert trailer_magic == 0x4C325452, \
+            f"{path}: trailer {trailer_magic:#x}, expected 0x4C325452 'L2TR' - the write did not finish"
+        man = body[-12 - manifest_len:-12]
+        (man_magic, _, n_sec) = struct.unpack("<III", man[:12])
+        assert man_magic == 0x4C324D46, f"{path}: manifest magic {man_magic:#x}, expected 0x4C324D46 'L2MF'"
+        names = {1: "main", 2: "drft", 3: "ckpt", 4: "tail"}
+        blocks, payloads, pos = {}, {}, 0
+        for i in range(n_sec):
+            sid, offset, blen, _crc = struct.unpack("<IQQQ", man[12 + 28 * i:40 + 28 * i])
+            blocks[names[sid]] = blen
+            payloads[names[sid]] = offset + 8          # the manifest's offset names the length field
+            pos += 8 + blen + 8                        # length, bytes, checksum
+        assert pos + manifest_len + 12 == len(body), \
+            f"{path}: the section walk ended at {pos} + manifest {manifest_len} + trailer of a " \
+            f"{len(body)}-byte payload - the reader and the writer disagree about version {version}"
+        return {"version": version, "states": states, "blocks": blocks, "payloads": payloads,
+                "manifest": manifest_len}
+
     names = ["main", "drft", "ckpt"] + (["tail"] if version >= 6 else [])
     blocks, pos = {}, 0
     for name in names:
@@ -690,9 +715,9 @@ def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_
     rec = recs[tip]
 
     # the preconditions: the bug needs this shape, and a record with checkpoint states would test nothing
-    assert rec["version"] == 6, \
-        f"{os.path.basename(tip)} is a v{rec['version']} record, and only a v6 carries the rows past the window: " \
-        f"{rec['blocks']}"
+    assert rec["version"] >= 6, \
+        f"{os.path.basename(tip)} is a v{rec['version']} record, and rows past the last whole window only " \
+        f"exist from v6 on: {rec['blocks']}"
     assert rec["blocks"]["tail"] > 0, \
         f"the record has no tail block to lose: {rec['blocks']}"
     assert not any(rec["states"]), \
@@ -731,3 +756,148 @@ def test_a_grouped_record_with_no_checkpoint_states_still_restores_its_tail(tmp_
 
     assert log_lines(text, "tail rows"), \
         f"nothing says the record's tail block was installed: " + "\n".join(evidence[-12:])
+
+
+def test_a_v7_record_with_one_wrong_byte_is_a_refusal(tmp_path):
+    """[cache-index] A record of exactly the right length with one wrong byte inside it is refused.
+
+    A file that lost its tail is caught by its length, and that case is covered for the whole-state form in
+    unit/test_cache_restore.py. What a length cannot see is a section whose bytes are simply not what was
+    written: a page the driver handed back different, a write that landed in the wrong place. Such a record is
+    complete in every way its header can say - the manifest parses, every section is the length the manifest
+    names - and only a checksum over the bytes themselves stands between that and installing a state that
+    belongs to no conversation.
+
+    Every record in the directory is damaged, not only the tip's: a conversation leaves whole-window prefixes
+    behind as well, and a test that leaves one of them readable proves nothing about the record it broke.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log1 = str(tmp_path / "server1.log")
+
+    server = make_server(cache_dir, log1, group_tokens=GROUP_TOKENS)
+    server.start()
+    first_a = complete(server, PROMPT_A)
+    complete(server, PROMPT_B)          # takes the seat: cache_idle_slots is what writes A's tip record
+    server.stop()
+
+    recs = {path: record_sections(path) for path in glob.glob(os.path.join(cache_dir, "l2p-*"))}
+    assert recs, "the run left no record to damage"
+    not_v7 = {os.path.basename(p): r["version"] for p, r in recs.items() if r["version"] != 7}
+    assert not not_v7, f"these grouped records are not v7, so the checksum they are tested by is not there: {not_v7}"
+
+    for path, rec in recs.items():
+        # the middle of the section with the most bytes: inside payload, not in a length field, and not in a
+        # section this record does not carry at all
+        name = max(rec["blocks"], key=lambda k: rec["blocks"][k])
+        off = rec["payloads"][name] + rec["blocks"][name] // 2
+        before = os.path.getsize(path)
+        with open(path, "r+b") as f:
+            f.seek(off)
+            byte = f.read(1)
+            f.seek(off)
+            f.write(bytes([byte[0] ^ 0xFF]))
+        assert os.path.getsize(path) == before, \
+            f"flipping a byte at {off} of {os.path.basename(path)} changed its length: the test is about a " \
+            f"record that is the right length and says the wrong thing"
+
+    log2 = str(tmp_path / "server2.log")
+    server = make_server(cache_dir, log2, group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        second = complete(server, PROMPT_A)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:")
+    refused = [line for line in evidence if "does not match its checksum" in line]
+    assert refused, \
+        f"every record in {cache_dir} carries a byte that is not what its checksum says, and nothing refused " \
+        f"them:\n" + "\n".join(evidence[-12:])
+    assert not RESTORED.search(text), \
+        f"a record with one wrong byte was installed anyway:\n" + "\n".join(evidence[-12:])
+    assert second["timings"]["cache_n"] == 0, \
+        f"the turn reused {second['timings']['cache_n']} tokens of records that do not verify: " \
+        f"{second['timings']}\n" + "\n".join(evidence[-12:])
+
+    # a refusal is a prefill, not an error: the same turn against an empty cache is what the answer has to match
+    empty_dir = str(tmp_path / "empty")
+    os.makedirs(empty_dir)
+    server = make_server(empty_dir, str(tmp_path / "server_empty.log"), group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        cold = complete(server, PROMPT_A)
+    finally:
+        server.stop()
+
+    assert second["content"] == cold["content"] == first_a["content"], \
+        f"the turn that refused the corrupt records answers something else than the same turn with an empty " \
+        f"cache: refused {second['content']!r}, cold {cold['content']!r}, original {first_a['content']!r}"
+
+
+def test_a_v6_record_still_restores_after_the_format_changed(tmp_path):
+    """[cache-index] The reader still reads the envelope this build replaced.
+
+    A cache directory outlives the process that filled it: the records on disk were written by whatever was
+    running when those conversations ended, and a format change that cannot read the old shape turns every one of
+    them into a re-prefill of the whole conversation. So the claim is both halves - a directory of records from
+    before the change (v5 for its whole-window files, v6 for the tip that carries rows past the last boundary)
+    restores under a v7 reader, and the same directory goes on taking v7 records beside them.
+
+    The old envelope is written by the build's own hook, because a checked-in fixture cannot work: the model key
+    carries the model file's size and mtime (3743fbf46), so a captured record is not recognised on another box.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log1 = str(tmp_path / "server_v6.log")
+
+    server = make_server(cache_dir, log1, group_tokens=GROUP_TOKENS,
+                         extra_env={"LLAMA_SERVER_L2_RECORD_VERSION": "6"})
+    server.start()
+    first_a = complete(server, PROMPT_A)
+    complete(server, PROMPT_B)
+    server.stop()
+
+    written = record_versions(cache_dir)
+    assert written, "the v6 run left no record behind"
+    # under that envelope the shape still decides: a whole-window record carries no rows past the last boundary,
+    # so it is a v5 and only the tip - which does carry them - is a v6. which of the two are still on disk when
+    # this is read depends on whether the reap took the intermediates, so the assertion is about the tip
+    assert 6 in written.values(), \
+        f"LLAMA_SERVER_L2_RECORD_VERSION=6 did not write the older envelope: {written}"
+    assert set(written.values()) <= {5, 6}, \
+        f"the hooked run wrote something the old build never wrote: {written}"
+
+    log2 = str(tmp_path / "server_v7.log")
+    server = make_server(cache_dir, log2, group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        second_a = complete(server, PROMPT_A)
+        text = read_log(log2)
+
+        assert RESTORED.search(text), \
+            f"a v7 reader restored nothing from a directory of v6 records:\n" \
+            f"\n".join(log_lines(text, "L2:")[-12:])
+        assert second_a["timings"]["cache_n"] > 0, \
+            f"the v6 records were read but nothing was reused: {second_a['timings']}"
+        assert second_a["content"] == first_a["content"], \
+            f"a conversation restored from a v6 record answers differently: {second_a['content']!r} != " \
+            f"{first_a['content']!r}"
+
+        # and the directory takes the new envelope beside the old one - the two formats live together, they do
+        # not replace each other in place
+        complete(server, PROMPT_A + "A third conversation, never seen here, with rows of its own. " * 3)
+        complete(server, BOAT_SENTENCE, n_predict=2)      # takes the seat, so the new tip record lands
+        settle_bytes(cache_dir, "l2p-")
+    finally:
+        server.stop()
+
+    after = record_versions(cache_dir)
+    assert 7 in after.values(), \
+        f"the new server wrote nothing in the envelope it prefers: {after}"
+    # 5 and 6 are the older run's records still there, 4 is a conversation with no whole window to name (the
+    # 17-token one that took the seat last): nothing goes in the packs, so the record stays a whole state. v7
+    # covers the grouped form with rows to name, and stops there
+    assert set(after.values()) <= {4, 5, 6, 7}, \
+        f"a record came out in a version none of these builds write: {after}"
