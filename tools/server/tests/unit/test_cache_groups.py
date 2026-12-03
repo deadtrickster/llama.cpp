@@ -1,7 +1,10 @@
 import glob
 import os
 import re
+import shutil
+import signal
 import struct
+import subprocess
 import time
 
 import pytest
@@ -1329,3 +1332,117 @@ def test_a_reloaded_whole_state_leaves_no_cursor_the_groups_cannot_name(tmp_path
     assert not drifted, \
         "after restoring a slot file, the seat's cursor claimed tokens its group list cannot account for, and " \
         "write-through stalled until a forced snapshot re-extracted every window:\n" + "\n".join(drifted[-4:])
+
+
+# a hint the tier gave to the kernel, for a descriptor strace resolves to the file behind it: the pack a write or
+# a read touched, so the test names the file rather than counting calls
+FADV_ON_PACK = re.compile(r"fadvise64\(\d+<([^>]*\.pack)>,[^)]*POSIX_FADV_DONTNEED")
+
+
+def strace_can_trace(strace: str, trace: str) -> bool:
+    probe = os.path.join(os.path.dirname(trace), "probe.trace")
+    res = subprocess.run([strace, "-f", "-o", probe, "--", "/bin/true"], capture_output=True)
+    return res.returncode == 0
+
+
+def phase_port(offset: int) -> int:
+    """a port of this session's own block, so the two traced runs do not share one - the block starts at
+    LLAMA_SERVER_TEST_PORT_BASE, and a session keeps ten of them"""
+    return int(os.environ.get("PORT", "8080")) + offset
+
+
+def traced_server(cache_dir: str, log: str, trace: str) -> ServerProcess:
+    strace = shutil.which("strace")
+    if strace is None:
+        pytest.skip("strace is not available: the hints are syscalls, not lines in a log")
+    if not strace_can_trace(strace, trace):
+        pytest.skip("strace cannot attach a tracee here (ptrace denied): the hints are not observable")
+
+    binary = os.environ.get("LLAMA_SERVER_BIN_PATH") or os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "build", "bin", "llama-server"))
+
+    wrapper = os.path.join(os.path.dirname(trace), "trace-server.sh")
+    with open(wrapper, "w") as f:
+        f.write(f"#!/bin/sh\nexec {strace} -f -y -e trace=fadvise64 -o {trace} {binary} \"$@\"\n")
+    os.chmod(wrapper, 0o755)
+
+    sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+    sp.server_path = wrapper
+    return sp
+
+
+def stop_traced(server: ServerProcess) -> None:
+    """strace detaches from the program it launched instead of killing it, so a traced server outlives stop().
+    It is this test's own server on this test's own port, and nothing else on the box answers to that, so the
+    port is what names it"""
+    server.stop()
+
+    for entry in glob.glob("/proc/[0-9]*/cmdline"):
+        pid = int(entry.split("/")[2])
+
+        if pid == os.getpid():
+            continue
+
+        try:
+            with open(entry, "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+
+        if b"--port" in argv and str(server.server_port).encode() in argv:
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
+    """A pack is read once and its bytes are copied out: every read of a group hands its range back to the kernel,
+    so a restore does not leave the conversation it installed sitting in the page cache. The write side is left
+    alone on purpose - see cache-pack.cpp: dropping a range the writer just filled broke the pack's accounting."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    read_trace = str(tmp_path / "read.trace")
+
+    server = make_server(cache_dir, str(tmp_path / "write.log"), group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        settle_bytes(cache_dir, "pkp-")
+    finally:
+        server.stop()
+
+    packs = glob.glob(os.path.join(cache_dir, "pkp-*.pack"))
+    assert packs, f"precondition: no rows reached a pack: {sorted(os.listdir(cache_dir))[:6]}"
+
+    server = traced_server(cache_dir, str(tmp_path / "read.log"), read_trace)
+    server.server_port = phase_port(2)
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A)["timings"]
+    finally:
+        stop_traced(server)
+
+    assert timings["cache_n"] > 0, f"precondition: the second run reused nothing: {timings}"
+
+    with open(read_trace) as f:
+        read = f.read()
+
+    assert FADV_ON_PACK.search(read), \
+        ("the rows a restore read stayed in the page cache: no fadvise on a pack was seen while they were read. "
+         f"Trace: {read.strip().splitlines()[-4:]}")
+
+    # and the bytes are out of the page cache, not merely hinted at: fincore asks the kernel how much of the file
+    # it still holds. Only a pack big enough to matter is worth asking about: a few hundred KiB is reclaimed on
+    # this box with or without the hint, so at that size the answer says nothing about the hint
+    fincore = shutil.which("fincore")
+    if fincore is not None:
+        for path in packs:
+            size = os.path.getsize(path)
+            if size < 8 << 20:
+                continue
+
+            out = subprocess.run([fincore, "--bytes", "--noheadings", "--raw", "--output", "RES", path],
+                                 capture_output=True, text=True)
+            resident = int(out.stdout.strip() or 0)
+            assert resident * 4 < size, \
+                (f"the pack kept {resident} of its {size} bytes in the page cache after a restore read them: "
+                 f"the rows are copied out, so those pages only charge the model's own")
