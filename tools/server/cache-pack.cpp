@@ -538,6 +538,7 @@ bool cache_pack_store::ref(const cache_group_id & id) {
     }
 
     it->second.refs++;
+    it->second.lived = true; // a record has claimed it: from here, falling to zero references means death
 
     return true;
 }
@@ -623,6 +624,18 @@ uint64_t cache_pack_store::bytes_allocated() const {
 void cache_pack_store::mark_seeded() {
     std::lock_guard<std::mutex> lock(mtx_);
 
+    // "nothing has named this group" stops being an excuse here. The caller has said it is finished naming the
+    // groups it holds, so an entry still at zero references is one no record wants, and a store that never
+    // punched those would leak the space for the life of the directory. Marking them at this one moment is also
+    // what keeps a mid-write group safe: a group indexed a moment ago and not yet claimed sits at zero
+    // references for the same reason a dead one does, and it is the `lived` flag, not the count, that separates
+    // the two
+    for (auto & [id, e] : index_) {
+        if (e.refs == 0) {
+            e.lived = true;
+        }
+    }
+
     seeded_ = true;
 }
 
@@ -652,7 +665,7 @@ size_t cache_pack_store::reclaim(std::string & err) {
     std::vector<std::vector<cache_group_id>> by_pack(packs_.size());
 
     for (const auto & [id, e] : index_) {
-        if (e.refs > 0 || e.pack < 0 || (size_t) e.pack >= by_pack.size()) {
+        if (e.refs > 0 || !e.lived || e.pack < 0 || (size_t) e.pack >= by_pack.size()) {
             continue;
         }
 
@@ -712,7 +725,7 @@ size_t cache_pack_store::bytes_reclaimable() const {
     size_t res = 0;
 
     for (const auto & [id, e] : index_) {
-        if (e.refs == 0) {
+        if (e.refs == 0 && e.lived) {
             res += e.size;
         }
     }

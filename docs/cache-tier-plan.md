@@ -282,6 +282,30 @@ Items, in the order they can be landed and each one tested:
     `pre_decode` (`n_past = 134, slot.prompt.tokens.size() = 169, pos_min = -1`).
     `test_damaged_pack_prefills_instead_of_answering_wrong` is that case - truncate the pack's payloads, ask for A and
     then B - and before the fix the second request died with `RemoteDisconnected` instead of prefilling.
+- **4d-2** - a dead group is punched whether or not there is a disk budget.
+  - **As landed.** `trim_disk()` reclaims when the tier holds dead groups and `--cache-disk 0` (the default):
+    the budget was the only thing that asked for a punch, so with no budget an entry that aged out or was
+    dropped left its windows in the pack for the life of the directory. Once per death, not once per poll -
+    `reclaim()` drops what it punched from the index, so the next pass sees nothing, and a store that cannot
+    punch returns 0 there.
+  - **A group is dead only after it lived.** `refs == 0` cannot tell a dead group from one that is mid-write:
+    the store indexes a group when its payload is appended, and the server takes the reference only when the
+    write lands in `poll_writes()`, so every brand-new group sits at zero references for a moment and a punch
+    on that would delete a conversation being written right now. New `entry::lived`, set by `ref()` and by
+    `mark_seeded()` for whatever is still at zero when the caller finishes naming what it holds - which is
+    also what makes the dead groups of a previous process punchable again after a restart.
+    `bytes_reclaimable()` and `reclaim()` both skip a group that never lived.
+  - **Test.** `test_a_reaped_conversation_gives_its_row_groups_back` in `test_cache_groups.py` (now 5 cases):
+    `--cache-reap-seconds 1 --cache-disk 0`, two conversations sharing a prefix, then a third to give the
+    scheduler a pass. The verdict is `st_blocks`, not the file size: the blocks fall, the apparent size does
+    not (a punch keeps the size, so the offsets the records name stay valid), the log says so, and both
+    conversations still answer as themselves - a punch that clipped a neighbour would show there.
+  - **Failing before.** The same test against a binary built from the committed tree: `the pack still holds
+    319488 of the 319488 bytes it held before the reap: nothing was punched`, with the reaps in the log
+    (`reaping spilled entry idle for 3 s (169 tokens)`, then the erase of its file) and no punch line at all.
+    The same shape appeared in a hand run of the pre-change server: `0.048 MiB reclaimable` on the log at the
+    reap, and `size=266240 blocks=520` before and after - the store knew what it could give back and had no
+    reason to.
 - **4e** - flip `--cache-wt-tokens` to a measured default with the write amplification recorded per run (bytes written per conversation over
   the size of the state it describes), plus the phase's regression.
 
