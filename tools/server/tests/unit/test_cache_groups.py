@@ -1451,6 +1451,49 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
                  f"the rows are copied out, so those pages only charge the model's own")
 
 
+def test_a_hybrid_restore_prices_its_non_row_state(tmp_path):
+    """A hybrid model's entry takes cells twice over: the rows the record names in groups, and the non-row state,
+    which for such a model is a cell per position as well. The ladder grew the pool to just past the rows, the
+    rows went in, and the state then asked for cells that were already taken - "failed to find N available cells",
+    right after a restore that had reported success, and the conversation was prefilled instead.
+
+    At this model's 256-token context the growth is rounded up past what the state needs, so this test cannot tell
+    the two ladders apart: it is a guard on the path, and the evidence for the fix is the production arithmetic
+    (30720 tokens: 30720 cells of rows plus 30878 of state, against a ladder that asked for 30722)."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def serve(log: str) -> ServerProcess:
+        sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+        sp.kv_unified = True          # the elastic pool only exists with a unified cache
+        sp.pool_min_ctx = 4           # a floor far below what the conversation needs, so the growth is the ask
+        sp.n_ctx = 256
+        return sp
+
+    prompt = FOX_SENTENCE * 5
+    server = serve(str(tmp_path / "first.log"))
+    server.start()
+    try:
+        complete(server, prompt)
+        settle_bytes(cache_dir, "pkp-")
+    finally:
+        server.stop()
+
+    log2 = str(tmp_path / "second.log")
+    server = serve(log2)
+    server.start()
+    try:
+        timings = complete(server, prompt)["timings"]
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    assert "failed to find" not in text, \
+        (f"the restore put its rows in and then found no cells for its own state: "
+         f"{log_lines(text, 'cells', 'pool', 'restored')[-6:]}")
+    assert timings["cache_n"] > 0, f"the conversation was prefilled instead of restored: {timings}"
+
+
 def test_a_grouped_record_restores_its_draft_state(tmp_path):
     """A v9 record carries the draft context's rows as groups and its non-row half as a partial. The partial was
     then installed a second time as a whole state, which a draft context refuses (its cells are not one sequence
