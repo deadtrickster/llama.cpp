@@ -1,3 +1,5 @@
+import os
+import threading
 import time
 
 import pytest
@@ -112,3 +114,55 @@ def test_shutdown_while_sleeping_exits_cleanly(tmp_path):
         server.stop()
 
     assert rc == 0, f"server exited with {rc} when terminated while sleeping"
+
+
+def test_a_probe_during_shutdown_does_not_wake_the_sleeping_model(tmp_path):
+    """Production: a stop of a sleeping replica logged "exiting sleeping state" and then loaded the model, and the
+    supervisor killed it at its timeout. The wake was a request - a health probe - arriving while the process was
+    already stopping. A sleep has nothing to wake for on the way out: the conversation is spilled."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "sleep.log")
+
+    server = make_server(cache_dir)
+    server.log_path = log
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={"prompt": PROMPT_A, "cache_prompt": True})
+    assert res.status_code == 200
+
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        if "entering sleeping state" in open(log).read():
+            break
+        time.sleep(0.1)
+    else:
+        server.stop()
+        pytest.fail("the server never slept")
+
+    # a probe and the stop, in that order and at once: this is the race production lost
+    def probe():
+        try:
+            server.make_request("GET", "/health", timeout=5)
+        except Exception:
+            pass    # the process may be gone already, which is the outcome this test wants
+
+    th = threading.Thread(target=probe)
+    t0 = time.time()
+    th.start()
+    server.process.terminate()
+    try:
+        server.process.wait(timeout=20)
+    except Exception:
+        server.process.kill()
+        pytest.fail("a sleeping server did not exit within 20 s of SIGTERM while a probe raced it")
+    th.join(timeout=5)
+    took = time.time() - t0
+
+    with open(log) as f:
+        text = f.read()
+
+    after = text.split("cleaning up before exit")[-1]
+    assert "loading model" not in after, \
+        f"the stop woke the model for a probe and loaded it again: {[l for l in after.splitlines() if 'load' in l][:4]}"
+    assert took < 15.0, f"the stop took {took:.1f} s"
