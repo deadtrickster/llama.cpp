@@ -1347,7 +1347,7 @@ def strace_can_trace(strace: str, trace: str) -> bool:
 def phase_port(offset: int) -> int:
     """a port of this session's own block, so the two traced runs do not share one - the block starts at
     LLAMA_SERVER_TEST_PORT_BASE, and a session keeps ten of them"""
-    return int(os.environ.get("PORT", "8080")) + offset
+    return int(os.environ.get("PORT", "8400")) + offset
 
 
 def traced_server(cache_dir: str, log: str, trace: str) -> ServerProcess:
