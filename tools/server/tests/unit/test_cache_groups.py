@@ -1068,6 +1068,82 @@ def test_the_same_conversation_on_another_seat_does_not_double_the_pack(tmp_path
         "happens to be on is not part of a row's identity"
 
 
+def test_the_first_window_does_not_depend_on_which_cell_held_position_0(tmp_path):
+    """A row group is the rows, not the padding the indexer scattered into the first cell.
+
+    The pooled-indexer write list has a fixed length - the graph shape must not track how many pools a
+    batch closed - so a batch that closed fewer than the bound pads the rest. A padded entry re-pools a
+    cell whose pooled slot is never read (only a complete pool's rep is read, through pool_cells) and the
+    scan that picks the cell starts at 0, skipping reps. Cell 0 is held by whatever ran the first batch
+    of the process, and a held row is serialised just the same: the indexer's row is [key | pooled], so
+    the padding lands inside window 0, and a group's identity is the hash of those bytes.
+
+    Measured on this model between the two orders below: window 0's span bytes differ in exactly one
+    256-byte run, at offset 34652 of a 50788-byte blob - the indexer cache, row 0, the second half of a
+    512-byte row - and the order that put position 0 in cell 0 is the one that differs. Nothing reads
+    those bytes, so the completion is identical either way; what they cost is a group id the same
+    conversation cannot reproduce, which is one duplicated window per conversation.
+
+    Two servers, one cache directory, the same conversation. Run A puts a filler first, so the
+    conversation's position 0 is not the first cell. Run B runs the conversation as the first batch of
+    its process, so position 0 is cell 0. Run B's snapshot must find every window already in the store.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def serve(log: str) -> ServerProcess:
+        server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
+        server.n_slots = 3
+        server.n_ctx = 2048
+        server.start()
+        return server
+
+    server = serve(str(tmp_path / "run_a.log"))
+    try:
+        complete_on_slot(server, 1, BOAT_SENTENCE, n_predict=2)   # the first batch of the process
+        complete_on_slot(server, 0, PROMPT_A)
+        tick_writer(server)
+
+        text_a = log_until_groups_written(str(tmp_path / "run_a.log"), cache_dir)
+        assert groups_new(text_a) > 0, \
+            "the first run put no row groups in the pack, so there is nothing for the second to find:\n" + \
+            "\n".join(log_lines(text_a, "L2:")[-12:])
+    finally:
+        server.stop()
+
+    packs_a = settle_bytes(cache_dir, PACK_PREFIX)
+
+    # as in the seat test above: with a whole-state record on disk run B adopts the first run by token
+    # prefix and never hashes its windows, so the records go and the hash is what answers
+    for path in glob.glob(os.path.join(cache_dir, "l2p-*")):
+        os.remove(path)
+
+    server = serve(str(tmp_path / "run_b.log"))
+    try:
+        complete_on_slot(server, 0, PROMPT_A)                     # the first batch here: position 0 is cell 0
+        tick_writer(server)
+
+        text_b = log_until_groups_written(str(tmp_path / "run_b.log"), cache_dir)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text_b, "L2:")
+
+    assert GROUPS_NEW_COUNTS.findall(text_b), \
+        "the second run never took a grouped snapshot, so it proved nothing about the padding:\n" + \
+        "\n".join(evidence[-12:])
+
+    packs_b = settle_bytes(cache_dir, PACK_PREFIX)
+
+    assert groups_new(text_b) == 0, \
+        f"the same conversation, run behind a different first batch, added {groups_new(text_b)} row groups the " \
+        f"store already held ({packs_a} -> {packs_b} bytes): the indexer's padded write landed in a row the " \
+        "conversation serialises:\n" + "\n".join(evidence[-12:])
+
+    assert packs_b == packs_a, \
+        f"the pack grew by {packs_b - packs_a} bytes for rows that were already in it"
+
+
 def test_a_reloaded_whole_state_leaves_no_cursor_the_groups_cannot_name(tmp_path):
     """The cursor and the group list are one written point; a whole-state record must not break that pair.
 
