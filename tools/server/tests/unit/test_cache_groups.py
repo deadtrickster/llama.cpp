@@ -634,6 +634,10 @@ def record_sections(path: str) -> dict:
         states.append(struct.unpack("<Q", hdr[off:off + 8])[0])
         off += 8
 
+        # v8: where the state lives, and the store entry's depth and hash when it is named
+        if version >= 8:
+            off += 1 + (20 if hdr[off] == 1 else 0)
+
     if version >= 7:
         # each section carries its own length and checksum, so the payload cannot be walked without the manifest -
         # and the manifest is the last thing written, found from the end of the file by its trailer
@@ -785,8 +789,8 @@ def test_a_v7_record_with_one_wrong_byte_is_a_refusal(tmp_path):
 
     recs = {path: record_sections(path) for path in glob.glob(os.path.join(cache_dir, "l2p-*"))}
     assert recs, "the run left no record to damage"
-    not_v7 = {os.path.basename(p): r["version"] for p, r in recs.items() if r["version"] != 7}
-    assert not not_v7, f"these grouped records are not v7, so the checksum they are tested by is not there: {not_v7}"
+    before_v7 = {os.path.basename(p): r["version"] for p, r in recs.items() if r["version"] < 7}
+    assert not before_v7, f"these grouped records predate v7, so the checksum they are tested by is not there: {before_v7}"
 
     for path, rec in recs.items():
         # the middle of the section with the most bytes: inside payload, not in a length field, and not in a
@@ -895,11 +899,11 @@ def test_a_v6_record_still_restores_after_the_format_changed(tmp_path):
         server.stop()
 
     after = record_versions(cache_dir)
-    assert 7 in after.values(), \
+    assert 8 in after.values(), \
         f"the new server wrote nothing in the envelope it prefers: {after}"
-    # 5 and 6 are the older run's records still there, 4 is a conversation with no whole window to name (the
-    # short one that took the seat last): nothing goes in the packs, so the record stays a whole state
-    assert set(after.values()) <= {4, 5, 6, 7}, \
+    # 5 and 6 are the older run's records still there; a conversation with no whole window to name (the short
+    # one that took the seat last) is a whole state, which this build writes in its own envelope too
+    assert set(after.values()) <= {5, 6, 7, 8}, \
         f"a record came out in a version none of these builds write: {after}"
 
 
@@ -952,7 +956,7 @@ def test_a_record_that_lost_its_manifest_still_gives_up_its_whole_windows(tmp_pa
     tip = max(recs, key=lambda path: int(os.path.basename(path).split("-")[-2]))
     rec = recs[tip]
     tip_tokens = int(os.path.basename(tip).split("-")[-2])
-    assert rec["version"] == 7 and rec["blocks"].get("tail", 0) > 0, \
+    assert rec["version"] >= 7 and rec["blocks"].get("tail", 0) > 0, \
         f"the tip record is not the shape the salvage reads: {rec}"
 
     # everything from halfway through the tail section on is gone: the manifest and its trailer with it, which is
