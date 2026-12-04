@@ -677,8 +677,8 @@ struct server_slot {
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
     // defer the task. False is a completed attempt - restored, or a miss that prefills
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready, uint64_t * fetch_key) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key);
         if (res) {
             // only a load that installed a state says where the seat's written point is: one that installed nothing
             // leaves the KV as it was, and the cursor describing it has to stay put, or the next boundary
@@ -2614,6 +2614,8 @@ private:
         });
         // [admission] how long a deferred task may lose the seat to a cheaper one (see pop_deferred_task)
         queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
+        // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
+        queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -4975,7 +4977,7 @@ private:
     // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
-    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io) {
+    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io, uint64_t * fetch_key) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -5025,7 +5027,7 @@ private:
 
             bool not_ready = false;
 
-            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready)) {
+            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key)) {
                 slot.prompt_clear();
 
                 // with a unified KV cache, the restore can fail because idle sequences still hold the cells
@@ -5035,7 +5037,7 @@ private:
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
 
-                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready)) {
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key)) {
                         slot.prompt_clear();
                     }
                 }
@@ -6344,12 +6346,15 @@ private:
 
                     // the task is not deferred past this point
 
-                    if (!launch_prompt_cache(*slot, task, cache_io)) {
+                    uint64_t fetch_key = 0;
+                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key)) {
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
-                        // waits: the loop decodes for everyone else in the meantime
+                        // waits, carrying the read it waits for: the queue will not hand it a seat until those
+                        // bytes are here, and the loop decodes for everyone else in the meantime
                         if (slot->bound()) {
                             slot->seat_release();
                         }
+                        task.fetch_key = fetch_key;
                         defer_task(std::move(task));
                         break;
                     }
@@ -7130,7 +7135,9 @@ private:
             // [mover] a record read off the loop finished: the task that asked for it is deferred, and one seat
             // handover puts it back in line. The seat it lost is not held for it in the meantime
             prompt_cache->prune_fetches();
-            if (prompt_cache->poll_fetches() > 0) {
+            // every read that finished may have its own task waiting: pop that many, and the pop picks the tasks
+            // whose bytes are here (a task still waiting for its read is not a candidate)
+            for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
         }

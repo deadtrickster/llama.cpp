@@ -335,9 +335,13 @@ struct server_prompt_cache {
     std::shared_ptr<l2_fetch_job> find_fetch(const server_prompt_cache_state & state) const;
     // start reading this entry's record off the loop. Returns the job, in flight or already done
     std::shared_ptr<l2_fetch_job> submit_fetch(const server_prompt_cache_state & state);
+    // the same, for a caller that only needs the key (0: no room in the staging, the read stays on the loop)
+    uint64_t submit_fetch_key(const server_prompt_cache_state & state);
     // how many fetches finished since the last call (server thread): each one may have a deferred task
     // waiting for it, and the queue re-queues that task by itself when it is asked
     size_t poll_fetches();
+    // is the read this task is waiting for done (and good)? Asked by the queue while a seat is handed out
+    bool fetch_ready(uint64_t key) const;
     // forget a finished fetch whose entry is gone (an eviction, a rewrite, a shutdown)
     void drop_fetch(const std::shared_ptr<l2_fetch_job> & job);
 
@@ -466,6 +470,10 @@ struct server_prompt_cache {
     // recurrent state cannot be rewound to an arbitrary position). The same function the loader ranks by,
     // exposed read-only so POST /v1/cache/probe reports what a restore would do rather than the raw prefix
     int restorable_depth(const server_prompt_cache_state & state, int lcp) const;
+
+    // the entry a launch would take for this prompt, from an empty seat. Read-only, and quiet: used to submit a
+    // deferred task's read at the moment it is deferred, so reads run in parallel instead of one per seat handover
+    const server_prompt_cache_state * best_for(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora) const;
 
     // a spilled state comes back in units of this many MiB, and `restore_yield` runs each unit with the task
     // queue drained around it, so a multi-gigabyte read does not hold the server thread for its whole length.
@@ -647,7 +655,7 @@ struct server_prompt_cache {
     const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr);
 
     void update();
 };

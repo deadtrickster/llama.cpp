@@ -642,3 +642,4 @@ def test_a_prefill_keeps_its_whole_batch_when_only_background_is_streaming():
     assert _pct(bg["gaps"], 0.99) >= 2.0 * _pct(ref["gaps"], 0.99), (
         f"the gap was {_pct(bg['gaps'], 0.99) * 1000:.0f} ms against {_pct(ref['gaps'], 0.99) * 1000:.0f} ms, "
         f"so the batches were not the whole n_batch")
+

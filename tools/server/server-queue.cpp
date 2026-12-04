@@ -121,12 +121,19 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
         if (pick == queue_tasks_deferred.end()) {
             const int64_t now   = ggml_time_ms();
             bool          ranking = false;
+            const auto ready = [&](const server_task & t) {
+                return t.fetch_key == 0 || !fetch_ready || fetch_ready(t.fetch_key);
+            };
 
             // asked once per task, outside the comparison, so a ranking function that is not free cannot
             // make this quadratic
             std::vector<std::pair<int, int>> priced;   // (lane, rank), parallel to the list
             priced.reserve(queue_tasks_deferred.size());
             for (const auto & t : queue_tasks_deferred) {
+                if (!ready(t)) {
+                    priced.emplace_back(INT32_MAX, INT32_MAX);   // its bytes are not here: not a candidate
+                    continue;
+                }
                 const bool aged = now - t.t_deferred_ms >= deferred_aging_ms;
                 const int  lane = aged ? -1 : std::max(0, t.lane);
                 const int  rank = rank_fn ? rank_fn(t) : -1;
@@ -155,12 +162,20 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                 // arrival order, and nothing else: the oldest by its first defer
                 int64_t best_seq = INT64_MAX;
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                    if (it->defer_seq < best_seq) {
+                    if (ready(*it) && it->defer_seq < best_seq) {
                         best_seq = it->defer_seq;
                         pick     = it;
                     }
                 }
             }
+        }
+
+        if (pick == queue_tasks_deferred.end()) {
+            // every deferred task is waiting for its bytes: nothing to move, and the fetch's completion will ask
+            // again
+            time_last_task = ggml_time_ms();
+            condition_tasks.notify_one();
+            return;
         }
 
         QUE_DBG("pop deferred task, id_task = %d, state rank %d, waited %lld ms, %zu deferred\n",

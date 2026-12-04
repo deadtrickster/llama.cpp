@@ -210,6 +210,9 @@ struct server_task {
     int     residency     = -1;
     int64_t t_deferred_ms = 0;   // the FIRST defer: the aging bound is counted from it, not from the last
     int     defer_seq     = -1;  // arrival order among deferred tasks, kept across a re-defer
+    // [mover] the record this task is waiting to have read (0 = none). The queue will not move it to the main
+    // queue until that read is done, so the task that was popped is the task whose bytes arrived
+    uint64_t fetch_key    = 0;
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
