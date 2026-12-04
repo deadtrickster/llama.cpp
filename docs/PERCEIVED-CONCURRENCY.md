@@ -239,6 +239,36 @@ cursors, its group list). That is metadata and API calls that need the context; 
    off the loop in both arms, was 1432-1676 ms.
    The staging is taken from the device's host buffer type (pinned), which is what makes the enqueue a real
    async copy rather than a synchronous bounce; `--no-cache-stage-async` remains the A/B.
+
+   **Measured on card 1, production shape** (Darwin-180B-NVFP4, `POOL=589824`, `SLOT_CTX=262144`,
+   `CACHE_RAM=32768`, `SPEC_NMAX=4`, `--cache-group-tokens 0`; the conversation runs, the server stops and
+   the record is restored after a restart, with a second conversation streaming through it). Every arm gets
+   `--cache-stage-mib 8192` so only the install's method differs — glm-all's default budget is 2 GiB and a
+   3.5 GiB record would read on the loop there:
+
+   | arm | depth | install on the loop | read off it | other stream's max gap | TTFT | acceptance | answer |
+   |---|---|---|---|---|---|---|---|
+   | glm-all `9020bbff6` | ~100k (115,000 tok) | `installed` 3,499.983 MiB / **471.1 ms** | 1,486 ms | **625.6 ms** | 2,302.6 ms | 0.9091 | reference |
+   | stage2 sync | ~100k | **190.2 ms** (repeat 173.5) | 1,864 ms | 867.8 (repeat 1,041.6) | 2,935.5 ms | 0.9091 | differs from the reference at char 114, and differs from itself on a repeat |
+   | stage2 async | ~100k | **43.4 ms** | 2,139 ms | 781.7 ms | 3,035.6 ms | 0.9091 | **byte-identical to the reference** |
+   | glm-all | ~230k (230,000 tok) | `installed` 6,874.388 MiB / **704.3 ms** | 3,047 ms | **1,239.9 ms** | 4,262.0 ms | 0.9000 | reference |
+   | stage2 sync | ~230k | **352.6 ms** | 3,292 ms | 1,497.0 ms | 4,657.9 ms | 0.9000 | identical to the reference |
+   | stage2 async | ~230k | **79.1 ms** (repeat 93.4) | 5,041 (repeat 5,406) | **3,419.1 ms (repeat 2,235.4)** | 6,303.5 (repeat 6,667.5) | 0.9000 | identical to the reference |
+
+   **What that says.** The install does leave the loop — 4-11x less loop time on the same bytes, stable
+   across repeats — and the restored state is good: acceptance is 0.9091 / 0.9 on every arm and the greedy
+   continuation matches between builds wherever the GPU is bit-stable (the one divergence is `stage2 sync`,
+   which also disagrees with *itself* on a repeat, so it is tie-breaking, not state). But the other
+   conversation does not gain, and at 230k it loses badly: 3,419 ms of gap for async against 1,240 ms for
+   the baseline. The copies are enqueued on the same stream the decode uses, so the loop is free while the
+   GPU is not — the next batch of every other sequence queues behind 3.5-6.9 GiB of copy. TTFT and the read
+   also grow (read 5.0-5.4 s against 3.0 s): the staging is being copied *out of* while the read writes
+   *into* it. So the metric the change was aimed at improves and the felt one regresses; the next step is
+   per-chunk interleaving (one ~20-30 ms chunk of copies per loop tick, the sequence admitted only after
+   the last chunk's fence), *not* a second copy stream: the KV tensors are shared, and a decode of another
+   sequence can read cells mid-write - masked in the batch, but a torn value can be NaN and NaN*0 poisons
+   softmax.
+
    The unit test (`tests/llama-context`, cases `rt_async` and `rt_async_mt`) proves the two paths produce
    identical state, and the second runs the loop-enqueues/mover-waits shape against a CUDA build.
    **Known, and not fixed:** the read a deferred task starts at defer time is chosen from the prompt cache only
