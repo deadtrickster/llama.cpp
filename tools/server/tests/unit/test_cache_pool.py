@@ -1,0 +1,173 @@
+import glob
+import os
+import time
+
+import pytest
+from utils import *
+
+# The cache pool: a replica writes several directories, one per device, and reads a restore from all of them.
+# Nothing is mirrored - a group lives in exactly one directory - so the pool's capacity is the sum of its
+# devices, and a device that dies costs only the conversations whose groups it held.
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+GROUP_TOKENS = 32
+WT_TOKENS = 32
+
+FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
+# fourteen conversations, each a different rotation of the same words: every window of each differs from the
+# others', so their row groups are all new and at a one-MiB pack cap they fill more than one pack - the second
+# pack is where the placement shows. (A shared prefix would dedup to a few groups and never rotate.)
+_WORDS = FOX.split()
+PROMPTS = [" ".join(_WORDS[i % len(_WORDS):] + _WORDS[:i % len(_WORDS)]) + " " + FOX * 2 for i in range(14)]
+
+
+def pool_server(dirs: list[str], log: str) -> ServerProcess:
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 256
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.n_predict = 4
+    sp.cache_ram = 16
+    sp.slot_save_path = dirs[0]
+    sp.cache_dirs = dirs
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = WT_TOKENS
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "",
+              # a pack cap of one MiB: at test scale a GiB pack would never rotate, and the placement is
+              # what this test is about
+              "LLAMA_SERVER_L2_PACK_MAX_MIB": "1"}
+    return sp
+
+
+def start_pool(server: ServerProcess) -> None:
+    try:
+        server.start()
+    except RuntimeError as err:
+        pytest.fail(f"the server does not take --cache-dir: a replica cannot spread its cache over devices at all. {err}")
+
+
+def files_by_dir(dirs: list[str]) -> dict[str, list[str]]:
+    return {d: sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, "*"))) for d in dirs}
+
+
+def test_a_pool_spreads_its_records_and_packs_over_its_devices(tmp_path):
+    """With --cache-dir given for each device, the records go round-robin and each new pack to the device with
+    the least written to it so far; before, everything landed in --slot-save-path and the other directories
+    stayed empty."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    server = pool_server(dirs, str(tmp_path / "pool.log"))
+    start_pool(server)
+    try:
+        for prompt in PROMPTS:
+            res = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+            assert res.status_code == 200, res.body
+        time.sleep(1.5)
+        text = open(str(tmp_path / "pool.log")).read()
+    finally:
+        server.stop()
+
+    held = files_by_dir(dirs)
+    records = {d: [f for f in fs if f.startswith("l2p-")] for d, fs in held.items()}
+    # both stores' packs: rows (pkp-) and checkpoint states (pkc-) are placed the same way
+    packs = {d: [f for f in fs if f.endswith(".pack")] for d, fs in held.items()}
+
+    assert records[dirs[0]] and records[dirs[1]], \
+        f"the records did not spread over the devices: {records}"
+    assert sum(len(v) for v in records.values()) >= 4, f"precondition: too few records to see a spread: {records}"
+
+    # six conversations at a one-MiB pack cap make the row store rotate, and rotation is where placement shows
+    assert packs[dirs[0]] and packs[dirs[1]], f"every pack landed on one device: {packs}"
+
+    new_packs = [l for l in text.splitlines() if "new pack" in l]
+    devices = {int(l.split("device ")[1].split(" of")[0]) for l in new_packs if "device " in l}
+    assert devices == {1, 2}, f"new packs went to devices {devices}, not to both: {new_packs[-4:]}"
+
+
+def test_a_pool_restores_from_whichever_device_holds_the_rows(tmp_path):
+    """A record on one device names rows on the other: a restart restores the conversation, and the restore
+    line says which packs it fetched from, so no device is the only one a restore can read."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    server = pool_server(dirs, str(tmp_path / "pool.log"))
+    start_pool(server)
+    try:
+        for prompt in PROMPTS[:4]:
+            server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        server.stop()
+
+    server = pool_server(dirs, str(tmp_path / "restart.log"))
+    start_pool(server)
+    try:
+        reused = 0
+        for prompt in PROMPTS[:4]:
+            timings = server.make_request("POST", "/completion", data={
+                "prompt": prompt, "cache_prompt": True}).body["timings"]
+            reused += timings["cache_n"]
+        text = open(str(tmp_path / "restart.log")).read()
+    finally:
+        server.stop()
+
+    assert reused > 0, f"nothing came back from a pool of two devices: {log_lines(text, 'L2:')[-6:]}"
+    assert "indexed" in text, "the restart indexed nothing"
+
+
+def test_unlink_own_accepts_any_device_of_the_pool_and_still_refuses_a_peer(tmp_path):
+    """Every unlink goes through unlink_own, which refused anything outside the one directory. With a pool it must
+    accept any of the replica's own directories - or the second device's dead records would never be reclaimed -
+    and a peer's must still be refused."""
+    # unlink_own is a server function, so the check is behavioural: a record on the second device is removed by
+    # this replica when its budget says so (the peer tests pin the other half, that a peer's file is refused)
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    server = pool_server(dirs, str(tmp_path / "pool.log"))
+    start_pool(server)
+    try:
+        for prompt in PROMPTS:
+            server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+        before = files_by_dir(dirs)
+    finally:
+        server.stop()
+
+    # a restart over a budget of one MiB: the records over the budget go, from whichever device holds them
+    server = pool_server(dirs, str(tmp_path / "trim.log"))
+    server.cache_disk = 1
+    start_pool(server)
+    try:
+        time.sleep(1.0)
+        after = files_by_dir(dirs)
+        text = open(str(tmp_path / "trim.log")).read()
+    finally:
+        server.stop()
+
+    removed = {d: len([f for f in before[d] if f.startswith("l2p-")]) - len([f for f in after[d] if f.startswith("l2p-")])
+               for d in dirs}
+    assert "not removing" not in text, \
+        f"a record of this replica's own pool was refused as foreign: {log_lines(text, 'not removing')[-4:]}"
+    assert sum(removed.values()) > 0 or sum(len([f for f in before[d] if f.startswith("l2p-")]) for d in dirs) <= 2, \
+        f"the budget removed nothing from a pool holding more records than it allows: before {before}, after {after}"

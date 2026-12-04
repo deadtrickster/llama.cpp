@@ -1834,6 +1834,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DECODE_PER_PREFILL"));
     add_opt(common_arg(
+        {"--cache-dir"}, "DIR",
+        "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
+        "and records are spread over them, a group lives in exactly one, and --cache-disk stays one budget across "
+        "all of them. --slot-save-path is always one of them",
+        [](common_params & params, const std::string & value) {
+            params.cache_dirs.push_back(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cdisk", "--cache-disk-path"}, "PATH",
         "experimental (upstream disk cache, separate from --cache-disk/--cache-dir): directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {

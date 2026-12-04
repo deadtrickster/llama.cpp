@@ -73,6 +73,36 @@ cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32
     n_window_(n_window),
     pack_max_bytes_(pack_max_bytes < 1ull << 20 ? 1ull << 20 : pack_max_bytes) {
     // a pack smaller than a MiB would rotate on every couple of groups and each rotation is a new pair of files
+    dirs_.push_back(dir_);
+    appended_.push_back(0);
+    current_.push_back(-1);
+}
+
+cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string model_key, int32_t n_window,
+                                    size_t pack_max_bytes, std::string prefix, bool read_only) {
+    std::vector<std::string> trimmed;
+    for (auto d : dirs) {
+        while (!d.empty() && (d.back() == '/' || d.back() == '\\')) {
+            d.pop_back();
+        }
+        if (!d.empty() && std::find(trimmed.begin(), trimmed.end(), d) == trimmed.end()) {
+            trimmed.push_back(d);
+        }
+    }
+
+    if (trimmed.empty()) {
+        trimmed.push_back("");
+    }
+
+    dir_      = trimmed[0];
+    dirs_     = std::move(trimmed);
+    appended_.assign(dirs_.size(), 0);
+    current_.assign(dirs_.size(), -1);
+    model_key_ = std::move(model_key);
+    prefix_    = std::move(prefix);
+    read_only_ = read_only;
+    n_window_  = n_window;
+    pack_max_bytes_ = pack_max_bytes < 1ull << 20 ? 1ull << 20 : pack_max_bytes;
 }
 
 uint64_t cache_pack_store::model_hash() const {
@@ -138,67 +168,77 @@ bool cache_pack_store::open(std::string & err) {
 
     index_.clear();
     packs_.clear();
-    current_        = -1;
+    std::fill(current_.begin(), current_.end(), -1);
+    std::fill(appended_.begin(), appended_.end(), 0);
     seeded_         = false;   // a fresh index has heard from no record yet
     n_torn_records_ = 0;
 
     std::error_code ec;
 
-    if (!std::filesystem::exists(dir_, ec)) {
-        if (read_only_) {
-            // a peer's directory that is not there yet is a miss, not something this process creates
-            err = "no such directory " + dir_;
-            return false;
+    for (size_t d = 0; d < dirs_.size(); ++d) {
+        if (!std::filesystem::exists(dirs_[d], ec)) {
+            if (read_only_) {
+                // a peer's directory that is not there yet is a miss, not something this process creates. The
+                // other directories are still indexed: a pool loses a device without losing the rest
+                continue;
+            }
+
+            std::filesystem::create_directories(dirs_[d], ec);
+
+            if (ec) {
+                err = "cannot create " + dirs_[d] + ": " + ec.message();
+                return false;
+            }
         }
 
-        std::filesystem::create_directories(dir_, ec);
+        // collect this model's packs. the journal of a pack is its .log with the same stem, so a pack left
+        // behind by a version that named files differently is simply not seen - and not deleted either
+        std::vector<uint64_t> seqs;
 
-        if (ec) {
-            err = "cannot create " + dir_ + ": " + ec.message();
-            return false;
+        for (const auto & item : std::filesystem::directory_iterator(dirs_[d], ec)) {
+            if (!item.is_regular_file()) {
+                continue;
+            }
+
+            uint64_t seq = 0;
+
+            if (parse_pack_name(item.path().filename().string(), model_key_, seq, prefix_)) {
+                seqs.push_back(seq);
+            }
+        }
+
+        std::sort(seqs.begin(), seqs.end());
+
+        for (const uint64_t seq : seqs) {
+            pack p;
+
+            p.path    = pack_path(dirs_[d], model_key_, seq, prefix_);
+            p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
+            p.seq     = seq;
+            p.file    = std::filesystem::file_size(p.path, ec);
+            p.cursor  = 0;
+            p.dir     = (int) d;
+
+            replay(p);
+
+            packs_.push_back(std::move(p));
+            appended_[d] += p.cursor;
+        }
+
+        // append to the newest pack of each directory until it passes the cap. an older pack with room left is
+        // not reused: a group written into the middle of a pack that has since been punched would make the pack's
+        // write cursor meaningless, and the cursor is what the dead-tail reclaim trusts
+        for (int i = (int) packs_.size() - 1; i >= 0; --i) {
+            if (packs_[i].dir == (int) d && packs_[i].cursor < pack_max_bytes_) {
+                current_[d] = i;
+                break;
+            }
         }
     }
 
-    // collect this model's packs. the journal of a pack is its .log with the same stem, so a pack left behind
-    // by a version that named files differently is simply not seen - and not deleted either
-    std::vector<uint64_t> seqs;
-
-    for (const auto & item : std::filesystem::directory_iterator(dir_, ec)) {
-        if (!item.is_regular_file()) {
-            continue;
-        }
-
-        uint64_t seq = 0;
-
-        if (parse_pack_name(item.path().filename().string(), model_key_, seq, prefix_)) {
-            seqs.push_back(seq);
-        }
-    }
-
-    std::sort(seqs.begin(), seqs.end());
-
-    for (const uint64_t seq : seqs) {
-        pack p;
-
-        p.path    = pack_path(dir_, model_key_, seq, prefix_);
-        p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
-        p.seq     = seq;
-        p.file    = std::filesystem::file_size(p.path, ec);
-        p.cursor  = 0;
-
-        replay(p);
-
-        packs_.push_back(std::move(p));
-    }
-
-    // append to the newest pack until it passes the cap. an older pack with room left is not reused: a group
-    // written into the middle of a pack that has since been punched would make the pack's write cursor
-    // meaningless, and the cursor is what the dead-tail reclaim trusts
-    for (int i = (int) packs_.size() - 1; i >= 0; --i) {
-        if (packs_[i].cursor < pack_max_bytes_) {
-            current_ = i;
-            break;
-        }
+    if (read_only_ && packs_.empty() && !dirs_.empty() && !std::filesystem::exists(dirs_[0], ec)) {
+        err = "no such directory " + dirs_[0];
+        return false;
     }
 
     return true;
@@ -284,17 +324,40 @@ bool cache_pack_store::replay(pack & p) {
     return true;
 }
 
+size_t cache_pack_store::least_busy_dir() const {
+    size_t best = 0;
+    for (size_t d = 1; d < dirs_.size(); ++d) {
+        if (appended_[d] < appended_[best]) {
+            best = d;
+        }
+    }
+    return best;
+}
+
+uint64_t cache_pack_store::next_seq_in(size_t d) const {
+    uint64_t next = 0;
+    for (const auto & p : packs_) {
+        if (p.dir == (int) d) {
+            next = std::max(next, p.seq + 1);
+        }
+    }
+    return next;
+}
+
 cache_pack_store::pack & cache_pack_store::current_pack() {
-    if (current_ >= 0 && packs_[current_].cursor < pack_max_bytes_) {
-        return packs_[current_];
+    const size_t d = least_busy_dir();
+
+    if (current_[d] >= 0 && packs_[current_[d]].cursor < pack_max_bytes_) {
+        return packs_[current_[d]];
     }
 
     pack p;
 
-    p.seq = packs_.empty() ? 0 : packs_.back().seq + 1;
+    p.seq = next_seq_in(d);
+    p.dir = (int) d;
 
     for (;;) {
-        p.path    = pack_path(dir_, model_key_, p.seq, prefix_);
+        p.path    = pack_path(dirs_[d], model_key_, p.seq, prefix_);
         p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
 
         if (!std::filesystem::exists(p.path)) {
@@ -308,9 +371,10 @@ cache_pack_store::pack & cache_pack_store::current_pack() {
     p.cursor = 0;
 
     packs_.push_back(p);
-    current_ = (int) packs_.size() - 1;
+    current_[d] = (int) packs_.size() - 1;
 
-    LOG_INF("cache pack: new pack %s\n", p.path.c_str());
+    LOG_INF("cache pack: new pack %s (device %zu of %zu, %.3f MiB written there this run)\n", p.path.c_str(),
+            d + 1, dirs_.size(), appended_[d] / (1024.0 * 1024.0));
 
     return packs_.back();
 }
@@ -482,13 +546,14 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
     entry e;
 
     e.id     = key;
-    e.pack   = current_;
+    e.pack   = current_[p.dir];
     e.offset = offset;
     e.size   = n;
 
     index_.emplace(key, e);
 
     p.cursor = padded;
+    appended_[p.dir] += padded;
 
     deduped = false;
 
@@ -761,6 +826,12 @@ size_t cache_pack_store::reclaim(std::string & err) {
             }
 
             punched += it->second.size;
+            if (it->second.pack >= 0 && (size_t) it->second.pack < packs_.size()) {
+                const size_t d = (size_t) packs_[it->second.pack].dir;
+                if (d < appended_.size()) {
+                    appended_[d] -= std::min(appended_[d], align_up(it->second.size));
+                }
+            }
             gone.push_back(id);
         }
 
