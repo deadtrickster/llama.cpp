@@ -695,7 +695,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+        if (it->loading || !it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1065,7 +1065,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find(
         std::list<server_prompt_cache_state> & states, Pred pred) {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!pred(*it)) {
+        if (it->loading || !pred(*it)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1258,6 +1258,12 @@ void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & stat
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
+    if (it->loading) {
+        // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
+        // caller holds - the restore that picked a write-through entry whose own write had not landed yet
+        return std::next(it);
+    }
+
     if (it->from_peer) {
         // a peer's record is the peer's: this entry is a view of it, and dropping the view unlinks nothing and
         // touches no store of ours. Everything below is an owner's work
@@ -3085,6 +3091,20 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_c
 
 server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
     bool corrupt = false;
+
+    // this reference lives across poll_writes(), which applies writes and lets a newer record release what it
+    // supersedes. Marked for as long as the caller holds it: erase() and the LRU pickers leave it alone, or a
+    // restore would go on installing from a freed entry
+    state.loading = true;
+
+    struct not_loading {
+        server_prompt_cache_state * s;
+
+        ~not_loading() {
+            s->loading = false;
+        }
+    } guard{&state};
+
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
     if (state.resident && state.size() > 0) {

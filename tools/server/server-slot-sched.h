@@ -145,6 +145,10 @@ struct server_prompt_cache_state {
     common_state_buf            drft_tail;
     bool                        spilled_drft_tail = false;
 
+    // this entry is in a caller's hands across a poll: the installer or the copy-out is reading it, and the entry
+    // must not leave the list under a reference. erase() skips it and the LRU pickers pass it by
+    bool                        loading = false;
+
     // the record came from a peer's directory: its rows and checkpoint states are read from that peer's stores,
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
