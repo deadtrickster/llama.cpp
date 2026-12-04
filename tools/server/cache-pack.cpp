@@ -905,6 +905,7 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
                     e.pack   = (int) s.pack_index;
                     e.offset = s.offset;
                     e.size   = groups[s.i].n;
+                    e.ours   = true; // this run wrote it, so the placement figure holds its bytes
 
                     index_.emplace(e.id, e);
 
@@ -1475,7 +1476,10 @@ size_t cache_pack_store::reclaim(std::string & err) {
             }
 
             punched += it->second.size;
-            if (it->second.pack >= 0 && (size_t) it->second.pack < packs_.size()) {
+            if (it->second.ours && it->second.pack >= 0 && (size_t) it->second.pack < packs_.size()) {
+                // only what this run wrote is in the placement figure: an id replayed from a journal was never
+                // counted there, and subtracting it drove an old, full device's figure to zero, where it took
+                // every new pack
                 const size_t d = (size_t) packs_[it->second.pack].dir;
                 if (d < appended_.size()) {
                     appended_[d] -= std::min(appended_[d], align_up(it->second.size));
