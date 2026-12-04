@@ -205,22 +205,22 @@ struct server_task {
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
 
-    // [admission] what serving this task costs, from where its conversation's state lives, stamped when
-    // the task is deferred: 0 a resident sequence holds the cells (a pointer move), 1 the prompt cache
-    // has an entry in RAM (a copy), 2 the entry is on NVMe (a read and a copy), 3 nothing (a prefill).
-    // -1 is unstamped, which ranks as 3. See server_context_impl::task_residency_rank()
+    // [admission] what serving this task costs, from where its conversation's state lives. -1 is unstamped:
+    // a server that is not ranking does not price anything (see server_queue::pop_deferred_task)
     int     residency     = -1;
-    int64_t t_deferred_ms = 0;
+    int64_t t_deferred_ms = 0;   // the FIRST defer: the aging bound is counted from it, not from the last
+    int     defer_seq     = -1;  // arrival order among deferred tasks, kept across a re-defer
 
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
     // harness that opted in (docs/HARNESS-HINTS.md); an absent hint, or one this server does not know,
     // leaves every one of these at its default and the request is served exactly as before.
+    bool    has_hint       = false; // a body carried x_hint: the one thing that turns admission ranking on
     int     lane           = 1;     // 0 interactive (a person is waiting on this answer), 1 result (a job's
                                     // result feeding the next turn), 2 background (a fold, a title, a probe)
     bool    human_waiting  = false; // somebody is watching this one stream, not just waiting for its end
-    int64_t next_turn_ms   = -1;    // when this conversation's next turn is expected: 0 not soon, >0 in that
-                                    // many ms, -1 unknown
+    int64_t next_turn_at   = -1;    // absolute ms when this conversation's next turn is expected: 0 not soon,
+                                    // > 0 that instant, -1 unknown. An absolute instant expires by itself
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
