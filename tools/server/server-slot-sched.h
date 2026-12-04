@@ -320,6 +320,10 @@ struct server_prompt_cache {
     // [async] install a staged record by enqueueing its copies on the context's streams (default: on). Off = the
     // synchronous install, which is how every build behaved before the async entry point existed
     bool                                        stage_async     = true;
+    // [chunk] the install planned once and moved a unit per tick. OFF by default: the path aborts inside
+    // pre_decode()'s batch build on the first restore (see docs/PERCEIVED-CONCURRENCY.md), so the one-shot async
+    // install stays what the server does until that is fixed
+    bool                                        stage_chunked   = false;
     int64_t                                     stage_ttl_ms    = 2000;
     std::atomic<size_t>                         stage_bytes_peak{0};
     int64_t                                     t_last_prune_ms = 0;

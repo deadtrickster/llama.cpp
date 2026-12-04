@@ -5008,7 +5008,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 // [chunk] every unit of this record's copies was enqueued and waited while the task was deferred: the
                 // cells ARE the state, so there is nothing to install here - only the entry's bookkeeping below
                 SRV_INF(" - L2:   the %zu bytes of this record were installed a unit per tick while it waited\n", size);
-            } else if (staged != nullptr && stage_async) {
+            } else if (staged != nullptr && stage_chunked) {
                 // [chunk] plan it once and let the loop move it: the walk reads nothing and copies nothing, the cells
                 // are reserved here, and a unit is enqueued per tick after this returns
                 if (staged->plan == nullptr) {
