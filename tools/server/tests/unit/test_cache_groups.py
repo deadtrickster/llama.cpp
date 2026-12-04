@@ -266,8 +266,13 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
     server = make_server(on_dir, on_log, group_tokens=GROUP_TOKENS)
     server.start()
     body_a_on = complete(server, PROMPT_A)
+    # a restore of the same prompt waits for its writes to land, so the pack is whole before it is measured: on
+    # a loaded box the writer stalled between two groups for longer than the quiet window, and A was measured
+    # half written - the rest then read as B having rewritten everything
+    complete(server, PROMPT_A)
     pack_after_a = settle_bytes(on_dir, PACK_PREFIX)
     body_b_on = complete(server, PROMPT_B)
+    complete(server, PROMPT_B)
     pack_after_b = settle_bytes(on_dir, PACK_PREFIX)
     on_text = read_log(on_log)
     server.stop()
@@ -287,7 +292,9 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
     server = make_server(off_dir, off_log, group_tokens=0)
     server.start()
     body_a_off = complete(server, PROMPT_A)
+    complete(server, PROMPT_A)
     settle_bytes(off_dir, "l2p-")
+    complete(server, PROMPT_B)
     complete(server, PROMPT_B)
     settle_bytes(off_dir, "l2p-")
     off_text = read_log(off_log)
