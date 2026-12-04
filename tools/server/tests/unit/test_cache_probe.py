@@ -519,3 +519,45 @@ def test_a_transient_read_failure_installs_nothing_and_keeps_the_record():
             + _evidence(_read(log), "transient", "malformed", "restored"))
     finally:
         sp.stop()
+
+
+def test_a_staged_install_is_enqueued_and_its_fence_releases_the_staging():
+    """The install's copies are enqueued on the context's own streams and the mover waits the fence: the loop never
+    copies, and the staging the bytes came from is not given back before the backend is done reading it."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-enqueue-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+             env={"LLAMA_SERVER_MEM_LOG_MS": "300"})
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+        turn = _turn(sp, toks)
+        text = _read(log)
+        assert "off the loop" in text, "precondition: this restore was not staged"
+        assert "enqueued" in text and "enqueued" in text.split("off the loop", 1)[1], (
+            "the staged install was not enqueued on the context's streams:\n"
+            + _evidence(text, "off the loop", "enqueued", "installed"))
+        assert turn["timings"]["prompt_n"] == 1, (
+            f"the enqueued install did not restore ({turn['timings']['prompt_n']} tokens prefilled)")
+
+        # and the staging the copies were reading is only given back after the fence: it reads zero, with a peak
+        deadline = time.time() + 25
+        last, m = None, None
+        while time.time() < deadline:
+            _turn(sp, _tokens(sp, "tick"), 1)
+            time.sleep(0.5)
+            lines = [l for l in _read(log).splitlines() if "[mem]" in l]
+            if lines:
+                last = lines[-1]
+                m = re.search(r"staging ([\d.]+) MiB \(peak ([\d.]+)\)", last)
+                if m and float(m.group(2)) > 0.0 and float(m.group(1)) == 0.0:
+                    break
+        assert m, last
+        assert float(m.group(2)) > 0.0, "precondition: nothing was staged:\n" + last
+        assert float(m.group(1)) == 0.0, (
+            "a fenced install's staging was never released:\n" + last)
+    finally:
+        sp.stop()

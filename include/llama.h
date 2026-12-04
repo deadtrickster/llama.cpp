@@ -999,7 +999,13 @@ extern "C" {
                    const uint8_t * src,
                           size_t   size,
                     llama_seq_id   dest_seq_id,
-           llama_state_seq_flags   flags);
+           llama_state_seq_flags   flags,
+       struct llama_state_async ** out);   // the fence for the copies this enqueued, null when there are none
+
+    // wait for an async restore's copies and free the fence. Safe from any thread: it only waits the backends, and
+    // never touches the context - which is what lets a worker fence a copy the loop enqueued. `src` may be freed
+    // once this returns
+    LLAMA_API void llama_state_async_wait(struct llama_state_async * fence);
 
     //
     // Decoding

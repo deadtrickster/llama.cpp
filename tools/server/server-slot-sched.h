@@ -315,6 +315,9 @@ struct server_prompt_cache {
     // while it waits, so it is counted - against a share of the RAM tier, and bounded
     std::atomic<size_t>                         stage_bytes{0};
     size_t                                      stage_bytes_cap = 0;
+    // [async] install a staged record by enqueueing its copies on the context's streams (default: on). Off = the
+    // synchronous install, which is how every build behaved before the async entry point existed
+    bool                                        stage_async     = true;
     int64_t                                     stage_ttl_ms    = 2000;
     std::atomic<size_t>                         stage_bytes_peak{0};
     int64_t                                     t_last_prune_ms = 0;
@@ -348,6 +351,8 @@ struct server_prompt_cache {
     bool fetch_ready(uint64_t key) const;
     // forget a finished fetch whose entry is gone (an eviction, a rewrite, a shutdown)
     void drop_fetch(const std::shared_ptr<l2_fetch_job> & job);
+    // hand the mover a fence to wait: the staging is released when it completes, off the loop
+    void fence_fetch(const std::shared_ptr<l2_fetch_job> & job);
 
     // how much resident RAM may sit in entries queued for the disk and still count as made room: a spill frees
     // nothing until its file lands, so a writer that is behind must not be handed the whole tier to queue
