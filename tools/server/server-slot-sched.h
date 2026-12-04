@@ -310,6 +310,15 @@ struct server_prompt_cache {
     size_t                                      mover_done   = 0; // completed jobs the loop has not polled
     bool                                        mover_stop   = false;
     ggml_backend_buffer_type_t                  stage_buft   = nullptr; // pinned host memory, when there is one
+    // [mover] what the staging is holding: every live job's bytes, the cap it may reach, and how long a
+    // finished read nobody installed is kept before it is dropped. The staging is host RAM a restore holds
+    // while it waits, so it is counted - against a share of the RAM tier, and bounded
+    size_t                                      stage_bytes     = 0;
+    size_t                                      stage_bytes_cap = 0;
+    int64_t                                     stage_ttl_ms    = 2000;
+    size_t                                      stage_bytes_peak = 0;
+    void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
+    void prune_fetches();                                            // drop reads nobody can install (server thread)
     // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
     // idle nothing else would run update_slots() to notice. Set by the server to post a NEXT_RESPONSE
     std::function<void()>                       fetch_wake;
