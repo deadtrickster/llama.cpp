@@ -1325,10 +1325,13 @@ static void func_args_not_string(json & messages) {
                 if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
                     auto & args = tool_call["function"]["arguments"];
                     if (args.is_string()) {
+                        // a past call with malformed arguments must not refuse the whole conversation:
+                        // keep the text, as an object because templates reject string arguments
                         try {
                             args = json::parse(args.get<std::string>());
                         } catch (const std::exception & e) {
-                            throw std::runtime_error("Failed to parse tool call arguments as JSON: " + std::string(e.what()));
+                            LOG_WRN("keeping tool call arguments that are not JSON as {\"_raw\": ...}: %s\n", e.what());
+                            args = json{{"_raw", args.get<std::string>()}};
                         }
                     }
                 }
