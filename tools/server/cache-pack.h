@@ -283,13 +283,17 @@ private:
 
     std::vector<pack> packs_;
     std::vector<int> current_;   // the pack being appended to, per directory
-    std::vector<char> dead_;     // 1 once a device refused the bytes: out of placement for the rest of the run
+    std::vector<char> dead_;     // 1 while a device is out of placement: it refused the bytes and its wait has not run out
+    std::vector<int64_t> dead_until_; // when a refused device is tried again
+    std::vector<int>   refusals_;     // how many times in a row: the second refusal waits longer than the first
 
-    // which directory a new pack goes to: the least written-to so far among the ones that still take writes, ties
-    // to the lower index. dirs_.size() when every one of them has refused
-    size_t least_busy_dir() const;
-    // take a device out of placement: what it already holds is still readable, nothing new goes there
+    // which directory a new pack goes to: the least written-to so far among the devices that are not waiting out a
+    // refusal, ties to the lower index. A device whose wait ran out is back in placement here. dirs_.size() never:
+    // when every device is waiting, the one that refused first is tried rather than the write failing
+    size_t least_busy_dir();
+    // take a device out of placement for a while: what it already holds is still readable, nothing new goes there
     void dir_refused(int d, const std::string & why);
+    static int64_t now_us();
     // the next sequence number unused in a directory
     uint64_t next_seq_in(size_t d) const;
 
