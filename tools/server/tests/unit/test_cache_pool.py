@@ -504,3 +504,67 @@ def test_a_peer_that_is_a_pool_is_read_as_a_pool(tmp_path):
     devices = [int(m.group(2)) for m in (RESTORED_FROM.search(l) for l in lines) if m]
     assert devices and max(devices) >= 2, \
         f"the peer's record was read from {devices or 'no'} device(s), though its rows sit on both: {lines[-4:]}"
+
+
+def test_a_device_that_refused_is_tried_again_once_its_wait_runs_out(tmp_path):
+    """A device that refused the bytes was out of placement for the rest of the run: a disk that filled and was
+    then reclaimed, or a device that went away and came back, was never written to again while the rest of the pool
+    filled up. The refusal now takes it out for a second or two, and then it is back in placement."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    os.chmod(dirs[0], 0o500)
+
+    try:
+        server = pool_server(dirs, str(tmp_path / "write.log"))
+        start_pool(server)
+        try:
+            # the first device is the one placement picks first, and it refuses
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[0], "cache_prompt": True})
+            time.sleep(0.8)
+            os.chmod(dirs[0], 0o700)
+            time.sleep(2.5) # longer than the longest wait a refusal earns
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[1], "cache_prompt": True})
+            time.sleep(1.5)
+            text = open(str(tmp_path / "write.log")).read()
+        finally:
+            server.stop()
+    finally:
+        os.chmod(dirs[0], 0o700)
+
+    held = files_by_dir(dirs)
+
+    assert log_lines(text, "refused the bytes"), f"precondition: the first device never refused: {log_lines(text, 'cache pack')[-4:]}"
+    assert [f for f in held[dirs[0]] if f.startswith("pk")], \
+        f"the device refused once and was never tried again, though it took bytes again two seconds later: {held}"
+
+
+def test_the_only_device_of_a_pool_is_never_out_of_placement_for_good(tmp_path):
+    """A pool of one device that refused a write wrote nothing at all for the rest of the run, where the same server
+    before the pool would have failed that one write and written the next. The only device is always tried."""
+    dirs = [str(tmp_path / "d0")]
+    os.makedirs(dirs[0])
+
+    os.chmod(dirs[0], 0o500)
+
+    try:
+        server = pool_server(dirs, str(tmp_path / "write.log"))
+        start_pool(server)
+        try:
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[0], "cache_prompt": True})
+            time.sleep(0.8)
+            os.chmod(dirs[0], 0o700)
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[1], "cache_prompt": True})
+            time.sleep(1.5)
+            text = open(str(tmp_path / "write.log")).read()
+        finally:
+            server.stop()
+    finally:
+        os.chmod(dirs[0], 0o700)
+
+    held = files_by_dir(dirs)
+
+    assert log_lines(text, "refused the bytes"), f"precondition: the device never refused: {log_lines(text, 'cache pack')[-4:]}"
+    assert [f for f in held[dirs[0]] if f.startswith("l2p-")], \
+        f"the one device of the pool refused once and nothing was written to it again: {held}"
