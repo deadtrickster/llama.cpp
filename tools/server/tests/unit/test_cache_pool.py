@@ -810,6 +810,57 @@ def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
     assert punched, f"the punch was deferred and never ran: {log_lines(text, 'reap', 'punch', 'went in through')[-5:]}"
 
 
+def test_the_budget_does_not_evict_while_a_punch_is_pending(tmp_path):
+    """The budget evicts when the disk is over its figure. A punch it had to defer leaves the bytes in the figure
+    until the pass is written, and the budget read that as still over and dropped another conversation - for bytes
+    that were already on their way back. While a punch is pending the budget waits for it."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    def rotated(first: int) -> str:
+        parts = []
+        for i in range(10):
+            k = (first + i) % len(_WORDS)
+            parts.append(" ".join(_WORDS[k:] + _WORDS[:k]))
+        return " ".join(parts)
+
+    server = stories_pool_server(dirs, str(tmp_path / "write.log"))
+    server.cache_disk = 2             # two conversations of this model are over it, one is not
+    server.cache_wt_tokens = 4096
+    server.env = {"CUDA_VISIBLE_DEVICES": "",
+                  "LLAMA_SERVER_L2_PACK_MAX_MIB": "1",
+                  # a slow device: a pass takes ~4.5 s, long enough for the next requests to land inside it
+                  "LLAMA_SERVER_L2_GROUP_DELAY_MS": "1500"}
+    start_pool(server)
+    try:
+        # X and X2 land while Y's pass is being written, so X's eviction and its punch fall inside Y's pass;
+        # the requests after that are what make the budget look again while the punch is still pending
+        for first, pause in ((0, 1.0), (3, 1.0), (6, 3.0), (9, 5.0), (12, 1.0), (15, 14.0)):
+            server.make_request("POST", "/completion", data={"prompt": rotated(first), "cache_prompt": True})
+            time.sleep(pause)
+        text = open(str(tmp_path / "write.log")).read()
+    finally:
+        server.stop()
+
+    lines = stamped(text)
+    waits = [i for i, l in enumerate(lines) if "the punch waits for the next pass" in l]
+
+    assert waits, f"precondition: no punch was ever deferred, so the budget never had a pending punch: " \
+                  f"{log_lines(text, 'punch', 'removing')[-5:]}"
+
+    # from the first deferral to the punch that answers it, nothing may be evicted
+    first = waits[0]
+    answer = next((i for i in range(first + 1, len(lines)) if "punched" in lines[i]), None)
+
+    assert answer is not None, f"the deferred punch never ran: {log_lines(text, 'punch', 'went in through')[-5:]}"
+
+    evicted = [lines[i] for i in range(first, answer) if "removing oldest spilled entry" in lines[i]]
+
+    assert evicted == [], \
+        f"a conversation was evicted for bytes a pending punch was already giving back: {evicted}"
+
+
 NEW_PACK = re.compile(r"new pack (\S+) \(device (\d+) of (\d+), ([0-9.]+) MiB written there this run\)")
 
 
