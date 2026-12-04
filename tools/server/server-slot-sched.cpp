@@ -3351,7 +3351,12 @@ void server_prompt_cache::index_disk() {
         c.from_peer = scan_peer;
         found.push_back(std::move(c));
     }
+    }
 
+    // every directory has been read once and every record is processed once below. The processing used to sit
+    // inside the per-directory loop with `found` living outside it, so with a pool of two directories the first
+    // directory's records were indexed a second time - twice in the index, twice in the refcounts, twice against
+    // the budget - and the header reader appended their checkpoint and group lists to the same entry again
 
     // longest first, so the longest snapshot of a token prefix is a root and every strictly shorter one
     // with that prefix is a superseded intermediate depth of the same conversation. a mirror writes a
@@ -3494,7 +3499,7 @@ void server_prompt_cache::index_disk() {
 
         // a v8 record holds its named checkpoint states the same way it holds its rows. A peer's states live in
         // the peer's own store, so they are named for the read and never counted as held here
-        if (packs_ckpt && !scan_peer) {
+        if (packs_ckpt && !c.from_peer) {
             std::vector<cache_group_id> named;
             for (const auto & id : state.spilled_ckpt_named) {
                 if (id.hash_hi != 0 || id.hash_lo != 0) {
@@ -3507,7 +3512,7 @@ void server_prompt_cache::index_disk() {
         }
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
-        state.from_peer         = scan_peer;
+        state.from_peer         = c.from_peer;
         state.spilled_tail      = c.idx->has_tail;
         state.spilled_drft_tail = c.idx->draft_tail;
         state.salvaged          = c.salvaged;
@@ -3520,7 +3525,7 @@ void server_prompt_cache::index_disk() {
         // index_disk() runs once, before anything can drop an entry, and mark_seeded() is what tells the store
         // that every record has now said which groups it names
         if (!c.idx->groups.empty() || !c.idx->draft_groups.empty()) {
-            if (scan_peer) {
+            if (c.from_peer) {
                 // a peer's groups are not in our stores: the list is kept so the entry can be restored from, but
                 // taking references on ids our packs never held would invent them - and a punch would then find
                 // them "unreferenced" in a store that does not contain them
@@ -3536,7 +3541,6 @@ void server_prompt_cache::index_disk() {
         n_indexed++;
 
         states.push_back(std::move(state));
-    }
     }
 
     if (found.empty()) {

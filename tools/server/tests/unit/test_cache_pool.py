@@ -399,3 +399,57 @@ def test_a_directory_named_by_slot_save_path_and_cache_dir_is_one_device(tmp_pat
     assert m, f"the restart indexed nothing: {log_lines(text, 'L2:')[-6:]}"
     assert int(m.group(1)) == n_records, \
         f"{m.group(1)} entries indexed for {n_records} records in the one directory: it was scanned once per name"
+
+
+def test_index_disk_reads_each_record_once_however_many_directories(tmp_path):
+    """index_disk collects the records of every directory - the pool's and then the peers' - and processes them.
+    The processing used to run inside the per-directory loop, with the collected list living outside it, so the
+    first directory's records were indexed once more per directory after it: duplicated entries, references
+    taken twice, the budget charged two and three times over, and the header reader appending the same
+    checkpoint and group lists to the same entry again. Here: two own directories and a peer's."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    peer = str(tmp_path / "peer")
+    for d in dirs + [peer]:
+        os.makedirs(d)
+
+    # a peer replica of the same model writes two conversations into its own directory
+    other = pool_server([peer], str(tmp_path / "peer.log"))
+    start_pool(other)
+    try:
+        for prompt in PROMPTS[4:6]:
+            other.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        other.stop()
+
+    server = pool_server(dirs, str(tmp_path / "write.log"))
+    start_pool(server)
+    try:
+        for prompt in PROMPTS[:4]:
+            server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        server.stop()
+
+    on_disk = {d: [f for f in fs if f.startswith("l2p-")] for d, fs in files_by_dir(dirs + [peer]).items()}
+    n_records = sum(len(v) for v in on_disk.values())
+
+    # the precondition is the shape that showed it: records in the pool and in the peer's directory
+    assert on_disk[peer] and sum(len(on_disk[d]) for d in dirs) >= 2, \
+        f"precondition: records on both sides: {on_disk}"
+
+    server = pool_server(dirs, str(tmp_path / "read.log"))
+    server.cache_disk_peer = [peer]
+    start_pool(server)
+    try:
+        time.sleep(1.0)
+        text = open(str(tmp_path / "read.log")).read()
+    finally:
+        server.stop()
+
+    m = INDEXED.search(text)
+
+    assert m, f"the restart indexed nothing: {log_lines(text, 'L2:')[-6:]}"
+    assert int(m.group(1)) == n_records, \
+        f"{m.group(1)} entries indexed for {n_records} records on disk ({on_disk}): a directory's records were " \
+        f"counted once per directory after it"
