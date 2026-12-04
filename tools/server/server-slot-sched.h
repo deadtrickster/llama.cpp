@@ -356,6 +356,11 @@ struct server_prompt_cache {
     void drop_fetch(const std::shared_ptr<l2_fetch_job> & job);
     // hand the mover a fence to wait: the staging is released when it completes, off the loop
     void fence_fetch(const std::shared_ptr<l2_fetch_job> & job);
+    // [chunk] move one unit of every install that is due, on the context's own streams; returns how many jobs
+    // finished (all bytes enqueued and the last fence waited), so the loop can re-queue their tasks
+    size_t pump_installs(llama_context * ctx, size_t chunk_bytes);
+    // [chunk] forget a plan whose job went away
+    void drop_install(const std::shared_ptr<l2_fetch_job> & job);
 
     // how much resident RAM may sit in entries queued for the disk and still count as made room: a spill frees
     // nothing until its file lands, so a writer that is behind must not be handed the whole tier to queue

@@ -1008,6 +1008,31 @@ extern "C" {
     LLAMA_API void llama_state_async_wait(struct llama_state_async * fence);
 
     //
+    // A restore planned once and applied in chunks on the calling thread. `begin` walks the blob (no I/O, no copy)
+    // and does the cell bookkeeping; each `step` moves at most `byte_budget` bytes of copies on the context's own
+    // streams and hands back a fence for what it enqueued; `pending` is what is left. `src` must stay alive and
+    // unmodified until the last fence is waited. The sequence must not be decoded until then: the loop is what
+    // decides when it is admitted.
+    //
+    struct llama_state_install;
+
+    LLAMA_API struct llama_state_install * llama_state_seq_install_begin(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_install_step(
+            struct llama_context * ctx,
+     struct llama_state_install * plan,
+                          size_t   byte_budget,
+       struct llama_state_async ** out);   // the fence for what was enqueued now, or null
+
+    LLAMA_API size_t llama_state_seq_install_pending(const struct llama_state_install * plan);
+    LLAMA_API void   llama_state_seq_install_end(struct llama_state_install * plan);
+
+    //
     // Decoding
     //
 

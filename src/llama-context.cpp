@@ -3718,17 +3718,45 @@ public:
     // caller keeps `p` alive until it synchronises those streams. Empty = the historic synchronous path
     void set_async_backends(const std::vector<ggml_backend_t> * bs) { async_backends = bs; }
 
+    // [chunk] a plan: the walk collected the copies, and they are applied a byte budget at a time. `auto_apply`
+    // false leaves the destructor out of it, so the plan can be resumed across loop ticks
+    void set_auto_apply(bool on) { auto_apply = on; }
+    size_t pending_bytes() const {
+        size_t n = 0;
+        for (size_t i = cursor; i < rinfos.size(); ++i) {
+            n += rinfos[i].size;
+        }
+        return n;
+    }
     ~llama_io_read_host() {
-        if (rinfos.empty()) {
+        if (!auto_apply || rinfos.empty()) {
             return;
         }
+
+        std::vector<ggml_backend_event_t> evs;
+        apply_some(SIZE_MAX, evs);
+        for (ggml_backend_event_t ev : evs) {
+            ggml_backend_event_free(ev);   // recorded, never waited: the classic callers synchronise the context
+        }
+    }
+
+    // enqueue up to `budget` bytes of the collected copies on the backends' streams, from the cursor; records one
+    // event per backend it touched and hands them back. Returns the bytes enqueued
+    size_t apply_some(size_t budget, std::vector<ggml_backend_event_t> & events) {
+        if (rinfos.empty() || cursor >= rinfos.size()) {
+            return 0;
+        }
+
+        const size_t before = cursor;
 
         if (async_backends != nullptr && !async_backends->empty()) {
             // the writes go on the backend that serves the tensor's BUFFER TYPE, one enqueue per contiguous run.
             // Matching by buffer type, not by device: a host buffer reports the device it is meant for, and the
             // CUDA backend's async set asserts it was given a device buffer - so a host buffer takes the
             // synchronous set below, which is what a copy into host memory is anyway
-            size_t i = 0;
+            size_t i = cursor;
+            size_t n_copies = 0, n_applied = 0, min_copy = 0, max_copy = 0;
+            std::vector<ggml_backend_t> touched;
             while (i < rinfos.size()) {
                 const read_info & r = rinfos[i];
                 ggml_backend_buffer_t buf = r.tensor->view_src ? r.tensor->view_src->buffer : r.tensor->buffer;
@@ -3747,7 +3775,7 @@ public:
 
                 if (backend == nullptr) {
                     ggml_backend_tensor_set(r.tensor, base_ptr + r.data_offset, r.offset, r.size);
-                    ++i;
+                    cursor = ++i;
                     continue;
                 }
 
@@ -3766,9 +3794,37 @@ public:
                 }
 
                 ggml_backend_tensor_set_async(backend, r.tensor, base_ptr + r.data_offset, off, size);
-                i = j;
+                n_copies++;
+                n_applied += size;
+                if (size < min_copy || min_copy == 0) { min_copy = size; }
+                if (size > max_copy) { max_copy = size; }
+                touched.push_back(backend);
+                cursor = i = j;
+                if (budget != SIZE_MAX && n_applied >= budget) {
+                    break;   // one chunk: the rest waits for the next call
+                }
             }
-            return;
+            LLAMA_LOG_INFO("%s: async install: %zu copies, %.1f MiB, avg %.1f KiB (min %.1f, max %.1f KiB)\n",
+                    __func__, n_copies, n_applied / 1048576.0,
+                    n_copies ? n_applied / 1024.0 / n_copies : 0.0, min_copy / 1024.0, max_copy / 1024.0);
+
+            // one event per backend this call touched: the caller fences exactly what it asked for, which is what
+            // makes a chunk's completion observable without touching the stream. Recording on the calling thread is
+            // what keeps it capture-safe
+            std::vector<ggml_backend_t> unique;
+            for (ggml_backend_t b : touched) {
+                if (std::find(unique.begin(), unique.end(), b) == unique.end()) {
+                    unique.push_back(b);
+                }
+            }
+            for (ggml_backend_t b : unique) {
+                ggml_backend_event_t ev = ggml_backend_event_new(ggml_backend_get_device(b));
+                if (ev != nullptr) {
+                    ggml_backend_event_record(ev, b);
+                    events.push_back(ev);
+                }
+            }
+            return n_applied;
         }
 
         std::vector<ggml_tensor *> tensors;
@@ -3788,6 +3844,10 @@ public:
         }
 
         ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        cursor = rinfos.size();
+
+        GGML_UNUSED(before);
+        return (rinfos.size() - before) ? 1 : 0;
     }
 
     void read(void * dst, size_t size) override {
@@ -3837,6 +3897,8 @@ private:
 
 private:
     const std::vector<ggml_backend_t> * async_backends = nullptr;
+    bool   auto_apply = true;
+    size_t cursor     = 0;   // index into rinfos of the next copy to apply
 };
 
 class llama_io_write_file : public llama_io_write_i {
@@ -4561,6 +4623,19 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     }
 
     return io.n_bytes();
+}
+
+size_t llama_context::state_seq_set_data_into(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    uint32_t magic_read;
+    io.read(&magic_read, sizeof(magic_read));
+    if (io_magic != magic_read) {
+        throw std::runtime_error("wrong sequence state magic");
+    }
+
+    llama_seq_id seq_id_read;
+    io.read(&seq_id_read, sizeof(seq_id_read));
+
+    return state_seq_read_data(io, seq_id, flags);
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -5594,6 +5669,68 @@ size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * s
     }
 
     return n;
+}
+
+// [chunk] a restore planned once and applied a byte budget at a time: the walk below reads nothing, and every step
+// enqueues at most `budget` bytes of copies on the context's own streams. The caller keeps `src` alive until the last
+// step's fence is waited
+struct llama_state_install {
+    llama_io_read_host          reader;
+    std::vector<ggml_backend_t> backends;
+
+    llama_state_install(const uint8_t * p, size_t n) : reader(p, n) {}
+};
+
+llama_state_install * llama_state_seq_install_begin(llama_context * ctx, const uint8_t * src, size_t size,
+        llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // the bookkeeping below (seq_rm and the cell census) must see the work already in flight
+    ctx->synchronize();
+
+    auto * plan = new llama_state_install(src, size);
+    plan->backends = ctx->backends_list();
+    plan->reader.set_async_backends(&plan->backends);
+    plan->reader.set_auto_apply(false);
+
+    try {
+        if (ctx->state_seq_set_data_into(plan->reader, seq_id, flags) != size) {
+            delete plan;
+            return nullptr;
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error planning the state install: %s\n", __func__, err.what());
+        delete plan;
+        return nullptr;
+    }
+    return plan;
+}
+
+size_t llama_state_seq_install_step(llama_context * ctx, llama_state_install * plan, size_t byte_budget,
+        llama_state_async ** out) {
+    GGML_UNUSED(ctx);
+    if (out != nullptr) {
+        *out = nullptr;
+    }
+    if (plan == nullptr) {
+        return 0;
+    }
+
+    std::vector<ggml_backend_event_t> evs;
+    const size_t n = plan->reader.apply_some(byte_budget, evs);
+
+    if (out != nullptr && !evs.empty()) {
+        auto * fence = new llama_state_async();
+        fence->events = std::move(evs);
+        *out = fence;
+    }
+    return n;
+}
+
+size_t llama_state_seq_install_pending(const llama_state_install * plan) {
+    return plan != nullptr ? plan->reader.pending_bytes() : 0;
+}
+
+void llama_state_seq_install_end(llama_state_install * plan) {
+    delete plan;
 }
 
 void llama_state_async_wait(llama_state_async * fence) {

@@ -193,6 +193,9 @@ struct llama_context {
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, bool async = false);
+    // the walk of the above, into a reader the caller owns: this is what lets a restore be planned once and applied
+    // in chunks (see llama_state_seq_install_begin in llama.h)
+    size_t state_seq_set_data_into(class llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     // [async] the backends a fence would wait: the ones the copies were enqueued on
     std::vector<ggml_backend_t> backends_list() const {

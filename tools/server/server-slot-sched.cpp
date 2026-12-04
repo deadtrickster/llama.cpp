@@ -317,6 +317,12 @@ struct server_prompt_cache::l2_fetch_job {
     void *            fence      = nullptr;
     bool              fence_done = false;   // under mover_mtx, with fence and release_after_fence
     bool              release_after_fence = false;   // under mover_mtx
+
+    // [chunk] the install planned once and moved a unit per tick: the plan, when the next unit is due, and whether
+    // every unit has been enqueued and waited (the cells then ARE the state)
+    struct llama_state_install * plan = nullptr;
+    int64_t           next_chunk_ms = 0;
+    bool              installed     = false;
 };
 
 void server_prompt_cache::l2_stage_buf::release() {
@@ -347,8 +353,10 @@ void server_prompt_cache::l2_stage_buf::resize(size_t n) {
         buf = ggml_backend_buft_alloc_buffer(buft, n);
         if (buf != nullptr) {
             ptr = (uint8_t *) ggml_backend_buffer_get_base(buf);
+            SRV_INF(" - L2: staging %.1f MiB from buft '%s'\n", n / 1048576.0, ggml_backend_buft_name(buft));
             return;
         }
+        SRV_WRN(" - L2: the host buffer type refused %.1f MiB of staging - falling back to pageable host memory\n", n / 1048576.0);
     }
     // no host buffer type: plain host memory, and the copies into the device will be the synchronous path
     static char * dummy = nullptr;
@@ -2401,7 +2409,12 @@ void server_prompt_cache::mover_worker() {
             if (fence != nullptr) {
                 // [async] the install's copies are in flight: waiting the event is capture-safe and touches no
                 // backend, which is why it happens on this thread and not on the loop
+                const int64_t t_fence = ggml_time_us();
                 llama_state_async_wait((llama_state_async *) fence);
+                const double fence_ms = (ggml_time_us() - t_fence) / 1000.0;
+                const double gib = job->bytes / 1073741824.0;
+                SRV_INF(" - L2: the install's copies landed in %.0f ms (%.2f GiB, %.2f GiB/s)\n",
+                        fence_ms, gib, fence_ms > 0.0 ? gib / (fence_ms / 1000.0) : 0.0);
 
                 std::unique_lock<std::mutex> lk(mover_mtx);
                 job->fence      = nullptr;
@@ -2575,6 +2588,81 @@ uint64_t server_prompt_cache::submit_fetch_key(const server_prompt_cache_state &
     return job ? job->key : 0;
 }
 
+size_t server_prompt_cache::pump_installs(llama_context * ctx, size_t chunk_bytes) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+
+    size_t finished = 0;
+    std::vector<std::shared_ptr<l2_fetch_job>> live;
+    {
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        live = mover_live;
+    }
+
+    for (const auto & job : live) {
+        if (job->plan == nullptr) {
+            continue;
+        }
+
+        bool fence_pending = false;
+        {
+            std::unique_lock<std::mutex> lk(mover_mtx);
+            fence_pending = job->fence != nullptr && !job->fence_done;
+            if (!fence_pending && !job->installed && llama_state_seq_install_pending(job->plan) == 0) {
+                // every unit is enqueued and its fence waited: the cells are the state, the loop can admit the task
+                job->installed = true;
+                mover_done++;
+                finished++;
+                continue;
+            }
+            if (fence_pending || ggml_time_ms() < job->next_chunk_ms) {
+                continue;
+            }
+        }
+
+        // [chunk] one unit of copies on the context's own stream, then the decode share owns the tick: the next unit
+        // waits for unit_time * S/(1-S), which is a quarter of the loop's time spent copying and three quarters
+        // decoding - so a conversation streaming beside the install sees at most one unit of silence, not the record
+        llama_state_async * fence = nullptr;
+        const int64_t t0 = ggml_time_us();
+        const size_t moved = llama_state_seq_install_step(ctx, job->plan, chunk_bytes, &fence);
+        const double unit_ms = (ggml_time_us() - t0) / 1000.0;
+
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        if (fence != nullptr) {
+            if (job->fence != nullptr) {
+                llama_state_async_wait((llama_state_async *) job->fence);   // the previous unit's, already landed
+            }
+            job->fence      = fence;
+            job->fence_done = false;
+        }
+        job->next_chunk_ms = ggml_time_ms() + (int64_t) (unit_ms * 3.0) + 1;
+        lk.unlock();
+
+        if (moved > 0) {
+            fence_fetch(job);   // the mover waits this unit while the loop decodes
+        }
+        if (llama_state_seq_install_pending(job->plan) == 0) {
+            std::unique_lock<std::mutex> lk2(mover_mtx);
+            if (job->fence == nullptr || job->fence_done) {
+                job->installed = true;
+                mover_done++;
+                finished++;
+            }
+        }
+    }
+    return finished;
+}
+
+void server_prompt_cache::drop_install(const std::shared_ptr<l2_fetch_job> & job) {
+    if (!job || job->plan == nullptr) {
+        return;
+    }
+    llama_state_seq_install_end(job->plan);
+    job->plan = nullptr;
+}
+
 void server_prompt_cache::fence_fetch(const std::shared_ptr<l2_fetch_job> & job) {
     if (!job || job->fence == nullptr) {
         return;
@@ -2619,6 +2707,7 @@ void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) 
     if (!job) {
         return;
     }
+    drop_install(job);   // [chunk] a plan nobody will finish is freed here, before the bytes
     stage_release(job);
     std::unique_lock<std::mutex> lk(mover_mtx);
     mover_live.erase(std::remove(mover_live.begin(), mover_live.end(), job), mover_live.end());
@@ -4897,13 +4986,39 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const size_t size = data_len;
             const int64_t t_inst = ggml_time_us();
 
+            if (staged != nullptr && staged->installed) {
+                // [chunk] every unit of this record's copies was enqueued and waited while the task was deferred: the
+                // cells ARE the state, so there is nothing to install here - only the entry's bookkeeping below
+                SRV_INF(" - L2:   the %zu bytes of this record were installed a unit per tick while it waited\n", size);
+            } else if (staged != nullptr && stage_async) {
+                // [chunk] plan it once and let the loop move it: the walk reads nothing and copies nothing, the cells
+                // are reserved here, and a unit is enqueued per tick after this returns
+                if (staged->plan == nullptr) {
+                    staged->plan = llama_state_seq_install_begin(ctx_tgt, data_ptr, size, id_slot, 0);
+                    if (staged->plan == nullptr) {
+                        SRV_WRN("%s", " - L2: could not plan the install - installing in one go\n");
+                    }
+                }
+                if (staged->plan != nullptr) {
+                    *not_ready = true;
+                    if (fetch_key) {
+                        *fetch_key = staged->key;
+                    }
+                    SRV_INF(" - L2: installing %zu bytes a unit at a time (%zu left)\n", size,
+                            llama_state_seq_install_pending(staged->plan));
+                    return true;
+                }
+            }
+
             // [async] a staged install enqueues its copies on the context's streams and returns: the bytes leave the
             // loop, and the mover waits the fence before the staging they came from is given back. The copies land on
             // the streams the decode uses, so this sequence's first batch is ordered behind them
             llama_state_async * fence = nullptr;
-            const size_t n = staged != nullptr && stage_async
-                ? llama_state_seq_set_data_ext_async(ctx_tgt, data_ptr, size, id_slot, 0, &fence)
-                : llama_state_seq_set_data_ext      (ctx_tgt, data_ptr, size, id_slot, 0);
+            const bool already_installed = staged != nullptr && staged->installed;
+            const size_t n = already_installed ? size
+                : (staged != nullptr && stage_async
+                    ? llama_state_seq_set_data_ext_async(ctx_tgt, data_ptr, size, id_slot, 0, &fence)
+                    : llama_state_seq_set_data_ext      (ctx_tgt, data_ptr, size, id_slot, 0));
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
                 if (fence != nullptr) {
