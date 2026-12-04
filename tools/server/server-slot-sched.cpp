@@ -2290,6 +2290,11 @@ void server_prompt_cache::mover_worker() {
             }
             job = std::move(mover_queue.front());
             mover_queue.pop_front();
+            queue_bytes -= std::min(queue_bytes, job->bytes);
+        }
+
+        if (mover_stop) {
+            return;   // stopping: nothing queued is started
         }
 
         // the read itself: the same body the live path runs, with its bytes landing in the job's staging. No
@@ -2398,6 +2403,7 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
         mover_live.push_back(job);
         mover_queue.push_back(job);
         stage_bytes += job->bytes;
+        queue_bytes += job->bytes;
         stage_bytes_peak = std::max(stage_bytes_peak, stage_bytes);
     }
     mover_cv.notify_one();
@@ -2503,6 +2509,7 @@ void server_prompt_cache::start_mover(ggml_backend_buffer_type_t buft) {
     }
     stage_buft   = buft;
     mover_stop   = false;
+    queue_bytes  = 0;
     mover_thread = std::thread([this] { mover_worker(); });
 }
 
@@ -2513,6 +2520,16 @@ void server_prompt_cache::stop_mover() {
     {
         std::unique_lock<std::mutex> lk(mover_mtx);
         mover_stop = true;
+        // a read that has not started is abandoned here rather than finished: shutdown and the sleep path wait for
+        // this thread, and a queue of records read for tasks nobody will serve is exactly what must not be waited
+        // for. Each one is marked failed, so a task still holding its key is released rather than held
+        for (const auto & job : mover_queue) {
+            job->done = true;
+            job->ok   = false;
+        }
+        stage_bytes -= queue_bytes;
+        queue_bytes = 0;
+        mover_queue.clear();
     }
     mover_cv.notify_all();
     mover_thread.join();
