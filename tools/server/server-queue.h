@@ -66,6 +66,11 @@ public:
     // Set once, before start_loop()
     int64_t deferred_aging_ms = 2000;
 
+    // [mover] is the record this task is waiting for read yet? Set by the server, asked while a seat is handed
+    // out; a task with no fetch key (0) is always ready. A not-ready task is not moved to the main queue - the
+    // one that is ready goes instead
+    std::function<bool(uint64_t)> fetch_ready;
+
     // Get the next id for creating a new task
     int get_new_id();
 
