@@ -1842,7 +1842,7 @@ def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
         sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=0)
         sp.n_slots = parallel
         # the slot's cells are what the slot file holds: an idle pass would have given them back before the save
-        sp.cache_idle_slots = False
+        sp.no_cache_idle_slots = True
         return sp
 
     log_a = str(tmp_path / "a.log")
@@ -1901,3 +1901,72 @@ def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
     assert back["cache_n"] > 0, f"the geometry that wrote the record no longer restores from it: {back}"
     assert res.status_code == 200 and res.body.get("n_restored", 0) > 0, \
         f"the slot file of this geometry did not restore: {res.status_code} {res.body}"
+
+
+def test_a_peer_of_another_geometry_is_neither_read_nor_removed(tmp_path):
+    """A restore reads through the mover's staging or on the loop, and both are handed entries the index built;
+    a record of another geometry is not one of them. A peer directory is where a stranger is most dangerous - a
+    peer is read only, and its bytes are not this replica's to punch - so the reader here has an empty own
+    directory, a peer holding one record of its own geometry and one of another, and the restore must come back
+    from the peer with the stranger untouched: not read, not deleted, not punched.
+    """
+    own    = str(tmp_path / "own")
+    peer   = str(tmp_path / "peer")
+    othr   = str(tmp_path / "other")
+    for d in (own, peer, othr):
+        os.makedirs(d)
+
+    # the peer's own record, written by a server of the reader's geometry
+    server = make_server(peer, str(tmp_path / "peer.log"), group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        complete(server, PROMPT_B)
+        settle_bytes(peer, "pkp-")
+    finally:
+        server.stop()
+
+    # a record of another geometry, written where the reader cannot write, and copied into the peer's directory
+    writer = make_server(othr, str(tmp_path / "other.log"), group_tokens=GROUP_TOKENS)
+    writer.n_slots = 2
+    writer.start()
+    try:
+        complete_on_slot(writer, 0, PROMPT_A)
+        settle_bytes(othr, "pkp-")
+    finally:
+        writer.stop()
+
+    strangers = sorted(n for n in os.listdir(othr) if n.startswith(("l2p-", "pkp-")))
+    assert strangers, f"precondition: the other geometry wrote nothing: {os.listdir(othr)}"
+    for name in strangers:
+        shutil.copy2(os.path.join(othr, name), os.path.join(peer, name))
+
+    def peer_files() -> dict:
+        return {n: os.path.getsize(os.path.join(peer, n)) for n in sorted(os.listdir(peer))}
+
+    before = peer_files()
+
+    log = str(tmp_path / "reader.log")
+    server = make_server(own, log, group_tokens=GROUP_TOKENS)
+    server.cache_disk_peer = [peer]
+    server.start()
+    try:
+        hit = complete(server, PROMPT_B)["timings"]
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert hit["cache_n"] > 0, \
+        (f"the peer's own record did not come back while a stranger sat beside it: {hit}. "
+         f"{log_lines(text, 'peer', 'another model or geometry', 'L2:')[-6:]}")
+    assert log_lines(text, "another model or geometry"), \
+        (f"the peer's record of another geometry was not named as one: "
+         f"{log_lines(text, 'L2:')[-6:]}")
+    assert not log_lines(text, "not removing"), \
+        f"a peer's file was refused as removable: {log_lines(text, 'not removing')[-3:]}"
+
+    after = peer_files()
+    assert not (set(before) - set(after)), \
+        f"reading the peer removed files of another geometry: {sorted(set(before) - set(after))}"
+    assert all(before[n] == after[n] for n in before), \
+        (f"a peer's file changed size under a restore: "
+         f"{[(n, before[n], after[n]) for n in before if after.get(n) != before[n]]}")
