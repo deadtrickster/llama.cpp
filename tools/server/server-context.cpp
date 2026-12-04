@@ -2008,6 +2008,21 @@ private:
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
         fp += "|kvu="    + std::to_string((int) params_base.kv_unified);
 
+        // how many sequences share the context: the same total split over a different number of slots is a
+        // different layout per slot, and a state buffer written for one does not fit the other
+        fp += "|n_seq="  + std::to_string(params_base.n_parallel);
+
+        // the speculative draft's window. Its rows are laid out for it - the recurrent ones among them - and
+        // changing this alone re-shaped them under the files already written: every snapshot then failed with
+        // "state_read_data: mismatched r row size" and the slot restore script deleted the slot files it could
+        // not read. Anything that changes a row is part of what a record is keyed by
+        fp += "|n_max="  + std::to_string(params_base.speculative.draft.n_max);
+        fp += "|n_min="  + std::to_string(params_base.speculative.draft.n_min);
+
+        for (const auto & type : params_base.speculative.types) {
+            fp += "|spec=" + type;
+        }
+
         // the file's own identity. Everything above describes the shape of a state buffer, and two different
         // models of the same architecture and geometry produce identical shapes whose KV is not interchangeable:
         // a foreign blob passes the size checks and decodes as garbage, so size and mtime are in the key too.
@@ -6217,6 +6232,66 @@ private:
 
     // the live draft state follows the checkpoints: the full draft context and the speculative state
     // the llama state payload holds the target context only
+    // the geometry a slot file was written under: the key the cache uses for a state buffer, appended as a trailer
+    // after everything else. A file written by a server whose layout was different (the speculative window, the
+    // context per slot, how many sequences share it, the draft model) is recognised before a byte of it is loaded,
+    // and left where it is - a corrupt file and a file of another geometry are not the same thing, and the restore
+    // script deletes what it reads as the first
+    static constexpr uint32_t SLOT_GEOM_MAGIC = 0x47454d53; // "SMEG" read back to front: the last four bytes
+
+    void save_slot_geometry(const std::string & filepath) const {
+        const std::string key = build_prompt_cache_model_key();
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+
+        if (!ofs) {
+            return; // a file without the trailer restores as it always did: the trailer only ever refuses
+        }
+
+        const uint32_t len   = (uint32_t) key.size();
+        const uint32_t magic = SLOT_GEOM_MAGIC;
+
+        ofs.write(key.data(), (std::streamsize) key.size());
+        ofs.write(reinterpret_cast<const char *>(&len), sizeof(len));
+        ofs.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+    }
+
+    // the geometry a slot file names, or "" when it carries none (a file written before this existed)
+    std::string slot_file_geometry(const std::string & filepath) const {
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+
+        if (!ifs) {
+            return std::string();
+        }
+
+        const long long size = (long long) ifs.tellg();
+
+        if (size < 8) {
+            return std::string();
+        }
+
+        uint32_t magic = 0;
+        uint32_t len   = 0;
+
+        ifs.seekg(size - (long long) sizeof(magic));
+        if (!ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic)) || magic != SLOT_GEOM_MAGIC) {
+            return std::string();
+        }
+
+        ifs.seekg(size - (long long) sizeof(magic) - (long long) sizeof(len));
+        if (!ifs.read(reinterpret_cast<char *>(&len), sizeof(len)) || len == 0 || len > 4096 ||
+            (long long) len + 8 > size) {
+            return std::string();
+        }
+
+        std::string key(len, '\0');
+        ifs.seekg(size - 8 - (long long) len);
+        if (!ifs.read(&key[0], (std::streamsize) len)) {
+            return std::string();
+        }
+
+        return key;
+    }
+
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
@@ -6632,6 +6707,9 @@ private:
                         break;
                     }
 
+                    // last, so a reader that seeks from the end finds it: what this file's state layout was
+                    save_slot_geometry(filepath);
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -6670,6 +6748,30 @@ private:
 
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
+
+                    // a file of another geometry is not a file of this server's: nothing loads, nothing is
+                    // removed, and the answer is a skip rather than a failure - "Unable to restore slot" is what a
+                    // restore script treats as corruption
+                    {
+                        const std::string theirs = slot_file_geometry(filepath);
+                        const std::string mine   = build_prompt_cache_model_key();
+
+                        if (!theirs.empty() && theirs != mine) {
+                            SLT_WRN(*slot, "'%s' was written under another geometry (%s; this server is %s): not "
+                                    "restored, and not removed\n", filepath.c_str(), theirs.c_str(), mine.c_str());
+
+                            auto res = std::make_unique<server_task_result_slot_save_load>();
+                            res->id       = task.id;
+                            res->id_slot  = id_slot;
+                            res->filename = filename;
+                            res->is_save  = false;
+                            res->n_tokens = 0;
+                            res->n_bytes  = 0;
+                            res->t_ms     = 0.0;
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                    }
 
                     size_t nread = 0;
                     try {

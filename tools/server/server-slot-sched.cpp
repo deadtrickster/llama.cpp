@@ -3961,6 +3961,12 @@ void server_prompt_cache::index_disk() {
 
     const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
 
+    // records of another model or another geometry, by the key in their name: not read, not indexed and not
+    // unlinked. A record is keyed by every input that lays out the state - the model and its file, the context per
+    // slot, how many sequences share it, the speculative draft's window and its model - so a run under a different
+    // geometry finds its own key empty and leaves the other's files where they are
+    std::map<std::string, size_t> strangers;
+
     struct candidate {
         std::string          path;
         size_t               bytes;
@@ -4010,8 +4016,17 @@ void server_prompt_cache::index_disk() {
 
         const std::string name = entry.path().filename().string();
 
-        // the model key is part of the name, so another model's entries are never opened
+        // the model key is part of the name, so entries of another key are never opened - and never removed: a
+        // key of another model or of another geometry is somebody else's cache, and it is said out loud instead,
+        // because a silent skip reads exactly like a cache that was lost
         if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".spill") {
+            if (name.rfind(L2_SPILL_PREFIX, 0) == 0 && entry.path().extension() == ".spill") {
+                const size_t key_at  = std::string(L2_SPILL_PREFIX).size();
+                const size_t key_end = name.find('-', name.find('-', key_at) + 1);
+                const std::string other = key_end == std::string::npos ? std::string("?")
+                        : name.substr(key_at, key_end - key_at);
+                strangers[other]++;
+            }
             continue;
         }
 
@@ -4115,6 +4130,19 @@ void server_prompt_cache::index_disk() {
         } else {
             roots.push_back(toks);
         }
+    }
+
+    if (!strangers.empty()) {
+        std::string which;
+        size_t      n = 0;
+
+        for (const auto & [key, count] : strangers) {
+            n += count;
+            which += (which.empty() ? "" : ", ") + key + " (" + std::to_string(count) + ")";
+        }
+
+        SRV_INF(" - L2: %zu record(s) belong to another model or geometry: not read, not indexed, not removed (%s)\n",
+                n, which.c_str());
     }
 
     if (n_superseded > 0) {
