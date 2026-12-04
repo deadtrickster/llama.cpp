@@ -293,8 +293,8 @@ private:
     std::vector<int>   refusals_;     // how many times in a row: the second refusal waits longer than the first
 
     // which directory a new pack goes to: the least written-to so far among the devices that are not waiting out a
-    // refusal, ties to the lower index. A device whose wait ran out is back in placement here. dirs_.size() never:
-    // when every device is waiting, the one that refused first is tried rather than the write failing
+    // refusal, ties to the lower index. A device whose wait ran out is back in placement here. dirs_.size() when
+    // every device is waiting: the write fails and the next one retries
     size_t least_busy_dir();
     // take a device out of placement for a while: what it already holds is still readable, nothing new goes there
     void dir_refused(int d, const std::string & why);
