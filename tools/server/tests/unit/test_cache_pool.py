@@ -468,6 +468,45 @@ def test_index_disk_reads_each_record_once_however_many_directories(tmp_path):
         f"counted once per directory after it"
 
 
+def test_a_peer_that_names_a_directory_already_scanned_is_read_once(tmp_path):
+    """index_disk scans the pool's directories and then the peers'. A peer that named one of them - the replica's
+    own directory given back as a peer, or the same peer twice, once with a trailing separator - was scanned
+    again, and every record in it indexed a second time per name."""
+    dirs = [str(tmp_path / "d0")]
+    os.makedirs(dirs[0])
+
+    server = pool_server(dirs, str(tmp_path / "write.log"))
+    start_pool(server)
+    try:
+        for prompt in PROMPTS[:3]:
+            server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        server.stop()
+
+    n_records = len([f for f in files_by_dir(dirs)[dirs[0]] if f.startswith("l2p-")])
+    assert n_records >= 2, f"precondition: too few records to see a double count: {n_records}"
+
+    # the own directory as a peer, twice: once as the parser would name it, once with a trailing separator
+    server = pool_server(dirs, str(tmp_path / "read.log"))
+    server.cache_disk_peer = [dirs[0] + "/", dirs[0]]
+    start_pool(server)
+    try:
+        time.sleep(1.0)
+        text = open(str(tmp_path / "read.log")).read()
+    finally:
+        server.stop()
+
+    m = INDEXED.search(text)
+
+    assert m, f"the restart indexed nothing: {log_lines(text, 'L2:')[-6:]}"
+    assert int(m.group(1)) == n_records, \
+        f"{m.group(1)} entries indexed for {n_records} records in the one directory: a peer that names it had " \
+        f"it scanned again"
+    assert len(log_lines(text, "read once")) == 2, \
+        f"the two peers naming the own directory were not both recognised as it: {log_lines(text, 'peer', 'read once')[-4:]}"
+
+
 def test_a_peer_that_is_a_pool_is_read_as_a_pool(tmp_path):
     """A peer replica with two devices spreads a record's groups over both of them. The peer's store was opened
     over the record's directory alone, so every group on its other device was "no group" and the whole conversation

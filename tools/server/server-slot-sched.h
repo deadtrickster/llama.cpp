@@ -197,6 +197,11 @@ struct server_prompt_cache_state {
 // the write-through permit used when --cache-wt-permit-mib is 0: RAM/128, clamped to 128 MiB..1 GiB
 size_t server_prompt_cache_wt_permit_default();
 
+// whether two names are one directory: trailing separators are not part of the name, and where both paths exist
+// they are compared as paths, so a symlink or a "." in one of them does not make two directories out of one.
+// Where neither exists the trimmed names are compared, which is all that can be said
+bool l2_same_directory(const std::string & a, const std::string & b);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : (size_t) limit_size_mib);
