@@ -1098,6 +1098,8 @@ size_t server_prompt_cache::disk_size() const {
 // the record's directory alone answered "no group" for the rest. A directory that is gone, unreadable or
 // another model's is a miss for what it held: nothing here creates, writes or punches in any of them
 cache_pack_store * server_prompt_cache::peer_store(bool ckpt) {
+    // opened once, before the mover thread exists (open_peers()), so no two threads race the lazy init: the
+    // worker reads a peer record through this now, and the loop indexes and restores through it too
     if (!peer_tried) {
         std::string err;
 
@@ -2483,6 +2485,15 @@ void server_prompt_cache::prune_fetches() {
         }
         SRV_INF(" - L2: dropped a staged read nobody will install (%.1f MiB)\n", job->bytes / 1048576.0);
         drop_fetch(job);
+    }
+}
+
+void server_prompt_cache::open_peers() {
+    // eager, and on the loop, before anything can read through the peers: peer_store()'s first call is what
+    // opens them and it must not happen on the mover thread
+    if (!disk_peers.empty()) {
+        (void) peer_store(false);
+        (void) peer_store(true);
     }
 }
 
