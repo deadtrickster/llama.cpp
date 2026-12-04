@@ -1736,8 +1736,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--slot-quantum"}, "N",
-        string_format("[preempt] number of generated tokens after which a slot yields to waiting work, "
-            "snapshotting its state so it resumes producing an identical continuation "
+        string_format("[preempt] number of generated tokens after which a slot yields its seat to waiting work. The "
+            "cells stay where they are, so it resumes producing an identical continuation from its own KV "
             "(default: %d, 0 = disabled). Only fires while other requests are queued, so an idle "
             "server pays nothing", params.slot_quantum),
         [](common_params & params, int value) {
@@ -1781,6 +1781,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.decode_per_prefill = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DECODE_PER_PREFILL"));
+    add_opt(common_arg(
+        {"--prefill-chunk"}, "N",
+        string_format("[chunk] the most prompt tokens one conversation may put in a batch while another slot is generating "
+            "(default: %d, 0 = the whole n_batch). A prefill batch is the unit of exclusion for everyone else: the "
+            "generating slots are batched with it but sampled only when it returns, so its length is their worst "
+            "inter-token gap. A prefill with nothing generating beside it is never held to this - it keeps its whole "
+            "n_batch. Costs a few percent of prefill throughput in per-batch overhead", params.prefill_chunk),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-chunk must be >= 0");
+            }
+            params.prefill_chunk = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_CHUNK"));
     add_opt(common_arg(
         {"--cache-dir"}, "DIR",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "

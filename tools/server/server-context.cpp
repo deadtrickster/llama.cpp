@@ -8106,7 +8106,16 @@ private:
                     // add prompt tokens for processing in the current batch
                     // [scheduler] the chunk this prefill may add: what the batch has left, capped by what the
                     // pool can seat - made room for if it can be, else the prefill waits this tick
-                    int32_t n_chunk = std::min(n_batch - batch.size(), slot.task->n_tokens() - slot.prompt.n_tokens());
+                    // [chunk] and capped by --prefill-chunk while somebody else is generating. The batch this
+                    // chunk lands in is the unit of exclusion for every other conversation: they are batched with
+                    // it but sampled only when it returns, so its length IS their worst inter-token gap. A prefill
+                    // has no yield point of its own (slot_maybe_yield is generation-only), so the cap is the only
+                    // bound there is. Nothing generating beside it: the whole n_batch, as before
+                    int32_t n_chunk_max = n_batch - batch.size();
+                    if (params_base.prefill_chunk > 0 && !generating.empty()) {
+                        n_chunk_max = std::min(n_chunk_max, params_base.prefill_chunk);
+                    }
+                    int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
                     if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
                         return;
                     }

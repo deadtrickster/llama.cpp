@@ -135,25 +135,22 @@ def _stats(stamps):
     return {"p50": _pct(g, 0.50), "p99": _pct(g, 0.99), "max": max(g) if g else 0.0, "n": len(stamps)}
 
 
-def test_a_streaming_conversation_keeps_moving_while_another_prefills():
-    """Two conversations, one GPU: A streams while B prefills a long prompt. What A sees is
-    measured per token - how many tokens arrived between B's send and B's first token, and the worst
-    gap between two of A's tokens in that window. The number of prefill batches B takes is the unit:
-    every token A gets during B's prefill costs one batch position, so a scheduler that gives decode
-    its own clock shows up here as tokens delivered, not as a promise."""
+def _stream_against_a_prefill(n_batch, chunk=None, prompt_tokens=1400, a_tokens=400):
+    """A streams while B prefills, and what A saw is measured per token. Merged batching
+    (--decode-per-prefill 0) gives A exactly one token per prefill batch, so the tokens A gets while B
+    prefills count B's batches, and its worst gap in that window is one batch long."""
     log = server_log_path()
-    # n_batch is the prefill chunk today, and merged batching (--decode-per-prefill 0) gives A exactly
-    # one token per prefill batch - so the tokens it gets while B prefills count B's batches
-    sp = _mk(log, model="mamba", n_slots=2, n_ctx=8192, n_batch=128, decode_per_prefill=0)
+    sp = _mk(log, model="mamba", n_slots=2, n_ctx=8192, n_batch=n_batch, decode_per_prefill=0)
+    sp.prefill_chunk = chunk
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
-        long_prompt = _long_prompt(sp, 1400)
+        long_prompt = _long_prompt(sp, prompt_tokens)
         n_b = len(_tokens(sp, long_prompt))
-        assert n_b >= 1000, n_b
+        assert n_b >= 0.7 * prompt_tokens, n_b
 
         out = {}
-        th = threading.Thread(target=_stream, args=(sp, PROMPT_A, 400, out, "a"))
+        th = threading.Thread(target=_stream, args=(sp, PROMPT_A, a_tokens, out, "a"))
         th.start()
         time.sleep(0.5)
 
@@ -161,30 +158,71 @@ def test_a_streaming_conversation_keeps_moving_while_another_prefills():
         b = {}
         _stream(sp, long_prompt, 1, b, "b")
         th.join(timeout=600)
-
     finally:
         sp.stop()
 
     a = out["a"]
     during = [t for t in a["stamps"] if t_sent <= t <= b["b"]["t_first"]]
-    gaps_during = _gaps(during)
-    whole = _stats(a["stamps"])
+    assert a["text"], "A's stream came back empty"
+    # the chunk a prefill actually gets: the batch has room for n_batch, and the cap narrows it
+    eff_chunk = min(n_batch, chunk) if chunk else n_batch
+    return {"during": len(during), "gaps": _gaps(during), "whole": _stats(a["stamps"]),
+            "n_prompt": n_b, "batches": -(-n_b // eff_chunk), "chunk": eff_chunk}
 
-    print(f"A streamed {whole['n']} tokens; while B prefilled {n_b} tokens in "
-          f"{-(-n_b // 128)} batches: {len(during)} tokens arrived, gaps p50 "
-          f"{_pct(gaps_during, 0.5) * 1000:.0f} ms p99 {_pct(gaps_during, 0.99) * 1000:.0f} ms "
-          f"max {(max(gaps_during) if gaps_during else 0) * 1000:.0f} ms; whole-stream p99 "
-          f"{whole['p99'] * 1000:.0f} ms max {whole['max'] * 1000:.0f} ms")
+
+def _report(label, r):
+    g = r["gaps"]
+    print(f"{label}: A streamed {r['whole']['n']} tokens; while B prefilled {r['n_prompt']} tokens in "
+          f"{r['batches']} batches: {r['during']} tokens arrived, gaps p50 {_pct(g, 0.5) * 1000:.0f} ms "
+          f"p99 {_pct(g, 0.99) * 1000:.0f} ms max {(max(g) if g else 0) * 1000:.0f} ms; whole-stream "
+          f"p99 {r['whole']['p99'] * 1000:.0f} ms max {r['whole']['max'] * 1000:.0f} ms")
+
+
+def test_a_streaming_conversation_keeps_moving_while_another_prefills():
+    """Two conversations, one GPU: A streams while B prefills a long prompt. What A sees is
+    measured per token - how many tokens arrived between B's send and B's first token, and the worst
+    gap between two of A's tokens in that window. The number of prefill batches B takes is the unit:
+    every token A gets during B's prefill costs one batch position, so a scheduler that gives decode
+    its own clock shows up here as tokens delivered, not as a promise."""
+    r = _stream_against_a_prefill(n_batch=128)
+    _report("default", r)
 
     # the instrument: A must have produced tokens while B was prefilling, or there is nothing to measure
-    assert len(during) >= 2, (
-        f"A produced {len(during)} tokens during B's {n_b}-token prefill ({-(-n_b // 128)} batches): "
-        f"its stream was {whole['n']} tokens in total, {_stats(a['stamps'])['max']:.2f} s worst gap")
+    assert r["during"] >= 2, (
+        f"A produced {r['during']} tokens during B's {r['n_prompt']}-token prefill "
+        f"({r['batches']} batches): its stream was {r['whole']['n']} tokens in total, "
+        f"{r['whole']['max']:.2f} s worst gap")
     # and nobody sees a stall of the wrong order while another conversation is served
-    assert whole["max"] <= GAP_BOUND_S, (
-        f"A's worst inter-token gap was {whole['max']:.2f} s while B prefilled {n_b} tokens "
-        f"(bound {GAP_BOUND_S} s)")
-    assert len(a["text"]) > 0, "A's stream came back empty"
+    assert r["whole"]["max"] <= GAP_BOUND_S, (
+        f"A's worst inter-token gap was {r['whole']['max']:.2f} s while B prefilled {r['n_prompt']} "
+        f"tokens (bound {GAP_BOUND_S} s)")
+
+
+def test_the_prefill_chunk_bounds_the_gap_of_a_neighbour():
+    """--prefill-chunk N caps the prompt tokens one conversation puts in a batch while another slot is
+    generating. That batch is what a streaming conversation waits behind, so halving the chunk halves
+    its worst gap and doubles the tokens it gets during the prefill. Both arms run on the same binary
+    and the same box, back to back: without the cap the gap is the whole n_batch, with it a quarter."""
+    off = _stream_against_a_prefill(n_batch=512)
+    on = _stream_against_a_prefill(n_batch=512, chunk=128)
+    _report("chunk off", off)
+    _report("chunk 128", on)
+
+    assert off["batches"] == 3, off
+    assert on["batches"] >= 3 * off["batches"], on
+
+    # tokens delivered during the prefill go with the number of batches, i.e. with 1/chunk
+    assert on["during"] >= 2.0 * off["during"], (
+        f"with --prefill-chunk 128 A got {on['during']} tokens during B's prefill against "
+        f"{off['during']} without it, over {on['batches']} batches against {off['batches']}")
+
+    # and the gap itself goes with the chunk: one prefill batch is what A waits behind
+    assert _pct(on["gaps"], 0.99) <= 0.6 * _pct(off["gaps"], 0.99), (
+        f"the worst prefill-window gap was {_pct(on['gaps'], 0.99) * 1000:.0f} ms with the cap against "
+        f"{_pct(off['gaps'], 0.99) * 1000:.0f} ms without it")
+    assert on["whole"]["max"] <= off["whole"]["max"], (
+        f"the cap made A's whole-stream worst gap worse: {on['whole']['max']:.2f} s against "
+        f"{off['whole']['max']:.2f} s")
 
 
 def _ttft_arm(log, prompt, *, cache_ram, disk, cache_disk, env, n_neighbours=1):
