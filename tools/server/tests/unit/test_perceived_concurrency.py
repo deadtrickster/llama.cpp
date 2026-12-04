@@ -643,3 +643,58 @@ def test_a_prefill_keeps_its_whole_batch_when_only_background_is_streaming():
         f"the gap was {_pct(bg['gaps'], 0.99) * 1000:.0f} ms against {_pct(ref['gaps'], 0.99) * 1000:.0f} ms, "
         f"so the batches were not the whole n_batch")
 
+
+
+def test_the_task_whose_read_finished_gets_the_seat():
+    """Two spilled conversations wait behind a holder and their reads are different lengths. The one whose bytes
+    arrive first must get the seat then. Popping by rank and arrival instead hands the seat to the other task,
+    whose read is unfinished: it takes the seat, finds nothing to install, hands it straight back and defers
+    again, and the finished one waits for the next seat handover with the seat idle."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-stranded-")
+    sp = _mk(log, n_slots=1, n_ctx=8192, n_batch=128, cache_ram=2, disk=disk, cache_disk=256,
+             group_tokens=0,
+             env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "120"})
+    sp.parallel_max = 1
+    sp.slot_quantum = None
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        # a big record and a small one: the read is charged per unit, so the small one lands first
+        big = "Big. " + _long_prompt(sp, 1200)
+        _stream(sp, big, 8, {}, "big-warm")
+        small = "Small. " + _long_prompt(sp, 200)
+        _stream(sp, small, 8, {}, "small-warm")
+        for i in range(12):
+            _stream(sp, f"Neighbour {i}. " + _long_prompt(sp, 300), 8, {}, f"n{i}")
+        assert "off the loop" not in _log_text(log), "precondition: a read started before anybody asked for one"
+
+        out, delays = {}, {}
+
+        def send(tag, prompt):
+            delays[tag] = time.time()
+            _stream(sp, prompt, 2000, out, tag)
+
+        g = threading.Thread(target=_stream, args=(sp, "Holder. " + _long_prompt(sp, 300), 3000, out, "g"))
+        g.start()
+        time.sleep(0.1)
+        tb = threading.Thread(target=send, args=("big", big))
+        ts = threading.Thread(target=send, args=("small", small))
+        tb.start()
+        time.sleep(0.02)
+        ts.start()
+        for t in (tb, ts, g):
+            t.join(timeout=600)
+        text = _log_text(log)
+    finally:
+        sp.stop()
+
+    waits = {tag: out[tag]["t_first"] - delays[tag] for tag in ("big", "small")}
+    print(f"stranded: the small record's conversation started after {waits['small'] * 1000:.0f} ms, "
+          f"the big one after {waits['big'] * 1000:.0f} ms")
+    reads = re.findall(r"read off the loop in [\d.]+ ms", text)
+    assert len(reads) >= 2, ("precondition: the two waiters did not both read:\n"
+                             + _evidence(text, "off the loop", "spilled"))
+    assert waits["small"] < waits["big"], (
+        f"the conversation whose read finished first waited {waits['small'] * 1000:.0f} ms against the other's "
+        f"{waits['big'] * 1000:.0f} ms: the seat went to a task whose bytes were not here")
