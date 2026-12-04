@@ -1757,6 +1757,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_RESUME_AFTER"));
     add_opt(common_arg(
+        {"--slot-defer-aging"}, "N",
+        string_format("[admission] how long a deferred request may lose the seat to a cheaper one before it outranks "
+            "every state (default: %d ms). A deferred request is ordered by what its conversation costs to serve - "
+            "resident in the KV, a state in RAM, a record on NVMe, or a full prefill - so the cheap one goes first; "
+            "past this age the order is arrival again and nobody starves", params.slot_defer_aging_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--slot-defer-aging must be >= 0");
+            }
+            params.slot_defer_aging_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_DEFER_AGING"));
+    add_opt(common_arg(
         {"--slot-deadline-preempt"},
         {"--no-slot-deadline-preempt"},
         string_format("[deadline] make --slot-resume-after a hard bound: a suspended generation that has waited that long takes "

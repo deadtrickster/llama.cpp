@@ -1,0 +1,121 @@
+# Harness hints and the cache probe
+
+A private contract between this server and a harness that opts in (letibot's local mode). Two parts:
+per-request hints (`x_hint`) and a read-only warmth probe (`POST /v1/cache/probe`).
+
+Both are additive. A request without a hint, or with a field this server does not know, is served
+exactly as it was before the contract existed; a server that does not have these endpoints is a 404
+and the harness carries on. Version the hint with `"v": 1`; this server ignores a version it does not
+know and serves the request unchanged.
+
+## 1. `x_hint`, in the body of a completion request
+
+Any request that goes through `handle_completions_impl` (`/completion`, `/v1/chat/completions`,
+`/v1/completions`, `/infill`, the Responses and Anthropic paths once converted) carries it. It is
+parsed in `read_hint()` (`server-context.cpp`) and stored on the `server_task`.
+
+```json
+"x_hint": {
+  "v": 1,
+  "lane": "interactive",      // interactive | result | background
+  "human_waiting": true,      // a person is reading this stream, not just its end
+  "next_turn_s": 12.5         // this conversation's next turn, in seconds; 0 or "not_soon" = not soon
+}
+```
+
+| field | values | server default (absent) | what the server does with it |
+|---|---|---|---|
+| `lane` | `interactive` (0), `result` (1), `background` (2) | 1 | Order of admission among deferred requests (`pop_deferred_task`, `server-queue.cpp`): the seat that frees up goes to the lowest lane first, then to the cheapest state. A `background` generation also yields at a quarter of `--slot-quantum` (`slot_maybe_yield`, `server-context.cpp`), because nobody is reading it stream. |
+| `human_waiting` | bool | false | Reserved: it does not change a decision on its own yet. It is carried for the reader of `/metrics`-style reports and for the state-mover track, where a copy that a person is waiting on may overtake a background one. |
+| `next_turn_s` | number, or `"not_soon"` | unknown | Kept on the sequence (`server_sequence::hint_next_turn_ms`) and used by the pool's eviction order (`seq_evictable`): a conversation whose next turn is expected keeps its cells while anything else can go; one that said `not_soon` is evicted first. Unknown keeps today's order. |
+
+Two rules the server applies to lanes:
+
+- `--prefill-chunk` protects a conversation that is being read. If every slot generating beside a
+  prefill is `background`, the cap is dropped for that pass and the prefill takes the whole `-b`.
+- `--slot-defer-aging` (default 2000 ms) outranks both the lane and the state: past it a deferred
+  request is ordered by arrival again, so a stream of cheap arrivals cannot starve a costly one.
+
+### What letibot already knows, and where it goes
+
+| fact in letibot | field |
+|---|---|
+| the turn was started by the operator's message and the TUI is attached (`harnessd`: `hub.attached_heads()`) | `lane: "interactive"`, `human_waiting: true` |
+| a job/subagent/monitor result is being delivered (`delivery.rs`: `ResultKind`, `WantedNow`) | `lane: "result"` |
+| a fold/compaction, a title, a probe (`crates/turn/src/compaction.rs`) | `lane: "background"` |
+| a job is running and will post its result (`jobwatch.rs`: `JobWatchers`) | `next_turn_s`: its expected remaining time, else `"not_soon"` |
+| nothing is running for this conversation | `next_turn_s: "not_soon"` |
+
+## 2. `POST /v1/cache/probe`
+
+"Would this request find its state warm, and how much of it?" Answered without running, loading or
+spilling anything.
+
+**Request**: the body of the completion that would follow - `messages`, `tools`, `response_format`,
+`chat_template_kwargs` (including the reasoning effort), and the same sampling fields - so the
+tokenization is the one the real request gets. It is parsed exactly as `/v1/chat/completions/input_tokens`
+does (`handle_count_tokens`, `oaicompat_chat_params_parse` + `tokenize_mixed`). The alternative shape
+is `{"tokens": [...]}` for a harness that tokenizes itself (letibot does: `prompt` is an id array).
+
+**Response**:
+
+```json
+{
+  "prompt_tokens": 31240,
+  "best":   {"tier": "disk", "tokens": 30720, "est_restore_ms": 1.9},
+  "per_tier": [
+    {"tier": "vram", "tokens": 0},
+    {"tier": "ram",  "tokens": 30720},
+    {"tier": "disk", "tokens": 30720},
+    {"tier": "peer", "tokens": 0}
+  ]
+}
+```
+
+- `tokens` is the depth a restore would actually resume from, not the raw common prefix: the same
+  `l2_restorable_depth()` the loader ranks by, so a recurrent model reports the checkpoint it would
+  land on rather than the tip. `vram` is a live sequence's depth the same way.
+- `tier`: `vram` (cells in the KV under a resident sequence), `ram` (a prompt-cache entry in memory),
+  `disk` (a record spilled to this replica's NVMe), `peer` (a record read from another replica's
+  directory). `best` is the deepest of them; `"tier": "none"` with `tokens: 0` when nothing matches.
+- `est_restore_ms` is arithmetic on the record's size at the measured rates of this box (a host copy
+  for `ram`, ~8 GB/s of NVMe for `disk`, 0 for `vram`), for ranking one candidate against another. It
+  is not a promise.
+
+**Guarantees**: the probe
+
+- loads nothing, spills nothing, allocates no cell, takes no lock the decode loop holds;
+- does not touch `t_last_used`, the LRU order, the spill files or the cache index;
+- runs as a queue task (`SERVER_TASK_TYPE_CACHE_PROBE`) handled in `process_single_task` like
+  `/slots`: a lookup over the sequences and the cache's entries, no decode between it and the next
+  batch, so a probe can delay a batch by the length of the lookup and nothing more.
+
+## 3. The router (`llama-router`, port 8083)
+
+A replica answers only for the state it holds, so the probe has to reach the replica the next request
+will land on. The router already decides that: `Pool::choose(chain, key, exclude)` (`src/pool.rs:98-144`)
+picks the backend holding the deepest matching prefix block, the session key breaking ties, and
+`record()` (`src/pool.rs:158`) is what makes the next turn follow the conversation there.
+
+The router side of the probe:
+
+1. `POST /v1/cache/probe` is treated as routed: parse the body to prefix blocks and the session key
+   exactly as for `/v1/chat/completions` (same body, same `tools`/`response_format` folding, same
+   `x-session-id` header), and call the same `choose()`  - no second policy.
+2. Forward it to that one backend. Do **not** call `record()`: a probe is not a request, and letting
+   it move the conversation's affinity would be a probe that changes what it measured.
+3. Add `{"replica": "<backend url>", "why": "<choice.why>"}` to the backend's JSON before relaying.
+4. Two replicas, both cold for the prefix: `choose()` already breaks that tie by load, which is the
+   same rule the real request would follow, so no fan-out is needed. A fan-out would answer "the best
+   of both", which is the wrong question: it would report warmth on a replica the request will not
+   reach.
+
+This is a llama-router change, not a llama.cpp one. Until it lands, a probe sent to a replica directly
+answers for that replica, and a probe sent through the router is routed as an unrouted path would be.
+
+## Tests
+
+`tools/server/tests/unit/test_perceived_concurrency.py` covers the hint (`x_hint` ordering by lane,
+aging, the background prefill relaxation). The probe's own tests live beside the cache tests and cover
+all four tiers, `"none"`, and that a probe changes nothing (LRU order and the cache directory are the
+same before and after).

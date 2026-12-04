@@ -95,13 +95,17 @@ def _long_prompt(sp, n_tokens):
     return text
 
 
-def _stream(sp, prompt, n_predict, out, tag, timeout=600):
+def _stream(sp, prompt, n_predict, out, tag, timeout=600, hint=None):
     """One streamed completion. Stamps every chunk's arrival, so a stall is measured where a client
-    feels it, and keeps the text (a resumed generation must still be the same one)."""
+    feels it, and keeps the text (a resumed generation must still be the same one). `hint` is the
+    harness's private x_hint object (docs/HARNESS-HINTS.md)"""
     url = f"http://{sp.server_host}:{sp.server_port}/completion"
-    r = requests.post(url, json={"prompt": prompt, "n_predict": n_predict, "temperature": 0.0,
-                                 "top_k": 1, "seed": 42, "cache_prompt": True, "stream": True,
-                                 "ignore_eos": True}, stream=True, timeout=timeout)
+    body = {"prompt": prompt, "n_predict": n_predict, "temperature": 0.0,
+            "top_k": 1, "seed": 42, "cache_prompt": True, "stream": True,
+            "ignore_eos": True}
+    if hint is not None:
+        body["x_hint"] = hint
+    r = requests.post(url, json=body, stream=True, timeout=timeout)
     assert r.status_code == 200, (tag, r.status_code)
     stamps, text, timings = [], "", {}
     for raw in r.iter_lines():
@@ -135,7 +139,7 @@ def _stats(stamps):
     return {"p50": _pct(g, 0.50), "p99": _pct(g, 0.99), "max": max(g) if g else 0.0, "n": len(stamps)}
 
 
-def _stream_against_a_prefill(n_batch, chunk=None, prompt_tokens=1400, a_tokens=400):
+def _stream_against_a_prefill(n_batch, chunk=None, prompt_tokens=1400, a_tokens=400, hint=None):
     """A streams while B prefills, and what A saw is measured per token. Merged batching
     (--decode-per-prefill 0) gives A exactly one token per prefill batch, so the tokens A gets while B
     prefills count B's batches, and its worst gap in that window is one batch long."""
@@ -150,7 +154,8 @@ def _stream_against_a_prefill(n_batch, chunk=None, prompt_tokens=1400, a_tokens=
         assert n_b >= 0.7 * prompt_tokens, n_b
 
         out = {}
-        th = threading.Thread(target=_stream, args=(sp, PROMPT_A, a_tokens, out, "a"))
+        th = threading.Thread(target=_stream, args=(sp, PROMPT_A, a_tokens, out, "a"),
+                              kwargs={"hint": hint})
         th.start()
         time.sleep(0.5)
 
@@ -316,6 +321,176 @@ def test_time_to_first_token_by_where_the_state_lives():
         f"NVMe TTFT {nvme_ttft * 1000:.0f} ms was not worse than the RAM tier's {ram_ttft * 1000:.0f} ms")
 
 
+def _admission_server(log, aging=None, n_ctx=16384):
+    """One seat, one pool, a RAM tier and a disk: enough conversations to spill the oldest record, and no
+    quantum so the conversation holding the seat keeps it until it is done. --parallel-max 1 is what makes a
+    second arrival wait instead of taking a new seat."""
+    disk = take_tmpdir("llama-admit-")
+    sp = _mk(log, n_slots=1, n_ctx=n_ctx, n_batch=128, cache_ram=8, disk=disk, cache_disk=256,
+             group_tokens=0)
+    sp.parallel_max = 1
+    sp.slot_quantum = None
+    sp.slot_defer_aging = aging
+    return sp
+
+
+def _prepare_two_waiters(sp, n_prompt=400, n_neighbours=10):
+    """S's conversation ends up on NVMe (older, pushed out by the neighbours) and R's in the RAM tier (it
+    ran last). Returns the two prompts."""
+    s_prompt = _long_prompt(sp, n_prompt)
+    _stream(sp, s_prompt, 8, {}, "s-warm")
+    for i in range(n_neighbours):
+        _stream(sp, f"Neighbour {i}. " + _long_prompt(sp, 300), 8, {}, f"n{i}")
+    r_prompt = "Second conversation. " + _long_prompt(sp, n_prompt)
+    _stream(sp, r_prompt, 8, {}, "r-warm")
+    return s_prompt, r_prompt
+
+
+def _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, r_delay_s=0.06, holder_tokens=3000):
+    """G holds the only seat; S and R arrive behind it and are both deferred. Each one's wait is measured
+    from the instant the seat could have been handed over - G's last token - because a wait measured from
+    each request's own send is dominated by the 60 ms between them, not by who was admitted first. The
+    waiters generate 400 tokens each, so the one that gets the seat holds it long enough to tell."""
+    out = {}
+
+    def send(tag, prompt):
+        _stream(sp, prompt, 400, out, tag)
+
+    g = threading.Thread(target=_stream, args=(sp, "Holder. " + _long_prompt(sp, 300), holder_tokens, out, "g"))
+    g.start()
+    time.sleep(0.1)                       # G owns the seat before anybody queues behind it
+
+    ts = threading.Thread(target=send, args=("s", s_prompt))
+    tr = threading.Thread(target=send, args=("r", r_prompt))
+    ts.start()
+    time.sleep(r_delay_s)
+    tr.start()
+    for t in (ts, tr, g):
+        t.join(timeout=600)
+
+    t_free = out["g"]["stamps"][-1]
+    return {tag: out[tag]["t_first"] - t_free for tag in ("s", "r")}
+
+
+def test_the_conversation_whose_state_is_in_ram_gets_the_seat_first():
+    """Two requests wait behind a generation. One conversation's record is on NVMe, the other's is in the
+    RAM tier. The seat that frees up goes to the one that costs a copy, not a read and a copy: the order is
+    what the request costs to serve, not when it arrived. Both were deferred (--parallel-max 1, the seat
+    busy) or the comparison would not exist."""
+    log = server_log_path()
+    sp = _admission_server(log)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        s_prompt, r_prompt = _prepare_two_waiters(sp)
+        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt)
+        text = _log_text(log)
+    finally:
+        sp.stop()
+
+    print(f"admission: measured from the seat freeing, the NVMe conversation started after "
+          f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
+
+    # S really did come off the disk, or the premise of the comparison is gone
+    reads = re.findall(r"unspill:.*restored\s+(\d+) tokens", text)
+    assert any(int(n) >= 400 for n in reads), (
+        "no spilled conversation was read back, so nothing needed a copy:\n"
+        + _evidence(text, "L2:", "prompt cache"))
+    assert ttft["r"] < ttft["s"], (
+        f"the RAM-tier conversation (first token {ttft['r'] * 1000:.0f} ms after the seat freed) did not "
+        f"get it before the NVMe one ({ttft['s'] * 1000:.0f} ms)")
+
+
+def test_aging_bounds_the_wait_of_a_costly_conversation():
+    """The rank is a preference, not a policy: past --slot-defer-aging a task outranks every state, so a
+    costly conversation that has waited its bound is not overtaken by a cheaper one. Same shape as the
+    test above - the spilled conversation sent first, the RAM one 60 ms later - and the only thing that
+    differs is the aging bound: at 0 every deferred task is aged, so the order is arrival again and the
+    spilled conversation wins, where the test above has the RAM one winning at 2000 ms."""
+    log = server_log_path()
+    sp = _admission_server(log, aging=0)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        s_prompt, r_prompt = _prepare_two_waiters(sp)
+        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt)
+    finally:
+        sp.stop()
+
+    print(f"aging 0: measured from the seat freeing, the NVMe conversation started after "
+          f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
+    assert ttft["s"] < ttft["r"], (
+        f"with --slot-defer-aging 0 the order was not arrival again: the spilled conversation sent "
+        f"first started {ttft['s'] * 1000:.0f} ms after the seat freed, the cheaper one {ttft['r'] * 1000:.0f} ms")
+
+
 def _evidence(text, *needles):
     lines = [line for line in text.splitlines() if any(n in line for n in needles)]
     return "\n".join(lines[-20:])
+
+
+# [hint] the private request hint, as the harness would send it (docs/HARNESS-HINTS.md)
+HINT_INTERACTIVE = {"v": 1, "lane": "interactive", "human_waiting": True}
+HINT_BACKGROUND = {"v": 1, "lane": "background", "human_waiting": False}
+
+
+def test_an_interactive_request_takes_the_seat_before_a_background_one():
+    """Both requests wait behind a generation, in the order background then interactive. The class of
+    work outranks the order of arrival: the person waiting on an answer gets the seat first, and the
+    background turn takes the next one. The two conversations are in the same state (both in the RAM
+    tier), so the lane is the only thing that can order them."""
+    log = server_log_path()
+    sp = _admission_server(log)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        bg_prompt = "Background fold. " + _long_prompt(sp, 400)
+        ui_prompt = "Operator question. " + _long_prompt(sp, 400)
+        _stream(sp, bg_prompt, 8, {}, "bg-warm")
+        _stream(sp, ui_prompt, 8, {}, "ui-warm")
+
+        out, delays = {}, {}
+
+        def send(tag, prompt, hint):
+            delays[tag] = time.time()
+            _stream(sp, prompt, 8, out, tag, hint=hint)
+
+        g = threading.Thread(target=_stream, args=(sp, "Holder. " + _long_prompt(sp, 300), 3000, out, "g"))
+        g.start()
+        time.sleep(0.1)
+        tb = threading.Thread(target=send, args=("bg", bg_prompt, HINT_BACKGROUND))
+        tu = threading.Thread(target=send, args=("ui", ui_prompt, HINT_INTERACTIVE))
+        tb.start()
+        time.sleep(0.06)
+        tu.start()
+        for t in (tb, tu, g):
+            t.join(timeout=600)
+        ttft = {tag: out[tag]["t_first"] - delays[tag] for tag in ("bg", "ui")}
+    finally:
+        sp.stop()
+
+    print(f"hint: the background request waited {ttft['bg'] * 1000:.0f} ms, the interactive one "
+          f"{ttft['ui'] * 1000:.0f} ms (it arrived second)")
+    assert ttft["ui"] < ttft["bg"], (
+        f"the interactive request ({ttft['ui'] * 1000:.0f} ms) did not take the seat before the "
+        f"background one ({ttft['bg'] * 1000:.0f} ms) that arrived before it")
+
+
+def test_a_prefill_keeps_its_whole_batch_when_only_background_is_streaming():
+    """--prefill-chunk protects a conversation somebody is reading. When every conversation generating
+    beside a prefill says it is background, there is no gap to protect and the prefill takes the whole
+    n_batch: fewer, longer batches, and the same prefill finishes with less per-batch overhead. Same
+    shape as the chunk test, with the one streaming conversation declaring itself background."""
+    bg  = _stream_against_a_prefill(n_batch=512, chunk=128, hint=HINT_BACKGROUND)
+    ref = _stream_against_a_prefill(n_batch=512, chunk=128)
+    _report("chunk 128, background stream", bg)
+    _report("chunk 128, unhinted stream", ref)
+
+    # the prefill went in whole batches again: fewer of them, so fewer tokens of the stream landed in
+    # the window, and each of them waited behind a longer batch
+    assert bg["during"] <= 0.6 * ref["during"], (
+        f"the background stream got {bg['during']} tokens during the prefill against the unhinted "
+        f"stream's {ref['during']}: the chunk cap was still applied")
+    assert _pct(bg["gaps"], 0.99) >= 2.0 * _pct(ref["gaps"], 0.99), (
+        f"the gap was {_pct(bg['gaps'], 0.99) * 1000:.0f} ms against {_pct(ref['gaps'], 0.99) * 1000:.0f} ms, "
+        f"so the batches were not the whole n_batch")

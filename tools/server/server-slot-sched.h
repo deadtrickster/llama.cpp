@@ -409,6 +409,12 @@ struct server_prompt_cache {
     // trusted for the length the seat itself submitted, for nothing longer or shorter
     bool adopt_disk_copy(const server_prompt & prompt, int n_written);
 
+    // [probe] the depth a request whose common prefix with this entry is `lcp` would actually resume from:
+    // the entry's tip when the request reaches it, else the deepest checkpoint the entry carries (a
+    // recurrent state cannot be rewound to an arbitrary position). The same function the loader ranks by,
+    // exposed read-only so POST /v1/cache/probe reports what a restore would do rather than the raw prefix
+    int restorable_depth(const server_prompt_cache_state & state, int lcp) const;
+
     // a spilled state comes back in units of this many MiB, and `restore_yield` runs each unit with the task
     // queue drained around it, so a multi-gigabyte read does not hold the server thread for its whole length.
     // unit 0 = read it in one go; no callback = run the unit inline

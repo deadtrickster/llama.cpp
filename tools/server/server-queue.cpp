@@ -75,7 +75,8 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
 
 void server_queue::defer(server_task && task) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    QUE_DBG("defer task, id = %d\n", task.id);
+    QUE_DBG("defer task, id = %d, state rank %d\n", task.id, task.residency);
+    task.t_deferred_ms = ggml_time_ms();
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -90,23 +91,47 @@ int server_queue::get_new_id() {
 void server_queue::pop_deferred_task(int id_slot) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
-        bool found = false;
+        auto pick = queue_tasks_deferred.end();
+
+        // try to find a task that uses the specified slot: it waits for THIS seat and nothing else can
+        // serve it, so it keeps its claim
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
             if (it->id_slot == id_slot) {
-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
-                queue_tasks_deferred.erase(it);
-                found = true;
+                pick = it;
                 break;
             }
         }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
-        if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
+
+        // otherwise the cheapest state wins: a conversation still resident in the KV resumes with a
+        // pointer move, one in the RAM tier pays a copy, one on NVMe a read and a copy, and one with
+        // nothing cached pays a prefill. Equal ranks keep the order they arrived in. Aging overrides the
+        // rank - a task that has waited deferred_aging_ms is ranked as resident, so a stream of cheap
+        // arrivals cannot starve a costly one (the shape: a spilled 115k conversation behind a dozen
+        // new short ones)
+        // [hint] and the class of work outranks the state: an interactive request (a person waiting on
+        // this answer) takes the seat before a job result, which takes it before background work. An
+        // unhinted request is lane 1, so a client that says nothing is ordered as it always was
+        if (pick == queue_tasks_deferred.end()) {
+            const int64_t now = ggml_time_ms();
+            int           best_lane = INT32_MAX;
+            int           best_rank = INT32_MAX;
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                const bool aged = now - it->t_deferred_ms >= deferred_aging_ms;
+                const int  lane = aged ? -1 : std::max(0, it->lane);
+                const int  rank = aged ? 0 : std::max(0, it->residency);
+                if (lane < best_lane || (lane == best_lane && rank < best_rank)) {
+                    best_lane = lane;
+                    best_rank = rank;
+                    pick      = it;
+                }
+            }
         }
+
+        QUE_DBG("pop deferred task, id_task = %d, state rank %d, waited %lld ms, %zu deferred\n",
+                pick->id, pick->residency, (long long) (ggml_time_ms() - pick->t_deferred_ms),
+                queue_tasks_deferred.size());
+        queue_tasks.emplace_front(std::move(*pick));
+        queue_tasks_deferred.erase(pick);
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();

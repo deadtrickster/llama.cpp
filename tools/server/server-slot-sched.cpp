@@ -4020,6 +4020,10 @@ static int l2_restorable_depth(const server_prompt_cache_state & st, int lcp, bo
     return depth;
 }
 
+int server_prompt_cache::restorable_depth(const server_prompt_cache_state & state, int lcp) const {
+    return l2_restorable_depth(state, lcp, state_recurrent);
+}
+
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
