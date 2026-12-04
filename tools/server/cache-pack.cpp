@@ -196,7 +196,7 @@ bool cache_pack_store::open(std::string & err) {
     std::fill(dead_until_.begin(), dead_until_.end(), 0);
     std::fill(refusals_.begin(), refusals_.end(), 0);
     deferred_       = false;
-    deferred_streak_ = 0;
+    punch_pending_  = false;
     seeded_         = false;   // a fresh index has heard from no record yet
     n_torn_records_ = 0;
 
@@ -1270,23 +1270,19 @@ size_t cache_pack_store::reclaim(std::string & err) {
     // a batch of groups may be being written right now by the devices' writer threads, which hold no index lock
     // by design and do hold this one. Punching a hole under one of those writes would put it inside a range
     // somebody is filling, and this runs on the request thread, so it does not wait for the batch: it is tried,
-    // and a punch that cannot run now is the next pass's. A pass that has been in flight for several passes in a
-    // row is written back to back with the next one, and a punch that only ever tried would never get in: after
-    // four it waits for the one in flight, which is one batch and no more
+    // and a punch that cannot run now is the next pass's. The writer runs it between jobs - punch_pending() -
+    // so a run of passes written back to back does not keep it waiting either
     std::unique_lock<std::mutex> io(io_mtx_, std::try_to_lock);
 
     if (!io.owns_lock()) {
-        if (++deferred_streak_ < 4) {
-            deferred_ = true;
+        deferred_       = true;
+        punch_pending_  = true;
 
-            return 0;
-        }
-
-        io.lock();
+        return 0;
     }
 
-    deferred_streak_ = 0;
-    deferred_ = false;
+    punch_pending_ = false;
+    deferred_      = false;
 
     if (read_only_) {
         return 0; // a peer's packs are the peer's to punch
