@@ -2627,6 +2627,20 @@ void server_prompt_cache::poll_writes() {
         if (packs_ckpt) {
             packs_ckpt->unpin(job->ckpt_named);
         }
+
+        if (job->status != 1) {
+            // the job failed with some of its rows already in the packs: no record names them, and none will - the
+            // seat's list is told to start over. They are dead, not mid-write, and their bytes were written by this
+            // run: without this they sat in the index at zero references, charged to the budget, punchable by
+            // nothing until a restart walked the journals and called them dead by itself
+            if (packs) {
+                packs->orphan(job->groups);
+                packs->orphan(job->draft_groups);
+            }
+            if (packs_ckpt) {
+                packs_ckpt->orphan(job->ckpt_named);
+            }
+        }
     }
 }
 
