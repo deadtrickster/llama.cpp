@@ -4560,7 +4560,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const bool draft_already_installed = !it_best->groups.empty() && !it_best->draft_groups.empty();
 
         if (!draft_already_installed) {
-            const auto & data = it_best->data.drft;
+            // [mover] the draft's bytes came in the same staged read as the target's: a staged record whose draft
+            // was read from `it_best->data.drft` would find it empty and then clear the seat's draft KV below,
+            // losing MTP for every staged restore
+            const auto & data = staged ? staged->drft : it_best->data.drft;
 
             // an entry written by a server that ran a draft context carries the draft's KV; a server without
             // one (a different --spec-type, or none) restores the target and drops the draft state - the
@@ -4568,8 +4571,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // disk tier outlives the configuration that wrote it, so this happens
             if (!data.empty() && !ctx_dft) {
                 SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", data.size());
-
-                it_best->data.drft = common_state_buf();
+                // nothing to keep: the bytes are a staged job's and go with it
             }
 
             // the entry brings no draft state (the ladder's rung 3 dropped it) while the seat's draft KV may
