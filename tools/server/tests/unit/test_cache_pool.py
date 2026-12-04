@@ -768,3 +768,56 @@ def test_the_bytes_a_device_took_this_run_are_bytes(tmp_path):
         assert abs(reported - held) < 0.01, \
             f"{reported:.3f} MiB said to be written to {d} before {os.path.basename(new_pack)} was opened, " \
             f"where its packs hold {held:.3f} MiB: the count is end offsets, not bytes"
+
+
+def test_a_device_added_to_a_pool_starts_level_with_the_others(tmp_path):
+    """Placement weighs what each device took this run. The packs a restart found were added to that figure, so a
+    directory added to an existing pool took every new pack until it had caught up with the old directory's
+    lifetime of bytes - the whole run on the new device, though the old one had room in its open packs."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    # the pool as it was: one device, with a past - row packs past what the next run will write, the newest with
+    # room left. Two windows a conversation, both different from every other conversation's
+    server = pool_server([dirs[0]], str(tmp_path / "one.log"))
+    start_pool(server)
+    try:
+        for i in range(24):
+            a = " ".join(_WORDS[i % len(_WORDS):] + _WORDS[:i % len(_WORDS)])
+            b = " ".join(_WORDS[(7 * i) % len(_WORDS):] + _WORDS[:(7 * i) % len(_WORDS)])
+            server.make_request("POST", "/completion", data={"prompt": a + " " + b + f" Number {i}.", "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        server.stop()
+
+    before = files_by_dir(dirs)
+    assert [f for f in before[dirs[0]] if f.startswith("pkp-")], f"precondition: the first run wrote no row pack: {before}"
+    row_bytes_before = sum(os.path.getsize(os.path.join(dirs[0], f)) for f in before[dirs[0]] if f.startswith("pkp-") and f.endswith(".pack"))
+    # more than the next run writes as rows (fourteen groups of this model), so a restart that counts the past
+    # against the old device sends the whole next run to the new one
+    assert row_bytes_before > 14 * 53248, f"precondition: the old device's row packs hold too little: {row_bytes_before}"
+
+    # the second device is added, and the run writes less than the old device's open packs have room for, in
+    # windows nothing on disk names yet
+    server = pool_server(dirs, str(tmp_path / "two.log"))
+    start_pool(server)
+    try:
+        for word in ("anchor", "harbour", "seagull", "tide", "mooring", "pebble", "lantern", "skipper", "cargo", "wharf", "buoy", "canvas", "rigger", "keel"):
+            server.make_request("POST", "/completion", data={
+                "prompt": f"{word} " + "A red boat rocked at its mooring while the tide came in over the flat stones. " * 2,
+                "cache_prompt": True})
+        time.sleep(1.5)
+        text = open(str(tmp_path / "two.log")).read()
+    finally:
+        server.stop()
+
+    after = files_by_dir(dirs)
+
+    def row_bytes(d: str) -> int:
+        return sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.startswith("pkp-") and f.endswith(".pack"))
+
+    assert log_lines(text, "wrote through"), f"precondition: the second run wrote nothing through: {log_lines(text, 'L2:')[-4:]}"
+    assert row_bytes(dirs[0]) > row_bytes_before, \
+        f"the old device's past sent every pack of the run to the new device, though its own had room: d0's rows " \
+        f"{row_bytes_before} -> {row_bytes(dirs[0])} bytes, d1's -> {row_bytes(dirs[1])}: {log_lines(text, 'new pack')[-3:]}"

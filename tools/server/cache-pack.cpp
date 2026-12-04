@@ -249,7 +249,10 @@ bool cache_pack_store::open(std::string & err) {
             replay(p);
 
             packs_.push_back(std::move(p));
-            appended_[d] += p.cursor;
+            // the packs found here are not added to appended_[d]: the placement figure is what this run wrote, so
+            // a device added to an existing pool starts level with the others. Seeded from the packs' lifetimes,
+            // a new directory took every pack until it had caught up with the old one's - the run's writes on one
+            // device
         }
 
         // append to the newest pack of each directory until it passes the cap. an older pack with room left is
