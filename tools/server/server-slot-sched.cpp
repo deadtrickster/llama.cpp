@@ -3002,6 +3002,15 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         // nothing half-installed is left behind: a sequence that comes back from a record is either that
         // conversation or empty, and the caller prefills on false
         llama_memory_seq_rm(mem, seq_id, -1, -1);
+        // [draft-state] and the draft goes with it. The seat prefills this conversation again from scratch, so a
+        // draft KV left holding the conversation that had the seat before sits at positions this prompt does not
+        // have: every speculative batch is rejected and the task runs at acceptance 0, which then sticks to the
+        // seat for every task after it (measured in production: 93 tasks over 30 minutes). An empty draft sequence
+        // tracks the target again from the next batch, so dropping it costs a re-warm and nothing else
+        if (ctx_dft != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
+        }
         SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
                 (int) state.prompt.n_tokens(), state.groups.size(), why.c_str());
     };
@@ -3151,6 +3160,14 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                 }
             }
         }
+    } else if (ctx_dft != nullptr) {
+        // [draft-state] the record carries no draft material, so nothing above touched the draft: the seat's draft
+        // KV may still hold the conversation that had the seat before, or a longer snapshot of this one, while the
+        // target has just been installed from the record. Those cells sit at positions this conversation does not
+        // have, so every speculative batch is rejected: the task runs at acceptance 0 and so does every task after
+        // it on that seat. Drop them - an empty draft sequence tracks the target again from the next batch
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        SRV_INF(" - L2: the record carries no draft state: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
     }
 
     // the entry's data.main is the partial, and was marked so when unspill() read it: nothing may write it out
