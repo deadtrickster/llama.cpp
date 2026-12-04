@@ -2293,7 +2293,7 @@ void server_prompt_cache::mover_worker() {
             queue_bytes -= std::min(queue_bytes, job->bytes);
         }
 
-        if (mover_stop) {
+        if (mover_stop.load()) {
             return;   // stopping: nothing queued is started
         }
 
@@ -2340,6 +2340,8 @@ void server_prompt_cache::mover_worker() {
 
         // the loop may be asleep with nothing to do: the task that asked for these bytes is deferred, and only
         // update_slots() polls for the completion. Wake it, the same way any other task would
+        SRV_DBG(" - L2: a staged read is ready (key %016llx, %zu bytes) - waking the loop\n",
+                (unsigned long long) job->key, job->bytes);
         if (fetch_wake) {
             fetch_wake();
         }
@@ -2504,16 +2506,20 @@ void server_prompt_cache::open_peers() {
 }
 
 void server_prompt_cache::start_mover() {
-    if (mover_thread.joinable()) {
+    if (!mover_threads.empty()) {
         return;
     }
-    mover_stop   = false;
-    queue_bytes  = 0;
-    mover_thread = std::thread([this] { mover_worker(); });
+    mover_stop  = false;
+    queue_bytes = 0;
+    // a pool, not one thread: two conversations coming back at once must read at once, or the second waits for
+    // the first's whole record - which is the stall this whole path exists to remove
+    for (int i = 0; i < 4; ++i) {
+        mover_threads.emplace_back([this] { mover_worker(); });
+    }
 }
 
 void server_prompt_cache::stop_mover() {
-    if (!mover_thread.joinable()) {
+    if (mover_threads.empty()) {
         return;
     }
     {
@@ -2531,7 +2537,12 @@ void server_prompt_cache::stop_mover() {
         mover_queue.clear();
     }
     mover_cv.notify_all();
-    mover_thread.join();
+    for (auto & t : mover_threads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    mover_threads.clear();
 }
 
 void server_prompt_cache::l2_worker() {
@@ -4635,9 +4646,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // one (a different --spec-type, or none) restores the target and drops the draft state - the
             // draft is an optimisation and its cache a copy of the target's, never the conversation. the
             // disk tier outlives the configuration that wrote it, so this happens
-            if (!data.empty() && !ctx_dft) {
+            // [mover] the bytes are a reference (the entry's buffer or a job's), so the decision is a flag: a draft
+            // that cannot be installed is dropped, never handed to a null draft context
+            const bool have_draft = !data.empty() && ctx_dft != nullptr;
+            if (!data.empty() && ctx_dft == nullptr) {
                 SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", data.size());
-                // nothing to keep: the bytes are a staged job's and go with it
             }
 
             // the entry brings no draft state (the ladder's rung 3 dropped it) while the seat's draft KV may
@@ -4647,14 +4660,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // "inconsistent sequence positions" on every step). drop them: an empty draft sequence skips the
             // check and tracks the target again from the next batch - what the speculative layer does for a
             // skipped media span. only acceptance suffers, until the draft has re-seen enough context
-            if (data.empty() && ctx_dft) {
+            if (!have_draft && ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
                 SRV_INF(" - the entry carries no draft state: dropped the seat's draft KV for sequence %d\n", id_slot);
             }
 
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
+            if (have_draft) {
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {

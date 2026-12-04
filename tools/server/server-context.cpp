@@ -6264,6 +6264,16 @@ private:
     void defer_task(server_task && task) {
         if (prompt_cache) {
             prompt_cache->poll_writes();
+
+            // [mover] start this task's read now, not when a seat is next handed over: a deferred task whose
+            // record is on disk reads while it waits, and two of them read in parallel instead of one per seat
+            // release. load() finds the fetch already there when the task is finally launched
+            if (task.type == SERVER_TASK_TYPE_COMPLETION && !task.tokens.empty() && task.fetch_key == 0) {
+                const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task));
+                if (st != nullptr && st->spilled() && !st->resident && st->groups.empty()) {
+                    task.fetch_key = prompt_cache->submit_fetch_key(*st);
+                }
+            }
         }
         queue_tasks.defer(std::move(task));
     }
