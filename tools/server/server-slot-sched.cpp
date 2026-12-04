@@ -301,6 +301,8 @@ struct server_prompt_cache::l2_fetch_job {
     // install_groups() and the whole-state reader take the same shapes either way
     common_state_buf main, drft, tail, drft_tail;
     std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
+    size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
+    int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
 };
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
@@ -2305,8 +2307,23 @@ void server_prompt_cache::mover_worker() {
             job->ok  = false;
             job->err = e.what();
         }
-        job->t_read_ms = (ggml_time_us() - t0) / 1000.0;
-        job->done      = true;
+        job->t_read_ms  = (ggml_time_us() - t0) / 1000.0;
+        job->t_done_ms  = ggml_time_ms();
+        job->done       = true;
+
+        // what the read actually holds, which is what the staging budget must account for: the reservation at
+        // submit is the record's size, and the sections it carried are the truth
+        size_t real = job->main.size() + job->drft.size() + job->tail.size() + job->drft_tail.size();
+        for (const auto & ck : job->ckpts) {
+            real += ck->data_tgt.size() + ck->data_dft.size() + ck->data_spec.size();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mover_mtx);
+            stage_bytes -= std::min(stage_bytes, job->bytes);
+            job->bytes = real;
+            stage_bytes += real;
+            stage_bytes_peak = std::max(stage_bytes_peak, stage_bytes);
+        }
 
         {
             std::unique_lock<std::mutex> lk(mover_mtx);
@@ -2357,14 +2374,29 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
         return job;
     }
 
+    // the staging is host RAM held for a read nobody may install: bounded, and counted. Past the cap the caller
+    // does the read on the loop instead - slower for everyone, never unbounded
+    const size_t need = st.spill_bytes + st.data.main.size() * 0;
+    {
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        if (stage_bytes_cap > 0 && stage_bytes + need > stage_bytes_cap) {
+            SRV_INF(" - L2: staging is full (%.1f of %.1f MiB, this read needs %.1f) - reading on the loop\n",
+                    stage_bytes / 1048576.0, stage_bytes_cap / 1048576.0, need / 1048576.0);
+            return nullptr;
+        }
+    }
+
     auto job = std::make_shared<l2_fetch_job>();
-    job->meta = l2_record_meta::of(st);
-    job->key  = fetch_key(st);
+    job->meta  = l2_record_meta::of(st);
+    job->key   = fetch_key(st);
+    job->bytes = need;
 
     {
         std::unique_lock<std::mutex> lk(mover_mtx);
         mover_live.push_back(job);
         mover_queue.push_back(job);
+        stage_bytes += job->bytes;
+        stage_bytes_peak = std::max(stage_bytes_peak, stage_bytes);
     }
     mover_cv.notify_one();
 
@@ -2378,12 +2410,54 @@ size_t server_prompt_cache::poll_fetches() {
     return n;
 }
 
-void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) {
+void server_prompt_cache::stage_release(const std::shared_ptr<l2_fetch_job> & job) {
+    // the only place a job's bytes are given back: whoever drops the last reference to an installed or
+    // abandoned read frees its accounting with it
     if (!job) {
         return;
     }
     std::unique_lock<std::mutex> lk(mover_mtx);
+    stage_bytes -= std::min(stage_bytes, job->bytes);
+    job->bytes = 0;
+}
+
+void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) {
+    if (!job) {
+        return;
+    }
+    stage_release(job);
+    std::unique_lock<std::mutex> lk(mover_mtx);
     mover_live.erase(std::remove(mover_live.begin(), mover_live.end(), job), mover_live.end());
+}
+
+void server_prompt_cache::prune_fetches() {
+    // a staged read is dropped when nobody can install it any more: its entry is gone (reaped, rewritten, or a
+    // relaunch picked another one), or it finished and was never claimed. A job whose record is still there and
+    // whose task is deferred is kept - the TTL only bounds the ones that will never be read again
+    const int64_t now = ggml_time_ms();
+    std::vector<std::shared_ptr<l2_fetch_job>> gone;
+
+    {
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        for (const auto & job : mover_live) {
+            if (!job->done || now - job->t_done_ms < stage_ttl_ms) {
+                continue;
+            }
+            gone.push_back(job);
+        }
+    }
+
+    for (const auto & job : gone) {
+        // its record is still indexed? then this is a read a deferred task may yet install; leave it alone
+        const bool wanted = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
+            return !st.resident && fetch_key(st) == job->key;
+        });
+        if (wanted) {
+            continue;
+        }
+        SRV_INF(" - L2: dropped a staged read nobody will install (%.1f MiB)\n", job->bytes / 1048576.0);
+        drop_fetch(job);
+    }
 }
 
 void server_prompt_cache::start_mover(ggml_backend_buffer_type_t buft) {
@@ -4386,13 +4460,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (it_best->spilled() && !it_best->resident && it_best->groups.empty()) {
             staged = find_fetch(*it_best);
             if (!staged) {
-                submit_fetch(*it_best);
-                SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
-                        it_best->spill_path.c_str(), tokens_new.size());
-                *not_ready = true;
-                return true;
-            }
-            if (!staged->done) {
+                staged = submit_fetch(*it_best);
+                if (staged) {
+                    SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
+                            it_best->spill_path.c_str(), tokens_new.size());
+                    *not_ready = true;
+                    return true;
+                }
+                // the staging budget is full: this read happens here, as it did before the mover
+                SRV_INF(" - L2: no staging room for %s - reading it on the loop\n", it_best->spill_path.c_str());
+            } else if (!staged->done) {
                 *not_ready = true;
                 return true;
             }
