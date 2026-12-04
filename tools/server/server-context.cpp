@@ -586,6 +586,17 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
 
+    // [draft-heal] acceptance over a rolling window of drafted tokens, per seat. A draft KV that does not track
+    // the target rejects every speculative batch, and a seat keeps doing it for every task it takes afterwards
+    // (production: 93 tasks over 30 minutes, 57 after one restore). A window below the floor drops the draft
+    // and lets it re-warm instead of waiting for a restore to replace it by accident
+    int         draft_win_n   = 0;     // drafted tokens in the current window
+    int         draft_win_acc = 0;     // of which accepted
+    int         draft_after   = 0;     // 1: a heal ran, the window in flight is the re-warm; 2: report the next one
+    int         draft_low_windows = 0; // consecutive windows under the floor; survives seat hits on purpose
+    std::string admit;                 // how this conversation reached the seat, for the heal line
+    bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
+
     // [park] this seat resumed a parked prefill: the prefix in `prompt` is reused whatever cache_prompt says
     bool prefill_resumed = false;
     bool pool_waiting = false; // refused admission this tick (pool_admit); the wait is logged once per episode
@@ -660,10 +671,27 @@ struct server_slot {
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready, uint64_t * fetch_key) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key);
         if (res) {
+            // [draft-heal] a new admission starts a clean window, and the heal line reports how the conversation
+            // reached the seat: lying in it, from a whole-state record, or from row groups
+            admit         = "seat";
+            draft_win_n   = 0;
+            draft_win_acc = 0;
+            draft_after   = 0;
+            draft_low_windows = 0;
+
             // only a load that installed a state says where the seat's written point is: one that installed nothing
             // leaves the KV as it was, and the cursor describing it has to stay put, or the next boundary
             // re-extracts the whole conversation on the server thread to write nothing new
             if (prompt_cache.loaded_state) {
+                // a grouped record carries row groups and a whole-state record does not, which is the difference
+                // the heal line needs: the two install a draft in different shapes
+                admit = prompt_cache.loaded_groups.empty() ? "restore-whole" : "restore-grouped";
+
+                // [draft-heal] self-test hook: a draft KV that does not track the target is the one fault a test
+                // cannot reach from outside the process - there is no way over HTTP to remove a range of the
+                // draft's rows - so the server can punch one itself once the install is done
+                draft_poison_pending = getenv("LLAMA_SERVER_DRAFT_HEAL_TEST") != nullptr;
+
                 // those rows are on disk (or came from an entry the seat wrote itself), so the cursor starts where
                 // the state starts, not at 0; and when the entry names its groups, that list is part of the written
                 // point too: it ends at the cursor unless the record carries a tail, whose rows are on disk as well
@@ -727,6 +755,12 @@ struct server_slot {
         wt_draft_groups.clear();
         wt_n_recorded = 0;
         wt_n_whole = 0;
+        // [draft-heal] the seat holds no conversation now, so it has no window and no heal to report
+        draft_win_n   = 0;
+        draft_win_acc = 0;
+        draft_after   = 0;
+        draft_low_windows = 0;
+        admit.clear();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -8249,8 +8283,29 @@ private:
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                 }
 
+                                // [draft-heal] the heal line says how the conversation reached the seat: the restore's
+                                // shape, then what the reuse made of it
+                                if (reuse.n_past < n_prefix) {
+                                    slot.admit += string_format(" then reuse %d of %d", reuse.n_past, n_prefix);
+                                }
+
                                 pos_next = reuse.pos_next;
                                 n_past   = reuse.n_past;
+                            }
+
+                            if (slot.draft_poison_pending && slot.ctx_dft != nullptr) {
+                                // [draft-heal] self-test hook, see prompt_load(): punch a range out of the draft's rows
+                                // so they no longer track the target, which is what a stale draft KV looks like. The
+                                // detector below must notice within one window and drop the rest
+                                slot.draft_poison_pending = false;
+                                llama_memory_t mem_dft = llama_get_memory(slot.ctx_dft);
+                                const llama_pos hi = llama_memory_seq_pos_max(mem_dft, slot.seq_id);
+                                if (hi > 16) {
+                                    const llama_pos lo = 0;
+                                    llama_memory_seq_rm(mem_dft, slot.seq_id, lo, hi - 8);
+                                    SLT_WRN(slot, "draft-heal self-test: punched the draft's rows at %d..%d of %d\n",
+                                            (int) lo, (int) (hi - 8), (int) hi);
+                                }
                             }
 
                             {
@@ -9176,6 +9231,57 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+
+            // [draft-heal] a seat whose draft KV no longer tracks the target rejects every batch, and it goes on
+            // doing it for every task it takes afterwards. Measure acceptance over a window instead of a task, and
+            // drop the draft when the window says the seat cannot speculate: the heal is what a successful
+            // restore of a stale seat would have done by accident
+            slot.draft_win_n   += (int) n_draft;
+            slot.draft_win_acc += (int) n_accepted;
+
+            if (slot.draft_win_n >= 64) {
+                const int drafted = slot.draft_win_n;
+                const int acc     = slot.draft_win_acc;
+
+                static const bool heal = getenv("LLAMA_SERVER_DRAFT_HEAL") != nullptr;
+                const bool low = acc * 20 < drafted;
+                slot.draft_low_windows = low ? slot.draft_low_windows + 1 : 0;
+
+                // without the heal a collapsed seat logs on its first low window and then once per 16, so a
+                // sticky collapse stays visible across tasks without a line every second
+                if (low && slot.ctx_dft != nullptr && slot.draft_after == 0 &&
+                    (heal || (slot.draft_low_windows - 1) % 16 == 0)) {
+                    llama_memory_t mem_dft = llama_get_memory(slot.ctx_dft);
+                    const auto     ckpt    = slot.prompt.checkpoints.empty() ? -1
+                        : (int) slot.prompt.checkpoints.back()->pos_max;
+
+                    SLT_WRN(slot, "draft acceptance %.3f over the last %d drafted tokens (%d accepted), low window %d%s "
+                            "(admit: %s, n_past %d, target pos %d..%d, draft pos %d..%d, checkpoint at %d)\n",
+                            (double) acc / drafted, drafted, acc, slot.draft_low_windows,
+                            heal ? " - dropping the seat's draft KV" : "",
+                            slot.admit.empty() ? "unknown" : slot.admit.c_str(), slot.prompt.n_tokens(),
+                            (int) llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.seq_id),
+                            (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.seq_id),
+                            (int) llama_memory_seq_pos_min(mem_dft, slot.seq_id),
+                            (int) llama_memory_seq_pos_max(mem_dft, slot.seq_id), ckpt);
+
+                    if (heal) {
+                        llama_memory_seq_rm(mem_dft, slot.seq_id, -1, -1);
+                        slot.draft_after = 1;
+                    }
+                } else if (slot.draft_after == 1) {
+                    // the window that starts where the draft was dropped is the re-warm itself: it says nothing about
+                    // whether the heal worked, so the one after it is the report
+                    slot.draft_after = 2;
+                } else if (slot.draft_after == 2) {
+                    SLT_INF(slot, "draft acceptance after the heal: %.3f over %d drafted tokens (%d accepted)\n",
+                            (double) acc / drafted, drafted, acc);
+                    slot.draft_after = 0;
+                }
+
+                slot.draft_win_n   = 0;
+                slot.draft_win_acc = 0;
+            }
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
