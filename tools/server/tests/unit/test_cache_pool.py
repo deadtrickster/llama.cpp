@@ -492,6 +492,9 @@ def test_a_peer_that_names_a_directory_already_scanned_is_read_once(tmp_path):
     server.cache_disk_peer = [dirs[0] + "/", dirs[0]]
     start_pool(server)
     try:
+        # a request, so the store a restore reads through is built: the index and that store are built from one
+        # list, or a record is indexed once and its rows are looked for in two stores
+        server.make_request("POST", "/completion", data={"prompt": PROMPTS[0], "cache_prompt": True})
         time.sleep(1.0)
         text = open(str(tmp_path / "read.log")).read()
     finally:
@@ -505,6 +508,7 @@ def test_a_peer_that_names_a_directory_already_scanned_is_read_once(tmp_path):
         f"it scanned again"
     assert len(log_lines(text, "read once")) == 2, \
         f"the two peers naming the own directory were not both recognised as it: {log_lines(text, 'peer', 'read once')[-4:]}"
+
 
 
 def test_a_peer_that_is_a_pool_is_read_as_a_pool(tmp_path):
@@ -974,3 +978,43 @@ def test_a_device_added_to_a_pool_starts_level_with_the_others(tmp_path):
     assert row_bytes(dirs[0]) > row_bytes_before, \
         f"the old device's past sent every pack of the run to the new device, though its own had room: d0's rows " \
         f"{row_bytes_before} -> {row_bytes(dirs[0])} bytes, d1's -> {row_bytes(dirs[1])}: {log_lines(text, 'new pack')[-3:]}"
+
+
+def test_a_pack_whose_first_write_failed_is_not_a_sequence_number(tmp_path):
+    """write_at removes the file of a pack whose first group did not land, but the pack stayed in the store and the
+    next attempt asked for the next sequence number - so a disk that was full for a while left a pack name, and a
+    slice of the placement figure, per attempt. The slot goes with its file: the next attempt opens the same name."""
+    dirs = [str(tmp_path / "d0")]
+    os.makedirs(dirs[0])
+
+    os.chmod(dirs[0], 0o500)
+    try:
+        server = pool_server(dirs, str(tmp_path / "write.log"))
+        start_pool(server)
+        try:
+            for prompt in PROMPTS[:3]:
+                server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+                time.sleep(0.4)
+            time.sleep(1.0)
+            os.chmod(dirs[0], 0o700)    # the disk takes bytes again
+            time.sleep(2.5)             # the device's wait runs out
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[3], "cache_prompt": True})
+            time.sleep(1.0)
+            text = open(str(tmp_path / "write.log")).read()
+            held = files_by_dir(dirs)[dirs[0]]
+        finally:
+            server.stop()
+    finally:
+        os.chmod(dirs[0], 0o700)
+
+    made = [l.split("new pack ")[1].split(" ")[0] for l in log_lines(text, "new pack")]
+    assert made, f"precondition: no pack was ever attempted: {log_lines(text, 'L2:')[-5:]}"
+
+    names = sorted({os.path.basename(m).rsplit("-", 1)[-1] for m in made})
+    assert len(names) == 1, \
+        (f"the attempts minted one pack name each ({len(names)} of them) for a disk that could not take a byte: "
+         f"{sorted(set(os.path.basename(m) for m in made))[:4]}. Each of those is a slot the placement weighs and "
+         f"the budget counts")
+
+    assert len([f for f in held if f.startswith("pkp-") and f.endswith(".pack")]) <= 1, \
+        f"the failed attempts left pack files behind: {held}"
