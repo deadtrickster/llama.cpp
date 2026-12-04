@@ -468,3 +468,22 @@ def test_a_draft_record_restored_without_a_draft_context_does_not_abort():
     finally:
         sp2.stop()
 
+
+
+def test_a_prompt_of_ids_is_range_checked_before_it_is_narrowed():
+    """The /completion shape carries token ids, and the probe read them through a path that casts to int32 first:
+    a value past int32 wraps into a token this model may have, and the vocabulary check that follows passes it."""
+    log = server_log_path()
+    sp = _mk(log, cache_ram=0)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        n_vocab = len(_tokens(sp, "hello"))
+        # 2^32 + 5 wraps to 5 in int32, which is a real token
+        r = sp.make_request("POST", "/v1/cache/probe", data={"prompt": [(1 << 32) + 5]})
+        assert r.status_code == 400, (r.status_code, r.body)
+        # and a good id list still works
+        r = sp.make_request("POST", "/v1/cache/probe", data={"prompt": [1, 2, 3]})
+        assert r.status_code == 200, (r.status_code, r.body)
+    finally:
+        sp.stop()
