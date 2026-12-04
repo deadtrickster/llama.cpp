@@ -303,6 +303,7 @@ struct server_prompt_cache::l2_fetch_job {
     std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
     size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
+    bool        corrupt = false;    // the record is malformed (a checksum, a torn section): only then may it go
 };
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
@@ -2311,7 +2312,7 @@ void server_prompt_cache::mover_worker() {
 
         const int64_t t0 = ggml_time_us();
         try {
-            job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false);
+            job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false, &job->corrupt);
         } catch (const std::exception & e) {
             job->ok  = false;
             job->err = e.what();
@@ -3044,6 +3045,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
 }
 
 bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
+    bool corrupt = false;
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
     if (state.resident && state.size() > 0) {
@@ -3057,12 +3059,19 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
         return true; // already in RAM, resident or mirrored
     }
 
-    const bool ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true);
+    const bool ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
 
     // for a grouped record, what follows the header is the state a span cannot carry and not the KV. Marked
     // before anything else can look at the entry: from here a write of it as a v4 whole state would put a
     // partial behind a header that promises the conversation, and the ladder drops and rewrites a stale mirror
     // without asking
+    if (!ok) {
+        // the record itself is malformed: this is the one failure that may let the file go (the caller erases on a
+        // false). Anything else - an allocation, an io error, a cancel, a stop - is transient, so it answers true
+        // here: a miss for this turn, and the record stays for the next one instead of being deleted by a bad
+        // afternoon
+        return !corrupt;
+    }
     if (ok) {
         // the file stays: the entry is now mirrored (in RAM and on disk), exactly as after a mirror. measured:
         // a 144,700-token conversation came back from disk, the file was unlinked, the conversation lived only
@@ -3077,7 +3086,7 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
     return ok;
 }
 
-bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units) {
+bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
     // a record from a peer is read from the peers' packs: read-only, over every peer directory, and a group a
     // peer punched since the index was built simply fails its read below, which is a miss
     cache_pack_store * rows = packs.get();
@@ -3128,6 +3137,9 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         uint64_t record_bytes = 0;
 
         if (!l2_read_manifest(f, meta.spill_path, version, sections, record_bytes)) {
+            if (corrupt) {
+                *corrupt = true;   // the record's own shape is wrong: this file is not going to read
+            }
             return false; // l2_read_manifest said which of its checks the record failed
         }
 
@@ -3210,6 +3222,9 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         !block(L2_SECTION_DRFT, "drft", *sink.drft) ||
         (meta.spilled_drft_tail && !block(L2_SECTION_DRFT_TAIL, "draft tail", *sink.drft_tail))) {
         SRV_WRN(" - L2: truncated payload in %s\n", meta.spill_path.c_str());
+        if (corrupt) {
+            *corrupt = true;
+        }
         return false;
     }
 
@@ -3222,6 +3237,9 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         std::vector<char> blob;
         if (!block(L2_SECTION_CKPT, "checkpoint", blob)) {
             SRV_WRN(" - L2: truncated checkpoint states in %s\n", meta.spill_path.c_str());
+            if (corrupt) {
+                *corrupt = true;
+            }
             return false;
         }
 
@@ -3297,6 +3315,9 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     if (meta.spilled_tail) {
         if (!block(L2_SECTION_TAIL, "tail", *sink.tail)) {
             SRV_WRN(" - L2: truncated tail rows in %s\n", meta.spill_path.c_str());
+            if (corrupt) {
+                *corrupt = true;
+            }
             return false;
         }
     }
@@ -4576,9 +4597,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
 
             if (staged != nullptr && !staged->ok) {
-                SRV_WRN("%s", " - L2: failed to read spilled entry back, discarding it\n");
                 drop_fetch(staged);
-                erase(it_best);
+                if (staged->corrupt) {
+                    SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
+                    erase(it_best);
+                } else {
+                    // a transient failure (allocation, io, a cancel, a stop) keeps the record: this turn prefills
+                    // and the next one tries the read again, instead of a bad afternoon deleting a conversation
+                    SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
+                }
                 return true; // nothing restored, but the slot is untouched
             }
 
@@ -4602,7 +4629,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (!it_best->resident && !staged && !unspill(*it_best)) {
-            SRV_WRN("%s", " - L2: failed to read spilled entry back, discarding it\n");
+            // unspill_into() answers false only for a malformed record (a transient failure keeps the entry and
+            // retries later), so this is the one that may go
+            SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
 
             erase(it_best);
 

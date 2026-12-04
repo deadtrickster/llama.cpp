@@ -552,7 +552,7 @@ struct server_prompt_cache {
     };
 
     // the same read from the metadata, so a fetch job can do it without the entry
-    bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units);
+    bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt = nullptr);
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
