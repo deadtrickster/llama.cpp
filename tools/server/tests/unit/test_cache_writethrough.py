@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import time
 
 import pytest
 from utils import *
@@ -91,6 +92,20 @@ def read_log(path: str) -> str:
         return f.read()
 
 
+def wait_for_log(path: str, needle: str, timeout_s: float = 15.0) -> str:
+    """the log once it holds the line, or what it holds when the wait runs out. The server writes its log from a
+    worker thread, so a line is in the file some time after the event; reading the file straight after the
+    response sees a tail that is still on its way, and a loaded box is where that shows"""
+    deadline = time.time() + timeout_s
+    text = read_log(path)
+
+    while needle not in text and time.time() < deadline:
+        time.sleep(0.05)
+        text = read_log(path)
+
+    return text
+
+
 def log_lines(text: str, *needles: str) -> list[str]:
     """the lines a verdict rests on, for the assertion message: a cache decision that did not happen is
     invisible in a count, so the failure has to say which lines the verdict was taken from"""
@@ -107,7 +122,8 @@ def test_write_through_lands_during_prefill(tmp_path):
     server = make_server(cache_dir, log)
     server.start()
     timings = complete(server, PROMPT_A)
-    text = read_log(log)
+    # every chunk's line is ahead of the release's in the log, so once the release's is there they all are
+    text = wait_for_log(log, "stop processing")
     server.stop()
 
     assert timings["cache_n"] == 0, "precondition: nothing was cached, the prompt had to be processed"
