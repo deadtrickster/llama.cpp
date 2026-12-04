@@ -4512,9 +4512,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // it through the mover would turn it into a disk read, a seat hand-back and a defer
         if (it_best->spilled() && !it_best->resident && it_best->groups.empty()) {
             staged = find_fetch(*it_best);
-            if (!staged) {
+            if (staged == nullptr) {
                 staged = submit_fetch(*it_best);
-                if (staged) {
+                if (staged != nullptr) {
                     SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
                             it_best->spill_path.c_str(), tokens_new.size());
                     *not_ready = true;
@@ -4523,8 +4523,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     }
                     return true;
                 }
-                // the staging budget is full: this read happens here, as it did before the mover
-                SRV_INF(" - L2: no staging room for %s - reading it on the loop\n", it_best->spill_path.c_str());
+                // no room in the staging - the cap is full, or this record is bigger than the whole cap. The read
+                // happens here, as it did before the mover existed: slower for everyone, never a failure
+                SRV_INF(" - L2: no staging room for %s (%.1f MiB against a %.1f MiB cap) - reading it on the loop\n",
+                        it_best->spill_path.c_str(), it_best->spill_bytes / 1048576.0,
+                        stage_bytes_cap / 1048576.0);
+                staged = nullptr;
             } else if (!staged->done) {
                 *not_ready = true;
                 if (fetch_key) {
@@ -4532,7 +4536,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 }
                 return true;
             }
-            if (!staged->ok) {
+
+            if (staged != nullptr && !staged->ok) {
                 SRV_WRN("%s", " - L2: failed to read spilled entry back, discarding it\n");
                 drop_fetch(staged);
                 erase(it_best);
@@ -4542,17 +4547,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // the checkpoint states the record carries go into the entry now. A live read puts them there itself;
             // a staged one hands them over here, and without them a recurrent conversation cannot resume below
             // the tip and re-prefills the whole prompt
-            for (const auto & ck : staged->ckpts) {
-                const bool have = std::any_of(it_best->prompt.checkpoints.begin(), it_best->prompt.checkpoints.end(),
-                        [&](const auto & c) { return c->n_tokens == ck->n_tokens; });
-                if (have) {
-                    continue;
+            if (staged != nullptr) {
+                for (const auto & ck : staged->ckpts) {
+                    const bool have = std::any_of(it_best->prompt.checkpoints.begin(), it_best->prompt.checkpoints.end(),
+                            [&](const auto & c) { return c->n_tokens == ck->n_tokens; });
+                    if (have) {
+                        continue;
+                    }
+                    auto at = it_best->prompt.checkpoints.begin();
+                    while (at != it_best->prompt.checkpoints.end() && (*at)->n_tokens < ck->n_tokens) {
+                        ++at;
+                    }
+                    it_best->prompt.checkpoints.insert(at, ck);
                 }
-                auto at = it_best->prompt.checkpoints.begin();
-                while (at != it_best->prompt.checkpoints.end() && (*at)->n_tokens < ck->n_tokens) {
-                    ++at;
-                }
-                it_best->prompt.checkpoints.insert(at, ck);
             }
         }
 
@@ -4578,7 +4585,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
         } else {
             // [mover] the bytes are in the fetch job's staging when there is one, the entry's buffers otherwise
-            const common_state_buf & data = staged ? staged->main : it_best->data.main;
+            const common_state_buf & data = staged != nullptr ? staged->main : it_best->data.main;
 
             const size_t size = data.size();
             const int64_t t_inst = ggml_time_us();
