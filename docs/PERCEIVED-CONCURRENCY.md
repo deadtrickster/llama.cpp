@@ -174,6 +174,9 @@ context.
   allocates graphs and syncs streams: a state get/set from a second thread races the next decode. That
   is why stage 1 moves only the *read*: the worker produces the prepared per-group buffers, and the
   loop does the install (the `set_data_span` calls) from those buffers with no read in front of it.
+- The staging buffers are plain host memory today. `start_mover()` no longer takes a buffer type: the device's
+  pinned host buffer type is resolved but unused until the install-from-pinned step, which is what the install
+  time per GiB is there to price.
 - Stage 2 gives the worker the device side too, and it needs a new hook in `llama_memory`: reserve the
   cells for a sequence, hand its tensor range and offset map to the caller, and accept an async copy on
   a caller-supplied stream. The worker then does `cudaMemcpyAsync` into reserved cells on its own
@@ -183,9 +186,11 @@ context.
 
 Ownership, so the two threads never touch one `seq_id`:
 
-- One owner per sequence at a time. The loop owns a sequence while it is seated or resident; the mover
-  owns it from `submit()` until `DONE`, and during that window the sequence is `NOT_READY`: excluded
-  from the batch by the same predicate that excludes an offloaded one, and excluded from eviction.
+- One owner per record at a time, and the *task* is what waits. The loop owns a sequence while it is
+  seated or resident; from `submit()` until the install the record's bytes live in the job. There is no
+  `NOT_READY` sequence state in the implementation: the task that asked carries the read's key, the seat
+  it was going to take is released, and the deferred queue will not hand it another seat until
+  `fetch_ready(key)` - so nothing half-installed is ever batched, without a new state on the sequence.
 - The loop is the only writer of the sequence state machine and the only caller of `pool_admit`, so a
   job never changes the resident set; it only fills cells the loop already reserved.
 - A cancel or a shutdown drains the queue: submitted jobs are completed or rolled back by the worker
