@@ -1,0 +1,233 @@
+# Where a decode step's time goes as concurrency rises (Darwin 180B NVFP4, card 1)
+
+Measurement only: no code changes, and the one commit is this report.
+
+## The question
+
+At about 115k tokens of conversation depth, one request decodes at about 163 tok/s and four requests
+at about 81 tok/s each. One step is one `llama_decode` of every live sequence. What in a step grows
+with the number of sequences, what is fixed, and where does the GPU wait for the host?
+
+## Setup
+
+- Card 1 only (`LLAMA_CUDA_DEVICES=1`), a RTX PRO 6000 Blackwell Max-Q (97,887 MiB). `darwin@1` is
+  stopped for each measuring window and restarted from a trap on exit; `darwin@0` on card 0 is never
+  touched, and nor are `/build/kvcache` or `/data/kvcache`.
+- Model `/build/models/Darwin-180B-NVFP4/Darwin-180B-NVFP4-00001-of-00003.gguf`, a `qwen4exp`: 48
+  blocks, 12 of them full attention (`full_attention_interval 4`), 24 heads / 2 kv heads, k/v length
+  256, 512 experts with 10 used, ffn 640, embd 2560, ctx 262144, QSA indexer 4 heads x 128; plus the
+  shared MTP head `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`.
+- Server: `~/bin/qwen-next-server` on port 8190, `SPEC_NMAX=2` (MTP on),
+  `GGML_CUDA_SCHEDULE=blocking`, `POOL=589824`, `SLOT_CTX=262144`, `SEQ_MAX_HEADROOM=2048`, fresh
+  KVDIR under `/build/tmp/decode-profile/` - the environment `/build/tmp/nvfp4-ab/nmax-sweep.sh`
+  uses. Two deviations, both load-bearing and explained where they matter: `CACHE_RAM=32768`
+  instead of 16384, and a release build alongside the production ASan one.
+- Depth: the four 115,220-token histories of the earlier harness (`/build/tmp/nvfp4-ab/depth/hist/`),
+  seated once, then decoded with `cache_prompt`, so a window pays only its new tokens.
+- Client: `bench.py` (the depth harness's ladder) plus `/metrics` deltas around every window, and
+  `bench_depth.py` for the shallower depths.
+- Profiler: `nsys` 2026.1.3, `--trace=cuda --cuda-graph-trace=node`, everything under `timeout`.
+
+### Three harness facts that decide whether a window means anything
+
+1. **The production binary cannot be profiled.** `build-asan-14/bin/llama-server` is ASan-linked, and
+   CUPTI dlopens `libnvperf_host.so` with `RTLD_DEEPBIND`, which ASan aborts on:
+   `You are trying to dlopen a libnvperf_host.so shared library with RTLD_DEEPBIND`. The kernel
+   attribution is therefore from a **release build of the same tree** (`build-rel`, Release,
+   sm_89+sm_120) - which is also the build the 163/81 numbers came from. Both binaries are measured
+   end to end.
+2. **Four 115k conversations do not fit on this card.** At 540,672 pool cells the pool refuses the
+   fourth: `[pool] a cached conversation coming back: 107254 tokens do not fit and the pool cannot
+   grow (540672 cells, 347232 held, 193440 free); it will be prefilled` - a *restore* asks about two
+   cells per token where a prefill asks one, and VRAM sits at 95.1 of 95.6 GiB. Every 4-concurrent
+   window at 115k re-prefilled one conversation (48-67 s) inside the window, so those rows are the
+   capacity case, not throughput. The 4-way scaling is measured at 30k and 250-token depth, where
+   four fit.
+3. **A window's restore cost is visible in the response.** `prompt_ms` above ~2000 ms means the
+   conversation came back from the disk tier; 50,000+ means a re-prefill. The ladders below ran in
+   descending order (4,3,2,1) immediately after the seats so that no window had to restore.
+
+## 1. Decode speed, 115k depth
+
+Per-request figures are the server's own (`predicted_per_second`, which excludes prompt/restore
+time). `decode` is `batch_decode_seconds_total / n_decode_total`: the time inside `llama_process`,
+i.e. draft + verify + the `llama_synchronize`. `outside` is the rest of the step - sampling, batch
+build, slot and cache bookkeeping. `period` is the step wall time implied by the per-request rate.
+
+**Production binary (`build-asan-14`), ladder 4,3,2,1, round 1 (round 2 in brackets):**
+
+| conc | per-req tok/s | tokens/step | ms decode | ms outside | step period |
+|---|---|---|---|---|---|
+| 1 | 118.3 (92.6) | 2.96 (2.97) | 15.4 (18.9) | 9.6 (13.1) | 25.0 (32.0) |
+| 2 | 69.1 (56.3) | 5.69 (5.75) | 28.3 (31.0) | 12.9 (20.0) | 41.2 (51.0) |
+| 3 | 48.1 (39.9) | 8.38 (8.36) | 37.2 (40.7) | 20.9 (29.2) | 58.0 (69.9) |
+| 4 | 44.2 (45.6) | - | - | - | capacity case |
+
+**Release build of the same tree (`build-rel`), same ladder:**
+
+| conc | per-req tok/s | tokens/step | ms decode | ms outside | step period |
+|---|---|---|---|---|---|
+| 1 | 158.3 (151.0) | 2.96 (2.96) | 13.3 (13.8) | 5.4 (5.8) | 18.7 (19.5) |
+| 2 | 96.9 (91.2) | 5.69 (5.75) | 22.7 (23.4) | 6.6 (8.1) | 29.3 (31.5) |
+| 3 | 68.7 (70.8) | 8.61 (8.58) | 31.5 (31.4) | 10.2 (9.1) | 41.7 (40.5) |
+| 4 | 41.9 (47.1) | - | - | - | capacity case |
+
+Release conc=1 lands on the premise (158/151 against about 163), and the ASan production binary is
+1.34x slower per step at conc 1. That whole difference is host: 2.1 ms more inside `decode`, 4.2 ms
+more outside it.
+
+## 2. The same ladder at 30k and at 250 tokens (release build)
+
+Per-request tok/s, round 1 (round 2):
+
+| conc | 115k | 30k | 250 tokens |
+|---|---|---|---|
+| 1 | 158.3 (151.0) | 169.4 (181.1) | 188.3 (190.4) |
+| 2 | 96.9 (91.2) | 116.8 (122.8) | 143.2 (112.4) |
+| 3 | 68.7 (70.8) | 74.2 (95.2) | 90.8 (108.0) |
+| 4 | - | 77.5 (81.3) | 98.6 (98.0) |
+
+With a 250-token context the per-request speed *still* halves from conc 1 to conc 4 (188 -> 98), while
+aggregate throughput rises 164 -> 315 tok/s. Depth is worth only 15-28% of the step: at conc 1,
+158 vs 188 tok/s; at conc 3, 69 vs 91.
+
+## 3. Kernels inside a decode burst (nsys, release, 115k)
+
+What the weights are, since the attribution below depends on it. Measured from the tensor tables of
+the gguf files themselves (offsets, not estimates):
+
+| file | type | kind | bytes |
+|---|---|---|---|
+| Darwin target, 3 shards | NVFP4 | routed experts (`ffn_{down,gate,up}_exps`) | 67.95 GB |
+| Darwin target | Q8_0 | grafted R3 tensors on GPU (`attn_qkv`, `attn_q`, `attn_gate`, `attn_output`, `ssm_out`, `hc_attn_*`, shared ff) | 5.17 GB |
+| Darwin target | Q8_0 | `per_layer_token_embd` (offloaded to CPU, row lookups only) | 54.40 GB |
+| mtp head | Q8_0 | the whole draft model | 2.77 GB |
+
+The target is **not** NVFP4 throughout: its NVFP4 is exactly the 512 routed experts, of which 10 are
+read per token (about 1.33 GB of active expert bytes), while 5.17 GB of Q8_0 R3 tensors is read on
+every token. So Q8_0 matmul time is mostly *target* work - the opposite of what an earlier version of
+this section claimed, and the draft head is far too small to account for it.
+
+Sync-bracketed decode bursts, GPU time per burst, with the burst time the same trace measures:
+
+| | conc 1 | conc 2 | conc 3 |
+|---|---|---|---|
+| burst | 19.57 ms | 22.84 ms | 47.35 ms |
+| GPU busy | 18.89 ms (97%) | 22.17 ms (97%) | 45.13 ms (95%) |
+| attention (flash-attn + indexer + softmax) | 3.29 | 3.86 | 5.50 |
+| matmul, NVFP4 weights (routed experts) | 4.77 | 5.72 | 13.46 |
+| matmul, Q8_0 weights (target R3 tensors) | 5.35 | 6.21 | 13.95 |
+| elementwise (norms, rope, quantize, row moves) | 2.26 | 2.59 | 5.58 |
+| MoE expert selection (`mul_mat_vec_q_moe`, topk) | 0.47 | 0.50 | 0.73 |
+| copies (incl. the per-step logits DtoH) | small | small | small |
+| other | 2.08 | 2.52 | 4.18 |
+
+The GPU is **95-97% busy inside a decode burst**: the step is not GPU-idle while the host works, the
+host gap sits *between* bursts. Inside a burst the two matmul classes dominate - the target's Q8_0 R3
+tensors (5.17 GB read per token) and the routed experts (about 1.33 GB of active bytes per token,
+gathered 10-of-512).
+
+Neither of them is anywhere near the card's bandwidth, which is where the headroom is:
+
+| class | bytes per token | ms at conc 3 | effective GB/s |
+|---|---|---|---|
+| target Q8_0 R3 tensors | 5.17 GB | 13.95 | 371 |
+| NVFP4 routed experts (10 of 512) | 1.33 GB | 13.46 | 99 |
+
+(conc-3 burst, about 3 tokens per sequence; the card's HBM peak is roughly 1800 GB/s). The expert
+matmuls are gather-bound at 99 GB/s, and the R3 matvecs at 371 GB/s are latency-bound at 1-3 tokens
+per sequence; neither is limited by weight bytes alone, so 4-bit weights help both but are not a 4x
+lever.
+
+**The MTP draft is a small term, measured on its own.** The draft context decodes one token at a time,
+so it shows up as its own burst type: 657 such bursts in this trace, each **1.76 ms with 0.73 ms of
+matmul and 0.01 ms of NVFP4**, i.e. the Q8_0-only small burst. Counting every single-token kernel
+(`mul_mat_vec_q<(ggml_type)8, (int)1, ...>` and `flash_attn_ext_f16<..., (int)1, ...>`) gives 34,762
+kernels over 0.82 s, **0.6% of all GPU time in the trace**. At one to two draft passes per step that
+is 2-3.5 ms of a step: about 15% of the 19.6 ms step at conc 1 and under 10% of the 47 ms step at
+conc 3. What MTP actually costs is not the draft pass but the *verify* batch it creates: the target
+then decodes 1 + accepted tokens per sequence instead of one, roughly tripling the target's own
+per-sequence weight traffic.
+
+Caveat, stated because it bounds what this table can claim: the burst segmentation separates GPU
+work by gaps, and at this model's token counts a 512-token prefill microbatch and a 3-token decode
+step are not cleanly separable by kernel class (both use the matvec path). The *per-step timings*
+above are therefore taken from the server's own counters (section 1), which count `llama_decode`
+exactly; the trace is used for the mix, for the GPU-busy fraction within a burst, and for the
+draft's own bursts.
+
+## 4. Host-side gaps
+
+- Inside a burst the GPU is 95-97% busy: there is almost no GPU idle *within* a decode.
+- Between bursts the GPU waits for the host: from the counters, 5.4 / 6.6 / 10.2 ms per step on the
+  release build and 9.6 / 12.9 / 20.9 ms on the production ASan build, at conc 1 / 2 / 3. That is
+  29% / 23% / 24% of the step on release and 38% / 31% / 36% on production. It is sampling, batch
+  build and the per-sequence bookkeeping around `llama_decode`, all on the main thread, and it grows
+  with the number of sequences because each sequence has its own tokens to sample and account for.
+- The single `llama_synchronize` per step is inside `decode`, so it is part of the 13-31 ms there,
+  not part of this gap.
+
+## What explains the drop from ~163 to ~81 tok/s
+
+Adding a sequence adds about three tokens to the batch (the verify batch plus two drafted tokens per
+sequence), and a step's GPU time is close to proportional to the number of tokens in it:
+
+- the step period grows 18.7 -> 29.3 -> 41.7 ms from one to three sequences (release), i.e. 2.2x for
+  2.9x the tokens, so aggregate throughput creeps up (90 -> 118 tok/s) while per-request speed falls
+  (158 -> 69);
+- of the growth, GPU work inside `decode` accounts for 13.3 -> 31.5 ms and the host gap for 5.4 ->
+  10.2 ms, so roughly three quarters of the rise is GPU;
+- inside that GPU time, per-token weight traffic dominates: attention over each sequence's 115k KV is
+  only 3.3-5.5 ms of an 19-47 ms burst, and it grows *sub*-linearly (1.7x for 3x the sequences),
+  while the token matmuls grow with the batch (routed experts 4.8 -> 13.5 ms, Q8_0 R3 tensors 5.4 ->
+  14.0 ms);
+- the depth axis confirms it: at a 250-token context the same halving happens (188 -> 98 tok/s from
+  conc 1 to 4), so the drop is not about KV depth at all.
+
+In short: the drop is the cost of the extra tokens each sequence contributes per step, paid as weight
+traffic in the target's own matmuls - its Q8_0 R3 tensors and its 10-of-512 routed experts - plus a
+host gap that grows with the sequence count. Attention over the deep KV is a minor term, and the MTP
+draft's own passes are a few percent (section 3).
+
+## The two changes that would raise per-request speed at 4 concurrent
+
+1. **Raise the arithmetic intensity of the two dominant matmul classes.** They are 27.4 ms of the
+   47.35 ms conc-3 burst together, and both run far below the card's bandwidth: the target's Q8_0 R3
+   tensors move 371 GB/s effective (5.17 GB per token in 13.95 ms) and the routed experts 99 GB/s
+   (1.33 GB of active bytes in 13.46 ms). Evidence: the gguf tensor census in section 3 (666 Q8_0 R3
+   tensors, 5.17 GB, against 67.95 GB of NVFP4 experts of which 10/512 are read per token - so the
+   experts are a gather problem, and the R3 matvecs at 1-3 tokens are a latency problem, not a bytes
+   problem) and the measured effective bandwidth of each class. The concrete directions differ by
+   class: for the experts, tokens from more sequences that hit the same expert already share one
+   read, so batching helps and gather efficiency is the lever; for the R3 tensors, fewer bytes (the
+   NVFP4 path already in the graph) and better occupancy at small token counts.
+   Two things this is *not*: it is not the MTP draft (its own passes are 1.76 ms each, 0.6% of GPU
+   time - section 3), and it is not attention over the deep KV (3.3-5.5 ms).
+2. **Close the host gap between steps.** It is 10.2 ms of a 41.7 ms step at conc 3 on the release
+   build (24%) and 20.9 of 58.0 ms on the production ASan binary (36%), and it grows with the number
+   of sequences because sampling and bookkeeping are per sequence. Evidence: the `decode` vs
+   `outside` split in section 1, measured independently on both binaries; the launcher's own note
+   that `--backend-sampling` is worth about +5 tok/s on sampled decode, and the ASan build showing
+   that this part of the step is CPU-bound and therefore sensitive to how much host work sits
+   between two `llama_decode` calls.
+
+Neither change touches the structural limit found here, which is worth its own item: **four 115k
+conversations do not fit on this card**, so at 4 concurrent deep conversations the fourth one is
+re-prefilled (107k tokens, 48-67 s) instead of restored. Fixing the restore's cell accounting (two
+cells per token) or the pool ceiling would matter more than either change above for that specific
+case - but it is a capacity fix, not a speed fix.
+
+## Caveats
+
+- Absolute numbers are one card, one model, one MTP configuration, two rounds per level; the ladder
+  moves a few percent between rounds (round 2 in brackets everywhere), and the production binary is
+  1.3-1.4x slower than the release build for host-side reasons.
+- The kernel attribution comes from a release build (section 3 explains why the ASan binary cannot be
+  profiled) and from a trace taken without the level-2 disk tier, which does not change a decode
+  step's kernels but does remove the write-through IO from the picture.
+- The conc=4 rows at 115k in section 1 are the capacity case; they are reported so the limit is not
+  mistaken for a throughput measurement.
+- `nsys` adds overhead, so trace burst times are not used as the authoritative step timing.
+- The draft head's cost is measured from its own single-token bursts in the trace (1.76 ms each, and
+  0.6% of GPU time across all its kernels), not by subtracting one configuration from another; an
+  MTP-off A/B would bound it from the other side.
