@@ -1711,3 +1711,101 @@ def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
         (f"the live conversation did not survive the disk budget ({back['cache_n']} of {back['prompt_n']} tokens "
          f"reused after a restart) while {len(punches)} punch(es) and {len(evictions)} eviction(s) ran: dead groups "
          f"have to be given back before a conversation is. {[lines[i].strip()[19:120] for i in (punches + evictions)[:4]]}")
+
+
+def test_a_reaped_conversation_writes_its_rows_again_from_the_seat(tmp_path):
+    """The disk tier dropped a conversation that aged out while it was still live in a slot, and the punch that
+    followed took the rows its write-through cursor still named. Nothing noticed: the seat went on writing records
+    that pointed at bytes which were gone, and a record naming gone windows is one the cache can never read back -
+    the cursor insists those windows are already on disk, so they are never extracted again. Continuing that
+    conversation has to find that the ids the seat holds name nothing, start the list over and write the rows out of
+    the seat's own KV, so that a later process can restore the whole of it again.
+
+    A dense model, because the assertion is about the restore: a hybrid record carries checkpoint states as well,
+    and a record whose checkpoint sits below the depth its row windows reach is a separate refusal, reported on
+    its own.
+    """
+    model = dense_model_file()
+    if model is None:
+        pytest.skip(f"{DENSE_REPO_DIR} is not in the test cache; run the suite once without LLAMA_TESTS_SKIP_LOAD_ALL")
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, group_tokens=DENSE_WINDOW, reap_seconds=3, cache_disk=0,
+                         model=model, alias=DENSE_ALIAS)
+    server.n_slots = 2      # the request that runs the scheduler's pass cannot be the conversation being reaped
+    server.start()
+    try:
+        complete_on_slot(server, 0, DENSE_PROMPT)
+        settle_bytes(cache_dir, "pkp-")
+        assert pack_bytes(cache_dir, allocated=True) > 0, \
+            "the conversation never reached the disk, so there is nothing here to lose"
+
+        time.sleep(3.5)
+        # any request runs the pass that reaps. this one shares nothing with the first: a conversation that overlaps
+        # another's tokens adopts its entry instead of leaving it to age out
+        complete_on_slot(server, 1, BOAT_SENTENCE * 2)
+        text = wait_for_log(log, "reaping spilled entry", timeout_s=20)
+        assert "reaping spilled entry" in text, \
+            f"nothing aged out, so the seat still names rows that are on disk. {log_lines(text, 'L2:')[-6:]}"
+
+        # the rows themselves go with the record: the punch is the reason the ids become worthless
+        text = wait_for_log(log, "of row groups no record names", timeout_s=20)
+        assert "of row groups no record names" in text, \
+            ("the reaped record's groups were not given back, so the ids the seat still holds name real rows and "
+             f"there is nothing to fix. {log_lines(text, 'L2:')[-6:]}")
+
+        # the conversation is this slot's still, still growing, and its cursor still names the punched rows. Short:
+        # the dense preset's training context is 256 tokens and this prompt is already most of it
+        again = complete_on_slot(server, 0, DENSE_PROMPT + "The bells rang. ", n_predict=2)
+
+        server.stop()
+
+        server = make_server(cache_dir, str(tmp_path / "restart.log"), group_tokens=DENSE_WINDOW, cache_disk=0,
+                             model=model, alias=DENSE_ALIAS)
+        server.n_slots = 2      # the same seat geometry as the process that wrote the rows: a span taken out of a
+                                # 256-token slot is not installed into a 512-token one
+        server.start()
+        back = complete(server, DENSE_PROMPT + "The bells rang. ", n_predict=2)
+    finally:
+        server.stop()
+
+    assert back["timings"]["cache_n"] >= 2 * DENSE_WINDOW, \
+        (f"the continued conversation came back with {back['timings']['cache_n']} of {back['timings']['prompt_n']} "
+         f"tokens after a restart: the rows its cursor named were punched with the record that aged out, and "
+         f"nothing wrote them again. {log_lines(read_log(log), 'L2:')[-6:]}")
+    assert back["content"] == again["content"], \
+        f"the conversation answered differently after the restart ({again['content']!r} vs {back['content']!r})"
+
+
+def test_a_slow_device_does_not_make_a_seat_rewrite_its_conversation(tmp_path):
+    """A snapshot is submitted while the seat's previous batch is still with the writer, and the rows of that batch
+    are not in the index yet. A check of what the store holds against the list a seat is writing has to count those
+    ids as held, or a merely slow device reads as a lost conversation on nearly every boundary and the seat rewrites
+    the whole thing from its own KV each time. The store holds a job's ids from the moment it is queued."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    # a group's write takes far longer than the seat takes to reach its next boundary, so a snapshot always finds
+    # the one before it still running: this model prefills at thousands of tokens a second
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=256,
+                         extra_env={"LLAMA_SERVER_L2_GROUP_DELAY_MS": "300"})
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)
+        complete(server, PROMPT_A + TAIL_B)       # the first conversation, continued
+        text = log_until_groups_written(log, cache_dir)
+    finally:
+        server.stop()
+
+    assert GROUPS_NEW_COUNTS.search(text), \
+        f"no batch landed at all, so the seat never had a store to consult ({log_lines(text, 'L2:')[-4:]})"
+
+    reset = log_lines(text, "no longer holds")
+    assert not reset, \
+        (f"a healthy conversation rewrote itself {len(reset)} time(s) while the device was only slow: the ids of a "
+         f"batch that has not finished yet are not gone from anything. {reset[:2]}")
