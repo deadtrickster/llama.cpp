@@ -102,11 +102,15 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
         auto pick = queue_tasks_deferred.end();
 
         // try to find a task that uses the specified slot: it waits for THIS seat and nothing else can
-        // serve it, so it keeps its claim
-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id_slot == id_slot) {
-                pick = it;
-                break;
+        // serve it, so it keeps its claim. -1 means "no particular seat" (the fetch poll): it must not match
+        // every unpinned task, which is what it did and what made the poll pop the list head, unpriced and
+        // unready, instead of the task whose bytes had arrived
+        if (id_slot >= 0) {
+            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                if (it->id_slot == id_slot) {
+                    pick = it;
+                    break;
+                }
             }
         }
 

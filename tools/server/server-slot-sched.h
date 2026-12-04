@@ -302,14 +302,14 @@ struct server_prompt_cache {
     // device-to-device-rate copy rather than a bounce through pageable memory; on a CPU-only build there is
     // no such type and it is plain aligned memory.
     struct l2_fetch_job;
-    std::thread                                 mover_thread;
+    std::vector<std::thread>                    mover_threads;   // a small pool: two restores read at once
     std::mutex                                  mover_mtx;
     std::condition_variable                     mover_cv;
     std::deque<std::shared_ptr<l2_fetch_job>>   mover_queue;
     std::vector<std::shared_ptr<l2_fetch_job>>  mover_live;     // submitted, not yet claimed by the loop
     size_t                                      mover_done   = 0; // completed jobs the loop has not polled
     size_t                                      queue_bytes  = 0; // what the queued, unstarted jobs reserved
-    bool                                        mover_stop   = false;
+    std::atomic<bool>                           mover_stop{false};
     // [mover] what the staging is holding: every live job's bytes, the cap it may reach, and how long a
     // finished read nobody installed is kept before it is dropped. The staging is host RAM a restore holds
     // while it waits, so it is counted - against a share of the RAM tier, and bounded
