@@ -817,6 +817,12 @@ def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
         f"the deferred punch was taken by a request thread ({punched[0].split(' ')[4] if len(punched[0].split(' ')) > 4 else punched[0]}), " \
         f"not run by the writer between its jobs: {punched[0]}"
 
+    # there is no budget here, so there is nothing for a pending punch to cover: the trim says its one line and
+    # returns, where it used to weigh a figure it has no business with on every pass
+    assert not log_lines(text, "a punch is pending with"), \
+        (f"the trim weighed a pending punch against a budget that is not set: "
+         f"{log_lines(text, 'punch is pending')[-3:]}")
+
 
 # the budget's decision about a punch it had to defer: the dead rows, the disk and the limit, in MiB
 PENDING = re.compile(r"pending with ([0-9.]+) MiB of dead rows.*?\(([0-9.]+) / ([0-9.]+) MiB\)")
