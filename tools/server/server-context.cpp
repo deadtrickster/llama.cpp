@@ -2381,6 +2381,11 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
+            // the pool: the directories this replica writes, --slot-save-path first
+            prompt_cache->disk_dirs = params_base.cache_dirs;
+            if (std::find(prompt_cache->disk_dirs.begin(), prompt_cache->disk_dirs.end(), params_base.slot_save_path) == prompt_cache->disk_dirs.end()) {
+                prompt_cache->disk_dirs.insert(prompt_cache->disk_dirs.begin(), params_base.slot_save_path);
+            }
             prompt_cache->model_key      = build_prompt_cache_model_key();
             prompt_cache->has_mtmd       = mctx != nullptr;
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
