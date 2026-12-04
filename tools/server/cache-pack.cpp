@@ -274,6 +274,23 @@ bool cache_pack_store::open(std::string & err) {
     return true;
 }
 
+// whether a range of an already-open file holds no allocated blocks: SEEK_DATA/SEEK_HOLE, with a fallback for the
+// platforms that do not have them (where the answer is "not a hole", which punches again, harmlessly). An open
+// file is the argument because the caller that sweeps a whole journal reads one file many times
+static bool l2_range_is_hole_fd(int fd, uint64_t offset, uint64_t len) {
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+    const off_t data = ::lseek(fd, (off_t) offset, SEEK_DATA);
+
+    return data < 0 || (uint64_t) data >= offset + len;
+#else
+    (void) fd;
+    (void) offset;
+    (void) len;
+
+    return false;
+#endif
+}
+
 bool cache_pack_store::replay(pack & p) {
     std::ifstream f(p.journal, std::ios::binary);
 
@@ -1140,31 +1157,72 @@ bool cache_pack_store::unref(const cache_group_id & id) {
     return true;
 }
 
+void cache_pack_store::pin(const std::vector<cache_group_id> & ids) {
+    if (ids.empty()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    for (const auto & id : ids) {
+        pinned_[own(id)]++;
+    }
+}
+
+void cache_pack_store::unpin(const std::vector<cache_group_id> & ids) {
+    if (ids.empty()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    for (const auto & id : ids) {
+        const auto it = pinned_.find(own(id));
+
+        if (it == pinned_.end()) {
+            continue;
+        }
+
+        if (--it->second <= 0) {
+            pinned_.erase(it);
+        }
+    }
+}
+
+size_t cache_pack_store::n_missing(const std::vector<cache_group_id> & ids) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    size_t missing = 0;
+
+    for (const auto & id : ids) {
+        const auto key = own(id);
+
+        if (index_.count(key) || pinned_.count(key)) {
+            continue; // held, or on its way in under a pin
+        }
+
+        missing++;
+    }
+
+    return missing;
+}
+
 namespace {
 
-// whether a range of a file holds no allocated blocks: SEEK_DATA/SEEK_HOLE, with a fallback for the platforms
-// that do not have them (where the answer is "not a hole", which punches again, harmlessly)
+// whether a range of a file holds no allocated blocks - the same question reclaim() asks before punching, for a
+// range nobody has open
 static bool l2_range_is_hole(const std::string & path, uint64_t offset, uint64_t len) {
-#if defined(SEEK_DATA) && defined(SEEK_HOLE)
     const int fd = ::open(path.c_str(), O_RDONLY);
 
     if (fd < 0) {
         return false;
     }
 
-    const off_t data = ::lseek(fd, (off_t) offset, SEEK_DATA);
-    const bool  hole = data < 0 || (uint64_t) data >= offset + len;
+    const bool hole = l2_range_is_hole_fd(fd, offset, len);
 
     ::close(fd);
 
     return hole;
-#else
-    (void) path;
-    (void) offset;
-    (void) len;
-
-    return false;
-#endif
 }
 
 // punch one range out of one file, keeping the file's apparent size so the neighbours' offsets stay valid.
@@ -1308,6 +1366,12 @@ size_t cache_pack_store::reclaim(std::string & err) {
             continue;
         }
 
+        if (pinned_.count(id)) {
+            // a write-through pass is on its way to naming this group. its references land when the record does,
+            // and a punch that ran in between would leave that record naming bytes that are gone
+            continue;
+        }
+
         by_pack[e.pack].push_back(id);
     }
 
@@ -1377,7 +1441,9 @@ size_t cache_pack_store::bytes_reclaimable() const {
     size_t res = 0;
 
     for (const auto & [id, e] : index_) {
-        if (e.refs == 0 && e.lived) {
+        // a pinned group is not coming back this pass: the write that is on its way to naming it will hold it, so
+        // counting its bytes as reclaimable would let the budget skip an eviction it actually needs
+        if (e.refs == 0 && e.lived && !pinned_.count(id)) {
             res += e.size;
         }
     }
