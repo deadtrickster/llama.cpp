@@ -298,8 +298,9 @@ struct server_prompt_cache::l2_fetch_job {
     double         t_read_ms = 0.0;
 
     // where the bytes land. One buffer per section, as the live path has them in the entry, so
-    // install_groups() and the whole-state reader take the same shapes either way
-    common_state_buf main, drft, tail, drft_tail;
+    // install_groups() and the whole-state reader take the same shapes either way; owned, and taken from the
+    // device's host buffer type (pinned where there is one)
+    l2_stage_buf main, drft, tail, drft_tail;
     std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
     size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
@@ -312,6 +313,58 @@ struct server_prompt_cache::l2_fetch_job {
     bool              fence_done = false;   // under mover_mtx, with fence and release_after_fence
     bool              release_after_fence = false;   // under mover_mtx
 };
+
+void server_prompt_cache::l2_stage_buf::release() {
+    if (buf != nullptr) {
+        ggml_backend_buffer_free(buf);
+        buf = nullptr;
+    }
+    ptr = nullptr;
+    len = 0;
+}
+
+void server_prompt_cache::l2_stage_buf::resize(size_t n) {
+    if (borrowed != nullptr) {
+        borrowed->resize(n);
+        return;
+    }
+    if (n <= len) {
+        len = n;
+        return;
+    }
+    release();
+    len = n;
+    if (n == 0) {
+        return;
+    }
+    if (buft != nullptr) {
+        // pinned host memory, from the device's own host buffer type: the async copies read from here
+        buf = ggml_backend_buft_alloc_buffer(buft, n);
+        if (buf != nullptr) {
+            ptr = (uint8_t *) ggml_backend_buffer_get_base(buf);
+            return;
+        }
+    }
+    // no host buffer type: plain host memory, and the copies into the device will be the synchronous path
+    static char * dummy = nullptr;
+    GGML_UNUSED(dummy);
+    ptr = (uint8_t *) malloc(n);
+    buft = nullptr;
+}
+
+uint8_t * server_prompt_cache::l2_stage_buf::data() {
+    if (borrowed != nullptr) {
+        return borrowed->data();
+    }
+    return ptr;
+}
+
+size_t server_prompt_cache::l2_stage_buf::size() const {
+    if (borrowed != nullptr) {
+        return borrowed->size();
+    }
+    return len;
+}
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
 // checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
@@ -2438,6 +2491,10 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
     job->meta  = l2_record_meta::of(st);
     job->key   = fetch_key(st);
     job->bytes = need;
+    job->main.set_buft(stage_buft);
+    job->drft.set_buft(stage_buft);
+    job->tail.set_buft(stage_buft);
+    job->drft_tail.set_buft(stage_buft);
 
     {
         std::unique_lock<std::mutex> lk(mover_mtx);
@@ -3097,11 +3154,17 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
 }
 
 server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_cache_state & state) {
+    l2_stage_buf main, drft, tail, drft_tail;   // borrowed: the entry's own buffers
+    main.borrow(&state.data.main);
+    drft.borrow(&state.data.drft);
+    tail.borrow(&state.data.tail);
+    drft_tail.borrow(&state.drft_tail);
+
     l2_sink sink;
-    sink.main      = &state.data.main;
-    sink.drft      = &state.data.drft;
-    sink.tail      = &state.data.tail;
-    sink.drft_tail = &state.drft_tail;
+    sink.main      = &main;
+    sink.drft      = &drft;
+    sink.tail      = &tail;
+    sink.drft_tail = &drft_tail;
     sink.ckpts     = &state.prompt.checkpoints;
     sink.entry_prompt = true;
     return unspill_into(state, sink);
@@ -4738,9 +4801,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
         } else {
             // [mover] the bytes are in the fetch job's staging when there is one, the entry's buffers otherwise
-            const common_state_buf & data = staged != nullptr ? staged->main : it_best->data.main;
+            const uint8_t * data_ptr = staged != nullptr ? staged->main.data() : (const uint8_t *) it_best->data.main.data();
+            const size_t    data_len = staged != nullptr ? staged->main.size() : it_best->data.main.size();
 
-            const size_t size = data.size();
+            const size_t size = data_len;
             const int64_t t_inst = ggml_time_us();
 
             // [async] a staged install enqueues its copies on the context's streams and returns: the bytes leave the
@@ -4748,8 +4812,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // the streams the decode uses, so this sequence's first batch is ordered behind them
             llama_state_async * fence = nullptr;
             const size_t n = staged != nullptr && stage_async
-                ? llama_state_seq_set_data_ext_async(ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0, &fence)
-                : llama_state_seq_set_data_ext      (ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0);
+                ? llama_state_seq_set_data_ext_async(ctx_tgt, data_ptr, size, id_slot, 0, &fence)
+                : llama_state_seq_set_data_ext      (ctx_tgt, data_ptr, size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
                 if (fence != nullptr) {
@@ -4799,7 +4863,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // [mover] the draft's bytes came in the same staged read as the target's: a staged record whose draft
             // was read from `it_best->data.drft` would find it empty and then clear the seat's draft KV below,
             // losing MTP for every staged restore
-            const auto & data = staged ? staged->drft : it_best->data.drft;
+            const uint8_t * drft_ptr = staged != nullptr ? staged->drft.data() : (const uint8_t *) it_best->data.drft.data();
+            const size_t    drft_len = staged != nullptr ? staged->drft.size() : it_best->data.drft.size();
+            const bool      drft_empty = drft_len == 0;
 
             // an entry written by a server that ran a draft context carries the draft's KV; a server without
             // one (a different --spec-type, or none) restores the target and drops the draft state - the
@@ -4807,9 +4873,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // disk tier outlives the configuration that wrote it, so this happens
             // [mover] the bytes are a reference (the entry's buffer or a job's), so the decision is a flag: a draft
             // that cannot be installed is dropped, never handed to a null draft context
-            const bool have_draft = !data.empty() && ctx_dft != nullptr;
-            if (!data.empty() && ctx_dft == nullptr) {
-                SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", data.size());
+            const bool have_draft = !drft_empty && ctx_dft != nullptr;
+            if (!drft_empty && ctx_dft == nullptr) {
+                SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", drft_len);
             }
 
             // the entry brings no draft state (the ladder's rung 3 dropped it) while the seat's draft KV may
@@ -4825,8 +4891,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
 
             if (have_draft) {
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+                const size_t size = drft_len;
+                const size_t n = llama_state_seq_set_data_ext(ctx_dft, drft_ptr, size, id_slot, 0);
                 if (n != size) {
                     // the draft half of the record does not fit this draft context. The target is already in, and
                     // it is the conversation: drop the draft's KV and let speculation re-warm. The grouped path

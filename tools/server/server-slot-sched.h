@@ -315,6 +315,8 @@ struct server_prompt_cache {
     // while it waits, so it is counted - against a share of the RAM tier, and bounded
     std::atomic<size_t>                         stage_bytes{0};
     size_t                                      stage_bytes_cap = 0;
+    // [mover] the host buffer type the staging is taken from: pinned on CUDA, null on a host-only build
+    ggml_backend_buffer_type_t                  stage_buft      = nullptr;
     // [async] install a staged record by enqueueing its copies on the context's streams (default: on). Off = the
     // synchronous install, which is how every build behaved before the async entry point existed
     bool                                        stage_async     = true;
@@ -513,14 +515,42 @@ struct server_prompt_cache {
     // copy of the conversation a crash leaves
     void release_superseded(const server_prompt_cache_state & state);
 
+    // [mover] a staging buffer. Borrowed from the entry (the live read writes straight into it), or owned: host
+    // memory taken from the device's HOST BUFFER TYPE, which on CUDA is pinned - a cudaMemcpyAsync out of pageable
+    // memory stages through a pinned bounce synchronously, which would put the copy back on the loop - and plain
+    // host memory where there is no such type
+    class l2_stage_buf {
+    public:
+        l2_stage_buf() = default;
+        ~l2_stage_buf() { release(); }
+        l2_stage_buf(const l2_stage_buf &) = delete;
+        l2_stage_buf & operator=(const l2_stage_buf &) = delete;
+
+        void borrow(common_state_buf * b) { borrowed = b; }
+        void set_buft(ggml_backend_buffer_type_t t) { buft = t; }
+        void release();
+
+        void   resize(size_t n);
+        uint8_t * data();
+        size_t  size() const;
+        bool    empty() const { return size() == 0; }
+
+    private:
+        common_state_buf *         borrowed = nullptr;
+        ggml_backend_buffer_type_t buft     = nullptr;
+        ggml_backend_buffer_t      buf      = nullptr;
+        uint8_t *                  ptr      = nullptr;
+        size_t                     len      = 0;
+    };
+
     // [mover] where a record's bytes land: the entry's own buffers (a read on the server thread) or a
     // fetch job's staging (the same read on the mover thread, then installed from there). One body reads
     // a record either way, so a staged restore and a live one cannot drift apart
     struct l2_sink {
-        common_state_buf * main      = nullptr;
-        common_state_buf * drft      = nullptr;
-        common_state_buf * tail      = nullptr;
-        common_state_buf * drft_tail = nullptr;
+        l2_stage_buf * main      = nullptr;
+        l2_stage_buf * drft      = nullptr;
+        l2_stage_buf * tail      = nullptr;
+        l2_stage_buf * drft_tail = nullptr;
         // where the checkpoint states go, ascending by depth. The live path points this at the entry's own
         // prompt and skips a state it already has; a staged read fills a list of its own, which
         // install_groups() merges into the entry at install
