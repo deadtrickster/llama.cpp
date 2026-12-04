@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <unordered_set>
@@ -736,7 +737,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
 
     // pass 1: the LRU resident entry that is already inactive
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
+        if (it->loading || !it->resident || it->writing || (active_seconds > 0 && now - it->t_last_used <= threshold)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1130,7 +1131,7 @@ static std::list<server_prompt_cache_state>::iterator lru_find(
         std::list<server_prompt_cache_state> & states, Pred pred) {
     auto best = states.end();
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!pred(*it)) {
+        if (it->loading || !pred(*it)) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -1142,10 +1143,15 @@ static std::list<server_prompt_cache_state>::iterator lru_find(
 
 size_t server_prompt_cache::disk_size() const {
     size_t res = 0;
+
+    // one file, one charge: the write-through entry of a conversation and the one a shutdown spill makes for the
+    // same tokens name the same path, and charging it twice evicted a conversation for bytes on the disk once
+    std::set<std::string> counted;
+
     for (const auto & state : states) {
         // a peer's file sits on the peer's disk: it is not this replica's budget, and evicting it would only drop
         // a view of a file we do not own
-        if (state.spilled() && !state.from_peer) {
+        if (state.spilled() && !state.from_peer && counted.insert(state.spill_path).second) {
             res += state.spill_bytes;
         }
     }
@@ -1268,12 +1274,12 @@ size_t server_prompt_cache::reclaim_packs() {
 // long as the two loops take. Nothing in the store tells that instant apart from a group nobody wants: a punch that
 // runs in it (the writer thread runs one between jobs, and does not wait for this thread) hands back rows the record
 // being installed names, and the conversation is unbootable from the disk from then on
-void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
+size_t server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
         std::vector<cache_group_id> draft_groups) {
+    size_t missing = 0;
+
     if (packs) {
         // claim, then release: a list that names an id twice is one group's place in both, and ref() is counted
-        size_t missing = 0;
-
         for (const auto & g : groups) {
             missing += packs->ref(g) ? 0 : 1;
         }
@@ -1299,6 +1305,8 @@ void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, st
 
     state.groups       = std::move(groups);
     state.draft_groups = std::move(draft_groups);
+
+    return missing;
 }
 
 // the same hand-over for the checkpoint states a record names, in the checkpoint store
@@ -1323,6 +1331,12 @@ void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & stat
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
+    if (it->loading) {
+        // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
+        // caller holds - the restore that picked a write-through entry whose own write had not landed yet
+        return std::next(it);
+    }
+
     if (it->from_peer) {
         // a peer's record is the peer's: this entry is a view of it, and dropping the view unlinks nothing and
         // touches no store of ours. Everything below is an owner's work
@@ -1332,7 +1346,23 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     if (it->spilled()) {
         SRV_INF(" - L2: dropping the file of %d tokens with the entry: %s\n",
                 (int) it->prompt.tokens.size(), it->spill_path.c_str());
-        unlink_own(it->spill_path, "dropped with its entry");
+
+        // another entry naming this path keeps it alive: the write-through entry of a conversation and the one a
+        // shutdown spill makes for the same tokens share it
+        bool shared = false;
+        for (const auto & other : states) {
+            if (&other != &*it && other.spill_path == it->spill_path) {
+                shared = true;
+                break;
+            }
+        }
+
+        if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
+            // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
+            // accounts for and nothing will ever read: say so, or the directory grows silently
+            SRV_WRN(" - L2: the file of %d tokens could not be removed (%s): it stays until the next start indexes it\n",
+                    (int) it->prompt.tokens.size(), it->spill_path.c_str());
+        }
     }
 
     // the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
@@ -2791,7 +2821,11 @@ void server_prompt_cache::l2_worker() {
         }
 
         if (job->status == 0 && !job->groups_only) {
-            std::ofstream f(job->path, std::ios::binary);
+            // beside its name and renamed onto it: a reader opens this path from the index, and a write in place is
+            // a name that exists before it is complete - and a write that fails unlinks the path, which another
+            // entry of the same tokens may be reading
+            const std::string tmp = job->path + ".tmp";
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             if (!f) {
                 job->status = -1;
                 job->err = "cannot open for writing";
@@ -2840,14 +2874,23 @@ void server_prompt_cache::l2_worker() {
                     job->status = -1;
                     job->err = "write failed";
                     f.close();
-                    unlink_own(job->path, "a write that did not finish");
+                    unlink_own(tmp, "a write that did not finish");
                 } else {
                     f.close();
 
-                    // the bytes are on NVMe now and will not be read again unless this entry is restored, so
-                    // do not let them sit in the page cache
-                    l2_drop_page_cache(job->path, /*flush_first*/ true);
-                    job->status = 1;
+                    std::error_code rn;
+                    std::filesystem::rename(tmp, job->path, rn);
+
+                    if (rn) {
+                        job->status = -1;
+                        job->err    = "the finished record could not be given its name: " + rn.message();
+                        unlink_own(tmp, "a write that could not be renamed");
+                    } else {
+                        // the bytes are on NVMe now and will not be read again unless this entry is restored, so
+                        // do not let them sit in the page cache
+                        l2_drop_page_cache(job->path, /*flush_first*/ true);
+                        job->status = 1;
+                    }
                 }
             }
         }
@@ -2872,6 +2915,12 @@ void server_prompt_cache::l2_worker() {
             l2_in_flight--;
         }
         l2_cv.notify_all();
+
+        // poll_writes runs on an update, and an idle loop never makes one: a write that lands with every seat
+        // idle would sit unapplied, its buffers mapped, until the next request
+        if (write_wake) {
+            write_wake();
+        }
     }
 }
 
@@ -2992,7 +3041,11 @@ void server_prompt_cache::poll_writes() {
         if (!job->groups.empty() || !job->draft_groups.empty()) {
             // the entry now names these groups, and the store counts them as held: a group is alive for as long
             // as a record names it, and this is where a record starts naming one
-            set_entry_groups(state, job->groups, job->draft_groups);
+            const size_t missing = set_entry_groups(state, job->groups, job->draft_groups);
+
+            // a row the store does not hold is a row this record cannot install. It stays on the disk - the rows
+            // it does name are real - but it is no longer a match, and it releases nothing
+            state.broken = missing > 0;
 
             SRV_INF(" - L2:   + %zu of %zu row groups new, %.3f MiB written (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
@@ -3022,8 +3075,14 @@ void server_prompt_cache::poll_writes() {
         }
         state.write_release = false;
 
-        // the longer snapshot of this conversation has landed: the older file it supersedes goes now, never before
-        release_superseded(state);
+        // the longer snapshot of this conversation has landed: the older file it supersedes goes now, never before.
+        // A record that cannot install supersedes nothing - the shorter ones are the only copies that still read
+        if (!state.broken) {
+            release_superseded(state);
+        } else {
+            SRV_WRN(" - L2: the record of %d tokens names rows the store does not hold; it is left on the disk and "
+                    "the records under it are kept\n", job->n_tokens);
+        }
     }
 
     for (const auto & path : orphans) {
@@ -3150,6 +3209,20 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_c
 
 server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
     bool corrupt = false;
+
+    // this reference lives across poll_writes(), which applies writes and lets a newer record release what it
+    // supersedes. Marked for as long as the caller holds it: erase() and the LRU pickers leave it alone, or a
+    // restore would go on installing from a freed entry
+    state.loading = true;
+
+    struct not_loading {
+        server_prompt_cache_state * s;
+
+        ~not_loading() {
+            s->loading = false;
+        }
+    } guard{&state};
+
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
     if (state.resident && state.size() > 0) {
@@ -3240,6 +3313,14 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     std::ifstream f(meta.spill_path, std::ios::binary);
     if (!f) {
         SRV_WRN(" - L2: cannot reopen %s\n", meta.spill_path.c_str());
+
+        // a file that is not there cannot read back on any later attempt: the entry is dead, and classing it
+        // transient keeps it winning the match - an eviction and a full prefill per request until the reaper takes it
+        std::error_code ec;
+        if (corrupt != nullptr && !std::filesystem::exists(meta.spill_path, ec)) {
+            SRV_WRN(" - L2: %s is gone: the entry is dead, not slow\n", meta.spill_path.c_str());
+            *corrupt = true;
+        }
         return false;
     }
 
@@ -3864,7 +3945,7 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        if (state.resident && !state.writing) {
+        if (state.resident && !state.writing && !state.broken) {
             res = std::max(res, state.prompt.tokens.size());
         }
     }
@@ -4373,7 +4454,9 @@ void server_prompt_cache::index_disk() {
                 state.groups       = c.idx->groups;
                 state.draft_groups = c.idx->draft_groups;
             } else {
-                set_entry_groups(state, c.idx->groups, c.idx->draft_groups);
+                // a record whose groups the store does not hold cannot install: it is indexed so a budget or a
+                // punch can still reason about it, and marked so no request takes it as a match
+                state.broken = set_entry_groups(state, c.idx->groups, c.idx->draft_groups) > 0;
             }
         }
 
@@ -4666,6 +4749,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+            continue;
+        }
+
+        // a record that names rows the store does not hold cannot install: it is not a match, and taking it would
+        // evict a resident for a restore that fails
+        if (it->broken) {
             continue;
         }
 

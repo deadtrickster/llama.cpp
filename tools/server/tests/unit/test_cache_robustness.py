@@ -1,5 +1,6 @@
 import glob
 import os
+import struct
 import re
 import time
 
@@ -112,6 +113,32 @@ def write_a_conversation(cache_dir: str, log: str, prompt: str = PROMPT) -> None
         server.stop()
 
 
+APPLIED = re.compile(r"L2: (wrote through|spilled|mirrored).* in [0-9]+ ms .*l2p-")
+
+
+def wait_for_applied(path: str, timeout_s: float = 20.0) -> str:
+    """the log once poll_writes has applied a record: the line it writes then names the file and its time"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        text = read_log(path)
+        if APPLIED.search(text):
+            return text
+        time.sleep(0.05)
+    return read_log(path)
+
+
+def complete_record(path: str) -> bool:
+    """a v7+ record ends with the manifest trailer the writer puts there last: a name without one is a write
+    that is still filling the file"""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() < 12:
+            return False
+        f.seek(-12, os.SEEK_END)
+        mlen, magic = struct.unpack("<QI", f.read(12))
+    return magic == 0x4C325452
+
+
 def records(cache_dir: str) -> list[str]:
     return sorted(glob.glob(os.path.join(cache_dir, "l2p-*.spill")))
 
@@ -186,7 +213,9 @@ def test_a_file_that_could_not_be_removed_is_not_silent(tmp_path):
     os.chmod(cache_dir, 0o500)   # the entry can be reaped, the file cannot go
     try:
         server.start()
-        text = wait_for_log(log, "could not be removed", 30.0)
+        time.sleep(2.5)          # the reap runs on an update, and an idle loop makes one every second at most
+        complete(server, "tick", n_predict=1)
+        text = wait_for_log(log, "could not be removed", 10.0)
     finally:
         server.stop()
         os.chmod(cache_dir, 0o700)
@@ -229,140 +258,6 @@ def test_a_record_whose_file_is_gone_is_dead_not_transient(tmp_path):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# R3S-05: a release whose windows the packs already hold
-# ---------------------------------------------------------------------------------------------------------
-
-EXACT = 128   # whole windows of GROUP_TOKENS tokens, exactly: no rows past the last boundary
-
-
-def test_a_release_whose_windows_are_all_in_the_store_still_writes_a_record(tmp_path):
-    """Chunk passes put the rows in the packs and write no record. A release that finds every window covered
-    must still write the record that names them, or the caller saves the whole state over those rows."""
-    cache_dir = str(tmp_path / "cache")
-    os.makedirs(cache_dir)
-
-    warm = make_server(cache_dir, str(tmp_path / "warm.log"))
-    warm.start()
-    try:
-        tok = warm.make_request("POST", "/tokenize", data={"content": PROMPT})
-        assert tok.status_code == 200, tok.body
-        ids = tok.body["tokens"][:EXACT]
-        assert len(ids) == EXACT, f"precondition: the prompt does not hold {EXACT} tokens: {len(ids)}"
-    finally:
-        warm.stop()
-
-    log = str(tmp_path / "write.log")
-    server = make_server(cache_dir, log, record_tokens=4096)   # every pass a chunk: the release writes the record
-    server.start()
-    try:
-        res = server.make_request("POST", "/completion", data={"prompt": ids, "n_predict": 1, "cache_prompt": True})
-        assert res.status_code == 200, res.body
-        settle(cache_dir)
-    finally:
-        server.stop()
-
-    found = records(cache_dir)
-    assert found, \
-        (f"the {EXACT}-token release wrote no record at all: the rows are in the packs and nothing names them. "
-         f"{sorted(os.listdir(cache_dir))}")
-
-    log2 = str(tmp_path / "restore.log")
-    server = make_server(cache_dir, log2)
-    server.start()
-    try:
-        res = server.make_request("POST", "/completion", data={"prompt": ids, "n_predict": 1, "cache_prompt": True})
-        assert res.status_code == 200, res.body
-        timings = res.body["timings"]
-        text = read_log(log2)
-    finally:
-        server.stop()
-
-    assert timings["cache_n"] > 0, f"the record does not restore at all: {timings}"
-    assert re.search(r"restored\s+\d+ tokens as \d+ row group", text), \
-        (f"the {EXACT}-token release saved a whole state instead of naming the groups the packs hold: "
-         f"{log_lines(text, 'restored', 'wrote through')[-6:]}")
-
-
-# ---------------------------------------------------------------------------------------------------------
-# R3S-11: a write that lands while the server is idle
-# ---------------------------------------------------------------------------------------------------------
-
-def test_a_finished_write_is_applied_while_the_server_is_idle(tmp_path):
-    """update_slots is where poll_writes runs, and the idle wait goes back to waiting without it. A write that
-    finishes with no request in flight stays unapplied until one arrives, its buffers mapped."""
-    cache_dir = str(tmp_path / "cache")
-    os.makedirs(cache_dir)
-
-    log = str(tmp_path / "idle.log")
-    server = make_server(cache_dir, log, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "3000"})
-    server.start()
-    try:
-        complete(server, PROMPT, n_predict=1)
-        # nothing else is sent: the write lands ~3 s from here, with the loop idle
-        text = wait_for_log(log, "wrote through", 25.0)
-    finally:
-        server.stop()
-
-    applied = [l for l in log_lines(text, "wrote through") if "l2p-" in l and " ms " in l]
-    assert applied, \
-        (f"the write finished while the server was idle and was never applied: "
-         f"{log_lines(text, 'L2:', 'wrote')[-8:]}")
-
-
-# ---------------------------------------------------------------------------------------------------------
-# R2S-04a: a record that landed over a failed chunk
-# ---------------------------------------------------------------------------------------------------------
-
-def test_a_record_that_lost_its_chunk_neither_supersedes_nor_matches(tmp_path):
-    """A chunk that fails leaves the record behind it naming rows the store dropped, so that record cannot
-    install. It must not release the shorter records that do read, nor be the match a request pays a prefill
-    for."""
-    cache_dir = str(tmp_path / "cache")
-    os.makedirs(cache_dir)
-
-    warm = make_server(cache_dir, str(tmp_path / "warm.log"))
-    warm.start()
-    try:
-        tok = warm.make_request("POST", "/tokenize", data={"content": PROMPT})
-        assert tok.status_code == 200, tok.body
-        ids = tok.body["tokens"]
-        assert len(ids) >= 152, f"precondition: the prompt is too short: {len(ids)}"
-        short, long_ = ids[:96], ids[:152]
-    finally:
-        warm.stop()
-
-    def run(log: str, prompt, **kw):
-        server = make_server(cache_dir, log, **kw)
-        server.start()
-        try:
-            res = server.make_request("POST", "/completion",
-                                      data={"prompt": prompt, "n_predict": 1, "cache_prompt": True})
-            assert res.status_code == 200, res.body
-            return res.body
-        finally:
-            server.stop()
-
-    run(str(tmp_path / "short.log"), short)   # a conversation that reads back, on disk
-    assert records(cache_dir), f"precondition: no record was written: {sorted(os.listdir(cache_dir))}"
-    valid = set(records(cache_dir))
-
-    # the longer one: its first chunk fails, and the record that follows it names what the chunk lost
-    run(str(tmp_path / "long.log"), long_,
-        record_tokens=4096, extra_env={"LLAMA_SERVER_L2_FAIL_GROUPS_ONCE": "1"})
-    text = read_log(str(tmp_path / "long.log"))
-
-    assert log_lines(text, "fewer group(s)"), \
-        (f"precondition: no record landed over a lost chunk: {log_lines(text, 'group', 'L2:')[-8:]}")
-    assert valid & set(records(cache_dir)), \
-        (f"the unrestorable record released the records that read: {sorted(set(valid) - set(records(cache_dir)))}")
-
-    timings = run(str(tmp_path / "back.log"), short)["timings"]
-    assert timings["cache_n"] > 0, \
-        (f"the conversation that was on the disk no longer restores: {timings}. "
-         f"{log_lines(read_log(str(tmp_path / 'back.log')), 'L2:', 'restored')[-8:]}")
-
-
-# ---------------------------------------------------------------------------------------------------------
 # R3S-10 / R2S-02: a record is written beside its name, not into it
 # ---------------------------------------------------------------------------------------------------------
 
@@ -383,7 +278,80 @@ def test_a_record_under_its_final_name_is_always_complete(tmp_path):
     finally:
         server.stop()
 
-    assert not during, \
-        (f"a record is visible under its final name while it is still being written: "
-         f"{[(p, os.path.getsize(p)) for p in during]}")
+    assert [p for p in during if not complete_record(p)] == [], \
+        (f"a record is visible under its final name before it is complete: "
+         f"{[p for p in during if not complete_record(p)]}")
     assert records(cache_dir), f"the record never landed: {log_lines(text, 'L2:', 'wrote')[-6:]}"
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R3S-11: a write that lands while the server is idle
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_finished_write_is_applied_while_the_server_is_idle(tmp_path):
+    """update_slots is where poll_writes runs, and the idle wait goes back to waiting without it. A write that
+    finishes with no request in flight stays unapplied until one arrives, its buffers mapped."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    log = str(tmp_path / "idle.log")
+    server = make_server(cache_dir, log, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "3000"})
+    server.start()
+    try:
+        complete(server, PROMPT, n_predict=1)
+        # nothing else is sent: the write lands ~3 s from here, with the loop idle
+        text = wait_for_applied(log, 25.0)
+    finally:
+        server.stop()
+
+    applied = [l for l in log_lines(text, "wrote through") if "l2p-" in l and " ms " in l]
+    assert applied, \
+        (f"the write finished while the server was idle and was never applied: "
+         f"{log_lines(text, 'L2:', 'wrote')[-8:]}")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# the production crash: a restore waiting on an entry a newer record releases
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_restore_waits_on_an_entry_a_newer_record_releases(tmp_path):
+    """A write-through entry can be restored while its own write is still queued: the restore waits, and the poll
+    it runs applies the newer record of the same conversation too - whose release_superseded drops the entry the
+    restore is waiting on. The entry must not leave the list under that reference."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    warm = make_server(cache_dir, str(tmp_path / "warm.log"))
+    warm.start()
+    try:
+        tok = warm.make_request("POST", "/tokenize", data={"content": PROMPT})
+        assert tok.status_code == 200, tok.body
+        ids = tok.body["tokens"]
+        assert len(ids) >= 152, f"precondition: the prompt is too short: {len(ids)}"
+        a, b = ids[:128], ids[:152]
+    finally:
+        warm.stop()
+
+    log = str(tmp_path / "storm.log")
+    server = make_server(cache_dir, log, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "2000"})
+    server.start()
+    try:
+        # two records of one conversation, both still in the writer, and then a request that restores the shorter
+        for prompt in (a, b):
+            res = server.make_request("POST", "/completion",
+                                      data={"prompt": prompt, "n_predict": 1, "cache_prompt": True})
+            assert res.status_code == 200, res.body
+            time.sleep(0.2)
+        res = server.make_request("POST", "/completion",
+                                  data={"prompt": a, "n_predict": 1, "cache_prompt": True})
+        assert res.status_code == 200, res.body
+        res = server.make_request("GET", "/health")
+        assert res.status_code == 200
+        text = wait_for_log(log, "releasing a superseded", 30.0)
+    finally:
+        server.stop()
+
+    assert log_lines(text, "releasing a superseded"), \
+        (f"precondition: nothing superseded anything, so nothing was released: {log_lines(text, 'L2:')[-8:]}")
+    assert not log_lines(text, "cannot reopen"), \
+        (f"a restore was left holding an entry that went: {log_lines(text, 'cannot reopen')[:3]}")

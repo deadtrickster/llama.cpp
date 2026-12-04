@@ -145,9 +145,17 @@ struct server_prompt_cache_state {
     common_state_buf            drft_tail;
     bool                        spilled_drft_tail = false;
 
+    // this entry is in a caller's hands across a poll: the installer or the copy-out is reading it, and the entry
+    // must not leave the list under a reference. erase() skips it and the LRU pickers pass it by
+    bool                        loading = false;
+
     // the record came from a peer's directory: its rows and checkpoint states are read from that peer's stores,
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
+
+    // this record landed naming row groups the store does not hold, so it cannot install: it is not a match, and
+    // it supersedes nothing. A later pass that lands whole clears it
+    bool                        broken = false;
 
     // data.main is the record's PARTIAL_ONLY payload rather than whole rows, so saving the entry again as a v4
     // record would write that partial as if it were the KV. Only a fresh snapshot from a seat puts whole rows
@@ -326,6 +334,9 @@ struct server_prompt_cache {
     // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
     // idle nothing else would run update_slots() to notice. Set by the server to post a NEXT_RESPONSE
     std::function<void()>                       fetch_wake;
+    // [writer] the same for a finished write: poll_writes runs on an update only, so a write that lands while
+    // every seat is idle is never applied - its buffers stay mapped and the entry stays "writing"
+    std::function<void()>                       write_wake;
 
     void mover_worker();
     // the identity of a record, for matching a finished read against the entry that asked for it
@@ -572,8 +583,9 @@ struct server_prompt_cache {
     size_t reclaim_packs();
 
     // point an entry at the groups its record names, taking the store's references on the new ones and dropping
-    // the ones it named before. A group is alive for as long as a record names it
-    void set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
+    // the ones it named before. A group is alive for as long as a record names it. Returns how many the store does
+    // not hold: a record with any of those cannot install, which is what the caller's broken flag is for
+    size_t set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
             std::vector<cache_group_id> draft_groups);
     void set_entry_ckpt_groups(server_prompt_cache_state & state, std::vector<cache_group_id> ids);
 
