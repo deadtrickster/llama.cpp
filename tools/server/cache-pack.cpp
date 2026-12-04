@@ -462,7 +462,7 @@ int64_t cache_pack_store::now_us() {
 uint64_t cache_pack_store::next_seq_in(size_t d) const {
     uint64_t next = 0;
     for (const auto & p : packs_) {
-        if (p.dir == (int) d) {
+        if (p.dir == (int) d && !p.removed) {
             next = std::max(next, p.seq + 1);
         }
     }
@@ -472,7 +472,7 @@ uint64_t cache_pack_store::next_seq_in(size_t d) const {
 cache_pack_store::pack & cache_pack_store::current_pack() {
     const size_t d = least_busy_dir();
 
-    if (current_[d] >= 0 && packs_[current_[d]].cursor < pack_max_bytes_) {
+    if (current_[d] >= 0 && !packs_[current_[d]].removed && packs_[current_[d]].cursor < pack_max_bytes_) {
         return packs_[current_[d]];
     }
 
@@ -924,6 +924,27 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
                     // the device stopped taking bytes partway through its share: it is out of the pool, and the
                     // groups it did not write go to the devices that are left
                     dir_refused((int) d, refusals[d]);
+
+                    // a pack whose first group did not land holds nothing - write_at removed its file - but the
+                    // slot stayed, with its cursor and its share of this run's figure: the next attempt opened a
+                    // new name, and a disk that was full minted one empty pack per attempt, each of them a phantom
+                    // the placement weighed and the sequence counted. The slot goes, and its bytes with it
+                    const slot & lost = slots[by_device[d][n_done[d]]];
+
+                    if (lost.offset == 0) {
+                        pack & p = packs_[lost.pack_index];
+
+                        if ((size_t) p.dir < appended_.size()) {
+                            appended_[p.dir] -= std::min(appended_[p.dir], p.cursor);
+                        }
+                        if ((size_t) p.dir < current_.size() && current_[p.dir] == (int) lost.pack_index) {
+                            current_[p.dir] = -1;
+                        }
+
+                        p.removed = true;
+                        p.cursor  = 0;
+                        p.file    = 0;
+                    }
 
                     for (size_t k = n_done[d]; k < by_device[d].size(); ++k) {
                         todo.push_back(slots[by_device[d][k]].i);
