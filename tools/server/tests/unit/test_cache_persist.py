@@ -282,3 +282,50 @@ def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
     assert "failed to decode, ret = -1" not in text, "a speculative batch failed on the loaded sequence"
     assert "continuing without speculation" not in text, "speculation was switched off on the loaded sequence"
     assert timings.get("draft_n", 0) > 0, f"no tokens were drafted after the load: {timings}"
+
+
+# A record that DOES carry draft state, installed successfully, must still leave the draft able to speculate.
+# The seat is a new process, so the record can only come from the disk tier (the shape task 1487 had: a
+# checkpoint state plus row groups plus the draft's row groups, then 57 tasks at acceptance 0).
+
+
+def test_record_with_draft_restored_by_a_new_process_still_speculates(tmp_path):
+    cache_dir = str(tmp_path)
+    log_a = server_log_path()
+
+    server = make_spec_server(cache_dir, log_a, cache_ram_mib=6)
+    server.start(timeout_seconds=120)
+    try:
+        first = _tok(server, _distinct_prompt(0), add_special=True)
+        r1 = server.make_request("POST", "/completion", data={
+            "prompt": first, "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True,
+            "return_tokens": True})
+        assert r1.status_code == 200, r1.body
+        tail_1 = r1.body["tokens"]
+        assert len(tail_1) == 8, r1.body
+        t1 = r1.body["timings"]
+        assert t1.get("draft_n", 0) > 0, f"precondition: nothing was drafted in the first process: {t1}"
+    finally:
+        server.stop()
+
+    # a NEW process: empty pool, empty RAM tier, so the next turn can only come from the disk tier
+    log_b = server_log_path()
+    server2 = make_spec_server(cache_dir, log_b, cache_ram_mib=6)
+    server2.start(timeout_seconds=120)
+    try:
+        more = _tok(server2, " And one more thing.", add_special=False)
+        r2 = server2.make_request("POST", "/completion", data={
+            "prompt": first + tail_1 + more, "id_slot": 0, "n_predict": 16, "temperature": 0.0,
+            "cache_prompt": True})
+        assert r2.status_code == 200, r2.body
+        t2 = r2.body["timings"]
+    finally:
+        server2.stop()
+
+    n_entry = len(first) + len(tail_1)
+    assert t2["cache_n"] >= n_entry - 1, (
+        f"precondition: the new process did not restore the record (cache_n={t2['cache_n']}, entry={n_entry})")
+    assert t2.get("draft_n", 0) > 0, f"nothing was drafted after the restore: {t2}"
+    accepted = t2.get("draft_n_accepted", 0)
+    assert accepted > 0, (
+        f"the restored record left the draft unable to propose anything accepted: {t2}")
