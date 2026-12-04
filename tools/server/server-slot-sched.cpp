@@ -3046,12 +3046,23 @@ std::vector<std::string> server_prompt_cache::own_dirs() const {
 }
 
 // where the next record goes: round-robin, since a record is small and its cost is the flush rather than the
-// bytes, and spreading them leaves no device the only one a restore reads records from
+// bytes, and spreading them leaves no device the only one a restore reads records from. A device that has
+// refused the bytes is skipped: a record written to it would fail, and the conversation it describes would be
+// lost for the sake of a directory that cannot take it
 std::string server_prompt_cache::record_dir() {
     const auto dirs = own_dirs();
-    const std::string dir = dirs[record_cursor_ % dirs.size()];
-    record_cursor_++;
-    return dir;
+
+    for (size_t tries = 0; tries < dirs.size(); ++tries) {
+        const size_t d = record_cursor_ % dirs.size();
+        record_cursor_++;
+
+        if (packs == nullptr || packs->dir_takes_writes(d)) {
+            return dirs[d];
+        }
+    }
+
+    // every device refused: the record goes to the one the rotation reached and its write says so
+    return dirs[record_cursor_ % dirs.size()];
 }
 
 size_t server_prompt_cache::mapped() const {
