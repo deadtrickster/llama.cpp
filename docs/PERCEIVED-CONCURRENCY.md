@@ -225,11 +225,22 @@ cursors, its group list). That is metadata and API calls that need the context; 
    the tensor copies are enqueued on the context's own backends - the streams the decode already uses, so
    the sequence's first batch is ordered behind them - and the loop moves on. The staging is kept alive by
    a fence the mover waits off the loop (`llama_state_async_wait`, a device call that touches no context).
-   **Two things the GPU measurement must settle**: the staging is plain host memory, so a CUDA async copy
-   from it may be staged through a pinned bounce *synchronously* - pinning the staging is the next step
-   and is what makes the enqueue actually asynchronous; and `--no-cache-stage-async` is there to A/B it.
-   The unit test (`tests/llama-context`, case `rt_async`) proves the two paths produce identical state on
-   every model; on the host it exercises the synchronous fallback, so it is an equivalence check here.
+   **Measured** (RTX 4080 SUPER, card 2; Qwen3-Coder-Next Q4_K_M entirely on the device, `-ngl 99`;
+   `-c 16384`, `--cache-ram 3000`, `--cache-stage-mib 4096`, `--cache-group-tokens 0`; a 9711-token
+   conversation whose record is **2427.863 MiB** on disk, the size of a deep darwin one):
+
+   | install | the loop's own time | |
+   |---|---|---|
+   | `--no-cache-stage-async` | **558.1 ms** | 4.25 GiB/s |
+   | `--cache-stage-async` | **100.5 ms** | 23.59 GiB/s |
+
+   The second figure is the enqueue loop's own cost, not a copy rate: the bytes are on their way on the
+   context's streams and the mover waits the fence. **5.5x less loop time** for a 2.4 GiB install. The read,
+   off the loop in both arms, was 1432-1676 ms.
+   The staging is taken from the device's host buffer type (pinned), which is what makes the enqueue a real
+   async copy rather than a synchronous bounce; `--no-cache-stage-async` remains the A/B.
+   The unit test (`tests/llama-context`, cases `rt_async` and `rt_async_mt`) proves the two paths produce
+   identical state, and the second runs the loop-enqueues/mover-waits shape against a CUDA build.
    **Known, and not fixed:** the read a deferred task starts at defer time is chosen from the prompt cache only
    (`best_for`), and it ignores a *resident sequence* that could serve the same task zero-copy. A task that will be
    re-seated onto its own cells may therefore have started a disk read it never needed. It costs a read (bounded,
