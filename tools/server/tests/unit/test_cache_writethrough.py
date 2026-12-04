@@ -35,7 +35,11 @@ PROMPT_B = (
     "In a small village by the sea an old fisherman mended his nets every morning and told stories. " * 10
 )
 
-WROTE = re.compile(r"L2: wrote through\s+(\d+) tokens")
+# the seat's own line, logged when the chunk is handed to the writer - inside the request, before its release
+# line. The writer's completion lines ("L2: wrote through") are applied by the server thread whenever it next
+# touches the pool, so some of them land after the release and a count of them is a count of what has been
+# polled so far
+WROTE = re.compile(r"wrote through\s+(\d+) tokens \([0-9.]+ MiB\) to the disk cache")
 SKIPPED = re.compile(r"write-through skipped")
 SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens")
 ADOPTED = re.compile(r"adopted the write-through file of (\d+) tokens")
