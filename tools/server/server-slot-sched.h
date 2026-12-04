@@ -406,6 +406,9 @@ struct server_prompt_cache {
     bool peer_tried = false;
 
     cache_pack_store * peer_store(bool ckpt);
+    // open the peers' stores now, on the loop: peer_store() opens them lazily on first use, and the mover reads
+    // through them too
+    void open_peers();
 
     // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
     // seat, the pass reads it to decide whether another record is due and sets it when it writes one
