@@ -146,15 +146,20 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             }
 
             if (ranking) {
-                int best_lane = INT32_MAX;
-                int best_rank = INT32_MAX;
-                size_t i = 0;
+                int     best_lane = INT32_MAX;
+                int     best_rank = INT32_MAX;
+                int64_t best_seq  = INT64_MAX;
+                size_t  i = 0;
                 for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it, ++i) {
                     const int lane = priced[i].first;
                     const int rank = priced[i].second;
-                    if (lane < best_lane || (lane == best_lane && rank < best_rank)) {
+                    // an aged tie is broken by the arrival sequence, not by where the task sits in the list: a
+                    // re-deferred task goes to the back, so list order would let it jump a task that waited longer
+                    if (lane < best_lane || (lane == best_lane && (rank < best_rank ||
+                            (rank == best_rank && it->defer_seq < best_seq)))) {
                         best_lane = lane;
                         best_rank = rank;
+                        best_seq  = it->defer_seq;
                         pick      = it;
                     }
                 }
