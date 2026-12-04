@@ -185,6 +185,11 @@ public:
     // holding a list of ids (a seat's write-through cursor) asks this before it writes a record that names them
     size_t n_missing(const std::vector<cache_group_id> & ids) const;
 
+    // the same question for a caller that is about to name them: how many the store cannot produce, and a hold on
+    // the ones it can. One lock, one answer - asking and then pinning left a window in which a punch took exactly
+    // the groups the answer was about. The ids it holds are appended to `pinned`, for the caller to let go of
+    size_t pin_missing(const std::vector<cache_group_id> & ids, std::vector<cache_group_id> & pinned);
+
     // the caller has finished naming the groups it holds. until this is said, reclaim() does nothing: at startup
     // every group looks unreferenced, and a store that punched before the records had been indexed would delete
     // every conversation in the cache directory. one call, after indexing the records, before the first reclaim
