@@ -3824,6 +3824,12 @@ void server_prompt_cache::trim_disk() {
         }
 
         if (reclaim_deferred_) {
+            // nothing to weigh without a budget: a punch it is waiting for cannot make the disk any room it needs,
+            // and the trim has no figure to enforce
+            if (limit_disk == 0) {
+                return;
+            }
+
             // the bytes are on their way back: a pass is being written and the punch runs when it is done. Waiting
             // for it is right only while those bytes cover the overshoot - a deferral under a budget that is
             // already over it, by more than the dead rows it holds, is the budget not being enforced at all, which
