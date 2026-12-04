@@ -341,6 +341,75 @@ struct case_state_roundtrip : ctx_test {
     }
 };
 
+// [async] the same round trip through the entry point that enqueues its tensor copies on the context's own
+// backends' streams: the state must be identical, and identical to the synchronous restore. On a device these are
+// the copies the server's state mover enqueues; on the host the backends have no async op and the same synchronous
+// set runs, so the case is an equivalence check here and exercises the async path on a GPU
+struct case_state_roundtrip_async : ctx_test {
+    const char * name() const override { return "rt_async"; }
+
+    const char * description() const override {
+        return "save, restore through the async entry point, save again - identical bytes, and identical to sync";
+    }
+
+    case_result run(model_run & mr) const override {
+        auto ctx = mr.ctx();
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        common_batch batch = common_batch_get_one(ctx.get(), mr.tokens);
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            TLOG_ERR("%s: failed to decode the prompt\n", __func__);
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> blob_a;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_a)) {
+            return case_result::fail();
+        }
+
+        if (!seq_rm(ctx.get(), 0)) {
+            return case_result::fail();
+        }
+
+        const size_t n_async = llama_state_seq_set_data_ext_async(ctx.get(), blob_a.data(), blob_a.size(), 0,
+                                                                 LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (n_async != blob_a.size()) {
+            TLOG_ERR("%s: the async restore read %zu of %zu bytes\n", __func__, n_async, blob_a.size());
+            return case_result::fail();
+        }
+
+        // the contract: the bytes are on their way, not in the cache. The caller keeps the buffer alive until it
+        // fences the streams - which is what the server does before it releases its staging
+        llama_synchronize(ctx.get());
+
+        std::vector<uint8_t> blob_b;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_b)) {
+            return case_result::fail();
+        }
+
+        CTX_REQUIRE(blobs_equal(blob_a, blob_b), "the state changed across an async save / erase / restore cycle");
+
+        // and the synchronous restore of the same bytes answers the same state, so the two paths cannot drift
+        if (!seq_rm(ctx.get(), 0)) {
+            return case_result::fail();
+        }
+        if (!set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_a)) {
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> blob_c;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_c)) {
+            return case_result::fail();
+        }
+
+        CTX_REQUIRE(blobs_equal(blob_b, blob_c), "the async restore and the synchronous one produced different states");
+
+        return case_result::pass();
+    }
+};
+
 // the partial state holds what seq_rm cannot roll back: recurrent states and SWA windows
 struct case_state_partial_size : ctx_test {
     const char * name() const override { return "ps"; }
@@ -1065,6 +1134,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp_scatter>(false));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
     cases.push_back(std::make_unique<case_state_roundtrip>());
+    cases.push_back(std::make_unique<case_state_roundtrip_async>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());

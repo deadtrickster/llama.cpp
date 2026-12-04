@@ -989,6 +989,18 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // the same restore, with its tensor copies enqueued on this context's own backends' streams instead of made
+    // synchronously. The bytes are not in the cache when this returns: the caller keeps `src` alive until it calls
+    // llama_synchronize(), and any decode of the cells before that waits on the stream only if the backend's copies
+    // and its compute share one (they do). A backend with no async copy sets synchronously, so the state is the same
+    // either way - this is a latency hook, not a different restore
+    LLAMA_API size_t llama_state_seq_set_data_ext_async(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
     //
     // Decoding
     //

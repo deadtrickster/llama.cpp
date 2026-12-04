@@ -3714,8 +3714,37 @@ class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
+    // [async] hand the tensor writes to the backends' own streams instead of copying them synchronously: the
+    // caller keeps `p` alive until it synchronises those streams. Empty = the historic synchronous path
+    void set_async_backends(const std::vector<ggml_backend_t> * bs) { async_backends = bs; }
+
     ~llama_io_read_host() {
         if (rinfos.empty()) {
+            return;
+        }
+
+        if (async_backends != nullptr && !async_backends->empty()) {
+            // one enqueue per tensor, on the backend that owns its device: ggml_backend_tensor_set_async()
+            // falls back to a synchronous set on a backend with no async op, so this is the same answer either way
+            for (const auto & rinfo : rinfos) {
+                ggml_backend_buffer_t buf = rinfo.tensor->view_src ? rinfo.tensor->view_src->buffer : rinfo.tensor->buffer;
+                GGML_ASSERT(buf != NULL && "tensor buffer not set");
+
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+                ggml_backend_t      backend = nullptr;
+                for (ggml_backend_t b : *async_backends) {
+                    if (b != nullptr && ggml_backend_get_device(b) == dev) {
+                        backend = b;
+                        break;
+                    }
+                }
+                if (backend == nullptr && !async_backends->empty()) {
+                    backend = (*async_backends)[0];
+                }
+
+                ggml_backend_tensor_set_async(backend, rinfo.tensor, base_ptr + rinfo.data_offset,
+                                              rinfo.offset, rinfo.size);
+            }
             return;
         }
 
@@ -3782,6 +3811,9 @@ private:
         size_t offset;
     };
     std::vector<read_info> rinfos;
+
+private:
+    const std::vector<ggml_backend_t> * async_backends = nullptr;
 };
 
 class llama_io_write_file : public llama_io_write_i {
@@ -4266,8 +4298,22 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 }
 
-size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, bool async) {
+    // [async] the tensor writes go on this context's own backends' streams: enqueued, not copied, so the caller
+    // keeps `src` alive until it synchronises. A backend with no async op sets synchronously, so the answer is the
+    // same either way.
+    // Declared BEFORE the reader: the reader's destructor is what enqueues the writes, so this vector has to
+    // outlive it (destroyed last, not first)
+    std::vector<ggml_backend_t> async_backends;
+
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
+
+    if (async) {
+        for (const auto & b : backends) {
+            async_backends.push_back(b.get());
+        }
+        static_cast<llama_io_read_host *>(io.get())->set_async_backends(&async_backends);
+    }
 
     try {
         if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -5483,6 +5529,15 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // no synchronise: the copies are enqueued on the context's own streams, and the caller keeps `src` alive until
+    // it synchronises. What this does wait for is the work already in flight, which the bookkeeping half
+    // (seq_rm and the cell census) must see
+    ctx->synchronize();
+
+    return ctx->state_seq_set_data(seq_id, src, size, flags, /*async*/ true);
 }
 
 // a span over rows: see src/llama-ext.h
