@@ -2537,6 +2537,7 @@ private:
             prompt_cache->sweep_orphans();
             // [mover] the read side of a restore runs here from now on: its own thread, and the host buffer type
             // the device offers so the install copies from pinned memory
+            prompt_cache->open_peers();
             // the staging budget: a share of the RAM tier, floored so a small tier still stages one record
             prompt_cache->stage_bytes_cap = std::max<size_t>(
                     64ull * 1024 * 1024, (size_t) params_base.cache_ram_mib * 1024ull * 1024ull / 8);
