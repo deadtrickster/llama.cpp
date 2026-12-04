@@ -1024,3 +1024,71 @@ def test_a_pack_whose_first_write_failed_is_not_a_sequence_number(tmp_path):
 
     assert len([f for f in held if f.startswith("pkp-") and f.endswith(".pack")]) <= 1, \
         f"the failed attempts left pack files behind: {held}"
+
+
+# what a restore asks the pool for, in the ladder's own words
+
+def test_a_restore_needs_the_cells_its_prefill_needed(tmp_path):
+    """A cached conversation coming back was priced at two cells per token on a hybrid or recurrent model - the
+    rows a record names, plus a "non-row state" believed to hold a cell per position of its own. A prefill of the
+    same tokens asks for one, so a conversation that fit the free cells was refused and prefilled: production,
+    "107254 tokens do not fit and the pool cannot grow (540672 cells, 347232 held, 193440 free); it will be
+    prefilled" - 193440 free against 107254 needed. The non-row half of a hybrid's state is fixed size per
+    sequence, not per position, so the restore asks what the prefill asks.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def serve(log: str) -> ServerProcess:
+        sp = pool_server([cache_dir], log)
+        sp.kv_unified = True      # the elastic pool only exists with a unified cache
+        sp.pool_min_ctx = 4       # a floor far below the conversation: the growth is the ask
+        return sp
+
+    prompt = FOX * 9
+
+    log_prefill = str(tmp_path / "prefill.log")
+    server = serve(log_prefill)
+    start_pool(server)
+    try:
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        assert res.status_code == 200, res.body
+        prefilled = res.body["timings"]
+        time.sleep(1.5)           # a record lands when the conversation is released
+        text_prefill = open(log_prefill).read()
+    finally:
+        server.stop()
+
+    assert prefilled["prompt_n"] > 100, \
+        f"the conversation is too short to be worth measuring ({prefilled['prompt_n']} tokens): {prefilled}"
+
+    log_restore = str(tmp_path / "restore.log")
+    server = serve(log_restore)
+    start_pool(server)
+    try:
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        assert res.status_code == 200, res.body
+        restored = res.body["timings"]
+        text_restore = open(log_restore).read()
+    finally:
+        server.stop()
+
+    assert restored["cache_n"] > 0, \
+        (f"the {prefilled['prompt_n']}-token conversation was prefilled again instead of restored: {restored}. "
+         f"{log_lines(text_restore, 'pool', 'restored')[-6:]}")
+
+    assert not log_lines(text_restore, "do not fit"), \
+        f"the restore was refused for cells the prefill of the same tokens does without: " \
+        f"{log_lines(text_restore, 'do not fit')[-3:]}"
+
+    # the pool it starts with is the pool the prefill used, and the entry fits in it: a restore has no business
+    # asking for a cell it does not need, and a grow it triggers resizes every device for it
+    assert not log_lines(text_prefill, "more cells than the pool has free"), \
+        (f"precondition: the prefill itself asked for more cells than the pool had: "
+         f"{log_lines(text_prefill, 'more cells')[-3:]}")
+    assert not log_lines(text_restore, "more cells than the pool has free"), \
+        (f"restoring the {prefilled['prompt_n']}-token conversation asked for cells its prefill did not: "
+         f"{log_lines(text_restore, 'more cells', 'cells (')[-4:]}")
+    assert not [line for line in log_lines(text_restore, "cells (") if "coming back" in line], \
+        (f"the pool was resized for a restore that fit as it was: "
+         f"{log_lines(text_restore, 'coming back')[-3:]}")
