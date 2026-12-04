@@ -1842,15 +1842,18 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // conversation names windows which are gone: not a wrong answer, but a conversation the cache can never read
     // back, because the cursor insists those windows are already on disk and re-extracts nothing. Starting the list
     // over costs one walk of the seat's own KV, which is the last copy of these rows there is.
+    //
+    // Both lists are checked: the draft's rows are named by the same record, and a draft id that is gone leaves the
+    // same conversation unable to restore its speculation for the rest of the seat's life
     bool list_restarted = false;
 
     if (packs) {
-        const size_t gone = packs->n_missing(groups);
+        const size_t gone = packs->n_missing(groups) + packs->n_missing(draft_in);
 
         if (gone > 0) {
             SRV_WRN(" - L2: the disk tier no longer holds %zu of the %zu group(s) sequence %d names - the record "
                     "starts over and re-extracts them from the seat\n",
-                    gone, groups.size(), seq_id);
+                    gone, groups.size() + draft_in.size(), seq_id);
 
             groups.clear();
             list_restarted = true;
