@@ -352,18 +352,14 @@ bool cache_pack_store::replay(pack & p) {
 }
 
 size_t cache_pack_store::least_busy_dir() {
-    const int64_t now     = now_us();
-    size_t       best    = dirs_.size();
-    size_t       waiting = dirs_.size(); // a device whose wait has not run out yet, if it comes to that
+    const int64_t now  = now_us();
+    size_t       best = dirs_.size();
 
     for (size_t d = 0; d < dirs_.size(); ++d) {
         // a device that refused the bytes is out of the pool for a while: what it already holds is still there to
         // read, and nothing new goes to it until its wait runs out
         if (dead_[d]) {
             if (now < dead_until_[d]) {
-                if (waiting == dirs_.size()) {
-                    waiting = d;
-                }
                 continue;
             }
 
@@ -376,12 +372,9 @@ size_t cache_pack_store::least_busy_dir() {
         }
     }
 
-    // every device is waiting: rather than fail, the one that refused first is tried. A pool of one device is
-    // never out of placement for good, and the space a reclaim gave back is used the moment it exists
-    if (best == dirs_.size()) {
-        best = waiting;
-    }
-
+    // dirs_.size() when every device is waiting out a refusal: the caller fails the write and the next one
+    // retries, since a device comes back on its own. Trying the waiting device anyway is what made a job spin
+    // on a disk that could not take a byte - a new pack file per round, for as long as the disk stayed full
     return best;
 }
 
@@ -508,6 +501,22 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
 
 bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const void * data, size_t n,
                                uint64_t offset, uint64_t padded, std::string & why) {
+    // a write that fails on a pack's first group leaves a pack that holds nothing: a disk that filled created it
+    // and then could not write into it. Removed here, so the next attempt opens the same name instead of moving
+    // on to a new one and leaving an empty file per attempt behind
+    const auto fail = [&](const std::string & reason) {
+        if (offset == 0) {
+            std::error_code ec;
+
+            std::filesystem::remove(p.path, ec);
+            std::filesystem::remove(p.journal, ec);
+        }
+
+        why = reason;
+
+        return false;
+    };
+
     {
         // write at the offset the caller reserved, not at the end: a dead tail a crash left before its journal
         // record is exactly the space this reuses, and the padding keeps the next group's range out of this one's
@@ -517,42 +526,36 @@ bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const
             std::ofstream create(p.path, std::ios::binary | std::ios::app);
 
             if (!create) {
-                why = "cannot create " + p.path;
-                return false;
+                return fail("cannot create " + p.path);
             }
         }
 
         std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
 
         if (!f) {
-            why = "cannot open " + p.path + " for writing";
-            return false;
+            return fail("cannot open " + p.path + " for writing");
         }
 
         if (!f.seekp((std::streampos) offset)) {
-            why = "cannot seek " + p.path + " to " + std::to_string(offset);
-            return false;
+            return fail("cannot seek " + p.path + " to " + std::to_string(offset));
         }
 
         if (!f.write(static_cast<const char *>(data), n)) {
-            why = "cannot write " + p.path;
-            return false;
+            return fail("cannot write " + p.path);
         }
 
         if (padded > offset + n) {
             static const char zeros[ALIGN] = {};
 
             if (!f.write(zeros, padded - (offset + n))) {
-                why = "cannot pad " + p.path;
-                return false;
+                return fail("cannot pad " + p.path);
             }
         }
 
         f.flush();
 
         if (!f) {
-            why = "cannot flush " + p.path;
-            return false;
+            return fail("cannot flush " + p.path);
         }
     }
 
@@ -571,8 +574,9 @@ bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const
 
     if (!journal_append(const_cast<pack &>(p), rec, why)) {
         // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
-        // tail the index does not claim, and the conversation in RAM never learns the write was attempted
-        return false;
+        // tail the index does not claim, and the conversation in RAM never learns the write was attempted.
+        // Except on a pack's first group, where there is no tail to keep: the pack goes with the attempt
+        return fail(why);
     }
 
     return true;
