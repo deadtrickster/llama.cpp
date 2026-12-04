@@ -553,9 +553,10 @@ def test_a_device_that_refused_is_tried_again_once_its_wait_runs_out(tmp_path):
         f"the device refused once and was never tried again, though it took bytes again two seconds later: {held}"
 
 
-def test_the_only_device_of_a_pool_is_never_out_of_placement_for_good(tmp_path):
+def test_the_only_device_of_a_pool_is_tried_again(tmp_path):
     """A pool of one device that refused a write wrote nothing at all for the rest of the run, where the same server
-    before the pool would have failed that one write and written the next. The only device is always tried."""
+    before the pool would have failed that one write and written the next. The only device is out for its wait and
+    no longer: the job that found it full fails, and the next job after the wait writes."""
     dirs = [str(tmp_path / "d0")]
     os.makedirs(dirs[0])
 
@@ -568,6 +569,7 @@ def test_the_only_device_of_a_pool_is_never_out_of_placement_for_good(tmp_path):
             server.make_request("POST", "/completion", data={"prompt": PROMPTS[0], "cache_prompt": True})
             time.sleep(0.8)
             os.chmod(dirs[0], 0o700)
+            time.sleep(2.5)             # longer than the longest wait a refusal earns
             server.make_request("POST", "/completion", data={"prompt": PROMPTS[1], "cache_prompt": True})
             time.sleep(1.5)
             text = open(str(tmp_path / "write.log")).read()
@@ -581,6 +583,48 @@ def test_the_only_device_of_a_pool_is_never_out_of_placement_for_good(tmp_path):
     assert log_lines(text, "refused the bytes"), f"precondition: the device never refused: {log_lines(text, 'cache pack')[-4:]}"
     assert [f for f in held[dirs[0]] if f.startswith("l2p-")], \
         f"the one device of the pool refused once and nothing was written to it again: {held}"
+
+
+def test_a_job_on_a_pool_where_every_device_refuses_fails_fast(tmp_path):
+    """With every device waiting out a refusal, the writer kept placing the groups on the device that refused
+    first and trying again: a round per group, a new pack file per round, the write lock held and a core burned
+    for as long as the disk stayed full. The job now fails at once and the next job retries, so a full disk costs
+    one failed write per wait and not a pack file per round."""
+    dirs = [str(tmp_path / "d0")]
+    os.makedirs(dirs[0])
+
+    os.chmod(dirs[0], 0o500)
+
+    try:
+        server = pool_server(dirs, str(tmp_path / "write.log"))
+        start_pool(server)
+        try:
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[0], "cache_prompt": True})
+            time.sleep(1.0)
+            text = open(str(tmp_path / "write.log")).read()
+            os.chmod(dirs[0], 0o700)
+            time.sleep(2.5)             # the device's wait runs out
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[1], "cache_prompt": True})
+            time.sleep(1.5)
+            held = files_by_dir(dirs)
+        finally:
+            server.stop()
+    finally:
+        os.chmod(dirs[0], 0o700)
+
+    new_packs = log_lines(text, "new pack")
+    refused = log_lines(text, "refused the bytes")
+
+    assert refused, f"precondition: the device never refused: {log_lines(text, 'cache pack', 'L2:')[-4:]}"
+    assert len(refused) <= 8, \
+        f"the writer tried the one device {len(refused)} times for one conversation, a round per retry: " \
+        f"{refused[:3]}"
+    assert len(new_packs) <= 2, \
+        f"the retries opened {len(new_packs)} packs on a disk that could not take a byte: {new_packs[:3]}"
+    assert log_lines(text, "the seat keeps its state"), \
+        f"the job did not fail - it is still going round: {log_lines(text, 'L2:')[-4:]}"
+    assert [f for f in held[dirs[0]] if f.startswith("l2p-")], \
+        f"the next job, after the device came back, wrote nothing: {held}"
 
 
 def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
