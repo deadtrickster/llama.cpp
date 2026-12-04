@@ -135,15 +135,15 @@ public:
     // write a batch of groups with one writer thread per device of the pool, and return how many devices took
     // bytes. `deduped[i]` says the group was already held and nothing was written for it; `written[i]` says the
     // group is in the index - and so readable - when this returns. A device that refuses its share is taken out
-    // of placement for the rest of the run and its unwritten groups go to the devices that are left, one at a
-    // time. Nothing is indexed before its journal record is on disk, so no reader can find a half-written group
+    // of placement for a while and its unwritten groups go to the devices that are left, one at a time. Nothing is
+    // indexed before its journal record is on disk, so no reader can find a half-written group
     size_t append_groups(const std::vector<group_write> & groups, std::vector<char> & deduped,
                          std::vector<char> & written, std::string & err);
 
     bool exists(const cache_group_id & id) const;
 
-    // does this directory of the pool still take writes? a device that refused the bytes is out for the rest of
-    // the run, and everything that places bytes - a pack, a record - asks before it writes there
+    // does this directory of the pool take writes now? a device that refused the bytes is out until its wait runs
+    // out, and everything that places bytes - a pack, a record - asks before it writes there
     bool dir_takes_writes(size_t d) const;
 
     // read a group's payload. `verify` recomputes the hash and fails on a mismatch: a torn page then costs one
@@ -172,8 +172,13 @@ public:
 
     // punch the unreferenced groups out of their packs and drop them from the index. returns the bytes punched.
     // called by the server when it has a moment - not from open(), and not from unref(), so the cost of a
-    // reclaim never lands in the middle of a generation. a no-op until mark_seeded()
+    // reclaim never lands in the middle of a generation. a no-op until mark_seeded(). While a batch of groups is
+    // being written it returns 0 at once instead of waiting for the batch, and says so through
+    // reclaim_deferred(): the groups are still there for the next pass
     size_t reclaim(std::string & err);
+
+    // did the last reclaim() leave its punch for the next pass because a batch was being written? asking clears it
+    bool reclaim_deferred();
 
     // bytes that would be returned by reclaim() if it ran now
     size_t bytes_reclaimable() const;
@@ -299,10 +304,12 @@ private:
 
     bool   seeded_ = false;
     size_t n_torn_records_ = 0;
+    bool   deferred_ = false; // the last reclaim() found a batch in flight and left the punch for the next pass
 
     mutable std::mutex mtx_;
-    // held while payloads and journal records are being written on the writer threads. The index lock is not the
-    // right one for that: the writes have to happen without it, and reclaim() punches and truncates pack files,
-    // so it must not run under an in-flight write. Always taken after mtx_, never the other way round
+    // held by the writer threads for the whole batch they are writing, which happens without the index lock.
+    // reclaim() punches and truncates pack files, so it must not run under an in-flight write - and it runs on the
+    // request thread, so it only ever tries this lock: a punch that cannot run now is the next pass's. Always
+    // taken after mtx_, never before it
     mutable std::mutex io_mtx_;
 };
