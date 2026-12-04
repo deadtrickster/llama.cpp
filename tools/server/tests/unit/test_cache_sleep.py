@@ -166,3 +166,39 @@ def test_a_probe_during_shutdown_does_not_wake_the_sleeping_model(tmp_path):
     assert "loading model" not in after, \
         f"the stop woke the model for a probe and loaded it again: {[l for l in after.splitlines() if 'load' in l][:4]}"
     assert took < 15.0, f"the stop took {took:.1f} s"
+
+
+def test_a_request_arriving_during_the_sleep_teardown_still_wakes_the_server(tmp_path):
+    """The sleep callbacks tear the context down without the queue's lock (a shutdown needs that lock). The wake
+    flag was cleared after them, so a request that asked for the wake while the teardown ran had its wake erased
+    and waited for a server that slept on. The request has to land inside the teardown, which is why this one is
+    fired the moment the log says the server is entering sleep."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "sleep.log")
+
+    server = make_server(cache_dir)
+    server.log_path = log
+    server.start()
+
+    res = server.make_request("POST", "/completion", data={"prompt": PROMPT_A, "cache_prompt": True})
+    assert res.status_code == 200
+
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        with open(log) as f:
+            if "entering sleeping state" in f.read():
+                break
+        time.sleep(0.005)
+    else:
+        server.stop()
+        pytest.fail("the server never slept")
+
+    t0 = time.time()
+    res = server.make_request("POST", "/completion", data={"prompt": PROMPT_A, "cache_prompt": True}, timeout=60)
+    took = time.time() - t0
+    server.stop()
+
+    assert res.status_code == 200, f"the wake request failed after {took:.1f} s: {res.body}"
+    assert took < 30.0, f"a request that arrived during the sleep teardown took {took:.1f} s to be answered"
+    assert res.body["timings"]["cache_n"] > 0, f"the conversation was not kept across the wake: {res.body['timings']}"
