@@ -24,10 +24,10 @@
 #include <vector>
 
 // unit tests for server internal components, no model required
+// upstream's disk prompt cache and deferred-queue order are not used by this fork (its own cache tier and ranked
+// admission replace them), so their cases are left out
 // NOTE: end-to-end tests live in tools/server/tests
 // see skills/code-review/SKILL.md for more
-// upstream's disk prompt cache is not used by this fork (its own cache tier replaces it), so its cases are
-// left out
 
 //
 // server_tokens (text only, has_mtmd = false)
@@ -702,43 +702,6 @@ static void test_server_response_terminate(testing & t) {
     server_response_reader rd_late(queue_tasks, queue_results, 1);
     post_completion(rd_late);
     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
-}
-
-static void test_server_queue_deferred_order(testing & t) {
-    server_queue queue;
-
-    std::vector<int> order;
-    int n_updates = 0;
-
-    queue.on_new_task([&](server_task && task, bool) {
-        if (n_updates < 2) {
-            queue.defer(std::move(task));
-        } else {
-            order.push_back(task.id);
-        }
-        return true;
-    });
-
-    queue.on_update_slots([&]() {
-        n_updates++;
-        if (n_updates <= 2) {
-            queue.pop_deferred_tasks(0);
-            queue.pop_deferred_tasks(1);
-        } else {
-            queue.terminate();
-        }
-    });
-
-    for (int id = 0; id < 5; id++) {
-        server_task task(SERVER_TASK_TYPE_COMPLETION);
-        task.id      = id;
-        task.id_slot = id == 3 ? 0 : -1;
-        queue.post(std::move(task));
-    }
-
-    queue.start_loop();
-
-    t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
 //
@@ -1554,7 +1517,6 @@ int main(int argc, char ** argv) {
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
-    t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
