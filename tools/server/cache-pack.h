@@ -247,6 +247,11 @@ private:
         // mid-write - both sit at zero - and punching the second one deletes a conversation that is being
         // written right now. mark_seeded() says which zero-reference entries are dead, ref() marks the rest
         bool lived = false;
+
+        // written by this run's writer rather than found on disk at open. The placement figure counts the bytes
+        // this run wrote to each device, so only those bytes may be credited back when a punch gives them up: an
+        // id replayed from a journal was never in the figure, and subtracting it pins that device near zero
+        bool ours = false;
     };
 
     struct pack {
