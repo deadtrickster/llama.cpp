@@ -2328,10 +2328,13 @@ void server_prompt_cache::mover_worker() {
         }
         {
             std::unique_lock<std::mutex> lk(mover_mtx);
-            stage_bytes -= std::min(stage_bytes, job->bytes);
+            stage_bytes -= std::min(stage_bytes.load(), job->bytes);
             job->bytes = real;
             stage_bytes += real;
-            stage_bytes_peak = std::max(stage_bytes_peak, stage_bytes);
+            const size_t peak = stage_bytes_peak.load();
+            if (stage_bytes.load() > peak) {
+                stage_bytes_peak = stage_bytes.load();
+            }
         }
 
         {
@@ -2387,7 +2390,9 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
 
     // the staging is host RAM held for a read nobody may install: bounded, and counted. Past the cap the caller
     // does the read on the loop instead - slower for everyone, never unbounded
-    const size_t need = st.spill_bytes + st.data.main.size() * 0;
+    // the record's size; a record this process just spilled may not have it yet, so a token is given a floor of
+    // 1 KiB - the cap is a soft bound and the reservation is corrected to what the read actually holds
+    const size_t need = std::max<size_t>(st.spill_bytes, (size_t) st.prompt.n_tokens() * 1024);
     {
         std::unique_lock<std::mutex> lk(mover_mtx);
         if (stage_bytes_cap > 0 && stage_bytes + need > stage_bytes_cap) {
@@ -2408,7 +2413,10 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
         mover_queue.push_back(job);
         stage_bytes += job->bytes;
         queue_bytes += job->bytes;
-        stage_bytes_peak = std::max(stage_bytes_peak, stage_bytes);
+        const size_t peak = stage_bytes_peak.load();
+        if (stage_bytes.load() > peak) {
+            stage_bytes_peak = stage_bytes.load();
+        }
     }
     mover_cv.notify_one();
 
@@ -2457,7 +2465,8 @@ void server_prompt_cache::stage_release(const std::shared_ptr<l2_fetch_job> & jo
         return;
     }
     std::unique_lock<std::mutex> lk(mover_mtx);
-    stage_bytes -= std::min(stage_bytes, job->bytes);
+    const size_t cur = stage_bytes.load();
+    stage_bytes -= std::min(cur, job->bytes);
     job->bytes = 0;
 }
 
@@ -2473,7 +2482,19 @@ void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) 
 void server_prompt_cache::prune_fetches() {
     // a staged read is dropped when nobody can install it any more: its entry is gone (reaped, rewritten, or a
     // relaunch picked another one), or it finished and was never claimed. A job whose record is still there and
-    // whose task is deferred is kept - the TTL only bounds the ones that will never be read again
+    // whose task is deferred is kept - the TTL only bounds the ones that will never be read again.
+    // Cheap enough to skip: nothing live, or less than half a second since the last pass
+    {
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        if (mover_live.empty()) {
+            return;
+        }
+        const int64_t now_ms = ggml_time_ms();
+        if (t_last_prune_ms != 0 && now_ms - t_last_prune_ms < 500) {
+            return;
+        }
+        t_last_prune_ms = now_ms;
+    }
     const int64_t now = ggml_time_ms();
     std::vector<std::shared_ptr<l2_fetch_job>> gone;
 
@@ -2537,6 +2558,9 @@ void server_prompt_cache::stop_mover() {
         }
         stage_bytes -= queue_bytes;
         queue_bytes = 0;
+        for (const auto & job : mover_queue) {
+            job->bytes = 0;   // accounted for here; a later drop_fetch must not subtract it again
+        }
         mover_queue.clear();
     }
     mover_cv.notify_all();

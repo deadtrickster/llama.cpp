@@ -313,10 +313,11 @@ struct server_prompt_cache {
     // [mover] what the staging is holding: every live job's bytes, the cap it may reach, and how long a
     // finished read nobody installed is kept before it is dropped. The staging is host RAM a restore holds
     // while it waits, so it is counted - against a share of the RAM tier, and bounded
-    size_t                                      stage_bytes     = 0;
+    std::atomic<size_t>                         stage_bytes{0};
     size_t                                      stage_bytes_cap = 0;
     int64_t                                     stage_ttl_ms    = 2000;
-    size_t                                      stage_bytes_peak = 0;
+    std::atomic<size_t>                         stage_bytes_peak{0};
+    int64_t                                     t_last_prune_ms = 0;
     void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
     void prune_fetches();                                            // drop reads nobody can install (server thread)
     // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept
