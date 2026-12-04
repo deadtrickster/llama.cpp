@@ -2381,11 +2381,37 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
-            // the pool: the directories this replica writes, --slot-save-path first
-            prompt_cache->disk_dirs = params_base.cache_dirs;
-            if (std::find(prompt_cache->disk_dirs.begin(), prompt_cache->disk_dirs.end(), params_base.slot_save_path) == prompt_cache->disk_dirs.end()) {
-                prompt_cache->disk_dirs.insert(prompt_cache->disk_dirs.begin(), params_base.slot_save_path);
+            // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
+            // a trailing separator and a --cache-dir may name the same directory without one, so they are compared
+            // as paths and not as strings: as strings the first directory was in the pool twice - two devices
+            // where there is one, its records indexed twice, its bytes charged twice against the budget
+            const auto same_path = [](const std::string & a, const std::string & b) {
+                if (a == b) {
+                    return true;
+                }
+
+                std::error_code ec_a;
+                std::error_code ec_b;
+
+                const auto pa = std::filesystem::weakly_canonical(a, ec_a);
+                const auto pb = std::filesystem::weakly_canonical(b, ec_b);
+
+                return !ec_a && !ec_b && pa == pb;
+            };
+
+            std::vector<std::string> pool_dirs;
+
+            for (const auto & d : params_base.cache_dirs) {
+                if (std::none_of(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, d); })) {
+                    pool_dirs.push_back(d);
+                }
             }
+
+            if (std::none_of(pool_dirs.begin(), pool_dirs.end(), [&](const std::string & x) { return same_path(x, params_base.slot_save_path); })) {
+                pool_dirs.insert(pool_dirs.begin(), params_base.slot_save_path);
+            }
+
+            prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
             prompt_cache->has_mtmd       = mctx != nullptr;
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
