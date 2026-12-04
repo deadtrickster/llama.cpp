@@ -16,7 +16,8 @@ PROMPT = ("The caravan crossed the desert in the fourth week, counting wells and
           "Water was rationed and the camels were tired, but the guide insisted the oasis was close. ")
 
 
-def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_disk=None, peers=None, n_ctx=8192):
+def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_disk=None, peers=None, n_ctx=8192,
+        group_tokens=None, env=None):
     sp = ServerPreset.tinyllama2()
     sp.n_slots = n_slots
     sp.n_ctx = n_ctx
@@ -34,7 +35,11 @@ def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_disk=None, peers=None, 
         sp.cache_group_tokens = 0        # whole-state records: one tier decision, no group store
     if peers:
         sp.cache_disk_peer = list(peers)
+    if group_tokens is not None:
+        sp.cache_group_tokens = group_tokens
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    if env:
+        sp.env.update(env)
     sp.log_path = log
     return sp
 
@@ -304,5 +309,92 @@ def test_a_probe_does_not_wake_a_sleeping_server():
         # a real request still wakes it, and works
         assert sp.make_request("POST", "/completion", data={
             "prompt": "a", "n_predict": 1, "temperature": 0.0}).status_code == 200
+    finally:
+        sp.stop()
+
+
+def test_a_staged_read_is_given_back():
+    """The staging is host RAM held for a read nobody may install: it has to be bounded and released. After a
+    restore completes, the [mem] line's staging goes back to zero - a job that stayed live would hold those bytes
+    for the life of the process, and a few cancels would be gigabytes."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-stage-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+             env={"LLAMA_SERVER_MEM_LOG_MS": "400"})
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+        _turn(sp, toks)                       # the restore goes through the mover
+        text = _read(log)
+        assert "off the loop" in text, "precondition: this restore was not staged"
+
+        # the [mem] line is a minute apart in production and 400 ms here, and it is only printed when the loop
+        # ticks: keep giving it something to do while it waits for one that sees the staging free
+        deadline = time.time() + 25
+        last = None
+        while time.time() < deadline:
+            _turn(sp, _tokens(sp, "tick"), 1)
+            time.sleep(0.5)
+            lines = [l for l in _read(log).splitlines() if "[mem]" in l]
+            if lines:
+                last = lines[-1]
+                m = re.search(r"staging ([\d.]+) MiB \(peak ([\d.]+)\)", last)
+                # the peak proves something was staged; the current figure proves it was given back
+                if m and float(m.group(2)) > 0.0 and float(m.group(1)) == 0.0:
+                    break
+            time.sleep(0.5)
+        assert last is not None, "no [mem] line"
+        m = re.search(r"staging ([\d.]+) MiB \(peak ([\d.]+)\)", last)
+        assert m, last
+        assert float(m.group(2)) > 0.0, "precondition: nothing was ever staged:\n" + last
+        assert float(m.group(1)) == 0.0, (
+            "the staged bytes were never given back:\n" + last + "\n" + _evidence(log, "staged read", "staging"))
+    finally:
+        sp.stop()
+
+
+def test_a_cancelled_restore_gives_its_staging_back():
+    """A client that walks away while its record is being read leaves a job nobody will install. Without a
+    prune it stays live for the life of the process, holding its bytes: a few cancels are gigabytes."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-cancel-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+             env={"LLAMA_SERVER_MEM_LOG_MS": "300",
+                  "LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768",
+                  "LLAMA_SERVER_RESTORE_DELAY_MS": "300"})   # a ~0.28 MiB record takes ~3 s to read
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+
+        # ask for it, and walk away while its bytes are being read
+        url = f"http://{sp.server_host}:{sp.server_port}/completion"
+        r = requests.post(url, json={"prompt": toks, "n_predict": 4, "temperature": 0.0,
+                                     "cache_prompt": True, "stream": True}, stream=True, timeout=60)
+        time.sleep(0.6)          # the fetch is in flight, the task is deferred
+        r.close()
+
+        # the prune runs on the loop's cadence: keep it ticking, and watch the staging go back to zero. The peak
+        # proves the read was staged at all; the current figure proves the abandoned job gave its bytes back
+        deadline = time.time() + 30
+        last, m = None, None
+        while time.time() < deadline:
+            _turn(sp, _tokens(sp, "tick"), 1)
+            time.sleep(0.5)
+            lines = [l for l in _read(log).splitlines() if "[mem]" in l]
+            if lines:
+                last = lines[-1]
+                m = re.search(r"staging ([\d.]+) MiB \(peak ([\d.]+)\)", last)
+                if m and float(m.group(2)) > 0.0 and float(m.group(1)) == 0.0:
+                    break
+        assert m, last
+        assert float(m.group(2)) > 0.0, "precondition: the read was never staged:\n" + last
+        assert float(m.group(1)) == 0.0, (
+            "the cancelled restore's staging was never released:\n" + last)
     finally:
         sp.stop()
