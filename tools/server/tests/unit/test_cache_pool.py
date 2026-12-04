@@ -814,10 +814,17 @@ def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
         f"not run by the writer between its jobs: {punched[0]}"
 
 
-def test_the_budget_does_not_evict_while_a_punch_is_pending(tmp_path):
-    """The budget evicts when the disk is over its figure. A punch it had to defer leaves the bytes in the figure
-    until the pass is written, and the budget read that as still over and dropped another conversation - for bytes
-    that were already on their way back. While a punch is pending the budget waits for it."""
+# the budget's decision about a punch it had to defer: the dead rows, the disk and the limit, in MiB
+PENDING = re.compile(r"pending with ([0-9.]+) MiB of dead rows.*?\(([0-9.]+) / ([0-9.]+) MiB\)")
+
+
+def test_the_budget_waits_for_a_pending_punch_only_while_it_covers_the_overshoot(tmp_path):
+    """The budget evicts when the disk is over its figure, and a punch the request thread had to defer leaves the
+    bytes it is about to return in that figure until the pass is written - so waiting for the punch is right while
+    the punch covers the overshoot. Under a steady run of passes it stops being right: the dead rows are a boundary's
+    worth and the overshoot is a conversation's, and a budget that took the deferral itself as the answer never
+    evicted at all - the pool grew past its figure and stayed there, while the test counted the evictions it wanted
+    to see as none."""
     dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
     for d in dirs:
         os.makedirs(d)
@@ -847,22 +854,31 @@ def test_the_budget_does_not_evict_while_a_punch_is_pending(tmp_path):
     finally:
         server.stop()
 
-    lines = stamped(text)
-    waits = [i for i, l in enumerate(lines) if "the punch waits for the next pass" in l]
+    # the budget weighs a pending punch instead of taking it as its answer: that is the line, and the numbers in it
+    # are the whole decision
+    pending = log_lines(text, "a punch is pending with")
+    assert pending, ("the budget never weighed the punch it had deferred, so a deferral was as good as the bytes "
+                     f"having come back: {log_lines(text, 'punch', 'removing')[-5:]}")
 
-    assert waits, f"precondition: no punch was ever deferred, so the budget never had a pending punch: " \
-                  f"{log_lines(text, 'punch', 'removing')[-5:]}"
+    for line in pending:
+        m = PENDING.search(line)
+        assert m, f"the decision line does not carry its numbers: {line}"
 
-    # from the first deferral to the punch that answers it, nothing may be evicted
-    first = waits[0]
-    answer = next((i for i in range(first + 1, len(lines)) if "punched" in lines[i]), None)
+        dead, disk, limit = (float(x) for x in m.groups())
 
-    assert answer is not None, f"the deferred punch never ran: {log_lines(text, 'punch', 'went in through')[-5:]}"
+        if "waiting for it" in line:
+            assert disk <= limit + dead + 0.01, \
+                f"the budget waited for a punch that could not cover the overshoot: {line}"
+        else:
+            assert disk > limit + dead - 0.01, \
+                f"the budget evicted for an overshoot a pending punch was about to clear: {line}"
 
-    evicted = [lines[i] for i in range(first, answer) if "removing oldest spilled entry" in lines[i]]
-
-    assert evicted == [], \
-        f"a conversation was evicted for bytes a pending punch was already giving back: {evicted}"
+    # and when the pending bytes are short, what they do not cover is evicted: here the numbers never say so, but a
+    # decision that says it has to be answered
+    short = [l for l in pending if "does not cover the overshoot" in l]
+    if short:
+        assert log_lines(text, "removing oldest spilled entry"), \
+            f"the overshoot a pending punch could not cover evicted nothing: {short[:2]}"
 
 
 NEW_PACK = re.compile(r"new pack (\S+) \(device (\d+) of (\d+), ([0-9.]+) MiB written there this run\)")

@@ -3331,10 +3331,22 @@ void server_prompt_cache::trim_disk() {
         }
 
         if (reclaim_deferred_) {
-            // the bytes are on their way back: a pass is being written and the punch runs when it is done. An
-            // eviction now would drop a conversation for bytes that have been asked for already, and the figure
-            // the loop weighs still counts them
-            return;
+            // the bytes are on their way back: a pass is being written and the punch runs when it is done. Waiting
+            // for it is right only while those bytes cover the overshoot - a deferral under a budget that is
+            // already over it, by more than the dead rows it holds, is the budget not being enforced at all, which
+            // under a steady run of passes is every time. What the pending punch will not give back is evicted now
+            const size_t dead = bytes_reclaimable();
+
+            if (disk_size() <= limit_disk + dead) {
+                SRV_INF(" - L2: a punch is pending with %.3f MiB of dead rows, which covers the overshoot "
+                        "(%.3f / %.3f MiB); waiting for it\n",
+                        dead / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
+                return;
+            }
+
+            SRV_INF(" - L2: a punch is pending with %.3f MiB of dead rows, which does not cover the overshoot "
+                    "(%.3f / %.3f MiB); evicting what it will not give back\n",
+                    dead / (1024.0 * 1024.0), disk_size() / (1024.0 * 1024.0), limit_disk / (1024.0 * 1024.0));
         }
     }
 
