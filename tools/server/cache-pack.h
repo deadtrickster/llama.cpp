@@ -124,6 +124,22 @@ public:
     // is caught by read()'s verify - because re-hashing would be the cost this call exists to avoid
     bool append_id(const cache_group_id & id, const void * data, size_t n, bool & deduped, std::string & err);
 
+    // one group on its way in: the identity the caller computed with hash128, and the bytes it stands for. The
+    // bytes are read once, so the caller keeps them until the call returns
+    struct group_write {
+        cache_group_id id;
+        const void *   data;
+        size_t         n;
+    };
+
+    // write a batch of groups with one writer thread per device of the pool, and return how many devices took
+    // bytes. `deduped[i]` says the group was already held and nothing was written for it; `written[i]` says the
+    // group is in the index - and so readable - when this returns. A device that refuses its share is taken out
+    // of placement for the rest of the run and its unwritten groups go to the devices that are left, one at a
+    // time. Nothing is indexed before its journal record is on disk, so no reader can find a half-written group
+    size_t append_groups(const std::vector<group_write> & groups, std::vector<char> & deduped,
+                         std::vector<char> & written, std::string & err);
+
     bool exists(const cache_group_id & id) const;
 
     // does this directory of the pool still take writes? a device that refused the bytes is out for the rest of
@@ -241,6 +257,12 @@ private:
     pack & current_pack();
 
     bool journal_append(pack & p, const record & rec, std::string & err);
+
+    // write one group's payload at an offset already reserved in a pack, then the journal record that names it.
+    // The caller owns the pack's cursor: this writes at the offset it is given and says nothing about what comes
+    // after it, which is what lets several devices be written at once while one thread does the placing
+    bool write_at(const pack & p, const cache_group_id & id, const void * data, size_t n, uint64_t offset,
+                  uint64_t padded, std::string & why);
     bool replay(pack & p);
 
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
@@ -275,4 +297,8 @@ private:
     size_t n_torn_records_ = 0;
 
     mutable std::mutex mtx_;
+    // held while payloads and journal records are being written on the writer threads. The index lock is not the
+    // right one for that: the writes have to happen without it, and reclaim() punches and truncates pack files,
+    // so it must not run under an in-flight write. Always taken after mtx_, never the other way round
+    mutable std::mutex io_mtx_;
 };

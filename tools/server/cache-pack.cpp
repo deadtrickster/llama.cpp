@@ -467,6 +467,78 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
     return true;
 }
 
+bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const void * data, size_t n,
+                               uint64_t offset, uint64_t padded, std::string & why) {
+    {
+        // write at the offset the caller reserved, not at the end: a dead tail a crash left before its journal
+        // record is exactly the space this reuses, and the padding keeps the next group's range out of this one's
+        // punch hole. The file is created in app mode and then reopened in+out because opening for output alone
+        // truncates it
+        {
+            std::ofstream create(p.path, std::ios::binary | std::ios::app);
+
+            if (!create) {
+                why = "cannot create " + p.path;
+                return false;
+            }
+        }
+
+        std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
+
+        if (!f) {
+            why = "cannot open " + p.path + " for writing";
+            return false;
+        }
+
+        if (!f.seekp((std::streampos) offset)) {
+            why = "cannot seek " + p.path + " to " + std::to_string(offset);
+            return false;
+        }
+
+        if (!f.write(static_cast<const char *>(data), n)) {
+            why = "cannot write " + p.path;
+            return false;
+        }
+
+        if (padded > offset + n) {
+            static const char zeros[ALIGN] = {};
+
+            if (!f.write(zeros, padded - (offset + n))) {
+                why = "cannot pad " + p.path;
+                return false;
+            }
+        }
+
+        f.flush();
+
+        if (!f) {
+            why = "cannot flush " + p.path;
+            return false;
+        }
+    }
+
+    record rec;
+
+    rec.magic      = REC_MAGIC;
+    rec.type       = TYPE_APPEND;
+    rec.pos_lo     = id.key.pos_lo;
+    rec.n_window   = id.key.n_window;
+    rec.model_hash = model_hash();
+    rec.hash_hi    = id.hash_hi;
+    rec.hash_lo    = id.hash_lo;
+    rec.offset     = offset;
+    rec.size       = n;
+    rec.crc        = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
+
+    if (!journal_append(const_cast<pack &>(p), rec, why)) {
+        // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
+        // tail the index does not claim, and the conversation in RAM never learns the write was attempted
+        return false;
+    }
+
+    return true;
+}
+
 bool cache_pack_store::append_id(const cache_group_id & id, const void * data, size_t n, bool & deduped, std::string & err) {
     deduped = false;
 
@@ -515,83 +587,16 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 
         const uint64_t padded = align_up(offset + n);
 
-        {
-            // write at the cursor, not at the end: a dead tail a crash left before its journal record is exactly the
-            // space this reuses, and the padding keeps the next group's range out of this one's punch hole. The file
-            // is created in app mode and then reopened in+out because opening for output alone truncates it
-            {
-                std::ofstream create(p.path, std::ios::binary | std::ios::app);
-
-                if (!create) {
-                    why = "cannot create " + p.path;
-                    return false;
-                }
-            }
-
-            std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
-
-            if (!f) {
-                why = "cannot open " + p.path + " for writing";
-                return false;
-            }
-
-            if (!f.seekp((std::streampos) offset)) {
-                why = "cannot seek " + p.path + " to " + std::to_string(offset);
-                return false;
-            }
-
-            if (!f.write(static_cast<const char *>(data), n)) {
-                why = "cannot write " + p.path;
-                return false;
-            }
-
-            if (padded > offset + n) {
-                static const char zeros[ALIGN] = {};
-
-                if (!f.write(zeros, padded - (offset + n))) {
-                    why = "cannot pad " + p.path;
-                    return false;
-                }
-            }
-
-            f.flush();
-
-            if (!f) {
-                why = "cannot flush " + p.path;
-                return false;
-            }
-
-            std::error_code ec;
-
-            p.file = std::filesystem::file_size(p.path, ec);
-
-            if (ec) {
-                why = "cannot stat " + p.path;
-                return false;
-            }
-        }
-
-        record rec;
-
-        rec.magic      = REC_MAGIC;
-        rec.type       = TYPE_APPEND;
-        rec.pos_lo     = id.key.pos_lo;
-        rec.n_window   = id.key.n_window;
-        rec.model_hash = model_hash();
-        rec.hash_hi    = id.hash_hi;
-        rec.hash_lo    = id.hash_lo;
-        rec.offset     = offset;
-        rec.size       = n;
-        rec.crc        = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
-
-        if (!journal_append(p, rec, why)) {
-            // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
-            // tail the index does not claim, and the conversation in RAM never learns the write was attempted
+        if (!write_at(p, key, data, n, offset, padded, why)) {
             return false;
         }
 
         p.cursor = padded;
         appended_[p.dir] += padded;
+
+        std::error_code ec;
+
+        p.file = std::filesystem::file_size(p.path, ec); // what the file claims, for the dead-tail pass of reclaim()
 
         return true;
     };
@@ -631,6 +636,204 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
     }
 
     return false;
+}
+
+size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, std::vector<char> & deduped,
+                                       std::vector<char> & written, std::string & err) {
+    deduped.assign(groups.size(), 0);
+    written.assign(groups.size(), 0);
+
+    if (read_only_) {
+        err = "the store at " + dir_ + " is read-only";
+        return 0;
+    }
+
+    if (groups.empty()) {
+        return 0;
+    }
+
+    for (const auto & g : groups) {
+        if (g.n == 0) {
+            err = "empty group";
+            return 0;
+        }
+
+        if (g.id.key.n_window <= 0) {
+            err = "the group key needs a window length";
+            return 0;
+        }
+
+        if (g.id.key.n_window != n_window_) {
+            err = "group window " + std::to_string(g.id.key.n_window) + " does not match this store's "
+                    + std::to_string(n_window_);
+            return 0;
+        }
+    }
+
+    // one slot is one group's place in one pack: its offset and everything needed to write it, so the writer
+    // threads touch neither the index nor the placement and need no lock between them
+    struct slot {
+        size_t   i;          // index into groups
+        size_t   pack_index; // index into packs_, for the file size afterwards
+        pack     at;         // a copy: a path and a journal, taken under the lock so the threads never look at packs_
+        uint64_t offset;
+        uint64_t padded;
+        int      dir;
+    };
+
+    std::vector<size_t> todo; // the groups still looking for a device
+
+    for (size_t i = 0; i < groups.size(); ++i) {
+        todo.push_back(i);
+    }
+
+    std::vector<char> took(dirs_.size(), 0); // which devices actually took bytes, once each
+    size_t n_devices = 0;
+
+    while (!todo.empty()) {
+        std::vector<slot> slots;
+        std::vector<size_t> left_behind;
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+
+            for (const size_t i : todo) {
+                const cache_group_id key = own(groups[i].id);
+
+                if (index_.count(key)) {
+                    deduped[i] = 1;
+                    written[i] = 1;
+                    continue;
+                }
+
+                if (least_busy_dir() == dirs_.size()) {
+                    // nothing to place onto: this group waits for a device that is not coming back
+                    left_behind.push_back(i);
+                    continue;
+                }
+
+                // place it now and write it later. The pack's cursor and the device's byte count move here,
+                // under the lock, because placement is one writer's state; the payload is written without it
+                pack & p = current_pack();
+
+                slot s;
+
+                s.i          = i;
+                s.pack_index = (size_t) current_[p.dir];
+                s.at         = p;
+                s.offset     = p.cursor;
+                s.padded     = align_up(s.offset + groups[i].n);
+                s.dir        = p.dir;
+
+                p.cursor = s.padded;
+                appended_[p.dir] += s.padded;
+
+                slots.push_back(s);
+            }
+        }
+
+        todo = left_behind;
+
+        if (slots.empty()) {
+            break;
+        }
+
+        // the slots of one device in the order they were placed: one thread per device writes them in that
+        // order, and the devices run at once
+        std::vector<std::vector<size_t>> by_device(dirs_.size());
+
+        for (size_t s = 0; s < slots.size(); ++s) {
+            by_device[slots[s].dir].push_back(s);
+        }
+
+        std::vector<std::string> refusals(dirs_.size());
+        std::vector<size_t>      n_done(dirs_.size(), 0);
+
+        {
+            // the writes happen without the index lock, so nothing else may punch or truncate these files
+            std::lock_guard<std::mutex> io(io_mtx_);
+
+            std::vector<std::thread> threads;
+
+            for (size_t d = 0; d < dirs_.size(); ++d) {
+                if (by_device[d].empty()) {
+                    continue;
+                }
+
+                threads.emplace_back([&, d] {
+                    for (const size_t s : by_device[d]) {
+                        if (!write_at(slots[s].at, own(groups[slots[s].i].id), groups[slots[s].i].data,
+                                      groups[slots[s].i].n, slots[s].offset, slots[s].padded, refusals[d])) {
+                            return;
+                        }
+
+                        n_done[d]++;
+                    }
+                });
+            }
+
+            for (auto & t : threads) {
+                t.join();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+
+            for (size_t d = 0; d < dirs_.size(); ++d) {
+                if (by_device[d].empty()) {
+                    continue;
+                }
+
+                if (n_done[d] > 0 && !took[d]) {
+                    took[d] = 1;
+                    n_devices++;
+                }
+
+                for (size_t k = 0; k < n_done[d]; ++k) {
+                    const slot & s = slots[by_device[d][k]];
+
+                    entry e;
+
+                    e.id     = own(groups[s.i].id);
+                    e.pack   = (int) s.pack_index;
+                    e.offset = s.offset;
+                    e.size   = groups[s.i].n;
+
+                    index_.emplace(e.id, e);
+
+                    written[s.i] = 1;
+                }
+
+                // one stat per pack of this device, for the dead-tail pass of reclaim()
+                for (size_t k = 0; k < n_done[d]; ++k) {
+                    const slot & s = slots[by_device[d][k]];
+
+                    std::error_code ec;
+
+                    packs_[s.pack_index].file = std::filesystem::file_size(packs_[s.pack_index].path, ec);
+                }
+
+                if (n_done[d] < by_device[d].size()) {
+                    // the device stopped taking bytes partway through its share: it is out of the pool, and the
+                    // groups it did not write go to the devices that are left
+                    dir_refused((int) d, refusals[d]);
+
+                    for (size_t k = n_done[d]; k < by_device[d].size(); ++k) {
+                        todo.push_back(slots[by_device[d][k]].i);
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (!written[i] && err.empty()) {
+            err = "no device of the pool would take the group";
+        }
+    }
+
+    return n_devices;
 }
 
 bool cache_pack_store::exists(const cache_group_id & id) const {
@@ -993,6 +1196,10 @@ bool cache_pack_store::seeded() const {
 
 size_t cache_pack_store::reclaim(std::string & err) {
     std::lock_guard<std::mutex> lock(mtx_);
+
+    // a batch of groups may be being written right now by a device's writer thread, which holds no index lock by
+    // design. Punching a hole under that write would put it inside a range somebody is filling
+    std::lock_guard<std::mutex> io(io_mtx_);
 
     if (read_only_) {
         return 0; // a peer's packs are the peer's to punch

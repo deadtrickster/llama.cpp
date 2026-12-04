@@ -184,6 +184,7 @@ def test_unlink_own_accepts_any_device_of_the_pool_and_still_refuses_a_peer(tmp_
 # length fills a pack of its own and the read stays one file however many devices the pool has. (256 tokens is
 # all this model trains for, so the prompt stays at that size and the rows it makes are all the pack sees.)
 RESTORED_FROM = re.compile(r"restored\s+\d+ tokens as (\d+) row group.*read from (\d+) device")
+BATCH = re.compile(r"(\d+) row groups went in through (\d+) device")
 
 
 def log_lines(text: str, *needles: str) -> list[str]:
@@ -305,3 +306,52 @@ def test_a_device_that_refuses_the_bytes_does_not_cost_the_record(tmp_path):
         f"tokens came back: {log_lines(text_r, 'restored', 'indexed')[-6:]}"
     assert back["content"] == first["content"], \
         f"the conversation written past a refused device answers something else: {back['content']!r} != {first['content']!r}"
+
+
+def test_a_pass_writes_its_groups_through_every_device_at_once(tmp_path):
+    """A pass's groups are placed across the pool under the index lock and then written by one thread per device,
+    and the store says how many devices took them. Before, one writer appended them one at a time to one pack, so
+    a pass that straddled the rotation of a device paid for both devices in sequence."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    prompt = " ".join(" ".join(_WORDS[i:] + _WORDS[:i]) for i in range(10))
+
+    # one write-through chunk per conversation: every whole window of the prompt is new when the snapshot is
+    # taken, so the batch is bigger than one pack and placement necessarily straddles two devices
+    server = stories_pool_server(dirs, str(tmp_path / "write.log"))
+    server.cache_wt_tokens = 4096
+    start_pool(server)
+    try:
+        first = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+        time.sleep(1.5)
+        text = open(str(tmp_path / "write.log")).read()
+    finally:
+        server.stop()
+
+    batches = [m for m in (BATCH.search(l) for l in text.splitlines()) if m]
+    devices = [int(m.group(2)) for m in batches]
+
+    rows = {d: [f for f in fs if f.startswith("pkp-")] for d, fs in files_by_dir(dirs).items()}
+
+    assert batches, \
+        f"nothing says the groups went in together, so they went in one at a time: " \
+        f"{log_lines(text, 'wrote through', 'row groups new')[-6:]}"
+    assert max(devices) >= 2, \
+        f"the pass wrote its {batches[0].group(1)} groups through {max(devices)} device(s), though the rows " \
+        f"are on both ({rows}): {log_lines(text, 'went in through')[-3:]}"
+
+    # and what went in that way is readable: the store's index names the same ranges the threads wrote
+    server = stories_pool_server(dirs, str(tmp_path / "read.log"))
+    start_pool(server)
+    try:
+        back = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+    finally:
+        server.stop()
+
+    assert back["timings"]["cache_n"] >= 190, \
+        f"only {back['timings']['cache_n']} tokens came back from what the writer threads wrote"
+    assert back["content"] == first["content"], \
+        f"a conversation written by several threads at once answers something else: {back['content']!r} != " \
+        f"{first['content']!r}"
