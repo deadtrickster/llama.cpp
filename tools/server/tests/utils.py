@@ -202,6 +202,7 @@ class ServerProcess:
     slot_resume_after: int | None = None
     slot_deadline_preempt: bool = False
     decode_per_prefill: int | None = None
+    prefill_chunk: int | None = None
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
     spec_draft_n_ubatch: int | None = None
@@ -449,6 +450,8 @@ class ServerProcess:
             server_args.append("--slot-deadline-preempt")
         if self.decode_per_prefill is not None:
             server_args.extend(["--decode-per-prefill", self.decode_per_prefill])
+        if self.prefill_chunk is not None:
+            server_args.extend(["--prefill-chunk", self.prefill_chunk])
         if self.api_key:
             server_args.extend(["--api-key", self.api_key])
         if self.spec_draft_n_max:
