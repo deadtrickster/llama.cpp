@@ -2318,7 +2318,6 @@ void server_prompt_cache::mover_worker() {
         }
         job->t_read_ms  = (ggml_time_us() - t0) / 1000.0;
         job->t_done_ms  = ggml_time_ms();
-        job->done       = true;
 
         // what the read actually holds, which is what the staging budget must account for: the reservation at
         // submit is the record's size, and the sections it carried are the truth
@@ -2326,7 +2325,11 @@ void server_prompt_cache::mover_worker() {
         for (const auto & ck : job->ckpts) {
             real += ck->data_tgt.size() + ck->data_dft.size() + ck->data_spec.size();
         }
+
         {
+            // done is set HERE, under the same lock that carries the correction: a loop that saw done first could
+            // drop the job, and the correction would then add bytes back that nothing owns - the staging count
+            // drifting up until every restore falls back to the loop
             std::unique_lock<std::mutex> lk(mover_mtx);
             stage_bytes -= std::min(stage_bytes.load(), job->bytes);
             job->bytes = real;
@@ -2335,10 +2338,7 @@ void server_prompt_cache::mover_worker() {
             if (stage_bytes.load() > peak) {
                 stage_bytes_peak = stage_bytes.load();
             }
-        }
-
-        {
-            std::unique_lock<std::mutex> lk(mover_mtx);
+            job->done = true;
             mover_done++;
         }
         mover_cv.notify_all();
