@@ -284,6 +284,11 @@ struct server_prompt_cache::l2_write_job {
     size_t bytes_groups         = 0;
     size_t n_groups_new         = 0;
     size_t bytes_groups_written = 0;
+
+    // the ids this job wrote rather than found: they are the ones a failed job leaves behind, and the only ones a
+    // punch may take for it. A group it deduped belongs to whoever wrote it, and is another record's to name
+    std::vector<cache_group_id> wrote;
+    std::vector<cache_group_id> wrote_ckpt;
 };
 
 // [mover] one record being read for a restore, on the mover thread. It carries everything the read needs,
@@ -2668,6 +2673,8 @@ void server_prompt_cache::l2_worker() {
                     job->n_groups_new++;
                     job->bytes_groups_written += batch[i].n;
                 }
+
+                job->wrote.push_back(batch[i].id);
             }
 
             if (job->status == 0 && !batch.empty()) {
@@ -2709,6 +2716,7 @@ void server_prompt_cache::l2_worker() {
                 if (!deduped[i]) {
                     job->n_ckpt_new++;
                     job->bytes_ckpt_written += batch[i].n;
+                    job->wrote_ckpt.push_back(batch[i].id);
                 }
             }
 
@@ -2991,13 +2999,14 @@ void server_prompt_cache::poll_writes() {
             // the job failed with some of its rows already in the packs: no record names them, and none will - the
             // seat's list is told to start over. They are dead, not mid-write, and their bytes were written by this
             // run: without this they sat in the index at zero references, charged to the budget, punchable by
-            // nothing until a restart walked the journals and called them dead by itself
+            // nothing until a restart walked the journals and called them dead by itself.
+            // Only the ids this job WROTE: a group it deduped belongs to another record that may be landing right
+            // now, and marking that one dead would hand its rows to the next punch
             if (packs) {
-                packs->orphan(job->groups);
-                packs->orphan(job->draft_groups);
+                packs->orphan(job->wrote);
             }
             if (packs_ckpt) {
-                packs_ckpt->orphan(job->ckpt_named);
+                packs_ckpt->orphan(job->wrote_ckpt);
             }
         }
     }
