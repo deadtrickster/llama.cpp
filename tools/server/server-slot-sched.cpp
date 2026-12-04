@@ -2825,8 +2825,6 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         }
     }
 
-    size_t n_fetched = 0;
-    size_t bytes     = 0;
     size_t n_skipped = 0;
 
     for (const auto & g : state.groups) {
@@ -2834,27 +2832,41 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
             // a window this conversation held no rows in - the list says "nothing here", and there is nothing
             // to fetch. it is not a gap: the positions are covered, they are just empty
             n_skipped++;
+        }
+    }
+
+    // every group of the record in one call: the store looks up where each lives and then reads each pack file
+    // on a thread of its own, so a conversation whose rows sit on two devices of the pool comes back at the
+    // speed of both, and one read out of one file at a time came back at the speed of one. All the buffers are
+    // in memory at once while they are read - the single-file spill path did the same with the same bytes - and
+    // each is let go as soon as it is installed
+    std::vector<std::vector<uint8_t>> bufs;
+    std::string                       err;
+    const size_t                      n_dev = rows->read_many(state.groups, bufs, err);
+
+    if (!err.empty()) {
+        rollback(err.c_str());
+        return false;
+    }
+
+    size_t n_fetched = 0;
+    size_t bytes     = 0;
+
+    for (size_t i = 0; i < bufs.size(); ++i) {
+        if (bufs[i].empty()) {
             continue;
         }
 
-        std::vector<uint8_t> buf;
-        std::string          err;
-
-        // verify: a group that does not hash to what the record says is not this conversation's rows, and
-        // installing it would answer with somebody else's KV
-        // verify: a group the peer punched since the index was built fails here, and the caller prefills
-        if (!rows->read(g, buf, /*verify*/ true, err)) {
-            rollback(err.c_str());
-            return false;
-        }
-
-        if (llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id) != buf.size()) {
+        if (llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id) != bufs[i].size()) {
             rollback("a group of rows did not install");
             return false;
         }
 
         n_fetched++;
-        bytes += buf.size();
+        bytes += bufs[i].size();
+
+        bufs[i].clear();
+        bufs[i].shrink_to_fit();
     }
 
     // the rows past the last whole window, which no group names and this record carries. A span like any
@@ -2873,6 +2885,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     // speculation a prefill, not the conversation: the target's state is in and stays
     size_t n_draft_fetched = 0;
     size_t bytes_draft     = 0;
+    size_t n_dev_draft     = 0;
     const size_t bytes_drft_tail = state.drft_tail.size();
 
     if (!state.draft_groups.empty() || !state.data.drft.empty() || bytes_drft_tail > 0) {
@@ -2900,22 +2913,33 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
             } else {
                 bool ok = true;
 
-                for (const auto & g : state.draft_groups) {
-                    std::vector<uint8_t> buf;
-                    std::string          err;
+                std::vector<std::vector<uint8_t>> bufs_dft;
+                std::string                       err_dft;
 
-                    if (g.hash_hi == 0 && g.hash_lo == 0) {
+                n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+
+                if (!err_dft.empty()) {
+                    draft_rollback(err_dft.c_str());
+                    ok = false;
+                }
+
+                for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
+                    if (bufs_dft[i].empty()) {
                         continue;
                     }
-                    if (!rows->read(g, buf, /*verify*/ true, err) ||
-                        llama_state_seq_set_data_span(ctx_dft, buf.data(), buf.size(), seq_id) != buf.size()) {
-                        draft_rollback(err.c_str());
+
+                    if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
+                            != bufs_dft[i].size()) {
+                        draft_rollback("a group of draft rows did not install");
                         ok = false;
                         break;
                     }
 
                     n_draft_fetched++;
-                    bytes_draft += buf.size();
+                    bytes_draft += bufs_dft[i].size();
+
+                    bufs_dft[i].clear();
+                    bufs_dft[i].shrink_to_fit();
                 }
 
                 if (ok && bytes_drft_tail > 0 &&
@@ -2926,8 +2950,9 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                 }
 
                 if (ok && n_draft_fetched > 0) {
-                    SRV_INF(" - L2:   + the draft came back as %zu row group%s (%.3f MiB)\n", n_draft_fetched,
-                            n_draft_fetched == 1 ? "" : "s", bytes_draft / (1024.0 * 1024.0));
+                    SRV_INF(" - L2:   + the draft came back as %zu row group%s (%.3f MiB), read from %zu device%s\n",
+                            n_draft_fetched, n_draft_fetched == 1 ? "" : "s", bytes_draft / (1024.0 * 1024.0),
+                            n_dev_draft, n_dev_draft == 1 ? "" : "s");
                 }
             }
         }
@@ -2937,9 +2962,17 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     // as a whole state again
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
 
-    SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state in %.0f ms\n",
+    char src[64];
+
+    if (n_fetched > 0) {
+        snprintf(src, sizeof(src), ", read from %zu device%s", n_dev, n_dev == 1 ? "" : "s");
+    } else {
+        src[0] = '\0';
+    }
+
+    SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
-            state.data.main.size() / (1024.0 * 1024.0), t_ms);
+            state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
 
     if (bytes_tail > 0) {
         SRV_INF(" - L2:   +%.3f MiB of tail rows past the last whole window, carried by the record itself\n",
