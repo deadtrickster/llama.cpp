@@ -4399,6 +4399,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 erase(it_best);
                 return true; // nothing restored, but the slot is untouched
             }
+
+            // the checkpoint states the record carries go into the entry now. A live read puts them there itself;
+            // a staged one hands them over here, and without them a recurrent conversation cannot resume below
+            // the tip and re-prefills the whole prompt
+            for (const auto & ck : staged->ckpts) {
+                const bool have = std::any_of(it_best->prompt.checkpoints.begin(), it_best->prompt.checkpoints.end(),
+                        [&](const auto & c) { return c->n_tokens == ck->n_tokens; });
+                if (have) {
+                    continue;
+                }
+                auto at = it_best->prompt.checkpoints.begin();
+                while (at != it_best->prompt.checkpoints.end() && (*at)->n_tokens < ck->n_tokens) {
+                    ++at;
+                }
+                it_best->prompt.checkpoints.insert(at, ck);
+            }
         }
 
         if (!it_best->resident && !staged && !unspill(*it_best)) {
@@ -4426,11 +4442,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const common_state_buf & data = staged ? staged->main : it_best->data.main;
 
             const size_t size = data.size();
+            const int64_t t_inst = ggml_time_us();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
 
                 return false;
+            }
+            // [mover] the install on its own, for the price of a staged restore: this is the part that stays on
+            // the loop, and the number that says whether the staging is worth its buffers
+            if (staged) {
+                const double ms = (ggml_time_us() - t_inst) / 1000.0;
+                SRV_INF(" - L2:   installed %.3f MiB from staging in %.1f ms (%.2f GiB/s)\n",
+                        size / (1024.0 * 1024.0), ms, ms > 0.0 ? (size / 1073741824.0) / (ms / 1000.0) : 0.0);
             }
         }
 

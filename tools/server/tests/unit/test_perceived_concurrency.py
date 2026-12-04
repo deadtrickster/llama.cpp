@@ -320,7 +320,7 @@ def test_time_to_first_token_by_where_the_state_lives():
         f"NVMe TTFT {nvme_ttft * 1000:.0f} ms was not worse than the RAM tier's {ram_ttft * 1000:.0f} ms")
 
 
-def _admission_server(log, aging=None, n_ctx=16384):
+def _admission_server(log, aging=None, n_ctx=16384, debug=False):
     """One seat, one pool, a RAM tier and a disk: enough conversations to spill the oldest record, and no
     quantum so the conversation holding the seat keeps it until it is done. --parallel-max 1 is what makes a
     second arrival wait instead of taking a new seat."""
@@ -330,7 +330,22 @@ def _admission_server(log, aging=None, n_ctx=16384):
     sp.parallel_max = 1
     sp.slot_quantum = None
     sp.slot_defer_aging = aging
+    sp.debug = debug          # the tests that read the queue order need the pop line, which is DBG
     return sp
+
+
+def _deferred_pop_order(text):
+    """The ids the deferred queue popped, in order, and which of them was the spilled conversation: the one
+    whose admission logs the fetch. A client can no longer see the queue order - a waiter whose state is on
+    NVMe hands the seat back while its bytes are read, so it is served after a resident one either way - so the
+    order is read where it is decided."""
+    pops = [(m.start(), int(m.group(1))) for m in re.finditer(r"pop deferred task, id_task = (\d+)", text)]
+    read_at = text.find("off the loop")
+    assert pops, "nothing was deferred, so there is no order to read"
+    assert read_at >= 0, "no waiter needed a read, so the two cannot be told apart"
+    spilled = [n for pos, n in pops if pos < read_at]
+    assert spilled, "the reading task was not popped at all"
+    return [n for _, n in pops], spilled[-1]
 
 
 def _spill_conversation(sp, prompt, n_neighbours=10, n_prompt=400):
@@ -428,7 +443,9 @@ def _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, r_delay_s=0.06, hol
     out = {}
 
     def send(tag, prompt):
-        _stream(sp, prompt, 400, out, tag, hint=hint)
+        # 2000 tokens, not 400: a waiter whose state is on NVMe now pays its read before its first token, so
+        # the seat it then holds is what separates the two orders - a short run makes them arrive together
+        _stream(sp, prompt, 2000, out, tag, hint=hint)
 
     g = threading.Thread(target=_stream, args=(sp, "Holder. " + _long_prompt(sp, 300), holder_tokens, out, "g"))
     g.start()
@@ -452,7 +469,7 @@ def test_the_conversation_whose_state_is_in_ram_gets_the_seat_first():
     what the request costs to serve, not when it arrived. Both were deferred (--parallel-max 1, the seat
     busy) or the comparison would not exist."""
     log = server_log_path()
-    sp = _admission_server(log)
+    sp = _admission_server(log, debug=True)
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
@@ -462,17 +479,14 @@ def test_the_conversation_whose_state_is_in_ram_gets_the_seat_first():
     finally:
         sp.stop()
 
-    print(f"admission: measured from the seat freeing, the NVMe conversation started after "
-          f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
+    order, spilled = _deferred_pop_order(text)
+    print(f"admission: the queue popped {order} (the spilled conversation is {spilled}); "
+          f"first tokens, measured from the seat freeing: NVMe {ttft['s'] * 1000:.0f} ms, "
+          f"RAM {ttft['r'] * 1000:.0f} ms")
 
-    # S really did come off the disk, or the premise of the comparison is gone
-    reads = re.findall(r"L2: restored\s+(\d+) tokens \(", text)
-    assert any(int(n) >= 400 for n in reads), (
-        "no spilled conversation was read back, so nothing needed a copy:\n"
-        + _evidence(text, "L2:", "prompt cache"))
-    assert ttft["r"] < ttft["s"], (
-        f"the RAM-tier conversation (first token {ttft['r'] * 1000:.0f} ms after the seat freed) did not "
-        f"get it before the NVMe one ({ttft['s'] * 1000:.0f} ms)")
+    # the ranking is the pop order: the cheap state goes before the one that needs the disk
+    assert order[0] != spilled, (
+        f"the spilled conversation was popped first ({order}): the RAM-tier one should have been")
 
 
 def test_ranking_is_off_until_a_request_asks_for_it():
@@ -480,20 +494,21 @@ def test_ranking_is_off_until_a_request_asks_for_it():
     --slot-defer-rank is given: the same two waiters as the test above, unhinted, are served in the order
     they arrived. A server that nobody is telling anything about behaves exactly as it did before."""
     log = server_log_path()
-    sp = _admission_server(log)
+    sp = _admission_server(log, debug=True)
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
         s_prompt, r_prompt = _prepare_two_waiters(sp)
         ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt)
+        text = _log_text(log)
     finally:
         sp.stop()
 
-    print(f"no hint: measured from the seat freeing, the NVMe conversation started after "
-          f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
-    assert ttft["s"] < ttft["r"], (
-        f"without a hint the spilled conversation sent first should have kept its place: it started "
-        f"{ttft['s'] * 1000:.0f} ms after the seat freed, the cheaper one {ttft['r'] * 1000:.0f} ms")
+    order, spilled = _deferred_pop_order(text)
+    print(f"no hint: the queue popped {order} (the spilled conversation is {spilled})")
+    assert order[0] == spilled, (
+        f"without a hint the spilled conversation sent first should have kept its place, and the queue "
+        f"popped {order} (spilled = {spilled})")
 
 
 def test_aging_bounds_the_wait_of_a_costly_conversation():
@@ -503,20 +518,21 @@ def test_aging_bounds_the_wait_of_a_costly_conversation():
     differs is the aging bound: at 0 every deferred task is aged, so the order is arrival again and the
     spilled conversation wins, where the test above has the RAM one winning at 2000 ms."""
     log = server_log_path()
-    sp = _admission_server(log, aging=0)
+    sp = _admission_server(log, aging=0, debug=True)
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
         s_prompt, r_prompt = _prepare_two_waiters(sp)
         ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, hint=HINT_INTERACTIVE)
+        text = _log_text(log)
     finally:
         sp.stop()
 
-    print(f"aging 0: measured from the seat freeing, the NVMe conversation started after "
-          f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
-    assert ttft["s"] < ttft["r"], (
-        f"with --slot-defer-aging 0 the order was not arrival again: the spilled conversation sent "
-        f"first started {ttft['s'] * 1000:.0f} ms after the seat freed, the cheaper one {ttft['r'] * 1000:.0f} ms")
+    order, spilled = _deferred_pop_order(text)
+    print(f"aging 0: the queue popped {order} (the spilled conversation is {spilled})")
+    assert order[0] == spilled, (
+        f"with --slot-defer-aging 0 the order was not arrival again: the queue popped {order} "
+        f"(spilled = {spilled})")
 
 
 def _evidence(text, *needles):
