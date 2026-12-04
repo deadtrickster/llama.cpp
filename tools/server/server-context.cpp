@@ -6183,64 +6183,34 @@ private:
 
     // the live draft state follows the checkpoints: the full draft context and the speculative state
     // the llama state payload holds the target context only
-    // the geometry a slot file was written under: the key the cache uses for a state buffer, appended as a trailer
-    // after everything else. A file written by a server whose layout was different (the speculative window, the
-    // context per slot, how many sequences share it, the draft model) is recognised before a byte of it is loaded,
-    // and left where it is - a corrupt file and a file of another geometry are not the same thing, and the restore
-    // script deletes what it reads as the first
-    static constexpr uint32_t SLOT_GEOM_MAGIC = 0x47454d53; // "SMEG" read back to front: the last four bytes
-
+    // the geometry a slot file was written under, beside it: the key this server files a state buffer under. A
+    // sidecar rather than a trailer, because a trailer changes the slot file's size and every reader of it - a
+    // script, a test, a shipping tool - has its own idea of what that size means. A file whose sidecar is missing
+    // (written before this existed, or copied on its own) restores exactly as it always did
     void save_slot_geometry(const std::string & filepath) const {
-        const std::string key = build_prompt_cache_model_key();
-        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        std::ofstream ofs(filepath + ".geom", std::ios::binary | std::ios::trunc);
 
         if (!ofs) {
-            return; // a file without the trailer restores as it always did: the trailer only ever refuses
+            return; // no sidecar: the restore falls back to what it always did
         }
 
-        const uint32_t len   = (uint32_t) key.size();
-        const uint32_t magic = SLOT_GEOM_MAGIC;
+        const std::string key = build_prompt_cache_model_key();
 
         ofs.write(key.data(), (std::streamsize) key.size());
-        ofs.write(reinterpret_cast<const char *>(&len), sizeof(len));
-        ofs.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
     }
 
-    // the geometry a slot file names, or "" when it carries none (a file written before this existed)
+    // the geometry a slot file names, or "" when it has none
     std::string slot_file_geometry(const std::string & filepath) const {
-        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        std::ifstream ifs(filepath + ".geom", std::ios::binary);
 
         if (!ifs) {
             return std::string();
         }
 
-        const long long size = (long long) ifs.tellg();
+        std::string key;
+        std::getline(ifs, key);
 
-        if (size < 8) {
-            return std::string();
-        }
-
-        uint32_t magic = 0;
-        uint32_t len   = 0;
-
-        ifs.seekg(size - (long long) sizeof(magic));
-        if (!ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic)) || magic != SLOT_GEOM_MAGIC) {
-            return std::string();
-        }
-
-        ifs.seekg(size - (long long) sizeof(magic) - (long long) sizeof(len));
-        if (!ifs.read(reinterpret_cast<char *>(&len), sizeof(len)) || len == 0 || len > 4096 ||
-            (long long) len + 8 > size) {
-            return std::string();
-        }
-
-        std::string key(len, '\0');
-        ifs.seekg(size - 8 - (long long) len);
-        if (!ifs.read(&key[0], (std::streamsize) len)) {
-            return std::string();
-        }
-
-        return key;
+        return key.size() > 4096 ? std::string() : key;
     }
 
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
@@ -6658,7 +6628,7 @@ private:
                         break;
                     }
 
-                    // last, so a reader that seeks from the end finds it: what this file's state layout was
+                    // beside the file: what this file's state layout was, for the next server to compare
                     save_slot_geometry(filepath);
 
                     const int64_t t_end = ggml_time_us();
