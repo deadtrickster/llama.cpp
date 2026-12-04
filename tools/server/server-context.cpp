@@ -4661,19 +4661,16 @@ private:
         // taken now: the ladder below evicts entries and the one it prices can be one of them
         const size_t entry_bytes = cand->spill_bytes;
 
-        // a hybrid or recurrent model's entry carries two things that each take cells: the rows the record names
-        // as groups, and the non-row state, which for those models is a cell per position too. Pricing only the
-        // tokens grew the pool to just past the rows, and the state then asked for cells that were already taken
-        // ("failed to find N available cells in kv cache" right after a restore that reported success)
-        const size_t per_token = ctx_tgt_has_recurrent_state ? 2 : 1;
-
+        // a restore costs what a prefill of the same tokens costs: one cell per position, plus the next token of
+        // every sequence. A recurrent model's non-row state is one row per sequence, not one per position, so the
+        // second cell per token it was once priced as refused conversations the pool had room for
         // found again on every step: an eviction on the way saves a state into the cache and can change the pick
         auto need_more = [&]() -> size_t {
             const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
             if (cur == nullptr) {
                 return 0;
             }
-            const size_t need = per_token * cur->prompt.tokens.size() + 1 + slots.size();
+            const size_t need = cur->prompt.tokens.size() + 1 + slots.size();
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             return need > have ? need - have : 0;
         };
