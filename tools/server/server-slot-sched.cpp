@@ -3033,7 +3033,7 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
     }
 }
 
-bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
+server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_cache_state & state) {
     l2_sink sink;
     sink.main      = &state.data.main;
     sink.drft      = &state.data.drft;
@@ -3044,35 +3044,52 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     return unspill_into(state, sink);
 }
 
-bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
+server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
     bool corrupt = false;
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
     if (state.resident && state.size() > 0) {
-        return true;
+        return L2_READ_OK;
     }
 
     if (state.writing) {
         wait_write(state); // the bytes are in the writer's hands, not the entry's: let the file land
     }
     if (state.resident) {
-        return true; // already in RAM, resident or mirrored
+        return L2_READ_OK; // already in RAM, resident or mirrored
     }
 
+    // test hook, the transient failure the tri-state exists for: LLAMA_SERVER_L2_READ_FAIL_ONCE=1 fails the first
+    // read of the process the way an allocation or an io error would, so a test can prove the caller installs
+    // nothing instead of half a payload
+    {
+        static std::atomic<int> fail_once{std::getenv("LLAMA_SERVER_L2_READ_FAIL_ONCE") != nullptr ? 1 : 0};
+        if (fail_once.exchange(0) == 1) {
+            SRV_WRN(" - L2: failing the read of %s as transient (test hook)\n", state.spill_path.c_str());
+            return L2_READ_TRANSIENT;
+        }
+    }
+
+    // the list the read is about to grow: a transient failure has to leave the entry as the stub it was, and a
+    // checkpoint with bytes but no payload behind them is worse than no checkpoint (load_tgt() answers true for it)
+    const auto ckpts_before = state.prompt.checkpoints;
+
     const bool ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
+
+    if (!ok) {
+        // whatever the read managed to write before it failed goes: the entry is a stub again and the caller
+        // installs nothing. Corrupt is the only answer that lets its file go
+        state.data         = server_prompt_data();
+        state.drft_tail    = common_state_buf();
+        state.prompt.checkpoints = ckpts_before;
+        return corrupt ? L2_READ_CORRUPT : L2_READ_TRANSIENT;
+    }
 
     // for a grouped record, what follows the header is the state a span cannot carry and not the KV. Marked
     // before anything else can look at the entry: from here a write of it as a v4 whole state would put a
     // partial behind a header that promises the conversation, and the ladder drops and rewrites a stale mirror
     // without asking
-    if (!ok) {
-        // the record itself is malformed: this is the one failure that may let the file go (the caller erases on a
-        // false). Anything else - an allocation, an io error, a cancel, a stop - is transient, so it answers true
-        // here: a miss for this turn, and the record stays for the next one instead of being deleted by a bad
-        // afternoon
-        return !corrupt;
-    }
-    if (ok) {
+    {
         // the file stays: the entry is now mirrored (in RAM and on disk), exactly as after a mirror. measured:
         // a 144,700-token conversation came back from disk, the file was unlinked, the conversation lived only
         // in its slot for four minutes, the server crashed, and its next turn found an 88k-token snapshot on
@@ -3083,7 +3100,7 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
             state.main_is_partial = true;
         }
     }
-    return ok;
+    return L2_READ_OK;
 }
 
 bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
@@ -4628,14 +4645,20 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
         }
 
-        if (!it_best->resident && !staged && !unspill(*it_best)) {
-            // unspill_into() answers false only for a malformed record (a transient failure keeps the entry and
-            // retries later), so this is the one that may go
-            SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
+        if (!it_best->resident && !staged) {
+            const auto read = unspill(*it_best);
 
-            erase(it_best);
-
-            return true; // nothing restored, but the slot is untouched
+            if (read == L2_READ_CORRUPT) {
+                SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
+                erase(it_best);
+                return true; // nothing restored
+            }
+            if (read == L2_READ_TRANSIENT) {
+                // the read failed for a reason that may pass and the entry is a stub again: nothing is installed -
+                // a partial payload here would be "restored" into the slot as if it were the conversation
+                SRV_WRN("%s", " - L2: could not read the record back this time - keeping it, this turn prefills\n");
+                return true;
+            }
         }
 
         const int64_t t_start = ggml_time_us();
