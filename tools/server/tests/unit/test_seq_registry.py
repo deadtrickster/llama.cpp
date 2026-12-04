@@ -580,7 +580,10 @@ def test_suspended_generation_gets_compute_within_the_deadline():
     A's yield to B offloads A; B is as long as A and nobody else arrives, so no quantum yield ever fires
     for A's benefit. --slot-resume-after is the bound. Before this A waited for B to finish - the
     resume pass could win a free seat but nothing ever freed one."""
-    bound_ms = 300
+    # 200 ms, not 300: this test's precondition is that B alone takes several bounds, and the CPU build on
+    # this box decodes 2000 tokens in ~1.0 s (measured on the branch point 3b6db2910 as well as on the
+    # branch, so it is the box, not the change). At 300 the whole test was skipped by its own precondition
+    bound_ms = 200
     log = server_log_path()
     sp = _mk(log, n_slots=1, seq_max=1, quantum=8, n_ctx=4096)
     sp.slot_resume_after = bound_ms
