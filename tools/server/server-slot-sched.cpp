@@ -304,6 +304,13 @@ struct server_prompt_cache::l2_fetch_job {
     size_t      bytes = 0;          // what the staging holds, counted against stage_bytes_cap
     int64_t     t_done_ms = 0;      // when it finished, for the TTL that drops an unclaimed read
     bool        corrupt = false;    // the record is malformed (a checksum, a torn section): only then may it go
+
+    // [async] the install enqueued its copies on the context's streams and these bytes are their source: they stay
+    // until the fence is waited, which the mover does off the loop. `release_after_fence`: the loop let the job go
+    // while the copies were still in flight, so the bytes are given back when the fence completes
+    void *            fence      = nullptr;
+    std::atomic<bool> fence_done{false};
+    bool              release_after_fence = false;
 };
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
@@ -2294,6 +2301,18 @@ void server_prompt_cache::mover_worker() {
             queue_bytes -= std::min(queue_bytes, job->bytes);
         }
 
+        if (job->fence != nullptr && !job->fence_done.load()) {
+            // [async] the install's copies are in flight on the backend's stream: waiting them is a device call, so
+            // it happens here and not on the loop. The staging these bytes came from can go once they have landed
+            llama_state_async_wait((llama_state_async *) job->fence);
+            job->fence = nullptr;
+            job->fence_done = true;
+            if (job->release_after_fence) {
+                stage_release(job);
+            }
+            continue;
+        }
+
         if (mover_stop.load()) {
             job->ok   = false;   // stopping: the job is never read, and its task must be released, not held
             job->done = true;
@@ -2452,6 +2471,15 @@ uint64_t server_prompt_cache::submit_fetch_key(const server_prompt_cache_state &
     return job ? job->key : 0;
 }
 
+void server_prompt_cache::fence_fetch(const std::shared_ptr<l2_fetch_job> & job) {
+    if (!job || job->fence == nullptr) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(mover_mtx);
+    mover_queue.push_back(job);
+    mover_cv.notify_one();
+}
+
 size_t server_prompt_cache::poll_fetches() {
     std::unique_lock<std::mutex> lk(mover_mtx);
     const size_t n = mover_done;
@@ -2463,6 +2491,11 @@ void server_prompt_cache::stage_release(const std::shared_ptr<l2_fetch_job> & jo
     // the only place a job's bytes are given back: whoever drops the last reference to an installed or
     // abandoned read frees its accounting with it
     if (!job) {
+        return;
+    }
+    if (job->fence != nullptr && !job->fence_done.load()) {
+        // the backend is still reading these bytes: the accounting goes when the fence is waited
+        job->release_after_fence = true;
         return;
     }
     std::unique_lock<std::mutex> lk(mover_mtx);
@@ -2504,6 +2537,9 @@ void server_prompt_cache::prune_fetches() {
         for (const auto & job : mover_live) {
             if (!job->done || now - job->t_done_ms < stage_ttl_ms) {
                 continue;
+            }
+            if (job->fence != nullptr && !job->fence_done.load()) {
+                continue;   // the backend is still reading these bytes
             }
             gone.push_back(job);
         }
@@ -4679,17 +4715,34 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
             const size_t size = data.size();
             const int64_t t_inst = ggml_time_us();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0);
+
+            // [async] a staged install enqueues its copies on the context's streams and returns: the bytes leave the
+            // loop, and the mover waits the fence before the staging they came from is given back. The copies land on
+            // the streams the decode uses, so this sequence's first batch is ordered behind them
+            llama_state_async * fence = nullptr;
+            const size_t n = staged != nullptr && stage_async
+                ? llama_state_seq_set_data_ext_async(ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0, &fence)
+                : llama_state_seq_set_data_ext      (ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
+                if (fence != nullptr) {
+                    llama_state_async_wait(fence);
+                }
+                drop_fetch(staged);   // its bytes will never be installed
 
                 return false;
             }
+
+            if (fence != nullptr && staged != nullptr) {
+                staged->fence = fence;
+                fence_fetch(staged);
+            }
             // [mover] the install on its own, for the price of a staged restore: this is the part that stays on
             // the loop, and the number that says whether the staging is worth its buffers
-            if (staged) {
+            if (staged != nullptr) {
                 const double ms = (ggml_time_us() - t_inst) / 1000.0;
-                SRV_INF(" - L2:   installed %.3f MiB from staging in %.1f ms (%.2f GiB/s)\n",
+                SRV_INF(" - L2:   %s %.3f MiB from staging in %.1f ms (%.2f GiB/s)\n",
+                        fence != nullptr ? "enqueued" : "installed",
                         size / (1024.0 * 1024.0), ms, ms > 0.0 ? (size / 1073741824.0) / (ms / 1000.0) : 0.0);
             }
         }

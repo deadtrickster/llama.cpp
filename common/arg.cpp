@@ -1948,6 +1948,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_STAGE_MIB"));
     add_opt(common_arg(
+        {"--cache-stage-async"},
+        {"--no-cache-stage-async"},
+        string_format("[mover] install a staged record by enqueueing its tensor copies on the context's own streams, "
+            "so the copy does not hold the server loop (default: %s). A backend with no async copy sets "
+            "synchronously, so this never changes the state - only where the bytes are copied",
+            params.cache_stage_async ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_stage_async = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_STAGE_ASYNC"));
+    add_opt(common_arg(
         {"--cache-restore-unit-mib"}, "N",
         string_format("[cache-restore] read a spilled prompt-cache state back in units of N MiB, yielding to "
             "the task queue between them so a long restore does not hold the server thread. 0 = read it in one "

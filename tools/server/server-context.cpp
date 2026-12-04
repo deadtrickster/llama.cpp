@@ -2537,6 +2537,7 @@ private:
             } else {
                 prompt_cache->stage_bytes_cap = 64ull * 1024 * 1024;   // no tier: one small record at a time
             }
+            prompt_cache->stage_async = params_base.cache_stage_async;
             prompt_cache->start_mover();
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)

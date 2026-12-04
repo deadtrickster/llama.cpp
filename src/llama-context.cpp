@@ -5531,13 +5531,47 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
-size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    // no synchronise: the copies are enqueued on the context's own streams, and the caller keeps `src` alive until
-    // it synchronises. What this does wait for is the work already in flight, which the bookkeeping half
-    // (seq_rm and the cell census) must see
+// the fence an async restore hands back: the backends its copies were enqueued on. Waiting them is a device call,
+// which is why it is safe on a thread that does not own the context
+struct llama_state_async {
+    std::vector<ggml_backend_t> backends;
+};
+
+size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_async ** out) {
+    // no synchronise at the end: the copies are enqueued on the context's own streams, and the caller keeps `src`
+    // alive until the fence is waited. What this does wait for is the work already in flight, which the bookkeeping
+    // half (seq_rm and the cell census) must see
     ctx->synchronize();
 
-    return ctx->state_seq_set_data(seq_id, src, size, flags, /*async*/ true);
+    if (out != nullptr) {
+        *out = nullptr;
+    }
+
+    const size_t n = ctx->state_seq_set_data(seq_id, src, size, flags, /*async*/ true);
+
+    if (n == size && out != nullptr) {
+        auto * fence = new llama_state_async();
+        for (ggml_backend_t b : ctx->backends_list()) {
+            fence->backends.push_back(b);
+        }
+        if (fence->backends.empty()) {
+            delete fence;
+        } else {
+            *out = fence;
+        }
+    }
+
+    return n;
+}
+
+void llama_state_async_wait(llama_state_async * fence) {
+    if (fence == nullptr) {
+        return;
+    }
+    for (ggml_backend_t b : fence->backends) {
+        ggml_backend_synchronize(b);
+    }
+    delete fence;
 }
 
 // a span over rows: see src/llama-ext.h
