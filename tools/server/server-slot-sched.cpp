@@ -1757,6 +1757,27 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         groups.resize(n_groups_all);
     }
 
+    // the list is only worth its ids while the store holds the rows behind them. The disk tier drops a conversation
+    // that aged out (reap_seconds) or that its budget cannot hold, and the punch right after the drop takes the rows
+    // - while the seat that is still writing this conversation keeps its cursor, as it must: a load that installed
+    // nothing leaves the written point alone. Nothing else notices, so without this check every later record of that
+    // conversation names windows which are gone: not a wrong answer, but a conversation the cache can never read
+    // back, because the cursor insists those windows are already on disk and re-extracts nothing. Starting the list
+    // over costs one walk of the seat's own KV, which is the last copy of these rows there is
+    bool list_restarted = false;
+
+    if (packs && !groups.empty()) {
+        const size_t gone = packs->n_missing(groups);
+
+        if (gone > 0) {
+            SRV_WRN(" - L2: the disk tier no longer holds %zu of the %zu group(s) sequence %d names - the record "
+                    "starts over and re-extracts them from the seat\n", gone, groups.size(), seq_id);
+
+            groups.clear();
+            list_restarted = true;
+        }
+    }
+
     if ((int) groups.size() == n_groups_all && !(tail && n_tokens > n_groups_all * group_tokens)) {
         // every whole window this snapshot could cover is already named. writing the list again would make a
         // new record naming the same groups for nothing, and the rows between the last boundary and the tip
@@ -1909,7 +1930,9 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     groups_out = groups;
-    draft_out  = draft_in;
+    // one written point: when the target's list was dropped, the record that named the draft's windows for it went
+    // too, so the draft's rows come out of its context again beside the target's
+    draft_out  = list_restarted ? std::vector<cache_group_id>() : draft_in;
 
     // one window's worth of rows out of one context, named by the window and the bytes: the id is pushed to
     // `list`, and the payload staged unless the store already holds it. 0 = the window held no rows
