@@ -94,8 +94,13 @@ def test_a_pool_spreads_its_records_and_packs_over_its_devices(tmp_path):
     packs = {d: [f for f in fs if f.endswith(".pack")] for d, fs in held.items()}
     ckpt_packs = {d: [f for f in fs if f.startswith("pkc-")] for d, fs in held.items()}
 
-    assert records[dirs[0]] and records[dirs[1]], \
-        f"the records did not spread over the devices: {records}"
+    # records go round-robin by count, so what is guaranteed is that every device was written to - not that
+    # every device still holds one, since the snapshots a later one supersedes are dropped where they lie
+    written = log_lines(text, "wrote through", ".spill")
+
+    assert written and any(dirs[0] in l for l in written) and any(dirs[1] in l for l in written), \
+        f"records went to one device only: {written[-3:]}"
+    assert records[dirs[0]] or records[dirs[1]], f"precondition: no record left on disk: {records}"
     assert sum(len(v) for v in records.values()) >= 4, f"precondition: too few records to see a spread: {records}"
 
     # six conversations at a one-MiB pack cap make the checkpoint store rotate, and rotation is where placement shows
@@ -355,3 +360,42 @@ def test_a_pass_writes_its_groups_through_every_device_at_once(tmp_path):
     assert back["content"] == first["content"], \
         f"a conversation written by several threads at once answers something else: {back['content']!r} != " \
         f"{first['content']!r}"
+
+
+INDEXED = re.compile(r"indexed (\d+) cache entries from disk")
+
+
+def test_a_directory_named_by_slot_save_path_and_cache_dir_is_one_device(tmp_path):
+    """--slot-save-path is always one of the pool's directories, and --cache-dir may name that same directory: it is
+    one device. The parser gives slot_save_path a trailing separator and the pool's list compared the two as
+    strings, so the directory was in the list twice - scanned twice at indexing, so every record in it was
+    indexed twice, and its bytes charged twice against the budget."""
+    dirs = [str(tmp_path / "d0")]
+    os.makedirs(dirs[0])
+
+    # pool_server names the one directory both ways: --slot-save-path and the first --cache-dir
+    server = pool_server(dirs, str(tmp_path / "write.log"))
+    start_pool(server)
+    try:
+        for prompt in PROMPTS[:3]:
+            server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        server.stop()
+
+    n_records = len([f for f in files_by_dir(dirs)[dirs[0]] if f.startswith("l2p-")])
+    assert n_records >= 2, f"precondition: too few records to see a double count: {n_records}"
+
+    server = pool_server(dirs, str(tmp_path / "read.log"))
+    start_pool(server)
+    try:
+        time.sleep(1.0)
+        text = open(str(tmp_path / "read.log")).read()
+    finally:
+        server.stop()
+
+    m = INDEXED.search(text)
+
+    assert m, f"the restart indexed nothing: {log_lines(text, 'L2:')[-6:]}"
+    assert int(m.group(1)) == n_records, \
+        f"{m.group(1)} entries indexed for {n_records} records in the one directory: it was scanned once per name"
