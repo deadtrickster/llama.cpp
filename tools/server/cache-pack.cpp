@@ -1236,6 +1236,26 @@ size_t cache_pack_store::n_missing(const std::vector<cache_group_id> & ids) cons
     return missing;
 }
 
+// the ids a failed job left behind: its rows may have reached the packs, but no record will ever name them, so
+// they are dead - and, unlike a group whose record has not been written yet, they were written by this run, which
+// is exactly what mark_seeded() would have said about them at the next open. Until then they sat in the index at
+// zero references with lived clear, charged to the budget and reclaimable by nothing, until a restart
+void cache_pack_store::orphan(const std::vector<cache_group_id> & ids) {
+    if (ids.empty()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    for (const auto & id : ids) {
+        const auto it = index_.find(own(id));
+
+        if (it != index_.end() && it->second.refs == 0) {
+            it->second.lived = true;
+        }
+    }
+}
+
 namespace {
 
 // whether a range of a file holds no allocated blocks - the same question reclaim() asks before punching, for a
