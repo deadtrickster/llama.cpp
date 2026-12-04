@@ -211,6 +211,11 @@ cursors, its group list). That is metadata and API calls that need the context; 
    `install_groups` on the loop - the same trick one parameter away, `install_groups` taking the staged
    rows instead of calling `read_many` - and the staging buffers are plain host memory, not the pinned
    buffer type `start_mover()` was handed.
+   **What the install costs** (CPU box, 1822-token conversation, 1.133 MiB of state, `set_data_ext` into
+   the KV, timed on its own): **0.30 ms, 3.40 GiB/s, i.e. ~294 ms per GiB**. That is the part stage 1
+   leaves on the loop, and it is why the read going away is not the end of it: a 115k conversation
+   (2.76 GiB) still holds the loop for ~0.8 s while it installs. The install on the GPU box, with pinned
+   staging, is the number that decides how much of stage 2 is worth its hook.
 2. **RAM-tier offload/restore as async copies on a side stream** (`seq_offload`/`seq_restore`), which
    needs the `llama_memory` reserve-and-copy hook above. Fail-before: the same test at the RAM tier.
 3. **Idle-slot saves and checkpoint copies** on the same hook. Smallest total time, but the most call
