@@ -319,6 +319,9 @@ struct server_prompt_cache {
     size_t                                      stage_bytes_peak = 0;
     void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
     void prune_fetches();                                            // drop reads nobody can install (server thread)
+    // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept
+    // until its record leaves the index, which a cancelled task never does
+    std::function<bool(uint64_t)> task_waiting;
     // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
     // idle nothing else would run update_slots() to notice. Set by the server to post a NEXT_RESPONSE
     std::function<void()>                       fetch_wake;

@@ -70,6 +70,16 @@ public:
     // out; a task with no fetch key (0) is always ready. A not-ready task is not moved to the main queue - the
     // one that is ready goes instead
     std::function<bool(uint64_t)> fetch_ready;
+    // is a deferred task still waiting for the read with this key? (the mover's prune asks)
+    bool deferred_with_fetch(uint64_t key) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto & t : queue_tasks_deferred) {
+            if (t.fetch_key == key) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // Get the next id for creating a new task
     int get_new_id();

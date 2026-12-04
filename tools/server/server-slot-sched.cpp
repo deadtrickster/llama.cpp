@@ -2294,7 +2294,9 @@ void server_prompt_cache::mover_worker() {
         }
 
         if (mover_stop.load()) {
-            return;   // stopping: nothing queued is started
+            job->ok   = false;   // stopping: the job is never read, and its task must be released, not held
+            job->done = true;
+            continue;
         }
 
         // the read itself: the same body the live path runs, with its bytes landing in the job's staging. No
@@ -2427,7 +2429,9 @@ bool server_prompt_cache::fetch_ready(uint64_t key) const {
     std::unique_lock<std::mutex> lk(const_cast<std::mutex &>(mover_mtx));
     for (const auto & job : mover_live) {
         if (job->key == key) {
-            return job->done && job->ok;
+            // done, good or bad: a failed read still has to release the task, which then finds a miss in load()
+            // and prefills. Only an unfinished read holds a task
+            return job->done;
         }
     }
     // the job is gone: its bytes are not coming, so the task must not be held for it
@@ -2484,11 +2488,10 @@ void server_prompt_cache::prune_fetches() {
     }
 
     for (const auto & job : gone) {
-        // its record is still indexed? then this is a read a deferred task may yet install; leave it alone
-        const bool wanted = std::any_of(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
-            return !st.resident && fetch_key(st) == job->key;
-        });
-        if (wanted) {
+        // is anyone still waiting for these bytes? A deferred task carries the key of the read it waits for, and
+        // that is the only thing that will install it. No such task - cancelled, relaunched onto another entry,
+        // answered - and the bytes are dead weight, whatever the entry still says
+        if (task_waiting && task_waiting(job->key)) {
             continue;
         }
         SRV_INF(" - L2: dropped a staged read nobody will install (%.1f MiB)\n", job->bytes / 1048576.0);
