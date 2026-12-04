@@ -558,6 +558,49 @@ def test_a_peer_that_is_a_pool_is_read_as_a_pool(tmp_path):
         f"the peer's record was read from {devices or 'no'} device(s), though its rows sit on both: {lines[-4:]}"
 
 
+def test_a_torn_peer_record_is_salvaged_from_the_peers_packs(tmp_path):
+    """A record whose write stopped before its manifest is salvaged to the whole windows the pack store holds.
+    A peer's record was checked against this replica's own packs, which never held its rows, so every torn record
+    on a peer was a lost conversation where the same tear in our own directory was not."""
+    peer = [str(tmp_path / "peer")]
+    own = [str(tmp_path / "own")]
+    for d in peer + own:
+        os.makedirs(d)
+
+    prompt = " ".join(" ".join(_WORDS[i:] + _WORDS[:i]) for i in range(10))
+
+    # a plain transformer: a recurrent model's salvaged prefix is refused on purpose, and that is not this test
+    other = stories_pool_server(peer, str(tmp_path / "peer.log"))
+    start_pool(other)
+    try:
+        other.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(1.5)
+    finally:
+        other.stop()
+
+    records = glob.glob(os.path.join(peer[0], "l2p-*.spill"))
+    assert records, f"precondition: the peer wrote no record: {files_by_dir(peer)}"
+
+    # the tear: a write that stopped before the manifest at the end of the file
+    for path in records:
+        os.truncate(path, os.path.getsize(path) - 128)
+
+    server = stories_pool_server(own, str(tmp_path / "read.log"))
+    server.cache_disk_peer = peer
+    start_pool(server)
+    try:
+        back = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+        time.sleep(0.5)
+        text = open(str(tmp_path / "read.log")).read()
+    finally:
+        server.stop()
+
+    assert back["timings"]["cache_n"] > 0, \
+        f"a peer's torn record was prefilled instead of salvaged to the windows its packs hold: " \
+        f"{log_lines(text, 'usable manifest', 'salvage', 'restored')[-4:]}"
+    assert log_lines(text, "restored"), f"nothing was restored from the peer: {log_lines(text, 'L2:')[-5:]}"
+
+
 def test_a_device_that_refused_is_tried_again_once_its_wait_runs_out(tmp_path):
     """A device that refused the bytes was out of placement for the rest of the run: a disk that filled and was
     then reclaimed, or a device that went away and came back, was never written to again while the rest of the pool
