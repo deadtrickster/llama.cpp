@@ -1260,7 +1260,9 @@ void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & stat
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
     if (it->loading) {
         // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
-        // caller holds - the restore that picked a write-through entry whose own write had not landed yet
+        // caller holds - the restore that picked a write-through entry whose own write had not landed yet. Marked
+        // it is out of every picker, and swept as soon as the caller lets go
+        it->dropped = true;
         return std::next(it);
     }
 
@@ -2230,8 +2232,9 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
     // for other entries too
     uint64_t uid = 0;
     for (const auto & state : states) {
-        if (state.resident || state.uid == 0) {
-            continue; // a resident entry is the normal save's business, not this one's
+        if (state.dropped || state.resident || state.uid == 0) {
+            continue; // a resident entry is the normal save's business, not this one's, and one on its way out is
+                      // not here to be adopted
         }
         if (!state.groups.empty()) {
             // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
@@ -2266,8 +2269,11 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
         if (it->writing) {
             // the seat's own snapshot is still on its way out. this is the point where waiting for it is
             // cheap and the alternative is copying the same rows out of the pool again; the spill path
-            // waits here for the same reason
-            wait_write(*it);
+            // waits here for the same reason. The poll that settles it can drop the entry - a newer record
+            // releasing it, or its own failed write-through - and then there is nothing left to adopt
+            if (!wait_write(*it)) {
+                return false; // the caller saves as usual
+            }
             continue;
         }
 
@@ -3009,15 +3015,52 @@ void server_prompt_cache::poll_writes() {
             }
         }
     }
+
+    // an entry an erase() met a caller inside of is dropped here, at the end of the pass that wanted it gone: the
+    // holder is out of it by the time the next pass runs, and every other drop in this pass took effect already
+    sweep_dropped();
 }
 
-void server_prompt_cache::wait_write(server_prompt_cache_state & state) {
-    while (state.writing) {
+bool server_prompt_cache::wait_write(server_prompt_cache_state & state) {
+    // an entry with no uid has no job of its own: spill() names the entry before it submits, so there is nothing
+    // in flight to wait for and nothing to find the entry by afterwards
+    if (state.uid == 0) {
+        return !state.writing;
+    }
+
+    // by uid, not by the reference: the poll this runs applies every finished job of the pass, and one of them
+    // can be a newer record of the same conversation whose release_superseded drops this entry. After each poll
+    // the entry is found again, and one that is not there is reported gone rather than read
+    const uint64_t uid = state.uid;
+
+    for (;;) {
+        if (!state.writing) {
+            return true;
+        }
         {
             std::unique_lock<std::mutex> lk(l2_mtx);
             l2_cv.wait(lk, [&] { return !l2_done.empty() || (l2_queue.empty() && l2_in_flight == 0); });
         }
         poll_writes();
+
+        const bool alive = std::any_of(states.begin(), states.end(),
+                [uid](const server_prompt_cache_state & st) { return st.uid == uid; });
+        if (!alive) {
+            return false;
+        }
+    }
+}
+
+// an erase() that met a caller inside the entry marks it instead of dropping it: nothing else may take it for a
+// restore, and nothing may free it until the caller is out. This is where they go - at the end of a poll, and
+// before the pickers run in update(), both of which are on the loop thread the callers themselves run on
+void server_prompt_cache::sweep_dropped() {
+    for (auto it = states.begin(); it != states.end(); ) {
+        if (it->dropped && !it->loading) {
+            it = erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -3112,7 +3155,12 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     }
 
     if (state.writing) {
-        wait_write(state); // the bytes are in the writer's hands, not the entry's: let the file land
+        // the bytes are in the writer's hands, not the entry's: let the file land. That poll can drop this entry
+        // (a newer record releasing what it supersedes), and then there is nothing left to read - a miss, and the
+        // caller prefills rather than installing from an entry that is gone
+        if (!wait_write(state)) {
+            return L2_READ_TRANSIENT;
+        }
     }
     if (state.resident) {
         return L2_READ_OK; // already in RAM, resident or mirrored
@@ -4349,8 +4397,8 @@ server_prompt_cache::~server_prompt_cache() {
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
     for (const auto & state : states) {
         // a disk-only index entry does not hold the state in RAM: a save is still worth it; one being
-        // written holds no buffers either
-        if (!state.resident || state.writing) {
+        // written holds no buffers either, and one on its way out is not the cache holding this prompt
+        if (state.dropped || !state.resident || state.writing) {
             continue;
         }
 
@@ -4568,7 +4616,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
-        if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
+        if (it->dropped || lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
         }
