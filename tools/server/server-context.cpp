@@ -6684,6 +6684,26 @@ private:
                             if (!pool_room_for_tokens(*slot, n_packed, "a slot file coming back")) {
                                 throw std::runtime_error("No available space in KV cache for the slot file");
                             }
+                            // [draft-restore] the draft context has its own cells, and the file's state needs as
+                            // many as the conversation it holds. The pool grew for the file above; the draft was
+                            // not in lockstep with it (pool_resize grows it only when it sits at exactly the pool's
+                            // size, and pool_grow_cost prices it only then), so nothing grew it, and
+                            // state_read_meta finds every cell or fails - the slot's checkpoints and its draft state
+                            // were then dropped as "does not match the draft context", on every restart of a slot
+                            // whose conversation is longer than the draft's context. Grow it for what the file
+                            // holds, before either is read
+                            if (ctx_dft != nullptr && (size_t) llama_n_ctx(ctx_dft) < n_packed + 1) {
+                                const int32_t  n_dft = llama_n_ctx(ctx_dft);
+                                const uint32_t n_new = pool_pad(n_packed + 1 + slots.size());
+
+                                if (llama_set_n_ctx(ctx_dft, n_new)) {
+                                    SRV_INF("[pool] draft context %d -> %u cells for the slot file '%s'\n",
+                                            (int) n_dft, n_new, filepath.c_str());
+                                } else {
+                                    SLT_WRN(*slot, "the draft context is %d cells and '%s' holds %zu: its draft "
+                                            "state will not fit\n", (int) n_dft, filepath.c_str(), n_packed);
+                                }
+                            }
                             packed.resize(std::max<size_t>(1, n_packed));
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->seq_id, packed.data(), packed.size(), &n_packed);
                         }
