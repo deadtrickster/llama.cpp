@@ -4696,9 +4696,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
+                    // the draft half of the record does not fit this draft context. The target is already in, and
+                    // it is the conversation: drop the draft's KV and let speculation re-warm. The grouped path
+                    // has done exactly this for as long as it has existed - a whole restore lost to the draft is
+                    // the conversation gone for a cache the model can rebuild
+                    SRV_WRN("the record's draft state (%zu bytes) did not install - keeping the restored target and dropping the draft\n", size);
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
                 }
             }
         }
