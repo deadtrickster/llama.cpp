@@ -1828,3 +1828,78 @@ def test_a_slow_device_does_not_make_a_seat_rewrite_its_conversation(tmp_path):
     assert not reset, \
         (f"a healthy conversation rewrote itself {len(reset)} time(s) while the device was only slow: the ids of a "
          f"batch that has not finished yet are not gone from anything. {reset[:2]}")
+
+
+def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
+    """A record and a slot file are laid out for the geometry they were written under - the context per slot, how
+    many sequences share it, the speculative draft's window, the draft model - and the key carries all of it. A run
+    under another geometry used to find files it could not lay out and fail on them: "mismatched r row size" for
+    every snapshot, and a slot restore that reported a failure, which is what deletes a slot file in a restore
+    script. Now the other geometry's files are not read, not indexed and not removed, and coming back restores.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def mk(parallel: int, log: str):
+        sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=0)
+        sp.n_slots = parallel
+        # the slot's cells are what the slot file holds: an idle pass would have given them back before the save
+        sp.cache_idle_slots = False
+        return sp
+
+    log_a = str(tmp_path / "a.log")
+    server = mk(2, log_a)
+    server.start()
+    try:
+        assert complete_on_slot(server, 0, PROMPT_A)["timings"]["cache_n"] == 0
+        settle_bytes(cache_dir, "pkp-")
+        res = server.make_request("POST", "/slots/0?action=save", data={"filename": "geom.bin"})
+        assert res.status_code == 200, f"the slot file could not be saved: {res.status_code} {res.body}"
+    finally:
+        server.stop()
+
+    before = sorted(n for n in os.listdir(cache_dir) if n == "geom.bin" or n.startswith(("l2p-", "pkp-")))
+    assert "geom.bin" in before, f"precondition: no slot file was written: {sorted(os.listdir(cache_dir))}"
+    assert any(n.startswith("l2p-") for n in before), f"precondition: no record was written: {before}"
+
+    # another geometry: the same model, one sequence instead of two
+    log_b = str(tmp_path / "b.log")
+    server = mk(1, log_b)
+    server.start()
+    try:
+        miss = complete(server, PROMPT_A)["timings"]
+        res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "geom.bin"})
+        text = read_log(log_b)
+    finally:
+        server.stop()
+
+    assert miss["cache_n"] == 0, f"the other geometry's record was read and laid out: {miss}"
+    assert res.status_code == 200, \
+        f"a file of another geometry was reported as a failed restore - which is what a script deletes: " \
+        f"{res.status_code} {res.body}"
+    assert log_lines(text, "another model or geometry"), \
+        f"the skipped records were not said to be of another geometry: {log_lines(text, 'L2:')[-6:]}"
+    assert log_lines(text, "written under another geometry"), \
+        f"the slot file was not recognised as one of another geometry: {log_lines(text, 'L2:')[-6:]}"
+
+    # the other geometry writes its own files, under its own key: what must not happen is any of the first
+    # geometry's files going away
+    after = set(n for n in os.listdir(cache_dir) if n == "geom.bin" or n.startswith(("l2p-", "pkp-")))
+    assert not (set(before) - after), \
+        f"a run under another geometry removed files of the first: {sorted(set(before) - after)}"
+
+    # and back: the geometry that wrote them reads them again
+    log_c = str(tmp_path / "c.log")
+    server = mk(2, log_c)
+    server.start()
+    try:
+        back = complete(server, PROMPT_A)["timings"]
+        res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "geom.bin"})
+        # the restore fills slot 0; the request above may have taken slot 1
+        res_slot0 = res
+    finally:
+        server.stop()
+
+    assert back["cache_n"] > 0, f"the geometry that wrote the record no longer restores from it: {back}"
+    assert res.status_code == 200 and res.body.get("n_restored", 0) > 0, \
+        f"the slot file of this geometry did not restore: {res.status_code} {res.body}"
