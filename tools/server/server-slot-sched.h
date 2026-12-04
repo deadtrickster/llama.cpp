@@ -219,6 +219,15 @@ struct server_prompt_cache {
     // which case update() drops evicted entries as before
     std::string disk_dir;
 
+    // the pool: every directory this replica writes, one per device, the first being disk_dir. Empty = the one
+    // directory. A record goes to them round-robin and a new pack to the least written-to; a group lives in
+    // exactly one of them, and the budget is one figure across all of them
+    std::vector<std::string> disk_dirs;
+    size_t                    record_cursor_ = 0;
+
+    std::vector<std::string> own_dirs() const;
+    std::string record_dir();
+
     // [l2-spill] cap on total spilled bytes, 0 = no limit. Without this the tier
     // grows without bound: spilled entries do not count toward limit_size, which
     // also collapses the size_per_token estimate that drives limit_tokens

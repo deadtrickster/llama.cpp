@@ -1496,7 +1496,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // shared view (common_state_buf copies by refcount, it does not deep-copy) and the entry keeps its own until
     // the file lands, so an entry that is on its way to disk is still readable from RAM while the write runs
     auto job = std::make_shared<l2_write_job>();
-    job->path = disk_dir + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
+    job->path = record_dir() + "/" + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
 
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
@@ -1582,7 +1582,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     }
 
     auto job = std::make_shared<l2_write_job>();
-    job->path    = disk_dir + l2_spill_name(model_key, n_tokens, packed);
+    job->path    = record_dir() + "/" + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
     job->version = l2_record_version(packs_ckpt != nullptr);
 
@@ -1643,12 +1643,13 @@ bool server_prompt_cache::open_packs(std::string & err) {
         return false;
     }
 
-    std::string dir = disk_dir;
-    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) {
-        dir.pop_back();
+    // test hook: a small pack cap makes the placement visible at test scale, since a pack otherwise holds a GiB
+    size_t pack_max = 1ull << 30;
+    if (const char * cap = std::getenv("LLAMA_SERVER_L2_PACK_MAX_MIB")) {
+        pack_max = std::max<size_t>(1, (size_t) std::atoi(cap)) << 20;
     }
 
-    packs = std::make_unique<cache_pack_store>(dir, model_key, group_tokens);
+    packs = std::make_unique<cache_pack_store>(own_dirs(), model_key, group_tokens, pack_max);
 
     if (!packs->open(err)) {
         packs.reset();
@@ -1669,12 +1670,7 @@ bool server_prompt_cache::open_ckpt_store(std::string & err) {
         return false;
     }
 
-    std::string dir = disk_dir;
-    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) {
-        dir.pop_back();
-    }
-
-    packs_ckpt = std::make_unique<cache_pack_store>(dir, model_key, 1, 1ull << 30, "pkc-");
+    packs_ckpt = std::make_unique<cache_pack_store>(own_dirs(), model_key, 1, 1ull << 30, "pkc-");
 
     if (!packs_ckpt->open(err)) {
         packs_ckpt.reset();
@@ -1871,7 +1867,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     job->through = true;
 
     if (!chunk) {
-        job->path   = disk_dir + l2_spill_name(model_key, n_snap, packed);
+        job->path   = record_dir() + "/" + l2_spill_name(model_key, n_snap, packed);
         job->version = version;
 
         job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
@@ -2966,7 +2962,8 @@ void server_prompt_cache::sweep_orphans() {
     }
 
     std::error_code ec;
-    for (const auto & entry : std::filesystem::directory_iterator(disk_dir, ec)) {
+    for (const auto & dir : own_dirs()) {
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) {
             break;
         }
@@ -3004,6 +3001,24 @@ void server_prompt_cache::sweep_orphans() {
         SRV_WRN(" - L2: removing orphaned spill file %s\n", entry.path().c_str());
         unlink_own(entry.path().string(), "a legacy scratch file");
     }
+    }
+}
+
+// the directories this replica writes: the pool's, or the one --slot-save-path names when there is no pool
+std::vector<std::string> server_prompt_cache::own_dirs() const {
+    if (disk_dirs.empty()) {
+        return { disk_dir };
+    }
+    return disk_dirs;
+}
+
+// where the next record goes: round-robin, since a record is small and its cost is the flush rather than the
+// bytes, and spreading them leaves no device the only one a restore reads records from
+std::string server_prompt_cache::record_dir() {
+    const auto dirs = own_dirs();
+    const std::string dir = dirs[record_cursor_ % dirs.size()];
+    record_cursor_++;
+    return dir;
 }
 
 size_t server_prompt_cache::mapped() const {
@@ -3209,12 +3224,12 @@ void server_prompt_cache::index_disk() {
     size_t n_bytes          = 0;
     size_t n_tokens_indexed = 0;
 
-    std::vector<std::string> scan_dirs = { disk_dir };
+    const auto own = own_dirs();
+    std::vector<std::string> scan_dirs = own;
     scan_dirs.insert(scan_dirs.end(), disk_peers.begin(), disk_peers.end());
 
-
     for (const auto & scan_dir : scan_dirs) {
-    const bool scan_peer = scan_dir != disk_dir;
+    const bool scan_peer = std::find(own.begin(), own.end(), scan_dir) == own.end();
 
     std::error_code ec;
     for (const auto & entry : std::filesystem::directory_iterator(scan_dir, ec)) {
@@ -3463,8 +3478,17 @@ bool server_prompt_cache::unlink_own(const std::string & path, const char * why)
     std::error_code ec;
     const auto parent = std::filesystem::path(path).parent_path();
 
-    if (!parent.empty() && !std::filesystem::equivalent(parent, disk_dir, ec)) {
-        SRV_WRN(" - L2: not removing %s: it is not in %s (%s)\n", path.c_str(), disk_dir.c_str(), why);
+    bool own = false;
+    for (const auto & dir : own_dirs()) {
+        std::error_code eq;
+        if (!parent.empty() && std::filesystem::equivalent(parent, dir, eq)) {
+            own = true;
+            break;
+        }
+    }
+
+    if (!own) {
+        SRV_WRN(" - L2: not removing %s: it is not in this replica's directories (%s)\n", path.c_str(), why);
         return false;
     }
 
