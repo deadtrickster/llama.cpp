@@ -713,7 +713,7 @@ struct server_prompt_cache {
     const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr, bool * seat_held = nullptr);
 
     void update();
 };

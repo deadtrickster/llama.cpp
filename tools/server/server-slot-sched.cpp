@@ -4876,7 +4876,7 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * seat_held) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -5014,14 +5014,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 if (staged->plan == nullptr) {
                     const int64_t t_plan = ggml_time_us();
                     staged->plan = llama_state_seq_install_begin(ctx_tgt, data_ptr, size, id_slot, 0);
-                    SRV_INF(" - L2: planned the install of %zu bytes in %.0f ms (the cells are reserved here)\n",
-                            size, (ggml_time_us() - t_plan) / 1000.0);
+                    SRV_INF(" - L2: planned the install of %zu bytes in %.0f ms (the cells are reserved here, seq %d)\n",
+                            size, (ggml_time_us() - t_plan) / 1000.0, (int) id_slot);
                     if (staged->plan == nullptr) {
                         SRV_WRN("%s", " - L2: could not plan the install - installing in one go\n");
                     }
                 }
                 if (staged->plan != nullptr) {
+                    // the plan's cells belong to the sequence this seat is bound to, so the seat is NOT handed back:
+                    // the caller declines the task (it is offered again next pass) and the pump moves the units
                     *not_ready = true;
+                    if (seat_held) {
+                        *seat_held = true;
+                    }
                     if (fetch_key) {
                         *fetch_key = staged->key;
                     }

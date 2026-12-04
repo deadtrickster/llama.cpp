@@ -467,6 +467,12 @@ struct server_sequence {
     // is in the state, and the resume goes back through the prompt loop, not the generation loop
     bool in_prefill = false;
 
+    // [chunk] a staged install is writing this sequence's cells a unit per loop tick. The seat is bound but not
+    // processing, which otherwise makes the sequence a seated-idle resident - evictable, and its cells are then
+    // emptied under the plan (measured: the batch build aborts on pos_min == -1 with n_past > 0). Nothing may
+    // take these cells until the last unit has landed
+    bool installing = false;
+
     // OFFLOADED only: the whole KV state, target and draft
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
@@ -668,8 +674,8 @@ struct server_slot {
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
     // defer the task. False is a completed attempt - restored, or a miss that prefills
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready, uint64_t * fetch_key) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready, uint64_t * fetch_key, bool * seat_held) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, seat_held);
         if (res) {
             // [draft-heal] a new admission starts a clean window, and the heal line reports how the conversation
             // reached the seat: lying in it, from a whole-state record, or from row groups
@@ -2586,7 +2592,8 @@ private:
             } else {
                 prompt_cache->stage_bytes_cap = 64ull * 1024 * 1024;   // no tier: one small record at a time
             }
-            prompt_cache->stage_async = params_base.cache_stage_async;
+            prompt_cache->stage_async   = params_base.cache_stage_async;
+            prompt_cache->stage_chunked = params_base.cache_install_chunks;
             // [mover] the staging is taken from the first device's host buffer type: on CUDA that is pinned memory,
             // and a cudaMemcpyAsync out of pageable memory stages through a pinned bounce synchronously - which is
             // exactly the copy this hook exists to keep off the loop. Null on a host-only build, where the same
@@ -2949,7 +2956,7 @@ private:
     std::vector<server_sequence *> seq_evictable(seq_need need = SEQ_NEED_ID) {
         std::vector<server_sequence *> res;
         for (auto & s : seqs) {
-            if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+            if (s.offloaded() || s.mid_flight() || seq_running(s) || s.installing) {
                 continue;
             }
             res.push_back(&s);
@@ -4991,6 +4998,12 @@ private:
         }
 
         if (match != nullptr) {
+            // [chunk] a seat whose sequence is being installed keeps it: re-seating it onto another sequence leaves
+            // the plan writing cells of a sequence nobody launches (measured: planned seq 1, launched seq 0,
+            // pos_min == -1 with n_past > 0)
+            if (ret->bound() && ret->seq->installing) {
+                return ret;
+            }
             if (match->slot != ret) {
                 if (ret->bound()) {
                     ret->seat_release();
@@ -5019,9 +5032,17 @@ private:
     // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
-    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io, uint64_t * fetch_key) {
+    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io, uint64_t * fetch_key, bool * _seat_held_out) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+
+        // [chunk] a staged restore is planned against THIS seat's sequence, and the plan writes that sequence's
+        // cells. The seat gets its sequence in launch_slot_with_task(), which runs after this - so a fresh seat
+        // would be planned for seq -1 and then bound a different id (measured: pos_min == -1 with n_past > 0).
+        // Bind it here first; a seat that cannot have one is the caller's "no seat" case
+        if (cache_usable && !slot.bound() && seq_new_for(slot, "a restore") == nullptr) {
+            return false;
+        }
 
         // THESE ARE TWO DIFFERENT QUESTIONS and they had one answer.
         //
@@ -5068,8 +5089,9 @@ private:
             const auto lora = get_task_lora(task);
 
             bool not_ready = false;
+            bool seat_held  = false;
 
-            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key)) {
+            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key, &seat_held)) {
                 slot.prompt_clear();
 
                 // with a unified KV cache, the restore can fail because idle sequences still hold the cells
@@ -5079,7 +5101,7 @@ private:
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
 
-                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key)) {
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key, &seat_held)) {
                         slot.prompt_clear();
                     }
                 }
@@ -5092,6 +5114,9 @@ private:
             // [mover] the record is being read off the loop: hand the seat back, take it out of the batch path,
             // and let the fetch's completion put the task back in line
             if (not_ready) {
+                if (seat_held && _seat_held_out != nullptr) {
+                    *_seat_held_out = true;   // [chunk] the install runs here: the seat stays, the task declines
+                }
                 return false;
             }
         }
@@ -6387,6 +6412,14 @@ private:
 
                     const int id_task = task.id;
 
+                    // [chunk] an install that is owed moves one unit here, before the task is offered a seat: the task
+                    // is re-posted while it waits (its seat cannot be handed back), so the pass that re-posts must
+                    // leave the install further on than it found it or the loop never ends
+                    if (prompt_cache) {
+                        const size_t chunk_bytes = (size_t) std::max(1, params_base.cache_restore_unit_mib) * 1024ull * 1024ull;
+                        prompt_cache->pump_installs(ctx_tgt, chunk_bytes);
+                    }
+
                     // selects the seat and binds a sequence to it. the prompt cache is NOT consulted here:
                     // every check below can still defer this task, and a restore before them installs the
                     // conversation into a seat that is then handed back - see launch_prompt_cache()
@@ -6426,7 +6459,25 @@ private:
                     // the task is not deferred past this point
 
                     uint64_t fetch_key = 0;
-                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key)) {
+                    bool     seat_held  = false;
+                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held)) {
+                        if (seat_held && slot->seq != nullptr) {
+                            slot->seq->installing = true;   // its cells are being written: nothing may take them
+                            // and the task must come back to THIS seat: re-posted without a pinned slot, the next
+                            // pass hands it to whichever seat LRU likes, and the install's cells belong to the one
+                            // it was planned on (measured: planned on seq 1, launched on seq 0, pos_min = -1)
+                            task.id_slot = slot->id;
+                        }
+                        if (seat_held) {
+                            // [chunk] the install is planned against THIS seat's sequence and moves a unit per loop
+                            // tick: handing the seat back would let the sequence be reused under the plan (measured:
+                            // the batch build then aborts on pos_min == -1 with n_past > 0). The seat stays bound and
+                            // the task goes back to the FRONT of the queue: next pass it is offered again, with the
+                            // same sequence, and the pump has moved one more unit in between. (Declining, the other
+                            // natural shape, is only legal while yielding - server-queue.cpp:251)
+                            queue_tasks.post(std::move(task), /*front*/ true);
+                            break;
+                        }
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
                         // waits, carrying the read it waits for: the queue will not hand it a seat until those
                         // bytes are here, and the loop decodes for everyone else in the meantime
@@ -6441,6 +6492,7 @@ private:
                     // [hint] the conversation keeps its hint after the seat is given back: the pool's
                     // eviction order reads it (a state that is coming back is worth keeping)
                     if (slot->seq != nullptr) {
+                        slot->seq->installing = false;   // the install is done (or never began)
                         slot->seq->hint_next_turn_at = task.next_turn_at;
                     }
 

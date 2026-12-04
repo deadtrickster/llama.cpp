@@ -1959,6 +1959,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_STAGE_ASYNC"));
     add_opt(common_arg(
+        {"--cache-install-chunks"},
+        {"--no-cache-install-chunks"},
+        string_format("[chunk] plan a staged install once and move it a unit of --cache-restore-unit-mib per loop tick, "
+            "a quarter of the loop's time copying and three quarters decoding (experimental; default: %s)",
+            params.cache_install_chunks ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_install_chunks = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_INSTALL_CHUNKS"));
+    add_opt(common_arg(
         {"--cache-restore-unit-mib"}, "N",
         string_format("[cache-restore] read a spilled prompt-cache state back in units of N MiB, yielding to "
             "the task queue between them so a long restore does not hold the server thread. 0 = read it in one "
