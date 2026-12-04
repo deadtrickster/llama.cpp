@@ -142,13 +142,20 @@ def _stats(stamps):
     return {"p50": _pct(g, 0.50), "p99": _pct(g, 0.99), "max": max(g) if g else 0.0, "n": len(stamps)}
 
 
-def _stream_against_a_prefill(n_batch, chunk=None, prompt_tokens=1400, a_tokens=400, hint=None):
+def _stream_against_a_prefill(n_batch, chunk=None, prompt_tokens=1400, a_tokens=400, hint=None, n_ubatch=None):
     """A streams while B prefills, and what A saw is measured per token. Merged batching
     (--decode-per-prefill 0) gives A exactly one token per prefill batch, so the tokens A gets while B
     prefills count B's batches, and its worst gap in that window is one batch long."""
     log = server_log_path()
     sp = _mk(log, model="mamba", n_slots=2, n_ctx=8192, n_batch=n_batch, decode_per_prefill=0)
     sp.prefill_chunk = chunk
+    # the cap is clamped to the micro-batch (a chunk that can never reach the near-end checkpoint offsets takes a
+    # checkpoint on every pass), so a cap below -ub is a no-op by design: an arm that means to test a small chunk
+    # has to make the micro-batch small with it
+    if n_ubatch:
+        sp.n_ubatch = n_ubatch
+    elif chunk:
+        sp.n_ubatch = min(n_batch, chunk)
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
@@ -228,6 +235,17 @@ def test_the_prefill_chunk_bounds_the_gap_of_a_neighbour():
     assert on["whole"]["max"] <= off["whole"]["max"], (
         f"the cap made A's whole-stream worst gap worse: {on['whole']['max']:.2f} s against "
         f"{off['whole']['max']:.2f} s")
+
+    # a cap below -ub is clamped to it: the near-end checkpoint offsets are 4 + n_ubatch tokens from the tip,
+    # and a chunk that can never reach them takes a checkpoint on every pass. So 256 with -ub 512 must behave
+    # like 512, not like 256
+    tiny = _stream_against_a_prefill(n_batch=512, chunk=256, n_ubatch=512)
+    same = _stream_against_a_prefill(n_batch=512, chunk=512, n_ubatch=512)
+    _report("chunk 256, -ub 512 (clamped)", tiny)
+    _report("chunk 512, -ub 512", same)
+    assert _pct(tiny["gaps"], 0.99) >= 0.65 * _pct(same["gaps"], 0.99), (
+        f"a cap of 256 with -ub 512 produced a {_pct(tiny['gaps'], 0.99) * 1000:.0f} ms gap against "
+        f"{_pct(same['gaps'], 0.99) * 1000:.0f} ms for 512: the clamp did not hold")
 
 
 def _ttft_arm(log, prompt, *, cache_ram, disk, cache_disk, env, n_neighbours=1, spill_seconds=0):
