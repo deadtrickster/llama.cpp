@@ -308,6 +308,7 @@ struct server_prompt_cache {
     std::deque<std::shared_ptr<l2_fetch_job>>   mover_queue;
     std::vector<std::shared_ptr<l2_fetch_job>>  mover_live;     // submitted, not yet claimed by the loop
     size_t                                      mover_done   = 0; // completed jobs the loop has not polled
+    size_t                                      queue_bytes  = 0; // what the queued, unstarted jobs reserved
     bool                                        mover_stop   = false;
     ggml_backend_buffer_type_t                  stage_buft   = nullptr; // pinned host memory, when there is one
     // [mover] what the staging is holding: every live job's bytes, the cap it may reach, and how long a
