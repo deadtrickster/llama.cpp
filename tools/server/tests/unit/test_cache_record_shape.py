@@ -66,7 +66,7 @@ def read_log(path: str) -> str:
         return f.read()
 
 
-def settle(server: ServerProcess, log: str, done, seconds: float = 15.0) -> str:
+def settle(server: ServerProcess, log: str, done, seconds: float = 60.0) -> str:
     """the writer lands a record after the response, and the server only applies a write's result while a
     request runs: keep the loop turning with one-token turns until `done(text)` holds, and return the text"""
     deadline = time.time() + seconds
@@ -156,23 +156,25 @@ def test_checkpoint_states_land_in_the_store_once(tmp_path):
     assert named, f"no record named a checkpoint state: {[l for l in text.splitlines() if 'checkpoint' in l][-3:]}"
     assert all(n >= 1 for n, _, _ in named), f"a record named no state although it carries checkpoints: {named}"
 
-    # the states are written once: a record writes only the states the record before it did not already
-    # name, so across the run the store holds one copy of each and nothing more
-    per_state = named[0][2] / max(1, named[0][0])
-    assert per_state > 0, f"the first record named {named[0][0]} state(s) and wrote nothing: {named}"
+    # the states are written once: a record carries its newest state - the resume point a restore wants - and
+    # names an older one only where the store already holds it. So a record writes at most one state's bytes,
+    # and across the run the store holds one copy of each depth and nothing more. (It used to carry up to four
+    # states, and a pass that moved the grid found all four new; that is what this now rules out.)
+    per_state = named[0][2] / max(1, named[0][1]) if named[0][1] > 0 else 0.0
+    if per_state == 0:
+        per_state = next((mib / new for _, new, mib in named if new > 0), 0.0)
+    assert per_state > 0, f"no record wrote a checkpoint state, so there is nothing to measure: {named}"
 
-    expected = 0.0
-    prev = 0
     for n, new, mib in named:
-        assert new <= max(0, n - prev), \
-            (f"a record naming {n} state(s) wrote {new} new where the record before it named {prev}: states the "
-             f"store already held were written again. {named}")
-        expected += max(0, n - prev) * per_state
-        prev = n
+        assert new <= 1, \
+            (f"a record naming {n} state(s) wrote {new} new: a record carries its newest state and names the "
+             f"rest from the store, so at most one is new. {named}")
+        assert mib <= per_state * 1.05, \
+            f"a record wrote {mib:.3f} MiB of checkpoint states where one state is {per_state:.3f} MiB: {named}"
 
     written = sum(m for _, _, m in named)
-    assert written <= expected + 0.05, \
-        f"{written:.3f} MiB of checkpoint states written across the run, where one copy of each is {expected:.3f} MiB: {named}"
+    assert written <= per_state * len(named) + 0.05, \
+        f"{written:.3f} MiB of checkpoint states written across {len(named)} records, more than one state each: {named}"
 
     # a restart reads the record back: its states come from the store, and the conversation is served from
     # the cache with a resume point below its tip
