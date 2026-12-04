@@ -4911,6 +4911,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 }
                 drop_fetch(staged);   // its bytes will never be installed
 
+                // [draft-state] the same rule install_groups()' rollback carries: a seat that is about to prefill
+                // this conversation must not keep a draft KV holding the one that had the seat before, or every
+                // speculative batch is rejected and the task runs at acceptance 0
+                if (ctx_dft != nullptr) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                    SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) id_slot);
+                }
+
                 return false;
             }
 
