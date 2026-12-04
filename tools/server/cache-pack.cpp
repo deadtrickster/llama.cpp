@@ -469,9 +469,28 @@ uint64_t cache_pack_store::next_seq_in(size_t d) const {
     return next;
 }
 
+// a pack whose first write failed: write_at removed the file, so the slot holds nothing and must not be counted as
+// a sequence number, chosen again, or charged for bytes it never took. Called under mtx_, with the pack the failed
+// write was the first group of
+void cache_pack_store::drop_pack(cache_pack_store::pack & p) {
+    const size_t d = (size_t) std::max(p.dir, 0);
+
+    if (d < appended_.size()) {
+        appended_[d] -= std::min(appended_[d], p.cursor);
+    }
+
+    if (d < current_.size() && current_[d] >= 0 && (size_t) current_[d] < packs_.size() &&
+        &packs_[current_[d]] == &p) {
+        current_[d] = -1;
+    }
+
+    p.removed = true;
+    p.cursor  = 0;
+    p.file    = 0;
+}
+
 cache_pack_store::pack & cache_pack_store::current_pack() {
     const size_t d = least_busy_dir();
-
     if (current_[d] >= 0 && !packs_[current_[d]].removed && packs_[current_[d]].cursor < pack_max_bytes_) {
         return packs_[current_[d]];
     }
@@ -712,6 +731,12 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
         if (!write_into(p, offset, why)) {
             dir_refused(p.dir, why);
             err = why;
+
+            if (offset == 0) {
+                // its first group did not land: write_at removed the file, and the slot goes with it
+                drop_pack(p);
+            }
+
             continue;
         }
 
@@ -721,6 +746,7 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
         e.pack   = current_[p.dir];
         e.offset = offset;
         e.size   = n;
+        e.ours   = true; // this run wrote it, so the placement figure holds its bytes
 
         index_.emplace(key, e);
 
@@ -926,29 +952,18 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
                     // groups it did not write go to the devices that are left
                     dir_refused((int) d, refusals[d]);
 
-                    // a pack whose first group did not land holds nothing - write_at removed its file - but the
-                    // slot stayed, with its cursor and its share of this run's figure: the next attempt opened a
-                    // new name, and a disk that was full minted one empty pack per attempt, each of them a phantom
-                    // the placement weighed and the sequence counted. The slot goes, and its bytes with it
-                    const slot & lost = slots[by_device[d][n_done[d]]];
-
-                    if (lost.offset == 0) {
-                        pack & p = packs_[lost.pack_index];
-
-                        if ((size_t) p.dir < appended_.size()) {
-                            appended_[p.dir] -= std::min(appended_[p.dir], p.cursor);
-                        }
-                        if ((size_t) p.dir < current_.size() && current_[p.dir] == (int) lost.pack_index) {
-                            current_[p.dir] = -1;
-                        }
-
-                        p.removed = true;
-                        p.cursor  = 0;
-                        p.file    = 0;
-                    }
-
                     for (size_t k = n_done[d]; k < by_device[d].size(); ++k) {
-                        todo.push_back(slots[by_device[d][k]].i);
+                        const slot & s = slots[by_device[d][k]];
+
+                        // a pack whose first group did not land holds nothing - write_at removed its file - but
+                        // the slot stayed, with its cursor and its share of this run's figure. A batch can open
+                        // more than one of those, on one device or several: every one goes, so a disk that is
+                        // full leaves no pack name per attempt behind
+                        if (s.offset == 0) {
+                            drop_pack(packs_[s.pack_index]);
+                        }
+
+                        todo.push_back(s.i);
                     }
                 }
             }
