@@ -289,6 +289,41 @@ struct server_prompt_cache {
     size_t pending_release_bytes()  const;                // RAM that in-flight spills will release
     size_t pending_release_tokens() const;
 
+    //
+    // [mover] the read side, off the server thread.
+    //
+    // A restore used to read the record on the loop: the file, its checkpoint states and the row groups,
+    // with `restore_yield` draining the task queue between units - which services HTTP and never gives the
+    // GPU back to another conversation. The read now runs on `mover_thread` into staging buffers, and the
+    // loop installs from them when the job says it is done; the loop keeps only the llama_* install calls
+    // (llama_context is not thread-safe) and the metadata commit.
+    //
+    // Staging is pinned where the device offers a pinned host buffer type (CUDA), so the install is a
+    // device-to-device-rate copy rather than a bounce through pageable memory; on a CPU-only build there is
+    // no such type and it is plain aligned memory.
+    struct l2_fetch_job;
+    std::thread                                 mover_thread;
+    std::mutex                                  mover_mtx;
+    std::condition_variable                     mover_cv;
+    std::deque<std::shared_ptr<l2_fetch_job>>   mover_queue;
+    std::vector<std::shared_ptr<l2_fetch_job>>  mover_live;     // submitted, not yet claimed by the loop
+    size_t                                      mover_done   = 0; // completed jobs the loop has not polled
+    bool                                        mover_stop   = false;
+    ggml_backend_buffer_type_t                  stage_buft   = nullptr; // pinned host memory, when there is one
+
+    void mover_worker();
+    // the fetch for this entry: the one in flight, the one that finished, or null. Asked by load() before a
+    // restore, so an entry is read at most once per generation
+    std::shared_ptr<l2_fetch_job> find_fetch(const server_prompt_cache_state & state) const;
+    // start reading this entry's record off the loop. Returns the job, in flight or already done
+    std::shared_ptr<l2_fetch_job> submit_fetch(const server_prompt_cache_state & state);
+    // how many fetches finished since the last call (server thread): each one may have a deferred task
+    // waiting for it, and the queue re-queues that task by itself when it is asked
+    size_t poll_fetches();
+    // forget a finished fetch whose entry is gone (an eviction, a rewrite, a shutdown)
+    void drop_fetch(const std::shared_ptr<l2_fetch_job> & job);
+    void wait_fetches();
+
     // how much resident RAM may sit in entries queued for the disk and still count as made room: a spill frees
     // nothing until its file lands, so a writer that is behind must not be handed the whole tier to queue
     size_t pending_release_cap() const { return limit_size / 2; }
@@ -440,8 +475,26 @@ struct server_prompt_cache {
     // copy of the conversation a crash leaves
     void release_superseded(const server_prompt_cache_state & state);
 
+    // [mover] where a record's bytes land: the entry's own buffers (a read on the server thread) or a
+    // fetch job's staging (the same read on the mover thread, then installed from there). One body reads
+    // a record either way, so a staged restore and a live one cannot drift apart
+    struct l2_sink {
+        common_state_buf * main      = nullptr;
+        common_state_buf * drft      = nullptr;
+        common_state_buf * tail      = nullptr;
+        common_state_buf * drft_tail = nullptr;
+        // where the checkpoint states go, ascending by depth. The live path points this at the entry's own
+        // prompt and skips a state it already has; a staged read fills a list of its own, which
+        // install_groups() merges into the entry at install
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> * ckpts = nullptr;
+        bool entry_prompt = true;
+    };
+
     // read an entry's bulk buffers back from disk
     bool unspill(server_prompt_cache_state & state);
+    // the same read, into `sink`. Whatever the sink is, the entry's identity (`state`) is what says which
+    // record is being read and which groups it is expected to name
+    bool unspill_into(server_prompt_cache_state & state, l2_sink & sink);
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
