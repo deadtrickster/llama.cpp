@@ -2175,6 +2175,35 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 }
 
 
+// a punch the request thread left for a pass in flight, run on the writer's thread between jobs: the lock a
+// batch holds is free here, and the writer is the only thing that takes it, so this never waits for anyone
+// and no request thread ever waits for a batch. Called after every job and before the worker leaves
+void server_prompt_cache::punch_pending_now() {
+    struct target {
+        cache_pack_store * store;
+        const char      * what;
+    };
+
+    for (const auto & t : { target { packs.get(), "row groups" }, target { packs_ckpt.get(), "checkpoint states" } }) {
+        if (t.store == nullptr || !t.store->punch_pending()) {
+            continue;
+        }
+
+        std::string err;
+
+        const size_t got = t.store->reclaim(err);
+
+        if (!err.empty()) {
+            SRV_WRN(" - L2: reclaiming %s: %s\n", t.what, err.c_str());
+        }
+
+        if (got > 0) {
+            SRV_INF(" - L2: punched %.3f MiB of %s no record names, the punch the last pass deferred (%s)\n",
+                    got / (1024.0 * 1024.0), t.what, t.store->summary().c_str());
+        }
+    }
+}
+
 void server_prompt_cache::l2_worker() {
     for (;;) {
         std::shared_ptr<l2_write_job> job;
@@ -2182,6 +2211,8 @@ void server_prompt_cache::l2_worker() {
             std::unique_lock<std::mutex> lk(l2_mtx);
             l2_cv.wait(lk, [&] { return l2_stop || !l2_queue.empty(); });
             if (l2_queue.empty()) {
+                lk.unlock();
+                punch_pending_now();
                 return; // stopping, nothing left
             }
             job = std::move(l2_queue.front());
@@ -2356,6 +2387,11 @@ void server_prompt_cache::l2_worker() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(d)));
             }
         }
+
+        // between jobs, with no batch in flight and before the result is visible to the server thread: a punch
+        // the request thread had to leave runs here, where nothing waits for it. Done before the job is handed
+        // back, so the server thread cannot see the finished pass and take the punch itself
+        punch_pending_now();
 
         // the buffers go back with the result: the server thread decides what stays resident
         {

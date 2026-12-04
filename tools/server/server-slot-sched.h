@@ -278,6 +278,9 @@ struct server_prompt_cache {
     uint64_t                                    uid_next     = 1;
     void l2_worker();
     void l2_enqueue(std::shared_ptr<l2_write_job> job);
+    // the writer's own thread, between jobs: a punch the request thread had to leave for a pass in flight runs
+    // here, where the write lock is free, instead of at whatever pass looks next
+    void punch_pending_now();
     void poll_writes();                                   // apply finished writes (server thread)
     void wait_write(server_prompt_cache_state & state);   // block until this entry's write has landed
     void wait_writes();                                   // block until nothing is in flight
