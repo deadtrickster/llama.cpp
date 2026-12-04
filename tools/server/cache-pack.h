@@ -305,6 +305,7 @@ private:
     bool   seeded_ = false;
     size_t n_torn_records_ = 0;
     bool   deferred_ = false; // the last reclaim() found a batch in flight and left the punch for the next pass
+    int    deferred_streak_ = 0; // how many passes in a row that happened: after four the punch waits for one
 
     mutable std::mutex mtx_;
     // held by the writer threads for the whole batch they are writing, which happens without the index lock.
