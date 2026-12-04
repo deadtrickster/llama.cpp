@@ -2383,20 +2383,10 @@ private:
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
             // a trailing separator and a --cache-dir may name the same directory without one, so they are compared
-            // as paths and not as strings: as strings the first directory was in the pool twice - two devices
+            // as directories and not as strings: as strings the first directory was in the pool twice - two devices
             // where there is one, its records indexed twice, its bytes charged twice against the budget
             const auto same_path = [](const std::string & a, const std::string & b) {
-                if (a == b) {
-                    return true;
-                }
-
-                std::error_code ec_a;
-                std::error_code ec_b;
-
-                const auto pa = std::filesystem::weakly_canonical(a, ec_a);
-                const auto pb = std::filesystem::weakly_canonical(b, ec_b);
-
-                return !ec_a && !ec_b && pa == pb;
+                return l2_same_directory(a, b);
             };
 
             std::vector<std::string> pool_dirs;
