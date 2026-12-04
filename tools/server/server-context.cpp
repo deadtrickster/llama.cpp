@@ -2609,6 +2609,10 @@ private:
         queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
+        // a staged read nobody is waiting for any more is dropped (cancelled, relaunched elsewhere, answered)
+        if (prompt_cache) {
+            prompt_cache->task_waiting = [this](uint64_t key) { return queue_tasks.deferred_with_fetch(key); };
+        }
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
