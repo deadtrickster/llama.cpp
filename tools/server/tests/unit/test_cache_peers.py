@@ -315,6 +315,35 @@ def test_indexing_under_a_small_budget_does_not_remove_a_peers_records(tmp_path)
          "\n".join([l for l in text.splitlines() if "disk budget" in l or "not removing" in l][-4:]))
 
 
+def test_our_own_records_are_not_removed_to_make_room_for_a_peers(tmp_path):
+    """The same loop charges every candidate against the budget, and a peer's record is a view of a file on the
+    peer's disk: with a peer directory about the size of ours, the peer's records spent the whole figure and this
+    replica's own conversations were unlinked at startup - over the budget while indexing, to make room for bytes
+    it does not hold. The peer's record was dropped from the index on the way, so the work was wasted as well."""
+    mine = str(tmp_path / "mine")
+    write_a_conversation(mine, str(tmp_path / "mine-first.log"), prompt=PROMPT_OTHER)
+    ours = sorted(n for n in peer_files(mine) if n.startswith("l2p-"))
+    assert ours, f"precondition: this replica wrote no record of its own: {sorted(peer_files(mine))}"
+
+    peer = str(tmp_path / "peer")
+    for i in range(9):
+        write_a_conversation(peer, str(tmp_path / f"peer{i}.log"), prompt=PROMPT + f" Turn {i}. " * 3)
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_disk=1)   # 1 MiB
+    server.start()
+    try:
+        timings = complete(server, PROMPT_OTHER)["timings"]
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    survived = sorted(n for n in peer_files(mine) if n.startswith("l2p-"))
+    assert survived == ours, \
+        ("this replica's own records were removed to make room for a peer's, which are on the peer's disk: "
+         f"{survived} against {ours}. " + "\n".join([l for l in text.splitlines() if "disk budget" in l][-4:]))
+    assert timings["cache_n"] > 0, f"our own conversation was not restored from our own directory: {timings}"
+
+
 def test_a_ladder_degrade_does_not_unlink_a_peers_record(tmp_path):
     """The cache ladder drops a stale mirror when it degrades an entry: an entry restored from a peer is resident
     with the peer's path, and that drop unlinked the peer's file."""

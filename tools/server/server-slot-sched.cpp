@@ -3634,16 +3634,18 @@ void server_prompt_cache::index_disk() {
         if (c.n_tokens < 0) {
             continue;
         }
-        if (limit_disk > 0 && budget + c.bytes > limit_disk) {
-            // the budget is this replica's: a peer's record is dropped from the index and stays on the peer's disk
-            if (!c.from_peer) {
-                SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
-                        c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
-                unlink_own(c.path, "over the budget while indexing");
-            }
+        // the budget is this replica's disk, and a peer's record is a view of a file on the peer's disk: charging
+        // it here spent the budget on bytes we do not hold, and our own conversations were unlinked to make room
+        // for them. A peer's record is indexed whatever our figure says, and it never counts against it
+        if (!c.from_peer && limit_disk > 0 && budget + c.bytes > limit_disk) {
+            SRV_WRN(" - L2: disk budget exhausted while indexing, removing %s%s\n",
+                    c.path.c_str(), c.superseded ? " (superseded snapshot)" : "");
+            unlink_own(c.path, "over the budget while indexing");
             continue;
         }
-        budget += c.bytes;
+        if (!c.from_peer) {
+            budget += c.bytes;
+        }
         if (n_kept != (size_t) (&c - found.data())) {
             found[n_kept] = std::move(c);
         }
