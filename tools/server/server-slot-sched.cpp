@@ -1812,15 +1812,16 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         groups.resize(n_groups_all);
     }
 
-    // the rows this pass is about to name, held from here on. Everything below asks the store what it holds -
-    // n_missing here, and the exists answer stage_window takes - and a punch on the writer's thread between the
-    // question and the submit would take what the answer was about. The hold is let go on every return that does
-    // not hand the ids to a job, and the job's own pin overlaps it for the instants around the submit, so an id this
-    // pass names is never at zero references between here and the record landing
+    // the rows this pass is about to name, held for as long as it is doing so. Everything below asks the store what
+    // it holds - how many of the list it is missing, and the exists answer each window takes - and an answer is only
+    // worth something while the groups behind it cannot be taken: a punch the writer thread runs between jobs could
+    // take them between the answer and the submit, and the record that landed after it would name rows that were
+    // gone. The hold is let go on every return that does not hand the ids to a job, and the job's own pin overlaps
+    // it around the submit, so an id this pass names is never at zero references from the answer to the landing
     std::vector<cache_group_id> held;
 
     struct hold_until_returned {
-        cache_pack_store *            store;
+        cache_pack_store *                  store;
         const std::vector<cache_group_id> * ids;
 
         ~hold_until_returned() {
@@ -1829,16 +1830,6 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             }
         }
     } hold_guard{packs.get(), &held};
-
-    if (packs) {
-        packs->pin(groups);
-        held = groups;
-
-        if (!draft_in.empty()) {
-            packs->pin(draft_in);
-            held.insert(held.end(), draft_in.begin(), draft_in.end());
-        }
-    }
 
     // the list is only worth its ids while the store holds the rows behind them. The disk tier drops a conversation
     // that aged out (reap_seconds) or that its budget cannot hold, and the punch right after the drop takes the rows
@@ -1853,7 +1844,9 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     bool list_restarted = false;
 
     if (packs) {
-        const size_t gone = packs->n_missing(groups) + packs->n_missing(draft_in);
+        // one step, both halves: the groups the store has are held as they are counted. Asking first and pinning
+        // after would leave a window for a punch to take exactly what the answer said was there
+        const size_t gone = packs->pin_missing(groups, held) + packs->pin_missing(draft_in, held);
 
         if (gone > 0) {
             SRV_WRN(" - L2: the disk tier no longer holds %zu of the %zu group(s) sequence %d names - the record "

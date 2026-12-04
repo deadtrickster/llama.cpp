@@ -1288,6 +1288,39 @@ size_t cache_pack_store::n_missing(const std::vector<cache_group_id> & ids) cons
     return missing;
 }
 
+size_t cache_pack_store::pin_missing(const std::vector<cache_group_id> & ids,
+                                     std::vector<cache_group_id> & pinned) {
+    if (ids.empty()) {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    size_t missing = 0;
+
+    for (const auto & id : ids) {
+        if (id.hash_hi == 0 && id.hash_lo == 0) {
+            continue; // a window with no rows: nothing to hold, and never missing
+        }
+
+        const auto key = own(id);
+        const auto it  = index_.find(key);
+
+        if (it != index_.end()) {
+            pinned_[key]++;      // held as it is counted: the answer and the claim are one step
+            pinned.push_back(key);
+            continue;
+        }
+
+        if (pinned_.count(key)) {
+            continue; // an earlier pass of this seat has it on the way in: not missing, and nothing to hold
+        }
+
+        missing++;
+    }
+
+    return missing;
+}
 // the ids a failed job left behind: its rows may have reached the packs, but no record will ever name them, so
 // they are dead - and, unlike a group whose record has not been written yet, they were written by this run, which
 // is exactly what mark_seeded() would have said about them at the next open. Until then they sat in the index at
