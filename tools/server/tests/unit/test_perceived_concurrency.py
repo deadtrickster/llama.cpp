@@ -29,7 +29,7 @@ GAP_BOUND_S = 3.0
 
 
 def _mk(log, n_slots=1, n_ctx=4096, n_batch=None, cache_ram=0, disk=None, cache_disk=None,
-        decode_per_prefill=None, group_tokens=None, env=None, model="tinyllama2"):
+        decode_per_prefill=None, group_tokens=None, env=None, model="tinyllama2", spill_seconds=0):
     # two models, for two reasons: the gap needs one slow enough on a CPU that a prefill batch spans
     # hundreds of milliseconds (mamba-130m), and the restore arms need an attention model, whose state
     # resumes at any depth (a recurrent one only resumes at a checkpoint)
@@ -56,6 +56,8 @@ def _mk(log, n_slots=1, n_ctx=4096, n_batch=None, cache_ram=0, disk=None, cache_
         sp.cache_disk = cache_disk if cache_disk is not None else 256
     if group_tokens is not None:
         sp.cache_group_tokens = group_tokens
+    if spill_seconds:
+        sp.cache_spill_seconds = spill_seconds
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     if env:
         sp.env.update(env)
@@ -228,18 +230,23 @@ def test_the_prefill_chunk_bounds_the_gap_of_a_neighbour():
         f"{off['whole']['max']:.2f} s")
 
 
-def _ttft_arm(log, prompt, *, cache_ram, disk, cache_disk, env, n_neighbours=1):
+def _ttft_arm(log, prompt, *, cache_ram, disk, cache_disk, env, n_neighbours=1, spill_seconds=0):
     """Time to first token for one conversation whose state had to leave its seat, plus the log the arm
     has to prove its mechanism from: the conversation runs, neighbours take the seat and (with a disk
     tier) push its record out of RAM, and the next turn asks for it again."""
     sp = _mk(log, n_slots=1, n_ctx=4096, cache_ram=cache_ram, disk=disk, cache_disk=cache_disk,
-             group_tokens=0 if disk else None, env=env)
+             group_tokens=0 if disk else None, env=env, spill_seconds=spill_seconds)
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
         _stream(sp, prompt, 8, {}, "warm")            # the conversation exists
         for i in range(n_neighbours):                # and loses its seat, and its place in the tier
             _stream(sp, f"Neighbour {i}. " + _long_prompt(sp, 300), 8, {}, f"neighbour{i}")
+        if spill_seconds:
+            # the mirror pass runs on the loop's cadence, and the loop only ticks on a task: wait out the
+            # interval, then give it one to run, so the entry is on disk AND in RAM before the next turn
+            time.sleep(spill_seconds + 0.3)
+            _stream(sp, f"Neighbour 0 again. " + _long_prompt(sp, 300), 1, {}, "tick")
         t0 = time.time()
         out = {}
         _stream(sp, prompt, 8, out, "again")
@@ -275,11 +282,17 @@ def test_time_to_first_token_by_where_the_state_lives():
     finally:
         sp.stop()
 
-    # RAM tier: a neighbour takes the seat, so the state is saved and its cells dropped; the next
-    # turn restores it from the tier without reading a file
+    # RAM tier, mirrored: a neighbour takes the seat, so the state is saved and its cells dropped, and the
+    # periodic mirror puts a copy on disk too - the entry is then `spilled()` AND resident. The next turn must
+    # still be served from RAM, inside the loop: gating the mover on spilled() alone would read the file back,
+    # hand the seat over and defer, turning a RAM hit into a disk restore
     log_ram = server_log_path()
+    ram_dir = take_tmpdir("llama-mirror-")
+    # 40 neighbours, not 10: the mirror pass runs on the loop's own cadence once a second, and the arm has to
+    # live long enough for one to happen - the entry is only "on disk AND in RAM" after it
     ram_ttft, ram_log, ram_timings = _ttft_arm(
-        log_ram, prompt, cache_ram=4096, disk=None, cache_disk=None, env={})
+        log_ram, prompt, cache_ram=4096, disk=ram_dir, cache_disk=256, env={}, spill_seconds=1,
+        n_neighbours=40)
 
     # NVMe: a tier too small to keep the conversations spills the older record to disk, so the next turn has
     # to read it back. 2 MiB holds two of these ~0.3 MiB entries, so the eleventh neighbour is long past the
@@ -308,6 +321,12 @@ def test_time_to_first_token_by_where_the_state_lives():
     assert ram_timings.get("cache_n", 0) >= n_prompt - 1, ram_timings
     assert "L2: restored" not in ram_log, (
         "the RAM arm read a file, so the entry was not in RAM:\n" + _evidence(ram_log, "L2:", "unspill"))
+    assert "mirroring" in ram_log, (
+        "precondition: nothing was mirrored, so the entry was not on disk and a RAM hit was the only path:\n"
+        + _evidence(ram_log, "L2:"))
+    assert "off the loop" not in ram_log, (
+        "a RAM hit went through the mover (a disk read, a seat hand-back and a defer) because the entry was "
+        "mirrored:\n" + _evidence(ram_log, "off the loop", "reading"))
     assert unspill, ("the NVMe arm never read a record back:\n"
                      + _evidence(nvme_log, "L2:", "unspill", "prompt cache", "restored"))
     assert nvme_timings.get("prompt_n") == 1, nvme_timings
