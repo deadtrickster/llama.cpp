@@ -61,6 +61,11 @@ public:
     // Add a new task, but defer until one slot is available
     void defer(server_task && task);
 
+    // [admission] how long a deferred task may lose the seat to a cheaper one before it outranks every
+    // state: past this it is ranked as resident whatever its conversation costs, so nobody starves.
+    // Set once, before start_loop()
+    int64_t deferred_aging_ms = 2000;
+
     // Get the next id for creating a new task
     int get_new_id();
 

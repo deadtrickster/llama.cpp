@@ -29,6 +29,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_CACHE_PROBE, // read-only warmth check, see docs/HARNESS-HINTS.md
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -203,6 +204,23 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
+
+    // [admission] what serving this task costs, from where its conversation's state lives, stamped when
+    // the task is deferred: 0 a resident sequence holds the cells (a pointer move), 1 the prompt cache
+    // has an entry in RAM (a copy), 2 the entry is on NVMe (a read and a copy), 3 nothing (a prefill).
+    // -1 is unstamped, which ranks as 3. See server_context_impl::task_residency_rank()
+    int     residency     = -1;
+    int64_t t_deferred_ms = 0;
+
+    // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
+    // person is waiting on its output, and when this conversation's next turn is expected. Private to a
+    // harness that opted in (docs/HARNESS-HINTS.md); an absent hint, or one this server does not know,
+    // leaves every one of these at its default and the request is served exactly as before.
+    int     lane           = 1;     // 0 interactive (a person is waiting on this answer), 1 result (a job's
+                                    // result feeding the next turn), 2 background (a fold, a title, a probe)
+    bool    human_waiting  = false; // somebody is watching this one stream, not just waiting for its end
+    int64_t next_turn_ms   = -1;    // when this conversation's next turn is expected: 0 not soon, >0 in that
+                                    // many ms, -1 unknown
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
@@ -640,6 +658,13 @@ struct server_task_result_slots : server_task_result {
     // while we can also use std::vector<server_slot> this requires copying the slot object which can be quite messy
     // therefore, we use json to temporarily store the slot.to_json() result
     json slots_data = json::array();
+
+    virtual json to_json() override;
+};
+
+// [probe] the answer to POST /v1/cache/probe: what a request would find, per tier
+struct server_task_result_cache_probe : server_task_result {
+    json data = json::object();
 
     virtual json to_json() override;
 };

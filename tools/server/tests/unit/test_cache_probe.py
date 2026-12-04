@@ -1,0 +1,218 @@
+import os
+import re
+import time
+
+from utils import *
+
+# POST /v1/cache/probe: what would a request find, without running it (docs/HARNESS-HINTS.md).
+#
+# The answer is per tier because the tiers cost different things - the cells of a live sequence (a pointer
+# move), a prompt-cache entry in RAM (a copy), a record on this replica's NVMe (a read and a copy), a
+# record in another replica's directory. `tokens` is the depth a restore would actually resume from, which
+# on a recurrent model is a checkpoint rather than the tip, so a test asserting "the same prompt" would
+# pass a probe that reports the wrong resumable depth.
+
+PROMPT = ("The caravan crossed the desert in the fourth week, counting wells and arguing about maps. "
+          "Water was rationed and the camels were tired, but the guide insisted the oasis was close. ")
+
+
+def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_disk=None, peers=None, n_ctx=8192):
+    sp = ServerPreset.tinyllama2()
+    sp.n_slots = n_slots
+    sp.n_ctx = n_ctx
+    sp.n_batch = 128
+    sp.n_predict = None
+    sp.temperature = 0.0
+    sp.kv_unified = True
+    sp.cache_ram = cache_ram
+    sp.no_cache_idle_slots = cache_ram == 0
+    sp.spec_type = "none"
+    sp.n_threads = 4
+    if disk is not None:
+        sp.slot_save_path = disk
+        sp.cache_disk = cache_disk if cache_disk is not None else 256
+        sp.cache_group_tokens = 0        # whole-state records: one tier decision, no group store
+    if peers:
+        sp.cache_disk_peer = list(peers)
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.log_path = log
+    return sp
+
+
+def _ready(sp, timeout_s=180):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        r = sp.make_request("POST", "/completion", data={
+            "prompt": "a", "n_predict": 1, "temperature": 0.0, "cache_prompt": False})
+        if r.status_code == 200:
+            return
+        time.sleep(0.5)
+    raise AssertionError("server never became ready")
+
+
+def _tokens(sp, text):
+    r = sp.make_request("POST", "/tokenize", data={"content": text})
+    assert r.status_code == 200
+    return r.body["tokens"]
+
+
+def _turn(sp, toks, n_predict=8):
+    """One greedy turn, sent as token ids the way letibot sends them: a string here would be tokenized by
+    the server with a BOS the probe's token list does not have, and every tier would report a prefix of
+    zero for a reason that has nothing to do with the cache."""
+    r = sp.make_request("POST", "/completion", data={
+        "prompt": toks, "n_predict": n_predict, "temperature": 0.0, "cache_prompt": True})
+    assert r.status_code == 200, r.body
+    return r.body
+
+
+def _probe(sp, toks):
+    r = sp.make_request("POST", "/v1/cache/probe", data={"tokens": toks})
+    assert r.status_code == 200, (r.status_code, r.body)
+    return r.body
+
+
+def _tier(body, tier):
+    for t in body["per_tier"]:
+        if t["tier"] == tier:
+            return t["tokens"]
+    raise AssertionError(f"no {tier} in {body}")
+
+
+def _long(sp, n_tokens, prefix=""):
+    text = prefix
+    while len(_tokens(sp, text)) < n_tokens:
+        text += PROMPT
+    return text
+
+
+def _spill(sp, *, neighbours=10):
+    """Push a conversation out of the RAM tier: it runs first, then enough other conversations take the
+    tier that the oldest record goes to disk. Returns its token ids."""
+    toks = _tokens(sp, _long(sp, 400, "Conversation zero. "))
+    _turn(sp, toks)
+    for i in range(neighbours):
+        _turn(sp, _tokens(sp, _long(sp, 300, f"Neighbour {i}. ")))
+    return toks
+
+
+def test_the_probe_reports_each_tier():
+    """vram, ram, disk and none in one process each: the same prompt asked for at three points in its
+    life, and one prompt nothing has ever seen."""
+    # vram: nothing else runs, so the cells are under a resident sequence
+    log = server_log_path()
+    sp = _mk(log, cache_ram=0)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        prompt = _long(sp, 400)
+        toks = _tokens(sp, prompt)
+        _turn(sp, toks)
+        b = _probe(sp, toks)
+        print(f"probe vram: best {b['best']} per_tier {b['per_tier']}")
+        assert b["best"]["tier"] == "vram", b
+        assert b["best"]["tokens"] >= len(toks) - 1, b
+        assert b["best"]["est_restore_ms"] == 0, b
+        cold = _probe(sp, _tokens(sp, "Nothing here has ever been served. " + "x " * 200))
+        assert cold["best"]["tier"] == "none" and cold["best"]["tokens"] == 0, cold
+    finally:
+        sp.stop()
+
+    # ram: a neighbour takes the seat, so the state is saved into the tier and its cells drop
+    log = server_log_path()
+    sp = _mk(log, cache_ram=4096)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        prompt = _long(sp, 400)
+        toks = _tokens(sp, prompt)
+        _turn(sp, toks)
+        _turn(sp, _tokens(sp, _long(sp, 300, "Neighbour. ")))
+        b = _probe(sp, toks)
+        print(f"probe ram: best {b['best']} per_tier {b['per_tier']}")
+        assert b["best"]["tier"] == "ram", b
+        assert b["best"]["tokens"] >= len(toks) - 1, b
+        assert _tier(b, "disk") == 0, b
+    finally:
+        sp.stop()
+
+    # disk: a tier too small to hold the conversations, so the oldest record is read back from NVMe
+    log = server_log_path()
+    disk = take_tmpdir("llama-probe-")
+    sp = _mk(log, cache_ram=8, disk=disk)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)                      # the spill is written by the cache's worker
+        b = _probe(sp, toks)
+        print(f"probe disk: best {b['best']} per_tier {b['per_tier']}")
+        assert b["best"]["tier"] == "disk", (b, _evidence(log, "spilled", "L2:"))
+        assert b["best"]["tokens"] >= 400, b
+    finally:
+        sp.stop()
+
+    # peer: a second replica reads the first one's directory (read-only) and reports it as its own tier
+    log = server_log_path()
+    log2 = server_log_path()
+    disk2 = take_tmpdir("llama-probe2-")
+    sp = _mk(log2, cache_ram=8, disk=disk2, peers=[disk])
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        b = _probe(sp, toks)
+        print(f"probe peer: best {b['best']} per_tier {b['per_tier']}")
+        assert b["best"]["tier"] == "peer", (b, _evidence(log2, "indexed", "peer"))
+        assert b["best"]["tokens"] >= 400, b
+    finally:
+        sp.stop()
+
+
+def test_a_probe_changes_nothing():
+    """A probe that moved the LRU, spilled an entry or read one back would be measuring the state it
+    created. The files are compared with their mtimes, and the log must gain no tier activity."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-probe-ro-")
+    sp = _mk(log, cache_ram=8, disk=disk)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)
+
+        def snapshot():
+            a = []
+            for name in sorted(os.listdir(disk)):
+                st = os.stat(os.path.join(disk, name))
+                a.append((name, st.st_size, st.st_mtime_ns))
+            return a
+
+        before = snapshot()
+        before_text = _read(log)
+        for _ in range(5):
+            b = _probe(sp, toks)
+            assert b["prompt_tokens"] == len(toks)
+        after = snapshot()
+        new_lines = _read(log)[len(before_text):]
+
+        assert before == after, f"the probe changed the cache directory: {sorted(set(before) ^ set(after))}"
+        # everything a probe could have caused, it must not have: no read back, no spill, no eviction
+        assert "unspill: restored" not in new_lines, new_lines[-2000:]
+        assert "L2: spilled" not in new_lines, new_lines[-2000:]
+        assert "purging" not in new_lines, new_lines[-2000:]
+    finally:
+        sp.stop()
+
+
+def _read(path):
+    with open(path, "r", errors="replace") as f:
+        return f.read()
+
+
+def _evidence(log, *needles):
+    try:
+        text = _read(log)
+    except OSError:
+        return ""
+    lines = [line for line in text.splitlines() if any(n in line for n in needles)]
+    return "\n".join(lines[-15:])
