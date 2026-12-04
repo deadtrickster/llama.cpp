@@ -364,6 +364,19 @@ def test_a_pass_writes_its_groups_through_every_device_at_once(tmp_path):
 
 INDEXED = re.compile(r"indexed (\d+) cache entries from disk")
 
+# a log line's stamp, [M.s.ms.us] in the server's log
+STAMP = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)")
+
+
+def log_time(line: str) -> float:
+    m = STAMP.match(line)
+    return int(m.group(1)) * 60 + int(m.group(2)) + int(m.group(3)) / 1000.0 + int(m.group(4)) / 1e6
+
+
+def stamped(text: str) -> list[str]:
+    """the log's lines that carry a stamp: the first few warnings before the server starts do not"""
+    return [line for line in text.splitlines() if STAMP.match(line)]
+
 
 def test_a_directory_named_by_slot_save_path_and_cache_dir_is_one_device(tmp_path):
     """--slot-save-path is always one of the pool's directories, and --cache-dir may name that same directory: it is
@@ -568,3 +581,72 @@ def test_the_only_device_of_a_pool_is_never_out_of_placement_for_good(tmp_path):
     assert log_lines(text, "refused the bytes"), f"precondition: the device never refused: {log_lines(text, 'cache pack')[-4:]}"
     assert [f for f in held[dirs[0]] if f.startswith("l2p-")], \
         f"the one device of the pool refused once and nothing was written to it again: {held}"
+
+
+def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
+    """reclaim() runs on the request thread whenever the budget asks for a punch, and it took the lock a batch of
+    groups holds for its whole length: a request that reached it while a pass was being written to the devices
+    waited for every group of the pass. The lock is now only tried - the punch is the next pass's, and the budget
+    does not read that as "nothing came back" and evict another conversation for it."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    def rotated(first: int) -> str:
+        # ten sentences, each a rotation of the same eighteen words: distinct windows, ~200 tokens
+        parts = []
+        for i in range(10):
+            k = (first + i) % len(_WORDS)
+            parts.append(" ".join(_WORDS[k:] + _WORDS[:k]))
+        return " ".join(parts)
+
+    server = stories_pool_server(dirs, str(tmp_path / "write.log"))
+    server.cache_disk = 0             # no budget: every group no record names is worth a punch
+    server.cache_reap_seconds = 2     # X is reaped, and its groups asked for, two seconds after it was last used
+    server.cache_wt_tokens = 4096     # one batch of six groups per conversation, three per device
+    server.env = {"CUDA_VISIBLE_DEVICES": "",
+                  "LLAMA_SERVER_L2_PACK_MAX_MIB": "1",
+                  # a slow device, a group at a time: X's pass takes ~4.5 s to write, which is the window
+                  "LLAMA_SERVER_L2_GROUP_DELAY_MS": "1500"}
+    start_pool(server)
+    try:
+        server.make_request("POST", "/completion", data={"prompt": rotated(0), "cache_prompt": True})
+        time.sleep(1.0)               # X's answer is back at once; X's pass is still being written, and it goes idle from here
+        server.make_request("POST", "/completion", data={"prompt": rotated(3), "cache_prompt": True})
+        time.sleep(4.3)               # X's pass has landed and aged past the reap age; Z's pass is being written now
+        t0 = time.perf_counter()
+        server.make_request("POST", "/completion", data={"prompt": rotated(6), "cache_prompt": True})
+        waited_ms = (time.perf_counter() - t0) * 1000.0
+        time.sleep(8.0)               # the passes finish and the deferred punch runs
+    finally:
+        server.stop()
+
+    text = open(str(tmp_path / "write.log")).read()
+    lines = stamped(text)
+
+    # W's first update() reaps X and asks for the punch of X's groups while X's pass is still being written
+    reap_at = next((log_time(l) for l in lines if "reaping spilled entry" in l), None)
+
+    assert reap_at is not None, \
+        f"precondition: nothing was reaped, so no punch was asked for: {log_lines(text, 'reap', 'L2:')[-4:]}"
+
+    verdict = next((l for l in lines if log_time(l) >= reap_at
+                    and ("punched" in l or "the punch waits for the next pass" in l)), None)
+
+    assert verdict is not None, f"the punch was asked for and never answered: {log_lines(text, 'reap', 'punch')[-4:]}"
+
+    # the request that asked did not wait for the pass: the server thread came back at once
+    assert waited_ms < 1200, \
+        f"the request that asked for a punch during a pass took {waited_ms:.0f} ms: the punch waited for every group " \
+        f"of the pass ({log_lines(text, 'reaping', 'punched', 'went in through')[-5:]})"
+
+    gap = log_time(verdict) - reap_at
+
+    assert "the punch waits for the next pass" in verdict, \
+        (f"no pass was being written when the punch was asked for, so this run shows nothing: {verdict}" if gap < 0.3
+         else f"the punch waited {gap * 1000:.0f} ms for the pass instead of being deferred: {verdict}")
+
+    # and the punch did run, once the pass was over: the groups are back before the test ends
+    punched = [l for l in lines if "punched" in l and log_time(l) > log_time(verdict)]
+
+    assert punched, f"the punch was deferred and never ran: {log_lines(text, 'reap', 'punch', 'went in through')[-5:]}"
