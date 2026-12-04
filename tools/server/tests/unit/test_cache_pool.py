@@ -650,3 +650,45 @@ def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
     punched = [l for l in lines if "punched" in l and log_time(l) > log_time(verdict)]
 
     assert punched, f"the punch was deferred and never ran: {log_lines(text, 'reap', 'punch', 'went in through')[-5:]}"
+
+
+NEW_PACK = re.compile(r"new pack (\S+) \(device (\d+) of (\d+), ([0-9.]+) MiB written there this run\)")
+
+
+def test_the_bytes_a_device_took_this_run_are_bytes(tmp_path):
+    """Placement sends a new pack to the device with the least written to it this run, and the log says how much
+    that is when the pack rotates. The counter was advanced by each group's end offset in its pack rather than by
+    the group's size, so a pack of five groups read as having taken the sum of five end offsets - two and a half
+    MiB written to a one-MiB pack - and the next pack went wherever that figure said."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    # two conversations in one batch each, twelve groups over two devices at a one-MiB pack cap: a device's
+    # second pack is opened when its first is full, and the line that says so reports the bytes the first one took
+    server = stories_pool_server(dirs, str(tmp_path / "write.log"))
+    server.cache_wt_tokens = 4096
+    start_pool(server)
+    try:
+        for prompt in (" ".join(" ".join(_WORDS[i:] + _WORDS[:i]) for i in range(10)),
+                       " ".join(" ".join(_WORDS[(3 + i) % len(_WORDS):] + _WORDS[:(3 + i) % len(_WORDS)]) for i in range(10))):
+            server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True})
+        time.sleep(2.5)
+        text = open(str(tmp_path / "write.log")).read()
+    finally:
+        server.stop()
+
+    rotations = [m for m in (NEW_PACK.search(l) for l in text.splitlines()) if m and float(m.group(4)) > 0.0]
+
+    assert rotations, f"precondition: no pack rotated with bytes already written: {log_lines(text, 'new pack')[-4:]}"
+
+    for m in rotations:
+        new_pack, reported = m.group(1), float(m.group(4))
+        d = os.path.dirname(new_pack)
+        # what the device held before this pack was opened: every pack of that model there except the new one
+        held = sum(os.path.getsize(p) for p in glob.glob(os.path.join(d, "pkp-*.pack")) if p != new_pack)
+        held /= 1024.0 * 1024.0
+
+        assert abs(reported - held) < 0.01, \
+            f"{reported:.3f} MiB said to be written to {d} before {os.path.basename(new_pack)} was opened, " \
+            f"where its packs hold {held:.3f} MiB: the count is end offsets, not bytes"

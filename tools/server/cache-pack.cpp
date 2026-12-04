@@ -630,7 +630,7 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
         }
 
         p.cursor = padded;
-        appended_[p.dir] += padded;
+        appended_[p.dir] += padded - offset; // the bytes this group took, which is what the placement weighs
         refusals_[p.dir]  = 0; // it took bytes: the next refusal starts its wait from the beginning
 
         std::error_code ec;
@@ -765,7 +765,7 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
                 s.dir        = p.dir;
 
                 p.cursor = s.padded;
-                appended_[p.dir] += s.padded;
+                appended_[p.dir] += s.padded - s.offset; // the bytes this group took, which is what the placement weighs
 
                 slots.push_back(s);
             }
