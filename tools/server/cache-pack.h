@@ -126,6 +126,10 @@ public:
 
     bool exists(const cache_group_id & id) const;
 
+    // does this directory of the pool still take writes? a device that refused the bytes is out for the rest of
+    // the run, and everything that places bytes - a pack, a record - asks before it writes there
+    bool dir_takes_writes(size_t d) const;
+
     // read a group's payload. `verify` recomputes the hash and fails on a mismatch: a torn page then costs one
     // pass over bytes that were read from disk anyway, and the caller treats it as a lost group (the restore
     // fails and the seat prefills) instead of restoring rows that are not the conversation's
@@ -257,9 +261,13 @@ private:
 
     std::vector<pack> packs_;
     std::vector<int> current_;   // the pack being appended to, per directory
+    std::vector<char> dead_;     // 1 once a device refused the bytes: out of placement for the rest of the run
 
-    // which directory a new pack goes to: the least written-to so far, ties to the lower index
+    // which directory a new pack goes to: the least written-to so far among the ones that still take writes, ties
+    // to the lower index. dirs_.size() when every one of them has refused
     size_t least_busy_dir() const;
+    // take a device out of placement: what it already holds is still readable, nothing new goes there
+    void dir_refused(int d, const std::string & why);
     // the next sequence number unused in a directory
     uint64_t next_seq_in(size_t d) const;
 

@@ -91,6 +91,7 @@ cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32
     dirs_.push_back(dir_);
     appended_.push_back(0);
     current_.push_back(-1);
+    dead_.push_back(0);
 }
 
 cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string model_key, int32_t n_window,
@@ -113,6 +114,7 @@ cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string mo
     dirs_     = std::move(trimmed);
     appended_.assign(dirs_.size(), 0);
     current_.assign(dirs_.size(), -1);
+    dead_.assign(dirs_.size(), 0);
     model_key_ = std::move(model_key);
     prefix_    = std::move(prefix);
     read_only_ = read_only;
@@ -340,13 +342,39 @@ bool cache_pack_store::replay(pack & p) {
 }
 
 size_t cache_pack_store::least_busy_dir() const {
-    size_t best = 0;
-    for (size_t d = 1; d < dirs_.size(); ++d) {
-        if (appended_[d] < appended_[best]) {
+    size_t best = dirs_.size();
+
+    for (size_t d = 0; d < dirs_.size(); ++d) {
+        // a device that refused the bytes is out of the pool for the rest of the run: what it already holds is
+        // still there to read, and nothing new goes to it
+        if (dead_[d]) {
+            continue;
+        }
+
+        if (best == dirs_.size() || appended_[d] < appended_[best]) {
             best = d;
         }
     }
+
     return best;
+}
+
+void cache_pack_store::dir_refused(int d, const std::string & why) {
+    if (d < 0 || (size_t) d >= dirs_.size()) {
+        return;
+    }
+
+    dead_[d]    = 1;
+    current_[d] = -1;
+
+    LOG_WRN("cache pack: device %d of %zu (%s) refused the bytes: %s - the pool goes on without it\n",
+            d + 1, dirs_.size(), dirs_[d].c_str(), why.c_str());
+}
+
+bool cache_pack_store::dir_takes_writes(size_t d) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    return d >= dead_.size() || !dead_[d];
 }
 
 uint64_t cache_pack_store::next_seq_in(size_t d) const {
@@ -478,101 +506,131 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
         return true;
     }
 
-    pack & p = current_pack();
+    // the payload and the journal record that points at it land together, on one device. A device that refuses
+    // them - full, read-only, gone - is taken out of the pool for the rest of the run and the same bytes go to
+    // the next one. Nothing here is mirrored, so a device that fails costs the conversations whose groups it
+    // already held; it does not cost the one being written now
+    const auto write_into = [&](pack & p, uint64_t & offset, std::string & why) -> bool {
+        offset = p.cursor;
 
-    const uint64_t offset = p.cursor;
-    const uint64_t padded = align_up(offset + n);
+        const uint64_t padded = align_up(offset + n);
 
-    {
-        // write at the cursor, not at the end: a dead tail a crash left before its journal record is exactly the
-        // space this reuses, and the padding keeps the next group's range out of this one's punch hole. The file
-        // is created in app mode and then reopened in+out because opening for output alone truncates it
         {
-            std::ofstream create(p.path, std::ios::binary | std::ios::app);
+            // write at the cursor, not at the end: a dead tail a crash left before its journal record is exactly the
+            // space this reuses, and the padding keeps the next group's range out of this one's punch hole. The file
+            // is created in app mode and then reopened in+out because opening for output alone truncates it
+            {
+                std::ofstream create(p.path, std::ios::binary | std::ios::app);
 
-            if (!create) {
-                err = "cannot create " + p.path;
+                if (!create) {
+                    why = "cannot create " + p.path;
+                    return false;
+                }
+            }
+
+            std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
+
+            if (!f) {
+                why = "cannot open " + p.path + " for writing";
+                return false;
+            }
+
+            if (!f.seekp((std::streampos) offset)) {
+                why = "cannot seek " + p.path + " to " + std::to_string(offset);
+                return false;
+            }
+
+            if (!f.write(static_cast<const char *>(data), n)) {
+                why = "cannot write " + p.path;
+                return false;
+            }
+
+            if (padded > offset + n) {
+                static const char zeros[ALIGN] = {};
+
+                if (!f.write(zeros, padded - (offset + n))) {
+                    why = "cannot pad " + p.path;
+                    return false;
+                }
+            }
+
+            f.flush();
+
+            if (!f) {
+                why = "cannot flush " + p.path;
+                return false;
+            }
+
+            std::error_code ec;
+
+            p.file = std::filesystem::file_size(p.path, ec);
+
+            if (ec) {
+                why = "cannot stat " + p.path;
                 return false;
             }
         }
 
-        std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
+        record rec;
 
-        if (!f) {
-            err = "cannot open " + p.path + " for writing";
+        rec.magic      = REC_MAGIC;
+        rec.type       = TYPE_APPEND;
+        rec.pos_lo     = id.key.pos_lo;
+        rec.n_window   = id.key.n_window;
+        rec.model_hash = model_hash();
+        rec.hash_hi    = id.hash_hi;
+        rec.hash_lo    = id.hash_lo;
+        rec.offset     = offset;
+        rec.size       = n;
+        rec.crc        = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
+
+        if (!journal_append(p, rec, why)) {
+            // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
+            // tail the index does not claim, and the conversation in RAM never learns the write was attempted
             return false;
         }
 
-        if (!f.seekp((std::streampos) offset)) {
-            err = "cannot seek " + p.path + " to " + std::to_string(offset);
-            return false;
-        }
+        p.cursor = padded;
+        appended_[p.dir] += padded;
 
-        if (!f.write(static_cast<const char *>(data), n)) {
-            err = "cannot write " + p.path;
-            return false;
-        }
+        return true;
+    };
 
-        if (padded > offset + n) {
-            static const char zeros[ALIGN] = {};
-
-            if (!f.write(zeros, padded - (offset + n))) {
-                err = "cannot pad " + p.path;
-                return false;
+    for (size_t attempt = 0; attempt < dirs_.size(); ++attempt) {
+        if (least_busy_dir() == dirs_.size()) {
+            if (err.empty()) {
+                err = "every device of the pool refused the bytes";
             }
-        }
 
-        f.flush();
-
-        if (!f) {
-            err = "cannot flush " + p.path;
             return false;
         }
 
-        std::error_code ec;
+        pack & p = current_pack();
 
-        p.file = std::filesystem::file_size(p.path, ec);
+        uint64_t    offset = 0;
+        std::string why;
 
-        if (ec) {
-            err = "cannot stat " + p.path;
-            return false;
+        if (!write_into(p, offset, why)) {
+            dir_refused(p.dir, why);
+            err = why;
+            continue;
         }
+
+        entry e;
+
+        e.id     = key;
+        e.pack   = current_[p.dir];
+        e.offset = offset;
+        e.size   = n;
+
+        index_.emplace(key, e);
+
+        deduped = false;
+
+        return true;
     }
 
-    record rec;
-
-    rec.magic      = REC_MAGIC;
-    rec.type       = TYPE_APPEND;
-    rec.pos_lo     = id.key.pos_lo;
-    rec.n_window   = id.key.n_window;
-    rec.model_hash = model_hash();
-    rec.hash_hi    = id.hash_hi;
-    rec.hash_lo    = id.hash_lo;
-    rec.offset     = offset;
-    rec.size       = n;
-    rec.crc        = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
-
-    if (!journal_append(p, rec, err)) {
-        // the payload is there and nothing points at it. that is dead space, not damage: reclaim() truncates a
-        // tail the index does not claim, and the conversation in RAM never learns the write was attempted
-        return false;
-    }
-
-    entry e;
-
-    e.id     = key;
-    e.pack   = current_[p.dir];
-    e.offset = offset;
-    e.size   = n;
-
-    index_.emplace(key, e);
-
-    p.cursor = padded;
-    appended_[p.dir] += padded;
-
-    deduped = false;
-
-    return true;
+    return false;
 }
 
 bool cache_pack_store::exists(const cache_group_id & id) const {
