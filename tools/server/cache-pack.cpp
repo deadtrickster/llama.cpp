@@ -196,6 +196,7 @@ bool cache_pack_store::open(std::string & err) {
     std::fill(dead_until_.begin(), dead_until_.end(), 0);
     std::fill(refusals_.begin(), refusals_.end(), 0);
     deferred_       = false;
+    deferred_streak_ = 0;
     seeded_         = false;   // a fresh index has heard from no record yet
     n_torn_records_ = 0;
 
@@ -1261,15 +1262,22 @@ size_t cache_pack_store::reclaim(std::string & err) {
     // a batch of groups may be being written right now by the devices' writer threads, which hold no index lock
     // by design and do hold this one. Punching a hole under one of those writes would put it inside a range
     // somebody is filling, and this runs on the request thread, so it does not wait for the batch: it is tried,
-    // and a punch that cannot run now is the next pass's
+    // and a punch that cannot run now is the next pass's. A pass that has been in flight for several passes in a
+    // row is written back to back with the next one, and a punch that only ever tried would never get in: after
+    // four it waits for the one in flight, which is one batch and no more
     std::unique_lock<std::mutex> io(io_mtx_, std::try_to_lock);
 
     if (!io.owns_lock()) {
-        deferred_ = true;
+        if (++deferred_streak_ < 4) {
+            deferred_ = true;
 
-        return 0;
+            return 0;
+        }
+
+        io.lock();
     }
 
+    deferred_streak_ = 0;
     deferred_ = false;
 
     if (read_only_) {
