@@ -284,6 +284,11 @@ struct server_prompt_cache::l2_write_job {
     size_t bytes_groups         = 0;
     size_t n_groups_new         = 0;
     size_t bytes_groups_written = 0;
+
+    // the ids this job wrote rather than found: they are the ones a failed job leaves behind, and the only ones a
+    // punch may take for it. A group it deduped belongs to whoever wrote it, and is another record's to name
+    std::vector<cache_group_id> wrote;
+    std::vector<cache_group_id> wrote_ckpt;
 };
 
 // [mover] one record being read for a restore, on the mover thread. It carries everything the read needs,
@@ -1807,21 +1812,46 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         groups.resize(n_groups_all);
     }
 
+    // the rows this pass is about to name, held for as long as it is doing so. Everything below asks the store what
+    // it holds - how many of the list it is missing, and the exists answer each window takes - and an answer is only
+    // worth something while the groups behind it cannot be taken: a punch the writer thread runs between jobs could
+    // take them between the answer and the submit, and the record that landed after it would name rows that were
+    // gone. The hold is let go on every return that does not hand the ids to a job, and the job's own pin overlaps
+    // it around the submit, so an id this pass names is never at zero references from the answer to the landing
+    std::vector<cache_group_id> held;
+
+    struct hold_until_returned {
+        cache_pack_store *                  store;
+        const std::vector<cache_group_id> * ids;
+
+        ~hold_until_returned() {
+            if (store != nullptr && !ids->empty()) {
+                store->unpin(*ids);
+            }
+        }
+    } hold_guard{packs.get(), &held};
+
     // the list is only worth its ids while the store holds the rows behind them. The disk tier drops a conversation
     // that aged out (reap_seconds) or that its budget cannot hold, and the punch right after the drop takes the rows
     // - while the seat that is still writing this conversation keeps its cursor, as it must: a load that installed
     // nothing leaves the written point alone. Nothing else notices, so without this check every later record of that
     // conversation names windows which are gone: not a wrong answer, but a conversation the cache can never read
     // back, because the cursor insists those windows are already on disk and re-extracts nothing. Starting the list
-    // over costs one walk of the seat's own KV, which is the last copy of these rows there is
+    // over costs one walk of the seat's own KV, which is the last copy of these rows there is.
+    //
+    // Both lists are checked: the draft's rows are named by the same record, and a draft id that is gone leaves the
+    // same conversation unable to restore its speculation for the rest of the seat's life
     bool list_restarted = false;
 
-    if (packs && !groups.empty()) {
-        const size_t gone = packs->n_missing(groups);
+    if (packs) {
+        // one step, both halves: the groups the store has are held as they are counted. Asking first and pinning
+        // after would leave a window for a punch to take exactly what the answer said was there
+        const size_t gone = packs->pin_missing(groups, held) + packs->pin_missing(draft_in, held);
 
         if (gone > 0) {
             SRV_WRN(" - L2: the disk tier no longer holds %zu of the %zu group(s) sequence %d names - the record "
-                    "starts over and re-extracts them from the seat\n", gone, groups.size(), seq_id);
+                    "starts over and re-extracts them from the seat\n",
+                    gone, groups.size() + draft_in.size(), seq_id);
 
             groups.clear();
             list_restarted = true;
@@ -2022,8 +2052,13 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
         list.push_back(id);
 
-        if (!packs->exists(id)) {
+        // the answer and the claim are one step: the group is held from the moment the store says it has it, so a
+        // punch on the writer's thread cannot take it between the question and the submit. A held group is not
+        // written again - the store has it - and the hold is let go when this pass is done with it
+        if (!packs->exists_and_pin(id)) {
             job->new_groups.emplace_back(id, std::move(buf));
+        } else {
+            held.push_back(id);
         }
 
         return sz;
@@ -2631,6 +2666,8 @@ void server_prompt_cache::l2_worker() {
                     job->n_groups_new++;
                     job->bytes_groups_written += batch[i].n;
                 }
+
+                job->wrote.push_back(batch[i].id);
             }
 
             if (job->status == 0 && !batch.empty()) {
@@ -2672,6 +2709,7 @@ void server_prompt_cache::l2_worker() {
                 if (!deduped[i]) {
                     job->n_ckpt_new++;
                     job->bytes_ckpt_written += batch[i].n;
+                    job->wrote_ckpt.push_back(batch[i].id);
                 }
             }
 
@@ -2954,13 +2992,14 @@ void server_prompt_cache::poll_writes() {
             // the job failed with some of its rows already in the packs: no record names them, and none will - the
             // seat's list is told to start over. They are dead, not mid-write, and their bytes were written by this
             // run: without this they sat in the index at zero references, charged to the budget, punchable by
-            // nothing until a restart walked the journals and called them dead by itself
+            // nothing until a restart walked the journals and called them dead by itself.
+            // Only the ids this job WROTE: a group it deduped belongs to another record that may be landing right
+            // now, and marking that one dead would hand its rows to the next punch
             if (packs) {
-                packs->orphan(job->groups);
-                packs->orphan(job->draft_groups);
+                packs->orphan(job->wrote);
             }
             if (packs_ckpt) {
-                packs_ckpt->orphan(job->ckpt_named);
+                packs_ckpt->orphan(job->wrote_ckpt);
             }
         }
     }
@@ -3795,6 +3834,12 @@ void server_prompt_cache::trim_disk() {
         }
 
         if (reclaim_deferred_) {
+            // nothing to weigh without a budget: a punch it is waiting for cannot make the disk any room it needs,
+            // and the trim has no figure to enforce
+            if (limit_disk == 0) {
+                return;
+            }
+
             // the bytes are on their way back: a pass is being written and the punch runs when it is done. Waiting
             // for it is right only while those bytes cover the overshoot - a deferral under a budget that is
             // already over it, by more than the dead rows it holds, is the budget not being enforced at all, which
@@ -3916,6 +3961,12 @@ void server_prompt_cache::index_disk() {
 
     const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
 
+    // records of another model or another geometry, by the key in their name: not read, not indexed and not
+    // unlinked. A record is keyed by every input that lays out the state - the model and its file, the context per
+    // slot, how many sequences share it, the speculative draft's window and its model - so a run under a different
+    // geometry finds its own key empty and leaves the other's files where they are
+    std::map<std::string, size_t> strangers;
+
     struct candidate {
         std::string          path;
         size_t               bytes;
@@ -3965,8 +4016,17 @@ void server_prompt_cache::index_disk() {
 
         const std::string name = entry.path().filename().string();
 
-        // the model key is part of the name, so another model's entries are never opened
+        // the model key is part of the name, so entries of another key are never opened - and never removed: a
+        // key of another model or of another geometry is somebody else's cache, and it is said out loud instead,
+        // because a silent skip reads exactly like a cache that was lost
         if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".spill") {
+            if (name.rfind(L2_SPILL_PREFIX, 0) == 0 && entry.path().extension() == ".spill") {
+                const size_t key_at  = std::string(L2_SPILL_PREFIX).size();
+                const size_t key_end = name.find('-', name.find('-', key_at) + 1);
+                const std::string other = key_end == std::string::npos ? std::string("?")
+                        : name.substr(key_at, key_end - key_at);
+                strangers[other]++;
+            }
             continue;
         }
 
@@ -4070,6 +4130,19 @@ void server_prompt_cache::index_disk() {
         } else {
             roots.push_back(toks);
         }
+    }
+
+    if (!strangers.empty()) {
+        std::string which;
+        size_t      n = 0;
+
+        for (const auto & [key, count] : strangers) {
+            n += count;
+            which += (which.empty() ? "" : ", ") + key + " (" + std::to_string(count) + ")";
+        }
+
+        SRV_INF(" - L2: %zu record(s) belong to another model or geometry: not read, not indexed, not removed (%s)\n",
+                n, which.c_str());
     }
 
     if (n_superseded > 0) {

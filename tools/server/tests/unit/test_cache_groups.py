@@ -1492,15 +1492,13 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
                  f"the rows are copied out, so those pages only charge the model's own")
 
 
-def test_a_hybrid_restore_prices_its_non_row_state(tmp_path):
-    """A hybrid model's entry takes cells twice over: the rows the record names in groups, and the non-row state,
-    which for such a model is a cell per position as well. The ladder grew the pool to just past the rows, the
-    rows went in, and the state then asked for cells that were already taken - "failed to find N available cells",
-    right after a restore that had reported success, and the conversation was prefilled instead.
+def test_a_hybrid_restore_installs_its_non_row_state(tmp_path):
+    """A hybrid record carries two things: the rows it names in groups, and a non-row state that is one row per
+    sequence, not one per position. The rows go in first and the state is read after them - if the ladder left no
+    cell for it the read fails with "failed to find N available cells" and the conversation is prefilled instead.
 
-    At this model's 256-token context the growth is rounded up past what the state needs, so this test cannot tell
-    the two ladders apart: it is a guard on the path, and the evidence for the fix is the production arithmetic
-    (30720 tokens: 30720 cells of rows plus 30878 of state, against a ladder that asked for 30722)."""
+    And the restore must not ask for that second cell per token: at this model's 256-token context it would grow
+    the pool past what the conversation needs (test_a_restore_needs_the_cells_its_prefill_needed pins that)."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
 
@@ -1828,3 +1826,147 @@ def test_a_slow_device_does_not_make_a_seat_rewrite_its_conversation(tmp_path):
     assert not reset, \
         (f"a healthy conversation rewrote itself {len(reset)} time(s) while the device was only slow: the ids of a "
          f"batch that has not finished yet are not gone from anything. {reset[:2]}")
+
+
+def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
+    """A record and a slot file are laid out for the geometry they were written under - the context per slot, how
+    many sequences share it, the speculative draft's window, the draft model - and the key carries all of it. A run
+    under another geometry used to find files it could not lay out and fail on them: "mismatched r row size" for
+    every snapshot, and a slot restore that reported a failure, which is what deletes a slot file in a restore
+    script. Now the other geometry's files are not read, not indexed and not removed, and coming back restores.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    def mk(parallel: int, log: str):
+        sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=0)
+        sp.n_slots = parallel
+        # the slot's cells are what the slot file holds: an idle pass would have given them back before the save
+        sp.no_cache_idle_slots = True
+        return sp
+
+    log_a = str(tmp_path / "a.log")
+    server = mk(2, log_a)
+    server.start()
+    try:
+        assert complete_on_slot(server, 0, PROMPT_A)["timings"]["cache_n"] == 0
+        settle_bytes(cache_dir, "pkp-")
+        res = server.make_request("POST", "/slots/0?action=save", data={"filename": "geom.bin"})
+        assert res.status_code == 200, f"the slot file could not be saved: {res.status_code} {res.body}"
+    finally:
+        server.stop()
+
+    before = sorted(n for n in os.listdir(cache_dir) if n == "geom.bin" or n.startswith(("l2p-", "pkp-")))
+    assert "geom.bin" in before, f"precondition: no slot file was written: {sorted(os.listdir(cache_dir))}"
+    assert any(n.startswith("l2p-") for n in before), f"precondition: no record was written: {before}"
+
+    # another geometry: the same model, one sequence instead of two
+    log_b = str(tmp_path / "b.log")
+    server = mk(1, log_b)
+    server.start()
+    try:
+        miss = complete(server, PROMPT_A)["timings"]
+        res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "geom.bin"})
+        text = read_log(log_b)
+    finally:
+        server.stop()
+
+    assert miss["cache_n"] == 0, f"the other geometry's record was read and laid out: {miss}"
+    assert res.status_code == 200, \
+        f"a file of another geometry was reported as a failed restore - which is what a script deletes: " \
+        f"{res.status_code} {res.body}"
+    assert log_lines(text, "another model or geometry"), \
+        f"the skipped records were not said to be of another geometry: {log_lines(text, 'L2:')[-6:]}"
+    assert log_lines(text, "written under another geometry"), \
+        f"the slot file was not recognised as one of another geometry: {log_lines(text, 'L2:')[-6:]}"
+
+    # the other geometry writes its own files, under its own key: what must not happen is any of the first
+    # geometry's files going away
+    after = set(n for n in os.listdir(cache_dir) if n == "geom.bin" or n.startswith(("l2p-", "pkp-")))
+    assert not (set(before) - after), \
+        f"a run under another geometry removed files of the first: {sorted(set(before) - after)}"
+
+    # and back: the geometry that wrote them reads them again
+    log_c = str(tmp_path / "c.log")
+    server = mk(2, log_c)
+    server.start()
+    try:
+        back = complete(server, PROMPT_A)["timings"]
+        res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "geom.bin"})
+        # the restore fills slot 0; the request above may have taken slot 1
+        res_slot0 = res
+    finally:
+        server.stop()
+
+    assert back["cache_n"] > 0, f"the geometry that wrote the record no longer restores from it: {back}"
+    assert res.status_code == 200 and res.body.get("n_restored", 0) > 0, \
+        f"the slot file of this geometry did not restore: {res.status_code} {res.body}"
+
+
+def test_a_peer_of_another_geometry_is_neither_read_nor_removed(tmp_path):
+    """A restore reads through the mover's staging or on the loop, and both are handed entries the index built;
+    a record of another geometry is not one of them. A peer directory is where a stranger is most dangerous - a
+    peer is read only, and its bytes are not this replica's to punch - so the reader here has an empty own
+    directory, a peer holding one record of its own geometry and one of another, and the restore must come back
+    from the peer with the stranger untouched: not read, not deleted, not punched.
+    """
+    own    = str(tmp_path / "own")
+    peer   = str(tmp_path / "peer")
+    othr   = str(tmp_path / "other")
+    for d in (own, peer, othr):
+        os.makedirs(d)
+
+    # the peer's own record, written by a server of the reader's geometry
+    server = make_server(peer, str(tmp_path / "peer.log"), group_tokens=GROUP_TOKENS)
+    server.start()
+    try:
+        complete(server, PROMPT_B)
+        settle_bytes(peer, "pkp-")
+    finally:
+        server.stop()
+
+    # a record of another geometry, written where the reader cannot write, and copied into the peer's directory
+    writer = make_server(othr, str(tmp_path / "other.log"), group_tokens=GROUP_TOKENS)
+    writer.n_slots = 2
+    writer.start()
+    try:
+        complete_on_slot(writer, 0, PROMPT_A)
+        settle_bytes(othr, "pkp-")
+    finally:
+        writer.stop()
+
+    strangers = sorted(n for n in os.listdir(othr) if n.startswith(("l2p-", "pkp-")))
+    assert strangers, f"precondition: the other geometry wrote nothing: {os.listdir(othr)}"
+    for name in strangers:
+        shutil.copy2(os.path.join(othr, name), os.path.join(peer, name))
+
+    def peer_files() -> dict:
+        return {n: os.path.getsize(os.path.join(peer, n)) for n in sorted(os.listdir(peer))}
+
+    before = peer_files()
+
+    log = str(tmp_path / "reader.log")
+    server = make_server(own, log, group_tokens=GROUP_TOKENS)
+    server.cache_disk_peer = [peer]
+    server.start()
+    try:
+        hit = complete(server, PROMPT_B)["timings"]
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert hit["cache_n"] > 0, \
+        (f"the peer's own record did not come back while a stranger sat beside it: {hit}. "
+         f"{log_lines(text, 'peer', 'another model or geometry', 'L2:')[-6:]}")
+    assert log_lines(text, "another model or geometry"), \
+        (f"the peer's record of another geometry was not named as one: "
+         f"{log_lines(text, 'L2:')[-6:]}")
+    assert not log_lines(text, "not removing"), \
+        f"a peer's file was refused as removable: {log_lines(text, 'not removing')[-3:]}"
+
+    after = peer_files()
+    assert not (set(before) - set(after)), \
+        f"reading the peer removed files of another geometry: {sorted(set(before) - set(after))}"
+    assert all(before[n] == after[n] for n in before), \
+        (f"a peer's file changed size under a restore: "
+         f"{[(n, before[n], after[n]) for n in before if after.get(n) != before[n]]}")

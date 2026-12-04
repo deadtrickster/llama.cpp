@@ -1993,6 +1993,21 @@ private:
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
         fp += "|kvu="    + std::to_string((int) params_base.kv_unified);
 
+        // how many sequences share the context: the same total split over a different number of slots is a
+        // different layout per slot, and a state buffer written for one does not fit the other
+        fp += "|n_seq="  + std::to_string(params_base.n_parallel);
+
+        // the speculative draft's window. Its rows are laid out for it - the recurrent ones among them - and
+        // changing this alone re-shaped them under the files already written: every snapshot then failed with
+        // "state_read_data: mismatched r row size" and the slot restore script deleted the slot files it could
+        // not read. Anything that changes a row is part of what a record is keyed by
+        fp += "|n_max="  + std::to_string(params_base.speculative.draft.n_max);
+        fp += "|n_min="  + std::to_string(params_base.speculative.draft.n_min);
+
+        for (const auto & type : params_base.speculative.types) {
+            fp += "|spec=" + type;
+        }
+
         // the file's own identity. Everything above describes the shape of a state buffer, and two different
         // models of the same architecture and geometry produce identical shapes whose KV is not interchangeable:
         // a foreign blob passes the size checks and decodes as garbage, so size and mtime are in the key too.
@@ -4634,19 +4649,16 @@ private:
         // taken now: the ladder below evicts entries and the one it prices can be one of them
         const size_t entry_bytes = cand->spill_bytes;
 
-        // a hybrid or recurrent model's entry carries two things that each take cells: the rows the record names
-        // as groups, and the non-row state, which for those models is a cell per position too. Pricing only the
-        // tokens grew the pool to just past the rows, and the state then asked for cells that were already taken
-        // ("failed to find N available cells in kv cache" right after a restore that reported success)
-        const size_t per_token = ctx_tgt_has_recurrent_state ? 2 : 1;
-
+        // a restore costs what a prefill of the same tokens costs: one cell per position, plus the next token of
+        // every sequence. A recurrent model's non-row state is one row per sequence, not one per position, so the
+        // second cell per token it was once priced as refused conversations the pool had room for
         // found again on every step: an eviction on the way saves a state into the cache and can change the pick
         auto need_more = [&]() -> size_t {
             const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
             if (cur == nullptr) {
                 return 0;
             }
-            const size_t need = per_token * cur->prompt.tokens.size() + 1 + slots.size();
+            const size_t need = cur->prompt.tokens.size() + 1 + slots.size();
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             return need > have ? need - have : 0;
         };
@@ -6202,6 +6214,36 @@ private:
 
     // the live draft state follows the checkpoints: the full draft context and the speculative state
     // the llama state payload holds the target context only
+    // the geometry a slot file was written under, beside it: the key this server files a state buffer under. A
+    // sidecar rather than a trailer, because a trailer changes the slot file's size and every reader of it - a
+    // script, a test, a shipping tool - has its own idea of what that size means. A file whose sidecar is missing
+    // (written before this existed, or copied on its own) restores exactly as it always did
+    void save_slot_geometry(const std::string & filepath) const {
+        std::ofstream ofs(filepath + ".geom", std::ios::binary | std::ios::trunc);
+
+        if (!ofs) {
+            return; // no sidecar: the restore falls back to what it always did
+        }
+
+        const std::string key = build_prompt_cache_model_key();
+
+        ofs.write(key.data(), (std::streamsize) key.size());
+    }
+
+    // the geometry a slot file names, or "" when it has none
+    std::string slot_file_geometry(const std::string & filepath) const {
+        std::ifstream ifs(filepath + ".geom", std::ios::binary);
+
+        if (!ifs) {
+            return std::string();
+        }
+
+        std::string key;
+        std::getline(ifs, key);
+
+        return key.size() > 4096 ? std::string() : key;
+    }
+
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
@@ -6617,6 +6659,9 @@ private:
                         break;
                     }
 
+                    // beside the file: what this file's state layout was, for the next server to compare
+                    save_slot_geometry(filepath);
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -6656,6 +6701,30 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    // a file of another geometry is not a file of this server's: nothing loads, nothing is
+                    // removed, and the answer is a skip rather than a failure - "Unable to restore slot" is what a
+                    // restore script treats as corruption
+                    {
+                        const std::string theirs = slot_file_geometry(filepath);
+                        const std::string mine   = build_prompt_cache_model_key();
+
+                        if (!theirs.empty() && theirs != mine) {
+                            SLT_WRN(*slot, "'%s' was written under another geometry (%s; this server is %s): not "
+                                    "restored, and not removed\n", filepath.c_str(), theirs.c_str(), mine.c_str());
+
+                            auto res = std::make_unique<server_task_result_slot_save_load>();
+                            res->id       = task.id;
+                            res->id_slot  = id_slot;
+                            res->filename = filename;
+                            res->is_save  = false;
+                            res->n_tokens = 0;
+                            res->n_bytes  = 0;
+                            res->t_ms     = 0.0;
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                    }
+
                     size_t nread = 0;
                     try {
                         size_t n_packed = 0;
@@ -6668,6 +6737,26 @@ private:
                             // failed with "No available space in KV cache" against a 2048-cell pool.
                             if (!pool_room_for_tokens(*slot, n_packed, "a slot file coming back")) {
                                 throw std::runtime_error("No available space in KV cache for the slot file");
+                            }
+                            // [draft-restore] the draft context has its own cells, and the file's state needs as
+                            // many as the conversation it holds. The pool grew for the file above; the draft was
+                            // not in lockstep with it (pool_resize grows it only when it sits at exactly the pool's
+                            // size, and pool_grow_cost prices it only then), so nothing grew it, and
+                            // state_read_meta finds every cell or fails - the slot's checkpoints and its draft state
+                            // were then dropped as "does not match the draft context", on every restart of a slot
+                            // whose conversation is longer than the draft's context. Grow it for what the file
+                            // holds, before either is read
+                            if (ctx_dft != nullptr && (size_t) llama_n_ctx(ctx_dft) < n_packed + 1) {
+                                const int32_t  n_dft = llama_n_ctx(ctx_dft);
+                                const uint32_t n_new = pool_pad(n_packed + 1 + slots.size());
+
+                                if (llama_set_n_ctx(ctx_dft, n_new)) {
+                                    SRV_INF("[pool] draft context %d -> %u cells for the slot file '%s'\n",
+                                            (int) n_dft, n_new, filepath.c_str());
+                                } else {
+                                    SLT_WRN(*slot, "the draft context is %d cells and '%s' holds %zu: its draft "
+                                            "state will not fit\n", (int) n_dft, filepath.c_str(), n_packed);
+                                }
                             }
                             packed.resize(std::max<size_t>(1, n_packed));
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->seq_id, packed.data(), packed.size(), &n_packed);

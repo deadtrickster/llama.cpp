@@ -164,6 +164,11 @@ public:
     bool ref(const cache_group_id & id);
     bool unref(const cache_group_id & id);
 
+    // whether the store holds an id, and holding it for the caller if it does. One lock, one answer: a check that
+    // was answered under one lock and acted on under another let a punch on the writer's thread take the group in
+    // between, and the record that followed named rows which were gone
+    bool exists_and_pin(const cache_group_id & id);
+
     // the ids of a job that failed after its rows reached the packs: no record will name them, so they are dead -
     // but they were written by this run, which is what mark_seeded() would have said at the next open
     void orphan(const std::vector<cache_group_id> & ids);
@@ -179,6 +184,11 @@ public:
     // how many of these ids the store cannot read back - neither indexed, nor on its way in under a pin. A caller
     // holding a list of ids (a seat's write-through cursor) asks this before it writes a record that names them
     size_t n_missing(const std::vector<cache_group_id> & ids) const;
+
+    // the same question for a caller that is about to name them: how many the store cannot produce, and a hold on
+    // the ones it can. One lock, one answer - asking and then pinning left a window in which a punch took exactly
+    // the groups the answer was about. The ids it holds are appended to `pinned`, for the caller to let go of
+    size_t pin_missing(const std::vector<cache_group_id> & ids, std::vector<cache_group_id> & pinned);
 
     // the caller has finished naming the groups it holds. until this is said, reclaim() does nothing: at startup
     // every group looks unreferenced, and a store that punched before the records had been indexed would delete
@@ -267,6 +277,10 @@ private:
         // attempt opens the same name instead of minting one pack per failed attempt
         bool removed = false;
     };
+
+    // a pack whose first write failed: its file is gone, so the slot goes with it - out of the sequence numbers,
+    // out of the current-pack choice, and its share of this run's placement figure given back. Under mtx_
+    void drop_pack(pack & p);
 
     // one journal record. fixed size, self-describing, and carrying a checksum of itself: the only way to tell
     // a torn tail from a record that was written, without a lock or a second file
