@@ -721,6 +721,7 @@ struct common_params {
     int32_t decode_per_prefill    = 0;     // [ratio] decode-only batches between two prefill batches while both exist (0 = merge them, the old greedy loop); see --decode-per-prefill
     int32_t prefill_chunk         = 0;     // [chunk] tokens of one prompt this server evaluates in one batch while another slot is generating (0 = the whole n_batch); see --prefill-chunk
     int32_t slot_defer_aging_ms   = 2000;  // [admission] a deferred task that has waited this long outranks every state in the deferred queue; see --slot-defer-aging
+    bool    slot_defer_rank      = false; // [admission] order deferred tasks by the depth their conversation would resume from; off = arrival order; see --slot-defer-rank
 
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT

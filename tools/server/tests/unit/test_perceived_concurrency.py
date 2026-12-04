@@ -4,6 +4,7 @@ import threading
 import time
 
 import requests
+import pytest
 from utils import *
 
 # Perceived concurrency: what ONE conversation sees while the server is busy with another.
@@ -216,12 +217,9 @@ def test_the_prefill_chunk_bounds_the_gap_of_a_neighbour():
     assert off["batches"] == 3, off
     assert on["batches"] >= 3 * off["batches"], on
 
-    # tokens delivered during the prefill go with the number of batches, i.e. with 1/chunk
-    assert on["during"] >= 2.0 * off["during"], (
-        f"with --prefill-chunk 128 A got {on['during']} tokens during B's prefill against "
-        f"{off['during']} without it, over {on['batches']} batches against {off['batches']}")
-
-    # and the gap itself goes with the chunk: one prefill batch is what A waits behind
+    # the gap itself goes with the chunk: one prefill batch is what A waits behind. This is the assertion that
+    # holds regardless of how fast the box is - the token count in the window depends on wall clock (a faster
+    # machine fits more tokens into the same prefill), the gap does not
     assert _pct(on["gaps"], 0.99) <= 0.6 * _pct(off["gaps"], 0.99), (
         f"the worst prefill-window gap was {_pct(on['gaps'], 0.99) * 1000:.0f} ms with the cap against "
         f"{_pct(off['gaps'], 0.99) * 1000:.0f} ms without it")
@@ -283,17 +281,18 @@ def test_time_to_first_token_by_where_the_state_lives():
     ram_ttft, ram_log, ram_timings = _ttft_arm(
         log_ram, prompt, cache_ram=4096, disk=None, cache_disk=None, env={})
 
-    # NVMe: a tier too small to keep several conversations spills the older record to disk, so the next
-    # turn has to read it back. The delay hook makes the read visible instead of hoping the test machine
-    # is slow that second
+    # NVMe: a tier too small to keep the conversations spills the older record to disk, so the next turn has
+    # to read it back. 2 MiB holds two of these ~0.3 MiB entries, so the eleventh neighbour is long past the
+    # point where the first one had to go. The delay hook makes the read visible instead of hoping the test
+    # machine is slow that second
     log_disk = server_log_path()
     disk_dir = take_tmpdir("llama-perceived-")
     nvme_ttft, nvme_log, nvme_timings = _ttft_arm(
-        log_disk, prompt, cache_ram=8, disk=disk_dir, cache_disk=256, n_neighbours=10,
+        log_disk, prompt, cache_ram=2, disk=disk_dir, cache_disk=256, n_neighbours=10,
         env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "100"})
 
     # the read is the only thing that can explain a TTFT this long, so it is named and sized
-    unspill = re.search(r"unspill:.*restored\s+(\d+) tokens \([\d.]+ MiB\) in (\d+) ms", nvme_log)
+    unspill = re.search(r"L2: restored\s+(\d+) tokens \([\d.]+ MiB\) in (\d+) ms", nvme_log)
     print(f"TTFT: resident {resident_ttft * 1000:.0f} ms (cache_n {resident_cache_n}), "
           f"RAM tier {ram_ttft * 1000:.0f} ms, NVMe {nvme_ttft * 1000:.0f} ms "
           f"(read {unspill.group(2) if unspill else '?'} ms for {unspill.group(1) if unspill else '?'} tokens)")
@@ -302,12 +301,12 @@ def test_time_to_first_token_by_where_the_state_lives():
     # NVMe, and neither is a re-prefill (prompt_n is what was actually evaluated, at INFO)
     assert resident_cache_n >= n_prompt - 1, (
         f"the resident arm did not reuse its own cells: cache_n {resident_cache_n}")
-    assert "unspill: restored" not in resident_log
+    assert "L2: restored" not in resident_log
     assert ram_timings.get("prompt_n") == 1, (
         f"the RAM arm re-prefilled {ram_timings.get('prompt_n')} of {n_prompt} tokens instead of "
-        f"restoring:\n{_evidence(ram_log, 'prompt cache', 're-seated', 'restore', 'unspill')}")
+        f"restoring:\n{_evidence(ram_log, 'prompt cache', 're-seated', 'restore', 'restored')}")
     assert ram_timings.get("cache_n", 0) >= n_prompt - 1, ram_timings
-    assert "unspill: restored" not in ram_log, (
+    assert "L2: restored" not in ram_log, (
         "the RAM arm read a file, so the entry was not in RAM:\n" + _evidence(ram_log, "L2:", "unspill"))
     assert unspill, ("the NVMe arm never read a record back:\n"
                      + _evidence(nvme_log, "L2:", "unspill", "prompt cache", "restored"))
@@ -334,6 +333,66 @@ def _admission_server(log, aging=None, n_ctx=16384):
     return sp
 
 
+def _spill_conversation(sp, prompt, n_neighbours=10, n_prompt=400):
+    """Run a conversation, then enough others to push its record out of the RAM tier onto NVMe. Returns
+    its prompt."""
+    _stream(sp, prompt, 8, {}, "spill-warm")
+    for i in range(n_neighbours):
+        _stream(sp, f"Neighbour {i}. " + _long_prompt(sp, 300), 8, {}, f"n{i}")
+    return prompt
+
+
+@pytest.mark.xfail(strict=True, reason="stage 1 of the state mover: the record is still read on the loop")
+def test_a_slow_restore_does_not_stall_another_conversation():
+    """Two seats: one conversation streams while the other's record is read back from NVMe with the read
+    slowed to about a second. The reader's first token is allowed to wait for its own bytes; the
+    streaming conversation's inter-token gap is not - a read that holds the server loop is a stall every
+    other conversation pays for, and the gap is where it shows (docs/PERCEIVED-CONCURRENCY.md, section B)."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-mover-")
+    sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=8, disk=disk, cache_disk=256,
+             group_tokens=0,
+             env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "40"})
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        a_prompt = "Streaming. " + _long_prompt(sp, 300)
+        b_prompt = _spill_conversation(sp, "Coming back. " + _long_prompt(sp, 400))
+
+        out = {}
+        th = threading.Thread(target=_stream, args=(sp, a_prompt, 6000, out, "a"))
+        th.start()
+        time.sleep(0.3)                       # A is streaming before B asks for its bytes
+        t0 = time.time()
+        _stream(sp, b_prompt, 8, out, "b")     # this one pays the read
+        th.join(timeout=600)
+        text = _log_text(log)
+    finally:
+        sp.stop()
+
+    b_ttft = out["b"]["t_first"] - t0
+    during = [t for t in out["a"]["stamps"] if t0 <= t <= out["b"]["t_first"]]
+    # what A experienced: the one gap that spans the restore - from the last token it got before B asked
+    # for its bytes to the first it got after they arrived. A window with tokens in it hides a stall
+    # between them; this does not
+    before = [t for t in out["a"]["stamps"] if t <= t0]
+    after  = [t for t in out["a"]["stamps"] if t >= out["b"]["t_first"]]
+    assert before and after, "A's stream did not span B's restore"
+    stood_still = after[0] - before[-1]
+    read = re.search(r"L2: restored\s+\d+ tokens \([\d.]+ MiB\) in (\d+) ms", text)
+    print(f"mover: B's first token came {b_ttft * 1000:.0f} ms after its send (read "
+          f"{read.group(1) if read else '?'} ms); A stood still for {stood_still * 1000:.0f} ms "
+          f"and produced {len(during)} tokens in that window")
+
+    # the premise: the read really was slow enough to be felt
+    assert read and int(read.group(1)) >= 200, (read.group(1) if read else None, _evidence(text, "unspill"))
+    assert b_ttft > 0.3, f"B's restore was not slow enough to measure against ({b_ttft * 1000:.0f} ms)"
+    # and A kept streaming through it: no stall of the order of the read
+    assert stood_still <= 0.25 * b_ttft, (
+        f"A stood still for {stood_still * 1000:.0f} ms while B's record was read back "
+        f"({b_ttft * 1000:.0f} ms of which {read.group(1)} ms was the read): the read is on the loop")
+
+
 def _prepare_two_waiters(sp, n_prompt=400, n_neighbours=10):
     """S's conversation ends up on NVMe (older, pushed out by the neighbours) and R's in the RAM tier (it
     ran last). Returns the two prompts."""
@@ -346,7 +405,7 @@ def _prepare_two_waiters(sp, n_prompt=400, n_neighbours=10):
     return s_prompt, r_prompt
 
 
-def _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, r_delay_s=0.06, holder_tokens=3000):
+def _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, r_delay_s=0.06, holder_tokens=3000, hint=None):
     """G holds the only seat; S and R arrive behind it and are both deferred. Each one's wait is measured
     from the instant the seat could have been handed over - G's last token - because a wait measured from
     each request's own send is dominated by the 60 ms between them, not by who was admitted first. The
@@ -354,7 +413,7 @@ def _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, r_delay_s=0.06, hol
     out = {}
 
     def send(tag, prompt):
-        _stream(sp, prompt, 400, out, tag)
+        _stream(sp, prompt, 400, out, tag, hint=hint)
 
     g = threading.Thread(target=_stream, args=(sp, "Holder. " + _long_prompt(sp, 300), holder_tokens, out, "g"))
     g.start()
@@ -383,7 +442,7 @@ def test_the_conversation_whose_state_is_in_ram_gets_the_seat_first():
     try:
         _wait_ready(sp)
         s_prompt, r_prompt = _prepare_two_waiters(sp)
-        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt)
+        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, hint=HINT_INTERACTIVE)
         text = _log_text(log)
     finally:
         sp.stop()
@@ -392,13 +451,34 @@ def test_the_conversation_whose_state_is_in_ram_gets_the_seat_first():
           f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
 
     # S really did come off the disk, or the premise of the comparison is gone
-    reads = re.findall(r"unspill:.*restored\s+(\d+) tokens", text)
+    reads = re.findall(r"L2: restored\s+(\d+) tokens \(", text)
     assert any(int(n) >= 400 for n in reads), (
         "no spilled conversation was read back, so nothing needed a copy:\n"
         + _evidence(text, "L2:", "prompt cache"))
     assert ttft["r"] < ttft["s"], (
         f"the RAM-tier conversation (first token {ttft['r'] * 1000:.0f} ms after the seat freed) did not "
         f"get it before the NVMe one ({ttft['s'] * 1000:.0f} ms)")
+
+
+def test_ranking_is_off_until_a_request_asks_for_it():
+    """Admission ranking changes when requests are served, so it is off unless a request carries a hint or
+    --slot-defer-rank is given: the same two waiters as the test above, unhinted, are served in the order
+    they arrived. A server that nobody is telling anything about behaves exactly as it did before."""
+    log = server_log_path()
+    sp = _admission_server(log)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        s_prompt, r_prompt = _prepare_two_waiters(sp)
+        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt)
+    finally:
+        sp.stop()
+
+    print(f"no hint: measured from the seat freeing, the NVMe conversation started after "
+          f"{ttft['s'] * 1000:.0f} ms and the RAM one after {ttft['r'] * 1000:.0f} ms")
+    assert ttft["s"] < ttft["r"], (
+        f"without a hint the spilled conversation sent first should have kept its place: it started "
+        f"{ttft['s'] * 1000:.0f} ms after the seat freed, the cheaper one {ttft['r'] * 1000:.0f} ms")
 
 
 def test_aging_bounds_the_wait_of_a_costly_conversation():
@@ -413,7 +493,7 @@ def test_aging_bounds_the_wait_of_a_costly_conversation():
     try:
         _wait_ready(sp)
         s_prompt, r_prompt = _prepare_two_waiters(sp)
-        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt)
+        ttft = _two_waiters_behind_a_generation(sp, s_prompt, r_prompt, hint=HINT_INTERACTIVE)
     finally:
         sp.stop()
 

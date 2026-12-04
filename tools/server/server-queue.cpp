@@ -76,7 +76,15 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
 void server_queue::defer(server_task && task) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     QUE_DBG("defer task, id = %d, state rank %d\n", task.id, task.residency);
-    task.t_deferred_ms = ggml_time_ms();
+    // the age is counted from the FIRST defer: a task that loses the seat twice has still waited since it
+    // first asked, and that is what the aging bound promises
+    if (task.t_deferred_ms == 0) {
+        task.t_deferred_ms = ggml_time_ms();
+    }
+    // arrival order, kept across re-defers: the list order is not, because a re-deferred task goes to the back
+    if (task.defer_seq < 0) {
+        task.defer_seq = get_next_id_for_defer();
+    }
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -88,7 +96,7 @@ int server_queue::get_new_id() {
     return new_id;
 }
 
-void server_queue::pop_deferred_task(int id_slot) {
+void server_queue::pop_deferred_task(int id_slot, const std::function<int(const server_task &)> & rank_fn) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!queue_tasks_deferred.empty()) {
         auto pick = queue_tasks_deferred.end();
@@ -104,25 +112,53 @@ void server_queue::pop_deferred_task(int id_slot) {
 
         // otherwise the cheapest state wins: a conversation still resident in the KV resumes with a
         // pointer move, one in the RAM tier pays a copy, one on NVMe a read and a copy, and one with
-        // nothing cached pays a prefill. Equal ranks keep the order they arrived in. Aging overrides the
-        // rank - a task that has waited deferred_aging_ms is ranked as resident, so a stream of cheap
-        // arrivals cannot starve a costly one (the shape: a spilled 115k conversation behind a dozen
-        // new short ones)
-        // [hint] and the class of work outranks the state: an interactive request (a person waiting on
-        // this answer) takes the seat before a job result, which takes it before background work. An
-        // unhinted request is lane 1, so a client that says nothing is ordered as it always was
+        // nothing cached pays a prefill. The class of work comes first: an interactive request (a person
+        // waiting on this answer) takes the seat before a job result, before background work. Equal ranks
+        // keep the order they arrived in. Aging overrides both - a task that has waited deferred_aging_ms
+        // is ranked as resident, so a stream of cheap arrivals cannot starve a costly one.
+        // A rank of -1 from rank_fn means the server is not ranking at all (no hint on any task, no flag):
+        // the order is arrival, exactly as it was before admission priced anything
         if (pick == queue_tasks_deferred.end()) {
-            const int64_t now = ggml_time_ms();
-            int           best_lane = INT32_MAX;
-            int           best_rank = INT32_MAX;
-            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-                const bool aged = now - it->t_deferred_ms >= deferred_aging_ms;
-                const int  lane = aged ? -1 : std::max(0, it->lane);
-                const int  rank = aged ? 0 : std::max(0, it->residency);
-                if (lane < best_lane || (lane == best_lane && rank < best_rank)) {
-                    best_lane = lane;
-                    best_rank = rank;
-                    pick      = it;
+            const int64_t now   = ggml_time_ms();
+            bool          ranking = false;
+
+            // asked once per task, outside the comparison, so a ranking function that is not free cannot
+            // make this quadratic
+            std::vector<std::pair<int, int>> priced;   // (lane, rank), parallel to the list
+            priced.reserve(queue_tasks_deferred.size());
+            for (const auto & t : queue_tasks_deferred) {
+                const bool aged = now - t.t_deferred_ms >= deferred_aging_ms;
+                const int  lane = aged ? -1 : std::max(0, t.lane);
+                const int  rank = rank_fn ? rank_fn(t) : -1;
+                if (rank >= 0) {
+                    ranking = true;
+                }
+                // aged, both the class and the state stop counting: the task has waited its bound and is
+                // ordered by arrival again, which is what the bound promises
+                priced.emplace_back(lane, aged ? 0 : (rank < 0 ? 3 : rank));
+            }
+
+            if (ranking) {
+                int best_lane = INT32_MAX;
+                int best_rank = INT32_MAX;
+                size_t i = 0;
+                for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it, ++i) {
+                    const int lane = priced[i].first;
+                    const int rank = priced[i].second;
+                    if (lane < best_lane || (lane == best_lane && rank < best_rank)) {
+                        best_lane = lane;
+                        best_rank = rank;
+                        pick      = it;
+                    }
+                }
+            } else {
+                // arrival order, and nothing else: the oldest by its first defer
+                int64_t best_seq = INT64_MAX;
+                for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+                    if (it->defer_seq < best_seq) {
+                        best_seq = it->defer_seq;
+                        pick     = it;
+                    }
                 }
             }
         }

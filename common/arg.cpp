@@ -1770,6 +1770,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_DEFER_AGING"));
     add_opt(common_arg(
+        {"--slot-defer-rank"},
+        {"--no-slot-defer-rank"},
+        string_format("[admission] order deferred requests by the depth their conversation would resume from - the cells it still "
+            "holds, a state in RAM, a record on NVMe, or nothing - so the cheapest to serve takes the seat that frees up. "
+            "A request that carried an x_hint is always ranked; this makes every request ranked (default: %s = arrival order)",
+            params.slot_defer_rank ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.slot_defer_rank = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-deadline-preempt"},
         {"--no-slot-deadline-preempt"},
         string_format("[deadline] make --slot-resume-after a hard bound: a suspended generation that has waited that long takes "

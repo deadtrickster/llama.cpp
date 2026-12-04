@@ -69,9 +69,15 @@ public:
     // Get the next id for creating a new task
     int get_new_id();
 
+    int get_next_id_for_defer() { return defer_seq++; }
+    int defer_seq = 0;   // arrival order of deferred tasks, a tie-break that survives a re-defer
+
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
-    void pop_deferred_task(int id_slot);
+    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task).
+    // `rank_fn` prices one deferred task (the server's admission rule); -1 means "this server is not
+    // ranking", and the order is arrival. It is asked here, not at defer time: a rank stamped when the
+    // task was queued is stale by the time a seat frees up
+    void pop_deferred_task(int id_slot, const std::function<int(const server_task &)> & rank_fn = {});
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping

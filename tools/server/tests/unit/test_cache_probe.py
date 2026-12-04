@@ -197,7 +197,7 @@ def test_a_probe_changes_nothing():
 
         assert before == after, f"the probe changed the cache directory: {sorted(set(before) ^ set(after))}"
         # everything a probe could have caused, it must not have: no read back, no spill, no eviction
-        assert "unspill: restored" not in new_lines, new_lines[-2000:]
+        assert "L2: restored" not in new_lines, new_lines[-2000:]
         assert "L2: spilled" not in new_lines, new_lines[-2000:]
         assert "purging" not in new_lines, new_lines[-2000:]
     finally:
@@ -216,3 +216,57 @@ def _evidence(log, *needles):
         return ""
     lines = [line for line in text.splitlines() if any(n in line for n in needles)]
     return "\n".join(lines[-15:])
+
+
+# a 1x1 transparent PNG: enough for the chat parser to decode a media part, and never encoded by anything
+# the probe does
+PNG_1PX = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAA"
+           "BJRU5ErkJggg==")
+
+
+def test_a_probe_on_a_multimodal_server_answers_a_chat_body_and_refuses_media():
+    """The shape letibot sends is /v1/chat/completions with messages and the effort as a chat-template
+    kwarg, and production has a projector loaded. The probe has to tokenize that as text: asking
+    process_mtmd_prompt() for the ids of a prompt with no media aborts the server
+    (server_tokens::get_tokens asserts !has_mtmd), and a token list built with has_mtmd=true throws the
+    first time anything asks it for a chunk. A body that does carry an image is refused with a 400, and a
+    token id that is not in the vocabulary is too - a probe is never a reason to take the process down."""
+    log = server_log_path()
+    sp = ServerPreset.tinygemma3()
+    sp.n_ctx = 1024
+    sp.n_predict = 4
+    sp.spec_type = "none"
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.log_path = log
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        assert sp.make_request("GET", "/props").body["modalities"]["vision"] is True, \
+            "precondition: this server has a projector loaded"
+
+        # the live shape: a chat body, no media
+        r = sp.make_request("POST", "/v1/cache/probe", data={
+            "messages": [{"role": "user", "content": "What is the capital of France? " * 4}],
+            "chat_template_kwargs": {"reasoning_effort": "medium"},
+        })
+        assert r.status_code == 200, r.body
+        assert r.body["prompt_tokens"] > 0, r.body
+        print(f"probe chat body on an mmproj server: {r.body['prompt_tokens']} tokens, best {r.body['best']}")
+
+        # a body that carries an image: refused, not measured
+        r = sp.make_request("POST", "/v1/cache/probe", data={
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_1PX}"}},
+            ]}],
+        })
+        assert r.status_code == 400, (r.status_code, r.body)
+
+        # a token id this model does not have
+        r = sp.make_request("POST", "/v1/cache/probe", data={"tokens": [1, 2, -1]})
+        assert r.status_code == 400, (r.status_code, r.body)
+
+        # and the server is still alive and answering
+        assert sp.make_request("POST", "/v1/cache/probe", data={"tokens": [1, 2, 3]}).status_code == 200
+    finally:
+        sp.stop()
