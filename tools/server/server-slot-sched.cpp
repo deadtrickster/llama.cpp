@@ -1165,22 +1165,39 @@ size_t server_prompt_cache::reclaim_packs() {
 
 // make the entry's group list the one its record names, and the store's refcounts follow: the
 // groups the entry named before it are free to punch once no other record holds them, the ones it names now are
-// not. A record is what holds a group alive, so this is the only place the two change hands
+// not. A record is what holds a group alive, so this is the only place the two change hands.
+//
+// The new list takes its references BEFORE the old one gives its own up. The two lists overlap in every growing
+// conversation - its whole prefix is in both - and releasing first would leave those ids at zero references for as
+// long as the two loops take. Nothing in the store tells that instant apart from a group nobody wants: a punch that
+// runs in it (the writer thread runs one between jobs, and does not wait for this thread) hands back rows the record
+// being installed names, and the conversation is unbootable from the disk from then on
 void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
         std::vector<cache_group_id> draft_groups) {
     if (packs) {
+        // claim, then release: a list that names an id twice is one group's place in both, and ref() is counted
+        size_t missing = 0;
+
+        for (const auto & g : groups) {
+            missing += packs->ref(g) ? 0 : 1;
+        }
+        // the draft's rows sit in the same store, so they hold their groups alive the same way
+        for (const auto & g : draft_groups) {
+            missing += packs->ref(g) ? 0 : 1;
+        }
+
         for (const auto & g : state.groups) {
             packs->unref(g);
         }
-        for (const auto & g : groups) {
-            packs->ref(g);
-        }
-        // the draft's rows sit in the same store, so they hold their groups alive the same way
         for (const auto & g : state.draft_groups) {
             packs->unref(g);
         }
-        for (const auto & g : draft_groups) {
-            packs->ref(g);
+
+        if (missing > 0) {
+            // the record names a group the store does not hold. It cannot be restored from, and the honest place to
+            // say so is here, where the id that went missing can still be traced to the record that named it
+            SRV_WRN(" - L2: the store holds %zu fewer group(s) than this record names; that record will not restore\n",
+                    missing);
         }
     }
 
@@ -1191,11 +1208,18 @@ void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, st
 // the same hand-over for the checkpoint states a record names, in the checkpoint store
 void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & state, std::vector<cache_group_id> ids) {
     if (packs_ckpt) {
+        // claim before release, for the reason set_entry_groups gives
+        size_t missing = 0;
+
+        for (const auto & g : ids) {
+            missing += packs_ckpt->ref(g) ? 0 : 1;
+        }
         for (const auto & g : state.ckpt_groups) {
             packs_ckpt->unref(g);
         }
-        for (const auto & g : ids) {
-            packs_ckpt->ref(g);
+
+        if (missing > 0) {
+            SRV_WRN(" - L2: the checkpoint store holds %zu fewer state(s) than this record names\n", missing);
         }
     }
 
