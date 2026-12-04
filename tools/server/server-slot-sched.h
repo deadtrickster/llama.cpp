@@ -328,17 +328,14 @@ struct server_prompt_cache {
     // evicted. Their records are indexed beside ours and their packs are opened read-only
     std::vector<std::string> disk_peers;
 
-    // a peer's stores, opened on first use. Two stores per directory, as for our own: row groups and checkpoint
-    // states
-    struct peer_stores {
-        std::string dir;
-        std::unique_ptr<cache_pack_store> rows;
-        std::unique_ptr<cache_pack_store> ckpt;
-        bool        tried = false;
-    };
-    std::vector<peer_stores> peer_dirs;
+    // the peers' stores, opened read-only on first use over every peer directory at once: a peer that is itself a
+    // pool puts a record's groups on more than one of its devices, and a store over the record's directory alone
+    // would not find the rest. Two stores, as for our own: row groups and checkpoint states
+    std::unique_ptr<cache_pack_store> peer_rows;
+    std::unique_ptr<cache_pack_store> peer_ckpt;
+    bool peer_tried = false;
 
-    cache_pack_store * peer_store(const std::string & dir, bool ckpt);
+    cache_pack_store * peer_store(bool ckpt);
 
     // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
     // seat, the pass reads it to decide whether another record is due and sets it when it writes one
