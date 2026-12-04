@@ -357,7 +357,7 @@ def test_time_to_first_token_by_where_the_state_lives():
         f"NVMe TTFT {nvme_ttft * 1000:.0f} ms was not worse than the RAM tier's {ram_ttft * 1000:.0f} ms")
 
 
-def _admission_server(log, aging=None, n_ctx=16384, debug=False):
+def _admission_server(log, aging=None, n_ctx=16384, debug=False, env=None):
     """One seat, one pool, a RAM tier and a disk: enough conversations to spill the oldest record, and no
     quantum so the conversation holding the seat keeps it until it is done. --parallel-max 1 is what makes a
     second arrival wait instead of taking a new seat."""
@@ -368,6 +368,8 @@ def _admission_server(log, aging=None, n_ctx=16384, debug=False):
     sp.slot_quantum = None
     sp.slot_defer_aging = aging
     sp.debug = debug          # the tests that read the queue order need the pop line, which is DBG
+    if env:
+        sp.env.update(env)
     return sp
 
 
@@ -506,7 +508,11 @@ def test_the_conversation_whose_state_is_in_ram_gets_the_seat_first():
     what the request costs to serve, not when it arrived. Both were deferred (--parallel-max 1, the seat
     busy) or the comparison would not exist."""
     log = server_log_path()
-    sp = _admission_server(log, debug=True)
+    # a slow read, so the spilled task's bytes are certainly not here when the seat frees: what decides then is
+    # the ranking (RAM before NVMe), not whose read happened to finish first
+    sp = _admission_server(log, debug=True,
+                           env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768",
+                                "LLAMA_SERVER_RESTORE_DELAY_MS": "400"})
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)

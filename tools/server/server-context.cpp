@@ -7232,11 +7232,11 @@ private:
                 const double G = 1024.0 * 1024.0 * 1024.0;
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
-                const size_t staging = prompt_cache ? prompt_cache->stage_bytes : 0;
+                const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
                 SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f, slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
                         (live > owned ? live - owned : 0) / G, pooled / G, n_pooled,
-                        seq_copies / G, staging / (1024.0 * 1024.0), prompt_cache ? prompt_cache->stage_bytes_peak / (1024.0 * 1024.0) : 0.0,
+                        seq_copies / G, staging / (1024.0 * 1024.0), prompt_cache ? prompt_cache->stage_bytes_peak.load() / (1024.0 * 1024.0) : 0.0,
                         mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20);
             }
@@ -8492,8 +8492,10 @@ private:
                     // the whole cap would put twice as many tokens in front of the generating slots
                     const bool capped = params_base.prefill_chunk > 0 && watching && may_chunk;
                     if (capped) {
-                        if (prefill_budget <= 0) {
-                            return;   // this pass has spent its prefill tokens
+                        if (prefill_budget < (int32_t) n_ubatch) {
+                            // nothing worth starting: a sliver of a chunk is a batch for a handful of tokens, and
+                            // the near-end checkpoint offsets are a ubatch wide
+                            return;
                         }
                         n_chunk_max = std::min(n_chunk_max, prefill_budget);
                     }
