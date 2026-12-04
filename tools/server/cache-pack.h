@@ -99,6 +99,12 @@ public:
     cache_pack_store(std::string dir, std::string model_key, int32_t n_window, size_t pack_max_bytes = 1ull << 30,
                      std::string prefix = "pkp-", bool read_only = false);
 
+    // the pool form: one store over several directories, one per device, each holding whole packs. A group lives
+    // in exactly one of them - nothing is mirrored - and a new pack goes to the directory with the least bytes
+    // written to it so far this run, which with one writer is what spreads the devices
+    cache_pack_store(std::vector<std::string> dirs, std::string model_key, int32_t n_window,
+                     size_t pack_max_bytes = 1ull << 30, std::string prefix = "pkp-", bool read_only = false);
+
     // rebuild the index from the journals. a directory that does not exist is created, unless this store is
     // read-only - a peer's directory is not ours to create. a pack whose journal cannot be read is skipped and
     // logged, never deleted: files of another version are not ours to interpret
@@ -196,6 +202,7 @@ private:
         uint64_t    seq   = 0;
         uint64_t    cursor = 0; // next aligned write offset, per the index
         uint64_t    file   = 0; // apparent size
+        int         dir   = 0;  // which of the store's directories holds it
     };
 
     // one journal record. fixed size, self-describing, and carrying a checksum of itself: the only way to tell
@@ -228,7 +235,9 @@ private:
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
     static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix);
 
-    std::string dir_;
+    std::string dir_;                 // the first directory: what the logs name, and what a single-directory store is
+    std::vector<std::string> dirs_;   // one per device; a group lives in exactly one of them
+    std::vector<size_t>      appended_; // bytes this run put in each directory: what placement reads
     std::string model_key_;
     std::string prefix_;    // "pkp-" for row groups, "pkc-" for checkpoint states
     bool        read_only_ = false; // a peer's store: indexed and read, never written, punched or seeded
@@ -240,7 +249,12 @@ private:
     std::map<cache_group_id, entry> index_;
 
     std::vector<pack> packs_;
-    int current_ = -1;
+    std::vector<int> current_;   // the pack being appended to, per directory
+
+    // which directory a new pack goes to: the least written-to so far, ties to the lower index
+    size_t least_busy_dir() const;
+    // the next sequence number unused in a directory
+    uint64_t next_seq_in(size_t d) const;
 
     bool   seeded_ = false;
     size_t n_torn_records_ = 0;
