@@ -211,6 +211,11 @@ struct server_prompt_cache_state {
 // the write-through permit used when --cache-wt-permit-mib is 0: RAM/128, clamped to 128 MiB..1 GiB
 size_t server_prompt_cache_wt_permit_default();
 
+// whether two names are one directory: trailing separators are not part of the name, and where both paths exist
+// they are compared as paths, so a symlink or a "." in one of them does not make two directories out of one.
+// Where neither exists the trimmed names are compared, which is all that can be said
+bool l2_same_directory(const std::string & a, const std::string & b);
+
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
