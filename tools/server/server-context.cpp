@@ -11575,12 +11575,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
             res->error(format_error_response("tokens must be an array of token ids", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
+        const int32_t n_vocab_tok = llama_vocab_n_tokens(ctx_server.vocab);
         for (const auto & t : body.at("tokens")) {
             if (!t.is_number_integer()) {
                 res->error(format_error_response("tokens must be an array of token ids", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            ids.push_back(t.get<llama_token>());
+            // read it wide and check it before narrowing: get<llama_token>() on a value past int32 wraps, and the
+            // range check below would then pass a token that is not in the vocabulary
+            const int64_t v = t.get<int64_t>();
+            if (v < 0 || v >= n_vocab_tok) {
+                res->error(format_error_response(
+                        string_format("token id %lld is not a token of this model (vocabulary size %d)",
+                                      (long long) v, n_vocab_tok),
+                        ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            ids.push_back((llama_token) v);
         }
     } else if (body.contains("prompt")) {
         // the /completion shape: token ids, a string, or the mixed array. The router hashes this field for a
