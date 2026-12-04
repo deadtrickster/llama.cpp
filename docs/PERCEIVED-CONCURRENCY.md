@@ -132,3 +132,87 @@ metric the goal is stated in: the inter-token gap of a streaming conversation wh
 prefills, from ~1 s to ~0.25 s, with the streaming rate during a prefill rising by roughly the same
 factor. 2 is the natural second: it removes the restores that are not worth their I/O, and it is the
 cost model 3 needs anyway. 4 is the expensive one, because it touches the seat state machine.
+
+## The single-threaded loop: what to move off it
+
+Bounding a stall is not removing it. The loop thread does admission, restores, copies, checkpoints and
+decode, so every copy it makes is GPU idle for every conversation. This is the inventory, then the
+design that takes the copies away.
+
+### A. Every blocking operation on the loop thread
+
+| operation | where | what it blocks on | cost (2.76 GiB is a 115k conversation at ~24 KiB/token) |
+|---|---|---|---|
+| NVMe record read + install | `server-slot-sched.cpp:2979-3065` (`install_groups`), called from `load()` `:4145` | one `read_many` of every row group, then a `set_data_span` per group; no yield at all | 0.3-0.5 s read at 6.5-10.5 GB/s, plus the install, plus every group's buffer live in host RAM at once |
+| spilled state read | `server-slot-sched.cpp:2718-2838` (`unspill`) | the file, in `--cache-restore-unit-mib` units; the yield drains the queue, not decode | measured 916 ms for 0.28 MiB with the delay hook; ~1.6 s for 2.5 GB without it |
+| take the seat's state out (RAM tier) | `server-context.cpp:3059-3078` (`seq_offload`) | `llama_state_seq_get_data_ext`, a full device readback | ~1.5-2 s (`:4038-4041`: 2.5 GB out, 1.6 s of KV staging, 2.5 GB back) |
+| put it back | `:3083-3116` (`seq_restore`) | `llama_state_seq_set_data_ext`, a full host write | the same, one way |
+| idle conversations saved at every launch | `:4621-4662` (`cache_idle_slots`), called at `:6256` | one `prompt_state_save` per idle sequence | ~0 when the rows are already on disk (adopt), else a whole-state copy each |
+| context checkpoint taken mid-prefill | `:5927` (`create_checkpoint`, PARTIAL) | `llama_state_seq_get_data_ext` with `PARTIAL_ONLY` | 180-330 MiB on the 27B, i.e. tens of ms, once per `--checkpoint-grid` tokens |
+| checkpoint restored mid-prefill | `:8080` | the same call, the other way | the same |
+| write-through per decode pass | `:7374` -> `:6773-6897` | extraction of one window's rows, bounded per pass | ~6 MiB per 256-token window for qwen4exp |
+| the prefill batch | `:8321` | one `llama_decode` of up to the chunk | what `--prefill-chunk` bounds |
+
+### B. A state-mover worker
+
+One worker thread with a job queue and its own CUDA stream, and a pool of pinned staging buffers
+(`SM_STAGE_MIB`, default 2 x 256 MiB). A job is one move:
+
+```
+kind:   fetch (record -> host staging) | store (host staging -> record) | save (state -> record)
+seq:    the conversation, never a seat
+plan:   [(pos_lo, n_window, hash, offset, len)]   resolved by the loop, read by the worker
+state:  QUEUED -> RUNNING -> DONE(bytes)          set by the worker, read by the loop
+```
+
+What the worker may touch, and what it may not:
+
+- It may read and write files (the pack store, the spill files), hash and verify bytes, and fill or
+drain **its own** pinned staging buffers. All of that is RAM and disk, and none of it needs the
+context.
+- It may not call any `llama_*` function. `llama_context` is not thread-safe and its backend scheduler
+  allocates graphs and syncs streams: a state get/set from a second thread races the next decode. That
+  is why stage 1 moves only the *read*: the worker produces the prepared per-group buffers, and the
+  loop does the install (the `set_data_span` calls) from those buffers with no read in front of it.
+- Stage 2 gives the worker the device side too, and it needs a new hook in `llama_memory`: reserve the
+  cells for a sequence, hand its tensor range and offset map to the caller, and accept an async copy on
+  a caller-supplied stream. The worker then does `cudaMemcpyAsync` into reserved cells on its own
+  stream, records an event, and the loop never sees the copy - it only checks `event.done()` before the
+  sequence is admitted to a batch. Until that hook exists, an async copy cannot be expressed without
+  reaching into the memory implementation from the server, which is the same race in a new place.
+
+Ownership, so the two threads never touch one `seq_id`:
+
+- One owner per sequence at a time. The loop owns a sequence while it is seated or resident; the mover
+  owns it from `submit()` until `DONE`, and during that window the sequence is `NOT_READY`: excluded
+  from the batch by the same predicate that excludes an offloaded one, and excluded from eviction.
+- The loop is the only writer of the sequence state machine and the only caller of `pool_admit`, so a
+  job never changes the resident set; it only fills cells the loop already reserved.
+- A cancel or a shutdown drains the queue: submitted jobs are completed or rolled back by the worker
+  before the context is freed, and a half-installed sequence is rolled back to empty (the rule
+  `install_groups` already follows at `:3001-3007`).
+- The only lock on the hot path is an atomic `done` flag per job; the loop's check is a load.
+
+What stays on the loop, exactly: every `llama_*` call, the pool's accounting, `pool_admit`,
+`seq_rm`/`seq_add`, the sampler, and the final commit of an installed sequence (its prompt, its
+cursors, its group list). That is metadata and API calls that need the context; it is not a copy.
+
+### C. Order
+
+1. **NVMe read and host staging off-loop** (`install_groups` and `unspill`). The cheapest and the
+   biggest: the 0.3-0.5 s read leaves the loop before the install does, with no `llama_memory` change.
+   Fail-before: the harness's TTFT-by-tier test with `LLAMA_SERVER_RESTORE_DELAY_MS` set - the read's
+   delay must stop appearing in every other conversation's inter-token gap.
+2. **RAM-tier offload/restore as async copies on a side stream** (`seq_offload`/`seq_restore`), which
+   needs the `llama_memory` reserve-and-copy hook above. Fail-before: the same test at the RAM tier.
+3. **Idle-slot saves and checkpoint copies** on the same hook. Smallest total time, but the most call
+   sites, so last.
+
+## What the harness says, and what the server does with it
+
+The private `x_hint` on a completion body (`docs/HARNESS-HINTS.md`) is the third input the scheduler
+needs: the class of work (interactive, a job result, background), whether a person is watching this
+stream, and when the conversation's next turn is expected. It is already used by admission, by the
+yield quantum and by the pool's eviction order; the state mover is its natural fourth consumer - a
+conversation whose next turn is expected in T seconds is the one to prefetch, and the one whose copy a
+person is waiting on is the one to schedule first.
