@@ -11603,15 +11603,33 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
             ids.push_back((llama_token) v);
         }
     } else if (body.contains("prompt")) {
-        // the /completion shape: token ids, a string, or the mixed array. The router hashes this field for a
-        // /completion, so a probe sent as the real body is routed where the request would go
-        auto inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, body.at("prompt"), true, true,
-                                             ctx_server.init_opt);
-        if (inputs.size() != 1 || inputs[0].has_mtmd) {
-            res->error(format_error_response("a probe takes one text prompt, not media", ERROR_TYPE_INVALID_REQUEST));
+        // the /completion shape, read here rather than through tokenize_input_prompts: that casts the ids to
+        // llama_token (int32) before anything can range-check them, and a value past int32 wraps into a token this
+        // model may well have
+        const json &   prompt_json = body.at("prompt");
+        const int32_t  n_vocab_p   = llama_vocab_n_tokens(ctx_server.vocab);
+        if (prompt_json.is_string()) {
+            ids = tokenize_mixed(ctx_server.vocab, prompt_json, true, true);
+        } else if (prompt_json.is_array()) {
+            for (const auto & t : prompt_json) {
+                if (!t.is_number_integer()) {
+                    res->error(format_error_response("prompt must be a string or an array of token ids", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                const int64_t v = t.get<int64_t>();
+                if (v < 0 || v >= n_vocab_p) {
+                    res->error(format_error_response(
+                            string_format("token id %lld is not a token of this model (vocabulary size %d)",
+                                          (long long) v, n_vocab_p),
+                            ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                ids.push_back((llama_token) v);
+            }
+        } else {
+            res->error(format_error_response("prompt must be a string or an array of token ids", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        ids = inputs[0].get_tokens();
     } else {
         // the same parse and tokenization /v1/chat/completions/input_tokens does, so the probe sees exactly
         // the prompt the request would: tools, response_format and chat_template_kwargs included. This is the
