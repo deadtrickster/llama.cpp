@@ -27,14 +27,20 @@ parsed in `read_hint()` (`server-context.cpp`) and stored on the `server_task`.
 |---|---|---|---|
 | `lane` | `interactive` (0), `result` (1), `background` (2) | 1 | Order of admission among deferred requests (`pop_deferred_task`, `server-queue.cpp`): the seat that frees up goes to the lowest lane first, then to the cheapest state. A `background` generation also yields at a quarter of `--slot-quantum` (`slot_maybe_yield`, `server-context.cpp`), because nobody is reading it stream. |
 | `human_waiting` | bool | false | Reserved: it does not change a decision on its own yet. It is carried for the reader of `/metrics`-style reports and for the state-mover track, where a copy that a person is waiting on may overtake a background one. |
-| `next_turn_s` | number, or `"not_soon"` | unknown | Kept on the sequence (`server_sequence::hint_next_turn_ms`) and used by the pool's eviction order (`seq_evictable`): a conversation whose next turn is expected keeps its cells while anything else can go; one that said `not_soon` is evicted first. Unknown keeps today's order. |
+| `next_turn_s` | number, or `"not_soon"` | unknown | Kept on the sequence (`server_sequence::hint_next_turn_at`, an absolute instant, so it expires by itself) and used by the pool's eviction order (`seq_evictable`): a conversation whose next turn is expected keeps its cells while anything else can go; one that said `not_soon`, or whose instant has passed, is evicted first. Unknown keeps today's order. |
 
 Two rules the server applies to lanes:
 
 - `--prefill-chunk` protects a conversation that is being read. If every slot generating beside a
-  prefill is `background`, the cap is dropped for that pass and the prefill takes the whole `-b`.
+  prefill is `background`, the cap is dropped for that pass and the prefill takes the whole `-b`. The cap
+  is a per-pass budget, so two prefills in one tick cannot spend twice it, and it is never applied to a
+  prompt that cannot be split or that a decision or an embedding reads out of one batch.
 - `--slot-defer-aging` (default 2000 ms) outranks both the lane and the state: past it a deferred
   request is ordered by arrival again, so a stream of cheap arrivals cannot starve a costly one.
+
+Arrival order is the default everywhere else. Admission ranking - by lane, then by the depth the
+conversation would resume from - is **off** unless a request carries a hint or the server is started with
+`--slot-defer-rank`: it changes when requests are served, so it is a decision to take on measurements.
 
 ### What letibot already knows, and where it goes
 
@@ -54,8 +60,23 @@ spilling anything.
 **Request**: the body of the completion that would follow - `messages`, `tools`, `response_format`,
 `chat_template_kwargs` (including the reasoning effort), and the same sampling fields - so the
 tokenization is the one the real request gets. It is parsed exactly as `/v1/chat/completions/input_tokens`
-does (`handle_count_tokens`, `oaicompat_chat_params_parse` + `tokenize_mixed`). The alternative shape
-is `{"tokens": [...]}` for a harness that tokenizes itself (letibot does: `prompt` is an id array).
+does (`handle_count_tokens`, `oaicompat_chat_params_parse` + `tokenize_mixed`). The `/completion` shape
+(`prompt`: token ids, a string, or the mixed array) and a bare `{"tokens": [...]}` are accepted too, for
+a harness that tokenizes itself.
+
+The chat body is the one that has to be exact: it is what letibot sends, with the effort as a
+`chat_template_kwargs` entry, and production runs with `--mmproj` loaded. Two consequences, both measured
+against a running projector:
+
+- A prompt that carries media is **refused with a 400**, not measured: where an image lands depends on its
+  own preprocessing, so a token count would be a guess.
+- A chat body with no media is tokenized as text even on a server with a projector loaded.
+  `process_mtmd_prompt()` returns tokens carrying a media map, and a probe has no media to put in it -
+  asking it for the ids aborts the server (`server_tokens::get_tokens` asserts `!has_mtmd`). Same
+  tokenizer, same flags, no map.
+
+Every token id is checked against the vocabulary, and both the handler and the queue task catch: a probe
+this server cannot parse is a 400, never a crash.
 
 **Response**:
 
@@ -73,14 +94,17 @@ is `{"tokens": [...]}` for a harness that tokenizes itself (letibot does: `promp
 ```
 
 - `tokens` is the depth a restore would actually resume from, not the raw common prefix: the same
-  `l2_restorable_depth()` the loader ranks by, so a recurrent model reports the checkpoint it would
-  land on rather than the tip. `vram` is a live sequence's depth the same way.
+  `l2_restorable_depth()` the loader ranks by, so a recurrent model reports the checkpoint it would land
+  on rather than the tip. `vram` is a live sequence's depth the same way, including a sequence that is
+  being decoded right now.
+- an entry is a candidate on the terms a launch uses: the same lora configuration, and the same `f_keep`
+  floor of a quarter of itself. An entry nothing would resume from reports 0 rather than its raw prefix.
 - `tier`: `vram` (cells in the KV under a resident sequence), `ram` (a prompt-cache entry in memory),
   `disk` (a record spilled to this replica's NVMe), `peer` (a record read from another replica's
   directory). `best` is the deepest of them; `"tier": "none"` with `tokens: 0` when nothing matches.
-- `est_restore_ms` is arithmetic on the record's size at the measured rates of this box (a host copy
-  for `ram`, ~8 GB/s of NVMe for `disk`, 0 for `vram`), for ranking one candidate against another. It
-  is not a promise.
+- `est_restore_ms` is arithmetic on the chosen entry's size at the measured rates of this box (a host copy
+  for `ram`, ~8 GB/s of NVMe for `disk`, 0 for `vram`), for ranking one candidate against another. It is
+  not a promise.
 
 **Guarantees**: the probe
 
@@ -88,7 +112,11 @@ is `{"tokens": [...]}` for a harness that tokenizes itself (letibot does: `promp
 - does not touch `t_last_used`, the LRU order, the spill files or the cache index;
 - runs as a queue task (`SERVER_TASK_TYPE_CACHE_PROBE`) handled in `process_single_task` like
   `/slots`: a lookup over the sequences and the cache's entries, no decode between it and the next
-  batch, so a probe can delay a batch by the length of the lookup and nothing more.
+  batch, so a probe can delay a batch by the length of the lookup and nothing more;
+- **does not wake a sleeping server.** While it sleeps the model is unloaded and the disk index is not in
+  memory, so the answer says what is true there instead of loading the model to answer a question:
+  `{"asleep": true, "best": {"tier": "disk", "tokens": 0}, ...}`, every tier 0. Read that as "this
+  replica would have to read from disk, and its depth is unknown until it wakes".
 
 ## 3. The router (`llama-router`, port 8083)
 
@@ -101,11 +129,14 @@ The router side of the probe:
 
 1. `POST /v1/cache/probe` is treated as routed: parse the body to prefix blocks and the session key
    exactly as for `/v1/chat/completions` (same body, same `tools`/`response_format` folding, same
-   `x-session-id` header), and call the same `choose()`  - no second policy.
+   `x-session-id` header; a token array under `tokens` hashes as `prompt: [ids]` does), and call the same
+   `choose()`  - no second policy.
 2. Forward it to that one backend. Do **not** call `record()`: a probe is not a request, and letting
    it move the conversation's affinity would be a probe that changes what it measured.
-3. Add `{"replica": "<backend url>", "why": "<choice.why>"}` to the backend's JSON before relaying.
-4. Two replicas, both cold for the prefix: `choose()` already breaks that tie by load, which is the
+3. A probe does not count as a request either: no in-flight increment (it would decide the next
+   request's tie-break) and no routed counter.
+4. Add `{"replica": "<backend url>", "why": "<choice.why>"}` to the backend's JSON before relaying.
+5. Two replicas, both cold for the prefix: `choose()` already breaks that tie by load, which is the
    same rule the real request would follow, so no fan-out is needed. A fan-out would answer "the best
    of both", which is the wrong question: it would report warmth on a replica the request will not
    reach.
