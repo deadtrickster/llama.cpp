@@ -60,22 +60,6 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
 // optional and anything this server does not recognise is ignored, so a request without one, or with a
 // newer shape, is served exactly as it was before the hint existed.
-// [mover] where a fetch's bytes should land: the pinned host buffer type of the first device that offers one
-// (CUDA's is pinned and mapped, so an install copies from memory the device can DMA out of), or null on a
-// CPU-only build, where plain host memory is the only kind there is
-static ggml_backend_buffer_type_t stage_buft_pick() {
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-            continue;
-        }
-        if (ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev)) {
-            return buft;
-        }
-    }
-    return nullptr;
-}
-
 static void read_hint(const json & body, server_task & task) {
     if (!body.contains("x_hint") || !body.at("x_hint").is_object()) {
         return;
@@ -2541,7 +2525,7 @@ private:
             // the staging budget: a share of the RAM tier, floored so a small tier still stages one record
             prompt_cache->stage_bytes_cap = std::max<size_t>(
                     64ull * 1024 * 1024, (size_t) params_base.cache_ram_mib * 1024ull * 1024ull / 8);
-            prompt_cache->start_mover(stage_buft_pick());
+            prompt_cache->start_mover();
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)
             // left behind for this exact model. Only headers are read here; the KV
