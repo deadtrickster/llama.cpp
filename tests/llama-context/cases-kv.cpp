@@ -373,16 +373,17 @@ struct case_state_roundtrip_async : ctx_test {
             return case_result::fail();
         }
 
+        llama_state_async * fence = nullptr;
         const size_t n_async = llama_state_seq_set_data_ext_async(ctx.get(), blob_a.data(), blob_a.size(), 0,
-                                                                 LLAMA_STATE_SEQ_FLAGS_NONE);
+                                                                 LLAMA_STATE_SEQ_FLAGS_NONE, &fence);
         if (n_async != blob_a.size()) {
             TLOG_ERR("%s: the async restore read %zu of %zu bytes\n", __func__, n_async, blob_a.size());
             return case_result::fail();
         }
 
-        // the contract: the bytes are on their way, not in the cache. The caller keeps the buffer alive until it
-        // fences the streams - which is what the server does before it releases its staging
-        llama_synchronize(ctx.get());
+        // the contract: the bytes are on their way, not in the cache, and the caller keeps the buffer alive until
+        // it waits the fence - which is what the server's worker does before it releases its staging
+        llama_state_async_wait(fence);
 
         std::vector<uint8_t> blob_b;
         if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob_b)) {
