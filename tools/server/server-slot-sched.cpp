@@ -2716,6 +2716,17 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
 }
 
 bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
+    l2_sink sink;
+    sink.main      = &state.data.main;
+    sink.drft      = &state.data.drft;
+    sink.tail      = &state.data.tail;
+    sink.drft_tail = &state.drft_tail;
+    sink.ckpts     = &state.prompt.checkpoints;
+    sink.entry_prompt = true;
+    return unspill_into(state, sink);
+}
+
+bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
     // a spill in flight has not taken the entry's bytes: the job holds a shared view of the same buffer, so the
     // conversation is still readable from RAM and the load need not wait for the file
     if (state.resident && state.size() > 0) {
@@ -2857,9 +2868,9 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return l2_read_section_units(f, state.spill_path, name, sec, v, unit_bytes, run, sectioned);
     };
 
-    if (!block(L2_SECTION_MAIN, "main", state.data.main) ||
-        !block(L2_SECTION_DRFT, "drft", state.data.drft) ||
-        (state.spilled_drft_tail && !block(L2_SECTION_DRFT_TAIL, "draft tail", state.drft_tail))) {
+    if (!block(L2_SECTION_MAIN, "main", *sink.main) ||
+        !block(L2_SECTION_DRFT, "drft", *sink.drft) ||
+        (state.spilled_drft_tail && !block(L2_SECTION_DRFT_TAIL, "draft tail", *sink.drft_tail))) {
         SRV_WRN(" - L2: truncated payload in %s\n", state.spill_path.c_str());
         return false;
     }
@@ -2913,8 +2924,9 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
                 off += n;
             }
 
-            // a depth the entry already holds a checkpoint at keeps the one it has
-            const bool have = std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
+            // a depth the entry already holds a checkpoint at keeps the one it has. A staged read has no
+            // entry prompt to consult - install_groups() merges its list and skips the same depths there
+            const bool have = sink.entry_prompt && std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
                     [&](const auto & c) { return c->n_tokens == m.n_tokens; });
             if (have) {
                 continue;
@@ -2931,11 +2943,12 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
             std::memcpy(ckpt->data_tgt.data(), src, n);
 
             // ascending by depth: the reuse loop walks this list backwards from the newest
-            auto at = state.prompt.checkpoints.begin();
-            while (at != state.prompt.checkpoints.end() && (*at)->n_tokens < ckpt->n_tokens) {
+            auto & ckpts = *sink.ckpts;
+            auto   at    = ckpts.begin();
+            while (at != ckpts.end() && (*at)->n_tokens < ckpt->n_tokens) {
                 ++at;
             }
-            state.prompt.checkpoints.insert(at, std::move(ckpt));
+            ckpts.insert(at, std::shared_ptr<const common_prompt_checkpoint>(std::move(ckpt)));
 
             ckpt_restored++;
         }
@@ -2944,7 +2957,7 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     // v6: the rows between the last whole window and the tip. They come back as a span and are
     // installed by install_groups() after the groups, which is the only order that puts one cell per position
     if (state.spilled_tail) {
-        if (!block(L2_SECTION_TAIL, "tail", state.data.tail)) {
+        if (!block(L2_SECTION_TAIL, "tail", *sink.tail)) {
             SRV_WRN(" - L2: truncated tail rows in %s\n", state.spill_path.c_str());
             return false;
         }
@@ -2953,9 +2966,10 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
     f.close();
 
     if (ckpt_restored > 0) {
+        const auto & ckpts = *sink.ckpts;
         SRV_INF(" - L2: restored %zu checkpoint state%s with the entry (%d tokens), the newest at %d tokens\n",
                 ckpt_restored, ckpt_restored == 1 ? "" : "s", (int) state.prompt.n_tokens(),
-                (int) state.prompt.checkpoints.back()->n_tokens);
+                (int) ckpts.back()->n_tokens);
     }
 
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
