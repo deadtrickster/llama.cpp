@@ -14,7 +14,10 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <condition_variable>
 #include <iterator>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -406,6 +409,133 @@ struct case_state_roundtrip_async : ctx_test {
         }
 
         CTX_REQUIRE(blobs_equal(blob_b, blob_c), "the async restore and the synchronous one produced different states");
+
+        return case_result::pass();
+    }
+};
+
+// [async] a restore enqueued on the loop and waited by another thread, while the loop keeps decoding and its CUDA
+// graphs are captured and recaptured as n_kv grows. This is the shape the server's state mover has, and the one a
+// check on the backend's stream would break: ggml_backend_cuda_synchronize() is cudaStreamSynchronize() on the very
+// stream the loop captures on, so a wait from another thread is cudaErrorStreamCaptureUnsupported and an abort.
+struct case_state_async_mover_thread : ctx_test {
+    const char * name() const override { return "rt_async_mt"; }
+
+    const char * description() const override {
+        return "restores enqueued by the loop and waited on another thread while it decodes: capture-safe";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (mr.params.n_gpu_layers == 0) {
+            return "needs the model on a GPU (--n-gpu-layers)";
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                return {};
+            }
+        }
+        return "no GPU device";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_seq_max  = 2;
+        opts.n_ctx      = 512;
+        opts.n_batch    = 64;
+        opts.n_ubatch   = 32;   // small batches, so the sequence's n_kv grows and the graphs are recaptured
+        opts.kv_unified = 0;
+
+        auto ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        int n_past = 0;
+        if (!common_prompt_batch_decode(ctx.get(), mr.tokens, (int) mr.tokens.size(), n_past, mr.params.n_batch, mr.params.out_file, true)) {
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> blob;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, blob) || blob.empty()) {
+            return case_result::fail("failed to save the source state");
+        }
+
+        // the mover: waits fences the loop hands it, and never touches the context
+        std::mutex              m;
+        std::condition_variable cv;
+        std::vector<llama_state_async *> queue;
+        bool     stop   = false;
+        uint32_t n_wait = 0;
+        bool     failed = false;
+
+        std::thread mover([&]() {
+            for (;;) {
+                llama_state_async * fence = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return stop || !queue.empty(); });
+                    if (queue.empty()) {
+                        return;
+                    }
+                    fence = queue.front();
+                    queue.erase(queue.begin());
+                }
+                llama_state_async_wait(fence);
+                std::unique_lock<std::mutex> lk(m);
+                n_wait++;
+            }
+        });
+
+        const int n_rounds = 8;
+        for (int round = 0; round < n_rounds; ++round) {
+            llama_state_async * fence = nullptr;
+            const size_t n = llama_state_seq_set_data_ext_async(ctx.get(), blob.data(), blob.size(), 1,
+                    LLAMA_STATE_SEQ_FLAGS_NONE, &fence);
+            if (n != blob.size() || fence == nullptr) {
+                stop = true;
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                }
+                cv.notify_all();
+                mover.join();
+                return case_result::fail("the async restore did not enqueue");
+            }
+            {
+                std::unique_lock<std::mutex> lk(m);
+                queue.push_back(fence);
+            }
+            cv.notify_one();
+
+            // and the loop keeps going: one token at a time into seq 0, which grows n_kv across the reserve and
+            // makes the backend capture and recapture graphs while the fence above is being waited
+            for (int step = 0; step < 6; ++step) {
+                common_batch batch(ctx.get());
+                batch.add(mr.tokens.back(), n_past, 0, false);
+                if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    failed = true;
+                    break;
+                }
+                n_past++;
+            }
+            if (failed) {
+                break;
+            }
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(m);
+            stop = true;
+        }
+        cv.notify_all();
+        mover.join();
+
+        CTX_REQUIRE(!failed, "the loop failed to decode while a restore was being waited");
+        CTX_REQUIRE(n_wait == (uint32_t) n_rounds, "not every fence was waited");
+
+        // and the restored sequence is a real state of the same conversation
+        std::vector<uint8_t> back;
+        CTX_REQUIRE(get_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, back), "seq 1 holds no state");
+        CTX_REQUIRE(back.size() == blob.size(), "the restored sequence is not the state that was installed");
 
         return case_result::pass();
     }
@@ -1136,6 +1266,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
     cases.push_back(std::make_unique<case_state_roundtrip>());
     cases.push_back(std::make_unique<case_state_roundtrip_async>());
+    cases.push_back(std::make_unique<case_state_async_mover_thread>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
