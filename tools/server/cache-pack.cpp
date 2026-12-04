@@ -387,11 +387,12 @@ void cache_pack_store::dir_refused(int d, const std::string & why) {
     // had a chance to reclaim, and one that went away and came back is used again. The second refusal waits
     // longer than the first, so a dead device is not paid for on every group, and no longer than that, so a
     // device that comes back is noticed within seconds. One that takes bytes starts over
-    const int64_t backoff = refusals_[d] <= 1 ? 1000000ll : 2000000ll; // 1 s, then 2 s
+    refusals_[d]++;
+
+    const int64_t backoff = refusals_[d] <= 1 ? 1000000ll : 2000000ll; // the first refusal: 1 s, then 2 s
 
     dead_[d]       = 1;
     current_[d]    = -1;
-    refusals_[d]++;
     dead_until_[d] = now_us() + backoff;
 
     LOG_WRN("cache pack: device %d of %zu (%s) refused the bytes: %s - out of placement for %.0f s, the pool goes on "

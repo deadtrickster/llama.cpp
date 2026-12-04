@@ -627,6 +627,38 @@ def test_a_job_on_a_pool_where_every_device_refuses_fails_fast(tmp_path):
         f"the next job, after the device came back, wrote nothing: {held}"
 
 
+def test_the_second_refusal_of_a_device_waits_longer_than_the_first(tmp_path):
+    """A device that refuses is out of placement for a second, and for two from the second time on. The count was
+    read before it was advanced, so the second refusal waited the first refusal's second."""
+    dirs = [str(tmp_path / "d0")]
+    os.makedirs(dirs[0])
+
+    os.chmod(dirs[0], 0o500)
+
+    try:
+        server = pool_server(dirs, str(tmp_path / "write.log"))
+        start_pool(server)
+        try:
+            # one refusal per job, and the seat stops writing through after a failed chunk: the second refusal
+            # needs the wait to run out and another conversation to try the device again
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[0], "cache_prompt": True})
+            time.sleep(1.3)             # the first wait, a second, has run out
+            server.make_request("POST", "/completion", data={"prompt": PROMPTS[1], "cache_prompt": True})
+            time.sleep(0.5)
+            text = open(str(tmp_path / "write.log")).read()
+        finally:
+            server.stop()
+    finally:
+        os.chmod(dirs[0], 0o700)
+
+    # the row store and the checkpoint store count their refusals separately: compare one store's
+    refused = [l for l in log_lines(text, "refused the bytes") if "/pkp-" in l]
+
+    assert len(refused) >= 2, f"precondition: fewer than two refusals of the row store to compare: {refused}"
+    assert "for 1 s" in refused[0], f"the first refusal did not wait a second: {refused[0]}"
+    assert "for 2 s" in refused[1], f"the second refusal waited what the first did: {refused[1]}"
+
+
 def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
     """reclaim() runs on the request thread whenever the budget asks for a punch, and it took the lock a batch of
     groups holds for its whole length: a request that reached it while a pass was being written to the devices
