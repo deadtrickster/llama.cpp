@@ -235,6 +235,8 @@ struct server_prompt_cache {
     bool reclaim_deferred_ = false;
 
     std::vector<std::string> own_dirs() const;
+    // the peers that are not one of our own directories and not given twice: opened once, read once
+    std::vector<std::string> peer_dirs() const;
     std::string record_dir();
 
     // [l2-spill] cap on total spilled bytes, 0 = no limit. Without this the tier
