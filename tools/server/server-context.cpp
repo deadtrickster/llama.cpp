@@ -57,6 +57,48 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
+// optional and anything this server does not recognise is ignored, so a request without one, or with a
+// newer shape, is served exactly as it was before the hint existed.
+static void read_hint(const json & body, server_task & task) {
+    if (!body.contains("x_hint") || !body.at("x_hint").is_object()) {
+        return;
+    }
+    const json & hint = body.at("x_hint");
+
+    // lane: 0 interactive, 1 result, 2 background. The words are the protocol; the numbers are accepted
+    // so a caller can be terse
+    const json lane = hint.contains("lane") ? hint.at("lane") : json();
+    if (lane.is_string()) {
+        const std::string w = lane.get<std::string>();
+        if      (w == "interactive") { task.lane = 0; }
+        else if (w == "result")      { task.lane = 1; }
+        else if (w == "background")  { task.lane = 2; }
+    } else if (lane.is_number_integer()) {
+        const int v = lane.get<int>();
+        if (v >= 0 && v <= 2) {
+            task.lane = v;
+        }
+    }
+
+    if (hint.contains("human_waiting") && hint.at("human_waiting").is_boolean()) {
+        task.human_waiting = hint.at("human_waiting").get<bool>();
+    }
+
+    // next_turn_s: when this conversation's next turn is expected. A number is that many seconds (0 or
+    // negative: not soon), the string "not_soon" is the same, absent is unknown
+    if (hint.contains("next_turn_s")) {
+        const json & n = hint.at("next_turn_s");
+        if (n.is_number()) {
+            const double s = n.get<double>();
+            task.next_turn_ms = s > 0.0 ? (int64_t) (s * 1000.0) : 0;
+        } else if (n.is_string() && n.get<std::string>() == "not_soon") {
+            task.next_turn_ms = 0;
+        }
+    }
+}
+
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -388,6 +430,11 @@ struct server_sequence {
 
     // LRU for eviction: last launch, release or re-seat
     int64_t t_last_used = 0;
+
+    // [hint] the conversation's own hint, carried from the request that last ran on it: when its next
+    // turn is expected. 0 not soon, >0 in that many ms, -1 unknown. The pool's eviction order reads it:
+    // a state that is coming back is worth keeping, one that is not can go first
+    int64_t hint_next_turn_ms = -1;
 
     // valid while UNSEATED; a seated sequence's prompt is slot->prompt
     server_prompt prompt;
@@ -2514,6 +2561,8 @@ private:
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
             return process_single_task(std::move(task), is_yielding);
         });
+        // [admission] how long a deferred task may lose the seat to a cheaper one (see pop_deferred_task)
+        queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -2808,6 +2857,18 @@ private:
             res.push_back(&s);
         }
         std::sort(res.begin(), res.end(), [&](const server_sequence * a, const server_sequence * b) {
+            // [hint] what the conversation said about its next turn outranks how cheap it is to drop: one
+            // that is not coming back goes first (0), one nobody said anything about keeps the order it
+            // always had (1, so an unhinted server is unchanged), one that is expected back is kept as
+            // long as anything else can go (2)
+            const auto hint_key = [](const server_sequence * s) {
+                return s->hint_next_turn_ms < 0 ? 1 : (s->hint_next_turn_ms > 0 ? 2 : 0);
+            };
+            const int ka = hint_key(a);
+            const int kb = hint_key(b);
+            if (ka != kb) {
+                return ka < kb;
+            }
             const size_t na = seq_prompt(*a).tokens.size();
             const size_t nb = seq_prompt(*b).tokens.size();
             if ((na == 0) != (nb == 0)) {
@@ -2907,6 +2968,90 @@ private:
         seq_erase(s);
 
         return true;
+    }
+
+    // [probe] what a request with these tokens would find, without touching anything: no load, no spill, no
+    // cell, no LRU move. Four tiers - the cells of a resident sequence, a prompt-cache entry in RAM, a record
+    // spilled to this replica's disk, a record in a peer's directory - with the depth each would actually
+    // resume from and what that costs. Read-only by construction: every call here is const on the cache and
+    // reads sequences and nothing else. See docs/HARNESS-HINTS.md
+    json cache_probe(const server_tokens & tokens) {
+        // measured on this box: a host-to-device copy of a whole state, and one stream of buffered NVMe
+        constexpr double copy_bps = 25e9;
+        constexpr double disk_bps = 8e9;
+
+        json per_tier = json::array();
+        int  best     = 0;
+        const char * best_tier = "none";
+        double best_ms = 0.0;
+
+        auto offer = [&](const char * tier, int depth, double ms) {
+            per_tier.push_back({{ "tier", tier }, { "tokens", depth }});
+            if (depth > best) {
+                best      = depth;
+                best_tier = tier;
+                best_ms   = ms;
+            }
+        };
+
+        // vram: a live sequence's cells. The depth is what the seat's own reuse would serve: the prefix, and
+        // on a hybrid/recurrent model the deepest checkpoint the sequence can rewind to
+        int vram = 0;
+        for (const auto & s : seqs) {
+            if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+                continue;
+            }
+            const auto & p = seq_prompt(s).tokens;
+            if (p.empty()) {
+                continue;
+            }
+            const int lcp = (int) p.get_common_prefix(tokens);
+
+            int depth = std::min(lcp, (int) p.size());
+            if (ctx_tgt_has_recurrent_state && lcp < (int) p.size()) {
+                depth = 0;
+                for (const auto & ck : seq_prompt(s).checkpoints) {
+                    if ((int) ck->n_tokens <= lcp && (int) ck->n_tokens > depth) {
+                        depth = (int) ck->n_tokens;
+                    }
+                }
+            }
+            vram = std::max(vram, depth);
+        }
+        offer("vram", vram, 0.0);
+
+        // ram, disk and peer: the prompt cache's own entries, ranked by the depth a restore would resume from
+        int ram = 0, disk = 0, peer = 0;
+        size_t ram_bytes = 0, disk_bytes = 0, peer_bytes = 0;
+        if (prompt_cache) {
+            for (const auto & st : prompt_cache->states) {
+                const int lcp = (int) st.prompt.tokens.get_common_prefix(tokens);
+                if (lcp == 0) {
+                    continue;
+                }
+                const int depth = prompt_cache->restorable_depth(st, lcp);
+                const size_t bytes = st.spilled() ? st.spill_bytes : (st.data.main.size() + st.data.drft.size());
+                if (st.from_peer) {
+                    peer      = std::max(peer, depth);
+                    peer_bytes = std::max(peer_bytes, bytes);
+                } else if (st.spilled()) {
+                    disk      = std::max(disk, depth);
+                    disk_bytes = std::max(disk_bytes, bytes);
+                } else {
+                    ram      = std::max(ram, depth);
+                    ram_bytes = std::max(ram_bytes, bytes);
+                }
+            }
+        }
+        offer("ram",  ram,  1000.0 * (double) ram_bytes  / copy_bps);
+        offer("disk", disk, 1000.0 * (double) disk_bytes / disk_bps + 1000.0 * (double) disk_bytes / copy_bps);
+        offer("peer", peer, 1000.0 * (double) peer_bytes / disk_bps + 1000.0 * (double) peer_bytes / copy_bps);
+
+        json out;
+        out["prompt_tokens"] = (int) tokens.size();
+        out["best"] = {{ "tier", best_tier }, { "tokens", best }, { "est_restore_ms", best_ms }};
+        out["per_tier"] = per_tier;
+        return out;
     }
 
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
@@ -4524,6 +4669,48 @@ private:
         float f_sim_sel    = -1.0f;
     };
 
+    // [admission] what serving this task costs, from where its conversation's state lives. The queue asks
+    // this once, when the task is deferred, and uses it to order the seat that frees up: a conversation
+    // whose cells are still in the KV loses nothing by waiting, one that has to be read back from NVMe
+    // loses a second of GPU idle, and putting the cheap one in front costs the expensive one nothing but
+    // its place in line. 0 resident, 1 in the RAM tier, 2 on NVMe, 3 nothing (a prefill).
+    // The caller must have settled the cache's writes: the answer is only as good as the index it reads.
+    int task_residency_rank(const server_task & task) {
+        // only a completion is in the prompt cache and only its cells are a sequence's: the rest are
+        // served from their own state and are all rank 3
+        if (task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.empty()) {
+            return 3;
+        }
+
+        // the same filter get_available_slot() applies to its prefix scan: a sequence mid-flight or being
+        // decoded is not "resident and waiting"
+        for (const auto & s : seqs) {
+            if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+                continue;
+            }
+            const auto & tokens = seq_prompt(s).tokens;
+            if (tokens.empty()) {
+                continue;
+            }
+            const size_t lcp = tokens.get_common_prefix(task.tokens);
+            if (lcp > 0 && float(lcp) / task.tokens.size() > params_base.slot_prompt_similarity) {
+                return 0;
+            }
+        }
+
+        if (prompt_cache) {
+            // from an empty seat: whatever the cache holds that would serve this prompt at all, ranked the
+            // way a launch would rank it
+            server_prompt empty;
+            const auto *  st = prompt_cache->find(empty, task.tokens, get_task_lora(task));
+            if (st != nullptr) {
+                return st->spilled() ? 2 : 1;
+            }
+        }
+
+        return 3;
+    }
+
     server_slot * get_available_slot(const server_task & task, slot_cache_io * io = nullptr) {
         server_slot     * ret   = nullptr;
         server_sequence * match = nullptr;
@@ -5965,6 +6152,18 @@ private:
         return n_read;
     }
 
+    // [admission] defer the task with what serving it costs stamped on it, so the seat that frees up goes
+    // to the conversation whose state is cheapest to put back (see task_residency_rank). The prompt cache's
+    // own writes are settled first: the rank is read off its index
+    void defer_task(server_task && task) {
+        if (prompt_cache) {
+            prompt_cache->poll_writes();
+        }
+        task.residency = task_residency_rank(task);
+        SRV_DBG("deferring task %d: state rank %d\n", task.id, task.residency);
+        queue_tasks.defer(std::move(task));
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -6011,14 +6210,14 @@ private:
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
+                        defer_task(std::move(task));
                         break;
                     }
 
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
+                        defer_task(std::move(task));
                         break;
                     }
 
@@ -6029,7 +6228,7 @@ private:
                         child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
-                            queue_tasks.defer(std::move(task));
+                            defer_task(std::move(task));
                             break;
                         }
                     }
@@ -6037,6 +6236,12 @@ private:
                     // the task is not deferred past this point
 
                     launch_prompt_cache(*slot, task, cache_io);
+
+                    // [hint] the conversation keeps its hint after the seat is given back: the pool's
+                    // eviction order reads it (a state that is coming back is worth keeping)
+                    if (slot->seq != nullptr) {
+                        slot->seq->hint_next_turn_ms = task.next_turn_ms;
+                    }
 
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -6169,6 +6374,14 @@ private:
                     }
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_CACHE_PROBE:
+                {
+                    // [probe] a lookup and nothing else: no cell, no copy, no write (docs/HARNESS-HINTS.md)
+                    auto res = std::make_unique<server_task_result_cache_probe>();
+                    res->id   = task.id;
+                    res->data = cache_probe(task.tokens);
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_SLOT_GET:
                 {
                     json slots_data = json::array();
@@ -6202,7 +6415,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
-                        queue_tasks.defer(std::move(task));
+                        defer_task(std::move(task));
                         break;
                     }
 
@@ -6270,7 +6483,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
-                        queue_tasks.defer(std::move(task));
+                        defer_task(std::move(task));
                         break;
                     }
 
@@ -6352,7 +6565,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
-                        queue_tasks.defer(std::move(task));
+                        defer_task(std::move(task));
                         break;
                     }
 
@@ -8096,8 +8309,17 @@ private:
                     // it but sampled only when it returns, so its length IS their worst inter-token gap. A prefill
                     // has no yield point of its own (slot_maybe_yield is generation-only), so the cap is the only
                     // bound there is. Nothing generating beside it: the whole n_batch, as before
+                    // [hint] unless every conversation generating beside it said it is background: nobody is
+                    // reading those, so there is no gap to protect and the prefill takes the whole batch
+                    bool watching = false;
+                    for (const auto * g : generating) {
+                        if (g->task == nullptr || g->task->lane < 2) {
+                            watching = true;
+                            break;
+                        }
+                    }
                     int32_t n_chunk_max = n_batch - batch.size();
-                    if (params_base.prefill_chunk > 0 && !generating.empty()) {
+                    if (params_base.prefill_chunk > 0 && watching) {
                         n_chunk_max = std::min(n_chunk_max, params_base.prefill_chunk);
                     }
                     int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
@@ -8855,7 +9077,13 @@ private:
     // threshold is crossed by any jump and re-armed one quantum past wherever
     // n_gen actually is.
     void slot_maybe_yield(server_slot & slot) {
-        const uint64_t quantum = (uint64_t) params_base.slot_quantum;
+        // [hint] a background generation (a fold, a title, a probe) gives the seat up four times sooner than
+        // an interactive one: nobody is reading it stream, and the person waiting behind it is. An unhinted
+        // or interactive slot keeps the plain quantum, so a server nobody hints is unchanged
+        uint64_t quantum = (uint64_t) params_base.slot_quantum;
+        if (quantum > 0 && slot.task != nullptr && slot.task->lane >= 2) {
+            quantum = std::max<uint64_t>(8, quantum / 4);
+        }
 
         if (quantum == 0 || slot.state != SLOT_STATE_GENERATING || slot.stats.n_gen == 0) {
             return;
@@ -9270,6 +9498,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
+            read_hint(data, task);
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
@@ -9940,6 +10169,11 @@ void server_routes::init_routes() {
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
         return handle_count_tokens(req, TASK_RESPONSE_TYPE_OAI_CHAT);
+    };
+
+    // [probe] read-only warmth check, docs/HARNESS-HINTS.md
+    this->post_cache_probe = [this](const server_http_req & req) {
+        return handle_cache_probe(req);
     };
 
     this->post_control = [this](const server_http_req & req) {
@@ -11135,6 +11369,69 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
         });
     }
 
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const server_http_req & req) {
+    auto res = create_response();
+
+    json body = json::parse(req.body);
+
+    llama_tokens ids;
+    if (body.contains("tokens")) {
+        // a harness that tokenizes its own prompts (letibot sends ids on /completion) sends them here
+        if (!body.at("tokens").is_array()) {
+            res->error(format_error_response("tokens must be an array of token ids", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        for (const auto & t : body.at("tokens")) {
+            if (!t.is_number_integer()) {
+                res->error(format_error_response("tokens must be an array of token ids", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            ids.push_back(t.get<llama_token>());
+        }
+    } else {
+        // the same parse and tokenization /v1/chat/completions/input_tokens does, so the probe sees exactly
+        // the prompt the request would: tools, response_format and chat_template_kwargs included
+        std::vector<raw_buffer> files;
+        common_chat_session    session; // the probe has no live conversation to carry
+        json parsed = oaicompat_chat_params_parse(ctx_server.vocab, body, meta->chat_params, files, session);
+        const json prompt = parsed.at("prompt");
+        if (ctx_server.mctx != nullptr) {
+            if (!prompt.is_string()) {
+                res->error(format_error_response("for a multimodal model the prompt must be a string", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            server_tokens chunks = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true);
+            ids = chunks.get_tokens();
+        } else {
+            ids = tokenize_mixed(ctx_server.vocab, prompt, true, true);
+        }
+    }
+
+    if (ids.empty()) {
+        res->error(format_error_response("the probe needs a non-empty prompt or token list", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    {
+        server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
+        task.id     = res->rd.get_new_id();
+        task.tokens = server_tokens(ids, ctx_server.mctx != nullptr);
+        res->rd.post_task(std::move(task), true); // high priority: a lookup, not work
+    }
+
+    auto result = res->rd.next(req.should_stop);
+    if (!result) {
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+    res->ok(result->to_json());
     return res;
 }
 

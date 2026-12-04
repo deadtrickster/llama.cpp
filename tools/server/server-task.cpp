@@ -1573,6 +1573,10 @@ json server_task_result_slots::to_json() {
     return slots_data;
 }
 
+json server_task_result_cache_probe::to_json() {
+    return data;
+}
+
 json server_task_result_metrics::to_json() {
     // not used, /metrics renders prometheus text via to_metrics()
     return json{};
