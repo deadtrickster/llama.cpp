@@ -337,7 +337,8 @@ def test_record_with_draft_restored_by_a_new_process_still_speculates(tmp_path):
 # HTTP, so the server does it when LLAMA_SERVER_DRAFT_HEAL_TEST is set - the same stale draft, from inside.
 
 
-def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path):
+@pytest.mark.parametrize("heal_on", [True, False])
+def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path, heal_on):
     cache_dir = str(tmp_path)
     log_a = server_log_path()
 
@@ -359,6 +360,8 @@ def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path):
     log_b = server_log_path()
     server2 = make_spec_server(cache_dir, log_b, cache_ram_mib=6)
     server2.env = {"LLAMA_SERVER_DRAFT_HEAL_TEST": "1"}
+    if heal_on:
+        server2.env["LLAMA_SERVER_DRAFT_HEAL"] = "1"
     # the preset's --n-predict caps the request: with 8 the turn ends before a window of 64 drafted tokens exists
     server2.n_predict = 160
     server2.start(timeout_seconds=120)
@@ -383,8 +386,8 @@ def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path):
         "precondition: no draft rows were punched, the draft was never poisoned")
 
     heal = re.search(
-        r"draft acceptance (\d+\.\d+) over the last (\d+) drafted tokens \((\d+) accepted\) - dropping the seat's "
-        r"draft KV and letting it re-warm \(admit: ([^,]+), n_past (\d+), target pos (-?\d+)\.\.(-?\d+), "
+        r"draft acceptance (\d+\.\d+) over the last (\d+) drafted tokens \((\d+) accepted\), low window \d+"
+        r"(?: - dropping the seat's draft KV)? \(admit: ([^,]+), n_past (\d+), target pos (-?\d+)\.\.(-?\d+), "
         r"draft pos (-?\d+)\.\.(-?\d+), checkpoint at (-?\d+)\)", text)
     assert heal is not None, "the poisoned draft was not detected: " + text[-4000:]
 
@@ -392,7 +395,12 @@ def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path):
     assert win >= 64, f"the window that tripped the heal was {win} drafted tokens, below the floor"
     assert acc * 20 < win, f"the heal fired on healthy acceptance: {acc} of {win}"
 
+    dropped = "dropping the seat's draft KV" in heal.group(0)
+    assert dropped == heal_on, f"LLAMA_SERVER_DRAFT_HEAL={heal_on} but the line says dropped={dropped}"
     after = re.search(r"draft acceptance after the heal: (\d+\.\d+) over (\d+) drafted tokens", text)
+    if not heal_on:
+        assert after is None, "log-only mode reported a heal"
+        return
     assert after is not None, "the heal ran but nothing reported what it achieved"
 
     # the seat still speculates: the drop costs a re-warm, it does not switch speculation off. NOT asserted here is
