@@ -1074,38 +1074,30 @@ size_t server_prompt_cache::disk_size() const {
 }
 
 // group space no record names, in either store: what a punch can give back without losing a conversation
-// a peer's store over its own directory, opened read-only the first time a record from there is read. A directory
-// that is gone, unreadable or another model's is a miss: nothing here creates, writes or punches in it
-cache_pack_store * server_prompt_cache::peer_store(const std::string & dir, bool ckpt) {
-    auto it = std::find_if(peer_dirs.begin(), peer_dirs.end(),
-            [&](const peer_stores & p) { return p.dir == dir; });
-
-    if (it == peer_dirs.end()) {
-        peer_dirs.push_back(peer_stores{dir, nullptr, nullptr, false});
-        it = peer_dirs.end() - 1;
-    }
-
-    if (!it->tried) {
+// the peers' stores, opened read-only the first time a record from there is read, over every peer directory at
+// once: a peer that is itself a pool puts a record's groups on more than one of its devices, and a store over
+// the record's directory alone answered "no group" for the rest. A directory that is gone, unreadable or
+// another model's is a miss for what it held: nothing here creates, writes or punches in any of them
+cache_pack_store * server_prompt_cache::peer_store(bool ckpt) {
+    if (!peer_tried) {
         std::string err;
 
-        it->rows = std::make_unique<cache_pack_store>(dir, model_key, group_tokens > 0 ? group_tokens : 1,
-                                                      1ull << 30, "pkp-", /*read_only*/ true);
-        if (!it->rows->open(err)) {
-            SRV_INF(" - L2: peer %s has no row store (%s)\n", dir.c_str(), err.c_str());
-            it->rows.reset();
+        peer_rows = std::make_unique<cache_pack_store>(disk_peers, model_key, group_tokens > 0 ? group_tokens : 1,
+                                                       1ull << 30, "pkp-", /*read_only*/ true);
+        if (!peer_rows->open(err)) {
+            SRV_INF(" - L2: the peers have no row store (%s)\n", err.c_str());
+            peer_rows.reset();
         }
 
-        it->ckpt = std::make_unique<cache_pack_store>(dir, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
-        if (!it->ckpt->open(err)) {
-            it->ckpt.reset();
+        peer_ckpt = std::make_unique<cache_pack_store>(disk_peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
+        if (!peer_ckpt->open(err)) {
+            peer_ckpt.reset();
         }
 
-        it->tried = true;
+        peer_tried = true;
     }
 
-    cache_pack_store * store = ckpt ? it->ckpt.get() : it->rows.get();
-
-    return store;
+    return ckpt ? peer_ckpt.get() : peer_rows.get();
 }
 
 size_t server_prompt_cache::bytes_reclaimable() const {
@@ -2571,15 +2563,14 @@ bool server_prompt_cache::unspill(server_prompt_cache_state & state) {
         return true; // already in RAM, resident or mirrored
     }
 
-    // a record from a peer is read from that peer's packs: read-only, and a group the peer punched since the
-    // index was built simply fails its read below, which is a miss
+    // a record from a peer is read from the peers' packs: read-only, over every peer directory, and a group a
+    // peer punched since the index was built simply fails its read below, which is a miss
     cache_pack_store * rows = packs.get();
     cache_pack_store * ckpt = packs_ckpt.get();
 
     if (state.from_peer) {
-        const std::string dir = std::filesystem::path(state.spill_path).parent_path().string();
-        rows = peer_store(dir, false);
-        ckpt = peer_store(dir, true);
+        rows = peer_store(false);
+        ckpt = peer_store(true);
     }
 
     if (!state.groups.empty() && rows == nullptr) {
@@ -2828,7 +2819,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     cache_pack_store * rows = packs.get();
 
     if (state.from_peer) {
-        rows = peer_store(std::filesystem::path(state.spill_path).parent_path().string(), false);
+        rows = peer_store(false);
     }
 
     if (rows == nullptr) {
