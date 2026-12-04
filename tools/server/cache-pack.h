@@ -164,6 +164,18 @@ public:
     bool ref(const cache_group_id & id);
     bool unref(const cache_group_id & id);
 
+    // hold these ids against a punch for as long as a write is on its way to naming them. The references a record
+    // gives are taken when the record LANDS, which is after its bytes were written; between those two moments an id
+    // that an older record had already named sits at zero references, and a punch in that window takes back rows the
+    // record about to land is naming - a conversation whose record points at bytes that are gone. A pin is that ref,
+    // promised at the submit and handed over to the entry when it lands
+    void pin(const std::vector<cache_group_id> & ids);
+    void unpin(const std::vector<cache_group_id> & ids);
+
+    // how many of these ids the store cannot read back - neither indexed, nor on its way in under a pin. A caller
+    // holding a list of ids (a seat's write-through cursor) asks this before it writes a record that names them
+    size_t n_missing(const std::vector<cache_group_id> & ids) const;
+
     // the caller has finished naming the groups it holds. until this is said, reclaim() does nothing: at startup
     // every group looks unreferenced, and a store that punched before the records had been indexed would delete
     // every conversation in the cache directory. one call, after indexing the records, before the first reclaim
@@ -290,6 +302,11 @@ private:
     // keyed by group identity: the same window can hold several groups (a conversation rewritten at that
     // window), and a record names the one it wants by hash
     std::map<cache_group_id, entry> index_;
+
+    // ids a write has promised to name and has not handed to an entry yet: reclaim() leaves them alone, and
+    // n_missing() does not report them as gone. Counted, because two write-through passes of one conversation can
+    // name the same shared window while the first is still on its way
+    std::map<cache_group_id, int> pinned_;
 
     std::vector<pack> packs_;
     std::vector<int> current_;   // the pack being appended to, per directory

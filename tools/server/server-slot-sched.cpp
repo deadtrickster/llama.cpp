@@ -2404,6 +2404,19 @@ void server_prompt_cache::l2_worker() {
 }
 
 void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
+    // pin what this job is on its way to name. The references a record gives are taken when it LANDS, in
+    // poll_writes(); between the bytes reaching a pack and that moment an id an earlier record already named sits
+    // at zero references, and a punch in that window would hand back rows the record about to land is naming - a
+    // conversation whose record points at bytes that are not there. The pin is that reference, promised here and
+    // handed to the entry when the record arrives
+    if (packs) {
+        packs->pin(job->groups);
+        packs->pin(job->draft_groups);
+    }
+    if (packs_ckpt) {
+        packs_ckpt->pin(job->ckpt_named);
+    }
+
     {
         std::lock_guard<std::mutex> lk(l2_mtx);
         if (!l2_thread.joinable()) {
@@ -2553,6 +2566,19 @@ void server_prompt_cache::poll_writes() {
                 held ? " (kept: another entry names it)" : "", path.c_str());
         if (!held) {
             unlink_own(path, "an orphaned file");
+        }
+    }
+
+    // the pins the submits took are let go last, once every entry of this batch has taken its own references (or
+    // the job failed and no entry will): a group whose pin was dropped without a record naming it is dead now, and
+    // the next punch is what the budget asked for
+    for (const auto & job : done) {
+        if (packs) {
+            packs->unpin(job->groups);
+            packs->unpin(job->draft_groups);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->unpin(job->ckpt_named);
         }
     }
 }
