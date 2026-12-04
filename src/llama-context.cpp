@@ -3724,26 +3724,49 @@ public:
         }
 
         if (async_backends != nullptr && !async_backends->empty()) {
-            // one enqueue per tensor, on the backend that owns its device: ggml_backend_tensor_set_async()
-            // falls back to a synchronous set on a backend with no async op, so this is the same answer either way
-            for (const auto & rinfo : rinfos) {
-                ggml_backend_buffer_t buf = rinfo.tensor->view_src ? rinfo.tensor->view_src->buffer : rinfo.tensor->buffer;
+            // the writes go on the backend that serves the tensor's BUFFER TYPE, one enqueue per contiguous run.
+            // Matching by buffer type, not by device: a host buffer reports the device it is meant for, and the
+            // CUDA backend's async set asserts it was given a device buffer - so a host buffer takes the
+            // synchronous set below, which is what a copy into host memory is anyway
+            size_t i = 0;
+            while (i < rinfos.size()) {
+                const read_info & r = rinfos[i];
+                ggml_backend_buffer_t buf = r.tensor->view_src ? r.tensor->view_src->buffer : r.tensor->buffer;
                 GGML_ASSERT(buf != NULL && "tensor buffer not set");
 
-                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
-                ggml_backend_t      backend = nullptr;
-                for (ggml_backend_t b : *async_backends) {
-                    if (b != nullptr && ggml_backend_get_device(b) == dev) {
-                        backend = b;
-                        break;
+                ggml_backend_t backend = nullptr;
+                if (!ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buf))) {
+                    for (ggml_backend_t b : *async_backends) {
+                        ggml_backend_dev_t dev = b != nullptr ? ggml_backend_get_device(b) : nullptr;
+                        if (dev != nullptr && ggml_backend_dev_buffer_type(dev) == ggml_backend_buffer_get_type(buf)) {
+                            backend = b;
+                            break;
+                        }
                     }
                 }
-                if (backend == nullptr && !async_backends->empty()) {
-                    backend = (*async_backends)[0];
+
+                if (backend == nullptr) {
+                    ggml_backend_tensor_set(r.tensor, base_ptr + r.data_offset, r.offset, r.size);
+                    ++i;
+                    continue;
                 }
 
-                ggml_backend_tensor_set_async(backend, rinfo.tensor, base_ptr + rinfo.data_offset,
-                                              rinfo.offset, rinfo.size);
+                // coalesce: consecutive rows of the same tensor with contiguous offsets are one copy, which is the
+                // batching set_tensor_n() does and what one enqueue per row gave up
+                size_t off = r.offset;
+                size_t size = r.size;
+                size_t j = i + 1;
+                while (j < rinfos.size()) {
+                    const read_info & q = rinfos[j];
+                    if (q.tensor != r.tensor || q.offset != off + size || q.data_offset != rinfos[j - 1].data_offset + rinfos[j - 1].size) {
+                        break;
+                    }
+                    size += q.size;
+                    ++j;
+                }
+
+                ggml_backend_tensor_set_async(backend, r.tensor, base_ptr + r.data_offset, off, size);
+                i = j;
             }
             return;
         }
@@ -5531,10 +5554,11 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
-// the fence an async restore hands back: the backends its copies were enqueued on. Waiting them is a device call,
-// which is why it is safe on a thread that does not own the context
+// the fence an async restore hands back: one event per backend its copies were enqueued on, recorded HERE, on the
+// loop, after the enqueues. Waiting an event is capture-safe and, unlike ggml_backend_synchronize(), does not touch
+// the backend's stream - which the loop may be capturing a CUDA graph on
 struct llama_state_async {
-    std::vector<ggml_backend_t> backends;
+    std::vector<ggml_backend_event_t> events;
 };
 
 size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_async ** out) {
@@ -5552,9 +5576,19 @@ size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * s
     if (n == size && out != nullptr) {
         auto * fence = new llama_state_async();
         for (ggml_backend_t b : ctx->backends_list()) {
-            fence->backends.push_back(b);
+            if (b == nullptr) {
+                continue;
+            }
+            ggml_backend_event_t ev = ggml_backend_event_new(ggml_backend_get_device(b));
+            if (ev == nullptr) {
+                continue;
+            }
+            // recorded on this thread, right after the copies were enqueued: the event's position in the stream is
+            // behind them, and recording an event is legal whether or not the loop later captures on that stream
+            ggml_backend_event_record(ev, b);
+            fence->events.push_back(ev);
         }
-        if (fence->backends.empty()) {
+        if (fence->events.empty()) {
             delete fence;
         } else {
             *out = fence;
@@ -5568,8 +5602,9 @@ void llama_state_async_wait(llama_state_async * fence) {
     if (fence == nullptr) {
         return;
     }
-    for (ggml_backend_t b : fence->backends) {
-        ggml_backend_synchronize(b);
+    for (ggml_backend_event_t ev : fence->events) {
+        ggml_backend_event_synchronize(ev);
+        ggml_backend_event_free(ev);
     }
     delete fence;
 }
