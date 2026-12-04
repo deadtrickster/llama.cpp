@@ -195,6 +195,7 @@ bool cache_pack_store::open(std::string & err) {
     std::fill(dead_.begin(), dead_.end(), 0);
     std::fill(dead_until_.begin(), dead_until_.end(), 0);
     std::fill(refusals_.begin(), refusals_.end(), 0);
+    deferred_       = false;
     seeded_         = false;   // a fresh index has heard from no record yet
     n_torn_records_ = 0;
 
@@ -788,7 +789,9 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
         std::vector<size_t>      n_done(dirs_.size(), 0);
 
         {
-            // the writes happen without the index lock, so nothing else may punch or truncate these files
+            // the writes happen without the index lock, and nothing else may punch or truncate these files while
+            // they do: this lock is held for the batch, and reclaim() only ever tries it - a request thread that
+            // reaches a punch while a pass is being written defers the punch to its next pass rather than wait
             std::lock_guard<std::mutex> io(io_mtx_);
 
             std::vector<std::thread> threads;
@@ -800,6 +803,12 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
 
                 threads.emplace_back([&, d] {
                     for (const size_t s : by_device[d]) {
+                        // test hook: a slow device, a group at a time - the pair of LLAMA_SERVER_L2_WRITE_DELAY_MS,
+                        // which slows a whole job after the fact and cannot show a punch waiting on a write
+                        if (const char * delay = std::getenv("LLAMA_SERVER_L2_GROUP_DELAY_MS")) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
+                        }
+
                         if (!write_at(slots[s].at, own(groups[slots[s].i].id), groups[slots[s].i].data,
                                       groups[slots[s].i].n, slots[s].offset, slots[s].padded, refusals[d])) {
                             return;
@@ -1230,6 +1239,16 @@ void cache_pack_store::mark_seeded() {
     seeded_ = true;
 }
 
+bool cache_pack_store::reclaim_deferred() {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const bool was = deferred_;
+
+    deferred_ = false;
+
+    return was;
+}
+
 bool cache_pack_store::seeded() const {
     std::lock_guard<std::mutex> lock(mtx_);
 
@@ -1239,9 +1258,19 @@ bool cache_pack_store::seeded() const {
 size_t cache_pack_store::reclaim(std::string & err) {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    // a batch of groups may be being written right now by a device's writer thread, which holds no index lock by
-    // design. Punching a hole under that write would put it inside a range somebody is filling
-    std::lock_guard<std::mutex> io(io_mtx_);
+    // a batch of groups may be being written right now by the devices' writer threads, which hold no index lock
+    // by design and do hold this one. Punching a hole under one of those writes would put it inside a range
+    // somebody is filling, and this runs on the request thread, so it does not wait for the batch: it is tried,
+    // and a punch that cannot run now is the next pass's
+    std::unique_lock<std::mutex> io(io_mtx_, std::try_to_lock);
+
+    if (!io.owns_lock()) {
+        deferred_ = true;
+
+        return 0;
+    }
+
+    deferred_ = false;
 
     if (read_only_) {
         return 0; // a peer's packs are the peer's to punch
