@@ -455,6 +455,25 @@ def pack_bytes(cache_dir: str, allocated: bool = False) -> int:
     return total
 
 
+def settled_pack_bytes(cache_dir: str, timeout_s: float = 5.0) -> int:
+    """the pack files' allocated bytes once two reads a moment apart agree. A hole is cut in the file, not in the
+    page cache: a page of that range that was still dirty is written back after the punch and allocates the range
+    again, so one sample right after a punch measures the writeback rather than what the pack holds"""
+    last = pack_bytes(cache_dir, allocated=True)
+
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        time.sleep(0.15)
+        now = pack_bytes(cache_dir, allocated=True)
+
+        if now == last:
+            return now
+
+        last = now
+
+    return last
+
+
 def test_a_reaped_conversation_gives_its_row_groups_back(tmp_path):
     """A conversation that ages out of the disk tier takes its rows with it: the pack gives the space back.
 
@@ -1543,7 +1562,7 @@ def test_a_restart_does_not_punch_what_the_last_process_already_punched(tmp_path
     text1 = read_log(log1)
     assert "punched" in text1, f"precondition: nothing was punched at the first start: {log_lines(text1, 'pack')[-4:]}"
 
-    held = pack_bytes(cache_dir, allocated=True)
+    held = settled_pack_bytes(cache_dir)
 
     # and the next one finds holes where the groups were: it must not report them again
     log2 = str(tmp_path / "third.log")
@@ -1556,7 +1575,7 @@ def test_a_restart_does_not_punch_what_the_last_process_already_punched(tmp_path
     assert "punched" not in text2, \
         (f"a restart reported space the last process had already given back: "
          f"{log_lines(text2, 'punched')[-4:]}")
-    assert pack_bytes(cache_dir, allocated=True) == held, "the second start changed what the pack holds"
+    assert settled_pack_bytes(cache_dir) == held, "the second start changed what the pack holds"
 
 
 def test_a_grouped_record_restores_its_draft_state(tmp_path):
