@@ -1492,15 +1492,13 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
                  f"the rows are copied out, so those pages only charge the model's own")
 
 
-def test_a_hybrid_restore_prices_its_non_row_state(tmp_path):
-    """A hybrid model's entry takes cells twice over: the rows the record names in groups, and the non-row state,
-    which for such a model is a cell per position as well. The ladder grew the pool to just past the rows, the
-    rows went in, and the state then asked for cells that were already taken - "failed to find N available cells",
-    right after a restore that had reported success, and the conversation was prefilled instead.
+def test_a_hybrid_restore_installs_its_non_row_state(tmp_path):
+    """A hybrid record carries two things: the rows it names in groups, and a non-row state that is one row per
+    sequence, not one per position. The rows go in first and the state is read after them - if the ladder left no
+    cell for it the read fails with "failed to find N available cells" and the conversation is prefilled instead.
 
-    At this model's 256-token context the growth is rounded up past what the state needs, so this test cannot tell
-    the two ladders apart: it is a guard on the path, and the evidence for the fix is the production arithmetic
-    (30720 tokens: 30720 cells of rows plus 30878 of state, against a ladder that asked for 30722)."""
+    And the restore must not ask for that second cell per token: at this model's 256-token context it would grow
+    the pool past what the conversation needs (test_a_restore_needs_the_cells_its_prefill_needed pins that)."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
 
