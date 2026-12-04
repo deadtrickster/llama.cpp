@@ -1193,6 +1193,13 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
 }
 
 bool cache_pack_store::ref(const cache_group_id & id) {
+    if (id.hash_hi == 0 && id.hash_lo == 0) {
+        // a window this conversation held no rows in. it is in the record's list because the list names every window
+        // of the span, and it is not a group: there is nothing in the store to hold, and answering false here made a
+        // sound record look damaged
+        return true;
+    }
+
     std::lock_guard<std::mutex> lock(mtx_);
 
     const auto it = index_.find(own(id));
@@ -1208,6 +1215,10 @@ bool cache_pack_store::ref(const cache_group_id & id) {
 }
 
 bool cache_pack_store::unref(const cache_group_id & id) {
+    if (id.hash_hi == 0 && id.hash_lo == 0) {
+        return true;
+    }
+
     std::lock_guard<std::mutex> lock(mtx_);
 
     const auto it = index_.find(own(id));
@@ -1261,6 +1272,10 @@ size_t cache_pack_store::n_missing(const std::vector<cache_group_id> & ids) cons
     size_t missing = 0;
 
     for (const auto & id : ids) {
+        if (id.hash_hi == 0 && id.hash_lo == 0) {
+            continue; // a window with no rows: nothing to hold, and never missing
+        }
+
         const auto key = own(id);
 
         if (index_.count(key) || pinned_.count(key)) {
