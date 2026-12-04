@@ -804,10 +804,14 @@ def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
         (f"no pass was being written when the punch was asked for, so this run shows nothing: {verdict}" if gap < 0.3
          else f"the punch waited {gap * 1000:.0f} ms for the pass instead of being deferred: {verdict}")
 
-    # and the punch did run, once the pass was over: the groups are back before the test ends
+    # and the punch did run, once the pass was over - on the writer's thread, between its jobs, so no request
+    # thread ever took it: a run of passes written back to back would otherwise keep a request waiting
     punched = [l for l in lines if "punched" in l and log_time(l) > log_time(verdict)]
 
     assert punched, f"the punch was deferred and never ran: {log_lines(text, 'reap', 'punch', 'went in through')[-5:]}"
+    assert "the punch the last pass deferred" in punched[0], \
+        f"the deferred punch was taken by a request thread ({punched[0].split(' ')[4] if len(punched[0].split(' ')) > 4 else punched[0]}), " \
+        f"not run by the writer between its jobs: {punched[0]}"
 
 
 def test_the_budget_does_not_evict_while_a_punch_is_pending(tmp_path):

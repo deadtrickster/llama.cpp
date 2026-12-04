@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -180,6 +181,10 @@ public:
     // did the last reclaim() leave its punch for the next pass because a batch was being written? asking clears it
     bool reclaim_deferred();
 
+    // is a punch waiting for the writer to be between batches? set when reclaim() found one in flight, cleared
+    // when a reclaim runs. The writer thread reads it after every job and runs the punch itself there
+    bool punch_pending() const { return punch_pending_.load(); }
+
     // bytes that would be returned by reclaim() if it ran now
     size_t bytes_reclaimable() const;
 
@@ -305,7 +310,7 @@ private:
     bool   seeded_ = false;
     size_t n_torn_records_ = 0;
     bool   deferred_ = false; // the last reclaim() found a batch in flight and left the punch for the next pass
-    int    deferred_streak_ = 0; // how many passes in a row that happened: after four the punch waits for one
+    std::atomic<bool> punch_pending_ {false}; // a punch is waiting for the writer to be between batches
 
     mutable std::mutex mtx_;
     // held by the writer threads for the whole batch they are writing, which happens without the index lock.
