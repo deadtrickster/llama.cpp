@@ -7852,7 +7852,11 @@ private:
         bool admit_prefill = true;
         // [chunk] the pass's prefill tokens, when the cap applies: a per-pass budget, so two prompts prefilled
         // in one tick cannot put twice the cap in front of the generating slots. Reset here, spent below
-        int32_t prefill_budget = params_base.prefill_chunk > 0 ? params_base.prefill_chunk : INT32_MAX;
+        // started at what a capped chunk can actually be - the cap is clamped to n_ubatch, so a budget of the raw
+        // --prefill-chunk would be the smaller of the two and undo the clamp
+        int32_t prefill_budget = params_base.prefill_chunk > 0
+            ? std::max(params_base.prefill_chunk, (int32_t) llama_n_ubatch(ctx_tgt))
+            : INT32_MAX;
         if (params_base.decode_per_prefill > 0 && !generating.empty()) {
             bool prefill_pending = false;
             for (const auto & slot : slots) {
@@ -8457,7 +8461,8 @@ private:
                     }
                     // and the cap is for the pass, not for the slot: two prefills in one tick each paying
                     // the whole cap would put twice as many tokens in front of the generating slots
-                    if (params_base.prefill_chunk > 0 && watching && may_chunk) {
+                    const bool capped = params_base.prefill_chunk > 0 && watching && may_chunk;
+                    if (capped) {
                         if (prefill_budget <= 0) {
                             return;   // this pass has spent its prefill tokens
                         }
@@ -8467,7 +8472,11 @@ private:
                     if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
                         return;
                     }
-                    prefill_budget -= n_chunk;
+                    if (capped) {
+                        // only a capped chunk spends the pass's budget: an embedding, a decision or a prompt that
+                        // cannot be split is not what the budget is protecting the generating slots from
+                        prefill_budget -= n_chunk;
+                    }
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
