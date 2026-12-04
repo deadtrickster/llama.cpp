@@ -300,6 +300,10 @@ bool cache_pack_store::replay(pack & p) {
         return true;
     }
 
+    // the pack itself, to ask which of these records still have bytes under them. one open for the whole sweep
+    const int pack_fd = ::open(p.path.c_str(), O_RDONLY);
+    size_t  n_holes   = 0;
+
     while (true) {
         record rec;
 
@@ -356,6 +360,21 @@ bool cache_pack_store::replay(pack & p) {
         id.hash_hi   = rec.hash_hi;
         id.hash_lo   = rec.hash_lo;
 
+        // the cursor is what the journal trusts, hole or not: the dead-tail pass truncates everything the cursor
+        // does not reach, and a record whose bytes were punched still marks its place in the file
+        p.cursor = std::max(p.cursor, align_up(rec.offset + rec.size));
+
+        if (pack_fd >= 0 && l2_range_is_hole_fd(pack_fd, rec.offset, align_up(rec.size))) {
+            // the bytes this record vouches for were punched out. a punch has no word in the journal, so the
+            // record outlives the rows it described - and a record whose bytes are a hole is worse than absent:
+            // reading it back gives zeros that hash to nothing the conversation expects, so every record naming
+            // it is refused as corrupt, and a pass that re-extracts these windows dedups against it and refuses
+            // the next one too. So it is not a group. Whoever needs these windows writes them again and journals
+            // the record of the copy that is really there
+            n_holes++;
+            continue;
+        }
+
         entry e;
 
         e.id     = id;
@@ -363,9 +382,19 @@ bool cache_pack_store::replay(pack & p) {
         e.offset = rec.offset;
         e.size   = rec.size;
 
-        index_.emplace(std::move(id), e);
+        // the newest record for one id wins. an id is written twice only when the first copy left the index -
+        // which happens only once its punch succeeded - so the earlier record describes bytes that were given
+        // back and this one describes the rows
+        index_[id] = e;
+    }
 
-        p.cursor = std::max(p.cursor, align_up(rec.offset + rec.size));
+    if (pack_fd >= 0) {
+        ::close(pack_fd);
+    }
+
+    if (n_holes > 0) {
+        LOG_INF("cache pack: %s: %zu record(s) point at ranges that are holes, not counted as groups\n",
+                p.journal.c_str(), n_holes);
     }
 
     return true;
