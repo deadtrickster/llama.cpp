@@ -164,6 +164,11 @@ public:
     bool ref(const cache_group_id & id);
     bool unref(const cache_group_id & id);
 
+    // whether the store holds an id, and holding it for the caller if it does. One lock, one answer: a check that
+    // was answered under one lock and acted on under another let a punch on the writer's thread take the group in
+    // between, and the record that followed named rows which were gone
+    bool exists_and_pin(const cache_group_id & id);
+
     // the ids of a job that failed after its rows reached the packs: no record will name them, so they are dead -
     // but they were written by this run, which is what mark_seeded() would have said at the next open
     void orphan(const std::vector<cache_group_id> & ids);
