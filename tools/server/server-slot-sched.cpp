@@ -286,6 +286,23 @@ struct server_prompt_cache::l2_write_job {
     size_t bytes_groups_written = 0;
 };
 
+// [mover] one record being read for a restore, on the mover thread. It carries everything the read needs,
+// copied off the entry: the loop owns the entry and the ladder may erase it while the read is in flight. The
+// bytes land here, and the loop installs from them - so the disk is never touched on the server thread
+struct server_prompt_cache::l2_fetch_job {
+    l2_record_meta meta;            // which record, and everything needed to read it
+    uint64_t       key = 0;         // the identity the loop matches against (meta, hashed once)
+    std::atomic<bool> done{false};
+    bool           ok  = false;
+    std::string    err;
+    double         t_read_ms = 0.0;
+
+    // where the bytes land. One buffer per section, as the live path has them in the entry, so
+    // install_groups() and the whole-state reader take the same shapes either way
+    common_state_buf main, drft, tail, drft_tail;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
+};
+
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
 // checkpoint (data_* empty). Cheap to read; the KV bulk that follows it in the file is not
 struct l2_spill_index_entry {
@@ -2255,6 +2272,141 @@ void server_prompt_cache::punch_pending_now() {
     }
 }
 
+void server_prompt_cache::mover_worker() {
+    for (;;) {
+        std::shared_ptr<l2_fetch_job> job;
+        {
+            std::unique_lock<std::mutex> lk(mover_mtx);
+            mover_cv.wait(lk, [&] { return mover_stop || !mover_queue.empty(); });
+            if (mover_stop && mover_queue.empty()) {
+                return;
+            }
+            if (mover_queue.empty()) {
+                continue;
+            }
+            job = std::move(mover_queue.front());
+            mover_queue.pop_front();
+        }
+
+        // the read itself: the same body the live path runs, with its bytes landing in the job's staging. No
+        // llama_* call, no cache list, no yield into the task queue - nothing here belongs to the loop
+        l2_sink sink;
+        sink.main         = &job->main;
+        sink.drft         = &job->drft;
+        sink.tail         = &job->tail;
+        sink.drft_tail    = &job->drft_tail;
+        sink.ckpts        = &job->ckpts;
+        sink.entry_prompt = false;   // no entry prompt to consult: install_groups() merges the list
+
+        const int64_t t0 = ggml_time_us();
+        try {
+            job->ok = unspill_meta(job->meta, sink, /*yield_units*/ false);
+        } catch (const std::exception & e) {
+            job->ok  = false;
+            job->err = e.what();
+        }
+        job->t_read_ms = (ggml_time_us() - t0) / 1000.0;
+        job->done      = true;
+
+        {
+            std::unique_lock<std::mutex> lk(mover_mtx);
+            mover_done++;
+        }
+        mover_cv.notify_all();
+
+        // the loop may be asleep with nothing to do: the task that asked for these bytes is deferred, and only
+        // update_slots() polls for the completion. Wake it, the same way any other task would
+        if (fetch_wake) {
+            fetch_wake();
+        }
+    }
+}
+
+uint64_t server_prompt_cache::fetch_key(const server_prompt_cache_state & st) {
+    // the record's identity, cheap: a rewrite lands at the same path with the same groups, so those two plus
+    // the token count are what tells a finished read the entry it was started for
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char c : st.spill_path) {
+        h ^= (uint8_t) c;
+        h *= 0x100000001b3ull;
+    }
+    h ^= (uint64_t) st.prompt.n_tokens();
+    h *= 0x100000001b3ull;
+    for (const auto & g : st.groups) {
+        h ^= g.hash_lo;
+        h *= 0x100000001b3ull;
+        h ^= g.hash_hi;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::find_fetch(const server_prompt_cache_state & st) const {
+    const uint64_t key = fetch_key(st);
+    std::unique_lock<std::mutex> lk(const_cast<std::mutex &>(mover_mtx));
+    for (const auto & job : mover_live) {
+        if (job->key == key) {
+            return job;
+        }
+    }
+    return nullptr;
+}
+
+std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_fetch(const server_prompt_cache_state & st) {
+    if (auto job = find_fetch(st)) {
+        return job;
+    }
+
+    auto job = std::make_shared<l2_fetch_job>();
+    job->meta = l2_record_meta::of(st);
+    job->key  = fetch_key(st);
+
+    {
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        mover_live.push_back(job);
+        mover_queue.push_back(job);
+    }
+    mover_cv.notify_one();
+
+    return job;
+}
+
+size_t server_prompt_cache::poll_fetches() {
+    std::unique_lock<std::mutex> lk(mover_mtx);
+    const size_t n = mover_done;
+    mover_done = 0;
+    return n;
+}
+
+void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) {
+    if (!job) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(mover_mtx);
+    mover_live.erase(std::remove(mover_live.begin(), mover_live.end(), job), mover_live.end());
+}
+
+void server_prompt_cache::start_mover(ggml_backend_buffer_type_t buft) {
+    if (mover_thread.joinable()) {
+        return;
+    }
+    stage_buft   = buft;
+    mover_stop   = false;
+    mover_thread = std::thread([this] { mover_worker(); });
+}
+
+void server_prompt_cache::stop_mover() {
+    if (!mover_thread.joinable()) {
+        return;
+    }
+    {
+        std::unique_lock<std::mutex> lk(mover_mtx);
+        mover_stop = true;
+    }
+    mover_cv.notify_all();
+    mover_thread.join();
+}
+
 void server_prompt_cache::l2_worker() {
     for (;;) {
         std::shared_ptr<l2_write_job> job;
@@ -2740,30 +2892,51 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
         return true; // already in RAM, resident or mirrored
     }
 
+    const bool ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true);
+
+    // for a grouped record, what follows the header is the state a span cannot carry and not the KV. Marked
+    // before anything else can look at the entry: from here a write of it as a v4 whole state would put a
+    // partial behind a header that promises the conversation, and the ladder drops and rewrites a stale mirror
+    // without asking
+    if (ok) {
+        // the file stays: the entry is now mirrored (in RAM and on disk), exactly as after a mirror. measured:
+        // a 144,700-token conversation came back from disk, the file was unlinked, the conversation lived only
+        // in its slot for four minutes, the server crashed, and its next turn found an 88k-token snapshot on
+        // disk - the periodic mirror writes cache entries, never live slots. kept, the file is what a crash
+        // falls back to; the budget reaps it when it is superseded (release_superseded) or old
+        state.resident = true;
+        if (!state.groups.empty()) {
+            state.main_is_partial = true;
+        }
+    }
+    return ok;
+}
+
+bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units) {
     // a record from a peer is read from the peers' packs: read-only, over every peer directory, and a group a
     // peer punched since the index was built simply fails its read below, which is a miss
     cache_pack_store * rows = packs.get();
     cache_pack_store * ckpt = packs_ckpt.get();
 
-    if (state.from_peer) {
+    if (meta.from_peer) {
         rows = peer_store(false);
         ckpt = peer_store(true);
     }
 
-    if (!state.groups.empty() && rows == nullptr) {
+    if (!meta.groups.empty() && rows == nullptr) {
         // the rows this record names live in the packs, and reading the payload behind the header would install the
         // state a span cannot carry as if it were the whole conversation. With no store open - the flag off, the
         // directory would not open, or another model's cache - it is a miss and the caller prefills
         SRV_INF(" - L2: %d tokens are recorded as row groups and the pack store is not open - treating it as a miss\n",
-                (int) state.prompt.n_tokens());
+                meta.n_tokens);
         return false;
     }
 
     const int64_t t_start = ggml_time_us();
 
-    std::ifstream f(state.spill_path, std::ios::binary);
+    std::ifstream f(meta.spill_path, std::ios::binary);
     if (!f) {
-        SRV_WRN(" - L2: cannot reopen %s\n", state.spill_path.c_str());
+        SRV_WRN(" - L2: cannot reopen %s\n", meta.spill_path.c_str());
         return false;
     }
 
@@ -2773,7 +2946,7 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
     l2_spill_index_entry hdr_entry;
     uint32_t             version = 0;
 
-    if (!l2_read_header(f, state.spill_path, has_mtmd, state.groups.empty() ? nullptr : &hdr_entry, &version)) {
+    if (!l2_read_header(f, meta.spill_path, has_mtmd, meta.groups.empty() ? nullptr : &hdr_entry, &version)) {
         return false;
     }
 
@@ -2784,12 +2957,12 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
     const bool                  sectioned = version >= L2_SPILL_VERSION_SECTIONS;
     // a salvaged entry has no manifest to ask where its sections are. Each one carries its own length and checksum,
     // so the read walks them from the start of the payload and stops at the first that does not verify
-    const bool                  walked    = sectioned && state.salvaged;
+    const bool                  walked    = sectioned && meta.salvaged;
 
     if (sectioned && !walked) {
         uint64_t record_bytes = 0;
 
-        if (!l2_read_manifest(f, state.spill_path, version, sections, record_bytes)) {
+        if (!l2_read_manifest(f, meta.spill_path, version, sections, record_bytes)) {
             return false; // l2_read_manifest said which of its checks the record failed
         }
 
@@ -2797,17 +2970,17 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
         hdr_entry.has_tail = l2_find_section(sections, L2_SECTION_TAIL) != nullptr;
     }
 
-    if (!state.groups.empty()) {
+    if (!meta.groups.empty()) {
         // a salvaged entry is a prefix of the record it was read from: the file still names the groups the cut
         // gave up, and it keeps a tail section this entry no longer has tokens for
-        const bool groups_match = state.salvaged
-            ? state.groups.size() <= hdr_entry.groups.size() &&
-              std::equal(state.groups.begin(), state.groups.end(), hdr_entry.groups.begin())
-            : hdr_entry.groups == state.groups;
+        const bool groups_match = meta.salvaged
+            ? meta.groups.size() <= hdr_entry.groups.size() &&
+              std::equal(meta.groups.begin(), meta.groups.end(), hdr_entry.groups.begin())
+            : hdr_entry.groups == meta.groups;
 
-        if (!groups_match || hdr_entry.has_tail != state.spilled_tail) {
+        if (!groups_match || hdr_entry.has_tail != meta.spilled_tail) {
             SRV_WRN(" - L2: %s no longer holds the %zu row groups this entry names - treating it as a miss\n",
-                    state.spill_path.c_str(), state.groups.size());
+                    meta.spill_path.c_str(), meta.groups.size());
             return false;
         }
     }
@@ -2815,8 +2988,8 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
     // for a grouped record, what follows the header is the state a span cannot carry and not the KV. Marked before
     // anything else can look at the entry: from here a write of it as a v4 whole state would put a partial behind a
     // header that promises the conversation, and the ladder drops and rewrites a stale mirror without asking
-    if (!state.groups.empty()) {
-        state.main_is_partial = true;
+    if (!meta.groups.empty()) {
+        // main_is_partial is the entry's, set by unspill_into()
     }
 
     // the units the payload comes back in, and how each one is run: with the task queue
@@ -2841,7 +3014,7 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
             }
         };
 
-        if (restore_yield) {
+        if (yield_units && restore_yield) {
             restore_yield(read_unit);
         } else {
             read_unit();
@@ -2858,20 +3031,20 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
             sec = l2_find_section(sections, id);
 
             if (sec == nullptr) {
-                SRV_WRN(" - L2: the manifest of %s names no %s section\n", state.spill_path.c_str(), name);
+                SRV_WRN(" - L2: the manifest of %s names no %s section\n", meta.spill_path.c_str(), name);
                 return false;
             }
 
             f.seekg((std::streamoff) sec->offset);
         }
 
-        return l2_read_section_units(f, state.spill_path, name, sec, v, unit_bytes, run, sectioned);
+        return l2_read_section_units(f, meta.spill_path, name, sec, v, unit_bytes, run, sectioned);
     };
 
     if (!block(L2_SECTION_MAIN, "main", *sink.main) ||
         !block(L2_SECTION_DRFT, "drft", *sink.drft) ||
-        (state.spilled_drft_tail && !block(L2_SECTION_DRFT_TAIL, "draft tail", *sink.drft_tail))) {
-        SRV_WRN(" - L2: truncated payload in %s\n", state.spill_path.c_str());
+        (meta.spilled_drft_tail && !block(L2_SECTION_DRFT_TAIL, "draft tail", *sink.drft_tail))) {
+        SRV_WRN(" - L2: truncated payload in %s\n", meta.spill_path.c_str());
         return false;
     }
 
@@ -2883,41 +3056,41 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
     if (version >= 4 && !walked) {
         std::vector<char> blob;
         if (!block(L2_SECTION_CKPT, "checkpoint", blob)) {
-            SRV_WRN(" - L2: truncated checkpoint states in %s\n", state.spill_path.c_str());
+            SRV_WRN(" - L2: truncated checkpoint states in %s\n", meta.spill_path.c_str());
             return false;
         }
 
         size_t off = 0;
 
-        for (size_t i = 0; i < state.spilled_checkpoints.size() && i < state.spilled_ckpt_bytes.size(); ++i) {
-            const uint64_t n = state.spilled_ckpt_bytes[i];
+        for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
+            const uint64_t n = meta.spilled_ckpt_bytes[i];
             if (n == 0) {
                 continue;
             }
 
-            const auto & m = state.spilled_checkpoints[i];
+            const auto & m = meta.spilled_checkpoints[i];
 
             // where the bytes are: a v8 record names the store entry and the inline blob holds only the states
             // it does not name. A named state the store cannot produce is a resume point lost, not a conversation
             // lost: the entry restores from its tip and says so
-            const bool    named = i < state.spilled_ckpt_named.size()
-                && (state.spilled_ckpt_named[i].hash_hi != 0 || state.spilled_ckpt_named[i].hash_lo != 0);
+            const bool    named = i < meta.spilled_ckpt_named.size()
+                && (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0);
             const char *  src   = nullptr;
             std::vector<uint8_t> fetched;
 
             if (named) {
                 std::string err;
-                if (ckpt == nullptr || !ckpt->read(state.spilled_ckpt_named[i], fetched, /*verify*/ true, err) ||
+                if (ckpt == nullptr || !ckpt->read(meta.spilled_ckpt_named[i], fetched, /*verify*/ true, err) ||
                     fetched.size() != n) {
                     SRV_WRN(" - L2: the checkpoint state at %d tokens of %s is not in the checkpoint store (%s): "
-                            "no resume point there\n", (int) m.n_tokens, state.spill_path.c_str(),
+                            "no resume point there\n", (int) m.n_tokens, meta.spill_path.c_str(),
                             ckpt != nullptr ? err.c_str() : "no store");
                     continue;
                 }
                 src = reinterpret_cast<const char *>(fetched.data());
             } else {
                 if (off + n > blob.size()) {
-                    SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, state.spill_path.c_str());
+                    SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, meta.spill_path.c_str());
                     return false;
                 }
                 src = blob.data() + off;
@@ -2926,7 +3099,7 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
 
             // a depth the entry already holds a checkpoint at keeps the one it has. A staged read has no
             // entry prompt to consult - install_groups() merges its list and skips the same depths there
-            const bool have = sink.entry_prompt && std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
+            const bool have = sink.entry_prompt && std::any_of(sink.ckpts->begin(), sink.ckpts->end(),
                     [&](const auto & c) { return c->n_tokens == m.n_tokens; });
             if (have) {
                 continue;
@@ -2956,9 +3129,9 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
 
     // v6: the rows between the last whole window and the tip. They come back as a span and are
     // installed by install_groups() after the groups, which is the only order that puts one cell per position
-    if (state.spilled_tail) {
+    if (meta.spilled_tail) {
         if (!block(L2_SECTION_TAIL, "tail", *sink.tail)) {
-            SRV_WRN(" - L2: truncated tail rows in %s\n", state.spill_path.c_str());
+            SRV_WRN(" - L2: truncated tail rows in %s\n", meta.spill_path.c_str());
             return false;
         }
     }
@@ -2968,21 +3141,14 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
     if (ckpt_restored > 0) {
         const auto & ckpts = *sink.ckpts;
         SRV_INF(" - L2: restored %zu checkpoint state%s with the entry (%d tokens), the newest at %d tokens\n",
-                ckpt_restored, ckpt_restored == 1 ? "" : "s", (int) state.prompt.n_tokens(),
+                ckpt_restored, ckpt_restored == 1 ? "" : "s", (int) meta.n_tokens,
                 (int) ckpts.back()->n_tokens);
     }
 
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
     SRV_INF(" - L2: restored %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) from %s\n",
-            state.prompt.n_tokens(), state.spill_bytes / (1024.0 * 1024.0), t_ms,
-            (state.spill_bytes / 1e9) / (t_ms / 1000.0), state.spill_path.c_str());
-
-    // the file stays: the entry is now mirrored (in RAM and on disk), exactly as after a mirror.
-    // measured: a 144,700-token conversation came back from disk, the file was unlinked, the conversation
-    // lived only in its slot for four minutes, the server crashed, and its next turn found an 88k-token
-    // snapshot on disk - the periodic mirror writes cache entries, never live slots. kept, the file is what
-    // a crash falls back to; the budget reaps it when it is superseded (release_superseded) or old
-    state.resident = true;
+            meta.n_tokens, meta.spill_bytes / (1024.0 * 1024.0), t_ms,
+            (meta.spill_bytes / 1e9) / (t_ms / 1000.0), meta.spill_path.c_str());
 
     return true;
 }
@@ -2990,6 +3156,30 @@ bool server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sin
 // put a grouped entry's state into a sequence: the record's partial first, then its groups. The order is the
 // whole design - a PARTIAL_ONLY read empties the sequence before it fills it while the span read never does,
 // so the partial must land first, and the emptying is done here because only the span path has to ask for it
+// [mover] what a read needs to know about the record it is reading, copied off the entry so the read can
+// happen on another thread
+server_prompt_cache::l2_record_meta server_prompt_cache::l2_record_meta::of(const server_prompt_cache_state & st) {
+    l2_record_meta m;
+    m.spill_path        = st.spill_path;
+    m.spill_bytes       = st.spill_bytes;
+    m.n_tokens          = (int) st.prompt.n_tokens();
+    m.salvaged          = st.salvaged;
+    m.has_mtmd          = st.prompt.tokens.has_mtmd;
+    m.spilled_tail      = st.spilled_tail;
+    m.spilled_drft_tail = st.spilled_drft_tail;
+    m.from_peer         = st.from_peer;
+    m.groups            = st.groups;
+    m.draft_groups      = st.draft_groups;
+    m.spilled_checkpoints = st.spilled_checkpoints;
+    m.spilled_ckpt_bytes  = st.spilled_ckpt_bytes;
+    m.spilled_ckpt_named  = st.spilled_ckpt_named;
+    return m;
+}
+
+bool server_prompt_cache::l2_record_meta::same_record(const server_prompt_cache_state & st) const {
+    return spill_path == st.spill_path && n_tokens == (int) st.prompt.n_tokens() && groups == st.groups;
+}
+
 bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
         llama_context * ctx_dft, llama_seq_id seq_id) {
     if (ctx == nullptr || seq_id < 0) {
@@ -4160,7 +4350,7 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -4185,8 +4375,33 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             return true; // nothing read and nothing taken: the entry stays for a request that goes past its tip
         }
 
-        // [l2-spill] the winning entry may have its bulk on disk
-        if (!unspill(*it_best)) {
+        // [l2-spill] the winning entry may have its bulk on disk.
+        // [mover] for a whole-state record the read runs on the mover thread: a job that is not finished yet is
+        // WAIT, and the caller hands the seat back and defers the task - the loop never waits on the disk. A
+        // grouped record still reads here for now (its rows come from the pack store inside install_groups)
+        std::shared_ptr<l2_fetch_job> staged;
+        if (it_best->spilled() && it_best->groups.empty()) {
+            staged = find_fetch(*it_best);
+            if (!staged) {
+                submit_fetch(*it_best);
+                SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
+                        it_best->spill_path.c_str(), tokens_new.size());
+                *not_ready = true;
+                return true;
+            }
+            if (!staged->done) {
+                *not_ready = true;
+                return true;
+            }
+            if (!staged->ok) {
+                SRV_WRN("%s", " - L2: failed to read spilled entry back, discarding it\n");
+                drop_fetch(staged);
+                erase(it_best);
+                return true; // nothing restored, but the slot is untouched
+            }
+        }
+
+        if (!it_best->resident && !staged && !unspill(*it_best)) {
             SRV_WRN("%s", " - L2: failed to read spilled entry back, discarding it\n");
 
             erase(it_best);
@@ -4207,10 +4422,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 return false;
             }
         } else {
-            const auto & data = it_best->data.main;
+            // [mover] the bytes are in the fetch job's staging when there is one, the entry's buffers otherwise
+            const common_state_buf & data = staged ? staged->main : it_best->data.main;
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, (const uint8_t *) data.data(), size, id_slot, 0);
             if (n != size) {
                 SRV_ERR("failed to restore state with size %zu\n", size);
 
@@ -4301,6 +4517,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             prompt = std::move(it_best->prompt);
 
             erase(it_best);
+        }
+
+        // [mover] the staged bytes are installed: the job has done its work and its buffers can go. The file
+        // stays, as it does after a live read
+        if (staged) {
+            if (staged->t_read_ms > 0.0) {
+                SRV_INF(" - L2:   read off the loop in %.0f ms (%.2f GB/s), installed here\n",
+                        staged->t_read_ms, (staged->main.size() / 1e9) / (staged->t_read_ms / 1000.0));
+            }
+            drop_fetch(staged);
         }
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);

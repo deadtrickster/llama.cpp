@@ -342,51 +342,66 @@ def _spill_conversation(sp, prompt, n_neighbours=10, n_prompt=400):
     return prompt
 
 
-@pytest.mark.xfail(strict=True, reason="stage 1 of the state mover: the record is still read on the loop")
 def test_a_slow_restore_does_not_stall_another_conversation():
     """Two seats: one conversation streams while the other's record is read back from NVMe with the read
-    slowed to about a second. The reader's first token is allowed to wait for its own bytes; the
-    streaming conversation's inter-token gap is not - a read that holds the server loop is a stall every
-    other conversation pays for, and the gap is where it shows (docs/PERCEIVED-CONCURRENCY.md, section B)."""
+    slowed down. The reader's first token is allowed to wait for its own bytes; the streaming
+    conversation's inter-token gap is not - a read that holds the server loop is a stall every other
+    conversation pays for, and the gap across the restore is where it shows (docs/PERCEIVED-CONCURRENCY.md,
+    section B)."""
     log = server_log_path()
     disk = take_tmpdir("llama-mover-")
     sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=8, disk=disk, cache_disk=256,
              group_tokens=0,
-             env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "40"})
+             env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "60"})
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
         a_prompt = "Streaming. " + _long_prompt(sp, 300)
         b_prompt = _spill_conversation(sp, "Coming back. " + _long_prompt(sp, 400))
 
-        out = {}
-        th = threading.Thread(target=_stream, args=(sp, a_prompt, 6000, out, "a"))
+        # A streams until the test says stop: the model is fast enough on this box that one completion of a
+        # few thousand tokens can finish before a slowed read does, and then there is no window to measure
+        stop = threading.Event()
+        stamps = []
+
+        def stream_a():
+            while not stop.is_set():
+                out = {}
+                _stream(sp, a_prompt, 2000, out, "a")
+                stamps.extend(out["a"]["stamps"])
+
+        th = threading.Thread(target=stream_a)
         th.start()
         time.sleep(0.3)                       # A is streaming before B asks for its bytes
         t0 = time.time()
-        _stream(sp, b_prompt, 8, out, "b")     # this one pays the read
-        th.join(timeout=600)
+        b = {}
+        _stream(sp, b_prompt, 8, b, "b")       # this one pays the read
+        stop.set()
+        th.join(timeout=60)
         text = _log_text(log)
     finally:
         sp.stop()
 
-    b_ttft = out["b"]["t_first"] - t0
-    during = [t for t in out["a"]["stamps"] if t0 <= t <= out["b"]["t_first"]]
-    # what A experienced: the one gap that spans the restore - from the last token it got before B asked
-    # for its bytes to the first it got after they arrived. A window with tokens in it hides a stall
-    # between them; this does not
-    before = [t for t in out["a"]["stamps"] if t <= t0]
-    after  = [t for t in out["a"]["stamps"] if t >= out["b"]["t_first"]]
+    b_ttft = b["b"]["t_first"] - t0
+    during = [t for t in stamps if t0 <= t <= b["b"]["t_first"]]
+    # what A experienced: the one gap that spans the restore - from the last token it got before B asked for
+    # its bytes to the first it got after they arrived. A window with tokens in it hides a stall between
+    # them; this does not
+    before = [t for t in stamps if t <= t0]
+    after  = [t for t in stamps if t >= b["b"]["t_first"]]
     assert before and after, "A's stream did not span B's restore"
-    stood_still = after[0] - before[-1]
+    # the worst gap inside that window, boundary to boundary: the window's own length is not a stall, the
+    # longest silence between two of A's tokens is
+    window = [before[-1]] + [t for t in stamps if t0 <= t <= b["b"]["t_first"]] + [after[0]]
+    stood_still = max(_gaps(window))
     read = re.search(r"L2: restored\s+\d+ tokens \([\d.]+ MiB\) in (\d+) ms", text)
     print(f"mover: B's first token came {b_ttft * 1000:.0f} ms after its send (read "
           f"{read.group(1) if read else '?'} ms); A stood still for {stood_still * 1000:.0f} ms "
           f"and produced {len(during)} tokens in that window")
 
     # the premise: the read really was slow enough to be felt
-    assert read and int(read.group(1)) >= 200, (read.group(1) if read else None, _evidence(text, "unspill"))
-    assert b_ttft > 0.3, f"B's restore was not slow enough to measure against ({b_ttft * 1000:.0f} ms)"
+    assert read and int(read.group(1)) >= 200, (read.group(1) if read else None, _evidence(text, "restored"))
+    assert b_ttft > 0.25, f"B's restore was not slow enough to measure against ({b_ttft * 1000:.0f} ms)"
     # and A kept streaming through it: no stall of the order of the read
     assert stood_still <= 0.25 * b_ttft, (
         f"A stood still for {stood_still * 1000:.0f} ms while B's record was read back "

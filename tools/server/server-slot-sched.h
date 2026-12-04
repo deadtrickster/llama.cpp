@@ -310,8 +310,17 @@ struct server_prompt_cache {
     size_t                                      mover_done   = 0; // completed jobs the loop has not polled
     bool                                        mover_stop   = false;
     ggml_backend_buffer_type_t                  stage_buft   = nullptr; // pinned host memory, when there is one
+    // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
+    // idle nothing else would run update_slots() to notice. Set by the server to post a NEXT_RESPONSE
+    std::function<void()>                       fetch_wake;
 
     void mover_worker();
+    // the identity of a record, for matching a finished read against the entry that asked for it
+    static uint64_t fetch_key(const server_prompt_cache_state & state);
+    // start and stop the mover thread. Started once the cache is set up, with the pinned host buffer type the
+    // device offers (null on a CPU-only build, which gives plain host memory)
+    void start_mover(ggml_backend_buffer_type_t buft);
+    void stop_mover();
     // the fetch for this entry: the one in flight, the one that finished, or null. Asked by load() before a
     // restore, so an entry is read at most once per generation
     std::shared_ptr<l2_fetch_job> find_fetch(const server_prompt_cache_state & state) const;
@@ -322,7 +331,6 @@ struct server_prompt_cache {
     size_t poll_fetches();
     // forget a finished fetch whose entry is gone (an eviction, a rewrite, a shutdown)
     void drop_fetch(const std::shared_ptr<l2_fetch_job> & job);
-    void wait_fetches();
 
     // how much resident RAM may sit in entries queued for the disk and still count as made room: a spill frees
     // nothing until its file lands, so a writer that is behind must not be handed the whole tier to queue
@@ -496,6 +504,32 @@ struct server_prompt_cache {
     // record is being read and which groups it is expected to name
     bool unspill_into(server_prompt_cache_state & state, l2_sink & sink);
 
+    // [mover] what a read needs to know about the record, copied off the entry so the read can happen on
+    // another thread: the loop owns the entry (the ladder may erase it while a fetch is in flight) and every
+    // field here is a copy of a small vector. The bytes themselves land in a job's staging
+    struct l2_record_meta {
+        std::string spill_path;
+        size_t      spill_bytes = 0;
+        int         n_tokens = 0;
+        bool        salvaged = false;
+        bool        has_mtmd = false;
+        bool        spilled_tail = false;
+        bool        spilled_drft_tail = false;
+        bool        from_peer = false;
+        std::vector<cache_group_id>           groups;
+        std::vector<cache_group_id>           draft_groups;
+        std::vector<common_prompt_checkpoint> spilled_checkpoints;
+        std::vector<uint64_t>                 spilled_ckpt_bytes;
+        std::vector<cache_group_id>           spilled_ckpt_named;
+
+        static l2_record_meta of(const server_prompt_cache_state & st);
+        bool same_record(const server_prompt_cache_state & st) const;
+        bool empty() const { return spill_path.empty(); }
+    };
+
+    // the same read from the metadata, so a fetch job can do it without the entry
+    bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units);
+
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
     // restore gets that from state_read(). False on a missing or mis-hashing group, after a rollback to empty.
@@ -604,7 +638,7 @@ struct server_prompt_cache {
     const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr);
 
     void update();
 };
