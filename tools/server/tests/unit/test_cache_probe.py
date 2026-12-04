@@ -91,10 +91,10 @@ def _long(sp, n_tokens, prefix=""):
     return text
 
 
-def _spill(sp, *, neighbours=10):
+def _spill(sp, *, neighbours=10, n_prompt=400):
     """Push a conversation out of the RAM tier: it runs first, then enough other conversations take the
     tier that the oldest record goes to disk. Returns its token ids."""
-    toks = _tokens(sp, _long(sp, 400, "Conversation zero. "))
+    toks = _tokens(sp, _long(sp, n_prompt, "Conversation zero. "))
     _turn(sp, toks)
     for i in range(neighbours):
         _turn(sp, _tokens(sp, _long(sp, 300, f"Neighbour {i}. ")))
@@ -399,3 +399,31 @@ def test_a_cancelled_restore_gives_its_staging_back():
     finally:
         sp.stop()
 
+
+
+def test_a_record_bigger_than_the_staging_is_read_on_the_loop():
+    """The staging budget can be smaller than a record: 115k of darwin state is 2.76 GiB, and a share of the RAM
+    tier can be less than that. A record that does not fit must take the old in-loop read and still restore - a
+    null job that the caller then dereferences is a crash on the first deep restore."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-bigcap-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0)
+    sp.cache_stage_mib = 1          # the record below is bigger than this
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp, n_prompt=1800)   # ~1.13 MiB of state, against a 1 MiB staging budget
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+        _turn(sp, toks)
+        text = _read(log)
+        assert "no staging room" in text, (
+            "precondition: the record fitted the staging, so nothing was tested:\n"
+            + _evidence(text, "staging", "off the loop"))
+        # and it restored, on the loop, instead of crashing
+        turn = _turn(sp, toks)
+        assert turn["timings"]["prompt_n"] == 1, (
+            f"the record was not restored ({turn['timings']['prompt_n']} tokens prefilled):\n"
+            + _evidence(text, "no staging room", "restored", "failed"))
+    finally:
+        sp.stop()

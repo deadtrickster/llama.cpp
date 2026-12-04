@@ -2522,9 +2522,17 @@ private:
             // [mover] the read side of a restore runs here from now on: its own thread, and the host buffer type
             // the device offers so the install copies from pinned memory
             prompt_cache->open_peers();
-            // the staging budget: a share of the RAM tier, floored so a small tier still stages one record
-            prompt_cache->stage_bytes_cap = std::max<size_t>(
-                    64ull * 1024 * 1024, (size_t) params_base.cache_ram_mib * 1024ull * 1024ull / 8);
+            // the staging budget: its own flag, else a share of the RAM tier - floored so a small tier still stages
+            // one record, and capped so --cache-ram -1 (no limit) does not become an unbounded promise
+            if (params_base.cache_stage_mib > 0) {
+                prompt_cache->stage_bytes_cap = (size_t) params_base.cache_stage_mib * 1024ull * 1024ull;
+            } else if (params_base.cache_ram_mib > 0) {
+                prompt_cache->stage_bytes_cap = std::min<size_t>(2ull * 1024 * 1024 * 1024,
+                        std::max<size_t>(64ull * 1024 * 1024,
+                                         (size_t) params_base.cache_ram_mib * 1024ull * 1024ull / 8));
+            } else {
+                prompt_cache->stage_bytes_cap = 64ull * 1024 * 1024;   // no tier: one small record at a time
+            }
             prompt_cache->start_mover();
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)
