@@ -197,12 +197,20 @@ What stays on the loop, exactly: every `llama_*` call, the pool's accounting, `p
 `seq_rm`/`seq_add`, the sampler, and the final commit of an installed sequence (its prompt, its
 cursors, its group list). That is metadata and API calls that need the context; it is not a copy.
 
-### C. Order
+### C. Order, and where it stands
 
 1. **NVMe read and host staging off-loop** (`install_groups` and `unspill`). The cheapest and the
    biggest: the 0.3-0.5 s read leaves the loop before the install does, with no `llama_memory` change.
    Fail-before: the harness's TTFT-by-tier test with `LLAMA_SERVER_RESTORE_DELAY_MS` set - the read's
    delay must stop appearing in every other conversation's inter-token gap.
+   *Done for whole-state records* (`59a56652f`): `load()` submits a fetch and returns NOT_READY, the seat
+   goes back and the task defers, the mover thread reads into its own staging from a copy of the record's
+   metadata, and its completion wakes the loop to install from there. Measured on the CPU box with a
+   0.28 MiB record slowed to ~600 ms of read: a streaming neighbour's worst gap inside the restore went
+   from 406-624 ms (the whole read) to **2 ms**. *Not done*: a grouped record still reads its rows inside
+   `install_groups` on the loop - the same trick one parameter away, `install_groups` taking the staged
+   rows instead of calling `read_many` - and the staging buffers are plain host memory, not the pinned
+   buffer type `start_mover()` was handed.
 2. **RAM-tier offload/restore as async copies on a side stream** (`seq_offload`/`seq_restore`), which
    needs the `llama_memory` reserve-and-copy hook above. Fail-before: the same test at the RAM tier.
 3. **Idle-slot saves and checkpoint copies** on the same hook. Smallest total time, but the most call
