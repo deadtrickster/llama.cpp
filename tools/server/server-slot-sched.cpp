@@ -1082,14 +1082,18 @@ cache_pack_store * server_prompt_cache::peer_store(bool ckpt) {
     if (!peer_tried) {
         std::string err;
 
-        peer_rows = std::make_unique<cache_pack_store>(disk_peers, model_key, group_tokens > 0 ? group_tokens : 1,
+        // the deduped list: a peer that is one of our own directories would open our packs a second time, under
+        // another name, and the groups in them would be two stores' worth of one conversation
+        const auto peers = peer_dirs();
+
+        peer_rows = std::make_unique<cache_pack_store>(peers, model_key, group_tokens > 0 ? group_tokens : 1,
                                                        1ull << 30, "pkp-", /*read_only*/ true);
         if (!peer_rows->open(err)) {
             SRV_INF(" - L2: the peers have no row store (%s)\n", err.c_str());
             peer_rows.reset();
         }
 
-        peer_ckpt = std::make_unique<cache_pack_store>(disk_peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
+        peer_ckpt = std::make_unique<cache_pack_store>(peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
         if (!peer_ckpt->open(err)) {
             peer_ckpt.reset();
         }
@@ -3236,6 +3240,28 @@ std::vector<std::string> server_prompt_cache::own_dirs() const {
     return disk_dirs;
 }
 
+// the peer directories that are not this replica's own: a peer that names a directory this replica already reads -
+// its own, or the same peer given twice - would be opened again as a second store, and every group in it read under
+// two names. One list, for the scan at startup and for the store a restore reads through
+std::vector<std::string> server_prompt_cache::peer_dirs() const {
+    const auto own = own_dirs();
+
+    std::vector<std::string> out;
+
+    for (const auto & peer : disk_peers) {
+        const auto clash = [&](const std::string & d) { return l2_same_directory(d, peer); };
+
+        if (std::find_if(own.begin(), own.end(), clash) != own.end() ||
+            std::find_if(out.begin(), out.end(), clash) != out.end()) {
+            continue;
+        }
+
+        out.push_back(peer);
+    }
+
+    return out;
+}
+
 // where the next record goes: round-robin, since a record is small and its cost is the flush rather than the
 // bytes, and spreading them leaves no device the only one a restore reads records from. A device that has
 // refused the bytes is skipped: a record written to it would fail, and the conversation it describes would be
@@ -3488,16 +3514,19 @@ void server_prompt_cache::index_disk() {
     std::vector<std::string> scan_dirs = own;
 
     // a peer that names a directory this replica already scans - its own, or the same peer given twice - would be
-    // read a second time, and every record in it indexed twice: once per name. Read once, and said
+    // read a second time, and every record in it indexed twice: once per name. Read once, and said. The list itself
+    // is peer_dirs(), which the store a restore reads through is built from as well: the two must agree, or a record
+    // is indexed once and its rows are read from two stores
     for (const auto & peer : disk_peers) {
         const auto same = std::find_if(scan_dirs.begin(), scan_dirs.end(),
                 [&](const std::string & d) { return l2_same_directory(d, peer); });
 
         if (same != scan_dirs.end()) {
             SRV_WRN(" - L2: peer %s is the directory already scanned as %s - read once\n", peer.c_str(), same->c_str());
-            continue;
         }
+    }
 
+    for (const auto & peer : peer_dirs()) {
         scan_dirs.push_back(peer);
     }
 
