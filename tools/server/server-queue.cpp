@@ -345,6 +345,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
+                // cleared before the teardown, not after it: the callbacks run without the lock, and a request that
+                // asks for the wake while they run must find the flag still set when the wait begins, or its wake
+                // is lost and the server sleeps until something else arrives
+                req_stop_sleeping = false;
                 // the callbacks tear the context down, which waits on the cache's writer and on the backends: run
                 // them without the queue's lock, or a shutdown that needs it waits for the teardown it asked for
                 lock.unlock();
@@ -353,7 +357,6 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
                     cb(true);
                 }
                 lock.lock();
-                req_stop_sleeping = false;
                 // wait until we are requested to exit sleeping state
                 condition_tasks.wait(lock, [&]{
                     return (!running || req_stop_sleeping || shutting_down);
