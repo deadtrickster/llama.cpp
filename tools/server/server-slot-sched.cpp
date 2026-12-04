@@ -2403,6 +2403,32 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
     return job;
 }
 
+const server_prompt_cache_state * server_prompt_cache::best_for(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora) const {
+    server_prompt empty;
+    int      lcp = 0;
+    const auto it = find_better(empty, tokens, lora, lcp);
+    return it == states.cend() ? nullptr : &*it;
+}
+
+bool server_prompt_cache::fetch_ready(uint64_t key) const {
+    if (key == 0) {
+        return true;
+    }
+    std::unique_lock<std::mutex> lk(const_cast<std::mutex &>(mover_mtx));
+    for (const auto & job : mover_live) {
+        if (job->key == key) {
+            return job->done && job->ok;
+        }
+    }
+    // the job is gone: its bytes are not coming, so the task must not be held for it
+    return true;
+}
+
+uint64_t server_prompt_cache::submit_fetch_key(const server_prompt_cache_state & st) {
+    const auto job = submit_fetch(st);
+    return job ? job->key : 0;
+}
+
 size_t server_prompt_cache::poll_fetches() {
     std::unique_lock<std::mutex> lk(mover_mtx);
     const size_t n = mover_done;
@@ -4424,7 +4450,7 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -4465,12 +4491,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
                             it_best->spill_path.c_str(), tokens_new.size());
                     *not_ready = true;
+                    if (fetch_key) {
+                        *fetch_key = staged->key;
+                    }
                     return true;
                 }
                 // the staging budget is full: this read happens here, as it did before the mover
                 SRV_INF(" - L2: no staging room for %s - reading it on the loop\n", it_best->spill_path.c_str());
             } else if (!staged->done) {
                 *not_ready = true;
+                if (fetch_key) {
+                    *fetch_key = staged->key;
+                }
                 return true;
             }
             if (!staged->ok) {

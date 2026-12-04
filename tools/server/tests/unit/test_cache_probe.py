@@ -398,3 +398,4 @@ def test_a_cancelled_restore_gives_its_staging_back():
             "the cancelled restore's staging was never released:\n" + last)
     finally:
         sp.stop()
+
