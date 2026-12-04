@@ -11518,6 +11518,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const server_http_req & req) {
+    // a sleeping server has no vocab - the model is unloaded - and create_response() waits for it to wake, so
+    // this check has to come before the response object, before any tokenization, and the answer has to be built
+    // with a response that does not wait. Waking a 180B model to answer "is this warm?" is the one thing a probe
+    // must never do
+    if (queue_tasks.is_sleeping()) {
+        auto asleep = create_response(/*bypass_sleep*/ true);
+        json out;
+        out["prompt_tokens"] = 0;   // no vocab while asleep: the prompt cannot be counted
+        out["asleep"]        = true;
+        out["best"]          = { { "tier", "disk" }, { "tokens", 0 }, { "est_restore_ms", 0.0 } };
+        out["per_tier"]      = json::array({
+            { { "tier", "vram" }, { "tokens", 0 } },
+            { { "tier", "ram" },  { "tokens", 0 } },
+            { { "tier", "disk" }, { "tokens", 0 } },
+            { { "tier", "peer" }, { "tokens", 0 } },
+        });
+        asleep->ok(out);
+        return asleep;
+    }
+
     auto res = create_response();
 
     // every way a probe can be malformed ends as a 400: a probe is a question, and a question this server
@@ -11576,9 +11596,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
         return res;
     }
 
-    // a probe must not wake a sleeping server: the model would be reloaded to answer a question, and the disk
-    // index is rebuilt only by that reload. What is true while asleep is answered - the record can only be on
-    // disk - and said out loud, rather than waking the box for it
+    // and if it fell asleep while the prompt was being tokenized, the same answer applies
     if (queue_tasks.is_sleeping()) {
         json out;
         out["prompt_tokens"] = (int) ids.size();
