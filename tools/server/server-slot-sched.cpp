@@ -3437,12 +3437,18 @@ void server_prompt_cache::index_disk() {
             if (l2_read_manifest(f, c.path, version, c.idx->sections, record_bytes)) {
                 c.idx->has_tail = l2_find_section(c.idx->sections, L2_SECTION_TAIL) != nullptr;
                 c.idx->draft_tail = l2_find_section(c.idx->sections, L2_SECTION_DRFT_TAIL) != nullptr;
-            } else if (packs && l2_salvage_grouped(c.path, *c.idx, *packs, state_recurrent)) {
-                c.salvaged = true;
             } else {
-                c.n_tokens = -1;
-                n_torn++;
-                continue;
+                // the rows a torn record names are in the store of whoever wrote it: a peer's in the peer's packs,
+                // which ours never held. Checked against ours, every peer's torn record was unsalvageable
+                const cache_pack_store * salvage_in = c.from_peer ? peer_store(false) : packs.get();
+
+                if (salvage_in != nullptr && l2_salvage_grouped(c.path, *c.idx, *salvage_in, state_recurrent)) {
+                    c.salvaged = true;
+                } else {
+                    c.n_tokens = -1;
+                    n_torn++;
+                    continue;
+                }
             }
         }
 
