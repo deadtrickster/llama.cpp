@@ -4856,6 +4856,11 @@ void llm_graph_context::build_h_nextn_dev() const {
     // the device buffer is only enabled for the unmasked extraction, which has a row per batch token
     GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_tokens);
 
+    // [seq-max] the rows are addressed as n_batch + seq_id, so the buffer must cover every id the ceiling allows.
+    // A ceiling raise that is planned against the old buffer writes past it, and the fault surfaces at the next
+    // synchronize rather than here - this makes the invariant explicit where the node is built
+    GGML_ASSERT(h_nextn_dev->ne[1] >= (int64_t) (cparams.n_batch + cparams.n_seq_max));
+
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 
     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);

@@ -1083,6 +1083,14 @@ bool llama_context::set_n_seq_max(uint32_t n_seq_max_new) {
     const uint32_t n_outputs_max_cur = cparams.n_outputs_max;
     cparams.n_outputs_max = std::max(cparams.n_outputs_max, n_seq_max_new * std::max(1u, cparams.n_outputs_max_per_seq));
 
+    // [seq-max] the MTP hidden rows are a graph tensor addressed as n_batch + seq_id, so its buffer grows with the
+    // ceiling - and it has to grow BEFORE the reserve below, or the plan is made against the smaller tensor and the
+    // graph then writes row n_batch + seq_id past it (an illegal memory access on the next synchronize, measured in
+    // production on the first turn of the sixth sequence). Nothing may be resized after that reserve.
+    if (h_nextn_dev && h_nextn_dev->ne[1] < (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
+        h_nextn_dev_alloc();
+    }
+
     sched_need_reserve = true;
     try {
         sched_reserve();
@@ -1118,11 +1126,6 @@ bool llama_context::set_n_seq_max(uint32_t n_seq_max_new) {
         }
 
         return false;
-    }
-
-    // the MTP draft reads one h row per sequence at n_batch + seq_id; the rows are rewritten each round
-    if (h_nextn_dev && h_nextn_dev->ne[1] < (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
-        h_nextn_dev_alloc();
     }
 
     LLAMA_LOG_INFO("%s: n_seq_max %u -> %u\n", __func__, n_seq_max_cur, n_seq_max_new);
