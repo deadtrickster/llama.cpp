@@ -1,5 +1,6 @@
 import glob
 import os
+import re
 import time
 
 import pytest
@@ -87,14 +88,18 @@ def test_a_pool_spreads_its_records_and_packs_over_its_devices(tmp_path):
 
     held = files_by_dir(dirs)
     records = {d: [f for f in fs if f.startswith("l2p-")] for d, fs in held.items()}
-    # both stores' packs: rows (pkp-) and checkpoint states (pkc-) are placed the same way
+    # both stores' packs: rows (pkp-) and checkpoint states (pkc-) are placed the same way. At this model the
+    # row groups are a couple of KiB each and never fill a one-MiB pack, so what rotates here is the checkpoint
+    # store; the row store's placement is pinned by the stories15M test below, whose rows are 7 KiB per token
     packs = {d: [f for f in fs if f.endswith(".pack")] for d, fs in held.items()}
+    ckpt_packs = {d: [f for f in fs if f.startswith("pkc-")] for d, fs in held.items()}
 
     assert records[dirs[0]] and records[dirs[1]], \
         f"the records did not spread over the devices: {records}"
     assert sum(len(v) for v in records.values()) >= 4, f"precondition: too few records to see a spread: {records}"
 
-    # six conversations at a one-MiB pack cap make the row store rotate, and rotation is where placement shows
+    # six conversations at a one-MiB pack cap make the checkpoint store rotate, and rotation is where placement shows
+    assert ckpt_packs[dirs[0]] and ckpt_packs[dirs[1]], f"every pack landed on one device: {ckpt_packs}"
     assert packs[dirs[0]] and packs[dirs[1]], f"every pack landed on one device: {packs}"
 
     new_packs = [l for l in text.splitlines() if "new pack" in l]
@@ -171,3 +176,79 @@ def test_unlink_own_accepts_any_device_of_the_pool_and_still_refuses_a_peer(tmp_
         f"a record of this replica's own pool was refused as foreign: {log_lines(text, 'not removing')[-4:]}"
     assert sum(removed.values()) > 0 or sum(len([f for f in before[d] if f.startswith("l2p-")]) for d in dirs) <= 2, \
         f"the budget removed nothing from a pool holding more records than it allows: before {before}, after {after}"
+
+
+# stories15M_MOE's rows are ~7 KiB per token, so a conversation of 200 tokens is more than a one-MiB pack and its
+# groups land on both directories - the only shape where a restore has two files to read, and where reading them
+# one at a time costs a device. qwen4exp's rows are ~128 bytes per token, so no conversation at this context
+# length fills a pack of its own and the read stays one file however many devices the pool has. (256 tokens is
+# all this model trains for, so the prompt stays at that size and the rows it makes are all the pack sees.)
+RESTORED_FROM = re.compile(r"restored\s+\d+ tokens as (\d+) row group.*read from (\d+) device")
+
+
+def log_lines(text: str, *needles: str) -> list[str]:
+    """the lines a verdict rests on, for the assertion message"""
+    return [line for line in text.splitlines() if any(needle in line for needle in needles)]
+
+
+def stories_pool_server(dirs: list[str], log: str) -> ServerProcess:
+    sp = ServerPreset.stories15m_moe()
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 256
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.n_predict = 4
+    sp.cache_ram = 16
+    sp.slot_save_path = dirs[0]
+    sp.cache_dirs = dirs
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = WT_TOKENS
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_L2_PACK_MAX_MIB": "1"}
+    return sp
+
+
+def test_a_restore_reads_its_groups_from_every_device_that_holds_them(tmp_path):
+    """A conversation bigger than one pack has its row groups on both devices. The restore read them one at a
+    time out of one file - one device's single-stream speed, however many devices the pool has - and now reads
+    every pack on a thread of its own and says how many devices it read from."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    prompt = " ".join(" ".join(_WORDS[i:] + _WORDS[:i]) for i in range(10))
+
+    server = stories_pool_server(dirs, str(tmp_path / "write.log"))
+    start_pool(server)
+    try:
+        first = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+        time.sleep(1.5)
+    finally:
+        server.stop()
+
+    row_packs = {d: [f for f in fs if f.startswith("pkp-")] for d, fs in files_by_dir(dirs).items()}
+    assert row_packs[dirs[0]] and row_packs[dirs[1]], \
+        f"precondition: the conversation's row packs are all on one device: {row_packs}"
+
+    server = stories_pool_server(dirs, str(tmp_path / "read.log"))
+    start_pool(server)
+    try:
+        back = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+        time.sleep(0.5)
+        text = open(str(tmp_path / "read.log")).read()
+    finally:
+        server.stop()
+
+    lines = log_lines(text, "restored")
+    devices = [int(m.group(2)) for m in (RESTORED_FROM.search(l) for l in lines) if m]
+
+    assert back["timings"]["cache_n"] > 0, f"the conversation was prefilled instead of restored: {lines[-4:]}"
+    assert back["content"] == first["content"], \
+        f"a restore that reads two devices answers something else: {back['content']!r} != {first['content']!r}"
+    assert devices and max(devices) >= 2, \
+        f"the restore read its groups from one device only, though the row packs sit on both ({row_packs}): " \
+        f"{lines[-4:]}"
