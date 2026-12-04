@@ -223,6 +223,10 @@ def test_groups_land_in_a_pack_during_prefill(tmp_path):
     server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
     server.start()
     body = complete(server, PROMPT_A)
+    # the writer's result is applied by the server thread when it next looks at the queue, and an idle server
+    # looks only when something asks: a restore of the same prompt waits for the write to land, so this is what
+    # puts the lines in the log now rather than at whatever pass comes next
+    complete(server, PROMPT_A)
     text = wait_for_log(log, "row groups new")
     server.stop()
 
