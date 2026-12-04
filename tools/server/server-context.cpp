@@ -605,6 +605,9 @@ struct server_slot {
 
     // [park] this seat resumed a parked prefill: the prefix in `prompt` is reused whatever cache_prompt says
     bool prefill_resumed = false;
+    // [chunk] the sequence a planned install writes, while the task waits for it: the launch must re-seat onto THIS
+    // id, never bind a fresh one (the cells are the plan's)
+    llama_seq_id restore_seq = -1;
     bool pool_waiting = false; // refused admission this tick (pool_admit); the wait is logged once per episode
     std::mt19937 spec_synth_rng;
 
@@ -674,8 +677,8 @@ struct server_slot {
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
     // defer the task. False is a completed attempt - restored, or a miss that prefills
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready, uint64_t * fetch_key, bool * seat_held) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, seat_held);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready, uint64_t * fetch_key, bool * seat_held, llama_seq_id * plan_seq) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, seat_held, plan_seq);
         if (res) {
             // [draft-heal] a new admission starts a clean window, and the heal line reports how the conversation
             // reached the seat: lying in it, from a whole-state record, or from row groups
@@ -4860,9 +4863,37 @@ private:
         return best_tier;
     }
 
+    // [chunk] a seat whose install wrote a sequence keeps THAT sequence: the plan's cells belong to it, and binding a
+    // fresh one leaves the install's cells behind (measured: pos_min == -1 with n_past > 0). Re-seats and reports
+    // whether the seat is settled, so nothing below picks another sequence for it
+    bool seat_restore_seq(server_slot & slot) {
+        if (slot.restore_seq < 0 || slot.seq_id == slot.restore_seq) {
+            return false;
+        }
+        server_sequence * s = seq_by_id(slot.restore_seq);
+        if (s == nullptr) {
+            slot.restore_seq = -1;   // its sequence is gone: nothing to hold on to
+            return false;
+        }
+        if (slot.bound()) {
+            slot.seat_release();
+        }
+        slot.seat_acquire(*s);
+        return true;
+    }
+
     server_slot * get_available_slot(const server_task & task, slot_cache_io * io = nullptr) {
         server_slot     * ret   = nullptr;
         server_sequence * match = nullptr;
+
+        // the seat a task was pinned to, if it is waiting for its own install
+        if (task.id_slot != -1) {
+            if (server_slot * pinned = get_slot_by_id(task.id_slot)) {
+                if (pinned->restore_seq >= 0 && seat_restore_seq(*pinned)) {
+                    return pinned;
+                }
+            }
+        }
 
         bool update_cache = false;
 
@@ -5032,7 +5063,7 @@ private:
     // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
-    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io, uint64_t * fetch_key, bool * _seat_held_out) {
+    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io, uint64_t * fetch_key, bool * _seat_held_out, llama_seq_id * _plan_seq_out) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -5090,8 +5121,9 @@ private:
 
             bool not_ready = false;
             bool seat_held  = false;
+            llama_seq_id plan_seq = -1;
 
-            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key, &seat_held)) {
+            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key, &seat_held, &plan_seq)) {
                 slot.prompt_clear();
 
                 // with a unified KV cache, the restore can fail because idle sequences still hold the cells
@@ -5101,7 +5133,7 @@ private:
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
 
-                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key, &seat_held)) {
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready, fetch_key, &seat_held, &plan_seq)) {
                         slot.prompt_clear();
                     }
                 }
@@ -5115,7 +5147,10 @@ private:
             // and let the fetch's completion put the task back in line
             if (not_ready) {
                 if (seat_held && _seat_held_out != nullptr) {
-                    *_seat_held_out = true;   // [chunk] the install runs here: the seat stays, the task declines
+                    *_seat_held_out = true;   // [chunk] the install runs here: the seat stays, the task re-posts
+                    if (_plan_seq_out != nullptr) {
+                        *_plan_seq_out = plan_seq;
+                    }
                 }
                 return false;
             }
@@ -5220,6 +5255,10 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        // [chunk] the sequence an install wrote is the one this launch must use, before any new one is created
+        seat_restore_seq(slot);
+        slot.restore_seq = -1;
+
         // a seat launched outside get_available_slot() (child tasks) may hold no sequence yet
         if (!slot.bound() && seq_new_for(slot, "launch") == nullptr) {
             send_error(task, "no sequence id is available for this request", ERROR_TYPE_SERVER);
@@ -6460,8 +6499,10 @@ private:
 
                     uint64_t fetch_key = 0;
                     bool     seat_held  = false;
-                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held)) {
+                    llama_seq_id plan_seq = -1;
+                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, &plan_seq)) {
                         if (seat_held && slot->seq != nullptr) {
+                            slot->restore_seq = plan_seq;   // the launch must land on this sequence
                             slot->seq->installing = true;   // its cells are being written: nothing may take them
                             // and the task must come back to THIS seat: re-posted without a pinned slot, the next
                             // pass hands it to whichever seat LRU likes, and the install's cells belong to the one

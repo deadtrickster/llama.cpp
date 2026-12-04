@@ -321,6 +321,7 @@ struct server_prompt_cache::l2_fetch_job {
     // [chunk] the install planned once and moved a unit per tick: the plan, when the next unit is due, and whether
     // every unit has been enqueued and waited (the cells then ARE the state)
     struct llama_state_install * plan = nullptr;
+    llama_seq_id      plan_seq      = -1;   // the sequence the plan's cells belong to: the launch must use THIS one
     int64_t           next_chunk_ms = 0;
     bool              installed     = false;
     size_t            fence_bytes   = 0;   // what the fence in flight covers (a unit, not the record)
@@ -4876,7 +4877,7 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * seat_held) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * seat_held, llama_seq_id * plan_seq) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -5022,8 +5023,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 }
                 if (staged->plan != nullptr) {
                     // the plan's cells belong to the sequence this seat is bound to, so the seat is NOT handed back:
-                    // the caller declines the task (it is offered again next pass) and the pump moves the units
+                    // the caller re-posts the task (it is offered again next pass) and the pump moves the units
+                    staged->plan_seq = id_slot;   // and THIS is the sequence the launch must land on
                     *not_ready = true;
+                    if (plan_seq) {
+                        *plan_seq = id_slot;
+                    }
                     if (seat_held) {
                         *seat_held = true;
                     }

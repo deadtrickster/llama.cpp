@@ -1,5 +1,6 @@
 import os
 import re
+import pytest
 import threading
 import time
 
@@ -561,3 +562,39 @@ def test_a_staged_install_is_enqueued_and_its_fence_releases_the_staging():
             "a fenced install's staging was never released:\n" + last)
     finally:
         sp.stop()
+
+
+@pytest.mark.xfail(strict=True, reason="the chunked install writes the cells and the launch still prefills: prompt_n is the whole prompt, cache_n 0")
+def test_a_chunked_install_moves_a_staged_restore_a_unit_per_tick():
+    """--cache-install-chunks plans a staged restore once (no read, no copy) and moves it a unit per loop tick, and
+    the sequence the plan writes is the one the launch lands on, so the conversation decodes through it.
+
+    Every one of those is load-bearing: the plan's cells belong to ONE sequence, and if the launch binds a fresh one
+    instead, the batch build aborts on 'pos_min == -1, but n_past > 0' - which is what this test exists to catch (it
+    aborted exactly there before the launch was made to re-seat onto the planned sequence)."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-chunk-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0)
+    sp.cache_install_chunks = True
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp)
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+        turn = _turn(sp, toks, n_predict=16)
+        text = _read(log)
+    finally:
+        sp.stop()
+
+    assert "planned the install" in text, (
+        "the restore was not planned: the chunked path did not run\n" + _evidence(text, "prompt cache", "L2:"))
+    assert "were installed a unit per tick" in text or "the install moved in" in text, text[-1500:]
+    # restored, not prefilled - and it decoded through the installed state
+    assert turn["timings"]["prompt_n"] == 1, (
+        f"the chunked install did not restore ({turn['timings']['prompt_n']} tokens prefilled)\n"
+        + _evidence(text, "planned the install", "restored", "abort"))
+    assert turn.get("content"), turn
+    # and nothing aborted on the way
+    for bad in ("pos_min == -1", "failed to remove sequence", "GGML_ABORT"):
+        assert bad not in text, f"{bad} in the log:\n" + _evidence(text, bad)
