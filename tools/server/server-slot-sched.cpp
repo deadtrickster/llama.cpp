@@ -1322,6 +1322,32 @@ bool server_prompt_cache::degrade_one() {
     return degrade(*best) || best->degrade_level != level;
 }
 
+// whether two names are one directory
+bool l2_same_directory(const std::string & a, const std::string & b) {
+    const auto trim = [](std::string d) {
+        while (!d.empty() && (d.back() == '/' || d.back() == '\\')) {
+            d.pop_back();
+        }
+
+        return d;
+    };
+
+    const std::string ta = trim(a);
+    const std::string tb = trim(b);
+
+    if (ta == tb) {
+        return true;
+    }
+
+    std::error_code ec_a;
+    std::error_code ec_b;
+
+    const auto pa = std::filesystem::weakly_canonical(ta, ec_a);
+    const auto pb = std::filesystem::weakly_canonical(tb, ec_b);
+
+    return !ec_a && !ec_b && pa == pb;
+}
+
 // the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a
 // small box still pipelines a write and above so a big one does not stage gigabytes per writer
 size_t server_prompt_cache_wt_permit_default() {
@@ -3318,7 +3344,20 @@ void server_prompt_cache::index_disk() {
 
     const auto own = own_dirs();
     std::vector<std::string> scan_dirs = own;
-    scan_dirs.insert(scan_dirs.end(), disk_peers.begin(), disk_peers.end());
+
+    // a peer that names a directory this replica already scans - its own, or the same peer given twice - would be
+    // read a second time, and every record in it indexed twice: once per name. Read once, and said
+    for (const auto & peer : disk_peers) {
+        const auto same = std::find_if(scan_dirs.begin(), scan_dirs.end(),
+                [&](const std::string & d) { return l2_same_directory(d, peer); });
+
+        if (same != scan_dirs.end()) {
+            SRV_WRN(" - L2: peer %s is the directory already scanned as %s - read once\n", peer.c_str(), same->c_str());
+            continue;
+        }
+
+        scan_dirs.push_back(peer);
+    }
 
     for (const auto & scan_dir : scan_dirs) {
     const bool scan_peer = std::find(own.begin(), own.end(), scan_dir) == own.end();
