@@ -162,6 +162,21 @@ def read_log(path: str) -> str:
         return f.read()
 
 
+def wait_for_log(path: str, needle: str, timeout_s: float = 15.0) -> str:
+    """the log once it holds the line, or what it holds when the wait runs out. A snapshot is handed to the L2
+    thread and the reply goes out first, so reading the file straight after the response races both the write
+    and the poll on the server thread that reports it - a quiet box is the only reason that race is usually won
+    """
+    deadline = time.time() + timeout_s
+    text = read_log(path)
+
+    while needle not in text and time.time() < deadline:
+        time.sleep(0.05)
+        text = read_log(path)
+
+    return text
+
+
 def log_lines(text: str, *needles: str) -> list[str]:
     """the lines a verdict rests on, for the assertion message"""
     return [line for line in text.splitlines() if any(needle in line for needle in needles)]
@@ -208,7 +223,7 @@ def test_groups_land_in_a_pack_during_prefill(tmp_path):
     server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
     server.start()
     body = complete(server, PROMPT_A)
-    text = read_log(log)
+    text = wait_for_log(log, "row groups new")
     server.stop()
 
     timings = body["timings"]
