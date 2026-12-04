@@ -42,3 +42,74 @@ Skipped: R3S-08 (test fix), R3S-09 (MLX), R2S-06 (updater), N109-01/03/04/05/06/
 
 - R3S-02/R3S-04: no post-install check that the KV covers the record. install_groups (sched:3489-3507) skips zero-hash windows and returns true without comparing seq_pos_max+1 to n_tokens. A full-attention seat that produced a window with no rows would restore with holes (wrong answers). Settle: prove get_size_span never returns 0 for a full-attention model with pos_max past the window, or add the pos_max check.
 - R3S-10 second half: a whole-state entry indexed at startup does not re-read its header at restore (only grouped entries do, sched:3180) and slices the checkpoint blob with the old header's offsets. A rewrite with a different checkpoint set could install a checkpoint at the wrong depth (wrong answers on recurrent models). Store-held checkpoints are fetched by hash and safe. Settle: do production v9 records ever carry inline checkpoint bytes?
+
+## Decisions
+
+Checked against glm-all 9020bbff6 before anything was changed. Two commits carry the work: `72aa0619f` (R3S-01)
+and `44a1b73b8` (the rest), because the crash below had to land first and the rest were verified after it.
+
+| bug | verdict | fix | test |
+|---|---|---|---|
+| R3S-01 | confirmed | `72aa0619f` | `test_a_record_with_an_impossible_header_is_quarantined_not_a_crash_loop` |
+| R2S-04a | confirmed | `44a1b73b8` | `test_a_record_that_names_rows_the_store_lacks_is_not_a_match` |
+| R2S-02 / R3S-10 | confirmed | `44a1b73b8` | `test_a_record_under_its_final_name_is_always_complete` |
+| R2S-03 / L-58 | confirmed | `44a1b73b8` | `test_a_file_that_could_not_be_removed_is_not_silent`, `test_a_record_whose_file_is_gone_is_dead_not_transient` |
+| R3S-05 | refuted as stated | none | `test_a_release_whose_windows_are_all_in_the_store_still_writes_a_record`, dropped |
+| R3S-11 | confirmed | `44a1b73b8` | `test_a_finished_write_is_applied_while_the_server_is_idle` |
+
+**R3S-01.** `hdr(header_bytes)`, `groups.reserve(n_groups)` and `draft_groups.reserve(n_draft)` were sized from
+the file, and nothing caught the exception in `index_disk`, which runs from `load_model`. The baseline dies with
+return code -6 on a record whose header length is set to 2^40. Each length is now bounded by the bytes the file
+has left and the header by any header this format writes; a file that still cannot be read is renamed to
+`.corrupt` (a peer's is never renamed) and the on-loop read catches its own failure as the mover already did.
+
+**R2S-04a.** Confirmed in the code: `set_entry_groups` warns and carries on, the entry stays indexed as the
+deepest match, and `release_superseded` then erases the shorter records that do read. Staging the original race -
+a chunk failing while the record behind it is in flight - did NOT reproduce it here: the poll that sees the chunk
+fail also runs the seat's self-heal before any later record is submitted, even with the writer delayed 2 s, so
+every record that landed named a restarted list. The fix is therefore pinned at the decision instead: a record
+whose header names rows the store does not hold is `broken` - `find_better` skips it, it releases nothing, and
+`index_disk` marks it the same way. Test: a record copied in whose group hash was flipped is not taken, and the
+conversation restores from the record under it.
+
+**R2S-02 / R3S-10.** Confirmed: paths are named by tokens only, the writer truncated the target in place, and a
+failed write unlinked the path another entry could be reading. The record is written to `.tmp` and renamed onto
+its name, `erase()` keeps a path another entry names, and `disk_size()` charges one file once. The test watches a
+record land under a 3 s writer delay and asserts no file under a final name is incomplete (no manifest trailer).
+
+**R2S-03 / L-58.** Confirmed: `erase()` ignored `unlink_own`'s answer, and a file that is not there opened as
+"cannot reopen" without the corrupt bit, so it classed TRANSIENT and its entry kept winning the match. The unlink
+is checked and said; a missing path sets `corrupt`, so the entry goes on the first read (test: two requests cost
+one "cannot reopen", and the line says it is gone).
+
+**R3S-05.** Refuted as stated. With `--cache-record-tokens 4096`, a 128-token conversation (an exact multiple of
+the group, every window in the packs) does take the early return at the release, but `prompt_state_save` adopts
+the disk copy before it ever reaches the grouped path (`adopt_disk_copy` answers true when the rows are on disk),
+so no whole state is copied. Measured: the release wrote no record and no whole-state file; the entry adopted the
+96-token record. What the early return does cost is small and different: the tip's last whole window is named by no
+record, so nothing holds its rows against a punch. No fix, no test - the change I had written could not be shown
+to alter any observable.
+
+**R3S-11.** Confirmed. The writer never woke the loop: `poll_writes` runs on an update only, and the idle wait goes
+back to waiting without one. `write_wake` is wired where `fetch_wake` is and called when a job is handed back; the
+test shows the applied line with no request after the write.
+
+**UNCLEAR, R3S-02/R3S-04 (post-install coverage).** The check is added: after `install_groups`, a per-token-row
+cache must have `seq_pos_max + 1 >= n_tokens` for the sequence, or the install answers "miss" and the conversation
+prefills. It is gated off recurrent models, whose `pos_max` is the resume point and not the tip. No test: no run on
+this box produces a window with no rows for a full-attention model, so there is nothing to observe.
+
+**UNCLEAR, R3S-10 second half (inline checkpoint bytes in production v9 records).** Answered from the headers,
+read-only, in `/build/kvcache/darwin-cachetier-0.pre-geom` (293 records, 290 of them v9, 3 v4) and
+`/data/kvcache/darwin-cachetier-0b.pre-geom` (100 v9): **no**. Every v9 record's CKPT section is 0 bytes. Of the
+checkpoint entries in the headers, 705 are named in the store and 1390 are inline with `state_bytes == 0`, i.e.
+metadata only, because production runs with `--cache-spill-ckpt-mib 0` and `l2_select_ckpt_state` then selects no
+state at all. The whole-state slicing hazard therefore cannot arise from a v9 record as production configures it;
+a deployment that sets the flag would carry the newest checkpoint inline, and the writer's temp+rename plus the
+token hash in the name leave only a rewrite between index and read as a window. The three v4 records in that
+directory are whole-state and do carry their checkpoints in the payload; they are read the same way they always
+were.
+
+**The production crash (not in the audit).** `unspill_into` marks the entry `loading` for as long as it holds a
+reference across `poll_writes`, and `erase()` / the LRU pickers leave a loading entry in place. The ASan test
+stages two records of one conversation still in the writer and a third request restoring the shorter one.
