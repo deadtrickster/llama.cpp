@@ -203,6 +203,69 @@ The divergence at 35,119 was this harness's own: the phase-2 prompt was the phas
 instruction, so the tokens forked right where the instruction had been. The same measurement is what
 separates a real reuse fault from a prompt that is not the conversation it claims to be.
 
+### Four seats, four conversations, a grouped install while the others decode
+
+`tmp/spill/mtp_conc.sh` with `tmp/spill/bench_mtp_conc.py`: four ~30k conversations seated on four seats and
+decoded, the process killed with SIGKILL so the exit flush never runs and the records a new process finds are
+the write-through row groups; then a restart and all four conversations at once, one per seat. Both arms
+(POOL 589824 and POOL 200704) produced the 1487 shape and its neighbours:
+
+```
+install_grou:  + the draft came back as 138 row groups (87.474 MiB), read from 1 device
+install_grou:  restored   35328 tokens as 138 row groups (1036.680 MiB of rows) plus 120.322 MiB of
+               non-row state, read from 1 device in 441 ms
+install_grou:  +1.614 MiB of tail rows past the last whole window, carried by the record itself
+unspill:       restored 4 checkpoint states with the entry (35383 tokens), the newest at 35124 tokens
+```
+
+| arm | seat 3 | seat 2 | seat 1 | seat 0 |
+| --- | --- | --- | --- | --- |
+| A: 35,328 - 38,912 tokens, grouped | 0.966 | 0.762 | 0.819 | 0.819 |
+| B: 31,232 - 38,912 tokens, grouped | 0.670 | 0.754 | 0.750 | 0.738 |
+
+Five further turns on the seat that took conv 0: A 0.840 / 0.661 / 0.760 / 0.812 / 0.900 at 155-183 t/s,
+B 0.860 / 0.823 / 0.832 / 0.794 / 0.600. **Nothing stuck**: no seat kept an acceptance it had inherited.
+
+Two things this rules out. A grouped install carrying the draft's own row groups, into a conversation whose
+checkpoint state sits at a *different* position from the entry (35,124 versus 35,328 or 35,383), is a healthy
+seat. And concurrency is not the multiplier either: the four installs here ran against each other, as they
+would in production, and each seat speculated normally.
+
+The eviction arm is the one thing that did NOT happen. `--pool-size` is a starting size, not a ceiling:
+`pool_resize` grew 200,704 -> 144,640 cells "a cached conversation coming back", so four 35k conversations
+never crowded each other out. Reaching the offload path needs a real ceiling - the production unit has one
+(`--sleep-on-ram-pressure`) - so the 963-like "seat evicted mid-decode" shape is still unmeasured.
+
+## The seat heals its own draft
+
+Since none of the shapes above reproduces the collapse, the fix line also carries a detector, so a live seat
+can be caught and repaired instead of waiting for a restore to replace the draft by accident. Per seat, over a
+rolling window of drafted tokens: at 64 drafted and under 5% accepted, the server logs one line and drops the
+seat's draft KV for that sequence.
+
+```
+slot 0: draft acceptance 0.047 over the last 64 drafted tokens (3 accepted) - dropping the seat's draft KV
+        and letting it re-warm (admit: restore-whole, n_past 214, target pos 0..213, draft pos 149..213,
+        checkpoint at 149)
+```
+
+That line carries what an incident needs: how the conversation reached the seat (`seat`, `restore-whole`,
+`restore-grouped`, then `reuse N of M` when the reuse rolled back), `n_past`, the target's and the draft's
+own positions for that sequence, and where the deepest checkpoint sits. The window after the drop is the
+re-warm and is not reported; the one after it is, as `draft acceptance after the heal: ...`.
+
+What the heal costs, measured on the stories15M pair: the draft does not come back within the run. Dropping
+it mid-conversation leaves it accepting about 5% where it accepted 14% before (a new admission does not
+re-install it: `common_speculative_begin` for a `draft-simple` draft resets a sampler, it does not re-run the
+prompt). So the trade is a poisoned seat at 0% for the rest of its life against a seat at a few percent that
+clears its state and recovers fully at the next install - which is the 0.893 measured above. On the
+production model the drop is the smaller loss; on a `draft-simple` pair it is a real one.
+
+`LLAMA_SERVER_DRAFT_HEAL_TEST` exists for exactly one thing: a test cannot remove a range of draft rows over
+HTTP, so with it set the server punches the draft's own rows once, after an install, which is what a stale
+draft KV looks like from inside. `test_poisoned_draft_kv_is_healed_by_the_seat` uses it: punch, one window
+under the floor, the line, the drop, and the report after it.
+
 ## What a GPU reproduction needs
 
 Phase 2 tried three times on card 1 with the production build (`build-rel`, `3b6db2910`,

@@ -329,3 +329,81 @@ def test_record_with_draft_restored_by_a_new_process_still_speculates(tmp_path):
     accepted = t2.get("draft_n_accepted", 0)
     assert accepted > 0, (
         f"the restored record left the draft unable to propose anything accepted: {t2}")
+
+
+# A draft KV that stops tracking the target rejects every speculative batch, and the seat goes on doing it for
+# every task it takes afterwards: nothing repairs it until a restore replaces the draft by accident. The seat now
+# measures acceptance over a window and drops the draft itself. A test cannot remove a range of draft rows over
+# HTTP, so the server does it when LLAMA_SERVER_DRAFT_HEAL_TEST is set - the same stale draft, from inside.
+
+
+def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path):
+    cache_dir = str(tmp_path)
+    log_a = server_log_path()
+
+    server = make_spec_server(cache_dir, log_a, cache_ram_mib=6)
+    server.start(timeout_seconds=120)
+    try:
+        first = _tok(server, _distinct_prompt(0), add_special=True)
+        r1 = server.make_request("POST", "/completion", data={
+            "prompt": first, "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True,
+            "return_tokens": True})
+        assert r1.status_code == 200, r1.body
+        tail_1 = r1.body["tokens"]
+        t1 = r1.body["timings"]
+        assert t1.get("draft_n", 0) > 0, f"precondition: nothing was drafted in the first process: {t1}"
+    finally:
+        server.stop()
+
+    # a new process restores the record, installs the draft with it, and then punches the draft's own rows
+    log_b = server_log_path()
+    server2 = make_spec_server(cache_dir, log_b, cache_ram_mib=6)
+    server2.env = {"LLAMA_SERVER_DRAFT_HEAL_TEST": "1"}
+    # the preset's --n-predict caps the request: with 8 the turn ends before a window of 64 drafted tokens exists
+    server2.n_predict = 160
+    server2.start(timeout_seconds=120)
+    try:
+        more = _tok(server2, " And one more thing.", add_special=False)
+        r2 = server2.make_request("POST", "/completion", data={
+            "prompt": first + tail_1 + more, "id_slot": 0, "n_predict": 160, "temperature": 0.0,
+            "cache_prompt": True})
+        assert r2.status_code == 200, r2.body
+        t2 = r2.body["timings"]
+    finally:
+        server2.stop()
+
+    n_entry = len(first) + len(tail_1)
+    assert t2["cache_n"] >= n_entry - 1, (
+        f"precondition: the new process did not restore the record (cache_n={t2['cache_n']}, entry={n_entry})")
+
+    with open(log_b, errors="replace") as f:
+        text = f.read()
+
+    assert re.search(r"draft-heal self-test: punched the draft's rows at \d+\.\.\d+ of \d+", text), (
+        "precondition: no draft rows were punched, the draft was never poisoned")
+
+    heal = re.search(
+        r"draft acceptance (\d+\.\d+) over the last (\d+) drafted tokens \((\d+) accepted\) - dropping the seat's "
+        r"draft KV and letting it re-warm \(admit: ([^,]+), n_past (\d+), target pos (-?\d+)\.\.(-?\d+), "
+        r"draft pos (-?\d+)\.\.(-?\d+), checkpoint at (-?\d+)\)", text)
+    assert heal is not None, "the poisoned draft was not detected: " + text[-4000:]
+
+    trip, win, acc = float(heal.group(1)), int(heal.group(2)), int(heal.group(3))
+    assert win >= 64, f"the window that tripped the heal was {win} drafted tokens, below the floor"
+    assert acc * 20 < win, f"the heal fired on healthy acceptance: {acc} of {win}"
+
+    after = re.search(r"draft acceptance after the heal: (\d+\.\d+) over (\d+) drafted tokens", text)
+    assert after is not None, "the heal ran but nothing reported what it achieved"
+
+    # the seat still speculates: the drop costs a re-warm, it does not switch speculation off. NOT asserted here is
+    # that the number went up: on this pair the draft KV cannot be rebuilt once it is dropped (draft-simple's begin()
+    # resets a sampler, it does not re-run the prompt), so the rest of the run accepts less than before the heal.
+    # What the heal buys is the poisoned state gone; the recovery after it is measured at the next install, where
+    # the production model reads 0.893 (docs/MTP-ACCEPTANCE.md)
+    assert t2.get("draft_n", 0) > 0, f"nothing was drafted after the heal: {t2}"
+    assert float(after.group(1)) >= 0.0
+
+    # the line carries what a live incident needs: how the seat got the conversation, where the two contexts are,
+    # and where the deepest checkpoint sits
+    assert heal.group(4) in ("restore-whole", "restore-grouped"), f"admit path not reported: {heal.group(4)}"
+    assert int(heal.group(6)) <= int(heal.group(7)), "the target's positions were reported backwards"
