@@ -149,6 +149,10 @@ struct server_prompt_cache_state {
     // must not leave the list under a reference. erase() skips it and the LRU pickers pass it by
     bool                        loading = false;
 
+    // an erase() that found it loading: the entry is wanted gone and cannot leave while a caller holds it. Swept
+    // once the caller is out, and never picked for a restore in between
+    bool                        dropped = false;
+
     // the record came from a peer's directory: its rows and checkpoint states are read from that peer's stores,
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
@@ -288,7 +292,11 @@ struct server_prompt_cache {
     // here, where the write lock is free, instead of at whatever pass looks next
     void punch_pending_now();
     void poll_writes();                                   // apply finished writes (server thread)
-    void wait_write(server_prompt_cache_state & state);   // block until this entry's write has landed
+    // block until this entry's write has landed. false: the entry left the list while the poll ran, so the
+    // caller's reference is dead and it must stop reading it
+    bool wait_write(server_prompt_cache_state & state);
+    // drop the entries an erase() had to leave in the list. run where nothing holds one
+    void sweep_dropped();
     void wait_writes();                                   // block until nothing is in flight
     size_t pending_release_bytes()  const;                // RAM that in-flight spills will release
     size_t pending_release_tokens() const;
