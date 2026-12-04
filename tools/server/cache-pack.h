@@ -256,6 +256,11 @@ private:
         uint64_t    cursor = 0; // next aligned write offset, per the index
         uint64_t    file   = 0; // apparent size
         int         dir   = 0;  // which of the store's directories holds it
+
+        // the file is gone - its first write failed and the pack it was created for holds nothing. The slot stays
+        // (an index entry may name it) but it is never chosen again, and it is not a sequence number: the next
+        // attempt opens the same name instead of minting one pack per failed attempt
+        bool removed = false;
     };
 
     // one journal record. fixed size, self-describing, and carrying a checksum of itself: the only way to tell
