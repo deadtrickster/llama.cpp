@@ -93,6 +93,69 @@ it - which is the same state production reached on task 7272 ("group /0+256 does
 journal says"). That, or the slot-file path, is the next step; until then the fix rests on the log
 evidence and the code path above, not on a green test.
 
+## Task 963, and the case d83fe0034 does NOT cover
+
+**963** (darwin-0, run 63, slot 2) is a third shape: it took **no record at all**. When it started the
+server logged `find_better: prompt cache: no entry taken for a 218355-token prompt: closest of 564 entries
+has 198136 tokens, lcp 25510 (f_keep 0.129, f_sim 0.117) - below threshold`, so the whole 218k prompt was
+prefilled - while the disk tier was over its limit and the store was being trimmed under it
+(`trim_disk: disk limit reached (505.649 / 500.000 GiB)`, `erase`, `reclaim_pack: punched 2045.482 MiB of
+checkpoint states no record names`). It then generated 19,569 tokens at 50.7-50.8 t/s - the collapsed rate
+for the whole task - and the run ended before its acceptance line was written. A 218k prompt is the
+largest conversation in either log, and its draft KV (about 5 GB at this model's ~24 KiB/token) is the one
+most likely to have been evicted or spilled under that pressure: a draft whose cells went away has holes
+that catch-up only appends to, which is a different defect from the two below.
+
+**1487 and 976 install successfully** - no rollback, no `draft_rollback` warning - so `d83fe0034` does not
+touch them. What the install actually did (1487):
+
+```
+5.30.72  unspill:   restored 1 checkpoint state with the entry (29202 tokens), the newest at 29075 tokens
+5.30.72  unspill:   restored 29202 tokens (121.013 MiB) in 117 ms (1.08 GB/s)
+5.31.09  install:   + the draft came back as 114 row groups (72.261 MiB), read from 2 devices
+5.31.09  install:   restored 29202 tokens as 114 row groups (856.388 MiB of rows) plus 120.322 MiB of
+                    non-row state, read from 2 devices in 361 ms
+5.31.09  install:   +0.529 MiB of tail rows past the last whole window, carried by the record itself
+5.55.28  print_timing: draft acceptance = 0.00000 (    0 accepted /   370 generated), mean len = 1.00
+```
+
+Two things stand out and neither is a failed install:
+
+1. **The checkpoint state is at 29,075 while the entry, the rows and the target end at 29,202** - a 127-token
+   disagreement between the whole-state blob and the row groups it is installed over. The draft's own
+   non-row blob travels in the same record, so the draft's non-row state can be at the checkpoint's
+   position while its rows are at the entry's.
+2. **The record carries no speculative-layer state at all.** `common_speculative_get_state/set_state`
+   exist and the *slot-file* path uses them (`server-context.cpp:5962`, and the checkpoint path at 7877:
+   `common_speculative_set_state(spec, slot.seq_id, cur.data_spec)`), but `server_prompt_cache_state` has
+   `groups`, `draft_groups`, `drft_tail` and the two blobs - no spec buffer. For MTP that state is
+   `pending_h[seq_id]`, one hidden row, "the input to the first draft" (`speculative.cpp:2420`,
+   `set_embd_state(..., pending_h[seq_id], 1, n_embd)`), and after an L2 restore it holds whatever ran on
+   that seat before.
+
+Either can explain a task at acceptance 0. What explains **57 tasks** on one seat is that a seat hit never
+re-installs any of it: the poisoned state is carried forward, and the 57 later tasks on that seat were all
+`on its seat` with `f_keep 1.000`.
+
+## What was verified, and what was not
+
+- A **restart-based reproduction of the 1487 shape was built and it passes on the unfixed build**:
+  `test_record_with_draft_restored_by_a_new_process_still_speculates` seats a conversation with a draft in
+  one process, restarts, lets a new process restore the record from the disk tier
+  (`cache_n >= entry-1`), decodes, and asserts `draft_n_accepted > 0`. Both the fixed and the unfixed
+  binary pass it. So a generic draft (`--spec-type draft-simple` on stories15M) restores correctly, and the
+  harness's model cannot reach the MTP path at all - **the 1487 defect is MTP-specific or needs the
+  checkpoint-plus-rows shape at this model's scale**, and this suite cannot see it.
+- The journal-corruption test is not written: flipping `*.pack` payloads does not trip the journal's
+  group-hash check (the load succeeds), so the failed-install path has to be reached by corrupting the
+  **journal** entry a group is checked against, or by deleting a group the journal names.
+- No MTP fix is proposed for 1487/976/963, because none of the three candidate mechanisms (checkpoint/rows
+  position disagreement, the missing spec blob, a draft KV with holes after eviction) was reproduced here.
+  The next step is a reproduction at MTP scale: the 180B model on card 1, one ~30k conversation, a restart
+  between two processes so the record must come from the disk tier, `/metrics`
+  `spec_decode_num_draft_tokens_total` / `spec_decode_num_accepted_tokens_total` sampled per step - and
+  then the same with `--cache-ram 0` and with the checkpoint grid forced to land inside the record.
+
 ## What a GPU reproduction needs
 
 Phase 2 tried three times on card 1 with the production build (`build-rel`, `3b6db2910`,
