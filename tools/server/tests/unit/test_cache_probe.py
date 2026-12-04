@@ -427,3 +427,42 @@ def test_a_record_bigger_than_the_staging_is_read_on_the_loop():
             + _evidence(text, "no staging room", "restored", "failed"))
     finally:
         sp.stop()
+
+
+def test_a_draft_record_restored_without_a_draft_context_does_not_abort():
+    """A record written while a draft context ran carries the draft's KV. Restored by a server that has no draft
+    context, the install used to reach GGML_ASSERT(ctx_dft) - an abort, not an error. It must drop the draft state
+    and restore the target (or refuse the restore), never take the process down."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-nodraft-")
+
+    # 1. a process with a draft context, which spills its tier to `disk` at shutdown
+    sp = _mk(log, cache_ram=4096, disk=disk, cache_disk=256, group_tokens=0)
+    sp.model_draft_hf_repo = "ggml-org-dev/test-model-stories260K"
+    sp.spec_type = "draft-simple"
+    sp.spec_draft_n_max = 2
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _tokens(sp, _long(sp, 400, "With a draft. "))
+        _turn(sp, toks)
+        _turn(sp, _tokens(sp, _long(sp, 300, "Neighbour. ")))
+    finally:
+        sp.stop()
+    assert any(n.endswith(".spill") for n in os.listdir(disk)), f"nothing spilled: {os.listdir(disk)}"
+
+    # 2. the same cache, no draft context: whatever it finds, it must not abort
+    log2 = server_log_path()
+    sp2 = _mk(log2, cache_ram=4096, disk=disk, cache_disk=256, group_tokens=0)
+    sp2.start(timeout_seconds=180)
+    try:
+        _ready(sp2)
+        r = sp2.make_request("POST", "/completion", data={
+            "prompt": toks, "n_predict": 4, "temperature": 0.0, "cache_prompt": True})
+        assert r.status_code == 200, (r.status_code, r.body)
+        assert r.body["timings"]["prompt_n"] <= len(toks), r.body["timings"]
+        # and the server is still alive
+        assert sp2.make_request("POST", "/completion", data={
+            "prompt": "a", "n_predict": 1, "temperature": 0.0}).status_code == 200
+    finally:
+        sp2.stop()
