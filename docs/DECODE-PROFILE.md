@@ -231,3 +231,84 @@ case - but it is a capacity fix, not a speed fix.
 - The draft head's cost is measured from its own single-token bursts in the trace (1.76 ms each, and
   0.6% of GPU time across all its kernels), not by subtracting one configuration from another; an
   MTP-off A/B would bound it from the other side.
+
+## 5. Is the Q8_0 R3 growth a dispatch artefact? Measured ms vs n per type
+
+The R3 matmuls grow 5.35 -> 13.95 ms from conc 1 to conc 3, while a weight read once per step should be
+flat in the token count. Hypothesis: the batch crosses a dispatch threshold. It does, but the ladder is
+not the plain MMVQ-to-MMQ one, and the two weight types want opposite sides of it.
+
+### The ladder in this tree (sm_120 = cc 1200, Blackwell)
+
+Plain `MUL_MAT`, in `ggml_cuda_mul_mat` (`ggml/src/ggml-cuda/ggml-cuda.cu:2325`), three gates in order:
+
+| gate | condition | source |
+|---|---|---|
+| few-row MMQ first | `ggml_cuda_should_use_mmq_few`: type in a tuned list and `ncols` in `[min_ncols, MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS]` = `[min, 24]`, and `ne00 >= 8*QK_K` = 2048 | `mmq-few.cu:1358`, `quantize.cuh:30` |
+| MMVQ | `ggml_cuda_should_use_mmvq(type, cc, n)`: `n <= MMVQ_MAX_BATCH_SIZE` = 8 (Q8_0 and NVFP4 both take the default on Blackwell) | `mmvq.cu:343`, `mmvq.cuh:3` |
+| MMQ | `ggml_cuda_should_use_mmq`: on NVIDIA with FP16 MMA, `n < MMQ_DP4A_MAX_BATCH_SIZE` = 64 | `mmq.cu:462`, `mmq.cuh:10` |
+
+`min_ncols` for the few-row path is per type (`mmq-few.cu`, tuned on an RTX 5090): Q8_0 = 5; NVFP4 is
+not in the list, so it never takes it. So at k >= 2048:
+
+- **Q8_0: MMVQ for n = 1..4, few-row MMQ for n = 5..24, MMQ from n = 25.**
+- **NVFP4: MMVQ for n = 1..8, MMQ from n = 9.**
+
+`MUL_MAT_ID` has its own thresholds: MMVQ to `get_mmvq_mmid_max_batch` (8 for both types), then the
+few-row path from 9 (`ids` sets `min_ncols = mmid_max + 1`), then MMQ.
+
+### Measured, at the real R3 shapes, on card 1 with `darwin@1` still serving
+
+A 40-line bench (`bench_mm.cpp`, ggml C API, CUDA backend on card 1, 50 iterations per point, median of
+5 runs, weight read once per call). ms per call and effective GB/s if the weight is read once:
+
+| shape (k x n) | type | n=1 | n=3 | n=5 | n=8 | n=9 | n=12 | n=16 |
+|---|---|---|---|---|---|---|---|---|
+| attn_qkv 2560 x 10240 | Q8_0 | 0.014 | 0.014 | 0.017 | 0.018 | **0.023** | 0.023 | 0.023 |
+| | NVFP4 | 0.013 | 0.016 | 0.018 | 0.023 | **0.018** | 0.018 | 0.018 |
+| attn_gate 2560 x 6144 | Q8_0 | 0.011 | 0.012 | 0.014 | 0.014 | **0.017** | 0.018 | 0.017 |
+| | NVFP4 | 0.011 | 0.013 | 0.015 | 0.018 | **0.016** | 0.016 | 0.017 |
+| ssm_out 6144 x 2560 | Q8_0 | 0.011 | 0.012 | 0.012 | 0.012 | **0.014** | 0.014 | 0.014 |
+| | NVFP4 | 0.011 | 0.013 | 0.014 | 0.018 | 0.019 | 0.019 | 0.019 |
+| shexp_gate 2560 x 640 | Q8_0 | 0.009 | 0.009 | 0.010 | 0.009 | 0.009 | 0.009 | 0.009 |
+| | NVFP4 | 0.009 | 0.009 | 0.010 | 0.011 | 0.014 | 0.014 | 0.014 |
+
+Effective GB/s for attn_qkv Q8_0: 1990 at n=1, 1579 at n=8, **1213 at n=9**, flat thereafter - the step
+costs 64% on the largest R3 shape and then nothing more up to n=16. NVFP4 at the same shape does the
+opposite: MMVQ degrades monotonically to 641 GB/s at n=8 and the switch to MMQ at n=9 *improves* it to
+829 GB/s. The Q8_0 few-row path (n = 5..8) sits between the two, which is why the Q8_0 curve looks like
+two steps rather than one.
+
+`MUL_MAT_ID` on the expert shape (512 experts, k=2560, n=640, 10 per token) has no such cliff - it is
+gather-bound and grows with the number of distinct experts touched:
+
+| type | n=1 | n=3 | n=5 | n=8 | n=9 | n=12 | n=16 |
+|---|---|---|---|---|---|---|---|
+| Q8_0 | 0.012 | 0.016 | 0.021 | 0.059 | 0.114 | 0.150 | 0.198 |
+| NVFP4 | 0.012 | 0.014 | 0.019 | 0.027 | 0.039 | 0.043 | 0.089 |
+
+Ten new experts per token means ten more expert weight slabs per token, so this term is linear in the
+batch by construction - batching only helps where two tokens hit the same expert.
+
+### Where a step lands
+
+A step carries about 2.96 tokens per sequence (section 1), so with n_max 2:
+
+| conc | tokens per step | Q8_0 R3 path | NVFP4 expert path |
+|---|---|---|---|
+| 1 | 3 | MMVQ | MMVQ |
+| 2 | 6 | few-row MMQ | MMVQ |
+| 3 | 9 | **MMQ (the cliff)** | **MMQ** |
+| 4 | 12 | MMQ | MMQ |
+
+Three sequences land exactly on the boundary: 3 x (1 + 2 drafted) = 9, one token past MMVQ. That is
+where the Q8_0 R3 bucket's step comes from. It is a real defect but a bounded one: per layer the
+artefact is about (0.023-0.014) + (0.017-0.011) + (0.014-0.011) = 0.018 ms, times 36 layers is
+**about 0.65 ms of a 47 ms conc-3 burst**, roughly 1.5%. The rest of the bucket's growth is the expert
+gather (above) and the per-token LM head (`output.weight`, Q8_0, 2560 x 248320, 0.68 GB read per output
+token), not the threshold.
+
+So the ordering of the two changes in the section above stands, with one correction of scale: raising
+the few-row/MMVQ ceiling so that 9-12 columns stay off plain MMQ would recover ~0.65 ms per step, which
+is worth having because it is a one-line change, but it is an order of magnitude smaller than the
+per-token weight traffic it is often mistaken for.
