@@ -440,9 +440,9 @@ struct case_state_async_mover_thread : ctx_test {
     case_result run(model_run & mr) const override {
         ctx_opts opts;
         opts.n_seq_max  = 2;
-        opts.n_ctx      = 512;
-        opts.n_batch    = 64;
-        opts.n_ubatch   = 32;   // small batches, so the sequence's n_kv grows and the graphs are recaptured
+        opts.n_ctx      = (uint32_t) std::max<size_t>(512, mr.tokens.size() + 64);
+        opts.n_batch    = mr.params.n_batch;   // the decoder below chunks the prompt by this
+        opts.n_ubatch   = std::min<uint32_t>(mr.params.n_batch, 32); // small ubatches: n_kv grows, graphs recapture
         opts.kv_unified = 0;
 
         auto ctx = mr.ctx(opts);
