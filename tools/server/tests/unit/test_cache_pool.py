@@ -453,3 +453,54 @@ def test_index_disk_reads_each_record_once_however_many_directories(tmp_path):
     assert int(m.group(1)) == n_records, \
         f"{m.group(1)} entries indexed for {n_records} records on disk ({on_disk}): a directory's records were " \
         f"counted once per directory after it"
+
+
+def test_a_peer_that_is_a_pool_is_read_as_a_pool(tmp_path):
+    """A peer replica with two devices spreads a record's groups over both of them. The peer's store was opened
+    over the record's directory alone, so every group on its other device was "no group" and the whole conversation
+    was a miss, and the checkpoint states it names on that device were dropped. One read-only store over all of
+    the peer's directories finds them."""
+    peer_dirs = [str(tmp_path / "pd0"), str(tmp_path / "pd1")]
+    own = [str(tmp_path / "own")]
+    for d in peer_dirs + own:
+        os.makedirs(d)
+
+    prompt = " ".join(" ".join(_WORDS[i:] + _WORDS[:i]) for i in range(10))
+
+    # the peer writes the conversation into a pool of two devices
+    peer = stories_pool_server(peer_dirs, str(tmp_path / "peer.log"))
+    start_pool(peer)
+    try:
+        first = peer.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+        time.sleep(1.5)
+    finally:
+        peer.stop()
+
+    held = files_by_dir(peer_dirs)
+    row_packs = {d: [f for f in fs if f.startswith("pkp-")] for d, fs in held.items()}
+    n_records = sum(len([f for f in fs if f.startswith("l2p-")]) for fs in held.values())
+
+    assert row_packs[peer_dirs[0]] and row_packs[peer_dirs[1]], \
+        f"precondition: the peer's rows sit on one device: {row_packs}"
+    assert n_records >= 1, f"precondition: the peer wrote no record: {held}"
+
+    # this replica has an empty cache of its own and both of the peer's directories as peers
+    server = stories_pool_server(own, str(tmp_path / "read.log"))
+    server.cache_disk_peer = peer_dirs
+    start_pool(server)
+    try:
+        back = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+        time.sleep(0.5)
+        text = open(str(tmp_path / "read.log")).read()
+    finally:
+        server.stop()
+
+    lines = log_lines(text, "restored", "no group", "not in the")
+
+    assert back["timings"]["cache_n"] >= 190, \
+        f"the peer's pooled conversation was a miss: only {back['timings']['cache_n']} tokens came back: {lines[-5:]}"
+    assert back["content"] == first["content"], \
+        f"a conversation read from a peer's two devices answers something else: {back['content']!r} != {first['content']!r}"
+    devices = [int(m.group(2)) for m in (RESTORED_FROM.search(l) for l in lines) if m]
+    assert devices and max(devices) >= 2, \
+        f"the peer's record was read from {devices or 'no'} device(s), though its rows sit on both: {lines[-4:]}"
