@@ -7261,9 +7261,15 @@ private:
             // [mover] a record read off the loop finished: the task that asked for it is deferred, and one seat
             // handover puts it back in line. The seat it lost is not held for it in the meantime
             prompt_cache->prune_fetches();
-            // every read that finished may have its own task waiting: pop that many, and the pop picks the tasks
-            // whose bytes are here (a task still waiting for its read is not a candidate)
-            for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
+
+            // [chunk] one unit of a planned install per due tick, on the context's own stream: a unit is
+            // --cache-restore-unit-mib (256 MiB), which at this card's pinned 28.9 GiB/s is ~9 ms of copy, and the
+            // next unit waits for three ticks of decode (S=0.25) so the loop keeps serving everyone else
+            const size_t chunk_bytes = (size_t) std::max(1, params_base.cache_restore_unit_mib) * 1024ull * 1024ull;
+            size_t installed = prompt_cache->pump_installs(ctx_tgt, chunk_bytes);
+
+            // every read that finished - and every install whose last unit landed - may have its own task waiting
+            for (size_t i = prompt_cache->poll_fetches() + installed; i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
         }

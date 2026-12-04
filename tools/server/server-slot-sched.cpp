@@ -323,6 +323,7 @@ struct server_prompt_cache::l2_fetch_job {
     struct llama_state_install * plan = nullptr;
     int64_t           next_chunk_ms = 0;
     bool              installed     = false;
+    size_t            fence_bytes   = 0;   // what the fence in flight covers (a unit, not the record)
 };
 
 void server_prompt_cache::l2_stage_buf::release() {
@@ -2412,7 +2413,7 @@ void server_prompt_cache::mover_worker() {
                 const int64_t t_fence = ggml_time_us();
                 llama_state_async_wait((llama_state_async *) fence);
                 const double fence_ms = (ggml_time_us() - t_fence) / 1000.0;
-                const double gib = job->bytes / 1073741824.0;
+                const double gib = job->fence_bytes / 1073741824.0;
                 SRV_INF(" - L2: the install's copies landed in %.0f ms (%.2f GiB, %.2f GiB/s)\n",
                         fence_ms, gib, fence_ms > 0.0 ? gib / (fence_ms / 1000.0) : 0.0);
 
@@ -2605,6 +2606,9 @@ size_t server_prompt_cache::pump_installs(llama_context * ctx, size_t chunk_byte
             continue;
         }
 
+        size_t units = 0;
+        double unit_total_ms = 0.0, unit_max_ms = 0.0;
+
         bool fence_pending = false;
         {
             std::unique_lock<std::mutex> lk(mover_mtx);
@@ -2628,20 +2632,34 @@ size_t server_prompt_cache::pump_installs(llama_context * ctx, size_t chunk_byte
         const int64_t t0 = ggml_time_us();
         const size_t moved = llama_state_seq_install_step(ctx, job->plan, chunk_bytes, &fence);
         const double unit_ms = (ggml_time_us() - t0) / 1000.0;
+        units++;
+        unit_total_ms += unit_ms;
+        unit_max_ms = std::max(unit_max_ms, unit_ms);
+        if (llama_state_seq_install_pending(job->plan) == 0) {
+            SRV_INF(" - L2: the install moved in %zu unit(s) of up to %zu bytes: %.1f ms of enqueue, worst %.1f ms\n",
+                    units, chunk_bytes, unit_total_ms, unit_max_ms);
+        }
 
         std::unique_lock<std::mutex> lk(mover_mtx);
         if (fence != nullptr) {
             if (job->fence != nullptr) {
                 llama_state_async_wait((llama_state_async *) job->fence);   // the previous unit's, already landed
             }
-            job->fence      = fence;
-            job->fence_done = false;
+            job->fence       = fence;
+            job->fence_done  = false;
+            job->fence_bytes = moved;
         }
         job->next_chunk_ms = ggml_time_ms() + (int64_t) (unit_ms * 3.0) + 1;
         lk.unlock();
 
         if (moved > 0) {
             fence_fetch(job);   // the mover waits this unit while the loop decodes
+        }
+        // with every seat idle update_slots() returns and sleeps: an install still owed must bring the loop back,
+        // or its deferred task waits for a decode that will never come. next_chunk_ms keeps the wakes from being
+        // units - they are passes that find nothing due and return
+        if (fetch_wake) {
+            fetch_wake();
         }
         if (llama_state_seq_install_pending(job->plan) == 0) {
             std::unique_lock<std::mutex> lk2(mover_mtx);
@@ -4994,7 +5012,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 // [chunk] plan it once and let the loop move it: the walk reads nothing and copies nothing, the cells
                 // are reserved here, and a unit is enqueued per tick after this returns
                 if (staged->plan == nullptr) {
+                    const int64_t t_plan = ggml_time_us();
                     staged->plan = llama_state_seq_install_begin(ctx_tgt, data_ptr, size, id_slot, 0);
+                    SRV_INF(" - L2: planned the install of %zu bytes in %.0f ms (the cells are reserved here)\n",
+                            size, (ggml_time_us() - t_plan) / 1000.0);
                     if (staged->plan == nullptr) {
                         SRV_WRN("%s", " - L2: could not plan the install - installing in one go\n");
                     }
