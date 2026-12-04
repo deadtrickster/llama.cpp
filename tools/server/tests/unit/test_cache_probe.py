@@ -487,3 +487,35 @@ def test_a_prompt_of_ids_is_range_checked_before_it_is_narrowed():
         assert r.status_code == 200, (r.status_code, r.body)
     finally:
         sp.stop()
+
+
+def test_a_transient_read_failure_installs_nothing_and_keeps_the_record():
+    """A read that fails for a reason that may pass - an allocation, an io error - must leave the entry a stub and
+    the caller prefilling. Returning "read fine" instead made load() install an empty or partial payload as the
+    conversation: a slot that believes it holds the state. This is the on-loop path, which every record bigger than
+    the staging budget takes (production: every deep record), and bad_alloc on such a record is exactly transient."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-transient-")
+    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+             env={"LLAMA_SERVER_L2_READ_FAIL_ONCE": "1"})
+    sp.cache_stage_mib = 1          # the record is bigger, so the read runs on the loop
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        toks = _spill(sp, n_prompt=1800)
+        time.sleep(0.5)
+        assert _probe(sp, toks)["best"]["tier"] == "disk", "precondition: the record is on disk"
+
+        # turn 1: the injected failure. Nothing is installed, so this prefills the whole prompt
+        first = _turn(sp, toks)
+        assert first["timings"]["prompt_n"] > 1, (
+            f"a failed read was installed as the state: only {first['timings']['prompt_n']} tokens were evaluated "
+            f"for a {len(toks)}-token prompt\n" + _evidence(_read(log), "transient", "restored", "installed"))
+
+        # turn 2: the record is still there and reads
+        second = _turn(sp, toks)
+        assert second["timings"]["prompt_n"] == 1, (
+            f"the record was lost with the failed read: {second['timings']['prompt_n']} tokens prefilled again\n"
+            + _evidence(_read(log), "transient", "malformed", "restored"))
+    finally:
+        sp.stop()
