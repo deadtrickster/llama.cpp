@@ -273,6 +273,10 @@ private:
         bool removed = false;
     };
 
+    // a pack whose first write failed: its file is gone, so the slot goes with it - out of the sequence numbers,
+    // out of the current-pack choice, and its share of this run's placement figure given back. Under mtx_
+    void drop_pack(pack & p);
+
     // one journal record. fixed size, self-describing, and carrying a checksum of itself: the only way to tell
     // a torn tail from a record that was written, without a lock or a second file
     struct record {
