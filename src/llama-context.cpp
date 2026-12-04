@@ -5588,11 +5588,9 @@ size_t llama_state_seq_set_data_ext_async(llama_context * ctx, const uint8_t * s
             ggml_backend_event_record(ev, b);
             fence->events.push_back(ev);
         }
-        if (fence->events.empty()) {
-            delete fence;
-        } else {
-            *out = fence;
-        }
+        // handed back even with no events: a backend that cannot record one (the host) copied synchronously, and an
+        // empty fence is a fence that is already done - the caller's contract does not change with the backend
+        *out = fence;
     }
 
     return n;

@@ -314,8 +314,8 @@ struct server_prompt_cache::l2_fetch_job {
     // until the fence is waited, which the mover does off the loop. `release_after_fence`: the loop let the job go
     // while the copies were still in flight, so the bytes are given back when the fence completes
     void *            fence      = nullptr;
-    std::atomic<bool> fence_done{false};
-    bool              release_after_fence = false;
+    bool              fence_done = false;   // under mover_mtx, with fence and release_after_fence
+    bool              release_after_fence = false;   // under mover_mtx
 };
 
 // the part of an entry that identifies it: prompt tokens plus the position metadata of each
@@ -2336,16 +2336,28 @@ void server_prompt_cache::mover_worker() {
             queue_bytes -= std::min(queue_bytes, job->bytes);
         }
 
-        if (job->fence != nullptr && !job->fence_done.load()) {
-            // [async] the install's copies are in flight on the backend's stream: waiting them is a device call, so
-            // it happens here and not on the loop. The staging these bytes came from can go once they have landed
-            llama_state_async_wait((llama_state_async *) job->fence);
-            job->fence = nullptr;
-            job->fence_done = true;
-            if (job->release_after_fence) {
-                stage_release(job);
+        {
+            void * fence = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mover_mtx);
+                if (job->fence != nullptr && !job->fence_done) {
+                    fence = job->fence;   // taken under the lock; waited outside it
+                }
             }
-            continue;
+
+            if (fence != nullptr) {
+                // [async] the install's copies are in flight: waiting the event is capture-safe and touches no
+                // backend, which is why it happens on this thread and not on the loop
+                llama_state_async_wait((llama_state_async *) fence);
+
+                std::unique_lock<std::mutex> lk(mover_mtx);
+                job->fence      = nullptr;
+                job->fence_done = true;
+                if (job->release_after_fence) {
+                    stage_release_locked(job);
+                }
+                continue;
+            }
         }
 
         if (mover_stop.load()) {
@@ -2512,6 +2524,7 @@ void server_prompt_cache::fence_fetch(const std::shared_ptr<l2_fetch_job> & job)
     }
     std::unique_lock<std::mutex> lk(mover_mtx);
     mover_queue.push_back(job);
+    queue_bytes += job->bytes;   // the pop subtracts it, as for any queued job
     mover_cv.notify_one();
 }
 
@@ -2522,21 +2535,27 @@ size_t server_prompt_cache::poll_fetches() {
     return n;
 }
 
-void server_prompt_cache::stage_release(const std::shared_ptr<l2_fetch_job> & job) {
-    // the only place a job's bytes are given back: whoever drops the last reference to an installed or
-    // abandoned read frees its accounting with it
+// the fence handoff is one critical section: the mover clears the fence and reads release_after_fence under the same
+// lock that a dropping thread sets it under, or both sides see "the other will do it" and the bytes leak
+void server_prompt_cache::stage_release_locked(const std::shared_ptr<l2_fetch_job> & job) {
     if (!job) {
         return;
     }
-    if (job->fence != nullptr && !job->fence_done.load()) {
+    if (job->fence != nullptr && !job->fence_done) {
         // the backend is still reading these bytes: the accounting goes when the fence is waited
         job->release_after_fence = true;
         return;
     }
-    std::unique_lock<std::mutex> lk(mover_mtx);
     const size_t cur = stage_bytes.load();
     stage_bytes -= std::min(cur, job->bytes);
     job->bytes = 0;
+}
+
+void server_prompt_cache::stage_release(const std::shared_ptr<l2_fetch_job> & job) {
+    // the only place a job's bytes are given back: whoever drops the last reference to an installed or
+    // abandoned read frees its accounting with it
+    std::unique_lock<std::mutex> lk(mover_mtx);
+    stage_release_locked(job);
 }
 
 void server_prompt_cache::drop_fetch(const std::shared_ptr<l2_fetch_job> & job) {
@@ -2573,7 +2592,7 @@ void server_prompt_cache::prune_fetches() {
             if (!job->done || now - job->t_done_ms < stage_ttl_ms) {
                 continue;
             }
-            if (job->fence != nullptr && !job->fence_done.load()) {
+            if (job->fence != nullptr && !job->fence_done) {
                 continue;   // the backend is still reading these bytes
             }
             gone.push_back(job);
@@ -2631,6 +2650,14 @@ void server_prompt_cache::stop_mover() {
         stage_bytes -= queue_bytes;
         queue_bytes = 0;
         for (const auto & job : mover_queue) {
+            if (job->fence != nullptr && !job->fence_done) {
+                // a fence already handed to this queue: wait it here, at shutdown, and then let the accounting go
+                void * fence = job->fence;
+                job->fence = nullptr;
+                job->fence_done = true;
+                llama_state_async_wait((llama_state_async *) fence);
+                stage_bytes -= std::min(stage_bytes.load(), job->bytes);
+            }
             job->bytes = 0;   // accounted for here; a later drop_fetch must not subtract it again
         }
         mover_queue.clear();
