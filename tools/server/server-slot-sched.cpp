@@ -3220,6 +3220,13 @@ void server_prompt_cache::trim_disk() {
         if (limit_disk == 0 || disk_size() > limit_disk || reclaimable >= floor_bytes) {
             reclaim_packs();
         }
+
+        if (reclaim_deferred_) {
+            // the bytes are on their way back: a pass is being written and the punch runs when it is done. An
+            // eviction now would drop a conversation for bytes that have been asked for already, and the figure
+            // the loop weighs still counts them
+            return;
+        }
     }
 
     if (limit_disk == 0) {
