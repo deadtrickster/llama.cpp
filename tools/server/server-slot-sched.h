@@ -522,11 +522,17 @@ struct server_prompt_cache {
         bool entry_prompt = true;
     };
 
+    // [mover] what a read answered. `ok`: the bytes are in the entry (or were already there). `transient`: the
+    // read failed for a reason that may pass - an allocation, an io error, a cancel, a stop - and the entry is
+    // untouched, still a stub: the caller must not install anything. `corrupt`: the record itself is malformed,
+    // which is the only case that may let its file go
+    enum l2_read_result { L2_READ_OK, L2_READ_TRANSIENT, L2_READ_CORRUPT };
+
     // read an entry's bulk buffers back from disk
-    bool unspill(server_prompt_cache_state & state);
+    l2_read_result unspill(server_prompt_cache_state & state);
     // the same read, into `sink`. Whatever the sink is, the entry's identity (`state`) is what says which
     // record is being read and which groups it is expected to name
-    bool unspill_into(server_prompt_cache_state & state, l2_sink & sink);
+    l2_read_result unspill_into(server_prompt_cache_state & state, l2_sink & sink);
 
     // [mover] what a read needs to know about the record, copied off the entry so the read can happen on
     // another thread: the loop owns the entry (the ladder may erase it while a fetch is in flight) and every
