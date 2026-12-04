@@ -2587,6 +2587,16 @@ private:
                 prompt_cache->stage_bytes_cap = 64ull * 1024 * 1024;   // no tier: one small record at a time
             }
             prompt_cache->stage_async = params_base.cache_stage_async;
+            // [mover] the staging is taken from the first device's host buffer type: on CUDA that is pinned memory,
+            // and a cudaMemcpyAsync out of pageable memory stages through a pinned bounce synchronously - which is
+            // exactly the copy this hook exists to keep off the loop. Null on a host-only build, where the same
+            // buffers come from the host
+            for (size_t i = 0; i < ggml_backend_dev_count() && prompt_cache->stage_buft == nullptr; ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    prompt_cache->stage_buft = ggml_backend_dev_host_buffer_type(dev);
+                }
+            }
             prompt_cache->start_mover();
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)
