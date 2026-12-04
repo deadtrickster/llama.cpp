@@ -221,6 +221,11 @@ cursors, its group list). That is metadata and API calls that need the context; 
    leaves on the loop, and it is why the read going away is not the end of it: a 115k conversation
    (2.76 GiB) still holds the loop for ~0.8 s while it installs. The install on the GPU box, with pinned
    staging, is the number that decides how much of stage 2 is worth its hook.
+   **Known, and not fixed:** the read a deferred task starts at defer time is chosen from the prompt cache only
+   (`best_for`), and it ignores a *resident sequence* that could serve the same task zero-copy. A task that will be
+   re-seated onto its own cells may therefore have started a disk read it never needed. It costs a read (bounded,
+   released by the prune when the task installs or goes away), never a wrong state; production runs grouped records,
+   which do not take this path at all.
 2. **RAM-tier offload/restore as async copies on a side stream** (`seq_offload`/`seq_restore`), which
    needs the `llama_memory` reserve-and-copy hook above. Fail-before: the same test at the RAM tier.
 3. **Idle-slot saves and checkpoint copies** on the same hook. Smallest total time, but the most call
