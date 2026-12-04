@@ -60,6 +60,22 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
 // optional and anything this server does not recognise is ignored, so a request without one, or with a
 // newer shape, is served exactly as it was before the hint existed.
+// [mover] where a fetch's bytes should land: the pinned host buffer type of the first device that offers one
+// (CUDA's is pinned and mapped, so an install copies from memory the device can DMA out of), or null on a
+// CPU-only build, where plain host memory is the only kind there is
+static ggml_backend_buffer_type_t stage_buft_pick() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        if (ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev)) {
+            return buft;
+        }
+    }
+    return nullptr;
+}
+
 static void read_hint(const json & body, server_task & task) {
     if (!body.contains("x_hint") || !body.at("x_hint").is_object()) {
         return;
@@ -655,8 +671,10 @@ struct server_slot {
                 wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save);
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id);
+    // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
+    // defer the task. False is a completed attempt - restored, or a miss that prefills
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool * not_ready) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready);
         if (res) {
             // only a load that installed a state says where the seat's written point is: one that installed nothing
             // leaves the KV as it was, and the cursor describing it has to stay put, or the next boundary
@@ -1745,6 +1763,11 @@ private:
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
 
     void destroy() {
+        // [mover] a read in flight must not outlive the context, and nothing may be installed after this
+        if (prompt_cache) {
+            prompt_cache->stop_mover();
+        }
+
         // [l2-persist] this runs on the sleep path too, where the model is unloaded
         // and reloaded around a swap. Without this the whole cache is discarded and
         // every conversation pays a full re-prefill on its next turn.
@@ -2504,7 +2527,17 @@ private:
             prompt_cache->restore_yield    = [this](const std::function<void()> & work) {
                 queue_tasks.yield_to_queue(std::function<void()>(work));
             };
+            // [mover] a read finished on the mover thread: wake the loop so it polls, pops the deferred task that
+            // was waiting for it, and installs from the staging
+            prompt_cache->fetch_wake       = [this]() {
+                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                task.id = queue_tasks.get_new_id();
+                queue_tasks.post(std::move(task));
+            };
             prompt_cache->sweep_orphans();
+            // [mover] the read side of a restore runs here from now on: its own thread, and the host buffer type
+            // the device offers so the install copies from pinned memory
+            prompt_cache->start_mover(stage_buft_pick());
 
             // [l2-persist] adopt whatever the previous run (or the pre-sleep cache)
             // left behind for this exact model. Only headers are read here; the KV
@@ -4927,7 +4960,7 @@ private:
     // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
-    void launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io) {
+    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -4975,7 +5008,9 @@ private:
 
             const auto lora = get_task_lora(task);
 
-            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+            bool not_ready = false;
+
+            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready)) {
                 slot.prompt_clear();
 
                 // with a unified KV cache, the restore can fail because idle sequences still hold the cells
@@ -4985,7 +5020,7 @@ private:
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
 
-                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, &not_ready)) {
                         slot.prompt_clear();
                     }
                 }
@@ -4994,7 +5029,15 @@ private:
             prompt_cache->update();
 
             SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+            // [mover] the record is being read off the loop: hand the seat back, take it out of the batch path,
+            // and let the fetch's completion put the task back in line
+            if (not_ready) {
+                return false;
+            }
         }
+
+        return true;
     }
 
     // the pool has no room for even one token (n_batch == 1, ret == 1). fail ONE slot and let the others retry.
@@ -6283,7 +6326,15 @@ private:
 
                     // the task is not deferred past this point
 
-                    launch_prompt_cache(*slot, task, cache_io);
+                    if (!launch_prompt_cache(*slot, task, cache_io)) {
+                        // [mover] the record is being read on the mover thread. The seat goes back and the task
+                        // waits: the loop decodes for everyone else in the meantime
+                        if (slot->bound()) {
+                            slot->seat_release();
+                        }
+                        defer_task(std::move(task));
+                        break;
+                    }
 
                     // [hint] the conversation keeps its hint after the seat is given back: the pool's
                     // eviction order reads it (a state that is coming back is worth keeping)
@@ -7057,6 +7108,12 @@ private:
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
             prompt_cache->poll_writes();
+
+            // [mover] a record read off the loop finished: the task that asked for it is deferred, and one seat
+            // handover puts it back in line. The seat it lost is not held for it in the meantime
+            if (prompt_cache->poll_fetches() > 0) {
+                queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+            }
         }
 
 #ifdef DEBUG_TIMINGS
