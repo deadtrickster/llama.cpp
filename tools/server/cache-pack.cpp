@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <sstream>
+#include <thread>
 
 #if defined(_WIN32)
 #  define LLAMA_PACK_PUNCH_SUPPORTED 0
@@ -46,6 +49,18 @@ static bool l2_drop_page_cache(const std::string & path, uint64_t offset, size_t
     (void) n;
 
     return false;
+#endif
+}
+
+// the same ask on a file the caller already has open, for the reader that holds one pack open and takes groups
+// out of it one after another
+static void l2_drop_page_cache_stream(FILE * f, uint64_t offset, size_t n) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    ::posix_fadvise(::fileno(f), (off_t) offset, (off_t) n, POSIX_FADV_DONTNEED);
+#else
+    (void) f;
+    (void) offset;
+    (void) n;
 #endif
 }
 
@@ -619,6 +634,158 @@ bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & ou
     l2_drop_page_cache(p.path, it->second.offset, out.size());
 
     return true;
+}
+
+size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std::vector<std::vector<uint8_t>> & out,
+                                   std::string & err) {
+    out.assign(ids.size(), {});
+
+    // where each group lives, resolved under the lock and read without it: the index does not move during a
+    // restore, and the writer only appends to the pack being written
+    struct located {
+        size_t     i;
+        int        dir;
+        std::string path;
+        uint64_t   offset;
+        uint64_t   size;
+        cache_group_id id;
+    };
+
+    std::vector<located> want;
+    want.reserve(ids.size());
+
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const cache_group_id key = own(ids[i]);
+
+            if (key.hash_hi == 0 && key.hash_lo == 0) {
+                continue; // a window that held no rows: nothing to fetch, nothing to install
+            }
+
+            const auto it = index_.find(key);
+
+            if (it == index_.end()) {
+                err = "no group for " + key.key.to_string();
+                return 0;
+            }
+
+            if (it->second.pack < 0 || (size_t) it->second.pack >= packs_.size()) {
+                err = "group points at a pack that is not open";
+                return 0;
+            }
+
+            const pack & p = packs_[it->second.pack];
+
+            want.push_back(located{i, p.dir, p.path, it->second.offset, it->second.size, key});
+        }
+    }
+
+    // one job per pack file: a device holds several packs, and one file is read by one thread at a time. The
+    // jobs are then spread over a bounded set of threads, so a restore whose groups sit on two devices reads
+    // both at once, and a conversation spread over twenty packs does not need twenty threads
+    struct job {
+        std::string         path;
+        int                 dir;
+        std::vector<size_t> at; // indices into want, in the order the groups were appended
+    };
+
+    std::vector<job>             jobs;
+    std::map<std::string, size_t> job_of;
+
+    for (size_t w = 0; w < want.size(); ++w) {
+        const auto it = job_of.find(want[w].path);
+
+        if (it == job_of.end()) {
+            job_of.emplace(want[w].path, jobs.size());
+            jobs.push_back(job{want[w].path, want[w].dir, {w}});
+        } else {
+            jobs[it->second].at.push_back(w);
+        }
+    }
+
+    // a device serves a handful of streams at once, not a hundred; and a restore that needs eight threads has
+    // eight devices to keep busy, which no replica has
+    const size_t n_thr   = std::min<size_t>(jobs.size(), 8);
+    std::vector<std::string> errs(n_thr);
+    std::vector<std::thread> threads;
+
+    for (size_t t = 0; t < n_thr; ++t) {
+        threads.emplace_back([&, t] {
+            for (size_t j = t; j < jobs.size(); j += n_thr) {
+                const job & jb = jobs[j];
+
+                FILE * f = std::fopen(jb.path.c_str(), "rb");
+
+                if (f == nullptr) {
+                    errs[t] = "cannot open " + jb.path;
+                    return;
+                }
+
+                for (size_t w : jb.at) {
+                    const located & l = want[w];
+
+                    std::vector<uint8_t> buf(l.size);
+
+                    if (std::fseek(f, (long) l.offset, SEEK_SET) != 0 ||
+                        std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
+                        errs[t] = "cannot read " + std::to_string(l.size) + " bytes at " + std::to_string(l.offset)
+                                + " of " + l.path;
+                        break;
+                    }
+
+                    uint64_t hi = 0;
+                    uint64_t lo = 0;
+
+                    hash128(buf.data(), buf.size(), hi, lo);
+
+                    if (hi != l.id.hash_hi || lo != l.id.hash_lo) {
+                        errs[t] = "group " + l.id.key.to_string()
+                                + " does not hash to what the journal says - it is not this conversation's rows";
+                        break;
+                    }
+
+                    // the group is copied out and every layer above works from the copy, so the pack's own pages
+                    // are dead weight the moment they have been read - and here they are read for several packs
+                    // at once, so leaving them behind costs the model's pages on every device at the same time
+                    l2_drop_page_cache_stream(f, l.offset, buf.size());
+
+                    out[l.i] = std::move(buf);
+                }
+
+                std::fclose(f);
+            }
+        });
+    }
+
+    for (auto & t : threads) {
+        t.join();
+    }
+
+    for (const auto & e : errs) {
+        if (!e.empty()) {
+            err = e;
+
+            for (auto & b : out) {
+                b.clear();
+            }
+
+            return 0;
+        }
+    }
+
+    // how many of the pool's devices this read spanned: the number the caller puts in its log line, and the
+    // whole reason for the pool. Two packs in one directory is one device, not two
+    std::vector<int> dirs;
+
+    for (const auto & jb : jobs) {
+        if (std::find(dirs.begin(), dirs.end(), jb.dir) == dirs.end()) {
+            dirs.push_back(jb.dir);
+        }
+    }
+
+    return dirs.size();
 }
 
 bool cache_pack_store::ref(const cache_group_id & id) {

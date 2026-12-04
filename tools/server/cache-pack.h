@@ -131,6 +131,13 @@ public:
     // fails and the seat prefills) instead of restoring rows that are not the conversation's
     bool read(const cache_group_id & id, std::vector<uint8_t> & out, bool verify, std::string & err);
 
+    // read many groups at once and verify each: the groups are looked up under the lock, then read by one thread
+    // per pack file, so a conversation whose rows sit on two devices reads both at once. The buffers come back
+    // in the order the ids were given - an id naming no rows comes back empty, and the caller installs in window
+    // order - and the return says how many of the store's directories the read spanned. It is 0 when there was
+    // nothing to read; a failure is in `err`, and no buffer is left half-filled
+    size_t read_many(const std::vector<cache_group_id> & ids, std::vector<std::vector<uint8_t>> & out, std::string & err);
+
     // a record took / dropped this group. nothing is reclaimable while a record holds it; the store never refs
     // or unrefs anything on its own
     bool ref(const cache_group_id & id);
