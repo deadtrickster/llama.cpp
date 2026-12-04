@@ -564,7 +564,6 @@ def test_a_staged_install_is_enqueued_and_its_fence_releases_the_staging():
         sp.stop()
 
 
-@pytest.mark.xfail(strict=True, reason="the chunked install writes the cells and the launch still prefills: prompt_n is the whole prompt, cache_n 0")
 def test_a_chunked_install_moves_a_staged_restore_a_unit_per_tick():
     """--cache-install-chunks plans a staged restore once (no read, no copy) and moves it a unit per loop tick, and
     the sequence the plan writes is the one the launch lands on, so the conversation decodes through it.

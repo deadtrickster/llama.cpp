@@ -5141,6 +5141,7 @@ private:
 
             prompt_cache->update();
 
+
             SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
             // [mover] the record is being read off the loop: hand the seat back, take it out of the batch path,
@@ -5256,8 +5257,10 @@ private:
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         // [chunk] the sequence an install wrote is the one this launch must use, before any new one is created
-        seat_restore_seq(slot);
-        slot.restore_seq = -1;
+        slot.restore_seq = -1;   // the load already put the seat on that sequence; re-seating here would drop the prompt
+        SRV_DBG(" - L2: launch: seat %d on seq %d, prompt %d tokens, its prompt end %d\n",
+                slot.id, (int) slot.seq_id, (int) slot.prompt.tokens.size(),
+                slot.seq_id >= 0 ? (int) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id) : -1);
 
         // a seat launched outside get_available_slot() (child tasks) may hold no sequence yet
         if (!slot.bound() && seq_new_for(slot, "launch") == nullptr) {
@@ -6496,6 +6499,13 @@ private:
                     }
 
                     // the task is not deferred past this point
+
+                    // [chunk] re-seat onto the sequence a plan already wrote BEFORE the load fills this seat's prompt:
+                    // seat_release() drops the prompt (measured: the prompt read 1969 tokens at launch and 0 by the
+                    // reuse decision, so the request prefilled everything)
+                    if (slot->restore_seq >= 0) {
+                        seat_restore_seq(*slot);
+                    }
 
                     uint64_t fetch_key = 0;
                     bool     seat_held  = false;
