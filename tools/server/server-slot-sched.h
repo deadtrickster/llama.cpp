@@ -322,6 +322,7 @@ struct server_prompt_cache {
     std::atomic<size_t>                         stage_bytes_peak{0};
     int64_t                                     t_last_prune_ms = 0;
     void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
+    void stage_release_locked(const std::shared_ptr<l2_fetch_job> & job); // the same, mover_mtx already held
     void prune_fetches();                                            // drop reads nobody can install (server thread)
     // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept
     // until its record leaves the index, which a cancelled task never does
