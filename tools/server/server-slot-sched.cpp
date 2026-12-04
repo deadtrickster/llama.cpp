@@ -2503,11 +2503,10 @@ void server_prompt_cache::open_peers() {
     }
 }
 
-void server_prompt_cache::start_mover(ggml_backend_buffer_type_t buft) {
+void server_prompt_cache::start_mover() {
     if (mover_thread.joinable()) {
         return;
     }
-    stage_buft   = buft;
     mover_stop   = false;
     queue_bytes  = 0;
     mover_thread = std::thread([this] { mover_worker(); });

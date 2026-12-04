@@ -310,7 +310,6 @@ struct server_prompt_cache {
     size_t                                      mover_done   = 0; // completed jobs the loop has not polled
     size_t                                      queue_bytes  = 0; // what the queued, unstarted jobs reserved
     bool                                        mover_stop   = false;
-    ggml_backend_buffer_type_t                  stage_buft   = nullptr; // pinned host memory, when there is one
     // [mover] what the staging is holding: every live job's bytes, the cap it may reach, and how long a
     // finished read nobody installed is kept before it is dropped. The staging is host RAM a restore holds
     // while it waits, so it is counted - against a share of the RAM tier, and bounded
@@ -327,9 +326,9 @@ struct server_prompt_cache {
     void mover_worker();
     // the identity of a record, for matching a finished read against the entry that asked for it
     static uint64_t fetch_key(const server_prompt_cache_state & state);
-    // start and stop the mover thread. Started once the cache is set up, with the pinned host buffer type the
-    // device offers (null on a CPU-only build, which gives plain host memory)
-    void start_mover(ggml_backend_buffer_type_t buft);
+    // start and stop the mover thread. Started once the cache is set up. The staging is plain host memory: the
+    // device's pinned host buffer type is resolved by the server but not used until the install-from-pinned step
+    void start_mover();
     void stop_mover();
     // the fetch for this entry: the one in flight, the one that finished, or null. Asked by load() before a
     // restore, so an entry is read at most once per generation
