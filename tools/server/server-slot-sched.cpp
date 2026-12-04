@@ -4380,7 +4380,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // WAIT, and the caller hands the seat back and defers the task - the loop never waits on the disk. A
         // grouped record still reads here for now (its rows come from the pack store inside install_groups)
         std::shared_ptr<l2_fetch_job> staged;
-        if (it_best->spilled() && it_best->groups.empty()) {
+        // only an entry whose bytes are NOT in RAM: `spilled()` is "has a file", which is also true of a mirrored
+        // entry - one that is in the tier and on disk. A RAM hit must stay the in-loop path it always was; sending
+        // it through the mover would turn it into a disk read, a seat hand-back and a defer
+        if (it_best->spilled() && !it_best->resident && it_best->groups.empty()) {
             staged = find_fetch(*it_best);
             if (!staged) {
                 submit_fetch(*it_best);
