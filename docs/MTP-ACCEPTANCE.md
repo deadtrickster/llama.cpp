@@ -151,10 +151,57 @@ re-installs any of it: the poisoned state is carried forward, and the 57 later t
   **journal** entry a group is checked against, or by deleting a group the journal names.
 - No MTP fix is proposed for 1487/976/963, because none of the three candidate mechanisms (checkpoint/rows
   position disagreement, the missing spec blob, a draft KV with holes after eviction) was reproduced here.
-  The next step is a reproduction at MTP scale: the 180B model on card 1, one ~30k conversation, a restart
-  between two processes so the record must come from the disk tier, `/metrics`
-  `spec_decode_num_draft_tokens_total` / `spec_decode_num_accepted_tokens_total` sampled per step - and
-  then the same with `--cache-ram 0` and with the checkpoint grid forced to land inside the record.
+
+## Measured on card 1, at MTP scale
+
+Darwin-180B-NVFP4 plus the MTP head, production environment (`SPEC_NMAX=2`, `GGML_CUDA_SCHEDULE=blocking`,
+`POOL=589824`, `SLOT_CTX=262144`, `CACHE_RAM=16384`), one arm per server cycle, acceptance taken from the
+per-request `timings` (`draft_n` / `draft_n_accepted`):
+
+| arm | shape | tokens | decode | acceptance |
+| --- | --- | --- | --- | --- |
+| diag1/diag2/diag3 first | 35,128-token seat, then 512 decoded | 512 | 169.9-176.4 t/s | 0.756 (307/406) |
+| diag3 second | **new process**, restore of a 35,639-token whole-state spill (4 checkpoint states, newest at 35,124), then 512 decoded | 512 | 197.0 t/s | **0.893 (327/366)** |
+| big1 | the 963 shape: fresh 232,472-token prefill, no record taken, then 1024 decoded | 1024 | 140.5 t/s | **0.798 (629/788)** |
+
+Two conclusions from the table.
+
+**The L2 restore of a large conversation is healthy at this scale.** A new process restored the entry, took
+the 4 carried checkpoint states, and decoded at 197.0 t/s with acceptance 0.893 - its best acceptance of any
+arm. The 1487 candidates are therefore not sufficient on their own: a record that installs successfully, with
+its draft rows read back, leaves a seat that speculates normally. A reproduction has to make the install
+*fail*, or leave the draft's rows on disk behind an entry the seat then serves from.
+
+Getting this measurement needed `ignore_eos` on the restore turn. Without it the first sampled token was
+EOG (the previous turn's 512-token answer had finished its thought), the turn ended after one token, and the
+arm looks broken when the restore had done nothing wrong.
+
+**The 963 shape does not collapse by itself.** A fresh 232,472-token prefill with no record taken and 1024
+tokens decoded runs at 140.5 t/s with acceptance 0.798 - the same band as the 230k endpoint pair measured
+earlier (139.8 / 136.4 t/s, acceptance 0.788). Production's 963 decoded at 50.7 t/s with 0/370 accepted, so
+the difference is not the depth, not the missing record, and not a plain restart restore.
+
+### What a restored entry can reuse, and why that number is not a defect
+
+The reuse decision after a restore was measured directly. A 35,639-token entry restored from a whole-state
+spill reports `pos_min = 35638` - the live state's lowest position is the entry's own tip - so
+`server_prompt::get_reuse` cannot take its early return, and the entry is reusable only as far as the
+checkpoint search allows:
+
+```
+[diag] reuse: prefix 35119 pos_min 35638 n_swa 0 has_new 1 -> n_past 24576 pos_next 24576 ckpt 24576 of 4
+[diag]   ckpt n_tokens 35124 pos 35123..35123
+[diag]   ckpt n_tokens 24576 pos 24575..24575
+```
+
+This is correct behaviour: a checkpoint at 35,124 sits past the divergence at 35,119, so the search falls
+back to the 24,576 one and 11,073 tokens are re-prefilled. A prompt that extends the entry exactly
+(`prefix == entry`) still reuses all of it. What it costs is a re-prefill on every restore of a conversation
+that has since diverged - worth knowing, not worth a fix here.
+
+The divergence at 35,119 was this harness's own: the phase-2 prompt was the phase-1 prompt minus its 9-token
+instruction, so the tokens forked right where the instruction had been. The same measurement is what
+separates a real reuse fault from a prompt that is not the conversation it claims to be.
 
 ## What a GPU reproduction needs
 
@@ -167,13 +214,21 @@ Phase 2 tried three times on card 1 with the production build (`build-rel`, `3b6
 
 The fork keeps a conversation resident in the pool as long as cells allow, so a *new process* is what
 really forces the L2 path - which is why production collapses follow `unspill` lines from a restart or a
-genuine offload. A reproduction therefore needs one of:
+genuine offload. That is now confirmed at scale: the `diag3 second` arm above is exactly this, and it is
+healthy. A reproduction therefore needs one of:
 
 1. a record install that **fails** (corrupt a pack in the store while the server runs, then ask for the
    conversation: `group /0+256 does not hash to what the journal says`), or
 2. a conversation that was `offload`ed by `pool_make_room` rather than re-seated, or
 3. the slot-file path (`POST /slots/{id}?action=save` then restart with `--slot-save-path`), which the
    production unit uses at stop/start.
+
+Some context for what a failing install looks like from the store's side: a restart arm in which every
+write-through record was superseded leaves the store with `224 record(s) point at ranges that are holes, not
+counted as groups`, every row group punched, and one whole-state spill as the only usable entry
+(`index_disk: indexed 1 cache entries from disk`). That is the state production was in at
+`505.649 / 500.000 GiB`, and it still restores correctly - so the trigger is narrower than "the store is
+under pressure": it is a record that the install is asked for and cannot complete.
 
 With any of those, the measurement is `/metrics` `spec_decode_num_draft_tokens_total` and
 `spec_decode_num_accepted_tokens_total` sampled per step, which is the same pair the per-task
