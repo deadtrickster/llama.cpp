@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -92,6 +93,8 @@ cache_pack_store::cache_pack_store(std::string dir, std::string model_key, int32
     appended_.push_back(0);
     current_.push_back(-1);
     dead_.push_back(0);
+    dead_until_.push_back(0);
+    refusals_.push_back(0);
 }
 
 cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string model_key, int32_t n_window,
@@ -115,6 +118,8 @@ cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string mo
     appended_.assign(dirs_.size(), 0);
     current_.assign(dirs_.size(), -1);
     dead_.assign(dirs_.size(), 0);
+    dead_until_.assign(dirs_.size(), 0);
+    refusals_.assign(dirs_.size(), 0);
     model_key_ = std::move(model_key);
     prefix_    = std::move(prefix);
     read_only_ = read_only;
@@ -187,6 +192,9 @@ bool cache_pack_store::open(std::string & err) {
     packs_.clear();
     std::fill(current_.begin(), current_.end(), -1);
     std::fill(appended_.begin(), appended_.end(), 0);
+    std::fill(dead_.begin(), dead_.end(), 0);
+    std::fill(dead_until_.begin(), dead_until_.end(), 0);
+    std::fill(refusals_.begin(), refusals_.end(), 0);
     seeded_         = false;   // a fresh index has heard from no record yet
     n_torn_records_ = 0;
 
@@ -341,19 +349,35 @@ bool cache_pack_store::replay(pack & p) {
     return true;
 }
 
-size_t cache_pack_store::least_busy_dir() const {
-    size_t best = dirs_.size();
+size_t cache_pack_store::least_busy_dir() {
+    const int64_t now     = now_us();
+    size_t       best    = dirs_.size();
+    size_t       waiting = dirs_.size(); // a device whose wait has not run out yet, if it comes to that
 
     for (size_t d = 0; d < dirs_.size(); ++d) {
-        // a device that refused the bytes is out of the pool for the rest of the run: what it already holds is
-        // still there to read, and nothing new goes to it
+        // a device that refused the bytes is out of the pool for a while: what it already holds is still there to
+        // read, and nothing new goes to it until its wait runs out
         if (dead_[d]) {
-            continue;
+            if (now < dead_until_[d]) {
+                if (waiting == dirs_.size()) {
+                    waiting = d;
+                }
+                continue;
+            }
+
+            // the wait ran out: back in placement, and the next write there says whether it was enough
+            dead_[d] = 0;
         }
 
         if (best == dirs_.size() || appended_[d] < appended_[best]) {
             best = d;
         }
+    }
+
+    // every device is waiting: rather than fail, the one that refused first is tried. A pool of one device is
+    // never out of placement for good, and the space a reclaim gave back is used the moment it exists
+    if (best == dirs_.size()) {
+        best = waiting;
     }
 
     return best;
@@ -364,17 +388,30 @@ void cache_pack_store::dir_refused(int d, const std::string & why) {
         return;
     }
 
-    dead_[d]    = 1;
-    current_[d] = -1;
+    // out of placement for a while, not for the run: a device that was full is tried again once the budget has
+    // had a chance to reclaim, and one that went away and came back is used again. The second refusal waits
+    // longer than the first, so a dead device is not paid for on every group, and no longer than that, so a
+    // device that comes back is noticed within seconds. One that takes bytes starts over
+    const int64_t backoff = refusals_[d] <= 1 ? 1000000ll : 2000000ll; // 1 s, then 2 s
 
-    LOG_WRN("cache pack: device %d of %zu (%s) refused the bytes: %s - the pool goes on without it\n",
-            d + 1, dirs_.size(), dirs_[d].c_str(), why.c_str());
+    dead_[d]       = 1;
+    current_[d]    = -1;
+    refusals_[d]++;
+    dead_until_[d] = now_us() + backoff;
+
+    LOG_WRN("cache pack: device %d of %zu (%s) refused the bytes: %s - out of placement for %.0f s, the pool goes on "
+            "without it until then\n",
+            d + 1, dirs_.size(), dirs_[d].c_str(), why.c_str(), backoff / 1e6);
 }
 
 bool cache_pack_store::dir_takes_writes(size_t d) const {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    return d >= dead_.size() || !dead_[d];
+    return d >= dead_.size() || !dead_[d] || now_us() >= dead_until_[d];
+}
+
+int64_t cache_pack_store::now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 uint64_t cache_pack_store::next_seq_in(size_t d) const {
@@ -593,6 +630,7 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
 
         p.cursor = padded;
         appended_[p.dir] += padded;
+        refusals_[p.dir]  = 0; // it took bytes: the next refusal starts its wait from the beginning
 
         std::error_code ec;
 
@@ -788,6 +826,10 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
                 if (n_done[d] > 0 && !took[d]) {
                     took[d] = 1;
                     n_devices++;
+                }
+
+                if (n_done[d] == by_device[d].size()) {
+                    refusals_[d] = 0; // it took its whole share: the next refusal starts its wait from the beginning
                 }
 
                 for (size_t k = 0; k < n_done[d]; ++k) {
