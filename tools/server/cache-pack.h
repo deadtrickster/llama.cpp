@@ -164,6 +164,10 @@ public:
     bool ref(const cache_group_id & id);
     bool unref(const cache_group_id & id);
 
+    // the ids of a job that failed after its rows reached the packs: no record will name them, so they are dead -
+    // but they were written by this run, which is what mark_seeded() would have said at the next open
+    void orphan(const std::vector<cache_group_id> & ids);
+
     // hold these ids against a punch for as long as a write is on its way to naming them. The references a record
     // gives are taken when the record LANDS, which is after its bytes were written; between those two moments an id
     // that an older record had already named sits at zero references, and a punch in that window takes back rows the
