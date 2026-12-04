@@ -2518,6 +2518,10 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             };
+            // a staged read nobody is waiting for any more is dropped (cancelled, relaunched elsewhere,
+            // answered). Wired here, with fetch_wake, and not in init(): load_model() runs again on every wake
+            // from sleep and builds a new cache, which would otherwise have no idea what the queue is waiting for
+            prompt_cache->task_waiting     = [this](uint64_t key) { return queue_tasks.deferred_with_fetch(key); };
             prompt_cache->sweep_orphans();
             // [mover] the read side of a restore runs here from now on: its own thread, and the host buffer type
             // the device offers so the install copies from pinned memory
@@ -2597,10 +2601,6 @@ private:
         queue_tasks.deferred_aging_ms = params_base.slot_defer_aging_ms;
         // [mover] a deferred task that is waiting for a record to be read is not a candidate until it is
         queue_tasks.fetch_ready = [this](uint64_t key) { return prompt_cache && prompt_cache->fetch_ready(key); };
-        // a staged read nobody is waiting for any more is dropped (cancelled, relaunched elsewhere, answered)
-        if (prompt_cache) {
-            prompt_cache->task_waiting = [this](uint64_t key) { return queue_tasks.deferred_with_fetch(key); };
-        }
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });

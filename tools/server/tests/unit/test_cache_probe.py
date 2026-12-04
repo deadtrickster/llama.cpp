@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 import time
 
 from utils import *
@@ -466,3 +467,4 @@ def test_a_draft_record_restored_without_a_draft_context_does_not_abort():
             "prompt": "a", "n_predict": 1, "temperature": 0.0}).status_code == 200
     finally:
         sp2.stop()
+

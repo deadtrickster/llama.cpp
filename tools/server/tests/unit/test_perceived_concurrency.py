@@ -704,3 +704,48 @@ def test_the_task_whose_read_finished_gets_the_seat():
     assert waits["small"] < waits["big"], (
         f"the conversation whose read finished first waited {waits['small'] * 1000:.0f} ms against the other's "
         f"{waits['big'] * 1000:.0f} ms: the seat went to a task whose bytes were not here")
+
+
+def test_a_deferred_restore_after_a_wake_is_not_dropped_and_reread():
+    """load_model() runs again on every wake from sleep and builds a NEW prompt cache. The hook that tells the mover
+    whether a deferred task still waits for a read has to be wired there, with the wake: wired only at first init, a
+    woken server has none, and the prune drops a read a task is waiting for - the restore is read again at every
+    seat handover and can starve."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-wake-")
+    sp = _mk(log, n_slots=2, n_ctx=4096, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+             env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "200"})
+    sp.sleep_idle_seconds = 1
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        toks = _tokens(sp, "Coming back. " + _long_prompt(sp, 400))
+        _stream(sp, toks, 8, {}, "warm")                      # the conversation exists
+        for i in range(10):
+            _stream(sp, f"Neighbour {i}. " + _long_prompt(sp, 300), 8, {}, f"n{i}")
+        time.sleep(0.5)
+
+        # let it sleep and wake it with a real request: the cache is rebuilt on the way back
+        deadline = time.time() + 60
+        while time.time() < deadline and not sp.make_request("GET", "/props").body.get("is_sleeping"):
+            time.sleep(0.5)
+        assert sp.make_request("GET", "/props").body["is_sleeping"] is True, "precondition: it never slept"
+        assert sp.make_request("POST", "/completion", data={
+            "prompt": "wake", "n_predict": 1, "temperature": 0.0}).status_code == 200
+
+        # a seat is held, the spilled conversation is deferred behind it, and its read takes ~2 s
+        out = {}
+        g = threading.Thread(target=_stream, args=(sp, "Holder. " + _long_prompt(sp, 300), 3000, out, "g"))
+        g.start()
+        time.sleep(0.2)
+        done = {}
+        _stream(sp, toks, 8, done, "back")
+        g.join(timeout=120)
+        text = _log_text(log)
+    finally:
+        sp.stop()
+
+    assert "off the loop" in text, ("precondition: the restore was not staged:\n" + _evidence(text, "off the loop"))
+    assert "dropped a staged read nobody will install" not in text, (
+        "a read a deferred task was waiting for was dropped:\n"
+        + _evidence(text, "dropped a staged read", "off the loop", "wake"))
