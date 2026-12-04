@@ -219,8 +219,17 @@ cursors, its group list). That is metadata and API calls that need the context; 
    **What the install costs** (CPU box, 1822-token conversation, 1.133 MiB of state, `set_data_ext` into
    the KV, timed on its own): **0.30 ms, 3.40 GiB/s, i.e. ~294 ms per GiB**. That is the part stage 1
    leaves on the loop, and it is why the read going away is not the end of it: a 115k conversation
-   (2.76 GiB) still holds the loop for ~0.8 s while it installs. The install on the GPU box, with pinned
-   staging, is the number that decides how much of stage 2 is worth its hook.
+   (2.76 GiB) still holds the loop for ~0.8 s while it installs.
+   *Stage 2, done* (`6f562184a`, `3b09e7e44`): a staged whole-state record installs through
+   `llama_state_seq_set_data_ext_async()`. The bookkeeping stays on the loop (it is `llama_context`'s);
+   the tensor copies are enqueued on the context's own backends - the streams the decode already uses, so
+   the sequence's first batch is ordered behind them - and the loop moves on. The staging is kept alive by
+   a fence the mover waits off the loop (`llama_state_async_wait`, a device call that touches no context).
+   **Two things the GPU measurement must settle**: the staging is plain host memory, so a CUDA async copy
+   from it may be staged through a pinned bounce *synchronously* - pinning the staging is the next step
+   and is what makes the enqueue actually asynchronous; and `--no-cache-stage-async` is there to A/B it.
+   The unit test (`tests/llama-context`, case `rt_async`) proves the two paths produce identical state on
+   every model; on the host it exercises the synchronous fallback, so it is an equivalence check here.
    **Known, and not fixed:** the read a deferred task starts at defer time is chosen from the prompt cache only
    (`best_for`), and it ignores a *resident sequence* that could serve the same task zero-copy. A task that will be
    re-seated onto its own cells may therefore have started a disk read it never needed. It costs a read (bounded,
