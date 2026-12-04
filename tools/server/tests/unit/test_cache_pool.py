@@ -252,3 +252,56 @@ def test_a_restore_reads_its_groups_from_every_device_that_holds_them(tmp_path):
     assert devices and max(devices) >= 2, \
         f"the restore read its groups from one device only, though the row packs sit on both ({row_packs}): " \
         f"{lines[-4:]}"
+
+
+def test_a_device_that_refuses_the_bytes_does_not_cost_the_record(tmp_path):
+    """Nothing is mirrored, so a device that stops taking writes costs the conversations whose groups it already
+    holds - but it must not cost the one being written now. The store takes the device out of placement, the
+    bytes go to the device that is left, and the record is written there. Before, the first append that reached
+    the read-only device failed the whole snapshot, no record was written anywhere, and the conversation was
+    lost despite a device of the pool having room for all of it."""
+    dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
+    for d in dirs:
+        os.makedirs(d)
+
+    prompt = " ".join(" ".join(_WORDS[i:] + _WORDS[:i]) for i in range(10))
+
+    # the first device cannot take a pack file. It is the one placement picks first, so the very first group of
+    # the conversation is where this goes wrong - not a later chunk, whose record could still describe a prefix
+    os.chmod(dirs[0], 0o500)
+
+    try:
+        server = stories_pool_server(dirs, str(tmp_path / "write.log"))
+        start_pool(server)
+        try:
+            first = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+            time.sleep(1.5)
+            text_w = open(str(tmp_path / "write.log")).read()
+        finally:
+            server.stop()
+
+        server = stories_pool_server(dirs, str(tmp_path / "read.log"))
+        start_pool(server)
+        try:
+            back = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True}).body
+            time.sleep(0.5)
+            text_r = open(str(tmp_path / "read.log")).read()
+        finally:
+            server.stop()
+    finally:
+        os.chmod(dirs[0], 0o700)
+
+    refused = [l for l in text_w.splitlines() if "refused the bytes" in l]
+    held = files_by_dir(dirs)
+    rows = {d: [f for f in fs if f.startswith("pkp-")] for d, fs in held.items()}
+    records = {d: [f for f in fs if f.startswith("l2p-")] for d, fs in held.items()}
+
+    assert refused, f"nothing noticed that a device of the pool could not take the bytes: {log_lines(text_w, 'cache pack:', 'cannot create')[-6:]}"
+    assert rows[dirs[0]] == [], f"a pack went to the device that refused it: {rows[dirs[0]]}"
+    assert records[dirs[0]] == [], f"a record went to the device that refused it: {records[dirs[0]]}"
+    assert records[dirs[1]], f"the record was dropped rather than written to the device that was left: {held}"
+    assert back["timings"]["cache_n"] >= 190, \
+        f"the pool had room for the whole conversation on one device and only {back['timings']['cache_n']} " \
+        f"tokens came back: {log_lines(text_r, 'restored', 'indexed')[-6:]}"
+    assert back["content"] == first["content"], \
+        f"the conversation written past a refused device answers something else: {back['content']!r} != {first['content']!r}"
