@@ -270,3 +270,39 @@ def test_a_probe_on_a_multimodal_server_answers_a_chat_body_and_refuses_media():
         assert sp.make_request("POST", "/v1/cache/probe", data={"tokens": [1, 2, 3]}).status_code == 200
     finally:
         sp.stop()
+
+
+def test_a_probe_does_not_wake_a_sleeping_server():
+    """`create_response()` waits for the server to wake, and a sleeping server has no vocabulary at all - the
+    model is unloaded. So a probe that answers after waking it (a) reloads a 180B model to answer a question
+    and (b) cannot even tokenize. It answers `asleep` instead, and the server is still asleep afterwards."""
+    log = server_log_path()
+    sp = ServerPreset.tinyllama2()
+    sp.n_ctx = 512
+    sp.n_predict = 4
+    sp.cache_ram = 64
+    sp.sleep_idle_seconds = 1          # sleeps as soon as it is idle for a second
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.log_path = log
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        # let it sleep, and be sure
+        deadline = time.time() + 60
+        while time.time() < deadline and not sp.make_request("GET", "/props").body.get("is_sleeping"):
+            time.sleep(0.5)
+        assert sp.make_request("GET", "/props").body["is_sleeping"] is True, "precondition: the server never slept"
+
+        r = sp.make_request("POST", "/v1/cache/probe", data={"tokens": [1, 2, 3]})
+        assert r.status_code == 200, (r.status_code, r.body)
+        assert r.body["asleep"] is True, r.body
+        assert r.body["best"]["tier"] == "disk" and r.body["best"]["tokens"] == 0, r.body
+        # and it did not wake: the model is still unloaded
+        assert sp.make_request("GET", "/props").body["is_sleeping"] is True, (
+            "the probe woke the server:\n" + _evidence(log, "wake", "sleep", "loading"))
+
+        # a real request still wakes it, and works
+        assert sp.make_request("POST", "/completion", data={
+            "prompt": "a", "n_predict": 1, "temperature": 0.0}).status_code == 200
+    finally:
+        sp.stop()
