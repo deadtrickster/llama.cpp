@@ -225,6 +225,10 @@ struct server_prompt_cache {
     std::vector<std::string> disk_dirs;
     size_t                    record_cursor_ = 0;
 
+    // the last reclaim_packs() found a pass being written and left its punch for the next pass. The budget reads
+    // it where it used to read "nothing came back" and evicted another conversation for it
+    bool reclaim_deferred_ = false;
+
     std::vector<std::string> own_dirs() const;
     std::string record_dir();
 

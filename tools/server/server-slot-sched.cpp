@@ -1117,11 +1117,14 @@ size_t server_prompt_cache::bytes_reclaimable() const {
 // there is no store, the store has not been seeded (every group looks free at startup, and punching on that
 // would delete a working server's conversations), or nothing was reclaimable
 size_t server_prompt_cache::reclaim_packs() {
-    size_t bytes = 0;
+    size_t bytes    = 0;
+    bool   deferred = false;
 
     if (packs && packs->seeded() && packs->bytes_reclaimable() > 0) {
         std::string err;
         const size_t got = packs->reclaim(err);
+
+        deferred |= packs->reclaim_deferred();
 
         if (!err.empty()) {
             SRV_WRN(" - L2: reclaiming row groups: %s\n", err.c_str());
@@ -1137,6 +1140,8 @@ size_t server_prompt_cache::reclaim_packs() {
         std::string err;
         const size_t got = packs_ckpt->reclaim(err);
 
+        deferred |= packs_ckpt->reclaim_deferred();
+
         if (!err.empty()) {
             SRV_WRN(" - L2: reclaiming checkpoint states: %s\n", err.c_str());
         }
@@ -1146,6 +1151,14 @@ size_t server_prompt_cache::reclaim_packs() {
         }
         bytes += got;
     }
+
+    // a pass was being written to the devices: the punch did not wait for it, and what it would have given back is
+    // still there. The budget must know that, or it reads "nothing came back" and drops a conversation for it
+    if (deferred) {
+        SRV_INF("%s", " - L2: a pass is being written to the devices; the punch waits for the next pass\n");
+    }
+
+    reclaim_deferred_ = deferred;
 
     return bytes;
 }
@@ -3211,6 +3224,12 @@ void server_prompt_cache::trim_disk() {
         // the entry's groups are free now: giving them back is what the budget asked for, and the record that
         // named them may be the only thing that was holding the disk over the limit
         reclaim_packs();
+
+        if (reclaim_deferred_) {
+            // a pass is being written, so the punch of those groups is the next pass's. Evicting another entry
+            // now would drop a conversation whose neighbour's bytes have not even been asked for yet
+            break;
+        }
     }
 }
 
