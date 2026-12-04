@@ -1807,21 +1807,50 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         groups.resize(n_groups_all);
     }
 
+    // the rows this pass is about to name, held from here on. Everything below asks the store what it holds -
+    // n_missing here, and the exists answer stage_window takes - and a punch on the writer's thread between the
+    // question and the submit would take what the answer was about. The hold is let go on every return that does
+    // not hand the ids to a job, and the job's own pin overlaps it for the instants around the submit, so an id this
+    // pass names is never at zero references between here and the record landing
+    std::vector<cache_group_id> held;
+
+    struct hold_until_returned {
+        cache_pack_store *            store;
+        const std::vector<cache_group_id> * ids;
+
+        ~hold_until_returned() {
+            if (store != nullptr && !ids->empty()) {
+                store->unpin(*ids);
+            }
+        }
+    } hold_guard{packs.get(), &held};
+
+    if (packs) {
+        packs->pin(groups);
+        held = groups;
+
+        if (!draft_in.empty()) {
+            packs->pin(draft_in);
+            held.insert(held.end(), draft_in.begin(), draft_in.end());
+        }
+    }
+
     // the list is only worth its ids while the store holds the rows behind them. The disk tier drops a conversation
     // that aged out (reap_seconds) or that its budget cannot hold, and the punch right after the drop takes the rows
     // - while the seat that is still writing this conversation keeps its cursor, as it must: a load that installed
     // nothing leaves the written point alone. Nothing else notices, so without this check every later record of that
     // conversation names windows which are gone: not a wrong answer, but a conversation the cache can never read
     // back, because the cursor insists those windows are already on disk and re-extracts nothing. Starting the list
-    // over costs one walk of the seat's own KV, which is the last copy of these rows there is
+    // over costs one walk of the seat's own KV, which is the last copy of these rows there is.
     bool list_restarted = false;
 
-    if (packs && !groups.empty()) {
+    if (packs) {
         const size_t gone = packs->n_missing(groups);
 
         if (gone > 0) {
             SRV_WRN(" - L2: the disk tier no longer holds %zu of the %zu group(s) sequence %d names - the record "
-                    "starts over and re-extracts them from the seat\n", gone, groups.size(), seq_id);
+                    "starts over and re-extracts them from the seat\n",
+                    gone, groups.size(), seq_id);
 
             groups.clear();
             list_restarted = true;
@@ -2022,8 +2051,13 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
         list.push_back(id);
 
-        if (!packs->exists(id)) {
+        // the answer and the claim are one step: the group is held from the moment the store says it has it, so a
+        // punch on the writer's thread cannot take it between the question and the submit. A held group is not
+        // written again - the store has it - and the hold is let go when this pass is done with it
+        if (!packs->exists_and_pin(id)) {
             job->new_groups.emplace_back(id, std::move(buf));
+        } else {
+            held.push_back(id);
         }
 
         return sz;
