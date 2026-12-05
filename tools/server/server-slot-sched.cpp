@@ -1266,12 +1266,12 @@ size_t server_prompt_cache::reclaim_packs() {
 // long as the two loops take. Nothing in the store tells that instant apart from a group nobody wants: a punch that
 // runs in it (the writer thread runs one between jobs, and does not wait for this thread) hands back rows the record
 // being installed names, and the conversation is unbootable from the disk from then on
-void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
+size_t server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
         std::vector<cache_group_id> draft_groups) {
+    size_t missing = 0;
+
     if (packs) {
         // claim, then release: a list that names an id twice is one group's place in both, and ref() is counted
-        size_t missing = 0;
-
         for (const auto & g : groups) {
             missing += packs->ref(g) ? 0 : 1;
         }
@@ -1297,6 +1297,8 @@ void server_prompt_cache::set_entry_groups(server_prompt_cache_state & state, st
 
     state.groups       = std::move(groups);
     state.draft_groups = std::move(draft_groups);
+
+    return missing;
 }
 
 // the same hand-over for the checkpoint states a record names, in the checkpoint store
@@ -3002,7 +3004,11 @@ void server_prompt_cache::poll_writes() {
         if (!job->groups.empty() || !job->draft_groups.empty()) {
             // the entry now names these groups, and the store counts them as held: a group is alive for as long
             // as a record names it, and this is where a record starts naming one
-            set_entry_groups(state, job->groups, job->draft_groups);
+            const size_t missing = set_entry_groups(state, job->groups, job->draft_groups);
+
+            // a row the store does not hold is a row this record cannot install. It stays on the disk - the rows
+            // it does name are real - but it is no longer a match, and it releases nothing
+            state.broken = missing > 0;
 
             SRV_INF(" - L2:   + %zu of %zu row groups new, %.3f MiB written (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
@@ -3031,9 +3037,6 @@ void server_prompt_cache::poll_writes() {
             }
         }
         state.write_release = false;
-
-        // the longer snapshot of this conversation has landed: the older file it supersedes goes now, never before
-        release_superseded(state);
     }
 
     for (const auto & path : orphans) {
@@ -3082,6 +3085,42 @@ void server_prompt_cache::poll_writes() {
     // an entry an erase() met a caller inside of is dropped here, at the end of the pass that wanted it gone: the
     // holder is out of it by the time the next pass runs, and every other drop in this pass took effect already
     sweep_dropped();
+
+    // the longer snapshot of a conversation supersedes the shorter ones, and this is where they go - after the
+    // whole batch, because the record can have landed over a chunk that failed in this same pass: releasing first
+    // would leave the conversation with the copies that do not read and throw away the ones that do
+    for (const auto & job : done) {
+        if (job->groups_only || job->status != 1) {
+            continue;
+        }
+
+        auto it = states.begin();
+        for (; it != states.end(); ++it) {
+            if (it->uid == job->uid) {
+                break;
+            }
+        }
+        if (it == states.end() || !it->spilled()) {
+            continue;
+        }
+
+        // asked again now that this batch's failures have orphaned their groups: the landing above refs a group
+        // a failed chunk wrote and this pass marked dead a moment later
+        if (packs != nullptr && !it->broken && !it->groups.empty()) {
+            std::vector<cache_group_id> pinned;
+            size_t missing = packs->pin_missing(it->groups, pinned) + packs->pin_missing(it->draft_groups, pinned);
+            packs->unpin(pinned);
+            if (missing > 0) {
+                SRV_WRN(" - L2: %s names %zu row group(s) the store no longer holds - it supersedes nothing\n",
+                        it->spill_path.c_str(), missing);
+                it->broken = true;
+            }
+        }
+
+        if (!it->broken) {
+            release_superseded(*it);
+        }
+    }
 }
 
 bool server_prompt_cache::wait_write(server_prompt_cache_state & state) {
@@ -3931,7 +3970,7 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        if (state.resident && !state.writing) {
+        if (state.resident && !state.writing && !state.broken) {
             res = std::max(res, state.prompt.tokens.size());
         }
     }
@@ -4440,7 +4479,9 @@ void server_prompt_cache::index_disk() {
                 state.groups       = c.idx->groups;
                 state.draft_groups = c.idx->draft_groups;
             } else {
-                set_entry_groups(state, c.idx->groups, c.idx->draft_groups);
+                // a record whose groups the store does not hold cannot install: it is indexed so a budget or a
+                // punch can still reason about it, and marked so no request takes it as a match
+                state.broken = set_entry_groups(state, c.idx->groups, c.idx->draft_groups) > 0;
             }
         }
 
@@ -4733,6 +4774,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (it->dropped || lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
+            continue;
+        }
+
+        // a record that names rows the store does not hold cannot install: it is not a match, and taking it would
+        // evict a resident for a restore that fails
+        if (it->broken) {
             continue;
         }
 
