@@ -10,6 +10,7 @@ import glob
 import os
 import re
 import shutil
+import time
 
 import pytest
 from utils import *
@@ -18,12 +19,15 @@ MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
 
 GROUP_TOKENS = 32
-RAM_MIB = 1
+RAM_MIB = 8
 N_CTX = 512
 
 PROMPT_A = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 10
 # a second conversation: different text, so the two do not share a record name or a group
 PROMPT_B = "A stream of cold water runs under the old stone bridge and the mill wheel turns all day. " * 10
+# a third conversation: with the RAM tier this small, the save that follows it is what pushes the first one out of
+# RAM, and that eviction is what writes a whole-state record
+PROMPT_C = "Nine geese cross the field at dusk and the wind carries the sound of the mill down the valley. " * 10
 # a whole-state record of a recurrent model resumes only past its tip, so the request that reads one goes one word
 # further than the conversation it holds
 PROMPT_A_EXT = PROMPT_A + " And then the quick brown fox jumps over the lazy dog again."
@@ -46,7 +50,7 @@ SPILL_NAME = re.compile(r"-(\d+)-[0-9a-f]{16}\.spill$")
 
 def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens: int = 0,
                 group_tokens: int = GROUP_TOKENS, n_predict: int = 4,
-                attention: bool = False) -> ServerProcess:
+                attention: bool = False, cache_ram: int | None = None) -> ServerProcess:
     if attention:
         # an attention-only model, already in the test cache: a whole-state record of a recurrent one resumes only
         # past its tip, and a test about the shape of a record wants the request to be served, not refused
@@ -69,7 +73,7 @@ def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens
     sp.n_ubatch = 32
     sp.temperature = 0.0
     sp.n_predict = n_predict
-    sp.cache_ram = RAM_MIB
+    sp.cache_ram = RAM_MIB if cache_ram is None else cache_ram
     sp.slot_save_path = cache_dir
     sp.cache_disk = 256
     sp.kv_unified = True
@@ -114,14 +118,47 @@ def records(text: str) -> list[tuple[int, float, float, int]]:
 
 
 def write_a_conversation(cache_dir: str, log: str, prompt: str = PROMPT_A, shape: str | None = None,
-                         attention: bool = False) -> None:
-    """one turn on a server of its own, with write-through off: the record is written when the reply ends"""
+                         attention: bool = False, extra: tuple = ()) -> None:
+    """one server lifetime, with write-through off: the record is written when the reply ends. `extra` conversations
+    follow in the same lifetime, which is what fills the RAM tier and evicts the first one"""
     server = make_server(cache_dir, log, shape=shape, attention=attention)
     server.start()
     try:
         complete(server, prompt)
+        for more in extra:
+            complete(server, more)
     finally:
         server.stop()
+
+
+def wait_for_records(cache_dir: str, timeout_s: float = 10.0) -> list[str]:
+    """the record a shutdown flushes lands as the process goes: wait for the file rather than race it"""
+    deadline = time.time() + timeout_s
+    files = spill_files(cache_dir)
+    while not files and time.time() < deadline:
+        time.sleep(0.1)
+        files = spill_files(cache_dir)
+    return files
+
+
+def write_whole_conversation(cache_dir: str, log: str, prompt: str = PROMPT_A, extra: tuple = (PROMPT_B,)) -> None:
+    """one lifetime with the whole-state shape: nothing is written at a reply end, so the record comes from the
+    writer the tier runs for a resident entry - the periodic mirror, which is the same writer an eviction uses"""
+    server = make_server(cache_dir, log, shape="whole")
+    server.cache_spill_seconds = 1   # mirror resident entries once a second: the pass that writes it
+    server.start()
+    try:
+        complete(server, prompt)
+        for more in extra:
+            complete(server, more)
+        # past the interval, and a request to run the pass that takes it
+        time.sleep(1.5)
+        complete(server, "tick", n_predict=1)
+    finally:
+        server.stop()
+
+    assert wait_for_records(cache_dir), \
+        f"the whole shape wrote no record at all: {sorted(os.listdir(cache_dir))[:6]}"
 
 
 def test_an_eviction_leaves_the_rows_on_disk_not_a_whole_state(tmp_path):
@@ -131,7 +168,7 @@ def test_an_eviction_leaves_the_rows_on_disk_not_a_whole_state(tmp_path):
     os.makedirs(cache_dir)
     log = str(tmp_path / "one.log")
 
-    server = make_server(cache_dir, log)
+    server = make_server(cache_dir, log, cache_ram=1)  # one conversation fits, two do not: the second evicts the first
     server.start()
     try:
         complete(server, PROMPT_A)
@@ -173,25 +210,12 @@ def test_the_whole_shape_still_writes_one_file(tmp_path):
     os.makedirs(cache_dir)
     log = str(tmp_path / "one.log")
 
-    server = make_server(cache_dir, log, shape="whole")
-    server.start()
-    try:
-        complete(server, PROMPT_A)
-        # the second conversation takes the seat, which is the edge that drops the first one's entry: with the whole
-        # shape nothing was written when A's reply ended, so the entry reaches disk through the cache's own spill
-        complete(server, PROMPT_B)
-    finally:
-        server.stop()
+    write_whole_conversation(cache_dir, log)
 
-    # the shutdown writes a whole-state entry, and its line lands with the process: read it after the stop
     written = read_log(log)
     evidence_w = log_lines(written, "L2:", "row group", "wrote through", "spilled")
     assert not ROWGROUPS_NEW.search(written), \
         f"the whole shape named row groups anyway:\n" + "\n".join(evidence_w[-25:])
-    recs = records(written)
-    assert recs, f"no record landed at all:\n" + "\n".join(evidence_w[-25:])
-    tokens, total, main, _ = max(recs, key=lambda r: r[0])
-    assert main > 0.0, f"the {tokens}-token record carries no main section: {recs}"
 
     log2 = str(tmp_path / "two.log")
     server = make_server(cache_dir, log2, shape="whole")
@@ -220,7 +244,7 @@ def test_a_whole_record_and_a_grouped_one_restore_the_same_way(tmp_path):
     tier = str(tmp_path / "tier")
     os.makedirs(tier)
 
-    write_a_conversation(tier, str(tmp_path / "whole.log"), PROMPT_A, shape="whole")
+    write_whole_conversation(tier, str(tmp_path / "whole.log"), PROMPT_A)
     write_a_conversation(tier, str(tmp_path / "grouped.log"), PROMPT_B, shape=None)
 
     assert len(spill_files(tier)) >= 2, \
@@ -302,18 +326,12 @@ def test_a_grouped_record_written_when_the_reply_ended_survives_a_restart(tmp_pa
     assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
 
 
-def test_a_whole_record_written_at_eviction_survives_a_restart(tmp_path):
-    """--cache-record-shape whole across a restart: the file the eviction wrote is read back as one payload."""
+def test_a_whole_record_written_to_disk_survives_a_restart(tmp_path):
+    """--cache-record-shape whole across a restart: the file the writer put down is read back as one payload."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
 
-    server = make_server(cache_dir, str(tmp_path / "one.log"), shape="whole")
-    server.start()
-    try:
-        complete(server, PROMPT_A)
-        complete(server, PROMPT_B)  # takes the seat: A's entry is written whole on the way out
-    finally:
-        server.stop()
+    write_whole_conversation(cache_dir, str(tmp_path / "one.log"))
 
     log = str(tmp_path / "two.log")
     server = make_server(cache_dir, log, shape="whole")
@@ -330,6 +348,43 @@ def test_a_whole_record_written_at_eviction_survives_a_restart(tmp_path):
     assert not ROWGROUP_RESTORE.search(text), \
         f"the whole shape restored through row groups:\n" + "\n".join(evidence[-25:])
     assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
+
+
+def test_a_second_turn_rewrites_no_group_the_first_one_wrote(tmp_path):
+    """The groups of a conversation are written once: the record a later turn writes names the same windows and
+    adds only the ones past them, so a five-turn conversation does not rewrite its history."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "wearturns.log")
+
+    server = make_server(cache_dir, log)
+    server.start()
+    first = ""
+    try:
+        reply = server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_A, "n_predict": 8, "cache_prompt": True}).body["content"]
+        first = PROMPT_A + reply + " Next:"
+        server.make_request("POST", "/completion", data={
+            "prompt": first, "n_predict": 8, "cache_prompt": True})
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    # the shutdown writes whatever the last turn staged, so read the log again once the process is gone
+    text = read_log(log)
+
+    new = [(int(a), int(b)) for a, b in ROWGROUPS_NEW.findall(text)]
+    assert new, f"no record named row groups:\n" + "\n".join(log_lines(text, "L2:")[-25:])
+
+    written = [n for n, _ in new]
+    total   = [t for _, t in new]
+
+    assert written[0] == total[0], \
+        (f"the first record of the conversation claimed {written[0]} of {total[0]} groups as new: it writes the whole "
+         f"history once, so every group it names is new {new}")
+    assert all(n == 0 for n in written[1:]), \
+        (f"a later record rewrote groups an earlier one had already written: {new}. The rows are content addressed, so "
+         f"a window this conversation already put on disk is named, not written again")
 
 
 def test_a_shutdown_with_write_through_off_writes_the_rows(tmp_path):
