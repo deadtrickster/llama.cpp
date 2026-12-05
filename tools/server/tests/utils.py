@@ -278,6 +278,7 @@ class ServerProcess:
     cache_degrade_keep_draft: bool | None = None  # [cache-ladder] keep an entry's draft through the shedding rung
     cache_record_tokens: int | None = None
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
+    cache_write_at_reply_end: str | None = None  # on (default) writes when a reply ends, off only at evict/stop
     cache_reap_seconds: int | None = None
     cache_disk_peer: list[str] | None = None  # other replicas' cache dirs, read-only on a local miss
     cache_peer_refresh_ms: int | None = None  # how often a miss re-lists the peers' dirs (0 = once, at startup)
@@ -600,6 +601,8 @@ class ServerProcess:
             server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
         if self.cache_record_shape is not None:
             server_args.extend(["--cache-record-shape", self.cache_record_shape])
+        if self.cache_write_at_reply_end is not None:
+            server_args.extend(["--cache-write-at-reply-end", self.cache_write_at_reply_end])
         if self.cache_disk_peer is not None:
             for peer in self.cache_disk_peer:
                 server_args.extend(["--cache-disk-peer", peer])
