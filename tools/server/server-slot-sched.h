@@ -342,6 +342,9 @@ struct server_prompt_cache {
     // [mover] a finished read has to bring the loop back: a deferred task waits for it, and with every seat
     // idle nothing else would run update_slots() to notice. Set by the server to post a NEXT_RESPONSE
     std::function<void()>                       fetch_wake;
+    // [writer] the same for a finished write: poll_writes runs on an update only, so a write that lands while
+    // every seat is idle is not applied until the next request - its buffers mapped and its entry still "writing"
+    std::function<void()>                       write_wake;
 
     void mover_worker();
     // the identity of a record, for matching a finished read against the entry that asked for it

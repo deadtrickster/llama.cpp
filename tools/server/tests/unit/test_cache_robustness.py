@@ -1,5 +1,6 @@
 import glob
 import os
+import re
 import struct
 import threading
 import time
@@ -375,3 +376,43 @@ def test_a_release_whose_windows_are_on_the_disk_saves_only_the_record(tmp_path)
          f"{log_lines(text, 'wrote through', 'spilled', 'mirrored')[-6:]}")
     assert [p for p in records(cache_dir) if "-128-" in os.path.basename(p)], \
         f"no record names the windows the packs hold: {records(cache_dir)}"
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R3S-11: a write that lands while the server is idle
+# ---------------------------------------------------------------------------------------------------------
+
+APPLIED = re.compile(r"L2: (wrote through|spilled|mirrored).* in [0-9]+ ms .*l2p-")
+
+
+def wait_for_applied(path: str, timeout_s: float = 20.0) -> str:
+    """the log once poll_writes has applied a record: the line it writes then names the file and its time"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        text = read_log(path)
+        if APPLIED.search(text):
+            return text
+        time.sleep(0.05)
+    return read_log(path)
+
+
+def test_a_finished_write_is_applied_while_the_server_is_idle(tmp_path):
+    """update_slots is where poll_writes runs, and the idle wait goes back to waiting without it. A write that
+    finishes with no request in flight stays unapplied until one arrives, its buffers mapped."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    log = str(tmp_path / "idle.log")
+    server = make_server(cache_dir, log, extra_env={"LLAMA_SERVER_L2_WRITE_DELAY_MS": "3000"})
+    server.start()
+    try:
+        complete(server, PROMPT, n_predict=1)
+        # nothing else is sent: the write lands ~3 s from here, with the loop idle
+        text = wait_for_applied(log, 25.0)
+    finally:
+        server.stop()
+
+    applied = [l for l in log_lines(text, "wrote through") if "l2p-" in l and " ms " in l]
+    assert applied, \
+        (f"the write finished while the server was idle and was never applied: "
+         f"{log_lines(text, 'L2:', 'wrote')[-8:]}")
