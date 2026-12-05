@@ -411,6 +411,9 @@ def grouped_server(cache_dir: str, log: str) -> ServerProcess:
     sp.cache_ram = 0
     sp.cache_disk = 2048
     sp.cache_group_tokens = 32
+    # no flag asks for a write here, and the only one these tests expect is the eviction's: the reply-end write is
+    # the other edge and is switched off, which is the timing they were written against
+    sp.cache_write_at_reply_end = "off"
     sp.slot_save_path = cache_dir
     sp.server_metrics = True
     sp.log_path = log
