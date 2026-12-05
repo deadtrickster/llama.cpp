@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <unordered_set>
@@ -1140,10 +1141,15 @@ static std::list<server_prompt_cache_state>::iterator lru_find(
 
 size_t server_prompt_cache::disk_size() const {
     size_t res = 0;
+
+    // one file, one charge: the write-through entry of a conversation and the one a shutdown spill makes for the
+    // same tokens name the same path, and charging it twice evicted a conversation for bytes on the disk once
+    std::set<std::string> counted;
+
     for (const auto & state : states) {
         // a peer's file sits on the peer's disk: it is not this replica's budget, and evicting it would only drop
         // a view of a file we do not own
-        if (state.spilled() && !state.from_peer) {
+        if (state.spilled() && !state.from_peer && counted.insert(state.spill_path).second) {
             res += state.spill_bytes;
         }
     }
@@ -1338,9 +1344,23 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     }
 
     if (it->spilled()) {
-        SRV_INF(" - L2: dropping the file of %d tokens with the entry: %s\n",
-                (int) it->prompt.tokens.size(), it->spill_path.c_str());
-        unlink_own(it->spill_path, "dropped with its entry");
+        // another entry naming this path keeps it alive: the write-through entry of a conversation and the one a
+        // shutdown spill makes for the same tokens share it
+        bool shared = false;
+        for (const auto & other : states) {
+            if (&other != &*it && other.spill_path == it->spill_path) {
+                shared = true;
+                break;
+            }
+        }
+
+        SRV_INF(" - L2: dropping the file of %d tokens with the entry%s: %s\n",
+                (int) it->prompt.tokens.size(), shared ? " (kept: another entry names it)" : "",
+                it->spill_path.c_str());
+
+        if (!shared) {
+            unlink_own(it->spill_path, "dropped with its entry");
+        }
     }
 
     // the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
@@ -2803,12 +2823,24 @@ void server_prompt_cache::l2_worker() {
         }
 
         if (job->status == 0 && !job->groups_only) {
-            std::ofstream f(job->path, std::ios::binary);
+            // beside its name and renamed onto it: a reader opens this path from the index, and a write in place is
+            // a name that exists before it is complete - and a write that fails unlinks the path, which another
+            // entry of the same tokens may be reading
+            const std::string tmp = job->path + ".tmp";
+
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             if (!f) {
                 job->status = -1;
                 job->err = "cannot open for writing";
             } else {
                 f.write(job->header.data(), (std::streamsize) job->header.size());
+
+                // test hook: a record that pauses after its header, so a test can look at the name while the file
+                // behind it is still being filled
+                if (const char * s = std::getenv("LLAMA_SERVER_L2_WRITE_STALL_MS")) {
+                    f.flush();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(s)));
+                }
 
                 if (job->version >= L2_SPILL_VERSION_SECTIONS) {
                     // the payload as sections, then the manifest that says where they are and how long the file
@@ -2852,14 +2884,23 @@ void server_prompt_cache::l2_worker() {
                     job->status = -1;
                     job->err = "write failed";
                     f.close();
-                    unlink_own(job->path, "a write that did not finish");
+                    unlink_own(tmp, "a write that did not finish");
                 } else {
                     f.close();
 
-                    // the bytes are on NVMe now and will not be read again unless this entry is restored, so
-                    // do not let them sit in the page cache
-                    l2_drop_page_cache(job->path, /*flush_first*/ true);
-                    job->status = 1;
+                    std::error_code rn;
+                    std::filesystem::rename(tmp, job->path, rn);
+
+                    if (rn) {
+                        job->status = -1;
+                        job->err    = "the finished record could not be given its name: " + rn.message();
+                        unlink_own(tmp, "a write that could not be renamed");
+                    } else {
+                        // the bytes are on NVMe now and will not be read again unless this entry is restored, so
+                        // do not let them sit in the page cache
+                        l2_drop_page_cache(job->path, /*flush_first*/ true);
+                        job->status = 1;
+                    }
                 }
             }
         }
