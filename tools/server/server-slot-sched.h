@@ -559,8 +559,10 @@ struct server_prompt_cache {
     // stage a snapshot of a live sequence's state at `n_tokens` prompt tokens and queue it to the disk tier.
     // The seat keeps its KV: the entry holds only the tokens that name the file. Returns 0 when the chunk was
     // skipped (no disk tier, permit exhausted, unserializable tokens) and the caller retries at the next boundary
+    // the whole-state form, one file. `from_seat` is the caller that has no RAM tier to hold the state and reads it
+    // straight out of the seat: with write-through off nothing else writes this shape
     size_t write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-                         int ckpt_tokens = -1, int recorded_ckpt = 0, int * chosen_ckpt = nullptr);
+                         int ckpt_tokens = -1, int recorded_ckpt = 0, int * chosen_ckpt = nullptr, bool from_seat = false);
 
     // the group form of the above: the groups past `groups_in` go through the position-window serializer into
     // the pack store and the record names them; an empty hash in `groups_out` is a window that held no rows.
