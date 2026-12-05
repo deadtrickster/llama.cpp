@@ -151,9 +151,11 @@ def write_whole_conversation(cache_dir: str, log: str, prompt: str = PROMPT_A, e
         complete(server, prompt)
         for more in extra:
             complete(server, more)
-        # past the interval, and a request to run the pass that takes it
+        # past the interval, and enough requests for the pass to find the entry not already on its way to disk
         time.sleep(1.5)
-        complete(server, "tick", n_predict=1)
+        for _ in range(6):
+            complete(server, "tick", n_predict=1)
+            time.sleep(0.25)
     finally:
         server.stop()
 
@@ -163,12 +165,14 @@ def write_whole_conversation(cache_dir: str, log: str, prompt: str = PROMPT_A, e
 
 def test_an_eviction_leaves_the_rows_on_disk_not_a_whole_state(tmp_path):
     """With write-through off and the default shape, the snapshot a conversation's end writes is its row groups, so
-    an eviction later has nothing to write and the restore after it comes through the row-group path."""
+    the seat it then loses leaves a record that restores through the row-group path."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "one.log")
 
-    server = make_server(cache_dir, log, cache_ram=1)  # one conversation fits, two do not: the second evicts the first
+    # no RAM tier: the record is the only copy, so the request below cannot be served from memory and the read it
+    # takes is the one this test is about
+    server = make_server(cache_dir, log, cache_ram=0)
     server.start()
     try:
         complete(server, PROMPT_A)

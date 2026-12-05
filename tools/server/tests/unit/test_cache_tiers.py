@@ -27,7 +27,10 @@ PROMPT_IDLE = "A sentence about a lake, a boat, and a very patient fisherman."
 
 
 def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
-                wt_delay: int = 0, chunk_tokens: int | None = None, slots: int = 1) -> ServerProcess:
+                wt_delay: int = 0, chunk_tokens: int | None = None, slots: int = 1,
+                write_at_reply_end: str = "off") -> ServerProcess:
+    """the eviction edges these tests price need the tier to write when a conversation leaves its seat and not at
+    every reply end: --cache-write-at-reply-end off is the timing they were written against"""
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
 
@@ -52,6 +55,7 @@ def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
     sp.cache_wt_delay = wt_delay
     sp.cache_chunk_tokens = chunk_tokens
     sp.cache_group_tokens = GROUP_TOKENS
+    sp.cache_write_at_reply_end = write_at_reply_end
     sp.server_metrics = True
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
