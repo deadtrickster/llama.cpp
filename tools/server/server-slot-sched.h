@@ -470,6 +470,10 @@ struct server_prompt_cache {
     size_t  wt_permit_bytes = 0;
     size_t  wt_staged_bytes = 0;
 
+    // [stage-cap] --cache-wt-stage-mib: the most row bytes one pass walks. A snapshot's rows are copied on the
+    // server thread, so a pass that would walk GBs of them holds the batch for that long; 0 = no cap
+    size_t wt_stage_cap = 0;
+
     // `--cache-wt-tokens -1`: the boundary comes from this model's sizes, not from a constant. A snapshot's rows
     // are written once (the group list is the cursor) but its non-row state is rewritten at every boundary, so
     // the cadence that pays is where a span's rows are WT_AUTO_RATIO times the record's own bytes. Groups only.

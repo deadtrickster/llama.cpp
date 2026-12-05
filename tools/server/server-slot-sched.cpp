@@ -2320,6 +2320,27 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         n_groups = n_groups_all;
     }
 
+    // [stage-cap] --cache-wt-stage-mib: a deep conversation's windows are gigabytes, and every byte of them is a copy
+    // on the server thread with the batch waiting. A capped pass walks fewer windows and leaves the rest as the next
+    // pass's backlog; the record it writes is priced as before, since the checkpoint states dominate it.
+    if (!tail && wt_stage_cap > 0 && n_groups > (int) groups.size()) {
+        const llama_pos p0 = (llama_pos) groups.size() * group_tokens;
+        size_t per_window = llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
+        if (ctx_dft != nullptr && l2_record_version(packs_ckpt != nullptr) >= L2_SPILL_VERSION_DRAFT &&
+                llama_state_seq_span_supported(ctx_dft) && !llama_state_seq_partial_has_rows(ctx_dft)) {
+            per_window += llama_state_seq_get_size_span(ctx_dft, seq_id, p0, p0 + group_tokens);
+        }
+        if (per_window > 0) {
+            const int fit = (int) std::max<size_t>(1, wt_stage_cap / per_window);
+            const int n_new = n_groups - (int) groups.size();
+            if (fit < n_new) {
+                n_groups = (int) groups.size() + fit;
+                SRV_INF(" - L2: write-through walks %d of %d window(s) this pass: --cache-wt-stage-mib caps it at %.3f MiB\n",
+                        fit, n_new, (double) wt_stage_cap / (1024.0 * 1024.0));
+            }
+        }
+    }
+
     // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
     // specific to be a window of their own, so they ride in the record. without them the tip would have to be
     // saved as a whole state, which copies back every row the groups already hold

@@ -259,6 +259,7 @@ class ServerProcess:
     idle_write_seconds: int | None = None
     cache_chunk_tokens: int | None = None
     cache_wt_permit_mib: int | None = None
+    cache_wt_stage_mib: int | None = None
     cache_group_tokens: int | None = None
     cache_record_tokens: int | None = None
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
@@ -559,6 +560,8 @@ class ServerProcess:
             server_args.extend(["--cache-chunk-tokens", self.cache_chunk_tokens])
         if self.cache_wt_permit_mib is not None:
             server_args.extend(["--cache-wt-permit-mib", self.cache_wt_permit_mib])
+        if self.cache_wt_stage_mib is not None:
+            server_args.extend(["--cache-wt-stage-mib", self.cache_wt_stage_mib])
         if self.cache_group_tokens is not None:
             server_args.extend(["--cache-group-tokens", self.cache_group_tokens])
         if self.cache_record_tokens is not None:
