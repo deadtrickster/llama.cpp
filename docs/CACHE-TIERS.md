@@ -41,6 +41,11 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 | `--cache-chunk-tokens N` | tokens | 0 = never chunk; -1 = no threshold | -1 |
 | `--cache-group-tokens N` | tokens | whole-state snapshots instead of row groups | 256 |
 | `--cache-record-tokens N` | tokens | a record with every pass | 0 |
+| `--cache-disk-peer DIR` | - | - (repeatable; each one another replica's directory) | none |
+| `--cache-peer-refresh-ms N` | ms | list the peers once, at startup | 2000 |
+
+The two peer knobs are described in [CACHE-PEERS.md](../tools/server/CACHE-PEERS.md): a peer keeps writing while
+this replica runs, so how often a miss re-lists it is what decides whether a failover restores or re-prefills.
 
 Two of those carry a `-1` because "off" and "the behaviour this build already had" are different things:
 `--cache-chunk-tokens -1` chunks every prefill as it always has, and `0` turns chunking off, which is what

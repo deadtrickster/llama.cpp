@@ -9,21 +9,28 @@ at 140k tokens that is minutes.
 
 ## What is read, and when
 
-A peer is consulted only on a **local miss**: after this replica's own entries have been searched and none is a
-prefix of the request. Then, for each peer directory, in the order given:
+Each peer directory is **listed at startup**, and its records are indexed beside this replica's own: only the
+header, so the token list is there for the prefix match and nothing else is read. `l2p-<model key>-<tokens>-<hash>.spill`
+files of this model's key only; a record of another key is not read, indexed or removed.
 
-1. list `l2p-<model key>-<tokens>-<hash>.spill`, newest token count first;
-2. read a candidate's header with the same parser the local index uses, and keep it only if it is a grouped
-   record (`>= v5`), names at least one row group, and its token list is a prefix of the request;
-3. pick the longest such prefix.
+A prefix-lookup miss - or a match that stops more than one window short of the request - lists the peers **again**,
+and indexes the records whose names are not in the index yet. That is what a peer that keeps writing needs: a
+replica that started at 14:47 was still restoring only the record its peer had written the day before, and
+re-prefilled 130k tokens of a conversation the peer had written through six hours earlier. The re-listing also
+re-opens the peers' read-only pack stores, because a store sees the packs of the moment it was opened and a peer
+appends to a pack it already had.
 
-A hit is restored the way a local record is: the sections the record carries (the state a span cannot, the
-tail rows, and the draft's own) are read from the peer's file, and the rows it names are fetched from the
-peer's `pkp-` pack and its checkpoint states from its `pkc-` pack, both opened read-only over the peer
-directory. The install is the same function the local path uses.
+`--cache-peer-refresh-ms N` bounds how often that happens (default 2000): a burst of misses must not stat every
+peer file once per request. `0` lists the peers once, at startup, which is what this had before the flag.
 
-Nothing is indexed ahead of time: a miss lists the directory and reads a few headers. A peer's records appear
-and vanish while we run, and that is normal.
+A record that was indexed and then deleted by the peer stays in the index as a clean miss: its groups fail their
+content hash and its file cannot be reopened, so the request prefills. A file a listing could not use - a record
+still being written, a torn one - is left where it is and read again by a later listing.
+
+A hit is restored the way a local record is: the sections the record carries (the state a span cannot, the tail
+rows, and the draft's own) are read from the peer's file, and the rows it names are fetched from the peer's `pkp-`
+pack and its checkpoint states from its `pkc-` pack, both opened read-only over every peer directory at once. The
+install is the same function the local path uses.
 
 ## How each hazard fails safe
 
