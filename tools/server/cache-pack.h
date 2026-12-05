@@ -205,6 +205,12 @@ public:
 
     bool exists(const cache_group_id & id) const;
 
+    // the same question for a caller that is about to write or name this group: a group a write has promised and not
+    // landed yet counts as here. Asking exists() instead wrote a checkpoint state a second time when the first write
+    // was still on its way, and left a state the same pass could have named out of its record. The same rule
+    // n_missing() and pin_missing() already answer by
+    bool exists_or_pinned(const cache_group_id & id) const;
+
     // does this directory of the pool take writes now? a device that refused the bytes is out until its wait runs
     // out, and everything that places bytes - a pack, a record - asks before it writes there
     bool dir_takes_writes(size_t d) const;
