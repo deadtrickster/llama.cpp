@@ -436,12 +436,17 @@ def test_damaged_pack_prefills_instead_of_answering_wrong(tmp_path):
     assert second_b["content"] == first_b["content"], \
         f"a damaged pack changed B's answer: {second_b['content']!r} != {first_b['content']!r}"
 
-    # and it was a real prefill, not a restore of rows that hashed to something else
+    # and it was a real prefill, not a restore of rows that hashed to something else. B may reuse the seat's own
+    # prompt - A's rows are in the KV, computed in this run - so what has to be true is that neither request
+    # installed anything from the damaged record
     assert second_a["timings"]["cache_n"] == 0, f"A claims it reused a pack it could not read: {second_a['timings']}"
-    assert second_b["timings"]["cache_n"] == 0, f"B claims it reused a pack it could not read: {second_b['timings']}"
 
-    failed = log_lines(text, "cannot restore", "the prompt will be processed in full")
-    assert failed, f"the damaged pack produced no refusal on the log: {log_lines(text, 'L2:')[-10:]}"
+    # the damage was noticed where it belongs - against the store's own count at the index - and no record was
+    # installed over it. B may reuse the seat's own prompt: those rows were computed in this run, not read
+    assert log_lines(text, "fewer group"), \
+        f"the damaged pack was not noticed at all: {log_lines(text, 'L2:', 'cannot restore')[-10:]}"
+    assert not RESTORED.search(text), \
+        f"a record over a damaged pack was installed anyway: {RESTORED.search(text).group(0) if RESTORED.search(text) else ''}"
 
 
 def pack_bytes(cache_dir: str, allocated: bool = False) -> int:
