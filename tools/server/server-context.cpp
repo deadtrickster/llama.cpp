@@ -7405,6 +7405,13 @@ private:
                 common_state_buf_live_stats(n_live, live);
                 common_state_buf_pool_stats(n_pooled, pooled);
                 const size_t cache_mapped = prompt_cache ? prompt_cache->size_mapped() : 0;
+                // the tier's own state against the checkpoint states its entries pin, and how many of those
+                // entries can still be evicted: a tier over its limit made of un-evictable checkpoints has no
+                // owner to blame in the total alone
+                size_t cache_data = 0, cache_ckpt = 0, cache_n = 0, cache_n_res = 0;
+                if (prompt_cache) {
+                    prompt_cache->mapped_breakdown(cache_data, cache_ckpt, cache_n, cache_n_res);
+                }
                 size_t slot_ckpt = 0, n_slot_ckpt = 0;
                 for (const auto & slot : slots) {
                     for (const auto & c : slot.prompt.checkpoints) {
@@ -7429,12 +7436,14 @@ private:
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f, slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu\n",
-                        rss / G, live / G, n_live, cache_mapped / G, slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu\n",
+                        rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
+                        slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
                         (live > owned ? live - owned : 0) / G, pooled / G, n_pooled,
                         seq_copies / G, staging / (1024.0 * 1024.0), prompt_cache ? prompt_cache->stage_bytes_peak.load() / (1024.0 * 1024.0) : 0.0,
                         mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
-                        rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20);
+                        rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
+                        cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res);
             }
         }
 

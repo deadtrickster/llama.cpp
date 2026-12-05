@@ -15,6 +15,10 @@ MEM_LOG_MS = "100"
 # rss, state bufs in use, cache, pooled - MiB
 MEM = re.compile(r"MiB: rss (\d+), live (\d+), cache (\d+), pooled (\d+)")
 
+# the tier's own state against the checkpoint states it pins, and how many entries could still be evicted
+MEM_SPLIT = re.compile(
+    r"cache (\d+), .*cache data (\d+), cache ckpt (\d+), cache entries (\d+), cache resident (\d+)")
+
 SENT = [
     "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. ",
     "In a small village by the sea an old fisherman mended his nets every morning and told stories. ",
@@ -152,3 +156,153 @@ def test_a_slow_writer_does_not_grow_the_ram_tier(tmp_path):
     assert spilled >= 2, f"precondition: the slow writer never had a spill to fall behind on: {spilled}"
 
     check_bound(mem_lines(text), 4, "a writer seconds behind")
+
+
+def bounded_conversation(i: int, passes: int) -> str:
+    return f"#{i}# " + "".join(SENT) * passes
+
+
+def checkpoint_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int) -> ServerProcess:
+    """tinygemma3's sliding window is what makes the server take context checkpoints, and a checkpoint is a whole
+    sequence state held in RAM rather than a slice of KV. write-through 0 is the eviction path, where an entry keeps
+    its checkpoints; anything else writes snapshots, which are born non-resident."""
+    sp = ServerPreset.tinygemma3()
+    sp.n_gpu_layer = 0
+    sp.no_mmproj = True              # text only: the checkpointing is the subject, not the tower
+    sp.n_threads = 4
+    sp.n_slots = 1
+    sp.n_batch = 256
+    sp.n_ubatch = 256
+    sp.n_ctx = 4096
+    sp.kv_unified = True
+    sp.temperature = 0.0
+    sp.cache_ram = cache_ram
+    sp.cache_disk = 512
+    sp.cache_wt_tokens = wt_tokens
+    sp.cache_group_tokens = 0        # a windowed cache cannot be grouped, so a snapshot is one whole state
+    sp.checkpoint_grid = 64
+    sp.checkpoint_min_step = 0
+    sp.n_ctx_checkpoints = 8
+    sp.slot_save_path = cache_dir
+    sp.cache_dirs = [cache_dir + "-d1"]
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS, "LLAMA_STATE_BUF_POOL_MIB": "0"}
+    return sp
+
+
+def check_tier_under_limit(text: str, cache_ram: int, what: str) -> None:
+    """--cache-ram bounds what the tier maps, and a reading may exceed it by the entry that was just added and no
+    more: that one entry is the slack, read as the largest rise between two consecutive readings."""
+    lines = mem_lines(text)
+    assert len(lines) >= 4, f"the [mem] line never printed during the run: {lines}"
+
+    rises = [b[2] - a[2] for a, b in zip(lines, lines[1:]) if b[2] > a[2]]
+    one_entry = max(rises, default=1)
+    worst = max(c for _, _, c, _ in lines)
+
+    # what the figure is made of, so a failure says which of the two grew: the entries' own states, or the checkpoint
+    # states they keep alive
+    split = MEM_SPLIT.findall(text)
+
+    assert worst <= cache_ram + one_entry, (
+        f"{what}: the tier mapped {worst} MiB under a {cache_ram} MiB limit, and one entry added at most {one_entry} "
+        f"MiB between two readings (bound {cache_ram + one_entry}). Worst readings: {[l for l in lines if l[2] == worst][:4]},"
+        f" split (cache data, cache ckpt, entries, resident): {[(m[1], m[2], m[3], m[4]) for m in split][-4:]}")
+
+
+def test_write_through_snapshots_do_not_pin_the_ram_tier(tmp_path):
+    """A prompt long enough to carry checkpoint states, written through while it prefills. A snapshot's entries are
+    born non-resident - the file is their only copy of the rows - and the picker that makes room only ever returned a
+    RESIDENT entry, so the checkpoint states they held were RAM nothing could evict: the tier counted them and grew
+    past --cache-ram until the box died. They are the record's now, held as metadata, and read back on a restore."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "wt-ckpt.log")
+    server = checkpoint_server(cache_dir, log, cache_ram=16, wt_tokens=64)
+    server.start(timeout_seconds=120)
+
+    try:
+        for i in range(6):
+            res = server.make_request("POST", "/completion", data={
+                "prompt": bounded_conversation(i, passes=6), "n_predict": 16, "cache_prompt": True})
+            assert res.status_code == 200, f"request {i} failed: {res.body}"
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    # precondition: the workload wrote snapshots whose records carry checkpoint states, which is what an entry used
+    # to keep a second copy of
+    written = log_lines(text, "wrote through")
+    carrying = [line for line in written if re.search(r"checkpoints [0-9.]+ in [1-9]", line)]
+    assert len(carrying) >= 6, (
+        f"precondition: no snapshot carried a checkpoint state ({len(carrying)} of {len(written)}): "
+        f"{[l.split('wrote through')[1] for l in written[-4:]]}")
+
+    check_tier_under_limit(text, 16, "write-through snapshots carrying checkpoint states")
+
+
+def test_a_shed_resume_point_is_read_back_from_the_record(tmp_path):
+    """A conversation the ladder pushed to disk keeps its checkpoint states so it can resume below its tip - the only
+    way back into a sequence that cannot be partially removed. Once every resident entry is spent the ladder gives
+    back the copies whose states the file carries, and the restore that wants one reads it back out of that record."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "shed.log")
+
+    # mamba's state lives at one position, so a checkpoint is the only resume point below an entry's tip
+    sp = ServerProcess()
+    sp.model_hf_repo = "Felladrin/gguf-mamba-130m-hf"
+    sp.model_hf_file = "mamba-130m-hf.Q8_0.gguf"
+    sp.model_alias = "mamba-130m"
+    sp.n_slots = 1
+    sp.n_ctx = 2048
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.n_gpu_layer = 0
+    sp.temperature = 0.0
+    sp.cache_ram = 96
+    sp.cache_disk = 1024
+    sp.cache_wt_tokens = 0            # the eviction path: the entry keeps its states until the ladder takes them
+    sp.cache_group_tokens = 0
+    sp.checkpoint_min_step = 64
+    sp.slot_save_path = cache_dir
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS, "LLAMA_STATE_BUF_POOL_MIB": "0"}
+    sp.start(timeout_seconds=120)
+
+    turns = 8
+
+    try:
+        # A lands in the tier with its checkpoint states; the ones after it push the tier past its limit, spill A,
+        # and then have nothing left to give but those copies
+        for i in range(turns):
+            res = sp.make_request("POST", "/completion", data={
+                "prompt": bounded_conversation(i, passes=8), "n_predict": 8, "cache_prompt": True})
+            assert res.status_code == 200, f"request {i} failed: {res.body}"
+
+        shed = log_lines(read_log(log), "giving back the")
+        assert shed, "precondition: nothing was shed, so the tier never had to give a resume point back"
+
+        # ask A again: its entry is on disk now, and the checkpoint states it offers have to come back out of it
+        res = sp.make_request("POST", "/completion", data={
+            "prompt": bounded_conversation(0, passes=8), "n_predict": 8, "cache_prompt": True})
+        assert res.status_code == 200, f"the restore request failed: {res.body}"
+        text = read_log(log)
+    finally:
+        sp.stop()
+
+    lines = text.splitlines()
+    shed_at = [(i, re.search(r"on disk \(([^()]*)\)", line).group(1))
+               for i, line in enumerate(lines) if "giving back the" in line]
+
+    read_back = []
+    for i, path in shed_at:
+        for j in [j for j, line in enumerate(lines) if j > i and "L2: restored" in line and line.rstrip().endswith(path)]:
+            # the states came out of that record, so the entry still offers the depth it did before the shed
+            between = lines[max(0, j - 3):j]
+            assert any("checkpoint state" in line and "with the entry" in line for line in between), (
+                f"{path} was restored without reading its checkpoint states back: {between}")
+            read_back.append(path)
+
+    assert read_back, (f"no shed entry was ever restored: shed {[p for _, p in shed_at]}, "
+                       f"restores {[line for line in lines if 'L2: restored' in line]}")

@@ -41,15 +41,24 @@ Per entry, under RAM pressure, in increasing cost:
 |---|---|---|
 | 0→1 | MTP draft state dropped | decode is unaccelerated until MTP warms up |
 | exhausted | entry spilled (RAM released; the disk copy is already there or is written now) | a disk read |
+| nothing resident | the checkpoint states its record carries | those states are read back out of the record |
 
-A checkpoint is the only state an entry has below its tip, and a spill file
-carries those states, so thinning deletes a conversation's resume points - from
-the disk copy too, when the thinning makes its mirror stale. There is no
-checkpoint rung: an entry keeps every depth it has and goes to disk whole.
+A checkpoint is the only state an entry has below its tip. A spill file carries
+those states, so the RAM copy of one of them is a second copy and giving it back
+costs a re-read. A depth the record does not carry has no copy anywhere else, so
+it is never given back: that would be a resume point lost, not a wait.
+
+A snapshot's entry is an index of its file from the moment it exists - it is
+born non-resident - and it keeps no checkpoint state at all: no rung above can
+evict such an entry, so a tier of them counted copies nothing could free
+(`server-slot-sched.cpp`, `shed_checkpoints`). Its resume points are the ones
+its record carries, and a restore reads them back out of it. An entry that
+adopts a snapshot at a release does the same.
 
 The victim is the resident entry with the lowest `(deep_reuse, t_last_used,
 degrade_level)` — never-rolled-back before rolled-back, older before newer, so
 the busy conversation keeps its fidelity and the loss spreads within a class.
+The checkpoint rung takes the least recently used entry on disk instead.
 
 ## Mirror: crash survivability without draining RAM
 
