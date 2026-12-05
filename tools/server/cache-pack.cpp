@@ -410,7 +410,7 @@ bool cache_pack_store::open(std::string & err) {
             p.cursor  = 0;
             p.dir     = (int) d;
 
-            replay(p);
+            replay(p, 0, (int) packs_.size(), /*quiet*/ false);
 
             packs_.push_back(std::move(p));
             // the packs found here are not added to appended_[d]: the placement figure is what this run wrote, so
@@ -455,26 +455,38 @@ static bool l2_range_is_hole_fd(int fd, uint64_t offset, uint64_t len) {
 #endif
 }
 
-bool cache_pack_store::replay(pack & p) {
+size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool quiet) {
     std::ifstream f(p.journal, std::ios::binary);
 
     if (!f) {
         // a pack with no journal is a pack whose first append never landed. its bytes are unreachable, which is
         // what the dead-tail pass in reclaim() is for, so the pack is kept and starts empty
-        return true;
+        return 0;
+    }
+
+    if (from > 0) {
+        f.seekg((std::streampos) from);
+
+        if (!f) {
+            return 0;
+        }
     }
 
     // the pack itself, to ask which of these records still have bytes under them. one open for the whole sweep
     const int pack_fd = ::open(p.path.c_str(), O_RDONLY);
     size_t  n_holes   = 0;
+    size_t  n_added   = 0;
 
     while (true) {
+        const std::streampos at = f.tellg();
+
         record rec;
 
         if (!f.read(reinterpret_cast<char *>(&rec), sizeof(rec))) {
             // a clean end reads nothing; anything less than a whole record is a tail a crash left, which is worth
-            // saying out loud because it means a group was written and is now unreachable
-            if (f.gcount() > 0) {
+            // saying out loud because it means a group was written and is now unreachable. A tail of a journal
+            // another process is appending to is that process mid-record, and the next refresh reads it whole
+            if (f.gcount() > 0 && !quiet) {
                 n_torn_records_++;
 
                 LOG_WRN("cache pack: %s: journal ends with %lld of %zu bytes - ignoring the tail\n",
@@ -487,23 +499,29 @@ bool cache_pack_store::replay(pack & p) {
         const uint64_t crc = XXH64(&rec, sizeof(rec) - sizeof(rec.crc), 0);
 
         if (rec.magic != REC_MAGIC || rec.type != TYPE_APPEND || rec.crc != crc) {
-            n_torn_records_++;
-            LOG_WRN("cache pack: %s: torn journal record at %llu - ignoring the rest of it\n",
-                    p.journal.c_str(), (unsigned long long) (f.tellg() - (std::streampos) sizeof(rec)));
+            if (!quiet) {
+                n_torn_records_++;
+                LOG_WRN("cache pack: %s: torn journal record at %llu - ignoring the rest of it\n",
+                        p.journal.c_str(), (unsigned long long) (f.tellg() - (std::streampos) sizeof(rec)));
+            }
             break;
         }
 
         if (rec.model_hash != model_hash()) {
             // another model's journal under a name this model owns. not ours to read, and not ours to keep:
             // stop, because the records after it cannot be trusted to be any particular model's either
-            LOG_WRN("cache pack: %s: journal is for another model - ignoring it\n", p.journal.c_str());
+            if (!quiet) {
+                LOG_WRN("cache pack: %s: journal is for another model - ignoring it\n", p.journal.c_str());
+            }
             break;
         }
 
         if (rec.n_window <= 0 || rec.size == 0 || rec.offset % ALIGN != 0) {
-            n_torn_records_++;
-            LOG_WRN("cache pack: %s: impossible record (window %d, size %llu, offset %llu) - ignoring the rest\n",
-                    p.journal.c_str(), rec.n_window, (unsigned long long) rec.size, (unsigned long long) rec.offset);
+            if (!quiet) {
+                n_torn_records_++;
+                LOG_WRN("cache pack: %s: impossible record (window %d, size %llu, offset %llu) - ignoring the rest\n",
+                        p.journal.c_str(), rec.n_window, (unsigned long long) rec.size, (unsigned long long) rec.offset);
+            }
             break;
         }
 
@@ -511,12 +529,18 @@ bool cache_pack_store::replay(pack & p) {
             // the record says the bytes are there and the file says they are not. stop: the payload write is
             // what precedes the record, so a record this far in means later records name later offsets that
             // may well be intact, but a group that reads back short would be restored as the conversation
-            n_torn_records_++;
-            LOG_WRN("cache pack: %s: record names %llu bytes at %llu, the pack is %llu - ignoring the rest\n",
-                    p.journal.c_str(), (unsigned long long) rec.size, (unsigned long long) rec.offset,
-                    (unsigned long long) p.file);
+            if (!quiet) {
+                n_torn_records_++;
+                LOG_WRN("cache pack: %s: record names %llu bytes at %llu, the pack is %llu - ignoring the rest\n",
+                        p.journal.c_str(), (unsigned long long) rec.size, (unsigned long long) rec.offset,
+                        (unsigned long long) p.file);
+            }
             break;
         }
+
+        // this record has been read whole and taken as this model's: a later refresh starts after it, whatever it
+        // names. A hole is a decision too - re-reading it would decide the same thing again
+        p.journal_pos = (uint64_t) at + sizeof(rec);
 
         cache_group_id id;
 
@@ -542,26 +566,116 @@ bool cache_pack_store::replay(pack & p) {
         entry e;
 
         e.id     = id;
-        e.pack   = (int) packs_.size(); // the pack being replayed is not in packs_ yet - this is its index
+        e.pack   = pack_index;
         e.offset = rec.offset;
         e.size   = rec.size;
 
         // the newest record for one id wins. an id is written twice only when the first copy left the index -
         // which happens only once its punch succeeded - so the earlier record describes bytes that were given
         // back and this one describes the rows
-        index_[id] = e;
+        const auto it = index_.find(id);
+
+        if (it == index_.end()) {
+            index_.emplace(id, e);
+            n_added++;
+        } else {
+            it->second = e;
+        }
     }
 
     if (pack_fd >= 0) {
         ::close(pack_fd);
     }
 
-    if (n_holes > 0) {
+    if (n_holes > 0 && !quiet) {
         LOG_INF("cache pack: %s: %zu record(s) point at ranges that are holes, not counted as groups\n",
                 p.journal.c_str(), n_holes);
     }
 
-    return true;
+    return n_added;
+}
+
+size_t cache_pack_store::refresh(std::string & err) {
+    // a store that writes is the one writing its own packs: it already holds every group it made
+    if (!read_only_) {
+        err = "refresh() is for a read-only store, and this one writes its packs";
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    std::error_code ec;
+    size_t          n_added = 0;
+
+    // the packs the other process made since the last look: nothing of them is indexed, so they are read whole
+    for (size_t d = 0; d < dirs_.size(); ++d) {
+        for (const auto & item : std::filesystem::directory_iterator(dirs_[d], ec)) {
+            if (!item.is_regular_file()) {
+                continue;
+            }
+
+            uint64_t seq = 0;
+
+            if (!parse_pack_name(item.path().filename().string(), model_key_, seq, prefix_)) {
+                continue;
+            }
+
+            const bool known = std::any_of(packs_.begin(), packs_.end(), [&](const pack & p) {
+                return p.dir == (int) d && p.seq == seq;
+            });
+
+            if (known) {
+                continue;
+            }
+
+            pack p;
+
+            p.path    = pack_path(dirs_[d], model_key_, seq, prefix_);
+            p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
+            p.seq     = seq;
+            p.file    = std::filesystem::file_size(p.path, ec);
+            p.cursor  = 0;
+            p.dir     = (int) d;
+
+            n_added += replay(p, 0, (int) packs_.size(), /*quiet*/ false);
+
+            packs_.push_back(std::move(p));
+        }
+    }
+
+    // and the tails: a pack the other process kept appending to grew its journal and its file, and only the bytes
+    // past what this store has read can name a group it does not hold
+    for (size_t i = 0; i < packs_.size(); ++i) {
+        pack & p = packs_[i];
+
+        std::error_code ec_size;
+        const auto      file = std::filesystem::file_size(p.path, ec_size);
+
+        if (ec_size) {
+            continue;   // gone, or unreadable: its groups fail their read, which the caller takes as a miss
+        }
+
+        p.file = (uint64_t) file;
+
+        std::error_code ec_j;
+        const auto      journal = std::filesystem::file_size(p.journal, ec_j);
+
+        if (ec_j) {
+            continue;
+        }
+
+        if ((uint64_t) journal < p.journal_pos) {
+            p.journal_pos = 0;   // a journal that went backwards is not the one in this index: read it again
+        }
+
+        if ((uint64_t) journal == p.journal_pos) {
+            continue;            // the other process appended nothing: the case most refreshes meet
+        }
+
+        n_added += replay(p, p.journal_pos, (int) i, /*quiet*/ true);
+    }
+
+    return n_added;
 }
 
 size_t cache_pack_store::least_busy_dir() {

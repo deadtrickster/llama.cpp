@@ -5,6 +5,7 @@
 
 #include "cache-pack.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,11 @@ static std::vector<uint8_t> make_payload(llama_pos pos_lo, int version, size_t n
 
 static cache_group_key make_key(llama_pos pos_lo) {
     return cache_group_key { MODEL, pos_lo, WINDOW };
+}
+
+static int64_t test_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 struct test_dir {
@@ -719,6 +725,146 @@ static void test_read_many(const std::string & dir_a, const std::string & dir_b)
     printf("\n");
 }
 
+//
+// a peer's store at the size production reaches: 350 packs and 50k journal records. What a replica pays to see
+// one more group is the whole point - a full replay reads every record again, a refresh reads the tail.
+//
+static void test_refresh_scale(const std::string & dir) {
+    SECTION("350 packs, 50k groups: replay against refresh");
+
+    // the case writes a few hundred MB, so it runs when it is asked for
+    if (std::getenv("LLAMA_TEST_PACK_SCALE") == nullptr) {
+        printf("skipped (set LLAMA_TEST_PACK_SCALE=1)\n");
+        return;
+    }
+
+    // the sizes are knobs so the case can be re-measured at another scale without editing it
+    const size_t n_groups   = std::getenv("LLAMA_TEST_PACK_GROUPS") ? (size_t) std::atol(std::getenv("LLAMA_TEST_PACK_GROUPS")) : 45000;
+    const size_t group_size = std::getenv("LLAMA_TEST_PACK_GROUP_SIZE") ? (size_t) std::atol(std::getenv("LLAMA_TEST_PACK_GROUP_SIZE")) : 8192;   // two aligned pages, so a pack of the 1 MiB floor holds 128
+    const size_t pack_max   = 1ull << 20;
+
+    {
+        cache_pack_store writer(dir, MODEL, WINDOW, pack_max);
+
+        std::string err;
+
+        if (!writer.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        std::vector<cache_pack_store::group_write> batch;
+        std::vector<uint8_t>                       bytes;
+
+        batch.reserve(128);
+        bytes.reserve(128 * group_size);   // the batch's data pointers are into `bytes`: it must not grow under them
+
+        for (size_t g = 0; g < n_groups; ) {
+            batch.clear();
+            bytes.clear();
+
+            for (size_t k = 0; k < 128 && g + k < n_groups; ++k) {
+                const llama_pos pos = (llama_pos) ((g + k) * WINDOW);
+                const auto      one = make_payload(pos, 0, group_size);
+
+                bytes.insert(bytes.end(), one.begin(), one.end());
+
+                cache_group_id id;
+
+                id.key = make_key(pos);
+                cache_pack_store::hash128(one.data(), one.size(), id.hash_hi, id.hash_lo);
+
+                batch.push_back(cache_pack_store::group_write { id, bytes.data() + bytes.size() - one.size(), one.size() });
+            }
+
+            g += batch.size();
+
+            std::vector<char> deduped, written;
+
+            if (writer.append_groups(batch, deduped, written, err) == 0) {
+                CHECK(false, "append_groups at %zu of %zu groups: %s", g, n_groups, err.c_str());
+                return;
+            }
+        }
+
+        printf("%zu packs, %zu groups | ", writer.n_packs(), writer.n_groups());
+    }
+
+    // what a replica does at startup, and what a re-open did on every refresh before refresh() existed
+    cache_pack_store peer(dir, MODEL, WINDOW, pack_max, "pkp-", /*read_only*/ true);
+
+    std::string err;
+
+    const int64_t t_open = test_now_us();
+
+    if (!peer.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    const double open_ms = (test_now_us() - t_open) / 1000.0;
+
+    CHECK(peer.n_groups() == n_groups, "the full replay indexed %zu of %zu groups", peer.n_groups(), n_groups);
+
+    // the peer writes one more group, into the pack it is already appending to
+    {
+        cache_pack_store writer(dir, MODEL, WINDOW, pack_max);
+
+        if (!writer.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        const auto one = make_payload((llama_pos) (n_groups * WINDOW), 0, group_size);
+
+        cache_group_append out;
+
+        if (!writer.append(make_key((llama_pos) (n_groups * WINDOW)), one.data(), one.size(), out, err)) {
+            CHECK(false, "append: %s", err.c_str());
+            return;
+        }
+    }
+
+    const int64_t t_refresh = test_now_us();
+
+    const size_t added = peer.refresh(err);
+
+    const double refresh_ms = (test_now_us() - t_refresh) / 1000.0;
+
+    CHECK(added == 1, "the refresh added %zu groups, not one", added);
+    CHECK(err.empty(), "the refresh said %s", err.c_str());
+
+    // and with nothing new, which is the case a reaper or a second request pays
+    const int64_t t_idle = test_now_us();
+
+    CHECK(peer.refresh(err) == 0, "a refresh found groups nobody wrote");
+
+    const double idle_ms = (test_now_us() - t_idle) / 1000.0;
+
+    // the server's own scan of the same directory: one entry and one stat per pack and journal
+    const int64_t t_scan = test_now_us();
+    std::error_code ec;
+    size_t          n_scanned = 0;
+
+    for (const auto & item : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = item.path().filename().string();
+
+        if (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0) {
+            const auto size = std::filesystem::file_size(item.path(), ec);
+
+            n_scanned += ec ? 0 : size;   // the value is not the point: the stat is
+        }
+    }
+
+    const double scan_ms = (test_now_us() - t_scan) / 1000.0;
+
+    printf("open %.1f ms | refresh +1 %.2f ms | refresh idle %.2f ms | scan of %zu files %.2f ms\n",
+           open_ms, refresh_ms, idle_ms, (size_t) (2 * peer.n_packs()), scan_ms);
+    (void) n_scanned;
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -730,6 +876,7 @@ int main(void) {
     { test_dir d("tail");    test_dead_tail(d.str()); }
     { test_dir d("window");  test_window_is_part_of_the_key(d.str()); }
     { test_dir d("many");    test_dir e("many-b"); test_read_many(d.str(), e.str()); }
+    { test_dir d("scale");   test_refresh_scale(d.str()); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 
