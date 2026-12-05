@@ -372,6 +372,13 @@ def test_grouped_server_restores_from_row_groups(tmp_path):
     assert len(row_group_restores) >= 2, \
         f"neither conversation came back from row groups: {log_lines(text, 'L2:')[-12:]}"
 
+    # the two files a grouped restore reads - the record's payload and the packs it names - are read at the same
+    # time: the rows go to another thread while the payload is read on this one, and the install still happens in
+    # the record's order
+    overlapped = [line for line in row_group_restores if "while the record's payload was" in line]
+    assert len(overlapped) >= 2, \
+        f"the rows were read after the payload instead of with it: {row_group_restores[:4]}"
+
     # and nothing on disk is a whole state any more: a release whose rows are in the packs writes a record that
     # names them, so a v4 file here would mean the tip fell back to copying every row the packs already hold
     versions = record_versions(cache_dir)

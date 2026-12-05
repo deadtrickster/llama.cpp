@@ -4151,8 +4151,35 @@ bool server_prompt_cache::l2_record_meta::same_record(const server_prompt_cache_
     return spill_path == st.spill_path && n_tokens == (int) st.prompt.n_tokens() && groups == st.groups;
 }
 
+void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, l2_rows_read & out) {
+    if (state.groups.empty()) {
+        return;
+    }
+
+    cache_pack_store * rows = packs.get();
+
+    if (state.from_peer) {
+        rows = peer_store(false);
+    }
+
+    if (rows == nullptr) {
+        return;
+    }
+
+    // the ids are copied: the thread must not read the entry, which the ladder may take while the payload of an
+    // unrelated record is being read. The store holds the groups alive through the entry's own references
+    out.begun  = true;
+    out.worker = std::thread([rows, ids = state.groups, &out] {
+        out.n_dev = rows->read_many(ids, out.bufs, out.err);
+    });
+}
+
 bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
-        llama_context * ctx_dft, llama_seq_id seq_id) {
+        llama_context * ctx_dft, llama_seq_id seq_id, l2_rows_read * pre) {
+    if (pre != nullptr) {
+        pre->join(); // the rows were read while the record's payload was; nothing else waits on them yet
+    }
+
     if (ctx == nullptr || seq_id < 0) {
         return false;
     }
@@ -4221,7 +4248,17 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     // each is let go as soon as it is installed
     std::vector<cache_group_bytes> bufs;
     std::string                    err;
-    const size_t                   n_dev = rows->read_many(state.groups, bufs, err);
+    size_t                         n_dev = 0;
+
+    if (pre != nullptr && pre->begun) {
+        // read while this thread was reading the record's own payload: same bytes, same order, and the two halves
+        // of a restore no longer queue behind each other
+        bufs  = std::move(pre->bufs);
+        err   = std::move(pre->err);
+        n_dev = pre->n_dev;
+    } else {
+        n_dev = rows->read_many(state.groups, bufs, err);
+    }
 
     if (!err.empty()) {
         rollback(err.c_str());
@@ -4366,10 +4403,11 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     // as a whole state again
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
 
-    char src[64];
+    char src[96];
 
     if (n_fetched > 0) {
-        snprintf(src, sizeof(src), ", read from %zu device%s", n_dev, n_dev == 1 ? "" : "s");
+        snprintf(src, sizeof(src), ", read from %zu device%s%s", n_dev, n_dev == 1 ? "" : "s",
+                 (pre != nullptr && pre->begun) ? " while the record's payload was" : "");
     } else {
         src[0] = '\0';
     }
@@ -5487,6 +5525,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // WAIT, and the caller hands the seat back and defers the task - the loop never waits on the disk. A
         // grouped record still reads here for now (its rows come from the pack store inside install_groups)
         std::shared_ptr<l2_fetch_job> staged;
+        // a grouped entry's rows, read on another thread while this one reads the record's payload
+        l2_rows_read rows_read;
         // only an entry whose bytes are NOT in RAM: `spilled()` is "has a file", which is also true of a mirrored
         // entry - one that is in the tier and on disk. A RAM hit must stay the in-loop path it always was; sending
         // it through the mover would turn it into a disk read, a seat hand-back and a defer
@@ -5550,6 +5590,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (!it_best->resident && !staged) {
+            // the rows come off the packs while the payload comes off the record: two reads of different files into
+            // different buffers, and the install still happens in the record's order once both are in
+            begin_rows_read(*it_best, rows_read);
+
             const auto read = unspill(*it_best);
 
             if (read == L2_READ_CORRUPT) {
@@ -5571,7 +5615,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // the rows are in the packs and the payload is what a span cannot carry. A group that is gone, or
             // that does not hash to what the record says, gives up the restore: the prompt is processed in full
             // and never half-restored
-            if (!install_groups(*it_best, ctx_tgt, ctx_dft, id_slot)) {
+            if (!install_groups(*it_best, ctx_tgt, ctx_dft, id_slot, &rows_read)) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
                 // not "untouched" any more and its prompt has to go with the state - which is what a false
                 // return makes the caller do, or the seat keeps a prompt whose rows are gone
