@@ -1618,12 +1618,16 @@ bool server_prompt_cache::make_room(size_t need) {
     // with the RAM tier off, limit_size is 0 and the loop below evicts until nothing is mapped at all
     bool freed = false;
 
+    // and there it waits for nothing: the pending queue's cap is a share of a RAM budget that is zero here, so
+    // consulting it would read as "the writer holds all it can be handed" against an empty queue
+    const size_t wait_cap = limit_size > 0 ? pending_release_cap() : 0;
+
     while (!states.empty() &&
-           size_mapped() + need > limit_size + std::min(pending_release_bytes(), pending_release_cap())) {
+           size_mapped() + need > limit_size + std::min(pending_release_bytes(), wait_cap)) {
         auto it = lru_find_inactive_first(states, active_seconds);
 
         if (it != states.end()) {
-            if (pending_release_bytes() >= pending_release_cap()) {
+            if (wait_cap > 0 && pending_release_bytes() >= wait_cap) {
                 break; // the writer holds all it can be handed
             }
 
@@ -5502,7 +5506,7 @@ void server_prompt_cache::update() {
     // [l2-spill] move the oldest resident entry to disk rather than destroying it; spilled entries stay in `states`
     // (their token list is the index) but stop counting toward the RAM limit once their file lands. Measured as the
     // slabs the tier maps, with the entries waiting for the disk bounded as in alloc(). Unconditional: with the RAM
-    // tier off (--cache-ram 0) it is what keeps a restored entry's state out of the cache
+    // tier off (--cache-ram 0) it is what sends every entry straight to the disk when it leaves its seat
     make_room(0);
 
     trim_disk();
