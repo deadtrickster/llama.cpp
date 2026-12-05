@@ -261,10 +261,16 @@ prompt). So the trade is a poisoned seat at 0% for the rest of its life against 
 clears its state and recovers fully at the next install - which is the 0.893 measured above. On the
 production model the drop is the smaller loss; on a `draft-simple` pair it is a real one.
 
-`LLAMA_SERVER_DRAFT_HEAL_TEST` exists for exactly one thing: a test cannot remove a range of draft rows over
-HTTP, so with it set the server punches the draft's own rows once, after an install, which is what a stale
-draft KV looks like from inside. `test_poisoned_draft_kv_is_healed_by_the_seat` uses it: punch, one window
-under the floor, the line, the drop, and the report after it.
+`test_poisoned_draft_kv_is_healed_by_the_seat` drives it with `--spec-synth-rates 0`, which rejects every draft
+token deterministically: one window under the floor, the line, the drop, and the report after it. The draft itself
+is healthy there, which is what makes the run repeatable - a draft whose rows are removed rejects at a rate that
+depends on where its window boundaries fall.
+
+One more guard sits around that window, in `server-context.cpp`: `server_slot::draft_align()` runs when a request
+starts drafting and when a turn stops. The head's last position must be the trunk's: rows past it are dropped (the
+next draft would drop them anyway), rows missing below it are not recoverable - the prefill warms what it decodes
+and nothing else - so the head is emptied and starts blind rather than attending over a hole. Both cases log one
+line with both positions.
 
 ## What a GPU reproduction needs
 

@@ -612,7 +612,6 @@ struct server_slot {
     int         draft_after   = 0;     // 1: a heal ran, the window in flight is the re-warm; 2: report the next one
     int         draft_low_windows = 0; // consecutive windows under the floor; survives seat hits on purpose
     std::string admit;                 // how this conversation reached the seat, for the heal line
-    bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
 
     // [park] this seat resumed a parked prefill: the prefix in `prompt` is reused whatever cache_prompt says
     bool prefill_resumed = false;
@@ -713,11 +712,6 @@ struct server_slot {
                 // a grouped record carries row groups and a whole-state record does not, which is the difference
                 // the heal line needs: the two install a draft in different shapes
                 admit = prompt_cache.loaded_groups.empty() ? "restore-whole" : "restore-grouped";
-
-                // [draft-heal] self-test hook: a draft KV that does not track the target is the one fault a test
-                // cannot reach from outside the process - there is no way over HTTP to remove a range of the
-                // draft's rows - so the server can punch one itself once the install is done
-                draft_poison_pending = getenv("LLAMA_SERVER_DRAFT_HEAL_TEST") != nullptr;
 
                 // those rows are on disk (or came from an entry the seat wrote itself), so the cursor starts where
                 // the state starts, not at 0; and when the entry names its groups, that list is part of the written
@@ -1020,6 +1014,45 @@ struct server_slot {
         return !!spec;
     }
 
+    // [draft-align] the head drafts from the trunk's last row, so its own last row must be the one before n_past.
+    // Both contexts are trimmed together after every speculative step and a turn ends level, but a stop that lands
+    // mid-step, a restore, or a catch-up that failed can leave the head a row off - and a head that is one row short
+    // drafts from a position the trunk has not reached. An empty head is a known state and is left alone
+    void draft_align(const char * why) {
+        if (ctx_dft == nullptr || seq_id < 0) {
+            return;
+        }
+
+        llama_memory_t  mem_tgt = llama_get_memory(ctx_tgt);
+        llama_memory_t  mem_dft = llama_get_memory(ctx_dft);
+        const llama_pos tgt_max = llama_memory_seq_pos_max(mem_tgt, seq_id);
+        const llama_pos dft_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+
+        // a draft that borrows the trunk's memory (gemma4-assistant) is the trunk's positions by construction
+        if (mem_dft == mem_tgt) {
+            return;
+        }
+
+        // rows neither context has, and the state a load without draft data and a heal both leave on purpose
+        if (dft_max < 0 || dft_max == tgt_max) {
+            return;
+        }
+
+        if (dft_max > tgt_max) {
+            // rows past the trunk's tip: the head is ahead of it, and the next draft would trim them anyway
+            llama_memory_seq_rm(mem_dft, seq_id, tgt_max + 1, -1);
+            SLT_WRN(*this, "the draft was at %d, the trunk at %d (%s): dropped the draft's rows past the trunk\n",
+                    (int) dft_max, (int) tgt_max, why);
+            return;
+        }
+
+        // the head is behind the trunk. The rows it lacks were computed for the trunk only, so it cannot be brought
+        // forward; it starts blind from here and the acceptance window judges what that buys
+        llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+        SLT_WRN(*this, "the draft was at %d, the trunk at %d (%s): dropped the draft's rows, it starts blind\n",
+                (int) dft_max, (int) tgt_max, why);
+    }
+
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
     bool use_spec_rejection() const {
         return task && task->params.sampling.temp > 0.0f;
@@ -1315,6 +1348,9 @@ struct server_slot {
             GGML_ASSERT(task);
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+
+            // [draft-align] a stop can land mid-step: the trunk kept rows the head never got to warm
+            draft_align("turn stopped");
 
             t_last_used = ggml_time_us();
 
@@ -8675,21 +8711,6 @@ private:
                                 n_past   = reuse.n_past;
                             }
 
-                            if (slot.draft_poison_pending && slot.ctx_dft != nullptr) {
-                                // [draft-heal] self-test hook, see prompt_load(): punch a range out of the draft's rows
-                                // so they no longer track the target, which is what a stale draft KV looks like. The
-                                // detector below must notice within one window and drop the rest
-                                slot.draft_poison_pending = false;
-                                llama_memory_t mem_dft = llama_get_memory(slot.ctx_dft);
-                                const llama_pos hi = llama_memory_seq_pos_max(mem_dft, slot.seq_id);
-                                if (hi > 16) {
-                                    const llama_pos lo = 0;
-                                    llama_memory_seq_rm(mem_dft, slot.seq_id, lo, hi - 8);
-                                    SLT_WRN(slot, "draft-heal self-test: punched the draft's rows at %d..%d of %d\n",
-                                            (int) lo, (int) (hi - 8), (int) hi);
-                                }
-                            }
-
                             {
                                 // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
@@ -9429,6 +9450,24 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
+                    // [draft-align] self-test hook: a head short of the trunk is the one fault a test cannot reach over
+                    // HTTP - nothing there removes rows from the draft - so the server drops its own last rows here,
+                    // once the prefill has warmed them and before the guard looks at the result
+                    static const bool short_test = getenv("LLAMA_SERVER_DRAFT_SHORT_TEST") != nullptr;
+                    if (short_test && slot.ctx_dft != nullptr) {
+                        llama_memory_t  mem_dft = llama_get_memory(slot.ctx_dft);
+                        const llama_pos hi      = llama_memory_seq_pos_max(mem_dft, slot.seq_id);
+                        if (hi > 8) {
+                            llama_memory_seq_rm(mem_dft, slot.seq_id, hi - 3, -1);
+                            SLT_WRN(slot, "draft-align self-test: dropped the draft's rows %d..%d of %d\n",
+                                    (int) (hi - 3), (int) hi, (int) hi);
+                        }
+                    }
+
+                    // [draft-align] the head must be on the trunk before it proposes anything: this is the one place
+                    // every request passes, after any stop and after any restore
+                    slot.draft_align("drafting starts");
+
                     common_speculative_begin(spec.get(), slot.seq_id, slot.prompt.tokens.get_text_tokens());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {

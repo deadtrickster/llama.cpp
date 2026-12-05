@@ -331,10 +331,10 @@ def test_record_with_draft_restored_by_a_new_process_still_speculates(tmp_path):
         f"the restored record left the draft unable to propose anything accepted: {t2}")
 
 
-# A draft KV that stops tracking the target rejects every speculative batch, and the seat goes on doing it for
-# every task it takes afterwards: nothing repairs it until a restore replaces the draft by accident. The seat now
-# measures acceptance over a window and drops the draft itself. A test cannot remove a range of draft rows over
-# HTTP, so the server does it when LLAMA_SERVER_DRAFT_HEAL_TEST is set - the same stale draft, from inside.
+# A draft that stops tracking the target rejects every speculative batch, and the seat goes on doing it for every task
+# it takes afterwards: nothing repairs it until a restore replaces the draft by accident. The seat measures acceptance
+# over a window and drops the draft itself. The draft here is healthy and its rejections are forced with synthetic
+# acceptance, so the test measures the window and the drop and not which rows the draft happens to hold.
 
 
 @pytest.mark.parametrize("heal_on", [True, False])
@@ -356,12 +356,13 @@ def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path, heal_on):
     finally:
         server.stop()
 
-    # a new process restores the record, installs the draft with it, and then punches the draft's own rows
+    # a new process restores the record and installs the draft with it; every draft token after that is rejected, which
+    # is the collapse the seat has to notice. --spec-synth-rates 0 does that deterministically
     log_b = server_log_path()
     server2 = make_spec_server(cache_dir, log_b, cache_ram_mib=6)
-    server2.env = {"LLAMA_SERVER_DRAFT_HEAL_TEST": "1"}
+    server2.spec_synth_rates = [0.0] * 8
     if heal_on:
-        server2.env["LLAMA_SERVER_DRAFT_HEAL"] = "1"
+        server2.env = {"LLAMA_SERVER_DRAFT_HEAL": "1"}
     # the preset's --n-predict caps the request: with 8 the turn ends before a window of 64 drafted tokens exists
     server2.n_predict = 160
     server2.start(timeout_seconds=120)
@@ -381,9 +382,6 @@ def test_poisoned_draft_kv_is_healed_by_the_seat(tmp_path, heal_on):
 
     with open(log_b, errors="replace") as f:
         text = f.read()
-
-    assert re.search(r"draft-heal self-test: punched the draft's rows at \d+\.\.\d+ of \d+", text), (
-        "precondition: no draft rows were punched, the draft was never poisoned")
 
     heal = re.search(
         r"draft acceptance (\d+\.\d+) over the last (\d+) drafted tokens \((\d+) accepted\), low window \d+"
