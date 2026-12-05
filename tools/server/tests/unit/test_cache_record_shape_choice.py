@@ -28,8 +28,9 @@ PROMPT_B = "A stream of cold water runs under the old stone bridge and the mill 
 # a third conversation: with the RAM tier this small, the save that follows it is what pushes the first one out of
 # RAM, and that eviction is what writes a whole-state record
 PROMPT_C = "Nine geese cross the field at dusk and the wind carries the sound of the mill down the valley. " * 10
-# a whole-state record of a recurrent model resumes only past its tip, so the request that reads one goes one word
-# further than the conversation it holds
+# a fourth conversation: short enough for the model's 256-token window, and not a prefix of any other
+PROMPT_D = "At the end of the lane a lamp burned all night and nobody ever came to turn it off. " * 6
+
 PROMPT_A_EXT = PROMPT_A + " And then the quick brown fox jumps over the lazy dog again."
 
 # a record's completion line, section by section: the main section of a grouped record is the state a span cannot
@@ -498,14 +499,14 @@ def wait_for_release(log: str, n: int, timeout_s: float = 15.0) -> None:
 def test_a_finished_conversation_is_released_when_no_writer_will_walk_it(tmp_path):
     """With write-through off and the reply-end write off nothing ever writes a conversation's windows, so counting
     them as a walk still in progress held the idle valve off for good and the conversation's cells stayed resident.
-    The release at the next request is what puts it in the tier - and it takes an entry, so nothing is written."""
+    The release at the next request is what puts it in the tier - and it takes an entry now, so nothing is written."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "release.log")
 
+    server = make_server(cache_dir, log, reply_end="off", cache_ram=64)
     # two seats: a conversation is only released when the launch is not reusing its own seat, so the next request
     # has to land on another one for the release to happen at all
-    server = make_server(cache_dir, log, reply_end="off", cache_ram=64)
     server.n_slots = 2
     server.start()
     try:
@@ -515,6 +516,7 @@ def test_a_finished_conversation_is_released_when_no_writer_will_walk_it(tmp_pat
         wait_for_release(log, 2)
         complete(server, PROMPT_C)
         text = read_log(log)
+        on_disk = spill_files(cache_dir)
     finally:
         server.stop()
 
@@ -525,39 +527,47 @@ def test_a_finished_conversation_is_released_when_no_writer_will_walk_it(tmp_pat
                      text), \
         ("nothing was released into the tier: the conversation the second request displaced is still in the pool:\n"
          + "\n".join(log_lines(text, "prompt cache:")[-10:]))
+    assert not on_disk, f"a release that the tier can hold wrote to the disk: {on_disk}"
 
 
 def test_a_grouped_record_from_the_seat_with_a_ram_tier_and_no_reply_end_write(tmp_path):
-    """The grouped shape keeps its promise with everything that could write at the edge switched off: a RAM tier
-    holds the conversation, write-through and the reply-end write are off, and the record the tier still owes is
-    grouped - written from the seat - so the next process reads its rows."""
+    """A tier too small to hold the state hands the conversation to the seat, in the configured shape: write-through
+    and the reply-end write are off, and the record it still owes is grouped - written from the seat - so the next
+    process reads its rows. A tier that can hold it writes nothing, which is the test below."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
 
-    # one lifetime, tier holding the conversation, no write-through and no reply-end write: whatever lands on disk
-    # is what the tier writes when it can no longer keep the conversation, or when it stops
+    # 1 MiB of tier against 0.43 MiB states: the first conversation it takes is the second's refusal, so the release
+    # that refuses is the seat write under test. No write-through, no reply-end write: the release is the only writer
     grew_path = str(tmp_path / "grow.log")
-    server = make_server(cache_dir, grew_path, reply_end="off")
+    server = make_server(cache_dir, grew_path, cache_ram=1, reply_end="off")
+    server.n_slots = 2
     server.start()
     try:
-        complete(server, PROMPT_A)
-        complete(server, PROMPT_B)
+        # three 0.43 MiB states fill a 1 MiB tier, and the release at the fourth launch is the one it refuses
+        for i, prompt in enumerate((PROMPT_A, PROMPT_B, PROMPT_C, PROMPT_D)):
+            complete(server, prompt)
+            wait_for_release(grew_path, i + 1)
+        mid = spill_files(cache_dir)
+        grew = read_log(grew_path)
     finally:
         server.stop()
 
-    files = spill_files(cache_dir)
-    assert files, \
-        f"a tier that stopped holding the conversation wrote nothing: {sorted(os.listdir(cache_dir))[:6]}"
-    grew = read_log(grew_path)
+    assert mid, \
+        f"the release wrote nothing while the server was still up: {sorted(os.listdir(cache_dir))[:6]}"
     assert ROWGROUPS_NEW.search(grew), \
         ("the record was not grouped even though that is the configured shape, so it went out as a whole state:\n"
-         + "\n".join(log_lines(grew, "L2:", "row group")[-25:]))
+         + "\n".join(log_lines(grew, "L2:", "row group", "prompt cache:")[-25:]))
 
+    # the third conversation is the one the tier refused, so its record is the one on disk: the rows are read back
+    # out of the packs. The reader has the same two seats as the writer - a record's key covers the slot geometry,
+    # so a one-seat reader is a different geometry and would not index these at all
     log = str(tmp_path / "read.log")
-    server = make_server(cache_dir, log, reply_end="off")
+    server = make_server(cache_dir, log, cache_ram=1, reply_end="off")
+    server.n_slots = 2
     server.start()
     try:
-        timings = complete(server, PROMPT_A)
+        timings = complete(server, PROMPT_C)
         text = read_log(log)
     finally:
         server.stop()
@@ -567,6 +577,40 @@ def test_a_grouped_record_from_the_seat_with_a_ram_tier_and_no_reply_end_write(t
         (f"the record did not come back through its row groups: {WHOLE_RESTORE.findall(text)}\n"
          + "\n".join(evidence[-25:]))
     assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
+
+
+def test_a_grouped_conversation_the_ram_tier_holds_writes_no_disk(tmp_path):
+    """The shape does not outrank the tier: a conversation the RAM tier can hold goes into an entry at its release,
+    and the seat writes nothing - the disk sees nothing while the server runs, whatever the shape says."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "held.log")
+
+    server = make_server(cache_dir, log, cache_ram=64, reply_end="off")
+    server.n_slots = 2
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        wait_for_release(log, 1)
+        complete(server, PROMPT_B)
+        wait_for_release(log, 2)
+        complete(server, PROMPT_C)
+        text = read_log(log)
+        on_disk = spill_files(cache_dir)
+        packs = glob.glob(os.path.join(cache_dir, "pkp-*.pack"))
+    finally:
+        server.stop()
+
+    assert re.search(r"prompt cache: save = \d+, load = \d+, f_keep = [-\d.]+, f_sim = [-\d.]+, [1-9]\d* entries",
+                     text), \
+        ("precondition: nothing was released, so nothing tested the tier:\n"
+         + "\n".join(log_lines(text, "prompt cache:")[-10:]))
+    assert not on_disk, \
+        f"the RAM tier could hold the conversation and a record was written while it ran: {on_disk}"
+    assert not packs, f"the RAM tier could hold the rows and they went to the packs: {packs}"
+    assert not log_lines(text, "L2: wrote through", "L2: spilled"), \
+        ("the RAM tier could hold the conversation and the seat wrote a record anyway:\n"
+         + "\n".join(log_lines(text, "L2:")[-25:]))
 
 
 def test_a_shutdown_with_write_through_off_writes_the_rows(tmp_path):
