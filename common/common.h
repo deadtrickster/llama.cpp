@@ -694,6 +694,11 @@ struct common_params {
     // 0 = write-through off, which is the default: a conversation is written when it leaves its seat, not every
     // turn. Measured on a day of production (phase 1): 83.9 % of the bytes write-through wrote were never read
     int32_t cache_wt_tokens      = 0;       // min tokens past the written point before a prefill chunk is written through (-1 = auto, 0 = off)
+    // the shape of the snapshot written when a conversation stops, is evicted or the server shuts down: grouped
+    // writes its rows into the packs and names them - the form write-through produces, which a restore reads
+    // through the row-group path - and whole writes one file holding the whole state. A conversation whose rows can
+    // no longer be read back from a seat is written whole either way, so a tier holds both forms
+    bool cache_record_grouped = true;
     // the row-group window: with it on, a write-through snapshot writes only the groups past the seat's written
     // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state
