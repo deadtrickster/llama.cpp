@@ -292,13 +292,26 @@ public:
         std::mutex                 mtx_;
         std::condition_variable    cv_;
         std::string                err_;
-        size_t                     turn_     = 0; // the next group the caller takes
+        size_t                     turn_      = 0; // the next group the caller takes
         size_t                     delivered_ = 0; // how many the caller has taken back: what frees a slot
-        size_t                     n_dev_    = 0;
-        size_t                     n_jobs_  = 0;
-        bool                       started_ = false;
-        bool                       stop_    = false;
-        bool                       failed_  = false;
+        size_t                     n_dev_     = 0;
+        size_t                     n_jobs_    = 0;
+        bool                       started_   = false;
+        bool                       stop_      = false;
+        bool                       failed_    = false;
+
+        // what the read cost, for the restore's phase line: the disk time and the verify time summed over the
+        // reader threads, and when the read began. Read by the caller once the drain is done
+        std::atomic<int64_t> disk_us_ {0};
+        std::atomic<int64_t> verify_us_ {0};
+        int64_t              began_us_ = 0;
+        int64_t              done_us_  = 0; // when the last group went out, so the wall stops there
+
+    public:
+        int64_t disk_us()   const { return disk_us_.load(); }
+        int64_t verify_us() const { return verify_us_.load(); }
+        // how long the read has been running, from begin() to now
+        int64_t wall_us()   const;
     };
 
     // a record took / dropped this group. nothing is reclaimable while a record holds it; the store never refs

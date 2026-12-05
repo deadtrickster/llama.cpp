@@ -1582,6 +1582,10 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     delivered_ = 0;
     failed_    = false;
     stop_      = false;
+    disk_us_   = 0;
+    verify_us_ = 0;
+    began_us_  = cache_pack_store::now_us();
+    done_us_   = 0;
 
     if (!store.locate(ids, want_, err_)) {
         failed_ = true;
@@ -1683,6 +1687,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     bool        ok  = false;
                     std::string why;
 
+                    const int64_t t_disk = cache_pack_store::now_us();
+
                     if (buf.reserve((size_t) cache_pack_store::align_up(l.size))) {
                         ok = l2_read_group_into(fd, direct, l.path, l.offset, l.size,
                                                 l2_group_dst{ buf.data(), buf.capacity() }, why);
@@ -1690,13 +1696,19 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                         why = "cannot allocate room for a group of " + l.path;
                     }
 
+                    disk_us_ += cache_pack_store::now_us() - t_disk;
+
                     if (ok) {
                         buf.commit(l.size);
 
                         uint64_t hi = 0;
                         uint64_t lo = 0;
 
+                        const int64_t t_hash = cache_pack_store::now_us();
+
                         hash128(buf.data(), l.size, hi, lo);
+
+                        verify_us_ += cache_pack_store::now_us() - t_hash;
 
                         if (hi != l.id.hash_hi || lo != l.id.hash_lo) {
                             ok  = false;
@@ -1733,6 +1745,14 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     return true;
 }
 
+int64_t cache_pack_store::stream::wall_us() const {
+    if (began_us_ == 0) {
+        return 0;
+    }
+
+    return (done_us_ != 0 ? done_us_ : cache_pack_store::now_us()) - began_us_;
+}
+
 bool cache_pack_store::stream::next(size_t & i, cache_group_bytes & buf, std::string & err) {
     if (!started_) {
         err = err_.empty() ? "the read is not running" : err_;
@@ -1740,6 +1760,10 @@ bool cache_pack_store::stream::next(size_t & i, cache_group_bytes & buf, std::st
     }
 
     if (turn_ >= want_.size()) {
+        if (done_us_ == 0) {
+            done_us_ = cache_pack_store::now_us();
+        }
+
         return false; // every group has been handed out
     }
 
@@ -1756,6 +1780,7 @@ bool cache_pack_store::stream::next(size_t & i, cache_group_bytes & buf, std::st
             // the caller cannot install over the hole
             err      = err_.empty() ? "the read stopped before the end" : err_;
             started_ = false;
+            done_us_ = cache_pack_store::now_us();
 
             return false;
         }

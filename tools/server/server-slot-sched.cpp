@@ -3725,7 +3725,8 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     // checkpoint with bytes but no payload behind them is worse than no checkpoint (load_tgt() answers true for it)
     const auto ckpts_before = state.prompt.checkpoints;
 
-    bool ok = false;
+    bool       ok     = false;
+    const int64_t t_read = ggml_time_us();
 
     try {
         ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
@@ -3735,6 +3736,8 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
         SRV_WRN(" - L2: reading %s: %s\n", state.spill_path.c_str(), err.what());
         corrupt = true;
     }
+
+    state.read_ms = (ggml_time_us() - t_read) / 1000; // what the restore's phase line prices
 
     if (!ok) {
         // whatever the read managed to write before it failed goes: the entry is a stub again and the caller
@@ -4248,6 +4251,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     size_t n_fetched = 0;
     size_t bytes     = 0;
     size_t n_dev     = 0;
+    int64_t install_us = 0; // what the spans cost, for the phase line below
 
     if (streamed) {
         // each group is installed as its read and verify finish: by the time the record's payload is in, the ring's
@@ -4269,7 +4273,12 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                 break;
             }
 
-            if (llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id) != buf.size()) {
+            const int64_t t_inst = ggml_time_us();
+            const size_t  n_inst = llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id);
+
+            install_us += ggml_time_us() - t_inst;
+
+            if (n_inst != buf.size()) {
                 pre->cancel();
                 rollback("a group of rows did not install");
 
@@ -4300,7 +4309,12 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                 continue;
             }
 
-            if (llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id) != bufs[i].size()) {
+            const int64_t t_inst = ggml_time_us();
+            const size_t  n_inst = llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id);
+
+            install_us += ggml_time_us() - t_inst;
+
+            if (n_inst != bufs[i].size()) {
                 rollback("a group of rows did not install");
 
                 return false;
@@ -4444,6 +4458,17 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
+
+    // the restore by phase, so a production log says where the time went without sampling the block device. The
+    // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
+    // the read took while the read overlapped the install
+    if (n_fetched > 0) {
+        SRV_INF(" - L2:   + phases: rows read %.0f ms (disk %.0f, verify %.0f), installed %.0f ms, "
+                "record %.0f ms, total %.0f ms\n",
+                streamed ? pre->wall_us() / 1000.0 : t_ms, pre != nullptr ? pre->disk_us() / 1000.0 : 0.0,
+                pre != nullptr ? pre->verify_us() / 1000.0 : 0.0, install_us / 1000.0,
+                (double) state.read_ms, (double) state.read_ms + t_ms);
+    }
 
     if (bytes_tail > 0) {
         SRV_INF(" - L2:   +%.3f MiB of tail rows past the last whole window, carried by the record itself\n",
