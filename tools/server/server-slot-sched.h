@@ -485,6 +485,10 @@ struct server_prompt_cache {
     // (--cache-idle-write-seconds). 0 = off
     int32_t idle_write_ms = 0;
 
+    // [wear] how often a new checkpoint STATE may be written past the deepest one the conversation already holds
+    // (--cache-ckpt-tokens). -1 = with every record, 0 = only at eviction, N = at most every N tokens
+    int32_t ckpt_tokens = -1;
+
     // the cadence until the first grouped snapshot prices it, and the ratio the price is set at
     static constexpr int32_t WT_AUTO_START = 4096;
     static constexpr int32_t WT_AUTO_RATIO = 2;
@@ -542,7 +546,8 @@ struct server_prompt_cache {
     // stage a snapshot of a live sequence's state at `n_tokens` prompt tokens and queue it to the disk tier.
     // The seat keeps its KV: the entry holds only the tokens that name the file. Returns 0 when the chunk was
     // skipped (no disk tier, permit exhausted, unserializable tokens) and the caller retries at the next boundary
-    size_t write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id);
+    size_t write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
+                         int ckpt_tokens = -1, int recorded_ckpt = 0, int * chosen_ckpt = nullptr);
 
     // the group form of the above: the groups past `groups_in` go through the position-window serializer into
     // the pack store and the record names them; an empty hash in `groups_out` is a window that held no rows.
@@ -557,7 +562,8 @@ struct server_prompt_cache {
                                 std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0,
                                 int n_whole_prev = -1, const std::vector<cache_group_id> & draft_in = {},
                                 std::vector<cache_group_id> * draft_out = nullptr, wt_record * rec = nullptr,
-                                int trigger = L2_WEAR_PER_TURN);
+                                int trigger = L2_WEAR_PER_TURN, int ckpt_tokens = -1, int recorded_ckpt = 0,
+                                int * chosen_ckpt = nullptr);
 
     // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
     // that is far behind its list walks the distance in chunks instead of one copy of the conversation.
