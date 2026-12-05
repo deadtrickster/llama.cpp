@@ -5,6 +5,7 @@
 
 #include "cache-pack.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1102,6 +1103,167 @@ static void test_read_direct_range() {
     printf("\n");
 }
 
+//
+// the streaming read: the caller installs a group while the ones after it are still coming off the disk, so a
+// restore holds a ring of groups instead of all of them. What has to hold is the order - a group comes out at the
+// same index it was asked for, after every group before it and before every group after it - and that a group the
+// store cannot produce stops the stream at its turn, so no caller installs past the hole
+//
+static void test_read_stream(const std::string & dir_a, const std::string & dir_b) {
+    SECTION("the restore's streaming read");
+
+    std::error_code ec;
+
+    std::filesystem::create_directories(dir_b, ec);
+
+    {
+        cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW);
+
+        std::string err;
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        const std::vector<size_t> sizes = { 5120, 4096, 100, 8192, 5120, 4096, 300, 8192 };
+
+        std::vector<cache_group_id>       ids;
+        std::vector<std::vector<uint8_t>> expect;
+
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            const auto payload = make_payload((llama_pos) i * WINDOW, 7, sizes[i]);
+
+            cache_group_append res;
+
+            if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+                CHECK(false, "append %zu: %s", i, err.c_str());
+                return;
+            }
+
+            ids.push_back(res.id);
+            expect.push_back(payload);
+        }
+
+        // a ring smaller than the list, drained in order: every group, at its own index, with its own bytes
+        for (const size_t ring : { 2u, 3u, 8u }) {
+            cache_pack_store::stream s;
+
+            CHECK(s.begin(store, ids, ring), "the stream did not start with a ring of %zu", ring);
+
+            std::vector<char> seen(ids.size(), 0);
+            size_t            n_out = 0;
+
+            for (;;) {
+                size_t             i = 0;
+                cache_group_bytes  buf;
+                std::string        why;
+
+                if (!s.next(i, buf, why)) {
+                    CHECK(why.empty(), "the stream failed on a store that holds every group: %s", why.c_str());
+                    break;
+                }
+
+                CHECK(i < ids.size(), "the stream handed out index %zu of %zu", i, ids.size());
+                CHECK(i == n_out, "the stream handed out group %zu when %zu was next", i, n_out);
+
+                if (i < expect.size()) {
+                    CHECK(buf.size() == expect[i].size(), "group %zu came back as %zu bytes, expected %zu", i,
+                          buf.size(), expect[i].size());
+                    CHECK(buf.size() == expect[i].size() &&
+                          memcmp(buf.data(), expect[i].data(), expect[i].size()) == 0,
+                          "group %zu does not hold the bytes that were written", i);
+                    seen[i] = 1;
+                }
+
+                n_out++;
+            }
+
+            CHECK(n_out == ids.size(), "the stream handed out %zu of %zu groups", n_out, ids.size());
+            CHECK(std::count(seen.begin(), seen.end(), 1) == (ptrdiff_t) ids.size(),
+                  "the stream skipped a group");
+            CHECK(s.n_devices() == 2, "the stream read from %zu device(s), expected the pool's 2", s.n_devices());
+        }
+
+        // a group the store cannot produce stops the stream at its turn: the groups before it were handed out, and
+        // nothing at or after it is, which is what keeps a caller from installing past the hole
+        const auto pack = current_pack_path(store);
+
+        patch_byte(pack, 8192);
+
+        cache_pack_store::stream torn;
+
+        CHECK(torn.begin(store, ids, 4), "the stream did not start over a damaged store");
+
+        size_t    n_before = 0;
+        bool      failed   = false;
+        std::string why;
+
+        for (;;) {
+            size_t            i = 0;
+            cache_group_bytes buf;
+
+            if (!torn.next(i, buf, why)) {
+                failed = true;
+                break;
+            }
+
+            CHECK(i == n_before, "the damaged stream handed out group %zu when %zu was next", i, n_before);
+            n_before++;
+        }
+
+        CHECK(failed, "the stream of a damaged store ran to the end");
+        CHECK(!why.empty(), "a stream that stopped said nothing about it");
+        CHECK(n_before < ids.size(), "the stream handed out all %zu groups of a damaged store", ids.size());
+    }
+
+    // and the same stream over one directory, so the failure is at a known turn: everything lands in one pack, at
+    // 4 KiB-aligned offsets, and the second group's payload starts at 8192
+    {
+        cache_pack_store store(dir_a + "-single", MODEL, WINDOW);
+
+        std::string err;
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        std::vector<cache_group_id> ids;
+
+        for (size_t i = 0; i < 4; ++i) {
+            const auto payload = make_payload((llama_pos) i * WINDOW, 9, 5120);
+
+            cache_group_append res;
+
+            if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+                CHECK(false, "append %zu: %s", i, err.c_str());
+                return;
+            }
+
+            ids.push_back(res.id);
+        }
+
+        patch_byte(current_pack_path(store), 8192); // the second group's own bytes
+
+        cache_pack_store::stream s;
+
+        CHECK(s.begin(store, ids, 4), "the stream did not start");
+
+        size_t            i = 0;
+        cache_group_bytes buf;
+        std::string        why;
+
+        CHECK(s.next(i, buf, why), "the stream dropped the group before the damaged one: %s", why.c_str());
+        CHECK(i == 0, "the first group came out at index %zu", i);
+
+        CHECK(!s.next(i, buf, why), "the stream read past a group with a byte changed under it");
+        CHECK(!why.empty(), "a refused group said nothing about why");
+    }
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -1114,6 +1276,7 @@ int main(void) {
     { test_dir d("window");  test_window_is_part_of_the_key(d.str()); }
     { test_dir d("many");    test_dir e("many-b"); test_read_many(d.str(), e.str()); }
     { test_dir d("into");    test_dir e("into-b"); test_read_many_into(d.str(), e.str()); }
+    { test_dir d("stream");  test_dir e("stream-b"); test_read_stream(d.str(), e.str()); }
     { test_read_direct_range(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);

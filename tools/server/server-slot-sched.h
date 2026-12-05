@@ -677,40 +677,16 @@ struct server_prompt_cache {
     bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt = nullptr);
 
     // a row-group read in flight: the groups are read and verified on other threads while this thread reads the
-    // record's payload off the file. Nothing is installed from here - the reader that started it joins it and hands
-    // the buffers to install_groups(), which installs them in the record's order
-    struct l2_rows_read {
-        std::thread                    worker;
-        std::vector<cache_group_bytes> bufs;
-        std::string                    err;
-        size_t                         n_dev  = 0;
-        bool                           begun  = false;
-
-        void join() {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
-
-        ~l2_rows_read() {
-            join();
-        }
-
-        l2_rows_read() = default;
-        l2_rows_read(const l2_rows_read &) = delete;
-        l2_rows_read & operator=(const l2_rows_read &) = delete;
-    };
-
-    // start reading an entry's rows on another thread, for a restore whose payload is read on this one. The store
-    // is the one install_groups() would use, peers included; a read that finds nothing to do leaves `begun` false
-    void begin_rows_read(server_prompt_cache_state & state, l2_rows_read & out);
+    // record's payload off the file, and the caller installs each one as it becomes ready. Nothing is installed by
+    // the stream itself: install_groups() drains it in the record's order
+    void begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out);
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
     // restore gets that from state_read(). False on a missing or mis-hashing group, after a rollback to empty.
-    // `pre` is a read already in flight: joined here, and its buffers installed instead of reading again
+    // `pre` is a read already in flight: drained here, each group installed as its read finished
     bool install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_context * ctx_dft,
-            llama_seq_id seq_id, l2_rows_read * pre = nullptr);
+            llama_seq_id seq_id, cache_pack_store::stream * pre = nullptr);
 
     // punch the row groups no record names any more. Driven by the disk budget (trim_disk), not by every drop:
     // a punch costs a syscall per group and the moment it matters is when the tier is full. Nothing before

@@ -4151,7 +4151,7 @@ bool server_prompt_cache::l2_record_meta::same_record(const server_prompt_cache_
     return spill_path == st.spill_path && n_tokens == (int) st.prompt.n_tokens() && groups == st.groups;
 }
 
-void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, l2_rows_read & out) {
+void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out) {
     if (state.groups.empty()) {
         return;
     }
@@ -4166,19 +4166,23 @@ void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, l2_
         return;
     }
 
-    // the ids are copied: the thread must not read the entry, which the ladder may take while the payload of an
-    // unrelated record is being read. The store holds the groups alive through the entry's own references
-    out.begun  = true;
-    out.worker = std::thread([rows, ids = state.groups, &out] {
-        out.n_dev = rows->read_many(ids, out.bufs, out.err);
-    });
+    // how many groups are in flight at once. Four reads per device is where a stream over these drives stops
+    // improving, and the ring is also what the restore holds in memory: eight groups of a production window is
+    // ~60 MiB, where one buffer per group was gigabytes
+    size_t ring = 8;
+
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_RING")) {
+        ring = (size_t) std::max(1, std::atoi(env));
+    }
+
+    out.begin(*rows, state.groups, ring);
 }
 
 bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
-        llama_context * ctx_dft, llama_seq_id seq_id, l2_rows_read * pre) {
-    if (pre != nullptr) {
-        pre->join(); // the rows were read while the record's payload was; nothing else waits on them yet
-    }
+        llama_context * ctx_dft, llama_seq_id seq_id, cache_pack_store::stream * pre) {
+    // whether the rows are already being read, so this call installs each group as it lands rather than reading
+    // them all first: the payload of a record and its rows are two files, and neither waits on the other
+    const bool streamed = pre != nullptr && pre->started();
 
     if (ctx == nullptr || seq_id < 0) {
         return false;
@@ -4241,47 +4245,72 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         }
     }
 
-    // every group of the record in one call: the store looks up where each lives and then reads each pack file on
-    // several threads at once, directly into these buffers, so a conversation whose rows sit on two devices comes
-    // back at the speed of both and the bytes the install copies are the bytes the drive returned. All the buffers
-    // are in memory at once while they are read - the single-file spill path did the same with the same bytes - and
-    // each is let go as soon as it is installed
-    std::vector<cache_group_bytes> bufs;
-    std::string                    err;
-    size_t                         n_dev = 0;
-
-    if (pre != nullptr && pre->begun) {
-        // read while this thread was reading the record's own payload: same bytes, same order, and the two halves
-        // of a restore no longer queue behind each other
-        bufs  = std::move(pre->bufs);
-        err   = std::move(pre->err);
-        n_dev = pre->n_dev;
-    } else {
-        n_dev = rows->read_many(state.groups, bufs, err);
-    }
-
-    if (!err.empty()) {
-        rollback(err.c_str());
-        return false;
-    }
-
     size_t n_fetched = 0;
     size_t bytes     = 0;
+    size_t n_dev     = 0;
 
-    for (size_t i = 0; i < bufs.size(); ++i) {
-        if (bufs[i].empty()) {
-            continue;
+    if (streamed) {
+        // each group is installed as its read and verify finish: by the time the record's payload is in, the ring's
+        // first groups already are, and the rest arrive while the earlier ones install. A group that cannot be read
+        // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
+        for (;;) {
+            size_t            i = 0;
+            cache_group_bytes buf;
+            std::string       why;
+
+            if (!pre->next(i, buf, why)) {
+                if (!why.empty()) {
+                    pre->cancel();
+                    rollback(why.c_str());
+
+                    return false;
+                }
+
+                break;
+            }
+
+            if (llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id) != buf.size()) {
+                pre->cancel();
+                rollback("a group of rows did not install");
+
+                return false;
+            }
+
+            n_fetched++;
+            bytes += buf.size();
         }
 
-        if (llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id) != bufs[i].size()) {
-            rollback("a group of rows did not install");
+        n_dev = pre->n_devices();
+    } else {
+        // every group of the record in one call, for a caller that started no stream: the store looks up where each
+        // lives and reads each pack file on several threads at once, directly into these buffers
+        std::vector<cache_group_bytes> bufs;
+        std::string                    err;
+
+        n_dev = rows->read_many(state.groups, bufs, err);
+
+        if (!err.empty()) {
+            rollback(err.c_str());
+
             return false;
         }
 
-        n_fetched++;
-        bytes += bufs[i].size();
+        for (size_t i = 0; i < bufs.size(); ++i) {
+            if (bufs[i].empty()) {
+                continue;
+            }
 
-        bufs[i].release();
+            if (llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id) != bufs[i].size()) {
+                rollback("a group of rows did not install");
+
+                return false;
+            }
+
+            n_fetched++;
+            bytes += bufs[i].size();
+
+            bufs[i].release();
+        }
     }
 
     // the rows past the last whole window, which no group names and this record carries. A span like any
@@ -4407,7 +4436,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
 
     if (n_fetched > 0) {
         snprintf(src, sizeof(src), ", read from %zu device%s%s", n_dev, n_dev == 1 ? "" : "s",
-                 (pre != nullptr && pre->begun) ? " while the record's payload was" : "");
+                 streamed ? " while the record's payload was" : "");
     } else {
         src[0] = '\0';
     }
@@ -5526,7 +5555,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         // grouped record still reads here for now (its rows come from the pack store inside install_groups)
         std::shared_ptr<l2_fetch_job> staged;
         // a grouped entry's rows, read on another thread while this one reads the record's payload
-        l2_rows_read rows_read;
+        cache_pack_store::stream rows_read;
         // only an entry whose bytes are NOT in RAM: `spilled()` is "has a file", which is also true of a mirrored
         // entry - one that is in the tier and on disk. A RAM hit must stay the in-loop path it always was; sending
         // it through the mover would turn it into a disk read, a seat hand-back and a defer
