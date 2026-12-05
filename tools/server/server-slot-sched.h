@@ -216,6 +216,9 @@ bool l2_same_directory(const std::string & a, const std::string & b);
 
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0) {
+        // --cache-ram 0 with a disk directory is the disk tier on its own, where no entry may hold RAM: 0 and -1
+        // (no limit) can no longer both mean limit_size = 0
+        this->ram_tier     = limit_size_mib != 0;
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : (size_t) limit_size_mib);
         this->limit_tokens = limit_tokens;
         this->disk_dir     = std::move(disk_dir);
@@ -225,6 +228,10 @@ struct server_prompt_cache {
     ~server_prompt_cache();
 
     std::list<server_prompt_cache_state> states;
+
+    // the RAM tier keeps entries resident. false = --cache-ram 0 with a disk tier configured: files and the index of
+    // them only, and alloc() refuses, so a restore's state lives in the seat it was installed into
+    bool ram_tier = true;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
