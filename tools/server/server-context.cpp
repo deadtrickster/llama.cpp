@@ -388,7 +388,8 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), *wt_groups,
                     ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
                     wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
-                    wt_draft_groups != nullptr ? &draft_out : nullptr) > 0) {
+                    wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
+                    /*trigger*/ L2_WEAR_EVICT) > 0) {
             return true;
         }
     }
@@ -453,6 +454,10 @@ struct server_sequence {
     // how far write-through had reached when the seat handed the prompt over; the seat's own count is the
     // live one, this one waits with the prompt and returns on re-seat
     int wt_n_tokens = 0;
+
+    // [wear] a write-through record held back by --cache-wt-delay, carried with the prompt like the cursor above
+    int     wt_pending_tokens = 0;
+    int64_t wt_pending_due_ms = 0;
 
     // the whole windows the seat had seen at its last write-through pass: the ones it has written fewer than are
     // its backlog, which a pass walks a chunk of; the rest it made whole itself and writes in full
@@ -656,6 +661,11 @@ struct server_slot {
     // prefill the conversation has no cache entry - the KV is in the pool
     int wt_n_tokens = 0;
 
+    // [wear] a write-through record held back by --cache-wt-delay: the length it would be written at, and when
+    // its clock runs out. A newer record replaces it and restarts the clock; 0 tokens = nothing waiting
+    int     wt_pending_tokens = 0;
+    int64_t wt_pending_due_ms = 0;
+
     // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
@@ -737,6 +747,8 @@ struct server_slot {
                 wt_groups.clear();
                 wt_draft_groups.clear();
                 wt_n_whole = 0;
+                wt_pending_tokens = 0;
+                wt_pending_due_ms = 0;
             }
 
             prompt_cache.loaded_groups.clear();
@@ -763,6 +775,8 @@ struct server_slot {
         wt_draft_groups.clear();
         wt_n_recorded = 0;
         wt_n_whole = 0;
+        wt_pending_tokens = 0; // and so is a record that was waiting to be written from it
+        wt_pending_due_ms = 0;
         // [draft-heal] the seat holds no conversation now, so it has no window and no heal to report
         draft_win_n   = 0;
         draft_win_acc = 0;
@@ -1141,6 +1155,10 @@ struct server_slot {
         wt_n_recorded   = 0;
         s.wt_n_whole  = wt_n_whole;
         wt_n_whole    = 0;
+        s.wt_pending_tokens = wt_pending_tokens;   // a held record travels with the conversation too
+        s.wt_pending_due_ms = wt_pending_due_ms;
+        wt_pending_tokens   = 0;
+        wt_pending_due_ms   = 0;
 
         if (mid_flight) {
             // a clone, not a move: llama_set_sampler() initializes a backend sampler chain and asserts on a second
@@ -1229,6 +1247,10 @@ struct server_slot {
         s.wt_n_recorded = 0;
         wt_n_whole    = s.wt_n_whole;
         s.wt_n_whole  = 0;
+        wt_pending_tokens = s.wt_pending_tokens;   // and a record that was waiting to be written from it
+        s.wt_pending_tokens = 0;
+        wt_pending_due_ms = s.wt_pending_due_ms;
+        s.wt_pending_due_ms = 0;
 
         if (!s.mid_flight()) {
             return;
@@ -2577,6 +2599,9 @@ private:
             prompt_cache->group_tokens = params_base.cache_group_tokens;
             prompt_cache->disk_peers   = params_base.cache_disk_peer;
             prompt_cache->record_tokens = params_base.cache_record_tokens;
+            // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
+            prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
+            prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;
 
@@ -7085,8 +7110,11 @@ private:
             return;
         }
 
-        if (prompt_cache->wt_tokens <= 0 && prompt_cache->group_tokens <= 0) {
-            return; // neither form of write-through is on
+        if (prompt_cache->wt_tokens <= 0) {
+            // --cache-wt-tokens 0 is "never", and `force` means "ignore the boundary", not "ignore the policy":
+            // the end of a reply is still a turn, and with write-through off the conversation is written by the
+            // edge that drops it instead
+            return;
         }
 
         // the prefix the state covers: positions run 0..n-1 through a prefill, and the prompt is the shorter
@@ -7139,6 +7167,25 @@ private:
             return;
         }
 
+        // [wear] --cache-wt-delay: the record waits, and a newer one replaces it and restarts its clock. What is
+        // held is a length and a deadline, never staged bytes: the state stays in the seat's KV, so the permit is
+        // untouched while it waits and the write that finally runs covers the whole wait at once
+        if (!force && prompt_cache->wt_delay_ms > 0) {
+            const int64_t now = ggml_time_ms();
+
+            if (n_snap > slot.wt_pending_tokens) {
+                slot.wt_pending_tokens = n_snap;
+                slot.wt_pending_due_ms = now + prompt_cache->wt_delay_ms;
+            }
+
+            if (now < slot.wt_pending_due_ms) {
+                return;
+            }
+        }
+
+        slot.wt_pending_tokens = 0;
+        slot.wt_pending_due_ms = 0;
+
         size_t staged = 0;
 
         if (grouped) {
@@ -7186,7 +7233,10 @@ private:
     }
 
     void prompt_write_through() {
-        if (!prompt_cache || (prompt_cache->wt_tokens <= 0 && prompt_cache->group_tokens <= 0)) {
+        // --cache-wt-tokens 0 is "never": no chunk, no record, no idle walk. Row groups used to keep the writer
+        // alive on their own, and a cadence of 0 is a boundary every pass crosses, so the tier wrote a record per
+        // pass with write-through nominally off
+        if (!prompt_cache || prompt_cache->wt_tokens <= 0) {
             return;
         }
 
@@ -7196,12 +7246,33 @@ private:
             }
         }
 
+        prompt_write_pending();
+
         // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass
         // is already paid for, and the chunk is bounded
         for (auto * s : seq_evictable()) {
             if (seq_walk_pending(*s) && prompt_walk_idle(*s)) {
                 break;
             }
+        }
+    }
+
+    // [wear] the held write-through records whose clock has run out. A seat that has finished its prefill is
+    // decoding, and no prompt batch runs to carry the write, so this is asked once per pass and not only after a
+    // batch: without it --cache-wt-delay would hold a record until the conversation's next turn
+    void prompt_write_pending() {
+        if (!prompt_cache || prompt_cache->wt_delay_ms <= 0) {
+            return;
+        }
+
+        const int64_t now = ggml_time_ms();
+
+        for (auto & slot : slots) {
+            if (slot.wt_pending_tokens <= 0 || now < slot.wt_pending_due_ms) {
+                continue;
+            }
+            // forced: the decision was taken when the record was held, and the seat's state has only grown since
+            prompt_write_through_slot(slot, /*force*/ true);
         }
     }
 
@@ -7370,6 +7441,11 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        // [wear] a write-through record held by --cache-wt-delay whose clock has run out goes now, on this pass:
+        // the loop is the only thread that may touch a seat, and an idle pass is exactly when a held record's
+        // deadline is most likely to have passed unseen
+        prompt_write_pending();
 
         // [l2-mirror] periodic write-through, so a hard kill / OOM / power loss loses at most
         // --cache-spill-seconds of the RAM tier instead of all of it. the entries stay resident - a

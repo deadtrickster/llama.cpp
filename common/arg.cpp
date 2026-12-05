@@ -1923,6 +1923,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RECORD_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-wt-delay"}, "N",
+        string_format("[cache-wt] seconds a write-through record waits before its write starts. A newer record of "
+            "the same conversation replaces the waiting one and restarts the clock, so a conversation that turns "
+            "every few seconds writes nothing until it stops growing; an eviction or a shutdown flushes at once. "
+            "Measured on a day of production (phase 1): 83.9%% of record bytes were never read back and the median "
+            "life of an unread record was 6.9 s, so a delay of 60 s skips most of them at the cost of a crash "
+            "window of the same length. 0 = write immediately (default: %d). Requires --slot-save-path",
+            params.cache_wt_delay_s),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-wt-delay must be non-negative");
+            }
+            params.cache_wt_delay_s = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_WT_DELAY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-chunk-tokens"}, "N",
+        string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "
+            "chunk is rows a later record would name anyway, so below some size it is a second copy of a "
+            "conversation that fits in one record. -1 = no threshold, every prefill chunks as it always has "
+            "(default: %d); 0 = never chunk, so rows reach the disk only with a record. Requires "
+            "--cache-group-tokens", params.cache_chunk_tokens),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("cache-chunk-tokens must be -1 (no threshold), 0 (never) or a "
+                                            "positive size");
+            }
+            params.cache_chunk_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CHUNK_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-wt-permit-mib"}, "N",
         string_format("[cache-wt] host MiB the write-through writer may stage at once; past it a chunk is "
             "skipped, never waited on. 0 = RAM/128 clamped to 128..1024 MiB (default: %d). "
