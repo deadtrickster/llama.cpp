@@ -7364,8 +7364,14 @@ private:
     }
 
     // a finished conversation whose group list is behind its windows: the rest of its walk is still to do, and
-    // its record lands once the list reaches the tip
+    // its record lands once the list reaches the tip. Only when a writer will actually walk them: with write-through
+    // off and the reply-end write off nothing ever writes those windows, so counting them as a walk in progress kept
+    // the idle valve from releasing a finished conversation at all - its cells stayed resident until pressure forced
+    // an eviction, which is RAM and disk the conversation did not need
     bool seq_walk_pending(const server_sequence & s) const {
+        if (!prompt_cache || (prompt_cache->wt_tokens == 0 && !prompt_cache->write_at_reply_end)) {
+            return false;
+        }
         return seq_windows_left(s) > 0;
     }
 

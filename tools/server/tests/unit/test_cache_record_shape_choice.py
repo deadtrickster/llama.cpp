@@ -483,6 +483,50 @@ def test_a_second_turn_rewrites_no_group_the_first_one_wrote(tmp_path):
          f"a window this conversation already put on disk is named, not written again")
 
 
+def wait_for_release(log: str, n: int, timeout_s: float = 15.0) -> None:
+    """a slot stops processing a moment after its reply is dispatched, and only then is its conversation evictable;
+    the idle valve at the next launch is what releases it, so every request here waits for the one before it"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if read_log(log).count("stop processing") >= n:
+            return
+        time.sleep(0.01)
+    pytest.fail(f"the slot never finished releasing a conversation:\n"
+                + "\n".join(log_lines(read_log(log), "slot")[-10:]))
+
+
+def test_a_finished_conversation_is_released_when_no_writer_will_walk_it(tmp_path):
+    """With write-through off and the reply-end write off nothing ever writes a conversation's windows, so counting
+    them as a walk still in progress held the idle valve off for good and the conversation's cells stayed resident.
+    The release at the next request is what puts it in the tier - and it takes an entry, so nothing is written."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "release.log")
+
+    # two seats: a conversation is only released when the launch is not reusing its own seat, so the next request
+    # has to land on another one for the release to happen at all
+    server = make_server(cache_dir, log, reply_end="off", cache_ram=64)
+    server.n_slots = 2
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        wait_for_release(log, 1)
+        complete(server, PROMPT_B)
+        wait_for_release(log, 2)
+        complete(server, PROMPT_C)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert not log_lines(text, "keeps its cells"), \
+        ("the idle valve was told a walk was pending while no writer would ever walk it:\n"
+         + "\n".join(log_lines(text, "cache_idle_s", "walk")[-10:]))
+    assert re.search(r"prompt cache: save = \d+, load = \d+, f_keep = [-\d.]+, f_sim = [-\d.]+, [1-9]\d* entries",
+                     text), \
+        ("nothing was released into the tier: the conversation the second request displaced is still in the pool:\n"
+         + "\n".join(log_lines(text, "prompt cache:")[-10:]))
+
+
 def test_a_grouped_record_from_the_seat_with_a_ram_tier_and_no_reply_end_write(tmp_path):
     """The grouped shape keeps its promise with everything that could write at the edge switched off: a RAM tier
     holds the conversation, write-through and the reply-end write are off, and the record the tier still owes is
