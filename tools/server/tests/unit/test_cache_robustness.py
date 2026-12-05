@@ -335,3 +335,43 @@ def test_a_record_whose_file_is_gone_is_dead_not_transient(tmp_path):
          f"{reopened[:3]}")
     assert log_lines(text, "is gone"), \
         (f"a record with no file was not said to be dead: {log_lines(text, 'cannot reopen')[:3]}")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R3S-05: a release whose windows are all on the disk still saves the whole state
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_release_whose_windows_are_on_the_disk_saves_only_the_record(tmp_path):
+    """Every window of this conversation is already in the packs when the seat is released, so the release has
+    nothing to extract - and nothing to copy but the little a span cannot carry."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    warm = make_server(cache_dir, str(tmp_path / "warm.log"))
+    warm.start()
+    try:
+        tok = warm.make_request("POST", "/tokenize", data={"content": PROMPT})
+        assert tok.status_code == 200, tok.body
+        ids = tok.body["tokens"]
+        assert len(ids) >= 128, f"precondition: the prompt is too short: {len(ids)}"
+        prompt = ids[:128]           # four whole windows of 32, and not one token past them
+    finally:
+        warm.stop()
+
+    log = str(tmp_path / "release.log")
+    server = make_server(cache_dir, log, record_tokens=200)   # every pass of this prefill is a chunk
+    server.start()
+    try:
+        res = server.make_request("POST", "/completion",
+                                  data={"prompt": prompt, "n_predict": 1, "cache_prompt": True})
+        assert res.status_code == 200, res.body
+        text = wait_for_log(log, "wrote through", 20.0)
+        settle(cache_dir)
+    finally:
+        server.stop()
+
+    assert [l for l in log_lines(text, "wrote through") if "128 tokens" in l], \
+        (f"the release saved the whole state instead of the record that names the windows: "
+         f"{log_lines(text, 'wrote through', 'spilled', 'mirrored')[-6:]}")
+    assert [p for p in records(cache_dir) if "-128-" in os.path.basename(p)], \
+        f"no record names the windows the packs hold: {records(cache_dir)}"

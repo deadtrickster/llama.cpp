@@ -1957,10 +1957,13 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         }
     }
 
-    if ((int) groups.size() == n_groups_all && !(tail && n_tokens > n_groups_all * group_tokens)) {
-        // every whole window this snapshot could cover is already named. writing the list again would make a
-        // new record naming the same groups for nothing, and the rows between the last boundary and the tip
-        // are not a window yet
+    // every whole window this snapshot could cover is already named: writing the list again would make a new
+    // record naming the same groups for nothing, and the rows between the last boundary and the tip are not a
+    // window yet. A release is the exception when no record covers them: its caller would otherwise save the whole
+    // state, copying every row the packs hold, only to persist the little a span cannot carry
+    const bool needs_record = tail && (rec == nullptr || !rec->written) && n_tokens == n_groups_all * group_tokens;
+
+    if ((int) groups.size() == n_groups_all && !(tail && n_tokens > n_groups_all * group_tokens) && !needs_record) {
         return 0;
     }
 
