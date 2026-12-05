@@ -1,0 +1,361 @@
+"""--cache-record-shape: the form of the snapshot a conversation's end, an eviction or a shutdown writes.
+
+Grouped (the default) writes its rows into the packs and names them - the form write-through produces - so a
+restore after a plain eviction or shutdown reads them through the row-group path. Whole writes one file holding the
+whole state, which is what the tier did before the flag existed. A conversation whose rows cannot be read back from
+a seat is written whole either way, so one tier holds both forms and a restore of either is correct.
+"""
+
+import glob
+import os
+import re
+import shutil
+
+import pytest
+from utils import *
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+GROUP_TOKENS = 32
+RAM_MIB = 1
+N_CTX = 512
+
+PROMPT_A = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 10
+# a second conversation: different text, so the two do not share a record name or a group
+PROMPT_B = "A stream of cold water runs under the old stone bridge and the mill wheel turns all day. " * 10
+# a whole-state record of a recurrent model resumes only past its tip, so the request that reads one goes one word
+# further than the conversation it holds
+PROMPT_A_EXT = PROMPT_A + " And then the quick brown fox jumps over the lazy dog again."
+
+# a record's completion line, section by section: the main section of a grouped record is the state a span cannot
+# carry, of a whole record it is the whole KV
+WROTE = re.compile(
+    r"L2: (?:wrote through|spilled|mirrored)\s+(\d+) tokens \(([\d.]+) MiB: main ([\d.]+), draft ([\d.]+), "
+    r"checkpoints ([\d.]+) in (\d+), tail ([\d.]+)\)")
+# the grouped marker: how many of a record's row groups were new, over how many it names
+ROWGROUPS_NEW = re.compile(r"\+ (\d+) of (\d+) row groups new")
+# the grouped restore, and the phase split it prints
+ROWGROUP_RESTORE = re.compile(r"L2: restored\s+(\d+) tokens as (\d+) row group")
+PHASES = re.compile(r"phases: rows read ([\d.]+) ms \(disk ([\d.]+), verify ([\d.]+)\), installed ([\d.]+) ms, "
+                    r"record ([\d.]+) ms, total ([\d.]+) ms")
+# the whole-state restore: one payload, in milliseconds
+WHOLE_RESTORE = re.compile(r"L2: restored\s+(\d+) tokens \(([\d.]+) MiB\) in (\d+) ms")
+SPILL_NAME = re.compile(r"-(\d+)-[0-9a-f]{16}\.spill$")
+
+
+def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens: int = 0,
+                group_tokens: int = GROUP_TOKENS, n_predict: int = 4,
+                attention: bool = False) -> ServerProcess:
+    if attention:
+        # an attention-only model, already in the test cache: a whole-state record of a recurrent one resumes only
+        # past its tip, and a test about the shape of a record wants the request to be served, not refused
+        sp = ServerPreset.tinyllama2()
+        sp.n_ctx = 256
+    else:
+        if not os.path.exists(MODEL):
+            pytest.skip(f"test model not available: {MODEL}")
+        sp = ServerProcess()
+        sp.model_file = MODEL
+        sp.model_hf_repo = None
+        sp.model_hf_file = None
+        sp.model_alias = "qwen4exp"
+        sp.offline = True
+    sp.n_gpu_layer = 0            # CPU only: this box serves a production model on its GPUs
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 256 if attention else N_CTX
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.n_predict = n_predict
+    sp.cache_ram = RAM_MIB
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.kv_unified = True
+    sp.cache_wt_tokens = wt_tokens          # off: the record is written when the conversation stops
+    sp.cache_group_tokens = group_tokens
+    sp.cache_record_shape = shape
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "n_predict": n_predict, "cache_prompt": True})
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body["timings"]
+
+
+def read_log(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def spill_files(cache_dir: str) -> list[str]:
+    return sorted(glob.glob(os.path.join(cache_dir, "l2p-*.spill")))
+
+
+def log_lines(text: str, *needles: str) -> list[str]:
+    return [line for line in text.splitlines() if any(needle in line for needle in needles)]
+
+
+def records(text: str) -> list[tuple[int, float, float, int]]:
+    """(tokens, total MiB, main MiB, row groups named) for every record that landed"""
+    out = []
+    for m in WROTE.finditer(text):
+        out.append((int(m.group(1)), float(m.group(2)), float(m.group(3)), 0))
+    for m in ROWGROUPS_NEW.finditer(text):
+        if out:
+            t = out[-1]
+            out[-1] = (t[0], t[1], t[2], int(m.group(2)))
+    return out
+
+
+def write_a_conversation(cache_dir: str, log: str, prompt: str = PROMPT_A, shape: str | None = None,
+                         attention: bool = False) -> None:
+    """one turn on a server of its own, with write-through off: the record is written when the reply ends"""
+    server = make_server(cache_dir, log, shape=shape, attention=attention)
+    server.start()
+    try:
+        complete(server, prompt)
+    finally:
+        server.stop()
+
+
+def test_an_eviction_leaves_the_rows_on_disk_not_a_whole_state(tmp_path):
+    """With write-through off and the default shape, the snapshot a conversation's end writes is its row groups, so
+    an eviction later has nothing to write and the restore after it comes through the row-group path."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "one.log")
+
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        # the second conversation takes the seat, which is the edge that drops the first one's entry
+        complete(server, PROMPT_B)
+        # and back: A comes off the disk tier, its slot now free
+        timings = complete(server, PROMPT_A)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    recs = records(text)
+    assert recs, f"no record landed at all:\n" + "\n".join(evidence[-25:])
+
+    named = [r for r in recs if r[3] > 0]
+    assert named, \
+        (f"no record named row groups although the shape is the default: a conversation written when it stops is "
+         f"written whole: {recs}\n" + "\n".join(evidence[-25:]))
+
+    tokens, total, main, groups = max(named, key=lambda r: r[0])
+    assert main < total, \
+        (f"the {tokens}-token record holds {main:.3f} MiB of main section out of {total:.3f} MiB: the whole state "
+         f"is in the file, not only the part a span cannot carry: {recs}")
+
+    restored = ROWGROUP_RESTORE.search(text)
+    assert restored, \
+        (f"the evicted conversation did not come back through its row groups: "
+         f"{WHOLE_RESTORE.findall(text)}\n" + "\n".join(evidence[-25:]))
+    assert PHASES.search(text), \
+        f"the grouped restore printed no phase line:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, f"the conversation was not reused after the eviction: {timings}"
+
+
+def test_the_whole_shape_still_writes_one_file(tmp_path):
+    """--cache-record-shape whole: the snapshot is one file holding the whole state, which is what the tier did
+    before the flag existed, and the restore reads it back as one payload."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "one.log")
+
+    server = make_server(cache_dir, log, shape="whole")
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        # the second conversation takes the seat, which is the edge that drops the first one's entry: with the whole
+        # shape nothing was written when A's reply ended, so the entry reaches disk through the cache's own spill
+        complete(server, PROMPT_B)
+    finally:
+        server.stop()
+
+    # the shutdown writes a whole-state entry, and its line lands with the process: read it after the stop
+    written = read_log(log)
+    evidence_w = log_lines(written, "L2:", "row group", "wrote through", "spilled")
+    assert not ROWGROUPS_NEW.search(written), \
+        f"the whole shape named row groups anyway:\n" + "\n".join(evidence_w[-25:])
+    recs = records(written)
+    assert recs, f"no record landed at all:\n" + "\n".join(evidence_w[-25:])
+    tokens, total, main, _ = max(recs, key=lambda r: r[0])
+    assert main > 0.0, f"the {tokens}-token record carries no main section: {recs}"
+
+    log2 = str(tmp_path / "two.log")
+    server = make_server(cache_dir, log2, shape="whole")
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A_EXT)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert WHOLE_RESTORE.search(text), \
+        f"the whole-state record did not come back as one payload:\n" + "\n".join(evidence[-25:])
+    assert not ROWGROUP_RESTORE.search(text), \
+        f"the whole shape restored through row groups anyway:\n" + "\n".join(evidence[-25:])
+    assert not PHASES.search(text), \
+        f"the whole shape printed the row-group phase line:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, f"the conversation was not reused after the restart: {timings}"
+
+
+def test_a_whole_record_and_a_grouped_one_restore_the_same_way(tmp_path):
+    """A tier that survived the upgrade holds both forms: an older whole-state file next to a grouped one. Both
+    have to restore, and both have to answer what a full prefill answers."""
+    # one directory, two lifetimes: the first writes a whole-state record (the form the tier had before the flag),
+    # the second a grouped one, so the stores number their files one after the other instead of colliding
+    tier = str(tmp_path / "tier")
+    os.makedirs(tier)
+
+    write_a_conversation(tier, str(tmp_path / "whole.log"), PROMPT_A, shape="whole")
+    write_a_conversation(tier, str(tmp_path / "grouped.log"), PROMPT_B, shape=None)
+
+    assert len(spill_files(tier)) >= 2, \
+        f"the tier does not hold both records: {sorted(os.listdir(tier))[:8]}"
+
+    log = str(tmp_path / "read.log")
+    server = make_server(tier, log)
+    server.start()
+    try:
+        timings_a = complete(server, PROMPT_A_EXT)
+        timings_b = complete(server, PROMPT_B)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert WHOLE_RESTORE.search(text), \
+        f"the whole-state record of the mixed tier did not restore:\n" + "\n".join(evidence[-25:])
+    assert ROWGROUP_RESTORE.search(text), \
+        f"the grouped record of the mixed tier did not restore:\n" + "\n".join(evidence[-25:])
+    assert timings_a["cache_n"] > 0 and timings_b["cache_n"] > 0, \
+        f"a conversation of the mixed tier was not reused: A {timings_a} B {timings_b}"
+
+    # and the answers are the answers of a full prefill, not bytes of the wrong form installed at the right place
+    empty = str(tmp_path / "empty")
+    os.makedirs(empty)
+    server = make_server(empty, str(tmp_path / "empty.log"))
+    server.start()
+    try:
+        res_a = server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_A_EXT, "n_predict": 4, "cache_prompt": False})
+        res_b = server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_B, "n_predict": 4, "cache_prompt": False})
+    finally:
+        server.stop()
+
+    log = str(tmp_path / "read.log")
+    server = make_server(tier, log)
+    server.start()
+    try:
+        again_a = server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_A_EXT, "n_predict": 4, "cache_prompt": True})
+        again_b = server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_B, "n_predict": 4, "cache_prompt": True})
+    finally:
+        server.stop()
+
+    assert again_a.body["content"] == res_a.body["content"], \
+        (f"the whole-state record of the mixed tier answered differently from a full prefill:\n"
+         f"  restored: {again_a.body['content']!r}\n  empty:    {res_a.body['content']!r}")
+    assert again_b.body["content"] == res_b.body["content"], \
+        (f"the grouped record of the mixed tier answered differently from a full prefill:\n"
+         f"  restored: {again_b.body['content']!r}\n  empty:    {res_b.body['content']!r}")
+
+
+def test_a_grouped_record_written_when_the_reply_ended_survives_a_restart(tmp_path):
+    """The other edge: the record a conversation writes when its reply ends is there for the next process, and it
+    is the row groups - so the first request after a restart reads them instead of one whole state."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    write_a_conversation(cache_dir, str(tmp_path / "one.log"), PROMPT_A)
+
+    log = str(tmp_path / "two.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert ROWGROUP_RESTORE.search(text), \
+        (f"the record of the last process did not come back through its row groups: "
+         f"{WHOLE_RESTORE.findall(text)}\n" + "\n".join(evidence[-25:]))
+    assert PHASES.search(text), \
+        f"the grouped restore printed no phase line:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
+
+
+def test_a_whole_record_written_at_eviction_survives_a_restart(tmp_path):
+    """--cache-record-shape whole across a restart: the file the eviction wrote is read back as one payload."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    server = make_server(cache_dir, str(tmp_path / "one.log"), shape="whole")
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)  # takes the seat: A's entry is written whole on the way out
+    finally:
+        server.stop()
+
+    log = str(tmp_path / "two.log")
+    server = make_server(cache_dir, log, shape="whole")
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A_EXT)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert WHOLE_RESTORE.search(text), \
+        f"the whole-state record did not come back after the restart:\n" + "\n".join(evidence[-25:])
+    assert not ROWGROUP_RESTORE.search(text), \
+        f"the whole shape restored through row groups:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
+
+
+def test_a_shutdown_with_write_through_off_writes_the_rows(tmp_path):
+    """A conversation still in its seat when the server stops - its reply never finished, so no end-of-turn write
+    ran - is written by the shutdown in the configured shape, not as a whole state."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "stop.log")
+
+    server = make_server(cache_dir, log, n_predict=512)
+    server.start()
+    try:
+        # long enough that the reply is still running when the server is asked to stop, so the only writer is the
+        # shutdown's own flush
+        server.make_request("POST", "/completion", data={
+            "prompt": PROMPT_A, "n_predict": 512, "cache_prompt": True, "stream": False}, timeout=2)
+    except Exception:
+        pass  # the request is cut by the stop below, which is the point
+    finally:
+        server.stop()
+
+    text = read_log(log)
+    evidence = log_lines(text, "L2:", "row group", "wrote through", "spilled")
+
+    assert spill_files(cache_dir), \
+        f"the shutdown wrote nothing for a conversation still in its seat: {sorted(os.listdir(cache_dir))[:6]}"
+    assert ROWGROUPS_NEW.search(text), \
+        (f"the shutdown wrote no row groups for the conversation it was holding:\n"
+         + "\n".join(evidence[-25:]))

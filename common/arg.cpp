@@ -1884,6 +1884,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_WT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-record-shape"}, "{grouped,whole}",
+        "[cache-pack] the shape of the snapshot written when a conversation stops, is evicted or the server shuts "
+        "down. `grouped` writes its rows into the packs and names them - the form write-through produces, which a "
+        "restore reads through the row-group path - and `whole` writes one file holding the whole state. A "
+        "conversation whose rows can no longer be read back from a seat is written whole whatever this says, so a "
+        "tier holds both forms (default: grouped). Requires --slot-save-path",
+        [](common_params & params, const std::string & value) {
+            if (value == "grouped") {
+                params.cache_record_grouped = true;
+            } else if (value == "whole") {
+                params.cache_record_grouped = false;
+            } else {
+                throw std::invalid_argument("cache-record-shape must be 'grouped' or 'whole'");
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_RECORD_SHAPE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-group-tokens"}, "N",
         string_format("[cache-pack] write write-through snapshots as content-addressed row groups of N tokens "
             "each, in append-only packs, instead of one whole-state file per snapshot: a snapshot writes only "
