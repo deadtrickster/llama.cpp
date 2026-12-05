@@ -5,9 +5,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 //
@@ -227,6 +230,76 @@ public:
     // directories the read spanned, as in read_many()
     size_t read_many_into(const std::vector<cache_group_id> & ids, std::vector<cache_group_dst> & dsts,
                           std::string & err);
+
+    // where each of these ids lives, resolved under the lock and read without it. An id whose hash is zero names
+    // nothing and is left out; an id the index does not hold is an error. `i` is the index the id was given under,
+    // so a reader that installs in order can map a group back to the id that named it
+    struct located_group {
+        size_t         i      = 0;
+        int            dir    = 0;
+        std::string    path;
+        uint64_t       offset = 0;
+        size_t         size   = 0;
+        cache_group_id id;
+    };
+
+    bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err) const;
+
+    // a group read in flight, a ring of slots deep: the caller installs one group while the ones after it are still
+    // being read, so a restore of hundreds of groups holds `ring` of them at a time instead of all of them. The
+    // groups come back in the order the ids were given, and a group that cannot be read or does not verify stops
+    // the stream with `err` set - nothing after it is handed out, so no caller can install past a hole
+    class stream {
+    public:
+        stream() = default;
+        ~stream();
+
+        stream(const stream &) = delete;
+        stream & operator=(const stream &) = delete;
+
+        // start reading `ids` out of `store`, `ring` groups in flight. False when there is nothing to read: no ids,
+        // or every one of them names no rows. The store must outlive the stream
+        bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring);
+
+        // the next group in the order the ids were given: `i` is its index among them. False when the stream is
+        // finished or failed, and then `err` says which
+        bool next(size_t & i, cache_group_bytes & buf, std::string & err);
+
+        // stop early: the workers give their slots back and the stream is finished. Called by the destructor
+        void cancel();
+
+        size_t n_devices() const { return n_dev_; }
+        bool   started()   const { return started_; }
+
+    private:
+        struct slot {
+            cache_group_bytes buf;
+            int                state = 0; // 0 free, 1 being read, 2 ready
+        };
+
+        struct job {
+            std::string         path;
+            int                 dir = 0;
+            std::vector<size_t> at; // indices into want_, in the order the groups were appended
+        };
+
+        void finish();
+
+        std::vector<located_group> want_;
+        std::vector<job>           jobs_;
+        std::vector<slot>          slots_;
+        std::vector<std::thread>   threads_;
+        std::mutex                 mtx_;
+        std::condition_variable    cv_;
+        std::string                err_;
+        size_t                     turn_     = 0; // the next group the caller takes
+        size_t                     delivered_ = 0; // how many the caller has taken back: what frees a slot
+        size_t                     n_dev_    = 0;
+        size_t                     n_jobs_  = 0;
+        bool                       started_ = false;
+        bool                       stop_    = false;
+        bool                       failed_  = false;
+    };
 
     // a record took / dropped this group. nothing is reclaimable while a record holds it; the store never refs
     // or unrefs anything on its own
