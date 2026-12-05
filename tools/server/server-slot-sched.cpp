@@ -3930,14 +3930,14 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         }
     }
 
-    // every group of the record in one call: the store looks up where each lives and then reads each pack file
-    // on a thread of its own, so a conversation whose rows sit on two devices of the pool comes back at the
-    // speed of both, and one read out of one file at a time came back at the speed of one. All the buffers are
-    // in memory at once while they are read - the single-file spill path did the same with the same bytes - and
+    // every group of the record in one call: the store looks up where each lives and then reads each pack file on
+    // several threads at once, directly into these buffers, so a conversation whose rows sit on two devices comes
+    // back at the speed of both and the bytes the install copies are the bytes the drive returned. All the buffers
+    // are in memory at once while they are read - the single-file spill path did the same with the same bytes - and
     // each is let go as soon as it is installed
-    std::vector<std::vector<uint8_t>> bufs;
-    std::string                       err;
-    const size_t                      n_dev = rows->read_many(state.groups, bufs, err);
+    std::vector<cache_group_bytes> bufs;
+    std::string                    err;
+    const size_t                   n_dev = rows->read_many(state.groups, bufs, err);
 
     if (!err.empty()) {
         rollback(err.c_str());
@@ -3960,8 +3960,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         n_fetched++;
         bytes += bufs[i].size();
 
-        bufs[i].clear();
-        bufs[i].shrink_to_fit();
+        bufs[i].release();
     }
 
     // the rows past the last whole window, which no group names and this record carries. A span like any
@@ -4008,8 +4007,8 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
             } else {
                 bool ok = true;
 
-                std::vector<std::vector<uint8_t>> bufs_dft;
-                std::string                       err_dft;
+                std::vector<cache_group_bytes> bufs_dft;
+                std::string                    err_dft;
 
                 n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
 
@@ -4033,8 +4032,7 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                     n_draft_fetched++;
                     bytes_draft += bufs_dft[i].size();
 
-                    bufs_dft[i].clear();
-                    bufs_dft[i].shrink_to_fit();
+                    bufs_dft[i].release();
                 }
 
                 if (ok && bytes_drft_tail > 0 &&
