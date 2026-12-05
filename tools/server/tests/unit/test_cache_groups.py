@@ -547,20 +547,21 @@ TEST_WINDOW = 64
 BOUNDARY = re.compile(r"write-through boundary set to (\d+) tokens")
 
 
-def test_the_default_server_writes_through_at_a_boundary_it_prices(tmp_path):
-    """With `--cache-wt-tokens` at its default (-1, auto), a prefill writes through - in the grouped form, at
-    a boundary priced from what a snapshot costs this model.
+def test_the_auto_boundary_writes_through_at_a_price_this_model_sets(tmp_path):
+    """With `--cache-wt-tokens -1` (auto), a prefill writes through - in the grouped form, at a boundary priced
+    from what a snapshot costs this model. It is not the default any more: since write-on-evict landed a server
+    starts with write-through off (`0`), and `-1` is the flag that asks for the per-turn cadence.
 
     Auto is computed per model, not chosen in a header: a snapshot writes its rows once and rewrites its non-row
     state at every boundary, so the distance worth taking is where the rows are twice the record's own bytes,
-    and that ratio differs per model. Auto is grouped-only, which keeps the default off the whole-state snapshot
+    and that ratio differs per model. Auto is grouped-only, which keeps the choice off the whole-state snapshot
     for a model whose state cannot be grouped.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
 
-    server = make_server(cache_dir, log, group_tokens=TEST_WINDOW, wt_tokens=None)
+    server = make_server(cache_dir, log, group_tokens=TEST_WINDOW, wt_tokens=-1)
     server.start()
     try:
         answer = complete(server, PROMPT_A)
