@@ -1387,6 +1387,9 @@ def test_a_reloaded_whole_state_leaves_no_cursor_the_groups_cannot_name(tmp_path
 # a read touched, so the test names the file rather than counting calls
 FADV_ON_PACK = re.compile(r"fadvise64\(\d+<([^>]*\.pack)>,[^)]*POSIX_FADV_DONTNEED")
 
+# the other way a pack's pages never reach the page cache: the pack opened direct, so there is nothing to hint at
+ODIRECT_PACK = re.compile(r"openat\([^)]*\.pack\"[^)]*O_DIRECT")
+
 
 def strace_can_trace(strace: str, trace: str) -> bool:
     probe = os.path.join(os.path.dirname(trace), "probe.trace")
@@ -1412,7 +1415,7 @@ def traced_server(cache_dir: str, log: str, trace: str) -> ServerProcess:
 
     wrapper = os.path.join(os.path.dirname(trace), "trace-server.sh")
     with open(wrapper, "w") as f:
-        f.write(f"#!/bin/sh\nexec {strace} -f -y -e trace=fadvise64 -o {trace} {binary} \"$@\"\n")
+        f.write(f"#!/bin/sh\nexec {strace} -f -y -e trace=fadvise64,openat -o {trace} {binary} \"$@\"\n")
     os.chmod(wrapper, 0o755)
 
     sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS)
@@ -1443,9 +1446,9 @@ def stop_traced(server: ServerProcess) -> None:
 
 
 def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
-    """A pack is read once and its bytes are copied out: every read of a group hands its range back to the kernel,
-    so a restore does not leave the conversation it installed sitting in the page cache. The write side is left
-    alone on purpose - see cache-pack.cpp: dropping a range the writer just filled broke the pack's accounting."""
+    """A pack is read once and its bytes are copied out: the read is direct, so those bytes never enter the page
+    cache, and a filesystem that will not give O_DIRECT gets the fadvise instead. Either way a restore does not
+    leave the conversation it installed sitting in the page cache."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
 
@@ -1475,9 +1478,9 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
     with open(read_trace) as f:
         read = f.read()
 
-    assert FADV_ON_PACK.search(read), \
-        ("the rows a restore read stayed in the page cache: no fadvise on a pack was seen while they were read. "
-         f"Trace: {read.strip().splitlines()[-4:]}")
+    assert ODIRECT_PACK.search(read) or FADV_ON_PACK.search(read), \
+        ("the rows a restore read could have stayed in the page cache: no pack was opened direct and no fadvise "
+         f"on one was seen while they were read. Trace: {read.strip().splitlines()[-4:]}")
 
     # and the bytes are out of the page cache, not merely hinted at: fincore asks the kernel how much of the file
     # it still holds. Only a pack big enough to matter is worth asking about: a few hundred KiB is reclaimed on

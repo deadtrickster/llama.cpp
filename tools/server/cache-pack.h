@@ -91,6 +91,55 @@ struct cache_pack_stats {
     bool   punch_supported = true;
 };
 
+// the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the
+// restore's own memory is then the only copy, and nothing memcpy's a pack out of the page cache. `size()` is what
+// the group holds, `capacity()` what the read asked the disk for - a direct read is rounded up to ALIGN
+class cache_group_bytes {
+public:
+    cache_group_bytes() = default;
+    ~cache_group_bytes() { release(); }
+
+    cache_group_bytes(const cache_group_bytes &) = delete;
+    cache_group_bytes & operator=(const cache_group_bytes &) = delete;
+
+    cache_group_bytes(cache_group_bytes && other) noexcept : ptr_(other.ptr_), n_(other.n_), cap_(other.cap_) {
+        other.ptr_ = nullptr;
+        other.n_   = 0;
+        other.cap_ = 0;
+    }
+
+    cache_group_bytes & operator=(cache_group_bytes && other) noexcept {
+        if (this != &other) {
+            release();
+            ptr_ = other.ptr_;
+            n_   = other.n_;
+            cap_ = other.cap_;
+            other.ptr_ = nullptr;
+            other.n_   = 0;
+            other.cap_ = 0;
+        }
+        return *this;
+    }
+
+    // room for a read of `cap` bytes, ALIGN aligned. false when the allocation failed
+    bool reserve(size_t cap);
+    // the group really holds `n` bytes: what a hash and an install are given
+    void commit(size_t n) { n_ = n <= cap_ ? n : cap_; }
+
+    uint8_t *       data()       { return ptr_; }
+    const uint8_t * data() const { return ptr_; }
+    size_t          size() const { return n_; }
+    size_t          capacity() const { return cap_; }
+    bool            empty() const { return ptr_ == nullptr || n_ == 0; }
+
+    void release();
+
+private:
+    uint8_t * ptr_ = nullptr;
+    size_t    n_   = 0;
+    size_t    cap_ = 0;
+};
+
 class cache_pack_store {
 public:
     // `dir` is the cache directory - the same one the spill files live in, the file prefixes differ.
@@ -152,12 +201,13 @@ public:
     // fails and the seat prefills) instead of restoring rows that are not the conversation's
     bool read(const cache_group_id & id, std::vector<uint8_t> & out, bool verify, std::string & err);
 
-    // read many groups at once and verify each: the groups are looked up under the lock, then read by one thread
-    // per pack file, so a conversation whose rows sit on two devices reads both at once. The buffers come back
-    // in the order the ids were given - an id naming no rows comes back empty, and the caller installs in window
-    // order - and the return says how many of the store's directories the read spanned. It is 0 when there was
-    // nothing to read; a failure is in `err`, and no buffer is left half-filled
-    size_t read_many(const std::vector<cache_group_id> & ids, std::vector<std::vector<uint8_t>> & out, std::string & err);
+    // read many groups at once and verify each: the groups are looked up under the lock, then each pack file is
+    // read by several threads at once, so a conversation whose rows sit on two devices reads both at their own
+    // speed instead of one read at a time. The buffers come back in the order the ids were given - an id naming no
+    // rows comes back empty, and the caller installs in window order - and the return says how many of the store's
+    // directories the read spanned. It is 0 when there was nothing to read; a failure is in `err`, and no buffer is
+    // left half-filled
+    size_t read_many(const std::vector<cache_group_id> & ids, std::vector<cache_group_bytes> & out, std::string & err);
 
     // a record took / dropped this group. nothing is reclaimable while a record holds it; the store never refs
     // or unrefs anything on its own

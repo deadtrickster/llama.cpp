@@ -627,6 +627,98 @@ static void test_window_is_part_of_the_key(const std::string & dir) {
     printf("\n");
 }
 
+//
+// the restore reads a record's groups in one call: several in flight per pack file, directly into the buffers the
+// install copies from. What that has to preserve is the old answer byte for byte - which is the test - including a
+// group whose payload is not a multiple of the store's alignment, since a direct read is rounded up to it
+//
+static void test_read_many(const std::string & dir_a, const std::string & dir_b) {
+    SECTION("the restore's batch read");
+
+    std::error_code ec;
+
+    std::filesystem::create_directories(dir_b, ec);
+
+    cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW);
+
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    // 5120 is not a multiple of the 4096 the packs are aligned to and 100 is smaller than one page, so both end
+    // inside the range a direct read has to ask the drive for
+    const std::vector<size_t> sizes = { 5120, 4096, 100, 5120, 8192, 4096, 5120, 100 };
+
+    std::vector<cache_group_id>       ids;
+    std::vector<std::vector<uint8_t>> expect;
+
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto payload = make_payload((llama_pos) i * WINDOW, 0, sizes[i]);
+
+        cache_group_append res;
+
+        if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %zu: %s", i, err.c_str());
+            return;
+        }
+
+        ids.push_back(res.id);
+        expect.push_back(payload);
+    }
+
+    // a window this conversation held no rows in: the record names it, there is nothing to fetch for it, and the
+    // group of it comes back empty rather than failing the restore
+    cache_group_id no_rows;
+
+    no_rows.key    = make_key(10 * WINDOW);
+    no_rows.hash_hi = 0;
+    no_rows.hash_lo = 0;
+
+    ids.insert(ids.begin() + 2, no_rows);
+    expect.insert(expect.begin() + 2, std::vector<uint8_t>());
+
+    std::vector<cache_group_bytes> out;
+
+    const size_t n_dev = store.read_many(ids, out, err);
+
+    CHECK(err.empty(), "the batch read failed: %s", err.c_str());
+    CHECK(out.size() == ids.size(), "the batch handed back %zu buffers for %zu groups", out.size(), ids.size());
+    CHECK(n_dev == 2, "the read spanned %zu devices, expected the pool's 2", n_dev);
+
+    for (size_t i = 0; i < ids.size() && i < out.size(); ++i) {
+        CHECK(out[i].size() == expect[i].size(), "group %zu came back as %zu bytes, expected %zu", i,
+              out[i].size(), expect[i].size());
+
+        CHECK(out[i].size() == expect[i].size() &&
+              (expect[i].empty() || memcmp(out[i].data(), expect[i].data(), expect[i].size()) == 0),
+              "group %zu does not hold the bytes that were written", i);
+    }
+
+    // a byte changed under one group of the first device's pack: the batch fails as a whole and hands nothing
+    // back, so a caller cannot install half a conversation
+    const auto pack = current_pack_path(store);
+
+    patch_byte(pack, 4096);
+
+    std::vector<cache_group_bytes> torn;
+
+    CHECK(store.read_many(ids, torn, err) == 0, "a group with a byte changed under it still read");
+    CHECK(!err.empty(), "a batch that was refused said nothing about why");
+
+    size_t left = 0;
+
+    for (const auto & b : torn) {
+        left += b.empty() ? 0 : 1;
+    }
+
+    CHECK(left == 0, "a refused batch handed back %zu buffers", left);
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -637,6 +729,7 @@ int main(void) {
     { test_dir d("punch");   test_punch(d.str()); }
     { test_dir d("tail");    test_dead_tail(d.str()); }
     { test_dir d("window");  test_window_is_part_of_the_key(d.str()); }
+    { test_dir d("many");    test_dir e("many-b"); test_read_many(d.str(), e.str()); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 
