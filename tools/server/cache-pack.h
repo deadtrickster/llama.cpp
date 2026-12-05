@@ -160,6 +160,11 @@ public:
     // logged, never deleted: files of another version are not ours to interpret
     bool open(std::string & err);
 
+    // index what the directory gained since open(): the packs that appeared, and the journal bytes appended to the
+    // ones this store already held. For a read-only store over a directory another process keeps writing, where a
+    // full open() would replay every journal again for one new group. Returns how many groups were added
+    size_t refresh(std::string & err);
+
     // the hash the store keys on. exposed so a caller that has the bytes can name the group it means to write -
     // a record header lists (window, hash) pairs, and the seat computes them as it writes the groups
     static void hash128(const void * data, size_t n, uint64_t & hash_hi, uint64_t & hash_lo);
@@ -322,6 +327,9 @@ private:
         uint64_t    file   = 0; // apparent size
         int         dir   = 0;  // which of the store's directories holds it
 
+        // journal bytes already read into the index: what refresh() continues from, so a record is replayed once
+        uint64_t    journal_pos = 0;
+
         // the file is gone - its first write failed and the pack it was created for holds nothing. The slot stays
         // (an index entry may name it) but it is never chosen again, and it is not a sequence number: the next
         // attempt opens the same name instead of minting one pack per failed attempt
@@ -363,7 +371,9 @@ private:
     // after it, which is what lets several devices be written at once while one thread does the placing
     bool write_at(const pack & p, const cache_group_id & id, const void * data, size_t n, uint64_t offset,
                   uint64_t padded, std::string & why);
-    bool replay(pack & p);
+    // walk a journal into the index, from byte `from`, giving entries the pack slot `pack_index`. `quiet` is a tail
+    // another process is still writing: a short record there is expected and is read again by the next refresh
+    size_t replay(pack & p, uint64_t from, int pack_index, bool quiet);
 
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
     static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix);
