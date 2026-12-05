@@ -14,6 +14,11 @@ from utils import *
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
 
+# a model whose memory is per-token rows: the checks that ask whether a window installed anything mean nothing
+# for a hybrid or recurrent one, which keeps one state and resumes from a checkpoint
+MODEL_PLAIN = os.environ.get("CACHE_TIER_MODEL_PLAIN") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "tmp", "stories15M-q4_0.gguf"))
+
 GROUP_TOKENS = 32
 WT_TOKENS = 32
 
@@ -23,12 +28,14 @@ PROMPT = FOX * 9
 
 def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
                 cache_disk: int = 256, cache_ram: int = 2, reap_seconds: int | None = None,
-                record_tokens: int | None = None, extra_env: dict | None = None) -> ServerProcess:
-    if not os.path.exists(MODEL):
-        pytest.skip(f"test model not available: {MODEL}")
+                record_tokens: int | None = None, extra_env: dict | None = None,
+                model: str | None = None) -> ServerProcess:
+    model_file = model or MODEL
+    if not os.path.exists(model_file):
+        pytest.skip(f"test model not available: {model_file}")
 
     sp = ServerProcess()
-    sp.model_file = MODEL
+    sp.model_file = model_file
     sp.model_hf_repo = None
     sp.model_hf_file = None
     sp.model_alias = "qwen4exp"
@@ -103,9 +110,9 @@ def settle(cache_dir: str, prefix: str = "l2p-", quiet_s: float = 0.6, timeout_s
     return -1
 
 
-def write_a_conversation(cache_dir: str, log: str, prompt: str = PROMPT) -> None:
+def write_a_conversation(cache_dir: str, log: str, prompt: str = PROMPT, model: str | None = None) -> None:
     """a conversation whose record is on the disk when the server stops: a clean stop flushes the writer"""
-    server = make_server(cache_dir, log)
+    server = make_server(cache_dir, log, model=model)
     server.start()
     try:
         complete(server, prompt)
@@ -128,6 +135,41 @@ def complete_record(path: str) -> bool:
         f.seek(-12, os.SEEK_END)
         _, magic = struct.unpack("<QI", f.read(12))
     return magic == 0x4C325452
+
+
+def zero_every_group_hash(path: str) -> int:
+    """a record whose windows all name zero hash: the list says "nothing here" for every window of the span.
+    answers how many windows it rewrote, so a caller can tell a record it could parse from one it could not"""
+    data = bytearray(open(path, "rb").read())
+    magic, version = struct.unpack_from("<II", data, 0)
+    assert magic == 0x4C325350, f"not a record: {path}"
+
+    off = 16                                   # magic, version, the header section's length
+    n_tok, = struct.unpack_from("<Q", data, off)
+    off += 8 + n_tok                           # the serialized tokens
+    n_ckpt, = struct.unpack_from("<I", data, off)
+    off += 4
+
+    for _ in range(n_ckpt):
+        off += 8 + 4 + 4 + 4 + 8               # n_tokens, id_task, pos_min, pos_max, state_bytes
+        if version >= 8:
+            where = data[off]
+            off += 1
+            if where == 1:
+                off += 4 + 8 + 8               # the store id of a named state
+
+    off += 1                                   # deep_reuse
+    n_groups, = struct.unpack_from("<I", data, off)
+    off += 4
+
+    for _ in range(n_groups):
+        off += 4 + 4                           # pos_lo, n_window
+        struct.pack_into("<QQ", data, off, 0, 0)
+        off += 16
+
+    with open(path, "wb") as f:
+        f.write(data)
+    return n_groups
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -416,3 +458,48 @@ def test_a_finished_write_is_applied_while_the_server_is_idle(tmp_path):
     assert applied, \
         (f"the write finished while the server was idle and was never applied: "
          f"{log_lines(text, 'L2:', 'wrote')[-8:]}")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R3S-02 / R3S-04: install_groups does not check that the KV covers the record
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_record_whose_windows_hold_no_rows_is_a_miss(tmp_path):
+    """A grouped record names a window per span and the store can answer "nothing here" for one. A per-token-row
+    cache then holds a hole where the conversation is, and the answer built over it is wrong rather than short."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    warm = make_server(cache_dir, str(tmp_path / "warm.log"), model=MODEL_PLAIN)
+    warm.start()
+    try:
+        tok = warm.make_request("POST", "/tokenize", data={"content": PROMPT})
+        assert tok.status_code == 200, tok.body
+        ids = tok.body["tokens"]
+        assert len(ids) >= 64, f"precondition: the prompt is too short: {len(ids)}"
+        prompt = ids[:64]            # two whole windows and no tail rows behind them
+    finally:
+        warm.stop()
+
+    write_a_conversation(cache_dir, str(tmp_path / "first.log"), prompt=prompt, model=MODEL_PLAIN)
+    assert records(cache_dir), f"precondition: no record was written: {sorted(os.listdir(cache_dir))}"
+
+    record = records(cache_dir)[0]
+    windows = zero_every_group_hash(record)
+    assert windows == 2, f"precondition: the record names {windows} window(s), not two: {record}"
+
+    log = str(tmp_path / "second.log")
+    server = make_server(cache_dir, log, model=MODEL_PLAIN)
+    server.start()
+    try:
+        complete(server, prompt)
+        complete(server, prompt)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert log_lines(text, "windows whose rows are not in the cache"), \
+        (f"a record that installed none of its rows was taken as a restore: "
+         f"{log_lines(text, 'restored', 'row group')[-6:]}")
+    assert not log_lines(text, "as 0 row groups"), \
+        (f"the seat was told it holds a conversation the cache does not: {log_lines(text, 'as 0 row groups')[:3]}")
