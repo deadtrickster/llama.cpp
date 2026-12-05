@@ -504,11 +504,15 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
     return true;
 }
 
+// the largest header section this or any earlier build writes: the reader bounds the file's own figure by it
+static constexpr uint64_t L2_HEADER_MAX_BYTES = 16ull << 20;
+
 // read magic + version + header section from an open file, leaving the stream at the first byte
 // of the bulk. `out` may be null when the caller only needs to skip the header; `version_out` is what a caller
-// that skips it still needs to know, because the layout of the bulk depends on it
+// that skips it still needs to know, because the layout of the bulk depends on it. `corrupt` tells a caller that
+// the file is damaged rather than short: those are the files worth putting aside
 static bool l2_read_header(std::ifstream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out,
-        uint32_t * version_out = nullptr) {
+        uint32_t * version_out = nullptr, bool * corrupt = nullptr) {
     uint32_t magic = 0, version = 0;
     if (!f.read(reinterpret_cast<char *>(&magic),   sizeof(magic)) ||
         !f.read(reinterpret_cast<char *>(&version), sizeof(version)) ||
@@ -532,6 +536,25 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
     if (!f.read(reinterpret_cast<char *>(&header_bytes), sizeof(header_bytes))) {
         SRV_WRN(" - L2: truncated header in %s\n", path.c_str());
         return false;
+    }
+
+    // the length is a field of the file, and a reader that trusts it asks the allocator for whatever a flipped
+    // bit happens to say. It cannot exceed what the file has left, nor any header this build ever writes
+    {
+        const std::streamoff here = f.tellg();
+        f.seekg(0, std::ios::end);
+        const std::streamoff total = f.tellg();
+        f.seekg(here);
+
+        if (here < 0 || total < here || header_bytes > (uint64_t) (total - here) ||
+            header_bytes > L2_HEADER_MAX_BYTES) {
+            SRV_WRN(" - L2: %s says its header is %llu bytes of a %lld-byte file - not a record\n",
+                    path.c_str(), (unsigned long long) header_bytes, (long long) total);
+            if (corrupt != nullptr) {
+                *corrupt = true;
+            }
+            return false;
+        }
     }
 
     if (out == nullptr) {
@@ -632,6 +655,16 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
             return false;
         }
 
+        // a count the header cannot hold is a damaged file, not a reservation to attempt
+        if ((size_t) (r.end - r.p) < (size_t) n_groups * (sizeof(int32_t) + sizeof(int32_t) +
+                sizeof(uint64_t) + sizeof(uint64_t))) {
+            SRV_WRN(" - L2: %s names more group entries than its header holds\n", path.c_str());
+            if (corrupt != nullptr) {
+                *corrupt = true;
+            }
+            return false;
+        }
+
         out->groups.reserve(n_groups);
 
         for (uint32_t i = 0; i < n_groups; ++i) {
@@ -657,6 +690,16 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         uint32_t n_draft = 0;
         if (!r.get(n_draft)) {
             SRV_WRN(" - L2: malformed draft group section in %s\n", path.c_str());
+            return false;
+        }
+
+        // the same for the draft's list: a count past the header is damage, not a list to build
+        if ((size_t) (r.end - r.p) < (size_t) n_draft * (sizeof(int32_t) + sizeof(int32_t) +
+                sizeof(uint64_t) + sizeof(uint64_t))) {
+            SRV_WRN(" - L2: %s names more draft entries than its header holds\n", path.c_str());
+            if (corrupt != nullptr) {
+                *corrupt = true;
+            }
             return false;
         }
 
@@ -753,6 +796,21 @@ static void l2_write_vec(std::ostream & f, const V & v) {
 // read a payload in units: each one is handed to `run`, which is where the caller yields to the task queue, so a
 // multi-gigabyte restore is a series of short stays on the server thread instead of one long one. unit 0 = the
 // whole payload in a single read. the length comes first either way, so a truncated file fails in one place
+static bool l2_length_fits(std::ifstream & f, uint64_t n, const std::string & path, const char * section) {
+    const std::streamoff here = f.tellg();
+    f.seekg(0, std::ios::end);
+    const std::streamoff total = f.tellg();
+    f.seekg(here);
+
+    if (here < 0 || total < here || n > (uint64_t) (total - here)) {
+        SRV_WRN(" - L2: %s says its %s is %llu bytes and the file has %lld left - not a record\n",
+                path.c_str(), section, (unsigned long long) n, (long long) (total - here));
+        return false;
+    }
+
+    return true;
+}
+
 template <typename V>
 static bool l2_read_vec_units(std::ifstream & f, V & v, size_t unit_bytes,
                               const std::function<void(const std::function<void()> &)> & run) {
@@ -1015,6 +1073,11 @@ static bool l2_read_section_units(std::ifstream & f, const std::string & path, c
     if (sec != nullptr && n != sec->len) {
         SRV_WRN(" - L2: %s section of %s is %llu bytes, the manifest says %llu\n", name, path.c_str(),
                 (unsigned long long) n, (unsigned long long) sec->len);
+        return false;
+    }
+
+    // a section cannot be longer than what is left of the file
+    if (!l2_length_fits(f, n, path, name)) {
         return false;
     }
 
@@ -3181,7 +3244,16 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     // checkpoint with bytes but no payload behind them is worse than no checkpoint (load_tgt() answers true for it)
     const auto ckpts_before = state.prompt.checkpoints;
 
-    const bool ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
+    bool ok = false;
+
+    try {
+        ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
+    } catch (const std::exception & err) {
+        // the read runs on the server thread here: a header that lies reaches the allocator, and one bad file
+        // must cost a miss, not the process
+        SRV_WRN(" - L2: reading %s: %s\n", state.spill_path.c_str(), err.what());
+        corrupt = true;
+    }
 
     if (!ok) {
         // whatever the read managed to write before it failed goes: the entry is a stub again and the caller
@@ -3244,7 +3316,7 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     l2_spill_index_entry hdr_entry;
     uint32_t             version = 0;
 
-    if (!l2_read_header(f, meta.spill_path, has_mtmd, meta.groups.empty() ? nullptr : &hdr_entry, &version)) {
+    if (!l2_read_header(f, meta.spill_path, has_mtmd, meta.groups.empty() ? nullptr : &hdr_entry, &version, corrupt)) {
         return false;
     }
 
@@ -4142,12 +4214,48 @@ void server_prompt_cache::index_disk() {
     size_t n_superseded = 0;
     size_t n_grouped    = 0;
     size_t n_torn       = 0;
-    for (auto & c : found) {
-        std::ifstream f(c.path, std::ios::binary);
-        uint32_t      version = 0;
 
-        if (!f || !l2_read_header(f, c.path, has_mtmd, c.idx.get(), &version) || c.idx->tokens.size() == 0) {
+    // a record whose header cannot be read is put aside under a name nothing matches: it stays for whoever wants
+    // to look at it, and no later start pays for it again. A peer's file is not ours to rename
+    const auto quarantine = [&](const std::string & path) {
+        const auto parent = std::filesystem::path(path).parent_path();
+
+        for (const auto & dir : own) {
+            std::error_code eq;
+            if (parent.empty() || !std::filesystem::equivalent(parent, dir, eq)) {
+                continue;
+            }
+
+            std::error_code rn;
+            std::filesystem::rename(path, path + ".corrupt", rn);
+
+            if (rn) {
+                SRV_WRN(" - L2: %s is corrupt and could not be put aside (%s)\n", path.c_str(), rn.message().c_str());
+            } else {
+                SRV_WRN(" - L2: %s is corrupt - put aside as %s.corrupt\n", path.c_str(), path.c_str());
+            }
+            return;
+        }
+
+        SRV_WRN(" - L2: %s is corrupt (a peer's file, left where it is)\n", path.c_str());
+    };
+
+    for (auto & c : found) {
+        try {
+        std::ifstream f(c.path, std::ios::binary);
+        uint32_t      version    = 0;
+        bool          bad_header = false;
+
+        if (!f || !l2_read_header(f, c.path, has_mtmd, c.idx.get(), &version, &bad_header)) {
+            if (bad_header) {
+                quarantine(c.path);
+            }
             c.n_tokens = -1; // unreadable or empty: left where it is, not judged, not indexed
+            continue;
+        }
+
+        if (c.idx->tokens.size() == 0) {
+            c.n_tokens = -1;
             continue;
         }
 
@@ -4197,6 +4305,13 @@ void server_prompt_cache::index_disk() {
             n_superseded++;
         } else {
             roots.push_back(toks);
+        }
+        } catch (const std::exception & err) {
+            // every field the readers size a buffer from is bounded; this keeps a shape nobody thought of from
+            // turning one bad file into a server that cannot start
+            SRV_WRN(" - L2: %s: %s\n", c.path.c_str(), err.what());
+            quarantine(c.path);
+            c.n_tokens = -1;
         }
     }
 
