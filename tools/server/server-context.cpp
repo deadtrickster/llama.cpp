@@ -378,11 +378,17 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // and carries the rows past the boundary itself, so the release copies nothing a group already holds.
     // 0 = nothing to write this way and the whole state below is saved exactly as it always was.
     // A list can predate media that joined later; its windows no longer match the token indices.
-    if (wt_groups != nullptr && !prompt.tokens.has_media()) {
+    // With the RAM tier off there is no entry to hold the state, so this is the only way to the disk and an empty
+    // list means "every window is still to write", not "nothing to write": alloc() refuses a resident entry there
+    static const std::vector<cache_group_id> l2_no_groups;
+
+    const std::vector<cache_group_id> & groups_in = wt_groups != nullptr ? *wt_groups : l2_no_groups;
+
+    if ((wt_groups != nullptr || !prompt_cache.ram_tier) && !prompt.tokens.has_media()) {
         std::vector<cache_group_id> groups_out;
         std::vector<cache_group_id> draft_out;
 
-        if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), *wt_groups,
+        if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
                     ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
                     wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
                     wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
