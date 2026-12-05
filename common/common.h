@@ -491,6 +491,9 @@ struct common_params {
     int32_t pool_min_ctx          =     0; // [pool] cells one conversation can always have (the reserve's context term and the pool's floor); 0 = derive from n_batch. see --pool-min-ctx
     bool    pool_static           = false; // [pool] never move the KV cell count at runtime: -c is what it always was
     int32_t pool_min_grow         = 0;     // [pool] a grow adding fewer cells than this is refused at the wall (0 = n_batch)
+    int32_t pool_admit_policy     = 0;     // [pool-admit] 0 = the newcomer waits, 1 = the runner is suspended for it
+    int32_t pool_turn_tokens      = 0;     // [pool-admit] tokens a resumed generation may run before it can be taken again (0 = off)
+    int32_t pool_grow_refuse_ms   = 250;   // [pool] how long a refused grow is remembered (0 = re-price it every tick)
 
     // the n_seq_max the context is actually created with. llama sizes per-sequence state (recurrent memory,
     // KV streams, samplers, output reservation) by this, not by n_parallel - so must anything that feeds it

@@ -873,6 +873,10 @@ struct server_slot {
     // quantum. 0 = not yet armed for this generation.
     uint64_t next_yield_at = 0;
 
+    // [pool-admit] n_gen this seat must reach before the pool may take it again. Set when a generation is resumed
+    // from an offload, so the copy it just cost is paid for by the turn before it is taken twice. 0 = not floored.
+    int64_t n_gen_floor = 0;
+
     // [divergence-checkpoint] token count at which the current prompt diverged from the cached one
     // while no checkpoint sat at or below it; the re-prefill breaks a batch there and pins a
     // checkpoint, so the next prompt sharing that prefix restores instead of re-prefilling.
@@ -911,6 +915,7 @@ struct server_slot {
         stats = {};
         n_accepted_per_pos.clear();
         next_yield_at = 0;
+        n_gen_floor   = 0;
 
         n_predict_max = -1;
 
@@ -1887,6 +1892,11 @@ private:
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
+
+    // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
+    // so anything that actually moved the cell count asks anew; 0 ms means never remember (--pool-grow-refuse-ms 0)
+    int64_t  t_pool_grow_refused_ms  = 0;
+    uint32_t pool_grow_refused_cells = 0;
 
     void destroy() {
         // [mover] a read in flight must not outlive the context, and nothing may be installed after this
@@ -3784,6 +3794,22 @@ private:
         const uint32_t n_cur = pool_size();
         const size_t   held  = pool_cells_held();
 
+        // [pool] at the device wall every tick asks the same question and pays for the pricing (and the id-shrink
+        // pass behind it) again - measured 159k refusals and 163k log lines in 65 h. The answer is remembered for
+        // --pool-grow-refuse-ms unless the pool size moved, which is the only thing that can change it.
+        if (params_base.pool_grow_refuse_ms > 0 && t_pool_grow_refused_ms > 0 &&
+                pool_grow_refused_cells == n_cur &&
+                ggml_time_ms() - t_pool_grow_refused_ms < params_base.pool_grow_refuse_ms) {
+            return false;
+        }
+
+        // every refusal below is remembered with the size it was refused at
+        const auto refuse = [&]() {
+            t_pool_grow_refused_ms  = ggml_time_ms();
+            pool_grow_refused_cells = n_cur;
+            return false;
+        };
+
         // a quarter of the pool at a time, unless only the exact need fits
         std::vector<uint32_t> targets;
         targets.push_back(pool_pad(n_cur + std::max<size_t>(n_more, n_cur / 4)));
@@ -3829,9 +3855,10 @@ private:
                     }
                     if (pool_resize(n_new, why)) {
                         SRV_INF("[pool] grew for %zu more cells: %s\n", n_more, str.c_str());
+                        t_pool_grow_refused_ms = 0;   // a grow landed: the wall moved
                         return true;
                     }
-                    return false;
+                    return refuse();
                 }
                 SRV_DBG("[pool] %u -> %u cells does not fit: %s\n", n_cur, n_new, str.c_str());
                 last_str = string_format("%u -> %u cells asked %s", n_cur, n_new, str.c_str());
@@ -3843,7 +3870,7 @@ private:
         }
 
         SRV_INF("[pool] stays at %u cells: %zu more do not fit (%s): %s\n", n_cur, n_more, why, last_str.c_str());
-        return false;
+        return refuse();
     }
 
     // ids are short by `need` bytes per device: shrink the pool so the cells nobody holds pay for it, keeping
@@ -4511,6 +4538,34 @@ private:
         return n;
     }
 
+    // [pool-admit] the turn a generation resumed from a copy is owed before the pool may take it again: the copy
+    // out and back is a few percent of it then (POOL-SCHEDULER.md), so a pool at the wall cannot copy it out again
+    // before that copy is paid for. --pool-turn-tokens 0 turns the floor off; negative derives it from the size.
+    int64_t pool_turn_tokens_for(size_t n_tokens) const {
+        const int32_t v = params_base.pool_turn_tokens;
+        if (v == 0) {
+            return 0;
+        }
+        if (v > 0) {
+            return v;
+        }
+        const int64_t q = std::max<int64_t>(params_base.slot_quantum, (int64_t) n_tokens / 40);
+        return std::min<int64_t>(q, 8192);
+    }
+
+    // [pool-admit] may another job's runner be taken for room? `wait` (the default) says no: the job that asked
+    // waits for it to finish. `quantum` says yes, and the turn floor above makes the copy worth taking. The asker
+    // itself is not this function's to take - it is pool_make_room's last rung.
+    bool pool_may_take_runner(const server_slot & victim, const server_slot * asker) const {
+        if (&victim == asker) {
+            return false;   // the asker is the last rung, taken by pool_make_room itself
+        }
+        if (params_base.pool_admit_policy == 0) {
+            return false;
+        }
+        return victim.n_gen_floor <= 0 || (int64_t) victim.stats.n_gen >= victim.n_gen_floor;
+    }
+
     // [pool-restore] rung 3 of the restore ladder: the pool cannot grow and no finished resident is left, yet
     // the state coming back does not fit beside the running generations. Prefilling it instead does not fit
     // either - the prefill fills the pool and the batch ladder suspends a running generation THEN, minutes in
@@ -4524,12 +4579,23 @@ private:
             return false;
         }
 
+        // [pool-admit] under the default policy a restore does not take a running generation: it is refused here
+        // and this conversation prefills instead, waiting behind the runners - the newcomer pays, not the runner
+        if (params_base.pool_admit_policy == 0) {
+            SRV_INF("[pool-admit] %zu more cells for %s: refused, no running generation is suspended under --pool-admit wait\n",
+                    n_more, why);
+            return false;
+        }
+
         std::vector<server_slot *> cands;
         for (auto & slot : slots) {
             if (&slot == &keep || slot.state != SLOT_STATE_GENERATING || !slot.task || !slot.bound()) {
                 continue;
             }
             if (slot.task->is_parent() || slot.task->is_child()) {
+                continue;
+            }
+            if (!pool_may_take_runner(slot, nullptr)) {
                 continue;
             }
             cands.push_back(&slot);
@@ -4576,7 +4642,7 @@ private:
     // prompt cache), a running generation (a copy), a prefill (parked). The victim's pending tokens leave the
     // batch. Decided BEFORE llama_decode, against the memory's own count, so decode never returns "no room"
     // in steady state and there is no batch to repair mid-flight (tools/server/POOL-SCHEDULER.md, stage 2).
-    bool pool_make_room(size_t n_more, const server_slot * keep, const char * why) {
+    bool pool_make_room(size_t n_more, const server_slot * keep, const char * why, const server_slot * asker = nullptr) {
         static const bool no_suspend = std::getenv("LLAMA_SERVER_POOL_NO_SUSPEND") != nullptr;
         static const bool no_park    = std::getenv("LLAMA_SERVER_POOL_NO_PARK") != nullptr;
 
@@ -4592,25 +4658,38 @@ private:
             }
         }
 
-        // a running generation (largest first) unless the hook forbids it; else a prefill (largest first)
-        server_slot * victim  = nullptr;
-        bool          parking = false;
-        if (!no_suspend) {
+        // [pool-admit] the rungs that move a computing slot: another job's runner (`quantum` only, and only past
+        // its turn floor - under `wait` the job that asked waits instead), a parked prefill, then the asker itself
+        // (last resort, its own cells are what it is short of, but the alternative is an empty batch).
+        const auto pick_running = [&](bool self) -> server_slot * {
+            if (no_suspend) {
+                return nullptr;
+            }
+            server_slot * pick = nullptr;
             for (auto & slot : slots) {
-                if (&slot == keep || !slot.is_processing() || slot.state != SLOT_STATE_GENERATING || !slot.task || !slot.bound()) {
+                if (!slot.is_processing() || slot.state != SLOT_STATE_GENERATING || !slot.task || !slot.bound()) {
                     continue;
                 }
                 if (slot.task->is_parent() || slot.task->is_child()) {
                     continue;
                 }
-                if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
-                    victim = &slot;
+                if (self ? (&slot != asker) : (&slot == keep || &slot == asker || !pool_may_take_runner(slot, asker))) {
+                    continue;
+                }
+                if (!pick || slot.prompt.n_tokens() > pick->prompt.n_tokens()) {
+                    pick = &slot;
                 }
             }
-        }
+            return pick;
+        };
+
+        server_slot * victim  = pick_running(/*self*/ false);
+        bool          parking = false;
         if (!victim && !no_park) {
             for (auto & slot : slots) {
-                if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() ||
+                // never park the asker itself: its own cells are what it is asking for, so the copy out and back
+                // would free nothing and be paid again on every pass
+                if (&slot == keep || &slot == asker || !slot.is_processing() || !slot.task || !slot.bound() ||
                     (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT)) {
                     continue;
                 }
@@ -4622,6 +4701,9 @@ private:
                 }
             }
             parking = victim != nullptr;
+        }
+        if (!victim) {
+            victim = pick_running(/*self*/ true);
         }
         if (!victim) {
             return false;
@@ -4693,7 +4775,7 @@ private:
             }
             // the victim is chosen by cost alone (POOL-SCHEDULER.md: the largest C_j), the asking slot included:
             // a deep generation asking for its next cell beside a shallow one is the one to move out
-            if (!pool_make_room(need - free, nullptr, why)) {
+            if (!pool_make_room(need - free, nullptr, why, &slot)) {
                 // once per wait, not per tick: a slot refused every tick beside a running decode is normal,
                 // and the line per tick was measured at 49 GB of log in one test (2026-09-18)
                 if (!slot.pool_waiting) {
@@ -7818,6 +7900,8 @@ private:
                     slot->seat_release(); // its idle sequence stays resident
                 }
                 slot->seat_acquire(s);
+                // [pool-admit] the copy this resume paid for buys a turn: the pool may not take it again first
+                slot->n_gen_floor = (int64_t) slot->stats.n_gen + pool_turn_tokens_for(slot->prompt.n_tokens());
 
                 if (aged) {
                     SLT_INF(*slot, "resumed on the deadline after %" PRId64 " ms (bound %d ms), %zu queued\n",
