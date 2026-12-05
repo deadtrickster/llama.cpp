@@ -50,7 +50,8 @@ SPILL_NAME = re.compile(r"-(\d+)-[0-9a-f]{16}\.spill$")
 
 def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens: int = 0,
                 group_tokens: int = GROUP_TOKENS, n_predict: int = 4,
-                attention: bool = False, cache_ram: int | None = None) -> ServerProcess:
+                attention: bool = False, cache_ram: int | None = None,
+                reply_end: str | None = None, mem_log_ms: int | None = None) -> ServerProcess:
     if attention:
         # an attention-only model, already in the test cache: a whole-state record of a recurrent one resumes only
         # past its tip, and a test about the shape of a record wants the request to be served, not refused
@@ -80,8 +81,11 @@ def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens
     sp.cache_wt_tokens = wt_tokens          # off: the record is written when the conversation stops
     sp.cache_group_tokens = group_tokens
     sp.cache_record_shape = shape
+    sp.cache_write_at_reply_end = reply_end
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    if mem_log_ms is not None:
+        sp.env["LLAMA_SERVER_MEM_LOG_MS"] = str(mem_log_ms)
     return sp
 
 
@@ -181,6 +185,93 @@ def test_the_whole_shape_writes_one_file_and_restores_it(tmp_path):
     assert not PHASES.search(text), \
         f"the whole shape printed the row-group phase line:\n" + "\n".join(evidence[-25:])
     assert timings["cache_n"] > 0, f"the conversation was not reused after the restart: {timings}"
+
+
+ENTRIES = re.compile(r"cache ([\d.]+) \[(\d+) of (\d+) entries resident")
+SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens \(([\d.]+) MiB: main")
+
+
+def test_the_whole_shape_with_a_ram_tier_keeps_the_entry_path(tmp_path):
+    """The other half of the seat write: with a RAM tier the whole shape still puts the conversation in an entry and
+    lets the spill write it, so nothing is read out of a seat twice and the restart path is the one it was."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "one.log")
+
+    server = make_server(cache_dir, log, shape="whole", mem_log_ms=100)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)   # takes the seat, so A goes into the cache
+        complete(server, "tick", n_predict=1)
+        written = read_log(log)
+    finally:
+        server.stop()
+
+    # the seat writer never ran, and the shutdown spilled the entry instead: that is the entry path, unchanged
+    written = read_log(log)
+    evidence_w = log_lines(written, "L2:", "spilled", "wrote through", "refus")
+    assert not log_lines(written, "wrote through"), \
+        (f"the whole shape wrote from a seat although a RAM tier holds the conversation:\n"
+         + "\n".join(evidence_w[-25:]))
+    assert log_lines(written, "spilled") and SPILLED.search(written), \
+        (f"the shutdown spilled no entry for the whole shape:\n" + "\n".join(evidence_w[-25:]))
+
+    log2 = str(tmp_path / "two.log")
+    server = make_server(cache_dir, log2, shape="whole")
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A_EXT)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert WHOLE_RESTORE.search(text), \
+        f"the conversation did not come back after the restart:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
+
+
+def test_the_whole_shape_without_a_ram_tier_writes_from_the_seat(tmp_path):
+    """The production shape of a disk-only replica: --cache-ram 0, the whole record shape, write-through off and no
+    reply-end write. Nothing is resident, so the shutdown has to write each conversation from its seat - without
+    that a restart loses every one of them."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "one.log")
+
+    server = make_server(cache_dir, log, shape="whole", cache_ram=0, reply_end="off")
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)
+    finally:
+        server.stop()
+
+    written = read_log(log)
+    evidence_w = log_lines(written, "L2:", "flush:", "wrote through", "spilled", "refus")
+    assert wait_for_records(cache_dir), \
+        (f"the shutdown wrote nothing for a conversation no RAM tier holds:\n" + "\n".join(evidence_w[-25:]))
+    assert not ROWGROUPS_NEW.search(written), \
+        f"the whole shape named row groups anyway:\n" + "\n".join(evidence_w[-25:])
+    assert not glob.glob(os.path.join(cache_dir, "pkp-*.pack")), \
+        f"the whole shape put rows in a pack: {sorted(os.listdir(cache_dir))[:8]}"
+
+    log2 = str(tmp_path / "two.log")
+    server = make_server(cache_dir, log2, shape="whole", cache_ram=0, reply_end="off")
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A_EXT)
+        text = read_log(log2)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert WHOLE_RESTORE.search(text), \
+        f"the conversation did not come back after the restart:\n" + "\n".join(evidence[-25:])
+    assert not ROWGROUP_RESTORE.search(text), \
+        f"the whole shape restored through row groups:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
 
 
 def test_an_eviction_leaves_the_rows_on_disk_not_a_whole_state(tmp_path):
