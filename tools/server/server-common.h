@@ -528,10 +528,75 @@ struct server_slot_stats {
     json to_json() const;
 };
 
+// [l2-wear] what the disk tier has written, by what the bytes are and by what made them be written. The wear a
+// conversation costs is not one number: a record's header, its non-row state and its rows land in different files
+// with different live spans, and a write an eviction paid for is worth more than one paid per turn. Cumulative
+// from process start and always read as one snapshot, so a scrape and a log line cannot report a half-updated total
+enum server_l2_wear_kind : int {
+    L2_WEAR_HEADER = 0,   // magic, version, header, manifest: the record's own overhead
+    L2_WEAR_MAIN,         // the non-row state a record carries (a hybrid's recurrent half, a dense model's framing)
+    L2_WEAR_DRAFT,        // the draft context's non-row state, and its tail rows
+    L2_WEAR_CHECKPOINTS,  // checkpoint states, inline in the record or appended to the checkpoint store
+    L2_WEAR_ROWS,         // row groups appended to a pack by a record's write-through
+    L2_WEAR_DRAFT_ROWS,   // the draft context's row groups appended to a pack
+    L2_WEAR_CHUNK_ROWS,   // row groups a prefill chunk appended, with no record and no index entry
+    L2_WEAR_TAIL,         // the rows past the last whole window, carried by the record itself
+    L2_WEAR_KIND_COUNT,
+};
+
+enum server_l2_wear_trigger : int {
+    L2_WEAR_PER_TURN = 0, // write-through, driven by the request that is running
+    L2_WEAR_IDLE,         // write-through, driven by the idle walk of a conversation with no seat
+    L2_WEAR_EVICT,        // the sequence left VRAM and its state went down a tier
+    L2_WEAR_SHUTDOWN,     // the server is going: every tier flushes
+    L2_WEAR_MIRROR,       // a resident entry that already has its record
+    L2_WEAR_CHUNK,        // rows a prefill chunk put in the packs, with no record
+    L2_WEAR_TRIGGER_COUNT,
+};
+
+// how far below the newest checkpoint a restore resumed from: index 0 is the newest
+enum server_l2_wear_ckpt_depth : int {
+    L2_WEAR_CKPT_NEWEST = 0,
+    L2_WEAR_CKPT_SECOND,
+    L2_WEAR_CKPT_THIRD,
+    L2_WEAR_CKPT_DEEPER,
+    L2_WEAR_CKPT_DEPTH_COUNT,
+};
+
+struct server_l2_wear {
+    uint64_t kind[L2_WEAR_KIND_COUNT]            = {};
+    uint64_t trigger[L2_WEAR_TRIGGER_COUNT]      = {};
+    uint64_t ckpt_uses[L2_WEAR_CKPT_DEPTH_COUNT] = {};
+
+    // records (not chunks) whose bytes reached the disk, and of those the ones unlinked without a restore ever
+    // reading them: the bytes that bought nothing
+    uint64_t records            = 0;
+    uint64_t records_never_read = 0;
+    uint64_t bytes_never_read   = 0;
+
+    uint64_t written() const {
+        uint64_t res = 0;
+        for (int i = 0; i < L2_WEAR_KIND_COUNT; i++) {
+            res += kind[i];
+        }
+        return res;
+    }
+
+    uint64_t ckpt_uses_total() const {
+        uint64_t res = 0;
+        for (int i = 0; i < L2_WEAR_CKPT_DEPTH_COUNT; i++) {
+            res += ckpt_uses[i];
+        }
+        return res;
+    }
+};
+
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_metrics {
     int64_t t_start = 0;
+
+    server_l2_wear l2_wear; // cumulative since process start, filled from the cache where the figures are read
 
     struct bucket {
         uint64_t count = 0; // number of tokens

@@ -254,6 +254,10 @@ struct server_prompt_cache::l2_write_job {
     bool        release_ram = false;
     bool        through     = false; // a write-through copy: the entry never held these bytes
     int         n_tokens = 0;
+    // [l2-wear] what made this write happen, and what its framing costs (header, manifest, trailer): the two
+    // figures the counters need that are not already a byte range of the job
+    int         trigger    = L2_WEAR_EVICT;
+    size_t      bytes_meta = 0;
     // a chunked snapshot: the rows go to the packs and nothing else. no file, no header, no index entry, so the
     // result is routed back to the sequence that walked them rather than to an entry
     bool        groups_only = false;
@@ -1441,6 +1445,11 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
                         "indexes it\n", (int) it->prompt.tokens.size(), it->spill_path.c_str());
             }
         }
+        if (!shared) {
+            // [l2-wear] the file is going and no restore ever read it: the bytes the write bought nothing with.
+            // The share above is the one case where the figure would be counted twice, once per entry naming it
+            wear_record_erased(it->read_by_restore, it->spill_bytes);
+        }
     }
 
     // the record is gone, so the rows it named are nobody's. Nothing is punched here - the punch is
@@ -1799,7 +1808,7 @@ static size_t l2_sum(const std::vector<uint64_t> & sizes) {
     return res;
 }
 
-size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram) {
+size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool release_ram, int trigger) {
     if (disk_dir.empty()) {
         return 0;
     }
@@ -1879,6 +1888,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     job->release_ram = release_ram;
     job->n_tokens    = state.prompt.n_tokens();
     job->t_start     = ggml_time_us();
+    job->trigger     = trigger;
 
     state.writing       = true;
     state.write_release = release_ram;
@@ -1990,6 +2000,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     job->bytes    = bytes;
     job->n_tokens = n_tokens;
     job->t_start  = ggml_time_us();
+    job->trigger  = L2_WEAR_PER_TURN;
 
     // charged what was staged: a checkpoint state the store already holds copied nothing
     const size_t bytes_staged = bytes + job->ckpt.size() + job->bytes_ckpt;
@@ -2066,7 +2077,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
         std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev,
         const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr,
-        wt_record * rec) {
+        wt_record * rec, int trigger) {
     groups_out.clear();
 
     // the draft list comes back only to a caller that keeps one; a caller without a draft context, or one
@@ -2284,6 +2295,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     auto job = std::make_shared<l2_write_job>();
     job->through = true;
+    // a chunk is rows and nothing else, so it is its own trigger whatever the caller is doing
+    job->trigger = chunk ? L2_WEAR_CHUNK : trigger;
 
     if (!chunk) {
         job->path   = record_dir() + "/" + l2_spill_name(model_key, n_snap, packed);
@@ -3075,6 +3088,10 @@ void server_prompt_cache::l2_worker() {
                     const uint64_t manifest_len = manifest.size();
                     f.write(reinterpret_cast<const char *>(&manifest_len), sizeof(manifest_len));
                     f.write(reinterpret_cast<const char *>(&L2_TRAILER_MAGIC), sizeof(L2_TRAILER_MAGIC));
+
+                    // [l2-wear] the manifest and trailer a record's payload is wrapped in. Small beside the state,
+                    // and the part no restore ever reads; the header that precedes them is counted with the job
+                    job->bytes_meta = manifest.size() + sizeof(uint64_t) + sizeof(uint32_t);
                 } else {
                     l2_write_vec(f, job->main);
                     l2_write_vec(f, job->drft);
@@ -3142,6 +3159,31 @@ void server_prompt_cache::l2_worker() {
     }
 }
 
+// [l2-wear] one line an operator can read a day of production from: the tier's own bytes by kind and by what
+// made the write happen, the records nobody read, and how deep the restores that used a checkpoint resumed. The
+// MiB figures are cumulative since process start, so a gap in the log loses nothing - /metrics has the same ones
+std::string server_prompt_cache::wear_line() const {
+    const server_l2_wear w = wear_snapshot();
+
+    const double M = 1024.0 * 1024.0;
+
+    return string_format(
+            "[l2-wear] written %.1f MiB | kind: header %.1f, main %.1f, draft %.1f, ckpt %.1f, rows %.1f, "
+            "draft rows %.1f, chunk rows %.1f, tail %.1f | trigger: per-turn %.1f, idle %.1f, evict %.1f, "
+            "shutdown %.1f, mirror %.1f, chunk %.1f | records %llu, never read %llu (%.1f MiB) | "
+            "checkpoint uses %llu (newest %llu, 2nd %llu, 3rd %llu, deeper %llu)",
+            w.written() / M,
+            w.kind[L2_WEAR_HEADER] / M, w.kind[L2_WEAR_MAIN] / M, w.kind[L2_WEAR_DRAFT] / M,
+            w.kind[L2_WEAR_CHECKPOINTS] / M, w.kind[L2_WEAR_ROWS] / M, w.kind[L2_WEAR_DRAFT_ROWS] / M,
+            w.kind[L2_WEAR_CHUNK_ROWS] / M, w.kind[L2_WEAR_TAIL] / M,
+            w.trigger[L2_WEAR_PER_TURN] / M, w.trigger[L2_WEAR_IDLE] / M, w.trigger[L2_WEAR_EVICT] / M,
+            w.trigger[L2_WEAR_SHUTDOWN] / M, w.trigger[L2_WEAR_MIRROR] / M, w.trigger[L2_WEAR_CHUNK] / M,
+            (unsigned long long) w.records, (unsigned long long) w.records_never_read, w.bytes_never_read / M,
+            (unsigned long long) w.ckpt_uses_total(), (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_NEWEST],
+            (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_SECOND], (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_THIRD],
+            (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER]);
+}
+
 void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
     // pin what this job is on its way to name. The references a record gives are taken when it LANDS, in
     // poll_writes(); between the bytes reaching a pack and that moment an id an earlier record already named sits
@@ -3198,6 +3240,10 @@ void server_prompt_cache::poll_writes() {
             SRV_INF(" - L2:   + %zu of %zu chunk row group(s), %.3f MiB written, %.3f MiB still staged (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
                     wt_staged_bytes / (1024.0 * 1024.0), packs ? packs->summary().c_str() : "no store");
+            if (job->status == 1) {
+                wear_add(L2_WEAR_CHUNK_ROWS, job->trigger, job->bytes_groups_written);
+                wear_add(L2_WEAR_DRAFT_ROWS, job->trigger, job->bytes_draft_written);
+            }
             continue;
         }
 
@@ -3255,6 +3301,20 @@ void server_prompt_cache::poll_writes() {
                 job->main.size() / (1024.0 * 1024.0), job->drft.size() / (1024.0 * 1024.0),
                 job->ckpt.size() / (1024.0 * 1024.0), job->n_ckpt_states, job->tail.size() / (1024.0 * 1024.0),
                 t_ms, (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
+
+        // [l2-wear] where this record's bytes went, by what they are and by what made the write happen. Recorded
+        // here because it is the one point where every kind is known to have landed
+        {
+            const int trig = job->trigger;
+            wear_add(L2_WEAR_HEADER,      trig, job->header.size() + job->bytes_meta);
+            wear_add(L2_WEAR_MAIN,        trig, job->main.size());
+            wear_add(L2_WEAR_DRAFT,       trig, job->drft.size() + job->drft_tail.size());
+            wear_add(L2_WEAR_TAIL,        trig, job->tail.size());
+            wear_add(L2_WEAR_CHECKPOINTS, trig, job->ckpt.size() + job->bytes_ckpt_written);
+            wear_add(L2_WEAR_ROWS,        trig, job->bytes_groups_written);
+            wear_add(L2_WEAR_DRAFT_ROWS,  trig, job->bytes_draft_written);
+            wear_records++;
+        }
 
         // a grouped snapshot's rows are not in that file, so they get their own line: how many
         // groups the store had never seen, and how many bytes they are. a run where this reads "+ 0 groups"
@@ -3560,6 +3620,10 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
         state.prompt.checkpoints = ckpts_before;
         return corrupt ? L2_READ_CORRUPT : L2_READ_TRANSIENT;
     }
+
+    // [l2-wear] the record was read for this entry: its bytes bought a restore, which is what the counter of the
+    // records nobody read is the complement of
+    state.read_by_restore = true;
 
     // for a grouped record, what follows the header is the state a span cannot carry and not the KV. Marked
     // before anything else can look at the entry: from here a write of it as a v4 whole state would put a
@@ -4103,6 +4167,9 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         SRV_INF(" - L2:   %zu of those windows held no rows of this conversation\n", n_skipped);
     }
 
+    // [l2-wear] the record's rows and its partial went into a sequence: it has been read
+    state.read_by_restore = true;
+
     return true;
 }
 
@@ -4391,7 +4458,9 @@ void server_prompt_cache::spill_all() {
 
     std::vector<uint64_t> uids;
     for (auto & state : states) {
-        if (state.resident && !state.writing && spill(state)) {
+        // [l2-wear] the flush a shutdown pays for, apart from an eviction's: it is the write that keeps a
+        // conversation across a restart, and the one an operator should be able to see the price of
+        if (state.resident && !state.writing && spill(state, /*release_ram*/ true, L2_WEAR_SHUTDOWN)) {
             uids.push_back(state.uid);
         }
     }
@@ -5315,6 +5384,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         loaded_groups = it_best->groups;
         loaded_draft_groups = it_best->draft_groups;
         loaded_state  = true; // the seat's own state is replaced from here on, cursor included
+
+        // [l2-wear] the record's bytes are in a sequence, so they bought a restore. Set on every install path -
+        // the entry's own read, a staged one and the grouped one - so the figure never depends on which ran
+        it_best->read_by_restore = true;
 
         // a record read from a peer's directory names that peer's groups: installed here, but never carried into
         // a record of ours
