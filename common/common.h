@@ -705,6 +705,7 @@ struct common_params {
     // 0 = write-through off, which is the default: a conversation is written when it leaves its seat, not every
     // turn. Measured on a day of production (phase 1): 83.9 % of the bytes write-through wrote were never read
     int32_t cache_wt_tokens      = 0;       // min tokens past the written point before a prefill chunk is written through (-1 = auto, 0 = off)
+    int32_t cache_wt_stage_mib   = 0;       // [stage-cap] the most row bytes one write-through pass walks (0 = the whole snapshot, as before)
     // the shape of the snapshot written when a conversation stops, is evicted or the server shuts down: grouped
     // writes its rows into the packs and names them - the form write-through produces, which a restore reads
     // through the row-group path - and whole writes one file holding the whole state. A conversation whose rows can
