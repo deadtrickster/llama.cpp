@@ -1917,6 +1917,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_WRITE_AT_REPLY_END").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-wt-stage-mib"}, "N",
+        string_format("[stage-cap] the most row bytes one write-through pass walks. A deep conversation's snapshot is "
+            "gigabytes and every byte of it is a copy on the server thread with the batch waiting, so a pass that "
+            "would exceed this walks fewer windows and the rest is the next pass's backlog; the record it writes is "
+            "priced as before. 0 = one pass walks the whole snapshot (default: %d)", params.cache_wt_stage_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: invalid value for --cache-wt-stage-mib\n");
+            }
+            params.cache_wt_stage_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_WT_STAGE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-group-tokens"}, "N",
         string_format("[cache-pack] write write-through snapshots as content-addressed row groups of N tokens "
             "each, in append-only packs, instead of one whole-state file per snapshot: a snapshot writes only "
