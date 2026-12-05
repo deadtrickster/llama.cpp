@@ -59,22 +59,9 @@ GROUPED_ON_DISK = re.compile(r"name row groups")
 def dir_bytes(cache_dir: str, prefix: str) -> int:
     """what the store of this prefix holds, in bytes - the honest measure of a write: the file, not a log
     line about it. an apparent size is the payload here, because a pack goes sparse only when a reclaim
-    punches a hole in it.
-
-    A file under a temporary name is not a payload yet - the writer renames it into place - so it is skipped, and one
-    that is renamed away between the listing and the stat is skipped too: polling a live directory is a race about
-    the writer's progress, not a failure."""
-    total = 0
-    for path in glob.glob(os.path.join(cache_dir, prefix + "*")):
-        if path.endswith(".tmp"):
-            continue
-
-        try:
-            total += os.path.getsize(path)
-        except FileNotFoundError:
-            continue
-
-    return total
+    punches a hole in it. A file still under a temporary name is not a payload yet, and one renamed away while the
+    directory is being polled is not a failure: see payload_bytes()"""
+    return payload_bytes(cache_dir, prefix)
 
 
 def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
