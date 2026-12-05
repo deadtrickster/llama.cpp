@@ -483,6 +483,48 @@ def test_a_second_turn_rewrites_no_group_the_first_one_wrote(tmp_path):
          f"a window this conversation already put on disk is named, not written again")
 
 
+def test_a_grouped_record_from_the_seat_with_a_ram_tier_and_no_reply_end_write(tmp_path):
+    """The grouped shape keeps its promise with everything that could write at the edge switched off: a RAM tier
+    holds the conversation, write-through and the reply-end write are off, and the record the tier still owes is
+    grouped - written from the seat - so the next process reads its rows."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    # one lifetime, tier holding the conversation, no write-through and no reply-end write: whatever lands on disk
+    # is what the tier writes when it can no longer keep the conversation, or when it stops
+    grew_path = str(tmp_path / "grow.log")
+    server = make_server(cache_dir, grew_path, reply_end="off")
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)
+    finally:
+        server.stop()
+
+    files = spill_files(cache_dir)
+    assert files, \
+        f"a tier that stopped holding the conversation wrote nothing: {sorted(os.listdir(cache_dir))[:6]}"
+    grew = read_log(grew_path)
+    assert ROWGROUPS_NEW.search(grew), \
+        ("the record was not grouped even though that is the configured shape, so it went out as a whole state:\n"
+         + "\n".join(log_lines(grew, "L2:", "row group")[-25:]))
+
+    log = str(tmp_path / "read.log")
+    server = make_server(cache_dir, log, reply_end="off")
+    server.start()
+    try:
+        timings = complete(server, PROMPT_A)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "row group", "phases")
+    assert ROWGROUP_RESTORE.search(text), \
+        (f"the record did not come back through its row groups: {WHOLE_RESTORE.findall(text)}\n"
+         + "\n".join(evidence[-25:]))
+    assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
+
+
 def test_a_shutdown_with_write_through_off_writes_the_rows(tmp_path):
     """A conversation still in its seat when the server stops - its reply never finished, so no end-of-turn write
     ran - is written by the shutdown in the configured shape, not as a whole state."""
