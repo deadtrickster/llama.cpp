@@ -4561,16 +4561,13 @@ private:
         return std::min<int64_t>(q, 8192);
     }
 
-    // [pool-admit] may another job's runner be taken for room? `wait` (the default) says no: the job that asked
-    // waits for it to finish. `quantum` says yes, and the turn floor above makes the copy worth taking. The asker
-    // itself is not this function's to take - it is pool_make_room's last rung.
+    // [pool-admit] may a runner be taken for room? `quantum` says yes (past its turn floor); `wait`, the default,
+    // says no - the caller parks a prefill instead, or moves the asker itself as the last rung.
     bool pool_may_take_runner(const server_slot & victim, const server_slot * asker) const {
-        if (&victim == asker) {
-            return false;   // the asker is the last rung, taken by pool_make_room itself
-        }
         if (params_base.pool_admit_policy == 0) {
             return false;
         }
+        (void) asker;
         return victim.n_gen_floor <= 0 || (int64_t) victim.stats.n_gen >= victim.n_gen_floor;
     }
 
@@ -4666,9 +4663,12 @@ private:
             }
         }
 
-        // [pool-admit] the rungs that move a computing slot: another job's runner (`quantum` only, and only past
-        // its turn floor - under `wait` the job that asked waits instead), a parked prefill, then the asker itself
-        // (last resort, its own cells are what it is short of, but the alternative is an empty batch).
+        // [pool-admit] the rungs that move a computing slot. `quantum` keeps the order it always had: any running
+        // generation, the asker included, largest first, then a parked prefill. `wait` takes no runner for another
+        // job's room at all - it parks a prefill, and only then moves the asker itself, which cannot help but is
+        // the alternative to an empty batch.
+        const bool wait_policy = params_base.pool_admit_policy == 0;
+
         const auto pick_running = [&](bool self) -> server_slot * {
             if (no_suspend) {
                 return nullptr;
@@ -4681,7 +4681,7 @@ private:
                 if (slot.task->is_parent() || slot.task->is_child()) {
                     continue;
                 }
-                if (self ? (&slot != asker) : (&slot == keep || &slot == asker || !pool_may_take_runner(slot, asker))) {
+                if (self ? (&slot != asker) : (&slot == keep || !pool_may_take_runner(slot, asker))) {
                     continue;
                 }
                 if (!pick || slot.prompt.n_tokens() > pick->prompt.n_tokens()) {
@@ -4691,13 +4691,13 @@ private:
             return pick;
         };
 
-        server_slot * victim  = pick_running(/*self*/ false);
+        server_slot * victim  = wait_policy ? nullptr : pick_running(/*self*/ false);
         bool          parking = false;
         if (!victim && !no_park) {
             for (auto & slot : slots) {
-                // never park the asker itself: its own cells are what it is asking for, so the copy out and back
-                // would free nothing and be paid again on every pass
-                if (&slot == keep || &slot == asker || !slot.is_processing() || !slot.task || !slot.bound() ||
+                // under `wait` never park the asker itself: its own cells are what it is asking for, so the copy
+                // out and back would free nothing and be paid again on every pass
+                if (&slot == keep || (wait_policy && &slot == asker) || !slot.is_processing() || !slot.task || !slot.bound() ||
                     (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT)) {
                     continue;
                 }
