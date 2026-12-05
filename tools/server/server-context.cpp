@@ -9509,7 +9509,7 @@ private:
                 // now, so a later eviction of this entry has nothing left to write. With it off that write is a
                 // wear decision of its own (--cache-write-at-reply-end): a turn that is followed by another one
                 // would write the conversation twice for nothing
-                if (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end) {
+                if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
                     prompt_write_through_slot(slot, /*force*/ true);
                 }
 
@@ -9732,7 +9732,7 @@ private:
                 if (!process_token(result, slot)) {
                     // the reply is done, the rows are final: through to disk before the seat lets go, on the same
                     // switch as above
-                    if (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end) {
+                    if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
                         prompt_write_through_slot(slot, /*force*/ true);
                     }
 
