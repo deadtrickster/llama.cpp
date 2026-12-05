@@ -2020,8 +2020,9 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
         int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt, bool from_seat) {
     // auto prices a grouped snapshot against its rows; a whole-state snapshot has no rows term to
-    // price it against, so the default that means "on where it is cheap" means "off here"
-    if (wt_auto) {
+    // price it against, so the default that means "on where it is cheap" means "off here". The seat save of a
+    // context with no RAM tier is not a boundary decision and is not priced: it is the only write that shape has
+    if (wt_auto && !from_seat) {
         return 0;
     }
 
