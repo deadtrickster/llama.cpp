@@ -690,8 +690,10 @@ struct common_params {
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
     // -1 = auto: on only where a snapshot of this model can be priced, which means row groups; a whole-state
-    // snapshot writes (N/wt + 1)/2 times the final state, so auto declines that form rather than pay it
-    int32_t cache_wt_tokens      = -1;      // min tokens past the written point before a prefill chunk is written through (-1 = auto, 0 = off)
+    // snapshot writes (N/wt + 1)/2 times the final state, so auto declines that form rather than pay it.
+    // 0 = write-through off, which is the default: a conversation is written when it leaves its seat, not every
+    // turn. Measured on a day of production (phase 1): 83.9 % of the bytes write-through wrote were never read
+    int32_t cache_wt_tokens      = 0;       // min tokens past the written point before a prefill chunk is written through (-1 = auto, 0 = off)
     // the row-group window: with it on, a write-through snapshot writes only the groups past the seat's written
     // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state
@@ -707,6 +709,10 @@ struct common_params {
     // same conversation replaces it and restarts the clock, and an eviction or a shutdown flushes at once. 0 =
     // write immediately, which is what the tier did before the flag existed
     int32_t cache_wt_delay_s      = 0;
+    // [wear] the safety net: a conversation that has been idle (no seat, no request) for N seconds and is not on
+    // the disk yet is written down. 0 = off. An eviction writes when a conversation is pushed out, and this is what
+    // covers one that is never pushed out and never comes back either
+    int32_t cache_idle_write_seconds = 60;
     // [cache-wt] a prefill shorter than N tokens writes no chunks: the record that follows would name rows the
     // chunk path had already appended, and a short conversation is cheaper written once. -1 = no threshold (every
     // prefill chunks, as before), 0 = never chunk, N > 0 = chunk only past N tokens

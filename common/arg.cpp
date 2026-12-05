@@ -1867,14 +1867,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-wt-tokens"}, "N",
         string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
             "past the last written point, so the KV reaches disk during the request instead of at eviction. "
-            "-1 = auto (default: %d): the boundary is set from what one snapshot costs this model - the rows it "
+            "-1 = auto: the boundary is set from what one snapshot costs this model - the rows it "
             "writes against the state a span does not carry - so the repeated part of a write stays the smaller "
             "half. Measured on the qwen4exp dummy: 1.0x the state at the auto boundary, 3.9x at one snapshot per "
             "row group. A boundary shorter than a row group takes effect at the group - a snapshot names whole "
             "groups only - and auto aligns its boundary the same way. Auto needs row groups (see "
             "--cache-group-tokens) and writes nothing without them, because "
             "a whole-state snapshot is (N/wt + 1)/2 times the final state - ~12.7x at wt=4096 over 100k tokens. "
-            "0 = off. Requires --slot-save-path", params.cache_wt_tokens),
+            "0 = off, which is the default (default: %d): a conversation is written when it leaves its seat, not "
+            "every turn. Requires --slot-save-path", params.cache_wt_tokens),
         [](common_params & params, int value) {
             if (value < -1) {
                 throw std::invalid_argument("cache-wt-tokens must be -1 (auto), 0 (off) or a positive distance");
@@ -1938,6 +1939,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_wt_delay_s = value;
         }
     ).set_env("LLAMA_ARG_CACHE_WT_DELAY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-idle-write-seconds"}, "N",
+        string_format("[wear] write a conversation to the disk tier once it has been idle for N seconds - no seat, "
+            "no request - and is not on the disk yet. This is the safety net behind write-on-evict: Writes are "
+            "made when a conversation leaves its seat, and a conversation that is never pushed out is kept in RAM "
+            "until this writes it down. 0 = off (default: %d). Requires --cache-disk",
+            params.cache_idle_write_seconds),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-idle-write-seconds must be non-negative");
+            }
+            params.cache_idle_write_seconds = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_IDLE_WRITE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-chunk-tokens"}, "N",
         string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "

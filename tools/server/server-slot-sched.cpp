@@ -5287,15 +5287,20 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     poll_writes();
 
-    if (limit_size > 0) {
+    if (limit_size > 0 || limit_disk > 0) {
         // [l2-spill] move the oldest resident entry to disk rather than destroying it; spilled entries stay in
         // `states` (their token list is the index) but stop counting toward the RAM limit once their file lands.
-        // Measured as the slabs the tier maps, with the entries waiting for the disk bounded as in alloc()
+        // Measured as the slabs the tier maps, with the entries waiting for the disk bounded as in alloc().
+        // A tier with no RAM budget at all (--cache-ram 0) reaches this loop with budget 0, which is the point:
+        // every entry is written down instead of held, so a conversation survives leaving its seat
+        const size_t budget = limit_size;
+        const size_t wait_cap = limit_size > 0 ? pending_release_cap() : 0; // no RAM budget: nothing to hold back for
+
         while (!states.empty() &&
-               size_mapped() > limit_size + std::min(pending_release_bytes(), pending_release_cap())) {
+               size_mapped() > budget + std::min(pending_release_bytes(), wait_cap)) {
             auto it = lru_find_inactive_first(states, active_seconds);
 
-            if (it == states.end() || pending_release_bytes() >= pending_release_cap()) {
+            if (it == states.end() || (limit_size > 0 && pending_release_bytes() >= pending_release_cap())) {
                 break; // everything resident has already been spilled, or the writer holds all it can be handed
             }
 
