@@ -381,3 +381,127 @@ def test_a_zero_ram_tier_keeps_nothing_in_ram(tmp_path):
     assert lines2, f"the [mem] line never printed for the restoring process: {log_lines(text2, 'mem')[-4:]}"
     worst2 = max(cache for _rss, _live, cache, _pooled in lines2)
     assert worst2 == 0, f"a restore put {worst2} MiB into the RAM tier with --cache-ram 0: {lines2[-4:]}"
+
+
+# qwen4exp-moe is the shape production runs and the model the grouped path is written for. With the RAM tier off
+# the groups are the only way a conversation reaches the disk: a whole-state save needs an entry to hold the state,
+# and alloc() refuses one there. CACHE_TIER_MODEL names another copy of the same model
+Q4EXP_MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+
+def grouped_server(cache_dir: str, log: str) -> ServerProcess:
+    """--cache-ram 0 and no write-through flag at all: the only write is the one an eviction makes."""
+    if not os.path.exists(Q4EXP_MODEL):
+        pytest.skip(f"test model not available: {Q4EXP_MODEL}")
+
+    sp = ServerProcess()
+    sp.model_file = Q4EXP_MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.n_slots = 1
+    sp.n_ctx = 256
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.temperature = 0.0
+    sp.cache_ram = 0
+    sp.cache_disk = 2048
+    sp.cache_group_tokens = 32
+    sp.slot_save_path = cache_dir
+    sp.server_metrics = True
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS, "LLAMA_STATE_BUF_POOL_MIB": "0"}
+    return sp
+
+
+def cache_metrics(server: ServerProcess) -> dict:
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200, f"/metrics failed: {res.body}"
+
+    out = {}
+    for line in res.body.splitlines():
+        if line.startswith("llamacpp:cache_"):
+            name, value = line.rsplit(" ", 1)
+            out[name] = float(value)
+    return out
+
+
+def trigger_bytes(m: dict, trigger: str) -> float:
+    return m.get(f'llamacpp:cache_write_trigger_bytes_total{{trigger="{trigger}"}}', 0.0)
+
+
+def test_write_on_evict_restores_after_a_restart(tmp_path):
+    """The production configuration: --cache-ram 0 with the write-on-evict defaults, so no flag asks for a write
+    and the only one made is the eviction's. A fresh process holds no seat of the conversation, so the record is
+    the only way back in, and neither process may keep the tier in RAM."""
+    cache_dir = str(tmp_path / "wonevict")
+    os.makedirs(cache_dir)
+    log1 = str(tmp_path / "wonevict1.log")
+
+    prompt = conversation(0, passes=1)
+
+    server = grouped_server(cache_dir, log1)
+    server.start(timeout_seconds=120)
+    try:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": 8, "cache_prompt": True})
+        assert res.status_code == 200, f"the first turn failed: {res.body}"
+        assert res.body["timings"]["cache_n"] == 0, f"the first turn cannot come from a cache: {res.body['timings']}"
+
+        # the second conversation takes the only seat, which is the edge that writes the first one down. That write
+        # lands on the writer thread and a later pass applies it, so the loop turns until the figure moves
+        deadline = time.time() + 15.0
+        m = cache_metrics(server)
+        while trigger_bytes(m, "evict") == 0 and time.time() < deadline:
+            time.sleep(0.05)
+            res = server.make_request("POST", "/completion", data={
+                "prompt": conversation(1, passes=1), "n_predict": 2, "cache_prompt": True})
+            assert res.status_code == 200, f"the evicting turn failed: {res.body}"
+            m = cache_metrics(server)
+        text1 = read_log(log1)
+    finally:
+        server.stop()
+
+    assert log_lines(text1, "the RAM tier is off (--cache-ram 0), the disk tier is on"), \
+        "the server did not take --cache-ram 0 as the disk tier on its own"
+    assert trigger_bytes(m, "per_turn") == 0, \
+        f"write-through is off by default and a turn wrote anyway, so this is not the eviction path: {m}"
+    assert trigger_bytes(m, "evict") > 0, \
+        f"the conversation left its seat and nothing was written: the disk tier never saw it ({m})"
+
+    lines1 = mem_lines(text1)
+    # a short run prints one [mem] line per loop pass, and this measure is 0 in every one of them or it has failed
+    assert lines1, f"the [mem] line never printed during the run: {log_lines(text1, 'mem')[-4:]}"
+    worst1 = max(cache for _rss, _live, cache, _pooled in lines1)
+    assert worst1 == 0, f"the RAM tier held {worst1} MiB with --cache-ram 0: {[l for l in lines1 if l[2] == worst1][:4]}"
+    split = MEM_SPLIT.findall(text1)
+    resident = max((int(m_[4]) for m_ in split), default=0)
+    assert resident == 0, f"{resident} entries were resident with --cache-ram 0: {split[-4:]}"
+
+    # a new process has no seat holding the conversation, so the record is the only way back in. The request goes
+    # past the tip, which for a recurrent model is the only depth below the tip it can resume at
+    log2 = str(tmp_path / "wonevict2.log")
+    server = grouped_server(cache_dir, log2)
+    server.start(timeout_seconds=120)
+    try:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt + " " + SENT[0], "n_predict": 8, "cache_prompt": True})
+        assert res.status_code == 200, f"the restore request failed: {res.body}"
+        timings = res.body["timings"]
+        text2 = read_log(log2)
+    finally:
+        server.stop()
+
+    restored = [line for line in text2.splitlines() if "L2: restored" in line and " tokens " in line]
+    assert restored, f"the conversation was never restored from disk: {log_lines(text2, 'L2:')[-10:]}"
+    assert timings["cache_n"] > 0, \
+        f"a fresh process prefilled the whole conversation instead of reading its record: {timings}"
+
+    lines2 = mem_lines(text2)
+    assert lines2, f"the [mem] line never printed for the restoring process: {log_lines(text2, 'mem')[-4:]}"
+    worst2 = max(cache for _rss, _live, cache, _pooled in lines2)
+    assert worst2 == 0, f"a restore put {worst2} MiB into the RAM tier with --cache-ram 0: {lines2[-4:]}"
