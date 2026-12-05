@@ -868,3 +868,64 @@ def test_a_named_checkpoint_state_the_store_lost_costs_only_the_resume_point(tmp
     assert timings["predicted_n"] >= 1, f"the turn did not answer: {timings}"
     assert not CKPT_STORE_READ.search(text), \
         f"the log claims checkpoint-store bytes out of a store that holds nothing:\n" + "\n".join(evidence[-25:])
+
+
+def test_a_named_state_whose_append_never_landed_costs_one_resume_point(tmp_path):
+    """A record may name a checkpoint state a write was still going to land. If that write fails, the pin drops and
+    the store never holds the state: the restore must come back from the states it does hold, at a shallower depth,
+    and must not fail the conversation or install anything the record did not vouch for.
+
+    Reproduced by cutting one record off the checkpoint store's journal: the append's bytes stay in the pack and its
+    journal record is gone, so the store indexes one state fewer than the record names - what a failed batch leaves
+    behind."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path)
+    only_the_tip_entry(cache_dir)
+    tip = spill_files(cache_dir)[0]
+
+    states = spill_checkpoints(tip)
+    assert any(is_named and state_bytes > 0 for _, state_bytes, is_named in states), \
+        f"precondition: {tip} names no checkpoint state, so nothing here can go missing: {states}"
+
+    journals = sorted(glob.glob(os.path.join(cache_dir, "pkc-*.log")))
+    assert journals, f"precondition: no checkpoint journal: {sorted(os.listdir(cache_dir))}"
+
+    # one journal record: u32 magic, u32 type, i32 pos_lo, i32 n_window, then six u64 (model, hi, lo, offset, size, crc)
+    record_bytes = 4 + 4 + 4 + 4 + 6 * 8
+    journal = journals[-1]
+    size = os.path.getsize(journal)
+    assert size >= record_bytes, f"{journal} holds {size} bytes, less than one journal record"
+    os.truncate(journal, size - record_bytes)
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        timings, answer = complete_turn(server, conversation + [conversation[-1]], n_predict=8)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "checkpoint", "[pool]")
+    assert RESTORED.search(text), \
+        f"a record naming a state the store lost was not read at all:\n" + "\n".join(evidence[-25:])
+    assert NO_RESUME_POINT.search(text), \
+        f"the read lost a state and did not say which:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, \
+        (f"nothing was resumed although the store still holds states - a lost append costs one resume point, not the "
+         f"conversation: {timings}\n" + "\n".join(evidence[-25:]))
+    assert timings["cache_n"] + timings["prompt_n"] == len(conversation) + 1, \
+        f"the resume and the prefill do not account for the request: {timings}"
+
+    # and the answer is the answer: a resume at a shallower depth, not bytes from a state that never landed
+    empty_dir = str(tmp_path / "empty")
+    os.makedirs(empty_dir, exist_ok=True)
+    server = make_server(empty_dir, str(tmp_path / "empty.log"))
+    server.start()
+    try:
+        _, answer_empty = complete_turn(server, conversation + [conversation[-1]], n_predict=8, cache_prompt=False)
+    finally:
+        server.stop()
+
+    assert answer == answer_empty, \
+        f"the turn after a lost append answered differently from a full prefill:\n  restored: {answer!r}\n  " \
+        f"empty:    {answer_empty!r}"
