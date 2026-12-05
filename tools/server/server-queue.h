@@ -235,6 +235,10 @@ public:
     // if timeout is reached, nullptr is returned
     server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
 
+    // the same in milliseconds: a caller that must answer an HTTP request quickly polls in small steps rather
+    // than waiting a whole second to find out nothing came
+    server_task_result_ptr recv_with_timeout_ms(const std::unordered_set<int> & id_tasks, int timeout_ms);
+
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
 
@@ -282,7 +286,8 @@ struct server_response_reader {
 
     // return nullptr if should_stop() is true before receiving a result
     // note: if one error is received, it will stop further processing and return error result
-    server_task_result_ptr next(const std::function<bool()> & should_stop);
+    // poll_ms: how long to wait between checks of should_stop(), 0 = the reader's own interval
+    server_task_result_ptr next(const std::function<bool()> & should_stop, int poll_ms = 0);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

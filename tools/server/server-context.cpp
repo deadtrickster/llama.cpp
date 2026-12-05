@@ -195,6 +195,10 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     return result;
 }
 
+// how long /metrics and /slots wait for the loop before answering from the last iteration: long enough that an
+// idle server always answers from live data, short enough to be invisible to a client polling during a prefill
+static constexpr int LIVE_READ_MS = 25;
+
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
@@ -1757,6 +1761,26 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
+
+public:
+    // [fast-read] the pool's size and the cells its sequences hold, published at the end of every iteration. A
+    // scrape during a long prefill otherwise waits for the loop: measured 1.5 s on /slots, which is one batch
+    std::atomic<uint32_t> pool_size_pub{0};
+    std::atomic<uint32_t> pool_cells_held_pub{0};
+
+    // [fast-read] the rest of what those two endpoints carry, as of the last iteration. Copied under live_mtx, and
+    // read by an HTTP thread that could not reach the loop within its deadline
+    std::mutex  live_mtx;
+    server_metrics live_metrics;
+    json        live_slots        = json::array();
+    int         live_n_idle_slots = 0;
+    int         live_n_processing = 0;
+    int         live_n_deferred   = 0;
+
+private:
+
+    // how long /metrics and /slots wait for the loop before answering from the last iteration: long enough that
+    // an idle server always answers from live data, short enough to be invisible to a client
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
@@ -6565,6 +6589,8 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+                    res->pool_size           = pool_size();
+                    res->pool_cells_held     = (uint32_t) pool_cells_held();
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -6605,9 +6631,11 @@ private:
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
 
                     auto res = std::make_unique<server_task_result_slots>();
-                    res->id           = task.id;
-                    res->slots_data   = std::move(slots_data);
-                    res->n_idle_slots = n_idle_slots;
+                    res->id              = task.id;
+                    res->slots_data      = std::move(slots_data);
+                    res->n_idle_slots    = n_idle_slots;
+                    res->pool_size       = pool_size();
+                    res->pool_cells_held = (uint32_t) pool_cells_held();
 
                     queue_results.send(std::move(res));
                 } break;
@@ -7237,18 +7265,56 @@ private:
         return true;
     }
 
+    // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
+    // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
+    // live_read_ms answers from this instead of waiting for the batch to finish
+    void publish_live() {
+        pool_size_pub.store(pool_size());
+        pool_cells_held_pub.store((uint32_t) pool_cells_held());
+
+        if (!params_base.endpoint_metrics && !params_base.endpoint_slots) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lk(live_mtx);
+
+        live_metrics      = metrics;
+        live_n_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
+        live_n_processing = 0;
+        live_n_idle_slots = 0;
+
+        if (params_base.endpoint_slots) {
+            live_slots = json::array();
+        }
+
+        for (server_slot & slot : slots) {
+            if (slot.is_processing()) {
+                live_n_processing++;
+            } else {
+                live_n_idle_slots++;
+            }
+
+            if (params_base.endpoint_slots) {
+                live_slots.push_back(slot.to_json(slots_debug == 0));
+            }
+        }
+
+    }
+
     void update_slots() {
         // one pass of the loop is one unit of work (the loop waits for tasks outside it), so its wall time is the
         // busy time a rate can be taken against
         struct loop_busy_guard {
-            server_metrics & m;
-            int64_t          t0;
+            server_metrics &      m;
+            server_context_impl * self;
+            int64_t               t0;
 
-            loop_busy_guard(server_metrics & m_, int64_t t0_) : m(m_), t0(t0_) {}
+            loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
             ~loop_busy_guard() {
                 m.loop_busy_us += (uint64_t) (ggml_time_us() - t0);
+                self->publish_live();
             }
-        } busy_guard(metrics, ggml_time_us());
+        } busy_guard(metrics, this, ggml_time_us());
 
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
@@ -10260,7 +10326,7 @@ void server_routes::init_routes() {
             return res;
         }
 
-        // render response using cached_metrics
+        // render response using cached_metrics (the model is asleep: nothing runs to answer from)
         auto use_cached_metrics = [&]() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->headers["Process-Start-Time-Unix"] = std::to_string(cached_metrics.t_start);
@@ -10272,6 +10338,24 @@ void server_routes::init_routes() {
             // the gauges are averaged over the window between two scrapes
             cached_metrics.reset_bucket();
             should_reset_buckets = true;
+        };
+
+        // render what the loop published at its last iteration: a scrape during a long prefill answers in
+        // microseconds instead of waiting for the batch, which is measured at 1.5 s
+        auto use_published_metrics = [&]() {
+            server_task_result_metrics tmp;
+            tmp.pool_size       = ctx_server.pool_size_pub.load();
+            tmp.pool_cells_held = ctx_server.pool_cells_held_pub.load();
+            {
+                std::lock_guard<std::mutex> lock(ctx_server.live_mtx);
+                tmp.metrics            = ctx_server.live_metrics;
+                tmp.n_processing_slots = ctx_server.live_n_processing;
+                tmp.n_tasks_deferred   = ctx_server.live_n_deferred;
+            }
+            res->headers["Process-Start-Time-Unix"] = std::to_string(tmp.metrics.t_start);
+            res->content_type = "text/plain; version=0.0.4";
+            res->status = 200;
+            res->data = tmp.to_metrics();
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -10287,13 +10371,23 @@ void server_routes::init_routes() {
                 res->rd.post_task(std::move(task), true); // high-priority task
             }
 
-            // a task posted right before sleeping is never processed, do not wait for it
+            // a task posted right before sleeping is never processed, do not wait for it. Nor for a loop inside a
+            // batch: past the deadline the answer is what the loop published
+            const int64_t deadline = ggml_time_ms() + LIVE_READ_MS;
             auto result = res->rd.next([&]{
-                return req.should_stop() || queue_tasks.is_sleeping();
-            });
+                return req.should_stop() || queue_tasks.is_sleeping() || ggml_time_ms() >= deadline;
+            }, /*poll_ms*/ 5);
             if (!result) {
-                if (!req.should_stop()) {
+                if (req.should_stop()) {
+                    return res;
+                }
+                // the task is still queued: cancel it, so its answer does not pile up in the results queue
+                res->rd.stop();
+
+                if (queue_tasks.is_sleeping()) {
                     use_cached_metrics();
+                } else {
+                    use_published_metrics();
                 }
                 return res;
             }
@@ -10329,11 +10423,35 @@ void server_routes::init_routes() {
             res->rd.post_task(std::move(task), true); // high-priority task
         }
 
-        // get the result
-        auto result = res->rd.next(req.should_stop);
+        // get the result, but do not wait for a loop that is inside a batch: past the deadline the answer is what
+        // it published at its last iteration
+        const int64_t deadline = ggml_time_ms() + LIVE_READ_MS;
+        auto result = res->rd.next([&]{
+            return req.should_stop() || ggml_time_ms() >= deadline;
+        }, /*poll_ms*/ 5);
         if (!result) {
-            // connection was closed
-            GGML_ASSERT(req.should_stop());
+            if (req.should_stop()) {
+                return res;
+            }
+
+            // the task is still queued: cancel it, so its answer does not pile up in the results queue
+            res->rd.stop();
+
+            server_task_result_slots tmp;
+            tmp.pool_size       = ctx_server.pool_size_pub.load();
+            tmp.pool_cells_held = ctx_server.pool_cells_held_pub.load();
+            {
+                std::lock_guard<std::mutex> lock(ctx_server.live_mtx);
+                tmp.slots_data   = ctx_server.live_slots;
+                tmp.n_idle_slots = ctx_server.live_n_idle_slots;
+            }
+
+            if (!req.get_param("fail_on_no_slot").empty() && tmp.n_idle_slots == 0) {
+                res->error(format_error_response("no slot available", ERROR_TYPE_UNAVAILABLE));
+                return res;
+            }
+
+            res->ok(tmp.to_json());
             return res;
         }
 

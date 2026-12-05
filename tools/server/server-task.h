@@ -642,6 +642,10 @@ struct server_task_result_metrics : server_task_result {
     int n_processing_slots = 0;
     int n_tasks_deferred = 0;
 
+    // the pool's size and the cells its sequences hold, taken from the atomics the loop publishes
+    uint32_t pool_size = 0;
+    uint32_t pool_cells_held = 0;
+
     server_metrics metrics;
 
     virtual json to_json() override;
@@ -657,6 +661,10 @@ struct server_task_result_metrics : server_task_result {
 // used by /slots API
 struct server_task_result_slots : server_task_result {
     int n_idle_slots = 0;
+
+    // the pool's size and the cells its sequences hold, taken from the atomics the loop publishes
+    uint32_t pool_size = 0;
+    uint32_t pool_cells_held = 0;
 
     // while we can also use std::vector<server_slot> this requires copying the slot object which can be quite messy
     // therefore, we use json to temporarily store the slot.to_json() result

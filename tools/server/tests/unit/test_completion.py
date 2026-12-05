@@ -406,7 +406,7 @@ def test_completion_parallel_slots(n_slots: int, n_requests: int):
         should_all_slots_busy = n_requests >= n_slots
         time.sleep(0.1)
         res = server.make_request("GET", "/slots")
-        n_busy = sum([1 for slot in res.body if slot["is_processing"]])
+        n_busy = sum([1 for slot in res.body["slots"] if slot["is_processing"]])
         if should_all_slots_busy:
             assert n_busy == n_slots
         else:
@@ -689,7 +689,7 @@ def test_cancel_request():
     deadline = time.time() + 10
     while time.time() < deadline:
         res = server.make_request("GET", "/slots")
-        if not res.body[0]["is_processing"]:
+        if not res.body["slots"][0]["is_processing"]:
             return
         time.sleep(0.1)
     raise AssertionError("slot is still processing after the request was cancelled")
