@@ -1701,9 +1701,14 @@ size_t server_prompt_cache_wt_permit_default() {
 // count cap, and return the per-checkpoint sizes in header order (0 = metadata only). The newest one always: it is
 // the resume point a restore wants. An older one only when the store already holds its state, so naming it costs a
 // header entry and no bytes - the grid moves with every pass, and carrying four fresh states per record was 481
-// MiB of a 200k-token conversation's
+// MiB of a 200k-token conversation's.
+//
+// `ckpt_tokens` is --cache-ckpt-tokens: past `recorded_depth`, the depth of the newest state this conversation has
+// already written, a new state is only taken every N tokens (0 = never with a record, -1 = with every one). A
+// continuing conversation resumes from the newest state only (measured with --lv 4: 4 of 4 resumes at depth 0), so
+// the positions in between are states nothing reads
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
-        cache_pack_store * store) {
+        cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -1716,6 +1721,21 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
     if (budget == 0 || max_ckpt <= 0) {
         return sizes;
+    }
+
+    // how far past what the conversation already holds a new state would be. A conversation whose newest state is
+    // already at or above that distance carries nothing new, and its record names the states the store has
+    if (ckpt_tokens == 0) {
+        return sizes;
+    }
+    if (ckpt_tokens > 0 && recorded_depth > 0) {
+        int newest_depth = 0;
+        for (const auto & c : ckpts) {
+            newest_depth = std::max<int>(newest_depth, (int) c->n_tokens);
+        }
+        if (newest_depth - recorded_depth < ckpt_tokens) {
+            return sizes;
+        }
     }
 
     std::vector<size_t> order(ckpts.size());
@@ -1756,6 +1776,16 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
         sizes[i]  = n;
         used     += n;
         carried++;
+    }
+
+    // which depth a state was taken at, so the caller can start counting the next interval from it
+    if (chosen_depth != nullptr) {
+        *chosen_depth = 0;
+        for (size_t i = 0; i < sizes.size(); i++) {
+            if (sizes[i] != 0) {
+                *chosen_depth = std::max<int>(*chosen_depth, (int) ckpts[i]->n_tokens);
+            }
+        }
     }
 
     return sizes;
@@ -1904,7 +1934,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 // stage the state of a live sequence at `n_tokens` prompt tokens and queue it to the disk tier while the request
 // is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the entry this creates is
 // only the index entry that names the file. 0 = skipped: the caller leaves its cursor where it is
-size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id) {
+size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
+        int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt) {
     // auto prices a grouped snapshot against its rows; a whole-state snapshot has no rows term to
     // price it against, so the default that means "on where it is cheap" means "off here"
     if (wt_auto) {
@@ -1939,7 +1970,8 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // the checkpoints the snapshot can resume from, sized before the permit is weighed: a
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get());
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
+                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
@@ -2081,7 +2113,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
         std::vector<cache_group_id> & groups_out, bool tail, int chunk_windows, int n_whole_prev,
         const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr,
-        wt_record * rec, int trigger) {
+        wt_record * rec, int trigger, int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt) {
     groups_out.clear();
 
     // the draft list comes back only to a caller that keeps one; a caller without a draft context, or one
@@ -2233,7 +2265,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         ? llama_state_seq_get_size_ext(ctx_dft, seq_id, draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE)
         : 0;
 
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get());
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
+                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows

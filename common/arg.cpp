@@ -1954,6 +1954,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_WRITE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-ckpt-tokens"}, "N",
+        string_format("[wear] how often a new checkpoint state may be written to the disk tier, in tokens past "
+            "the deepest one the conversation already holds there. On a hybrid model the state is one position, "
+            "so every turn that grows the conversation makes a new state and writing it costs the whole state "
+            "again; measured with --lv 4, a continuing conversation only ever resumes from the NEWEST checkpoint "
+            "(4 of 4 resumes at depth 0), so the positions between are bytes nobody reads. -1 = with every record "
+            "(default: %d); 0 = only when the conversation is evicted; N = at most every N tokens. A checkpoint "
+            "state the store already holds is named rather than rewritten, whatever this says",
+            params.cache_ckpt_tokens),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("cache-ckpt-tokens must be -1 (every record), 0 (only at eviction) "
+                                            "or a positive distance");
+            }
+            params.cache_ckpt_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-chunk-tokens"}, "N",
         string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "
             "chunk is rows a later record would name anyway, so below some size it is a second copy of a "

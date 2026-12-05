@@ -36,6 +36,7 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 | `--cache-wt-tokens N` | tokens | never write through | **0 (off)** |
 | `--cache-wt-delay N` | seconds | write as soon as the boundary is crossed | 0 |
 | `--cache-idle-write-seconds N` | seconds | no idle safety net | 60 |
+| `--cache-ckpt-tokens N` | tokens | 0 = only at eviction; -1 = every record | -1 |
 | `--cache-chunk-tokens N` | tokens | 0 = never chunk; -1 = no threshold | -1 |
 | `--cache-group-tokens N` | tokens | whole-state snapshots instead of row groups | 256 |
 | `--cache-record-tokens N` | tokens | a record with every pass | 0 |
@@ -86,6 +87,18 @@ A conversation that has no seat, nobody waiting for it, and no record of its who
 it has been idle this long. An eviction writes a conversation that is pushed out; this covers the one that is
 never pushed out and never comes back either, and it is what makes write-on-evict safe for a server whose
 conversations simply stop arriving.
+
+### `--cache-ckpt-tokens`: how often a checkpoint state is written
+
+A checkpoint is a whole state at one position, and on a hybrid model that state is 125 MiB whatever the
+conversation's length. Every turn that grows the conversation makes a new one, so writing each costs the state
+again. Measured with `--lv 4` on a growing conversation: **4 of 4 resumes came from the newest checkpoint**
+(depth 0, 6-7 tokens under the tip); a deliberate fork that diverged below it resumed from depth 2. So a
+continuing conversation reads only the newest, and the positions between are state nothing reads.
+
+`-1` (default) writes one with every record, `0` only when the conversation is evicted, `N` at most every `N`
+tokens past the deepest state the conversation already holds. A state the store already holds is named rather
+than rewritten whatever this says, so an unchanged checkpoint never costs a byte.
 
 ## The three configurations
 
