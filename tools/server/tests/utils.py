@@ -273,6 +273,9 @@ class ServerProcess:
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static
     pool_min_grow: int | None = None  # [pool] --pool-min-grow
+    pool_admit: str | None = None     # [pool-admit] --pool-admit wait|quantum
+    pool_turn_tokens: int | None = None  # [pool-admit] --pool-turn-tokens
+    pool_grow_refuse_ms: int | None = None  # [pool] --pool-grow-refuse-ms
     env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -584,6 +587,12 @@ class ServerProcess:
             server_args.append("--pool-static")
         if self.pool_min_grow is not None:
             server_args.extend(["--pool-min-grow", self.pool_min_grow])
+        if self.pool_admit is not None:
+            server_args.extend(["--pool-admit", self.pool_admit])
+        if self.pool_turn_tokens is not None:
+            server_args.extend(["--pool-turn-tokens", self.pool_turn_tokens])
+        if self.pool_grow_refuse_ms is not None:
+            server_args.extend(["--pool-grow-refuse-ms", self.pool_grow_refuse_ms])
         if self.ui_mcp_proxy:
             server_args.append("--ui-mcp-proxy")
         if self.ui_mcp_proxy_allow_private_urls:

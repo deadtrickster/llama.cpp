@@ -2952,6 +2952,48 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_MIN_GROW").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-admit"}, "POLICY",
+            string_format(
+                "[pool-admit] who pays when another job needs a running generation's KV cells. 'wait' (default) makes\n"
+                "that job wait for the runner to finish; 'quantum' suspends the runner with a copy and owes it the turn\n"
+                "--pool-turn-tokens asks for. (default: %s)", params.pool_admit_policy == 0 ? "wait" : "quantum"
+            ),
+            [](common_params & params, const std::string & value) {
+                if (value == "wait") {
+                    params.pool_admit_policy = 0;
+                } else if (value == "quantum") {
+                    params.pool_admit_policy = 1;
+                } else {
+                    throw std::invalid_argument("error: --pool-admit must be 'wait' or 'quantum'\n");
+                }
+            }
+        ).set_env("LLAMA_ARG_POOL_ADMIT").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
+            {"--pool-turn-tokens"}, "N",
+            string_format(
+                "[pool-admit] a generation resumed from a copy may run this many tokens before the pool may take it again,\n"
+                "so the copy it cost is paid for before it is taken twice. Negative derives it from the conversation's\n"
+                "own size (~cells/40, never below --slot-quantum). (default: %d, 0 = off)", params.pool_turn_tokens
+            ),
+            [](common_params & params, int value) {
+                params.pool_turn_tokens = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_TURN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
+            {"--pool-grow-refuse-ms"}, "N",
+            string_format(
+                "[pool] remember a refused grow for this long instead of pricing it again on every tick; a pool at the\n"
+                "device wall is asked thousands of times a minute without it. (default: %d, 0 = ask every time)",
+                params.pool_grow_refuse_ms
+            ),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-grow-refuse-ms\n");
+                }
+                params.pool_grow_refuse_ms = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_GROW_REFUSE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-static"},
             "[pool] pin the KV cell count to -c for the life of the server (default: the pool grows for tokens and shrinks for sequence ids under --kv-unified)",
             [](common_params & params) {
