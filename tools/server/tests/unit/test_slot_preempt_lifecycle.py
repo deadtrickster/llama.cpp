@@ -126,7 +126,7 @@ def _tokens(sp: ServerProcess, text: str) -> list:
 def _slots_idle(sp: ServerProcess) -> bool:
     r = sp.make_request("GET", "/slots")
     assert r.status_code == 200, r.body
-    return not any(s["is_processing"] for s in r.body)
+    return not any(s["is_processing"] for s in r.body["slots"])
 
 
 @pytest.mark.parametrize("kv_unified", [False, True])

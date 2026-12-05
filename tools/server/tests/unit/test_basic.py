@@ -92,10 +92,10 @@ def test_server_slots():
     server.start()
     res = server.make_request("GET", "/slots")
     assert res.status_code == 200
-    assert len(res.body) == server.n_slots
+    assert len(res.body["slots"]) == server.n_slots
     assert server.n_ctx is not None and server.n_slots is not None
-    assert res.body[0]["n_ctx"] == server.n_ctx / server.n_slots
-    assert "params" not in res.body[0]
+    assert res.body["slots"][0]["n_ctx"] == server.n_ctx / server.n_slots
+    assert "params" not in res.body["slots"][0]
 
 
 def test_load_split_model():

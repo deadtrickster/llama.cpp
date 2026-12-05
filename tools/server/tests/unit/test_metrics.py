@@ -206,7 +206,7 @@ def test_metrics_slots_idle_after_completion():
 
     res = server.make_request("GET", "/slots")
     assert res.status_code == 200
-    for slot in res.body:
+    for slot in res.body["slots"]:
         assert slot["is_processing"] is False
         if "next_token" in slot:
             # the budget of the finished task must not leak into the idle slot

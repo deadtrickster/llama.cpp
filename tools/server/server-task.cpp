@@ -1570,7 +1570,13 @@ json server_task_result_error::to_json() {
 // server_task_result_metrics
 //
 json server_task_result_slots::to_json() {
-    return slots_data;
+    // the pool's figures sit at the top of the answer, beside the slots themselves: a client that polls this
+    // during a prefill is asking how much of the pool is in use, not only what each slot is doing
+    return json{
+        {"pool_size",        pool_size},
+        {"pool_cells_held",  pool_cells_held},
+        {"slots",            slots_data},
+    };
 }
 
 json server_task_result_cache_probe::to_json() {
@@ -1665,6 +1671,14 @@ std::string server_task_result_metrics::to_metrics() {
             "n_busy_slots_per_decode",
             "Average number of busy slots per llama_decode() call",
             (double) metrics.n_busy_slots / std::max((double) metrics.n_decode, 1.0)
+        }, {
+            "pool_size",
+            "Cells the context pool holds, which is llama_n_ctx of the target context",
+            (double) pool_size
+        }, {
+            "pool_cells_held",
+            "Cells the sequences with an id hold, prompt and generated tokens",
+            (double) pool_cells_held
         },
     };
 
