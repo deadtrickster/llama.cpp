@@ -1602,10 +1602,11 @@ bool server_prompt_cache::shed_checkpoints() {
 // checked against the limit as it goes, because a spill frees nothing until its file lands and the pending queue has
 // a bound: past it there is no room left to make
 bool server_prompt_cache::make_room(size_t need) {
-    if (limit_size == 0) {
+    if (limit_size == 0 && ram_tier) {
         return false; // --cache-ram -1: no limit to serve
     }
 
+    // with the RAM tier off, limit_size is 0 and the loop below evicts until nothing is mapped at all
     bool freed = false;
 
     while (!states.empty() &&
@@ -1998,9 +1999,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
 
     // the tier can be over its limit for a reason no entry here caused (a restore repopulating one), and a snapshot
     // lands mid-prefill with no update() after it: the rungs run here too, so this call returns with the tier in hand
-    if (limit_size > 0) {
-        make_room(0);
-    }
+    make_room(0);
 
     return bytes_staged;
 }
@@ -2484,9 +2483,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     wt_staged_bytes += bytes_staged;
     l2_enqueue(std::move(job));
 
-    if (limit_size > 0) {
-        make_room(0);
-    }
+    make_room(0);
 
     return bytes_staged;
 }
@@ -4891,6 +4888,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    if (!ram_tier) {
+        // --cache-ram 0: no entry may hold RAM here. What the disk tier keeps is the write-through files and the
+        // index of them, and a conversation the caller cannot write through is one it keeps in its own cells
+        SRV_TRC("%s", " - the RAM tier is off (--cache-ram 0): a resident entry is refused\n");
+        return nullptr;
+    }
+
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size   = 0;
     size_t checkpoints_mapped = 0;
@@ -5416,12 +5420,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     poll_writes();
 
-    if (limit_size > 0) {
-        // [l2-spill] move the oldest resident entry to disk rather than destroying it; spilled entries stay in
-        // `states` (their token list is the index) but stop counting toward the RAM limit once their file lands.
-        // Measured as the slabs the tier maps, with the entries waiting for the disk bounded as in alloc()
-        make_room(0);
-    }
+    // [l2-spill] move the oldest resident entry to disk rather than destroying it; spilled entries stay in `states`
+    // (their token list is the index) but stop counting toward the RAM limit once their file lands. Measured as the
+    // slabs the tier maps, with the entries waiting for the disk bounded as in alloc(). Unconditional: with the RAM
+    // tier off (--cache-ram 0) it is what keeps a restored entry's state out of the cache
+    make_room(0);
 
     trim_disk();
 
@@ -5434,12 +5437,10 @@ void server_prompt_cache::update() {
 
     const float size_per_token = std::max<float>(1.0f, float(bytes_total) / (std::max<size_t>(1, n_tokens())));
 
-    // dynamically increase the token limit if it can fit in the memory limit
-    // limit_size == 0 here means "no memory limit": --cache-ram 0 disables the
-    // cache before it is ever constructed (server-context.cpp), so the only way
-    // to reach this with 0 is --cache-ram -1. Treating that as "no budget to
-    // grow into" left the token limit at its base value, which made -1 ("no
-    // limit") evict MORE aggressively than any large finite value.
+    // dynamically increase the token limit if it can fit in the memory limit. limit_size == 0 with the RAM tier on
+    // is --cache-ram -1 (no limit), and treating that as "no budget to grow into" left the token limit at its base
+    // value, which made -1 evict MORE aggressively than any large finite value. With the tier off nothing is
+    // resident, so n_tokens_resident() is 0 and the limit cannot bind either way
     const size_t limit_tokens_cur = limit_size > 0
         ? std::max<size_t>(limit_tokens, limit_size/size_per_token)
         : std::numeric_limits<size_t>::max();

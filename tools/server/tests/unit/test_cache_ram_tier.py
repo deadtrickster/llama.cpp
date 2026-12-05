@@ -162,7 +162,8 @@ def bounded_conversation(i: int, passes: int) -> str:
     return f"#{i}# " + "".join(SENT) * passes
 
 
-def checkpoint_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int) -> ServerProcess:
+def checkpoint_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int, permit_mib: int | None = None,
+                      disk_mib: int = 512) -> ServerProcess:
     """tinygemma3's sliding window is what makes the server take context checkpoints, and a checkpoint is a whole
     sequence state held in RAM rather than a slice of KV. write-through 0 is the eviction path, where an entry keeps
     its checkpoints; anything else writes snapshots, which are born non-resident."""
@@ -177,12 +178,13 @@ def checkpoint_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: in
     sp.kv_unified = True
     sp.temperature = 0.0
     sp.cache_ram = cache_ram
-    sp.cache_disk = 512
+    sp.cache_disk = disk_mib
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = 0        # a windowed cache cannot be grouped, so a snapshot is one whole state
     sp.checkpoint_grid = 64
     sp.checkpoint_min_step = 0
     sp.n_ctx_checkpoints = 8
+    sp.cache_wt_permit_mib = permit_mib
     sp.slot_save_path = cache_dir
     sp.cache_dirs = [cache_dir + "-d1"]
     sp.log_path = log
@@ -306,3 +308,76 @@ def test_a_shed_resume_point_is_read_back_from_the_record(tmp_path):
 
     assert read_back, (f"no shed entry was ever restored: shed {[p for _, p in shed_at]}, "
                        f"restores {[line for line in lines if 'L2: restored' in line]}")
+
+
+def test_a_zero_ram_tier_keeps_nothing_in_ram(tmp_path):
+    """--cache-ram 0 with a disk directory is the disk tier on its own: [mem] must read 0 for the cache after any
+    number of long conversations, with no entry resident and no checkpoint state of one. What is left in RAM is the
+    writer's staging, bounded by --cache-wt-permit-mib, and a fresh process still serves the conversation out of the
+    record - checkpoint states and all, which is the resume point a below-tip request needs."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    permit_mib = 64
+    turns = 4
+    answers = []
+
+    log = str(tmp_path / "zero1.log")
+    server = checkpoint_server(cache_dir, log, cache_ram=0, wt_tokens=64, permit_mib=permit_mib, disk_mib=2048)
+    server.start(timeout_seconds=120)
+    try:
+        for i in range(turns):
+            res = server.make_request("POST", "/completion", data={
+                "prompt": bounded_conversation(i, passes=4), "n_predict": 16, "cache_prompt": True})
+            assert res.status_code == 200, f"request {i} failed: {res.body}"
+            answers.append(res.body["content"])
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    assert log_lines(text, "the RAM tier is off (--cache-ram 0), the disk tier is on"), \
+        "the server did not take --cache-ram 0 as the disk tier on its own"
+    assert log_lines(text, "wrote through"), "precondition: nothing was written through"
+
+    lines = mem_lines(text)
+    assert len(lines) >= 4, f"the [mem] line never printed during the run: {lines}"
+    assert max(rss for rss, _live, _cache, _pooled in lines) < 4096, "the server grew past the test's RSS budget"
+
+    worst = max(cache for _rss, _live, cache, _pooled in lines)
+    split = MEM_SPLIT.findall(text)
+    resident = max((int(m[4]) for m in split), default=0)
+    assert worst == 0, (
+        f"the RAM tier held {worst} MiB with --cache-ram 0: an entry there is RAM the disk tier was supposed to keep "
+        f"out ({[l for l in lines if l[2] == worst][:4]})")
+    assert resident == 0, f"{resident} entries were resident with --cache-ram 0: {split[-4:]}"
+
+    # the only RAM left is the pass being written now, and that is the permit's business
+    staging = [int(m.group(1)) for m in re.finditer(r"staging (\d+)", text)]
+    assert staging and max(staging) <= permit_mib, \
+        f"the staging ({staging}) exceeded the {permit_mib} MiB the write-through permit allows"
+
+    # a new process has no seat holding the conversation, so the record is the only way back in
+    log2 = str(tmp_path / "zero2.log")
+    server = checkpoint_server(cache_dir, log2, cache_ram=0, wt_tokens=64, permit_mib=permit_mib, disk_mib=2048)
+    server.start(timeout_seconds=120)
+    try:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": bounded_conversation(0, passes=4), "n_predict": 16, "cache_prompt": True})
+        assert res.status_code == 200, f"the restore request failed: {res.body}"
+        assert res.body["content"] == answers[0], \
+            f"the restored conversation answered differently: {res.body['content']!r} != {answers[0]!r}"
+        t = res.body["timings"]
+        assert t["cache_n"] > 0, f"a fresh process prefilled the whole conversation: {t}"
+        text2 = read_log(log2)
+    finally:
+        server.stop()
+
+    restored = [line for line in text2.splitlines() if "L2: restored" in line and " tokens " in line]
+    assert restored, f"the conversation was never restored from disk: {log_lines(text2, 'L2:')[-10:]}"
+    assert log_lines(text2, "checkpoint state", "with the entry"), \
+        f"the restore carried no checkpoint state back: {log_lines(text2, 'checkpoint')[-6:]}"
+
+    # and the restore itself leaves nothing resident: it moves the state into the seat it was installed into
+    lines2 = mem_lines(text2)
+    assert lines2, f"the [mem] line never printed for the restoring process: {log_lines(text2, 'mem')[-4:]}"
+    worst2 = max(cache for _rss, _live, cache, _pooled in lines2)
+    assert worst2 == 0, f"a restore put {worst2} MiB into the RAM tier with --cache-ram 0: {lines2[-4:]}"
