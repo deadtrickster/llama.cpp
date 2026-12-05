@@ -703,6 +703,14 @@ struct common_params {
     // writing that with every pass is the remaining amplification. N defers the record until the rows past the
     // newest one reach N tokens; 0 = a record with every pass
     int32_t cache_record_tokens  = 0;
+    // [cache-wt] a write-through record waits this many seconds before its write starts; a newer record of the
+    // same conversation replaces it and restarts the clock, and an eviction or a shutdown flushes at once. 0 =
+    // write immediately, which is what the tier did before the flag existed
+    int32_t cache_wt_delay_s      = 0;
+    // [cache-wt] a prefill shorter than N tokens writes no chunks: the record that follows would name rows the
+    // chunk path had already appended, and a short conversation is cheaper written once. -1 = no threshold (every
+    // prefill chunks, as before), 0 = never chunk, N > 0 = chunk only past N tokens
+    int32_t cache_chunk_tokens    = -1;
     int32_t cache_wt_permit_mib  = 0;    // host bytes the writer may stage; 0 = RAM/128 clamped to 128..1024 MiB
     int32_t cache_stage_mib        = 0;     // [mover] host RAM the staged reads may hold at once (0 = a share of --cache-ram, clamped)
     int32_t cache_restore_unit_mib = 256; // read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)

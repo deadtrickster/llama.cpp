@@ -1,0 +1,186 @@
+import os
+import time
+
+import pytest
+from utils import *
+
+# The three configurations of the cache tiers, expressed with the size and threshold knobs alone, and what each
+# one puts on the disk for the same agent session. The assertion is not a wall-clock number - a CI box may serve
+# this session at any speed - but which edges fire: a per-turn write only happens when write-through is on, a
+# disk write without write-through comes from an eviction, and the disk stays untouched when neither the RAM
+# tier nor write-through is in the path.
+
+MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+CTX = 256
+N_BATCH = 32
+GROUP_TOKENS = 32
+
+PROMPT = (
+    "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 6
+)
+PROMPT_LONGER = PROMPT + "Then it slept, and the river went on without it."
+
+
+def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
+                wt_delay: int = 0, chunk_tokens: int | None = None) -> ServerProcess:
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = CTX
+    sp.n_batch = N_BATCH
+    sp.n_ubatch = N_BATCH
+    sp.temperature = 0.0
+    sp.n_predict = 4
+    sp.cache_ram = cache_ram
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = wt_tokens
+    sp.cache_wt_delay = wt_delay
+    sp.cache_chunk_tokens = chunk_tokens
+    sp.cache_group_tokens = GROUP_TOKENS
+    sp.server_metrics = True
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": n_predict,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body["timings"]
+
+
+def metrics(server: ServerProcess) -> dict:
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200, f"/metrics failed: {res.body}"
+
+    out = {}
+    for line in res.body.splitlines():
+        if line.startswith("llamacpp:cache_"):
+            name, value = line.rsplit(" ", 1)
+            out[name] = float(value)
+    return out
+
+
+def by_trigger(m: dict, name: str) -> float:
+    return m.get(f'llamacpp:cache_write_trigger_bytes_total{{trigger="{name}"}}', 0.0)
+
+
+def written(m: dict) -> float:
+    return sum(v for k, v in m.items() if k.startswith("llamacpp:cache_write_bytes_total"))
+
+
+def run_session(tmp_path, label: str, **kw) -> dict:
+    """one agent session - two turns of one conversation and one of another - and the tier's figures after it"""
+    cache_dir = str(tmp_path / label)
+    os.makedirs(cache_dir)
+    log = str(tmp_path / f"{label}.log")
+
+    server = make_server(cache_dir, log, **kw)
+    server.start()
+    try:
+        complete(server, PROMPT)
+        complete(server, PROMPT_LONGER)
+        # the writes land on the writer thread and are applied by the next pass: a third request makes one happen,
+        # and the scrape after it sees everything the session wrote
+        complete(server, "A different conversation entirely, so that this one writes too.", n_predict=8)
+        m = metrics(server)
+    finally:
+        server.stop()
+
+    return {
+        "label": label,
+        "written": written(m),
+        "per_turn": by_trigger(m, "per_turn"),
+        "evict": by_trigger(m, "evict"),
+        "shutdown": by_trigger(m, "shutdown"),
+        "chunk": by_trigger(m, "chunk"),
+        "records": m.get("llamacpp:cache_records_total", 0.0),
+        "never_read": m.get("llamacpp:cache_records_never_read_total", 0.0),
+    }
+
+
+def test_config1_write_through_is_the_edge_that_writes(tmp_path):
+    """Default behaviour: the RAM tier and write-through are both on, so every turn writes and the eviction
+    writes nothing new - the entry it drops already has its record."""
+    r = run_session(tmp_path, "config1", cache_ram=64, wt_tokens=32)
+
+    assert r["per_turn"] > 0, f"no per-turn write at all: {r}"
+    assert r["records"] > 0, r
+    assert r["per_turn"] > r["evict"], f"an eviction wrote more than the turns did: {r}"
+
+
+def test_config2_disk_is_touched_only_on_eviction(tmp_path):
+    """No RAM tier and no write-through: nothing is written while a conversation is resident. What the eviction
+    edge then does with it is the subject of the write-on-evict change, not of the knobs."""
+    r = run_session(tmp_path, "config2", cache_ram=0, wt_tokens=0)
+
+    assert r["per_turn"] == 0, f"write-through is off, yet a turn wrote: {r}"
+    assert r["evict"] == 0, f"with no RAM tier and no write-on-evict, an eviction is a drop, not a write: {r}"
+
+
+def test_config2_writes_less_than_config1(tmp_path):
+    """The point of the tiers: the same session, written once on its way out instead of once per turn."""
+    c1 = run_session(tmp_path, "cmp1", cache_ram=64, wt_tokens=32)
+    c2 = run_session(tmp_path, "cmp2", cache_ram=0, wt_tokens=0)
+
+    assert c2["written"] < c1["written"], f"config 2 wrote {c2['written']} against config 1's {c1['written']}"
+
+
+def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
+    """RAM on, write-through off: nothing is written per turn, and while the RAM tier can hold the conversation
+    the disk never sees it at all - the second turn resumes from RAM, so no prefill was paid for the eviction."""
+    cache_dir = str(tmp_path / "config3")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "config3.log")
+
+    server = make_server(cache_dir, log, cache_ram=64, wt_tokens=0)
+    server.start()
+    try:
+        complete(server, PROMPT)
+        timings = complete(server, PROMPT_LONGER)
+        m = metrics(server)
+    finally:
+        server.stop()
+
+    per_turn = by_trigger(m, "per_turn")
+    assert per_turn == 0, f"write-through is off, yet a turn wrote {per_turn} bytes"
+    # the RAM tier is the one holding it: the second turn resumed from the prompt cache instead of prefilling
+    assert timings["cache_n"] > 0, f"the conversation was not kept anywhere: {timings}"
+    assert written(m) == 0, f"the RAM tier could hold it and the disk was written anyway: {written(m)} bytes"
+
+
+def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
+    """--cache-wt-delay holds a record for N seconds and a newer record replaces it, so a conversation that turns
+    faster than N writes far fewer records than the same conversation written eagerly."""
+    eager = run_session(tmp_path, "delay0", cache_ram=64, wt_tokens=32, wt_delay=0)
+    held = run_session(tmp_path, "delay60", cache_ram=64, wt_tokens=32, wt_delay=60)
+
+    assert eager["records"] >= 3, f"the eager run wrote too few records to compare: {eager}"
+    assert held["records"] < eager["records"], \
+        f"a 60 s delay did not coalesce anything: {held} against {eager}"
+    assert held["per_turn"] < eager["per_turn"], f"the held run wrote as much: {held} against {eager}"
+
+
+def test_chunk_tokens_zero_writes_rows_only_with_a_record(tmp_path):
+    """--cache-chunk-tokens 0 turns the prefill chunk off: the rows still reach the disk, but in the record that
+    names them, so the chunk trigger stays at zero."""
+    r = run_session(tmp_path, "nochunk", cache_ram=64, wt_tokens=32, chunk_tokens=0)
+
+    assert r["chunk"] == 0, f"chunking was turned off and still fired: {r}"
+    assert r["written"] > 0, f"nothing reached the disk at all: {r}"
