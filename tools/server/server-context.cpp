@@ -389,17 +389,27 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     const std::vector<cache_group_id> & groups_in = wt_groups != nullptr ? *wt_groups : l2_no_groups;
 
     // with --cache-record-shape grouped a seat's rows go to the packs even when write-through never ran: the group
-    // list is then empty, which says "every window is still to write" rather than nothing to write
-    if ((wt_groups != nullptr || !prompt_cache.ram_tier || prompt_cache.record_grouped) && !prompt.tokens.has_media()) {
-        std::vector<cache_group_id> groups_out;
-        std::vector<cache_group_id> draft_out;
+    // list is then empty, which says "every window is still to write" rather than nothing to write. The whole shape
+    // with no RAM tier has no entry to hold the state either, so that one writes from the seat and says so; with a
+    // RAM tier it keeps the entry path below
+    if (!prompt.tokens.has_media()) {
+        if (!prompt_cache.record_grouped && !prompt_cache.ram_tier) {
+            if (prompt_cache.write_through(prompt, (int) prompt.tokens.size(), ctx_tgt, ctx_dft, seq_id,
+                                           ckpt_tokens, recorded_ckpt, /*chosen_ckpt*/ nullptr,
+                                           /*from_seat*/ true) > 0) {
+                return true;
+            }
+        } else if (wt_groups != nullptr || !prompt_cache.ram_tier || prompt_cache.record_grouped) {
+            std::vector<cache_group_id> groups_out;
+            std::vector<cache_group_id> draft_out;
 
-        if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
-                    ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
-                    wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
-                    wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
-                    /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
-            return true;
+            if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
+                        ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
+                        wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
+                        wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
+                        /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
+                return true;
+            }
         }
     }
 
