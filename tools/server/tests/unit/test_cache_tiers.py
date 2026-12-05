@@ -22,9 +22,12 @@ PROMPT = (
 )
 PROMPT_LONGER = PROMPT + "Then it slept, and the river went on without it."
 
+# a two-seat server gives each seat half the context, so the idle test's conversation has to be shorter
+PROMPT_IDLE = "A sentence about a lake, a boat, and a very patient fisherman."
+
 
 def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
-                wt_delay: int = 0, chunk_tokens: int | None = None) -> ServerProcess:
+                wt_delay: int = 0, chunk_tokens: int | None = None, slots: int = 1) -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
 
@@ -36,7 +39,7 @@ def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
     sp.offline = True
     sp.n_gpu_layer = 0
     sp.n_threads = 2
-    sp.n_slots = 1
+    sp.n_slots = slots
     sp.n_ctx = CTX
     sp.n_batch = N_BATCH
     sp.n_ubatch = N_BATCH
@@ -96,10 +99,16 @@ def run_session(tmp_path, label: str, **kw) -> dict:
     try:
         complete(server, PROMPT)
         complete(server, PROMPT_LONGER)
-        # the writes land on the writer thread and are applied by the next pass: a third request makes one happen,
+        # the writes land on the writer thread and are applied by a later pass: a third request makes one happen,
         # and the scrape after it sees everything the session wrote
         complete(server, "A different conversation entirely, so that this one writes too.", n_predict=8)
+        # and the landing is asynchronous even then: wait for the figure to move before reading it
+        deadline = time.time() + 10.0
         m = metrics(server)
+        while written(m) == 0 and time.time() < deadline:
+            time.sleep(0.05)
+            complete(server, "A third conversation, so the loop passes again.", n_predict=1)
+            m = metrics(server)
     finally:
         server.stop()
 
@@ -126,12 +135,70 @@ def test_config1_write_through_is_the_edge_that_writes(tmp_path):
 
 
 def test_config2_disk_is_touched_only_on_eviction(tmp_path):
-    """No RAM tier and no write-through: nothing is written while a conversation is resident. What the eviction
-    edge then does with it is the subject of the write-on-evict change, not of the knobs."""
+    """No RAM tier and no write-through: nothing is written while a conversation is resident, and the eviction
+    that takes its seat back writes it down - the edge the whole configuration exists for."""
     r = run_session(tmp_path, "config2", cache_ram=0, wt_tokens=0)
 
     assert r["per_turn"] == 0, f"write-through is off, yet a turn wrote: {r}"
-    assert r["evict"] == 0, f"with no RAM tier and no write-on-evict, an eviction is a drop, not a write: {r}"
+    assert r["evict"] > 0, f"the conversation left its seat and nothing was written: {r}"
+    assert r["records"] > 0, r
+
+
+def test_an_evicted_conversation_comes_back_without_a_prefill(tmp_path):
+    """The property the policy has to keep: a conversation written by an eviction and read back resumes where it
+    was, so being evicted normally costs no prefill at all."""
+    cache_dir = str(tmp_path / "evict")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "evict.log")
+
+    server = make_server(cache_dir, log, cache_ram=0, wt_tokens=0)
+    server.start()
+    try:
+        first = complete(server, PROMPT)
+        # the eviction's write lands on the writer thread and is applied by a later pass; keep the loop turning
+        # until it has, or the second turn is a miss for the wrong reason
+        deadline = time.time() + 10.0
+        m = metrics(server)
+        while by_trigger(m, "evict") == 0 and time.time() < deadline:
+            time.sleep(0.05)
+            complete(server, "A second conversation, so the loop passes again.", n_predict=1)
+            m = metrics(server)
+
+        second = complete(server, PROMPT_LONGER)
+    finally:
+        server.stop()
+
+    assert by_trigger(m, "evict") > 0, "the eviction wrote nothing, so there is nothing to come back to"
+    assert first["cache_n"] == 0, f"the first turn cannot come from a cache: {first}"
+    # the second turn shares all but a few tokens with the first, so a restore leaves only the new ones to prefill
+    assert second["cache_n"] > second["prompt_n"], \
+        f"the conversation prefliled again instead of being restored: {second}"
+
+
+def test_idle_write_is_the_safety_net(tmp_path):
+    """A conversation nobody is using and nobody is waiting for, with no record of its whole length, is written
+    down once it has been idle long enough - that is what makes write-on-evict safe for a conversation that is
+    never pushed out and never comes back. Two seats are needed for the premise: with one, the next conversation
+    takes the seat and the first is evicted, which is the other edge."""
+    cache_dir = str(tmp_path / "idle")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "idle.log")
+
+    server = make_server(cache_dir, log, cache_ram=64, wt_tokens=0, slots=2)
+    server.idle_write_seconds = 1
+    server.start()
+    try:
+        complete(server, PROMPT_IDLE)
+        # the loop only passes when there is work: keep it turning, on the other seat, for longer than the idle
+        # window - and the second prompt shares nothing, so the first conversation is neither reused nor evicted
+        for _ in range(6):
+            time.sleep(0.4)
+            complete(server, "Fish and ships and sealing wax, cabbages and kings.", n_predict=2)
+        m = metrics(server)
+    finally:
+        server.stop()
+
+    assert by_trigger(m, "idle") > 0, f"nothing was written by the idle safety net: {m}"
 
 
 def test_config2_writes_less_than_config1(tmp_path):
@@ -166,15 +233,15 @@ def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
 
 
 def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
-    """--cache-wt-delay holds a record for N seconds and a newer record replaces it, so a conversation that turns
-    faster than N writes far fewer records than the same conversation written eagerly."""
+    """--cache-wt-delay holds a record for N seconds and a newer record replaces it and restarts the clock, so a
+    conversation that turns faster than N writes nothing per turn while it keeps growing - including the snapshot
+    each reply forces at its end. What the release then writes is the eviction's own business."""
     eager = run_session(tmp_path, "delay0", cache_ram=64, wt_tokens=32, wt_delay=0)
     held = run_session(tmp_path, "delay60", cache_ram=64, wt_tokens=32, wt_delay=60)
 
-    assert eager["records"] >= 3, f"the eager run wrote too few records to compare: {eager}"
-    assert held["records"] < eager["records"], \
-        f"a 60 s delay did not coalesce anything: {held} against {eager}"
-    assert held["per_turn"] < eager["per_turn"], f"the held run wrote as much: {held} against {eager}"
+    assert eager["per_turn"] > 0, f"the eager run wrote nothing per turn to compare against: {eager}"
+    assert held["per_turn"] < eager["per_turn"], \
+        f"a 60 s delay did not coalesce the per-turn writes: {held} against {eager}"
 
 
 def test_chunk_tokens_zero_writes_rows_only_with_a_record(tmp_path):

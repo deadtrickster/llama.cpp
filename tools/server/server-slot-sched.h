@@ -481,6 +481,10 @@ struct server_prompt_cache {
     // threshold, 0 = never chunk, N = chunk only for a prompt of at least N tokens
     int32_t chunk_tokens = -1;
 
+    // [wear] the safety net: a conversation idle for this long, and not on the disk, is written down
+    // (--cache-idle-write-seconds). 0 = off
+    int32_t idle_write_ms = 0;
+
     // the cadence until the first grouped snapshot prices it, and the ratio the price is set at
     static constexpr int32_t WT_AUTO_START = 4096;
     static constexpr int32_t WT_AUTO_RATIO = 2;

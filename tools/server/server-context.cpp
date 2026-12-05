@@ -2537,9 +2537,11 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
-        // --cache-ram 0 with a disk directory is the disk tier on its own: files, the index of them, and nothing
-        // resident. Without one there is no cache at all, which is what --cache-ram 0 has always meant
-        const bool disk_tier = !params_base.slot_save_path.empty() || !params_base.cache_dirs.empty();
+        // a disk tier without a RAM tier is a configuration, not a contradiction: --cache-ram 0 with a disk
+        // destination sends a conversation straight to the disk when it leaves its seat. Without one there is no
+        // cache at all, which is what --cache-ram 0 has always meant
+        const bool disk_tier = !params_base.slot_save_path.empty() || !params_base.cache_dirs.empty()
+                            || params_base.cache_disk_mib != 0;
 
         if (params_base.cache_ram_mib != 0 || disk_tier) {
             if (params_base.cache_ram_mib < 0) {
@@ -2602,6 +2604,7 @@ private:
             // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
+            prompt_cache->idle_write_ms = 1000 * std::max(0, params_base.cache_idle_write_seconds);
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;
 
@@ -7169,8 +7172,10 @@ private:
 
         // [wear] --cache-wt-delay: the record waits, and a newer one replaces it and restarts its clock. What is
         // held is a length and a deadline, never staged bytes: the state stays in the seat's KV, so the permit is
-        // untouched while it waits and the write that finally runs covers the whole wait at once
-        if (!force && prompt_cache->wt_delay_ms > 0) {
+        // untouched while it waits and the write that finally runs covers the whole wait at once. A forced write
+        // is the one each reply makes at its end, and it waits too: only an eviction or a shutdown flushes at
+        // once, and neither comes through here
+        if (prompt_cache->wt_delay_ms > 0) {
             const int64_t now = ggml_time_ms();
 
             if (n_snap > slot.wt_pending_tokens) {
@@ -7273,6 +7278,38 @@ private:
             }
             // forced: the decision was taken when the record was held, and the seat's state has only grown since
             prompt_write_through_slot(slot, /*force*/ true);
+        }
+    }
+
+    // [wear] the safety net behind write-on-evict: a conversation that is only in the RAM tier and has not been
+    // touched for long enough is written down. Its home is a cache entry, not a sequence - once a seat is taken
+    // from it the conversation lives in `states` - so that is what this walks. An eviction writes a conversation
+    // that is pushed out; this covers the one that is never pushed out and never comes back either
+    void prompt_idle_write() {
+        if (!prompt_cache || prompt_cache->idle_write_ms <= 0) {
+            return;
+        }
+
+        const int64_t now_ms = ggml_time_ms();
+
+        for (auto & state : prompt_cache->states) {
+            // only what the disk does not hold yet, and only what nothing is reading or writing right now
+            if (!state.resident || state.writing || state.spilled() || state.from_peer) {
+                continue;
+            }
+            if (state.prompt.tokens.empty()) {
+                continue;
+            }
+            if (state.t_last_used > 0 && now_ms - state.t_last_used / 1000 < prompt_cache->idle_write_ms) {
+                continue; // still warm: the next turn may take it from RAM, which is cheaper than either write
+            }
+
+            const size_t flushed = prompt_cache->spill(state, /*release_ram*/ true, L2_WEAR_IDLE);
+
+            if (flushed > 0) {
+                SRV_INF(" - L2: a conversation of %d tokens was idle with no record: wrote it to the disk tier "
+                        "(%.3f MiB)\n", (int) state.prompt.tokens.size(), flushed / (1024.0 * 1024.0));
+            }
         }
     }
 
@@ -7446,6 +7483,10 @@ private:
         // the loop is the only thread that may touch a seat, and an idle pass is exactly when a held record's
         // deadline is most likely to have passed unseen
         prompt_write_pending();
+
+        // [wear] the safety net: a conversation nobody is using and nobody is waiting for, with no record of its
+        // whole length, is written down once it has been idle long enough
+        prompt_idle_write();
 
         // [l2-mirror] periodic write-through, so a hard kill / OOM / power loss loses at most
         // --cache-spill-seconds of the RAM tier instead of all of it. the entries stay resident - a

@@ -33,21 +33,27 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 |---|---|---|---|
 | `--cache-ram N` | MiB | the RAM tier is not in the path | 8192 |
 | `--cache-disk N` | MiB | no disk tier | 0 (off) |
-| `--cache-wt-tokens N` | tokens | never write through | -1 (priced from the model) |
+| `--cache-wt-tokens N` | tokens | never write through | **0 (off)** |
 | `--cache-wt-delay N` | seconds | write as soon as the boundary is crossed | 0 |
+| `--cache-idle-write-seconds N` | seconds | no idle safety net | 60 |
 | `--cache-chunk-tokens N` | tokens | 0 = never chunk; -1 = no threshold | -1 |
 | `--cache-group-tokens N` | tokens | whole-state snapshots instead of row groups | 256 |
 | `--cache-record-tokens N` | tokens | a record with every pass | 0 |
 
 Two of those carry a `-1` because "off" and "the behaviour this build already had" are different things:
 `--cache-chunk-tokens -1` chunks every prefill as it always has, and `0` turns chunking off, which is what
-an operator means by zero.
+an operator means by zero. `--cache-wt-tokens` keeps `-1` for its auto boundary, which is what configuration 1
+below asks for.
+
+**Write-through is off by default.** A conversation is written to the disk when it leaves its seat, not every
+turn: phase 1 measured 83.9 % of the bytes write-through wrote as never read back. A deploy that wants the old
+per-turn behaviour back starts the server with `--cache-wt-tokens -1`.
 
 ### `--cache-wt-tokens`: the write-through cadence
 
 A prefill chunk is written through once `N` new tokens exist past the seat's last written point. `-1` prices
 the boundary from the model's own sizes (row groups only); a large `N` writes rarely and loses more on a
-crash.
+crash. `0` turns it off on every path, including the snapshot each reply used to force at its end.
 
 ### `--cache-wt-delay`: the debounce
 
@@ -74,12 +80,19 @@ The rows a conversation adds are written once (the group list is the cursor); th
 is rewritten by every record. This knob defers the record until the rows past the newest one reach `N`
 tokens, so a growing conversation writes its non-row state a fraction as often.
 
+### `--cache-idle-write-seconds`: the safety net
+
+A conversation that has no seat, nobody waiting for it, and no record of its whole length is written down once
+it has been idle this long. An eviction writes a conversation that is pushed out; this covers the one that is
+never pushed out and never comes back either, and it is what makes write-on-evict safe for a server whose
+conversations simply stop arriving.
+
 ## The three configurations
 
 Each is expressible with the knobs alone, and `tools/server/tests/unit/test_cache_tiers.py` drives a
-synthetic agent session through all three and asserts which edges fire and how many bytes reach the disk.
+synthetic agent session through all three and asserts which edges fire.
 
-**1. Today's behaviour (the defaults).** RAM tier on, write-through every priced boundary, row groups on.
+**1. The per-turn behaviour this build had before the knobs.** RAM tier on, write-through on, row groups on.
 
 ```
 --cache-ram 8192 --cache-disk 512000 --cache-wt-tokens -1 --cache-group-tokens 256
@@ -90,14 +103,15 @@ checkpoint state when the grid moves. Measured (phase 1, CPU harness `tools/serv
 10 turns of an agent conversation): 6.8 MiB, 0.7 MiB per turn, of which the non-row state is 4.4 MiB and
 the checkpoint states 1.7 MiB; 26 records written, 16 never read.
 
-**2. Disk touched only on a VRAM eviction.**
+**2. Disk touched only on a VRAM eviction (the default).**
 
 ```
 --cache-ram 0 --cache-disk 512000 --cache-wt-tokens 0
 ```
 
 A conversation reaches the disk when it leaves its seat, and not before. Nothing is written while a
-conversation is resident, so a crash loses the conversations that were live.
+conversation is resident; what a crash loses is the conversations that were live. A conversation written this
+way is restored by the next turn that asks for it, so being evicted normally costs no prefill.
 
 **3. VRAM -> RAM -> disk.** The RAM tier absorbs an eviction and the disk tier is written only when the RAM
 tier has to give one up.
@@ -105,6 +119,25 @@ tier has to give one up.
 ```
 --cache-ram 8192 --cache-disk 512000 --cache-wt-tokens 0
 ```
+
+With a RAM tier large enough to hold the working set this writes nothing at all, which is the point: the
+idle safety net is then the only thing that puts a quiet conversation on the disk.
+
+### Measured on the harness
+
+`tools/server/bench/wear_loop.py` drives one synthetic agent session (10 turns of a growing conversation on a
+CPU server) and reads the counters back. The same session, four configurations:
+
+| run | written | by trigger | records |
+|---|---|---|---|
+| the defaults (RAM on, write-through off) | 0.0 MiB | - | 0 |
+| config 1 (`--cache-wt-tokens -1`) | 6.8 MiB | per_turn 5.1, evict 1.7 | 26, of which 16 never read |
+| config 2 (`--cache-ram 0`) | 4.7 MiB | evict 4.7 | 9 |
+| config 3 (`--cache-ram 8192`) | 0.0 MiB | - | 0 |
+
+The dummy's conversation is a few hundred tokens, so every eviction rewrites it whole and config 2 saves only
+about a third. What that ratio is on a real conversation comes from phase 1 instead: a write-through record was
+92.8 % the non-row state whatever the length, a turn wrote 125-315 MiB, and 83.9 % of it was never read back.
 
 ## What the tier reports
 
