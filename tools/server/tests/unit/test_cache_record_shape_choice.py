@@ -232,15 +232,16 @@ def test_the_whole_shape_with_a_ram_tier_keeps_the_entry_path(tmp_path):
     assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
 
 
-def test_the_whole_shape_without_a_ram_tier_writes_from_the_seat(tmp_path):
-    """The production shape of a disk-only replica: --cache-ram 0, the whole record shape, write-through off and no
-    reply-end write. Nothing is resident, so the shutdown has to write each conversation from its seat - without
-    that a restart loses every one of them."""
+@pytest.mark.parametrize("wt", [0, -1])
+def test_the_whole_shape_without_a_ram_tier_writes_from_the_seat(tmp_path, wt):
+    """The production shape of a disk-only replica: --cache-ram 0, the whole record shape, no reply-end write, and
+    write-through either off or on auto. Nothing is resident, so the shutdown has to write each conversation from
+    its seat - without that a restart loses every one of them."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "one.log")
 
-    server = make_server(cache_dir, log, shape="whole", cache_ram=0, reply_end="off")
+    server = make_server(cache_dir, log, shape="whole", cache_ram=0, reply_end="off", wt_tokens=wt)
     server.start()
     try:
         complete(server, PROMPT_A)
@@ -252,13 +253,17 @@ def test_the_whole_shape_without_a_ram_tier_writes_from_the_seat(tmp_path):
     evidence_w = log_lines(written, "L2:", "flush:", "wrote through", "spilled", "refus")
     assert wait_for_records(cache_dir), \
         (f"the shutdown wrote nothing for a conversation no RAM tier holds:\n" + "\n".join(evidence_w[-25:]))
-    assert not ROWGROUPS_NEW.search(written), \
-        f"the whole shape named row groups anyway:\n" + "\n".join(evidence_w[-25:])
-    assert not glob.glob(os.path.join(cache_dir, "pkp-*.pack")), \
-        f"the whole shape put rows in a pack: {sorted(os.listdir(cache_dir))[:8]}"
+
+    if wt == 0:
+        # write-through off: the only writer is the seat save, and the shape it was asked for is the whole state.
+        # With -1 (auto) write-through keeps its own form, which is grouped - that is what it is for
+        assert not ROWGROUPS_NEW.search(written), \
+            f"the whole shape named row groups anyway:\n" + "\n".join(evidence_w[-25:])
+        assert not glob.glob(os.path.join(cache_dir, "pkp-*.pack")), \
+            f"the whole shape put rows in a pack: {sorted(os.listdir(cache_dir))[:8]}"
 
     log2 = str(tmp_path / "two.log")
-    server = make_server(cache_dir, log2, shape="whole", cache_ram=0, reply_end="off")
+    server = make_server(cache_dir, log2, shape="whole", cache_ram=0, reply_end="off", wt_tokens=wt)
     server.start()
     try:
         timings = complete(server, PROMPT_A_EXT)
@@ -267,10 +272,18 @@ def test_the_whole_shape_without_a_ram_tier_writes_from_the_seat(tmp_path):
         server.stop()
 
     evidence = log_lines(text, "L2:", "row group", "phases")
-    assert WHOLE_RESTORE.search(text), \
-        f"the conversation did not come back after the restart:\n" + "\n".join(evidence[-25:])
-    assert not ROWGROUP_RESTORE.search(text), \
-        f"the whole shape restored through row groups:\n" + "\n".join(evidence[-25:])
+
+    if wt == 0:
+        assert WHOLE_RESTORE.search(text), \
+            f"the whole-state record did not come back as one payload:\n" + "\n".join(evidence[-25:])
+        assert not ROWGROUP_RESTORE.search(text), \
+            f"the whole shape restored through row groups:\n" + "\n".join(evidence[-25:])
+    else:
+        # auto prices write-through, so the record the restart reads is the one write-through wrote: either form is
+        # correct here, what matters is that a shutdown with no RAM tier left something to read
+        assert WHOLE_RESTORE.search(text) or ROWGROUP_RESTORE.search(text), \
+            f"the conversation did not come back after the restart:\n" + "\n".join(evidence[-25:])
+
     assert timings["cache_n"] > 0, f"nothing was reused after the restart: {timings}"
 
 
