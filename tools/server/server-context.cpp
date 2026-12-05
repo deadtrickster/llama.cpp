@@ -1776,6 +1776,9 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // [pool-shrink-test] the shrink hook runs once; see pool_admit()
+    bool pool_shrink_test_done = false;
+
     // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
@@ -3779,6 +3782,26 @@ private:
     // does not, nothing is refused here: the id path evicts an idle conversation for its id and the batch ladder
     // evicts for cells; the pool is grown then, at need, if it can be.
     void pool_admit(size_t n_tokens, const char * why) {
+        // [pool-shrink-test] LLAMA_SERVER_POOL_SHRINK_TEST=<cells>: shrink a live pool to that many cells once, on the
+        // next admission. The production path reaches a shrink only when a ceiling raise cannot be paid for out of
+        // free device memory, which needs a pool whose idle fraction is production-sized; this reaches the same
+        // resize (the KV tensors are rebuilt under a live conversation, and the scheduler re-reserves) with one
+        // knob. Test scaffolding only, inert unless the variable is set.
+        if (!pool_shrink_test_done) {
+            const char * e = getenv("LLAMA_SERVER_POOL_SHRINK_TEST");
+            if (e != nullptr) {
+                const long want = atol(e);
+                if (want > 0 && (uint32_t) want < pool_size()) {
+                    pool_shrink_test_done = true;
+                    SRV_WRN("[pool-shrink-test] shrinking the pool from %u to %ld cells on purpose (%s)\n",
+                            pool_size(), want, why);
+                    if (!pool_resize((uint32_t) want, "shrink test hook")) {
+                        SRV_WRN("%s", "[pool-shrink-test] the shrink was refused\n");
+                    }
+                }
+            }
+        }
+
         if (!pool_elastic()) {
             return;
         }
