@@ -16,9 +16,13 @@ files of this model's key only; a record of another key is not read, indexed or 
 A prefix-lookup miss - or a match that stops more than one window short of the request - lists the peers **again**,
 and indexes the records whose names are not in the index yet. That is what a peer that keeps writing needs: a
 replica that started at 14:47 was still restoring only the record its peer had written the day before, and
-re-prefilled 130k tokens of a conversation the peer had written through six hours earlier. The re-listing also
-re-opens the peers' read-only pack stores, because a store sees the packs of the moment it was opened and a peer
-appends to a pack it already had.
+re-prefilled 130k tokens of a conversation the peer had written through six hours earlier. This happens before a
+restore is priced, so the first request after a peer write is priced for what the peer actually holds.
+
+The peers' read-only pack stores are brought up to date the same way: only the pack files that appeared and the
+journal bytes appended since the last look, never a replay of every journal. A peer writes through every few
+thousand tokens, so its packs change constantly and a full replay would stall the server thread on every refresh
+(measured on a synthetic 352-pack store of 45k groups: 14.2 ms for the replay against 0.9 ms for the tail).
 
 `--cache-peer-refresh-ms N` bounds how often that happens (default 2000): a burst of misses must not stat every
 peer file once per request. `0` lists the peers once, at startup, which is what this had before the flag.

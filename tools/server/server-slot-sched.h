@@ -614,14 +614,18 @@ struct server_prompt_cache {
     cache_pack_store * peer_store(bool ckpt);
     // open the peers' stores now, on the loop: the mover reads through them, and peer_store() must not be the first to open them
     void open_peer_stores();
+    // bring the peers' stores up to date with the packs and journal bytes the peer added since the last look
+    void refresh_peer_stores(size_t & n_groups);
     // open the peers' stores if they are not open at all, for the paths that do not refresh
     void open_peers();
 
     // how often a prefix lookup that misses may re-list the peers' directories, in ms (--cache-peer-refresh-ms). 0 = the peers are listed once, at startup
     int32_t peer_refresh_ms = 0;
 
-    // re-list the peers' directories: index the records written since the last listing, and rebuild the peer stores when their packs grew or a new pack appeared. True when the index changed, so the caller looks again instead of prefilling
+    // re-list the peers' directories: index the records written since the last listing, and read back the groups the peer added to its packs. True when the index changed, so the caller looks again instead of prefilling
     bool refresh_peers();
+    // the miss test and the rate limit, then refresh_peers(). The caller runs this before it prices a restore, or the price is for an entry the peers have already replaced
+    void refresh_peers_for(const server_tokens & tokens_new);
     // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
     bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used);
 

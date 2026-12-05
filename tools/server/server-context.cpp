@@ -5377,6 +5377,11 @@ private:
                 slot.prompt_save(*prompt_cache, /*must_save*/ true);
             }
 
+            // the peers are listed before the restore is priced: a record the other replica wrote since this one last looked is longer than anything indexed here, and pricing the stale pick refuses a restore that would have fitted
+            if (do_load) {
+                prompt_cache->refresh_peers_for(task.tokens);
+            }
+
             // the cells are decided before any byte is read: a restore that cannot have them costs the
             // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
             // of being read and then refused by the KV cache

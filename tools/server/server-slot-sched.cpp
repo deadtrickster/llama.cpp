@@ -1871,6 +1871,31 @@ void server_prompt_cache::open_peer_stores() {
     peer_tried = true;
 }
 
+// bring the peers' stores up to date the cheap way: only the pack files that appeared and the journal bytes appended since the last look, not a replay of every journal
+void server_prompt_cache::refresh_peer_stores(size_t & n_groups) {
+    n_groups = 0;
+
+    if (!peer_tried || !peer_rows_ok || !peer_ckpt_ok) {
+        // never opened, or opened when the peer's directory was not there yet: only the full open retries that
+        open_peer_stores();
+        return;
+    }
+
+    std::string err;
+
+    if (peer_rows) {
+        n_groups += peer_rows->refresh(err);
+    }
+
+    if (peer_ckpt) {
+        n_groups += peer_ckpt->refresh(err);
+    }
+
+    if (!err.empty()) {
+        SRV_WRN(" - L2: refreshing the peers' stores: %s\n", err.c_str());
+    }
+}
+
 size_t server_prompt_cache::bytes_reclaimable() const {
     size_t res = 0;
 
@@ -5674,12 +5699,13 @@ bool server_prompt_cache::refresh_peers() {
     }
 
     // the packs first: a record indexed below names groups, and the store has to be able to read them
-    bool reopened = false;
+    bool   packs_changed = false;
+    size_t n_groups      = 0;
 
     if (pack_sizes != peer_pack_sizes) {
         peer_pack_sizes = pack_sizes;
-        open_peer_stores();
-        reopened = true;
+        refresh_peer_stores(n_groups);
+        packs_changed = true;
     }
 
     // oldest first, so insertion order and t_last_used agree with the order index_disk() builds its list in
@@ -5700,13 +5726,44 @@ bool server_prompt_cache::refresh_peers() {
         }
     }
 
-    if (n_new > 0 || reopened) {
-        SRV_INF(" - L2: peer refresh: %zu new record%s indexed (%.3f MiB), %zu unreadable, peer packs %s\n",
+    if (n_new > 0 || packs_changed) {
+        SRV_INF(" - L2: peer refresh: %zu new record%s indexed (%.3f MiB), %zu unreadable, %zu group%s read back from the packs, in %.1f ms\n",
                 n_new, n_new == 1 ? "" : "s", n_bytes / (1024.0 * 1024.0), n_unreadable,
-                reopened ? "re-opened" : "unchanged");
+                n_groups, n_groups == 1 ? "" : "s", (ggml_time_us() - now) / 1000.0);
     }
 
     return n_new > 0;
+}
+
+void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new) {
+    if (peer_refresh_ms <= 0 || disk_peers.empty()) {
+        return;
+    }
+
+    const int64_t now = ggml_time_us();
+
+    // the rate limit comes first: a burst of requests must not pay even for the comparison below
+    if (peer_listed_us > 0 && now - peer_listed_us < (int64_t) peer_refresh_ms * 1000) {
+        return;
+    }
+
+    // the cheap question, without the scoring and the lines find_better() logs: how far does the best entry here reach into the request
+    int lcp_best = 0;
+
+    for (const auto & state : states) {
+        if (state.dropped || state.broken) {
+            continue;
+        }
+
+        lcp_best = std::max(lcp_best, (int) state.prompt.tokens.get_common_prefix(tokens_new));
+    }
+
+    const int window    = group_tokens > 0 ? group_tokens : 1;
+    const int shortfall = (int) tokens_new.size() - lcp_best;
+
+    if (lcp_best == 0 || shortfall > window) {
+        refresh_peers();
+    }
 }
 
 // unlink one file of this tier, unless it is not ours. A peer's directory is read end to end and never written:
@@ -6099,17 +6156,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     loaded_state = false;
     loaded_from_peer = false;
 
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
-
-    // a peer keeps writing after this replica listed its directory, so what is indexed here is the peer's cache as of that listing. When the best entry stops short of the request - or none was taken - the peers are listed again and the pick is made again over what they wrote since
-    {
-        const int window    = group_tokens > 0 ? group_tokens : 1;
-        const int shortfall = (int) tokens_new.size() - lcp_best;
-
-        if ((it_found == states.end() || shortfall > window) && refresh_peers()) {
-            it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
-        }
-    }
+    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);

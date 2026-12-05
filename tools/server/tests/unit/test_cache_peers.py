@@ -220,6 +220,51 @@ def replica_with_a_peer(tmp_path, peer: str, log: str, **knobs) -> ServerProcess
     return sp
 
 
+def test_a_peer_record_arriving_mid_run_is_priced_before_the_restore(tmp_path):
+    """The peers are listed before the pool prices the restore. Priced first, the entry this replica still holds is
+    the short one - or none - so the restore is granted and then wasted: the pool cannot host what the peer wrote.
+    Refused up front, nothing is read, and the refusal prices the peer's own entry."""
+    peer = str(tmp_path / "peer")
+    os.makedirs(peer)
+
+    # the reader is this replica, pricing cells: a static pool of the model's whole context, so the entry a
+    # conversation that filled that context leaves cannot be hosted (its own length plus a token and a seat)
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), kv_unified=True, pool_static=True)
+    server.start()
+    try:
+        # a prompt long enough that the peer's reply fills the context, so its record needs more than the pool
+        long_prompt = FOX * 12
+        writer = make_server(peer, str(tmp_path / "peer.log"))
+        writer.kv_unified = True    # a record is keyed by the geometry that wrote it, this flag among it
+        writer.pool_static = True
+        writer.n_predict = 200      # the server's own --n-predict is a cap on what a request may ask for
+        writer.start()
+        try:
+            complete(writer, long_prompt, n_predict=200)
+        finally:
+            writer.stop()
+
+        assert glob.glob(os.path.join(peer, "l2p-*.spill")), \
+            f"precondition: the peer wrote no record: {sorted(os.listdir(peer))}"
+
+        time.sleep(2.2)   # the 2000 ms default, counted from this replica's startup
+
+        timings = complete(server, long_prompt, n_predict=1)["timings"]
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    evidence = "\n".join([l for l in text.splitlines() if "L2:" in l or "[pool]" in l][-10:])
+
+    assert "peer refresh:" in text, f"the peers were never listed:\n{evidence}"
+    assert "[pool] restore refused" in text, \
+        f"the restore was priced over this replica's stale pick, not the peer's record:\n{evidence}"
+    assert "cannot restore" not in text, \
+        f"a restore the pool could not host was read before it was priced:\n{evidence}"
+    assert timings["cache_n"] == 0, f"the turn claims reuse the refusal did not give it: {timings}"
+    assert timings["predicted_n"] >= 1, f"the refused restore broke the request: {timings}"
+
+
 def test_a_record_the_peer_writes_after_we_started_is_restored(tmp_path):
     """A replica listed its peers once, at startup, and a peer keeps writing: darwin@0 started at 14:47, darwin@1
     wrote a 170k conversation through to its own disk at 00:16, and the failover reprefilled ~130k tokens from a
