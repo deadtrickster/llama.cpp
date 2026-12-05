@@ -321,6 +321,14 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
         f"groups changed the answer: {body_a_on['content']!r} != {body_a_off['content']!r}"
 
 
+# the restore's own account of where its time went: one line per restore, with the row read (and the disk and
+# verify time inside it), the install, and the record's read, so a production log prices a restore without
+# sampling the block device
+PHASES = re.compile(
+    r"phases: rows read ([\d.]+) ms \(disk ([\d.]+), verify ([\d.]+)\), installed ([\d.]+) ms, "
+    r"record ([\d.]+) ms, total ([\d.]+) ms")
+
+
 def test_grouped_server_restores_from_row_groups(tmp_path):
     """A second server process, pointed at the same cache directory, answers both conversations from the row
     groups - and writes nothing new doing it.
@@ -378,6 +386,20 @@ def test_grouped_server_restores_from_row_groups(tmp_path):
     overlapped = [line for line in row_group_restores if "while the record's payload was" in line]
     assert len(overlapped) >= 2, \
         f"the rows were read after the payload instead of with it: {row_group_restores[:4]}"
+
+    # and each restore prices its phases: the row read with the disk and verify time inside it, the install, and the
+    # record's own read. The last of those is the figure a reader cannot get from the record's size
+    phases = PHASES.findall(text)
+    assert len(phases) >= 2, \
+        f"no phase line per grouped restore: {log_lines(text, 'L2:')[-10:]}"
+
+    for rows_read, disk, verify, installed, record, total in phases:
+        rows_read, disk, verify, installed, record, total = (float(v) for v in
+                                                             (rows_read, disk, verify, installed, record, total))
+        assert min(rows_read, disk, verify, installed, record, total) >= 0, \
+            f"a phase came out negative: {phases}"
+        assert total >= record, \
+            f"the total ({total} ms) is less than the record's own read ({record} ms) that it contains: {phases}"
 
     # and nothing on disk is a whole state any more: a release whose rows are in the packs writes a record that
     # names them, so a v4 file here would mean the tip fell back to copying every row the packs already hold
