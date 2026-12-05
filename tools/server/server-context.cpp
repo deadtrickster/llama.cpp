@@ -384,11 +384,15 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     const std::vector<cache_group_id> & groups_in = wt_groups != nullptr ? *wt_groups : l2_no_groups;
 
-    // the shape decides which writer runs here. grouped: the seat's rows go to the packs even when write-through
-    // never ran, with an empty group list meaning "every window is still to write". whole: with a RAM tier the entry
-    // below holds the state, and without one there is nothing to hold it, so it is written from the seat
+    // which writer runs here, in this order. A seat that has written through already has rows in the packs and the
+    // record extends them, whatever the shape. A grouped shape writes its rows from the seat even when write-through
+    // never ran. A whole shape with no RAM tier has no entry to hold the state, so it writes from the seat too.
+    // Anything else goes into an entry below, for the shutdown to spill, as it always has
     if (!prompt.tokens.has_media()) {
-        if (prompt_cache.record_grouped) {
+        const bool from_seat_grouped = wt_groups != nullptr || prompt_cache.record_grouped;
+        const bool from_seat_whole   = !from_seat_grouped && !prompt_cache.ram_tier;
+
+        if (from_seat_grouped) {
             std::vector<cache_group_id> groups_out;
             std::vector<cache_group_id> draft_out;
 
@@ -399,7 +403,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
                         /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
                 return true;
             }
-        } else if (!prompt_cache.ram_tier) {
+        } else if (from_seat_whole) {
             if (prompt_cache.write_through(prompt, (int) prompt.tokens.size(), ctx_tgt, ctx_dft, seq_id,
                                            ckpt_tokens, recorded_ckpt, /*chosen_ckpt*/ nullptr,
                                            /*from_seat*/ true) > 0) {
