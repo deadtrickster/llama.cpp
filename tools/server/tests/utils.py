@@ -232,6 +232,7 @@ class ServerProcess:
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None
     cache_wt_delay: int | None = None
+    cache_ckpt_tokens: int | None = None
     idle_write_seconds: int | None = None
     cache_chunk_tokens: int | None = None
     cache_wt_permit_mib: int | None = None
@@ -525,6 +526,8 @@ class ServerProcess:
             server_args.extend(["--cache-wt-tokens", self.cache_wt_tokens])
         if self.cache_wt_delay is not None:
             server_args.extend(["--cache-wt-delay", self.cache_wt_delay])
+        if self.cache_ckpt_tokens is not None:
+            server_args.extend(["--cache-ckpt-tokens", self.cache_ckpt_tokens])
         if self.idle_write_seconds is not None:
             server_args.extend(["--cache-idle-write-seconds", self.idle_write_seconds])
         if self.cache_chunk_tokens is not None:

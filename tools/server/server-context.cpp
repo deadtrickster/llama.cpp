@@ -362,7 +362,8 @@ struct server_batch {
 // cached, or refused (over the limit, or the tier full of entries waiting for the disk unless must_save, for a
 // caller that cannot keep it otherwise); contains() tells the first two apart. n_written: rows already in a file
 static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0,
-        const std::vector<cache_group_id> * wt_groups = nullptr, const std::vector<cache_group_id> * wt_draft_groups = nullptr, bool must_save = false) {
+        const std::vector<cache_group_id> * wt_groups = nullptr, const std::vector<cache_group_id> * wt_draft_groups = nullptr, bool must_save = false,
+        int ckpt_tokens = -1, int recorded_ckpt = 0) {
     if (prompt.tokens.size() == 0) {
         return false;
     }
@@ -389,7 +390,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
                     ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
                     wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
                     wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
-                    /*trigger*/ L2_WEAR_EVICT) > 0) {
+                    /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
             return true;
         }
     }
@@ -458,6 +459,7 @@ struct server_sequence {
     // [wear] a write-through record held back by --cache-wt-delay, carried with the prompt like the cursor above
     int     wt_pending_tokens = 0;
     int64_t wt_pending_due_ms = 0;
+    int     wt_ckpt_depth     = 0;   // and the newest checkpoint state the disk holds for it
 
     // the whole windows the seat had seen at its last write-through pass: the ones it has written fewer than are
     // its backlog, which a pass walks a chunk of; the rest it made whole itself and writes in full
@@ -666,6 +668,10 @@ struct server_slot {
     int     wt_pending_tokens = 0;
     int64_t wt_pending_due_ms = 0;
 
+    // [wear] the depth of the newest checkpoint state this conversation has written to the disk tier, which is
+    // where --cache-ckpt-tokens counts its next interval from. 0 = none yet
+    int     wt_ckpt_depth = 0;
+
     // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
@@ -681,7 +687,8 @@ struct server_slot {
     bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false) const {
         return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens,
                 wt_groups.empty() ? nullptr : &wt_groups,
-                wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save);
+                wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save,
+                prompt_cache.ckpt_tokens, wt_ckpt_depth);
     }
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
@@ -1153,6 +1160,8 @@ struct server_slot {
         wt_draft_groups.clear();
         s.wt_n_recorded = wt_n_recorded;
         wt_n_recorded   = 0;
+        s.wt_ckpt_depth = wt_ckpt_depth;   // and where the checkpoint interval has got to
+        wt_ckpt_depth   = 0;
         s.wt_n_whole  = wt_n_whole;
         wt_n_whole    = 0;
         s.wt_pending_tokens = wt_pending_tokens;   // a held record travels with the conversation too
@@ -1245,6 +1254,8 @@ struct server_slot {
         s.wt_draft_groups.clear();
         wt_n_recorded = s.wt_n_recorded;   // and the record the conversation's rows were named by
         s.wt_n_recorded = 0;
+        wt_ckpt_depth = s.wt_ckpt_depth;
+        s.wt_ckpt_depth = 0;
         wt_n_whole    = s.wt_n_whole;
         s.wt_n_whole  = 0;
         wt_pending_tokens = s.wt_pending_tokens;   // and a record that was waiting to be written from it
@@ -2605,6 +2616,7 @@ private:
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
             prompt_cache->idle_write_ms = 1000 * std::max(0, params_base.cache_idle_write_seconds);
+            prompt_cache->ckpt_tokens  = params_base.cache_ckpt_tokens;
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;
 
@@ -7191,7 +7203,8 @@ private:
         slot.wt_pending_tokens = 0;
         slot.wt_pending_due_ms = 0;
 
-        size_t staged = 0;
+        size_t staged     = 0;
+        int    chosen_ckpt = 0;
 
         if (grouped) {
             // one call never covers more than a chunk of the conversation's windows: a seat whose list is behind
@@ -7206,7 +7219,12 @@ private:
 
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups,
-                /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec);
+                /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
+                L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
+
+            if (staged > 0 && chosen_ckpt > 0) {
+                slot.wt_ckpt_depth = chosen_ckpt;   // the interval counts from the state that went in
+            }
 
             if (staged > 0) {
                 slot.wt_groups       = std::move(groups);
@@ -7216,7 +7234,11 @@ private:
                 }
             }
         } else {
-            staged = prompt_cache->write_through(slot.prompt, n_snap, ctx_tgt, ctx_dft, slot.seq_id);
+            staged = prompt_cache->write_through(slot.prompt, n_snap, ctx_tgt, ctx_dft, slot.seq_id,
+                                                 prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
+            if (staged > 0 && chosen_ckpt > 0) {
+                slot.wt_ckpt_depth = chosen_ckpt;
+            }
         }
 
         if (staged == 0) {
@@ -7368,10 +7390,21 @@ private:
         std::vector<cache_group_id> out_draft;
         server_prompt_cache::wt_record rec;
         rec.n_recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
+        int chosen_ckpt = 0;
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
                                                                 s.seq_id, out, tail, chunk_windows, n_snap / gt,
                                                                 s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
-                                                                &out_draft, &rec, L2_WEAR_IDLE);
+                                                                &out_draft, &rec, L2_WEAR_IDLE,
+                                                                prompt_cache->ckpt_tokens,
+                                                                s.slot != nullptr ? s.slot->wt_ckpt_depth : s.wt_ckpt_depth,
+                                                                &chosen_ckpt);
+        if (staged > 0 && chosen_ckpt > 0) {
+            if (s.slot != nullptr) {
+                s.slot->wt_ckpt_depth = chosen_ckpt;
+            } else {
+                s.wt_ckpt_depth = chosen_ckpt;
+            }
+        }
         if (staged == 0) {
             return false; // the permit is full: the next pass asks again
         }
@@ -8609,15 +8642,24 @@ private:
 
                                         // [l2-wear] how far below the newest checkpoint this resume sat. The distribution is
                                         // what decides whether keeping more than one is worth its bytes at all
-                                        if (prompt_cache) {
-                                            int depth = 0;
-                                            for (const auto & c : slot.prompt.checkpoints) {
-                                                if (c->n_tokens > cur.n_tokens) {
-                                                    depth++;
-                                                }
+                                        int depth = 0;
+                                        int n_newest = 0;
+                                        for (const auto & c : slot.prompt.checkpoints) {
+                                            if (c->n_tokens > cur.n_tokens) {
+                                                depth++;
                                             }
+                                            n_newest = std::max<int>(n_newest, (int) c->n_tokens);
+                                        }
+                                        if (prompt_cache) {
                                             prompt_cache->wear_ckpt_used(depth);
                                         }
+
+                                        // the depth is the whole question behind keeping more than one checkpoint: a
+                                        // resume that never leaves the newest one makes every deeper state dead weight
+                                        SLT_TRC(slot, "checkpoint resume depth %d below the newest (this one at %" PRId64
+                                                ", newest at %d, depth of this one from the tip %d)\n",
+                                                depth, cur.n_tokens, n_newest,
+                                                (int) slot.prompt.tokens.size() - (int) cur.n_tokens);
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }

@@ -713,6 +713,10 @@ struct common_params {
     // the disk yet is written down. 0 = off. An eviction writes when a conversation is pushed out, and this is what
     // covers one that is never pushed out and never comes back either
     int32_t cache_idle_write_seconds = 60;
+    // [wear] how often a new checkpoint STATE may be written to the disk tier, in tokens past the deepest one the
+    // conversation already has there. -1 = with every record (a hybrid model's state is one position, so a growth
+    // of a few tokens makes a new one); 0 = only when the conversation is evicted; N = at most every N tokens
+    int32_t cache_ckpt_tokens      = -1;
     // [cache-wt] a prefill shorter than N tokens writes no chunks: the record that follows would name rows the
     // chunk path had already appended, and a short conversation is cheaper written once. -1 = no threshold (every
     // prefill chunks, as before), 0 = never chunk, N > 0 = chunk only past N tokens
