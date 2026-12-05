@@ -274,3 +274,64 @@ def test_a_record_under_its_final_name_is_always_complete(tmp_path):
     assert incomplete == [], \
         f"a record is visible under its final name before it is complete: {sorted(set(incomplete))}"
     assert records(cache_dir), f"the record never landed: {log_lines(read_log(log), 'L2:', 'wrote')[-6:]}"
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R2S-03 / L-58: dead entries, and a file that would not go
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_file_that_could_not_be_removed_is_not_silent(tmp_path):
+    """An unlink that fails leaves a record on the disk whose bytes have left the budget, and nothing says so.
+    The failure has to be visible or the directory grows with records this replica has forgotten."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    write_a_conversation(cache_dir, str(tmp_path / "first.log"))
+    assert records(cache_dir), f"precondition: no record was written: {sorted(os.listdir(cache_dir))}"
+
+    log = str(tmp_path / "reap.log")
+    server = make_server(cache_dir, log, reap_seconds=1)
+    os.chmod(cache_dir, 0o500)   # the entry can be reaped, the file cannot go
+    try:
+        server.start()
+        time.sleep(2.5)          # the reap runs on an update, and an idle loop makes one every second at most
+        complete(server, "tick", n_predict=1)
+        text = wait_for_log(log, "could not be removed", 10.0)
+    finally:
+        server.stop()
+        os.chmod(cache_dir, 0o700)
+
+    assert log_lines(text, "reap") or log_lines(text, "dropping the file"), \
+        (f"precondition: nothing was reaped, so no unlink was attempted: {log_lines(text, 'L2:')[-6:]}")
+    assert log_lines(text, "could not be removed"), \
+        (f"a record the reaper dropped stayed on the disk and nothing said so: "
+         f"{log_lines(text, 'L2:', 'reap')[-8:]}")
+
+
+def test_a_record_whose_file_is_gone_is_dead_not_transient(tmp_path):
+    """A record whose file is gone cannot read back on any later attempt. Classed transient its entry stays and
+    keeps winning the match, which costs an eviction and a full prefill per request; it is dead."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    write_a_conversation(cache_dir, str(tmp_path / "first.log"))
+
+    log = str(tmp_path / "second.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        complete(server, "warm up", n_predict=1)          # the server is up and has indexed the directory
+        text = wait_for_log(log, "indexed", 10.0)
+        assert records(cache_dir), f"precondition: no record to remove: {sorted(os.listdir(cache_dir))}"
+        for path in records(cache_dir):
+            os.unlink(path)                                # the file goes under the index
+        complete(server, PROMPT)
+        complete(server, PROMPT)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    reopened = log_lines(text, "cannot reopen")
+    assert len(reopened) == 1, \
+        (f"the entry whose file is gone was tried {len(reopened)} time(s): one miss, not one per request. "
+         f"{reopened[:3]}")
+    assert log_lines(text, "is gone"), \
+        (f"a record with no file was not said to be dead: {log_lines(text, 'cannot reopen')[:3]}")
