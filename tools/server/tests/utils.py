@@ -231,6 +231,8 @@ class ServerProcess:
     cache_disk: int | None = None
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None
+    cache_wt_delay: int | None = None
+    cache_chunk_tokens: int | None = None
     cache_wt_permit_mib: int | None = None
     cache_group_tokens: int | None = None
     cache_record_tokens: int | None = None
@@ -517,6 +519,10 @@ class ServerProcess:
             server_args.extend(["--cache-reap-seconds", self.cache_reap_seconds])
         if self.cache_wt_tokens is not None:
             server_args.extend(["--cache-wt-tokens", self.cache_wt_tokens])
+        if self.cache_wt_delay is not None:
+            server_args.extend(["--cache-wt-delay", self.cache_wt_delay])
+        if self.cache_chunk_tokens is not None:
+            server_args.extend(["--cache-chunk-tokens", self.cache_chunk_tokens])
         if self.cache_wt_permit_mib is not None:
             server_args.extend(["--cache-wt-permit-mib", self.cache_wt_permit_mib])
         if self.cache_group_tokens is not None:
