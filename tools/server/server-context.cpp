@@ -384,31 +384,43 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     const std::vector<cache_group_id> & groups_in = wt_groups != nullptr ? *wt_groups : l2_no_groups;
 
-    // which writer runs here, in this order. A seat that has written through already has rows in the packs and the
-    // record extends them, whatever the shape. A grouped shape writes its rows from the seat even when write-through
-    // never ran. A whole shape with no RAM tier has no entry to hold the state, so it writes from the seat too.
-    // Anything else goes into an entry below, for the shutdown to spill, as it always has
-    if (!prompt.tokens.has_media()) {
-        const bool from_seat_grouped = wt_groups != nullptr || prompt_cache.record_grouped;
-        const bool from_seat_whole   = !from_seat_grouped && !prompt_cache.ram_tier;
+    const bool no_media = !prompt.tokens.has_media();
 
-        if (from_seat_grouped) {
+    // the seat's rows go to the packs in the configured shape: the grouped shape names its windows, the whole shape
+    // writes the state it cannot name. Used by both the seat that has rows already and the tier that refused one
+    const auto write_from_seat = [&]() -> bool {
+        if (!no_media) {
+            return false;
+        }
+        if (prompt_cache.record_grouped) {
             std::vector<cache_group_id> groups_out;
             std::vector<cache_group_id> draft_out;
 
-            if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
+            return prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
                         ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
                         wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
                         wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
-                        /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
-                return true;
-            }
-        } else if (from_seat_whole) {
-            if (prompt_cache.write_through(prompt, (int) prompt.tokens.size(), ctx_tgt, ctx_dft, seq_id,
-                                           ckpt_tokens, recorded_ckpt, /*chosen_ckpt*/ nullptr,
-                                           /*from_seat*/ true) > 0) {
-                return true;
-            }
+                        /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0;
+        }
+        return prompt_cache.write_through(prompt, (int) prompt.tokens.size(), ctx_tgt, ctx_dft, seq_id,
+                                          ckpt_tokens, recorded_ckpt, /*chosen_ckpt*/ nullptr,
+                                          /*from_seat*/ true) > 0;
+    };
+
+    // which writer runs here, in this order. A seat that has written through already has rows in the packs, and the
+    // record extends them whatever the shape says. Otherwise the RAM tier takes the state as an entry and nothing
+    // reaches the disk, whatever the shape. Only a state the tier refuses (no tier, or over its limit) is written
+    // from the seat, in the configured shape: a tier kept from writing what it could hold is wear nothing asked for
+    if (wt_groups != nullptr && no_media) {
+        std::vector<cache_group_id> groups_out;
+        std::vector<cache_group_id> draft_out;
+
+        if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), groups_in,
+                    ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
+                    wt_draft_groups != nullptr ? *wt_draft_groups : std::vector<cache_group_id>(),
+                    wt_draft_groups != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
+                    /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
+            return true;
         }
     }
 
@@ -420,17 +432,19 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
             (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-    auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, /*refuse_when_full*/ !must_save);
-    if (cur == nullptr) {
-        return false;
+    if (prompt_cache.ram_tier) {
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, /*refuse_when_full*/ !must_save);
+        if (cur != nullptr) {
+            llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (ctx_dft) {
+                llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            }
+
+            return true;
+        }
     }
 
-    llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
-    if (ctx_dft) {
-        llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
-    }
-
-    return true;
+    return write_from_seat();
 }
 
 struct server_slot;
@@ -7367,7 +7381,7 @@ private:
     // its record lands once the list reaches the tip. Only when a writer will actually walk them: with write-through
     // off and the reply-end write off nothing ever writes those windows, so counting them as a walk in progress kept
     // the idle valve from releasing a finished conversation at all - its cells stayed resident until pressure forced
-    // an eviction, which is RAM and disk the conversation did not need
+    // an eviction, which is disk and RAM the conversation did not need
     bool seq_walk_pending(const server_sequence & s) const {
         if (!prompt_cache || (prompt_cache->wt_tokens == 0 && !prompt_cache->write_at_reply_end)) {
             return false;
