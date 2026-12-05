@@ -520,6 +520,19 @@ struct server_prompt_cache {
     // shed one rung from the least degraded, then least recently used, entry. false when nothing can shed
     bool degrade_one();
 
+    // Give back the checkpoint states one spent entry keeps in RAM, least recently used first, in two rungs. First
+    // the ones its own record carries: the file (or the checkpoint store it names) has those bytes, so the copy only
+    // buys a re-read and the restore reads it back. Then, when no record has any left to give, the resume points no
+    // record carries - the conversation still restores, at its tip - and false once even those are gone: the caller's
+    // signal that the tier is at its floor. This is the rung the picker above cannot reach: it returns RESIDENT
+    // entries, and the entries that hold the checkpoints (a snapshot's, an adopted file's) are on disk alone
+    bool shed_checkpoints();
+
+    // make room in the RAM tier for `need` more bytes, by the rungs in the order they cost: shed a rung of
+    // fidelity off a resident entry, move the LRU resident entry to disk, and only when nothing resident is left
+    // give the checkpoint copies back. false = nothing was freed: the caller is over the limit with no way down
+    bool make_room(size_t need);
+
     // `state` is on disk now: the disk-only index entries that are earlier snapshots of the same conversation
     // (a prefix of it, no RAM) have served their purpose and their files go. called once a write has landed,
     // never before - between a longer snapshot's save into RAM and its mirror, the older file is the only
@@ -657,6 +670,10 @@ struct server_prompt_cache {
     // the tier as RSS sees it: the slabs its entries map, resident or spilled, a checkpoint counted once however
     // many entries share it. This is what limit_size bounds
     size_t size_mapped() const;
+
+    // what size_mapped() is made of: the entries' own states against the checkpoint states they keep alive,
+    // and how many entries hold any RAM at all against how many of those are resident and evictable
+    void mapped_breakdown(size_t & data, size_t & ckpt, size_t & n_entries, size_t & n_resident) const;
 
     // tokens held by the entries that still count toward limit_size, which is what the token limit is about.
     // n_tokens() also counts the spilled ones, and those are the disk budget's business
