@@ -1358,8 +1358,14 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
                 (int) it->prompt.tokens.size(), shared ? " (kept: another entry names it)" : "",
                 it->spill_path.c_str());
 
-        if (!shared) {
-            unlink_own(it->spill_path, "dropped with its entry");
+        if (!shared && !unlink_own(it->spill_path, "dropped with its entry")) {
+            // the bytes leave this replica's budget either way, so a file that would not go is a record nothing
+            // accounts for and nothing will ever read: say so, or the directory grows silently
+            std::error_code ec;
+            if (std::filesystem::exists(it->spill_path, ec)) {
+                SRV_WRN(" - L2: the file of %d tokens could not be removed (%s): it stays until the next start "
+                        "indexes it\n", (int) it->prompt.tokens.size(), it->spill_path.c_str());
+            }
         }
     }
 
@@ -3387,6 +3393,14 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     std::ifstream f(meta.spill_path, std::ios::binary);
     if (!f) {
         SRV_WRN(" - L2: cannot reopen %s\n", meta.spill_path.c_str());
+
+        // a file that is not there cannot read back on any later attempt: the entry is dead, and classing it
+        // transient keeps it winning the match - an eviction and a full prefill per request until the reaper takes it
+        std::error_code ec;
+        if (corrupt != nullptr && !std::filesystem::exists(meta.spill_path, ec)) {
+            SRV_WRN(" - L2: %s is gone: the entry is dead, not slow\n", meta.spill_path.c_str());
+            *corrupt = true;
+        }
         return false;
     }
 
