@@ -1391,6 +1391,9 @@ FADV_ON_PACK = re.compile(r"fadvise64\(\d+<([^>]*\.pack)>,[^)]*POSIX_FADV_DONTNE
 # the other way a pack's pages never reach the page cache: the pack opened direct, so there is nothing to hint at
 ODIRECT_PACK = re.compile(r"openat\([^)]*\.pack\"[^)]*O_DIRECT")
 
+# the record's own payload is read the same way: the file opened direct, its blocks landing in a bounce
+ODIRECT_SPILL = re.compile(r"openat\([^)]*\.spill\"[^)]*O_DIRECT")
+
 
 def strace_can_trace(strace: str, trace: str) -> bool:
     probe = os.path.join(os.path.dirname(trace), "probe.trace")
@@ -1482,6 +1485,12 @@ def test_the_packs_do_not_stay_in_the_page_cache(tmp_path):
     assert ODIRECT_PACK.search(read) or FADV_ON_PACK.search(read), \
         ("the rows a restore read could have stayed in the page cache: no pack was opened direct and no fadvise "
          f"on one was seen while they were read. Trace: {read.strip().splitlines()[-4:]}")
+
+    # the record's payload is read the same way: the file is opened direct and its blocks land in a bounce, so the
+    # pages a buffered read would have left behind are never read at all
+    assert ODIRECT_SPILL.search(read), \
+        ("the record a restore read went through the page cache: its payload was read buffered, one copy of it "
+         f"left behind in the kernel. Trace: {read.strip().splitlines()[-4:]}")
 
     # and the bytes are out of the page cache, not merely hinted at: fincore asks the kernel how much of the file
     # it still holds. Only a pack big enough to matter is worth asking about: a few hundred KiB is reclaimed on

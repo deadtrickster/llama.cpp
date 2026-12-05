@@ -71,9 +71,9 @@ def spill_token_ids(path: str) -> list[int]:
     return list(words[3:3 + n_tokens])
 
 
-def spill_checkpoints(path: str) -> list[tuple[int, int]]:
-    """the context checkpoints a spill file carries, as (n_tokens, state_bytes) in the order the writer stored
-    them. after the packed tokens the header holds a u32 count and then, per checkpoint, an i64 n_tokens, an i32
+def spill_checkpoints(path: str) -> list[tuple[int, int, bool]]:
+    """the context checkpoints a spill file carries, as (n_tokens, state_bytes, named) in the order the writer
+    stored them. after the packed tokens the header holds a u32 count and then, per checkpoint, an i64 n_tokens,
     id_task and two i32 positions - and since v4, a u64 saying how many bytes of that checkpoint's state follow
     the payload.
 
@@ -99,12 +99,14 @@ def spill_checkpoints(path: str) -> list[tuple[int, int]]:
         off += 28
 
         # v8: a byte saying where the state lives, then the store entry's depth and hash when it is named
+        named = False
         if version >= 8:
             (where,) = struct.unpack("<B", hdr[off:off + 1])
             assert where in (0, 1), f"{path}: checkpoint {i} names state location {where}, which this walk does not know"
-            off += 1 + (20 if where == 1 else 0)
+            named = where == 1
+            off += 1 + (20 if named else 0)
 
-        out.append((n_tokens, state_bytes))
+        out.append((n_tokens, state_bytes, named))
     assert off + 1 <= len(hdr), f"{path}: no deep_reuse flag after {n_ckpt} checkpoints"
     return out
 
@@ -419,6 +421,12 @@ def test_a_restored_recurrent_state_is_not_read_for_a_request_that_cannot_resume
 
 CKPT_STATES = re.compile(r"restored (\d+) checkpoint state")
 
+# the restore's own account of where its bytes came from: a record that names its checkpoint states reads them from
+# the checkpoint store as well, and the figure on the line above is everything the read took in
+CKPT_STORE_READ = re.compile(
+    r"of those, ([\d.]+) MiB were checkpoint states read from the checkpoint store and ([\d.]+) MiB came from the record")
+NO_RESUME_POINT = re.compile(r"is not in the checkpoint store")
+
 
 def test_a_regeneration_after_a_restart_resumes_below_the_tip(tmp_path):
     """A conversation that comes back from a file resumes where a live slot would: below its tip.
@@ -512,7 +520,7 @@ def test_a_restored_conversation_has_a_resume_point_on_the_grid(tmp_path):
     tip = max(spill_files(cache_dir), key=lambda p: int(SPILL_NAME.search(p).group(1)))
 
     carried = spill_checkpoints(tip)
-    depths = [n for n, state_bytes in carried if state_bytes > 0]
+    depths = [n for n, state_bytes, _named in carried if state_bytes > 0]
     assert depths, f"{tip} carries no checkpoint state at all: {carried}"
 
     on_grid = [d for d in depths if d % GRID == 0]
@@ -575,7 +583,7 @@ def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversa
     files      = spill_files(tier)
     entries    = {int(SPILL_NAME.search(p).group(1)): p for p in files}
     carried    = {int(SPILL_NAME.search(p).group(1)):
-                  [n for n, state_bytes in spill_checkpoints(p) if state_bytes > 0] for p in files}
+                  [n for n, state_bytes, _named in spill_checkpoints(p) if state_bytes > 0] for p in files}
 
     # the request regenerates the prompt: below the tip of every entry of this conversation, so nothing but a
     # checkpoint state can serve it
@@ -771,3 +779,92 @@ def test_a_truncated_record_is_a_miss_and_not_a_wrong_answer(tmp_path):
     assert answer == answer_empty, \
         f"a prefilled turn after the refused restore says something else than the same turn with nothing " \
         f"cached:\n  refused: {answer!r}\n  empty:   {answer_empty!r}"
+
+
+def test_a_named_checkpoint_state_is_read_from_the_checkpoint_store(tmp_path):
+    """A record names the checkpoint states the store already holds instead of carrying them inline, and the
+    restore reads them from the store in one call, straight into the buffers the resume reads from.
+
+    Two claims: the states land (a resume below the tip works), and the read says what it actually pulled. The
+    record's own size is not that figure - a record of ~127 MiB named ~378 MiB of states in production, and
+    dividing the record's size by the time the whole read took reported a third of what the drives gave."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path)
+    only_the_tip_entry(cache_dir)
+    tip = spill_files(cache_dir)[0]
+
+    states = spill_checkpoints(tip)
+    named = [(n, state_bytes) for n, state_bytes, is_named in states if is_named and state_bytes > 0]
+    assert named, \
+        f"precondition: {tip} names no checkpoint state, so nothing here is read from the store: {states}, and " \
+        f"the directory holds {sorted(os.listdir(cache_dir))}"
+
+    pkc = glob.glob(os.path.join(cache_dir, "pkc-*.pack"))
+    assert pkc, \
+        f"precondition: {tip} names {named} but no checkpoint store is on disk: {sorted(os.listdir(cache_dir))}"
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        timings = complete(server, conversation + [conversation[-1]])
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "checkpoint", "[pool]")
+    assert CKPT_STATES.search(text), \
+        f"the restore came back without the states the record names:\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] > 0, \
+        f"the entry was read and then not resumed from at all: {timings}\n" + "\n".join(evidence[-25:])
+
+    read = CKPT_STORE_READ.search(text)
+    assert read, \
+        f"the restore did not say how much of what it read came from the checkpoint store:\n" \
+        + "\n".join(evidence[-25:])
+
+    store_mib, record_mib = float(read.group(1)), float(read.group(2))
+    want_mib = sum(state_bytes for _, state_bytes in named) / (1024.0 * 1024.0)
+
+    assert store_mib + 0.001 >= want_mib, \
+        f"the log says {store_mib:.3f} MiB came from the checkpoint store and the record names {want_mib:.3f} MiB " \
+        f"of states ({named}): the read is reporting less than it asked for"
+    assert record_mib > 0, \
+        f"the log credits the record with {record_mib} MiB of a restore that read {store_mib} MiB of states"
+
+
+def test_a_named_checkpoint_state_the_store_lost_costs_only_the_resume_point(tmp_path):
+    """A record names its states in the checkpoint store, so a store that no longer holds them is a resume point
+    lost, not a conversation lost: the entry still comes back from its tip and the read says which depth it could
+    not find.
+
+    Both halves of the old behaviour are held here at once - the conversation restores, and nothing claims the
+    bytes it did not read."""
+    cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path)
+    only_the_tip_entry(cache_dir)
+    tip = spill_files(cache_dir)[0]
+
+    states = spill_checkpoints(tip)
+    assert [1 for _, state_bytes, is_named in states if is_named and state_bytes > 0], \
+        f"precondition: {tip} names no checkpoint state, so nothing here can go missing: {states}"
+
+    # the store's own files, journals included: a journal with no pack behind it is a different case
+    for path in glob.glob(os.path.join(cache_dir, "pkc-*")):
+        os.remove(path)
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        timings = complete(server, conversation + [conversation[-1]])
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "checkpoint", "[pool]")
+    assert RESTORED.search(text), \
+        f"a record whose named states are gone was not read at all:\n" + "\n".join(evidence[-25:])
+    assert NO_RESUME_POINT.search(text), \
+        f"the read lost a state and did not say which:\n" + "\n".join(evidence[-25:])
+    assert timings["predicted_n"] >= 1, f"the turn did not answer: {timings}"
+    assert not CKPT_STORE_READ.search(text), \
+        f"the log claims checkpoint-store bytes out of a store that holds nothing:\n" + "\n".join(evidence[-25:])
