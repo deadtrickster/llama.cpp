@@ -175,6 +175,10 @@ struct server_prompt_cache_state {
     // of this conversation. Read-path only - the next save writes a record with a manifest.
     bool salvaged = false;
 
+    // how long the last read of this record took, set by unspill_into() and read by the install that follows it:
+    // the restore's log line prices its phases, and the record's own read is one of them
+    int64_t read_ms = 0;
+
     static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
     bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX && !main_is_partial; }
