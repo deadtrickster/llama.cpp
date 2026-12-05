@@ -1992,6 +1992,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-peer-refresh-ms"}, "N",
+        string_format("[cache-pack] a peer writes its cache while this replica runs, so a prefix-lookup miss "
+            "re-lists the peer directories for records written since the last listing, and re-reads their pack "
+            "files for groups appended since. Listed at most once every N ms: a burst of misses would otherwise "
+            "stat every peer file once per request. 0 = list the peers once, at startup (default: %d)",
+            params.cache_peer_refresh_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-peer-refresh-ms must be non-negative");
+            }
+            params.cache_peer_refresh_ms = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_PEER_REFRESH_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-record-tokens"}, "N",
         string_format("[cache-pack] write a snapshot's record only once the rows past the newest one reach N "
             "tokens; between those points a pass stages its rows and names nothing, so the state a span cannot "

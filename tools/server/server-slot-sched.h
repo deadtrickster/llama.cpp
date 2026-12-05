@@ -5,13 +5,16 @@
 #include "cache-pack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <filesystem>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <optional>
 #include <string>
@@ -596,17 +599,31 @@ struct server_prompt_cache {
     // evicted. Their records are indexed beside ours and their packs are opened read-only
     std::vector<std::string> disk_peers;
 
-    // the peers' stores, opened read-only on first use over every peer directory at once: a peer that is itself a
-    // pool puts a record's groups on more than one of its devices, and a store over the record's directory alone
-    // would not find the rest. Two stores, as for our own: row groups and checkpoint states
+    // the peers' stores: read-only, over every peer directory at once, because a peer that is itself a pool puts a record's groups on more than one device. Constructed once and never replaced, because the mover reads through them while the loop re-opens them
     std::unique_ptr<cache_pack_store> peer_rows;
     std::unique_ptr<cache_pack_store> peer_ckpt;
-    bool peer_tried = false;
+    std::atomic<bool> peer_tried {false};
+    // whether each store is usable: the loop sets them when it opens or re-opens, the mover reads them to decide whether a peer record has a store to be read from
+    std::atomic<bool> peer_rows_ok {false};
+    std::atomic<bool> peer_ckpt_ok {false};
+    // the peers' pack files as they looked at the last open, by path: a store sees the packs of the moment it was opened, so a change here says its index is behind the peer
+    std::map<std::string, uint64_t> peer_pack_sizes;
+    // when the peer directories were last listed, in monotonic us (0 = never)
+    int64_t peer_listed_us = 0;
 
     cache_pack_store * peer_store(bool ckpt);
-    // open the peers' stores now, on the loop: peer_store() opens them lazily on first use, and the mover reads
-    // through them too
+    // open the peers' stores now, on the loop: the mover reads through them, and peer_store() must not be the first to open them
+    void open_peer_stores();
+    // open the peers' stores if they are not open at all, for the paths that do not refresh
     void open_peers();
+
+    // how often a prefix lookup that misses may re-list the peers' directories, in ms (--cache-peer-refresh-ms). 0 = the peers are listed once, at startup
+    int32_t peer_refresh_ms = 0;
+
+    // re-list the peers' directories: index the records written since the last listing, and rebuild the peer stores when their packs grew or a new pack appeared. True when the index changed, so the caller looks again instead of prefilling
+    bool refresh_peers();
+    // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
+    bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used);
 
     // where a conversation's newest record ends and whether a pass wrote one. In and out: the caller keeps it per
     // seat, the pass reads it to decide whether another record is due and sets it when it writes one

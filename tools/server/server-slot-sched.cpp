@@ -1831,31 +1831,44 @@ size_t server_prompt_cache::disk_size() const {
 // the record's directory alone answered "no group" for the rest. A directory that is gone, unreadable or
 // another model's is a miss for what it held: nothing here creates, writes or punches in any of them
 cache_pack_store * server_prompt_cache::peer_store(bool ckpt) {
-    // opened once, before the mover thread exists (open_peers()), so no two threads race the lazy init: the
-    // worker reads a peer record through this now, and the loop indexes and restores through it too
+    // built once, before the mover thread exists (open_peers()), so no two threads race the lazy init
     if (!peer_tried) {
-        std::string err;
-
-        // the deduped list: a peer that is one of our own directories would open our packs a second time, under
-        // another name, and the groups in them would be two stores' worth of one conversation
-        const auto peers = peer_dirs();
-
-        peer_rows = std::make_unique<cache_pack_store>(peers, model_key, group_tokens > 0 ? group_tokens : 1,
-                                                       1ull << 30, "pkp-", /*read_only*/ true);
-        if (!peer_rows->open(err)) {
-            SRV_INF(" - L2: the peers have no row store (%s)\n", err.c_str());
-            peer_rows.reset();
-        }
-
-        peer_ckpt = std::make_unique<cache_pack_store>(peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
-        if (!peer_ckpt->open(err)) {
-            peer_ckpt.reset();
-        }
-
-        peer_tried = true;
+        open_peer_stores();
     }
 
-    return ckpt ? peer_ckpt.get() : peer_rows.get();
+    if (ckpt) {
+        return peer_ckpt_ok ? peer_ckpt.get() : nullptr;
+    }
+
+    return peer_rows_ok ? peer_rows.get() : nullptr;
+}
+
+// build the peers' stores and index their packs. The objects live as long as this cache: a store that could not be opened - the peer's directory is not there yet, it holds no packs - is opened again by the next refresh, and replacing it would leave the mover holding a freed store
+void server_prompt_cache::open_peer_stores() {
+    // the deduped list: a peer that is one of our own directories would open our packs a second time, and the groups in them would be two stores' worth of one conversation
+    const auto peers = peer_dirs();
+
+    if (!peer_rows) {
+        peer_rows = std::make_unique<cache_pack_store>(peers, model_key, group_tokens > 0 ? group_tokens : 1,
+                                                       1ull << 30, "pkp-", /*read_only*/ true);
+    }
+
+    if (!peer_ckpt) {
+        peer_ckpt = std::make_unique<cache_pack_store>(peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
+    }
+
+    std::string err;
+
+    // open() rebuilds the index from the journals, the only thing that sees groups a peer appended to a pack this store already had
+    peer_rows_ok = peer_rows->open(err);
+
+    if (!peer_rows_ok) {
+        SRV_INF(" - L2: the peers have no row store (%s)\n", err.c_str());
+    }
+
+    peer_ckpt_ok = peer_ckpt->open(err);
+
+    peer_tried = true;
 }
 
 size_t server_prompt_cache::bytes_reclaimable() const {
@@ -3506,6 +3519,9 @@ void server_prompt_cache::open_peers() {
         (void) peer_store(false);
         (void) peer_store(true);
     }
+
+    // the peers' directories are read at startup, by index_disk() right after this: the first miss does not pay for a listing that finds what that pass indexed
+    peer_listed_us = ggml_time_us();
 }
 
 void server_prompt_cache::start_mover() {
@@ -5496,6 +5512,203 @@ void server_prompt_cache::index_disk() {
     }
 }
 
+// adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
+bool server_prompt_cache::index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used) {
+    std::ifstream f(path, std::ios::binary);
+    uint32_t      version    = 0;
+    bool          bad_header = false;
+
+    l2_spill_index_entry idx;
+
+    if (!f || !l2_read_header(f, path, has_mtmd, &idx, &version, &bad_header) || idx.tokens.size() == 0) {
+        // a record the peer is still writing reads as no header for a moment: it is left where it is, and a later listing reads it again
+        return false;
+    }
+
+    bool salvaged = false;
+
+    if (version >= L2_SPILL_VERSION_SECTIONS) {
+        uint64_t record_bytes = 0;
+
+        if (l2_read_manifest(f, path, version, idx.sections, record_bytes)) {
+            idx.has_tail   = l2_find_section(idx.sections, L2_SECTION_TAIL) != nullptr;
+            idx.draft_tail = l2_find_section(idx.sections, L2_SECTION_DRFT_TAIL) != nullptr;
+        } else {
+            // the manifest is the record's last word and a record still landing does not have one yet. A torn one is salvaged in the peer's store, where its rows are
+            const cache_pack_store * salvage_in = peer_store(false);
+
+            if (salvage_in == nullptr || !l2_salvage_grouped(path, idx, *salvage_in, state_recurrent)) {
+                return false;
+            }
+
+            salvaged = true;
+        }
+    }
+
+    if (grouped_record(idx) && peer_store(false) == nullptr) {
+        // its rows are in the peer's packs and this process could not open them: indexed now it would win a match and then cannot install
+        return false;
+    }
+
+    server_prompt_cache_state state;
+
+    state.prompt.tokens     = std::move(idx.tokens);
+    state.prompt.deep_reuse = idx.deep_reuse;
+
+    l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);
+
+    state.spill_path        = path;
+    state.spill_bytes       = bytes;
+    state.from_peer         = true; // a view of a file this replica does not own: never removed, never budgeted
+    state.spilled_tail      = idx.has_tail;
+    state.spilled_drft_tail = idx.draft_tail;
+    state.salvaged          = salvaged;
+    state.resident          = false;
+    state.t_last_used       = t_last_used;
+
+    // a peer's groups are not in our stores: the list is kept so the entry can be restored from, and no reference is taken on ids our packs never held
+    state.groups       = idx.groups;
+    state.draft_groups = idx.draft_groups;
+
+    states.push_back(std::move(state));
+
+    return true;
+}
+
+bool server_prompt_cache::refresh_peers() {
+    // a peer writes while this replica runs, and the record it wrote is the conversation a failover needs: one listing at startup left production reprefilling 130k tokens the peer had on disk
+    if (peer_refresh_ms <= 0 || disk_dir.empty()) {
+        return false;
+    }
+
+    const auto peers = peer_dirs();
+
+    if (peers.empty()) {
+        return false;
+    }
+
+    const int64_t now = ggml_time_us();
+
+    // the rate limit is what keeps a burst of misses from stat-ing every peer file per request
+    if (peer_listed_us > 0 && now - peer_listed_us < (int64_t) peer_refresh_ms * 1000) {
+        return false;
+    }
+
+    // said before the scan: a listing that throws on one odd file must not make every later request pay to scan the same directories again
+    peer_listed_us = now;
+
+    struct candidate {
+        std::string path;
+        size_t      bytes = 0;
+        int64_t     mtime = 0;
+    };
+
+    std::vector<candidate> found;
+
+    std::map<std::string, uint64_t> pack_sizes;
+    std::set<std::string>           indexed;
+
+    for (const auto & state : states) {
+        if (state.from_peer) {
+            indexed.insert(state.spill_path);
+        }
+    }
+
+    const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
+
+    for (const auto & dir : peers) {
+        std::error_code ec;
+
+        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) {
+                break;
+            }
+
+            std::error_code ec_regular;
+
+            if (!entry.is_regular_file(ec_regular)) {
+                continue;
+            }
+
+            const std::string name = entry.path().filename().string();
+
+            // the peers' packs and journals: what the read-only stores were opened over, and what says they are behind the peer
+            if (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0) {
+                std::error_code ec_size;
+                const auto      size = std::filesystem::file_size(entry.path(), ec_size);
+
+                if (!ec_size) {
+                    pack_sizes[entry.path().string()] = (uint64_t) size;
+                }
+
+                continue;
+            }
+
+            if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".spill") {
+                continue;
+            }
+
+            if (indexed.count(entry.path().string()) != 0) {
+                continue;
+            }
+
+            std::error_code ec_stat;
+            const auto      bytes = std::filesystem::file_size(entry.path(), ec_stat);
+
+            if (ec_stat) {
+                continue;
+            }
+
+            const auto mtime = std::filesystem::last_write_time(entry.path(), ec_stat);
+
+            if (ec_stat) {
+                continue;
+            }
+
+            candidate c;
+            c.path  = entry.path().string();
+            c.bytes = (size_t) bytes;
+            c.mtime = (int64_t) mtime.time_since_epoch().count();
+            found.push_back(std::move(c));
+        }
+    }
+
+    // the packs first: a record indexed below names groups, and the store has to be able to read them
+    bool reopened = false;
+
+    if (pack_sizes != peer_pack_sizes) {
+        peer_pack_sizes = pack_sizes;
+        open_peer_stores();
+        reopened = true;
+    }
+
+    // oldest first, so insertion order and t_last_used agree with the order index_disk() builds its list in
+    std::sort(found.begin(), found.end(),
+              [](const candidate & a, const candidate & b) { return a.mtime < b.mtime; });
+
+    size_t n_new        = 0;
+    size_t n_bytes      = 0;
+    size_t n_unreadable = 0;
+
+    for (size_t i = 0; i < found.size(); ++i) {
+        // newest last: a record the peer wrote a moment ago is the most recently used entry there is
+        if (index_peer_record(found[i].path, found[i].bytes, now - (int64_t) (found.size() - i))) {
+            n_new++;
+            n_bytes += found[i].bytes;
+        } else {
+            n_unreadable++;
+        }
+    }
+
+    if (n_new > 0 || reopened) {
+        SRV_INF(" - L2: peer refresh: %zu new record%s indexed (%.3f MiB), %zu unreadable, peer packs %s\n",
+                n_new, n_new == 1 ? "" : "s", n_bytes / (1024.0 * 1024.0), n_unreadable,
+                reopened ? "re-opened" : "unchanged");
+    }
+
+    return n_new > 0;
+}
+
 // unlink one file of this tier, unless it is not ours. A peer's directory is read end to end and never written:
 // every path that drops a record goes through here, so a new one cannot delete a peer's file by forgetting the
 // check. Returns false, and leaves the file where it is, when the path is outside disk_dir
@@ -5886,7 +6099,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     loaded_state = false;
     loaded_from_peer = false;
 
-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+
+    // a peer keeps writing after this replica listed its directory, so what is indexed here is the peer's cache as of that listing. When the best entry stops short of the request - or none was taken - the peers are listed again and the pick is made again over what they wrote since
+    {
+        const int window    = group_tokens > 0 ? group_tokens : 1;
+        const int shortfall = (int) tokens_new.size() - lcp_best;
+
+        if ((it_found == states.end() || shortfall > window) && refresh_peers()) {
+            it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
+        }
+    }
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
     const auto it_best = states.erase(it_found, it_found);

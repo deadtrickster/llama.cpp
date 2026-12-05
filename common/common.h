@@ -727,6 +727,10 @@ struct common_params {
     // directories other replicas of this model write their cache into: read on a local miss, never written to.
     // --cache-disk-peer, repeatable
     std::vector<std::string> cache_disk_peer;
+    // a peer keeps writing after this replica listed its directory, so a miss re-lists it - at most this often,
+    // in ms, because a burst of misses would otherwise stat every peer file once per request. 0 = list once, at
+    // startup
+    int32_t cache_peer_refresh_ms = 2000;
     // a record names the whole window list, and the part of it a pass rewrites is the state a span cannot carry:
     // writing that with every pass is the remaining amplification. N defers the record until the rows past the
     // newest one reach N tokens; 0 = a record with every pass
