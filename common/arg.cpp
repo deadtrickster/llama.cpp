@@ -1901,6 +1901,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RECORD_SHAPE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-write-at-reply-end"}, "{on,off}",
+        "[cache-pack] write a conversation down when its reply ends, with write-through off. `on` puts the rows on "
+        "disk before the seat can be taken away, so an eviction or a shutdown has nothing left to write; `off` "
+        "writes only at eviction and at shutdown, which is one write per conversation instead of one per turn "
+        "(default: on). With write-through on, every boundary already writes and this changes nothing",
+        [](common_params & params, const std::string & value) {
+            if (value == "on") {
+                params.cache_write_at_reply_end = true;
+            } else if (value == "off") {
+                params.cache_write_at_reply_end = false;
+            } else {
+                throw std::invalid_argument("cache-write-at-reply-end must be 'on' or 'off'");
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_WRITE_AT_REPLY_END").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-group-tokens"}, "N",
         string_format("[cache-pack] write write-through snapshots as content-addressed row groups of N tokens "
             "each, in append-only packs, instead of one whole-state file per snapshot: a snapshot writes only "

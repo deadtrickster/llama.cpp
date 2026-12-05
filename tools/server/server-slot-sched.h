@@ -480,6 +480,10 @@ struct server_prompt_cache {
     // whatever this says, which is what a tier that survived a restart holds anyway
     bool record_grouped = true;
 
+    // whether the end of a reply writes the conversation down when write-through is off. On: the rows are on disk
+    // before the seat can be taken away. Off: one write per conversation, at eviction or at shutdown
+    bool write_at_reply_end = true;
+
     // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
     // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown
     // writes it at once through its own path. 0 = write as soon as the boundary is crossed, as before
