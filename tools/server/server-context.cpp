@@ -603,6 +603,13 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
 
+    // [draft-align] the head drafts from the trunk's last row, and a request whose drafts earn nothing must not keep
+    // paying for them. spec_off is that request's own verdict, cleared by reset() so it never sticks to the seat
+    bool spec_off      = false;
+    int  spec_rounds   = 0; // verification steps this request
+    int  spec_drafted  = 0; // drafted tokens over them
+    int  spec_accepted = 0; // of which accepted
+
     // [draft-heal] acceptance over a rolling window of drafted tokens, per seat. A draft KV that does not track
     // the target rejects every speculative batch, and a seat keeps doing it for every task it takes afterwards
     // (production: 93 tasks over 30 minutes, 57 after one restore). A window below the floor drops the draft
@@ -844,6 +851,10 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_off       = false;
+        spec_rounds    = 0;
+        spec_drafted   = 0;
+        spec_accepted  = 0;
         prefill_resumed = false;
         pool_waiting   = false;
         divergence_n   = -1;
@@ -8159,7 +8170,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
 
                 // a draft starts from the last accepted token; without one the draft would read a junk id
                 if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {
@@ -9653,6 +9664,12 @@ private:
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
 
+            // [draft-align] the heal below belongs to the seat and outlives the request; these counters belong to the
+            // request, and the verdict they feed is taken below, after the seat's own window has had its say
+            slot.spec_rounds   += 1;
+            slot.spec_drafted  += (int) n_draft;
+            slot.spec_accepted += (int) n_accepted;
+
             // [draft-heal] a seat whose draft KV no longer tracks the target rejects every batch, and it goes on
             // doing it for every task it takes afterwards. Measure acceptance over a window instead of a task, and
             // drop the draft when the window says the seat cannot speculate: the heal is what a successful
@@ -9698,6 +9715,16 @@ private:
                     SLT_INF(slot, "draft acceptance after the heal: %.3f over %d drafted tokens (%d accepted)\n",
                             (double) acc / drafted, drafted, acc);
                     slot.draft_after = 0;
+                }
+
+                // [draft-align] the request's own verdict, taken where the seat's window is taken: 16 verification
+                // steps under 20% accepted means the draft earns less than it costs, and spec_off ends it for this
+                // request only. Skipped while the seat is re-warming from a heal, which is low by construction
+                if (slot.draft_after == 0 && slot.spec_rounds >= 16 && slot.spec_accepted * 5 < slot.spec_drafted) {
+                    slot.spec_off = true;
+                    SLT_WRN(slot, "draft acceptance %.3f over %d rounds (%d of %d drafted): no draft for the rest of this request\n",
+                            (double) slot.spec_accepted / slot.spec_drafted, slot.spec_rounds,
+                            slot.spec_accepted, slot.spec_drafted);
                 }
 
                 slot.draft_win_n   = 0;

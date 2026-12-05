@@ -272,6 +272,10 @@ next draft would drop them anyway), rows missing below it are not recoverable - 
 and nothing else - so the head is emptied and starts blind rather than attending over a hole. Both cases log one
 line with both positions.
 
+A request also has a verdict of its own: 16 verification steps under 20% accepted stops drafting for the rest of
+that request. It is per request by construction (`reset()` clears it), so a seat can never be stuck speculating for
+a whole conversation, and it stands down while a heal is re-warming the seat.
+
 ## What a GPU reproduction needs
 
 Phase 2 tried three times on card 1 with the production build (`build-rel`, `3b6db2910`,

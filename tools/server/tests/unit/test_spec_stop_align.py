@@ -151,3 +151,45 @@ def test_a_head_short_of_the_trunk_starts_blind():
 
     # the repair is a restart, not a switch-off: the request still drafts, from an empty head
     assert timings.get("draft_n", 0) > 0, f"the repair stopped speculation instead of restarting it: {timings}"
+
+
+# A request whose drafts are never accepted pays a full verification batch for one token each time. Sixteen
+# verification steps under 20% is the point where that is a loss, and the decision belongs to the request: the next
+# one on the same seat drafts again, so a seat can never be stuck speculating for a whole conversation.
+# --spec-synth-rates 0 rejects every draft token deterministically, with a healthy head on both contexts.
+
+
+def test_a_request_that_accepts_nothing_stops_drafting():
+    log_path = server_log_path()
+    server = make_server(log_path)
+    server.spec_draft_n_max = 4
+    server.spec_synth_rates = [0.0, 0.0, 0.0, 0.0]
+    server.start(timeout_seconds=120)
+    try:
+        prompt = tok(server, PROMPT)
+        r1 = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "id_slot": 0, "temperature": 0.0, "cache_prompt": True, "n_predict": 256})
+        assert r1.status_code == 200, r1.body
+        t1 = r1.body["timings"]
+
+        r2 = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "id_slot": 0, "temperature": 0.0, "cache_prompt": True, "n_predict": 64})
+        assert r2.status_code == 200, r2.body
+        t2 = r2.body["timings"]
+    finally:
+        server.stop()
+
+    with open(log_path, errors="replace") as f:
+        text = f.read()
+
+    gave_up = re.findall(
+        r"draft acceptance (\d+\.\d+) over (\d+) rounds \((\d+) of (\d+) drafted\): no draft for the rest of this request",
+        text)
+    assert gave_up, "a request that accepted nothing never stopped drafting: " + text[-4000:]
+    assert int(gave_up[0][1]) >= 16, f"the verdict came after {gave_up[0][1]} rounds, not 16"
+    assert float(gave_up[0][0]) < 0.20, f"the verdict fired on healthy acceptance: {gave_up[0][0]}"
+
+    # 16 rounds of at most 4 drafted tokens, against one drafted batch per generated token without the verdict
+    assert t1.get("draft_n", 0) <= 4 * 20, (
+        f"the request went on drafting after the verdict: {t1['draft_n']} drafted for 256 tokens")
+    assert t2.get("draft_n", 0) > 0, f"the verdict stuck to the seat: the next request did not draft: {t2}"
