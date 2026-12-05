@@ -1,6 +1,7 @@
 import glob
 import os
 import struct
+import threading
 import time
 
 import pytest
@@ -116,6 +117,18 @@ def records(cache_dir: str) -> list[str]:
     return sorted(glob.glob(os.path.join(cache_dir, "l2p-*.spill")))
 
 
+def complete_record(path: str) -> bool:
+    """a v7+ record ends with the manifest trailer the writer puts there last: a name without one is a write
+    that is still filling the file"""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() < 12:
+            return False
+        f.seek(-12, os.SEEK_END)
+        _, magic = struct.unpack("<QI", f.read(12))
+    return magic == 0x4C325452
+
+
 # ---------------------------------------------------------------------------------------------------------
 # R3S-01: a record's header is sized from what its file says
 # ---------------------------------------------------------------------------------------------------------
@@ -215,3 +228,49 @@ def test_a_record_whose_rows_the_store_lost_is_not_a_match(tmp_path):
     record = os.path.basename(records(cache_dir)[0])
     assert not [l for l in log_lines(text, "restored") if record in l], \
         (f"the record the store cannot serve was installed anyway: {log_lines(text, 'restored')[:3]}")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R3S-10 / R2S-02: a record is written beside its name, not into it
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_record_under_its_final_name_is_always_complete(tmp_path):
+    """A record written in place is a file a reader can open while it is being written. Written beside and renamed,
+    the name is complete from the moment it exists."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    log = str(tmp_path / "write.log")
+    server = make_server(cache_dir, log, extra_env={"LLAMA_SERVER_L2_WRITE_STALL_MS": "2000"})
+    server.start()
+    incomplete = []
+    try:
+        result = {}
+
+        def request():
+            result["res"] = server.make_request("POST", "/completion",
+                                                data={"prompt": PROMPT, "n_predict": 1, "cache_prompt": True})
+
+        thread = threading.Thread(target=request)
+        thread.start()
+
+        deadline = time.time() + 30.0
+        while thread.is_alive() or time.time() < deadline:
+            for path in records(cache_dir):
+                try:
+                    if not complete_record(path):
+                        incomplete.append(path)
+                except FileNotFoundError:
+                    pass   # renamed between the listing and the read: that is the point of the rename
+            if not thread.is_alive() and (records(cache_dir) or time.time() > deadline):
+                break
+            time.sleep(0.01)
+
+        thread.join(10.0)
+        assert result["res"].status_code == 200, result["res"].body
+    finally:
+        server.stop()
+
+    assert incomplete == [], \
+        f"a record is visible under its final name before it is complete: {sorted(set(incomplete))}"
+    assert records(cache_dir), f"the record never landed: {log_lines(read_log(log), 'L2:', 'wrote')[-6:]}"
