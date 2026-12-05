@@ -21,7 +21,8 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 ```
 
 - A tier whose size is 0 is not in the path: `--cache-ram 0` sends a VRAM eviction straight to the disk
-  tier, and `--cache-disk 0` means no disk at all (the tier above keeps or drops the conversation).
+  tier. The disk tier is made by its directory (`--slot-save-path`, `--cache-pool`), not by the budget:
+  `--cache-disk 0` is no limit on it, and without a directory there is nowhere to write.
 - Write-through is not a tier: it writes a conversation to disk while it is still resident. It is a
   separate, opt-in trigger with its own cadence, because it is the one that rewrites a conversation the
   disk tier already holds.
@@ -32,7 +33,7 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 | flag | unit | 0 means | default |
 |---|---|---|---|
 | `--cache-ram N` | MiB | the RAM tier is not in the path | 8192 |
-| `--cache-disk N` | MiB | no disk tier | 0 (off) |
+| `--cache-disk N` | MiB | no limit (a directory is what makes the tier) | 0 (no limit) |
 | `--cache-wt-tokens N` | tokens | never write through | **0 (off)** |
 | `--cache-wt-delay N` | seconds | write as soon as the boundary is crossed | 0 |
 | `--cache-idle-write-seconds N` | seconds | no idle safety net | 60 |
@@ -103,7 +104,8 @@ than rewritten whatever this says, so an unchanged checkpoint never costs a byte
 ## The three configurations
 
 Each is expressible with the knobs alone, and `tools/server/tests/unit/test_cache_tiers.py` drives a
-synthetic agent session through all three and asserts which edges fire.
+synthetic agent session through all three and asserts which edges fire. All three write to the directory
+the disk tier is made of, so each also takes `--slot-save-path D` (or a `--cache-pool` directory).
 
 **1. The per-turn behaviour this build had before the knobs.** RAM tier on, write-through on, row groups on.
 
