@@ -1264,6 +1264,52 @@ static void test_read_stream(const std::string & dir_a, const std::string & dir_
     printf("\n");
 }
 
+//
+// a group a write has promised and not landed yet is not missing. The checkpoint selection asks this before it names
+// a state or writes it again, and asking exists() there wrote a state a second time and left one the store was about
+// to hold out of the record's list
+//
+static void test_exists_or_pinned(const std::string & dir) {
+    SECTION("a pinned group counts as here");
+
+    cache_pack_store store(dir, MODEL, WINDOW);
+
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    const auto payload = make_payload(0, 11);
+
+    cache_group_id id;
+
+    id.key = make_key(0);
+    cache_pack_store::hash128(payload.data(), payload.size(), id.hash_hi, id.hash_lo);
+
+    CHECK(!store.exists(id), "an id the store never saw exists");
+    CHECK(!store.exists_or_pinned(id), "an id nobody promised counts as here");
+
+    store.pin({ id });
+
+    CHECK(!store.exists(id), "a pinned id is already indexed");
+    CHECK(store.exists_or_pinned(id), "a pinned id does not count as here");
+
+    store.unpin({ id });
+
+    CHECK(!store.exists_or_pinned(id), "an unpinned, unwritten id still counts as here");
+
+    bool deduped = false;
+
+    CHECK(store.append_id(id, payload.data(), payload.size(), deduped, err),
+          "append: %s", err.c_str());
+    CHECK(!deduped, "the group was already there");
+    CHECK(store.exists(id) && store.exists_or_pinned(id), "an indexed group is not reported");
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -1277,6 +1323,7 @@ int main(void) {
     { test_dir d("many");    test_dir e("many-b"); test_read_many(d.str(), e.str()); }
     { test_dir d("into");    test_dir e("into-b"); test_read_many_into(d.str(), e.str()); }
     { test_dir d("stream");  test_dir e("stream-b"); test_read_stream(d.str(), e.str()); }
+    { test_dir d("pinned");  test_exists_or_pinned(d.str()); }
     { test_read_direct_range(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);

@@ -1236,6 +1236,14 @@ bool cache_pack_store::exists(const cache_group_id & id) const {
     return index_.count(own(id)) != 0;
 }
 
+bool cache_pack_store::exists_or_pinned(const cache_group_id & id) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const cache_group_id key = own(id);
+
+    return index_.count(key) != 0 || pinned_.count(key) != 0;
+}
+
 bool cache_pack_store::exists_and_pin(const cache_group_id & id) {
     std::lock_guard<std::mutex> lock(mtx_);
 

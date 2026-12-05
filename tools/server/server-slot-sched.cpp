@@ -1846,7 +1846,9 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
             cache_pack_store::hash128(ckpts[i]->data_tgt.data(), n, id.hash_hi, id.hash_lo);
 
-            if (!store->exists(id)) {
+            // a state an earlier pass has promised but not landed yet counts as here: asking exists() here left a
+            // state the store was about to hold out of this record's list, and a reader then resumed one depth higher
+            if (!store->exists_or_pinned(id)) {
                 continue;
             }
         }
@@ -1898,7 +1900,9 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
                 id.key.n_window = 1;
                 cache_pack_store::hash128(d.data(), d.size(), id.hash_hi, id.hash_lo);
 
-                if (!store->exists(id)) {
+                // a state an earlier pass is still writing is not written again: the same rule the selection uses,
+                // and the one the "each state is written once" promise rests on
+                if (!store->exists_or_pinned(id)) {
                     job.new_ckpt_states.emplace_back(id, std::vector<char>(d.data(), d.data() + d.size()));
                     job.bytes_ckpt += d.size();
                 }
