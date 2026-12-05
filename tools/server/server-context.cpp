@@ -2628,6 +2628,7 @@ private:
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
             prompt_cache->disk_peers   = params_base.cache_disk_peer;
+            prompt_cache->peer_refresh_ms = params_base.cache_peer_refresh_ms;
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);

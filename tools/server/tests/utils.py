@@ -255,6 +255,7 @@ class ServerProcess:
     cache_record_tokens: int | None = None
     cache_reap_seconds: int | None = None
     cache_disk_peer: list[str] | None = None  # other replicas' cache dirs, read-only on a local miss
+    cache_peer_refresh_ms: int | None = None  # how often a miss re-lists the peers' dirs (0 = once, at startup)
     cache_dirs: list[str] | None = None      # [cache-pool] this replica's own dirs, one per device
     cache_restore_unit_mib: int | None = None
     cache_stage_mib: int | None = None
@@ -570,6 +571,8 @@ class ServerProcess:
         if self.cache_disk_peer is not None:
             for peer in self.cache_disk_peer:
                 server_args.extend(["--cache-disk-peer", peer])
+        if self.cache_peer_refresh_ms is not None:
+            server_args.extend(["--cache-peer-refresh-ms", self.cache_peer_refresh_ms])
         if self.cache_dirs is not None:
             for d in self.cache_dirs:
                 server_args.extend(["--cache-dir", d])

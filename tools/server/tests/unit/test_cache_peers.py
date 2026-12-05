@@ -220,6 +220,64 @@ def replica_with_a_peer(tmp_path, peer: str, log: str, **knobs) -> ServerProcess
     return sp
 
 
+def test_a_record_the_peer_writes_after_we_started_is_restored(tmp_path):
+    """A replica listed its peers once, at startup, and a peer keeps writing: darwin@0 started at 14:47, darwin@1
+    wrote a 170k conversation through to its own disk at 00:16, and the failover reprefilled ~130k tokens from a
+    record that had been on the peer's disk the whole time - while a record the peer wrote the day before was the
+    only one darwin@0 knew about."""
+    peer = str(tmp_path / "peer")
+    os.makedirs(peer)          # the peer's directory exists and holds nothing when the reader starts
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"))
+    server.start()
+    try:
+        # the writer starts AFTER the reader, and finishes the conversation after it too
+        write_a_conversation(peer, str(tmp_path / "peer.log"))
+        assert glob.glob(os.path.join(peer, "l2p-*.spill")), \
+            f"precondition: the peer wrote no record: {sorted(os.listdir(peer))}"
+
+        # The default rate limit is 2000 ms and the clock starts at this replica's startup, so the request must come later than that.
+        # The default is what is exercised here, not the flag: the same file then runs against a build that has no flag at all.
+        time.sleep(2.2)
+
+        timings = complete(server, PROMPT)["timings"]
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    assert timings["cache_n"] > 0, (
+        f"a record the peer wrote after this replica started was not restored: {timings}\n" +
+        "\n".join([l for l in text.splitlines() if "peer" in l or "no entry" in l][-6:]))
+    # the restore is from the peer's rows, and the listing is what found them: a pass that happened to see the record at startup would prove nothing about a peer that keeps writing
+    assert "peer refresh:" in text and "new record" in text, \
+        ("the peers were never listed again after startup, so the record was not found by a re-listing\n" +
+         "\n".join([l for l in text.splitlines() if "L2" in l][-8:]))
+    assert "restored" in text and "row group" in text, \
+        "the record was indexed but its rows were not read back through the peer's packs"
+
+
+def test_the_peer_relisting_can_be_turned_off(tmp_path):
+    """The flag is on by default and 0 is what turns it off: with it off this is the behaviour production had, one
+    listing at startup and a re-prefill for anything the peer wrote since."""
+    peer = str(tmp_path / "peer")
+    os.makedirs(peer)
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_peer_refresh_ms=0)
+    server.start()
+    try:
+        write_a_conversation(peer, str(tmp_path / "peer.log"))
+        assert glob.glob(os.path.join(peer, "l2p-*.spill")), \
+            f"precondition: the peer wrote no record: {sorted(os.listdir(peer))}"
+        timings = complete(server, PROMPT)["timings"]
+        text = open(str(tmp_path / "mine.log")).read()
+    finally:
+        server.stop()
+
+    assert timings["cache_n"] == 0, f"the peers were listed again with the flag off: {timings}"
+    assert "peer refresh:" not in text, \
+        "a peer listing ran with --cache-peer-refresh-ms 0"
+
+
 def test_the_reaper_does_not_unlink_a_peers_record(tmp_path):
     """A peer's entry is a view of a file this replica does not own, but it sat in the same list as our own, so the
     reaper erased it and erase() unlinked the file - production had darwin@1 delete darwin@0's records."""
