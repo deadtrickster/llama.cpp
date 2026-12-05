@@ -3859,6 +3859,25 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         SRV_INF(" - L2: the record carries no draft state: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
     }
 
+    // a window named with no hash is one whose span held no rows when the record was written. For a cache of
+    // per-token rows that is a hole where the conversation was, and the answer built over it is wrong rather than
+    // short, so a record that names one cannot install. A sliding-window model's rows are never grouped (grouping
+    // is refused for it) and a recurrent state resumes from a checkpoint, so neither reaches this check
+    if (!state_recurrent) {
+        size_t n_empty = 0;
+
+        for (const auto & g : state.groups) {
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                n_empty++;
+            }
+        }
+
+        if (n_empty > 0) {
+            rollback("the record names windows whose rows are not in the cache");
+            return false;
+        }
+    }
+
     // the entry's data.main is the partial, and was marked so when unspill() read it: nothing may write it out
     // as a whole state again
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
