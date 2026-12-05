@@ -157,6 +157,10 @@ struct server_prompt_cache_state {
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
 
+    // the record names row groups the store does not hold, so it cannot install: it is not a match, and it
+    // supersedes nothing. A later record that lands whole clears it
+    bool                        broken = false;
+
     // data.main is the record's PARTIAL_ONLY payload rather than whole rows, so saving the entry again as a v4
     // record would write that partial as if it were the KV. Only a fresh snapshot from a seat puts whole rows
     // back, and it writes its own record - so nothing here clears this.
@@ -584,8 +588,9 @@ struct server_prompt_cache {
     size_t reclaim_packs();
 
     // point an entry at the groups its record names, taking the store's references on the new ones and dropping
-    // the ones it named before. A group is alive for as long as a record names it
-    void set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
+    // the ones it named before. A group is alive for as long as a record names it. Answers how many the store does
+    // not hold: a record with any of those cannot install, which is what the caller's broken flag is for
+    size_t set_entry_groups(server_prompt_cache_state & state, std::vector<cache_group_id> groups,
             std::vector<cache_group_id> draft_groups);
     void set_entry_ckpt_groups(server_prompt_cache_state & state, std::vector<cache_group_id> ids);
 

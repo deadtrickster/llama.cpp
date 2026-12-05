@@ -166,3 +166,52 @@ def test_a_record_with_an_impossible_header_is_quarantined_not_a_crash_loop(tmp_
         server.stop()
     assert not log_lines(text3, os.path.basename(broken)), \
         f"the quarantined record is indexed again on the next start: {log_lines(text3, 'L2:')[-6:]}"
+
+
+# ---------------------------------------------------------------------------------------------------------
+# R2S-04a: a record that cannot install is not a match, and supersedes nothing
+# ---------------------------------------------------------------------------------------------------------
+
+def test_a_record_whose_rows_the_store_lost_is_not_a_match(tmp_path):
+    """A record names row groups, and the store no longer holds them - the packs went with the disk they were on.
+    It cannot install, so taking it is an eviction and a failed read for a restore that ends in a full prefill."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    warm = make_server(cache_dir, str(tmp_path / "warm.log"))
+    warm.start()
+    try:
+        tok = warm.make_request("POST", "/tokenize", data={"content": PROMPT})
+        assert tok.status_code == 200, tok.body
+        ids = tok.body["tokens"]
+        prompt = ids[:32]
+    finally:
+        warm.stop()
+
+    write_a_conversation(cache_dir, str(tmp_path / "write.log"), prompt=prompt)
+    assert records(cache_dir), f"precondition: no record was written: {os.listdir(cache_dir)}"
+
+    # the rows are in the packs beside the record; the files that hold them are what a lost device takes
+    packs = glob.glob(os.path.join(cache_dir, "pkp-*"))
+    assert packs, f"precondition: the record's rows are not in a pack: {os.listdir(cache_dir)}"
+    for path in packs:
+        os.unlink(path)
+
+    log = str(tmp_path / "second.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        complete(server, prompt, n_predict=1)
+        complete(server, prompt, n_predict=1)
+        text = wait_for_log(log, "fewer group", 10.0)
+    finally:
+        server.stop()
+
+    assert log_lines(text, "fewer group"), \
+        (f"precondition: the record was not indexed as naming rows the store lacks: {log_lines(text, 'L2:')[-6:]}")
+    assert not log_lines(text, "no longer holds the"), \
+        (f"a record the store cannot serve was taken as a match and read anyway: "
+         f"{log_lines(text, 'no longer holds the')[:3]}")
+    record = os.path.basename(records(cache_dir)[0])
+    assert not [l for l in log_lines(text, "restored") if record in l], \
+        (f"the record the store cannot serve was installed anyway: {log_lines(text, 'restored')[:3]}")
