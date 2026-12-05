@@ -2579,6 +2579,13 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             };
+            // [writer] the same for a finished write: poll_writes() runs on an update, so a write that lands while
+            // every seat is idle waits for the next request - its buffers mapped and its entry stuck on "writing"
+            prompt_cache->write_wake       = [this]() {
+                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                task.id = queue_tasks.get_new_id();
+                queue_tasks.post(std::move(task));
+            };
             // a staged read nobody is waiting for any more is dropped (cancelled, relaunched elsewhere,
             // answered). Wired here, with fetch_wake, and not in init(): load_model() runs again on every wake
             // from sleep and builds a new cache, which would otherwise have no idea what the queue is waiting for

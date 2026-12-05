@@ -2934,6 +2934,12 @@ void server_prompt_cache::l2_worker() {
             l2_in_flight--;
         }
         l2_cv.notify_all();
+
+        // poll_writes runs on an update, and an idle loop never makes one: a write that lands with every seat idle
+        // would sit unapplied, its buffers mapped, until the next request
+        if (write_wake) {
+            write_wake();
+        }
     }
 }
 
