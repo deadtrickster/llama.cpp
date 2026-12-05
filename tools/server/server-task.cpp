@@ -1706,6 +1706,51 @@ std::string server_task_result_metrics::to_metrics() {
         }
     }
 
+    // [l2-wear] the disk tier's bytes by what they are and by what made them be written, plus what the tier wrote
+    // that no restore ever read. Cumulative from process start, so a scrape gap loses nothing, and labelled rather
+    // than one name per case so a query can sum a whole axis
+    {
+        static const char * const kinds[] = {
+            "header", "main", "draft", "checkpoints", "rows", "draft_rows", "chunk_rows", "tail",
+        };
+        static const char * const triggers[] = {
+            "per_turn", "idle", "evict", "shutdown", "mirror", "chunk",
+        };
+        static const char * const depths[] = {
+            "newest", "second", "third", "deeper",
+        };
+
+        prometheus << "# HELP llamacpp:cache_write_bytes_total Bytes the disk cache tier wrote, by the kind of byte\n"
+                   << "# TYPE llamacpp:cache_write_bytes_total counter\n";
+        for (int i = 0; i < L2_WEAR_KIND_COUNT; i++) {
+            prometheus << "llamacpp:cache_write_bytes_total{kind=\"" << kinds[i] << "\"} "
+                       << metrics.l2_wear.kind[i] << "\n";
+        }
+
+        prometheus << "# HELP llamacpp:cache_write_trigger_bytes_total Bytes the disk cache tier wrote, by what made the write happen\n"
+                   << "# TYPE llamacpp:cache_write_trigger_bytes_total counter\n";
+        for (int i = 0; i < L2_WEAR_TRIGGER_COUNT; i++) {
+            prometheus << "llamacpp:cache_write_trigger_bytes_total{trigger=\"" << triggers[i] << "\"} "
+                       << metrics.l2_wear.trigger[i] << "\n";
+        }
+
+        prometheus << "# HELP llamacpp:cache_records_total Records whose bytes reached the disk\n"
+                   << "# TYPE llamacpp:cache_records_total counter\n"
+                   << "llamacpp:cache_records_total " << metrics.l2_wear.records << "\n"
+                   << "# HELP llamacpp:cache_records_never_read_total Records unlinked without any restore reading them\n"
+                   << "# TYPE llamacpp:cache_records_never_read_total counter\n"
+                   << "llamacpp:cache_records_never_read_total " << metrics.l2_wear.records_never_read << "\n"
+                   << "# HELP llamacpp:cache_records_never_read_bytes_total Bytes of the records no restore ever read\n"
+                   << "# TYPE llamacpp:cache_records_never_read_bytes_total counter\n"
+                   << "llamacpp:cache_records_never_read_bytes_total " << metrics.l2_wear.bytes_never_read << "\n"
+                   << "# HELP llamacpp:cache_checkpoint_uses_total Restores that resumed from a checkpoint, by its depth below the newest\n"
+                   << "# TYPE llamacpp:cache_checkpoint_uses_total counter\n";
+        for (int i = 0; i < L2_WEAR_CKPT_DEPTH_COUNT; i++) {
+            prometheus << "llamacpp:cache_checkpoint_uses_total{depth=\"" << depths[i] << "\"} "
+                       << metrics.l2_wear.ckpt_uses[i] << "\n";
+        }
+    }
+
     return prometheus.str();
 }
 

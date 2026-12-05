@@ -1818,6 +1818,7 @@ private:
     // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
+    int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     void destroy() {
         // [mover] a read in flight must not outlive the context, and nothing may be installed after this
@@ -6611,6 +6612,9 @@ private:
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                    // [l2-wear] the cache's counters are atomics it owns, so they are copied in where the figures
+                    // are read rather than kept up to date in every loop iteration
+                    metrics.l2_wear          = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
                     res->metrics             = metrics;
                     res->pool_size           = pool_size();
                     res->pool_cells_held     = (uint32_t) pool_cells_held();
@@ -7259,7 +7263,7 @@ private:
         const size_t staged = prompt_cache->write_through_groups(prompt, tail ? n : n_snap, groups, ctx_tgt, ctx_dft,
                                                                 s.seq_id, out, tail, chunk_windows, n_snap / gt,
                                                                 s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups,
-                                                                &out_draft, &rec);
+                                                                &out_draft, &rec, L2_WEAR_IDLE);
         if (staged == 0) {
             return false; // the permit is full: the next pass asks again
         }
@@ -7301,6 +7305,7 @@ private:
 
         std::lock_guard<std::mutex> lk(live_mtx);
 
+        metrics.l2_wear   = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
         live_metrics      = metrics;
         live_n_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
         live_n_processing = 0;
@@ -7452,6 +7457,27 @@ private:
                         mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res);
+            }
+        }
+
+        // [l2-wear] the disk tier's own write accounting, on the same cadence as [mem] and for the same reason: a
+        // figure nobody can read without a profiler is a figure nobody tunes. The counters are cumulative from
+        // process start and /metrics carries the same ones, so missing a line loses nothing
+        if (prompt_cache) {
+            static const int64_t wear_log_ms = [] {
+                if (const char * v = std::getenv("LLAMA_SERVER_WEAR_LOG_MS")) {
+                    const int64_t n = std::strtoll(v, nullptr, 10);
+                    if (n > 0) {
+                        return n;
+                    }
+                }
+                return (int64_t) 60000;
+            }();
+
+            const int64_t now = ggml_time_ms();
+            if (t_last_wear_log_ms == 0 || now - t_last_wear_log_ms >= wear_log_ms) {
+                t_last_wear_log_ms = now;
+                SRV_INF("%s\n", prompt_cache->wear_line().c_str());
             }
         }
 
@@ -8463,6 +8489,18 @@ private:
                                         // a restore from a non-tip checkpoint means this conversation rolled back into its own
                                         // history, so its deep checkpoints are not dead weight - they may be used again
                                         slot.prompt.deep_reuse = true;
+
+                                        // [l2-wear] how far below the newest checkpoint this resume sat. The distribution is
+                                        // what decides whether keeping more than one is worth its bytes at all
+                                        if (prompt_cache) {
+                                            int depth = 0;
+                                            for (const auto & c : slot.prompt.checkpoints) {
+                                                if (c->n_tokens > cur.n_tokens) {
+                                                    depth++;
+                                                }
+                                            }
+                                            prompt_cache->wear_ckpt_used(depth);
+                                        }
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
