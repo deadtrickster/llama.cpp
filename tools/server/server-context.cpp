@@ -384,7 +384,9 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     const std::vector<cache_group_id> & groups_in = wt_groups != nullptr ? *wt_groups : l2_no_groups;
 
-    if ((wt_groups != nullptr || !prompt_cache.ram_tier) && !prompt.tokens.has_media()) {
+    // with --cache-record-shape grouped a seat's rows go to the packs even when write-through never ran: the group
+    // list is then empty, which says "every window is still to write" rather than nothing to write
+    if ((wt_groups != nullptr || !prompt_cache.ram_tier || prompt_cache.record_grouped) && !prompt.tokens.has_media()) {
         std::vector<cache_group_id> groups_out;
         std::vector<cache_group_id> draft_out;
 
@@ -1964,7 +1966,26 @@ private:
             prompt_cache->update();
         }
 
+        flush_grouped_slots();
         prompt_cache->spill_all();
+    }
+
+    // every seat that holds a conversation writes its snapshot now, in the configured shape: grouped is the row
+    // groups write-through would have written, so a conversation whose turn ended and then lost its seat restores
+    // through the row-group path. A seat that can no longer produce its rows (no store, media, a sliding window)
+    // gives nothing, and the spill below writes that entry whole in the same pass
+    void flush_grouped_slots() {
+        if (!prompt_cache || !prompt_cache->record_grouped) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            prompt_write_through_slot(slot, /*force*/ true);
+        }
+
+        // the grouped records must land before the spill runs: an entry whose record is on disk is spilled by
+        // dropping its RAM, and one whose record did not land is written whole in that same pass
+        prompt_cache->wait_writes();
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -2606,6 +2627,8 @@ private:
             prompt_cache->group_tokens = params_base.cache_group_tokens;
             prompt_cache->disk_peers   = params_base.cache_disk_peer;
             prompt_cache->record_tokens = params_base.cache_record_tokens;
+            // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
+            prompt_cache->record_grouped = params_base.cache_record_grouped;
             // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
@@ -7116,10 +7139,10 @@ private:
             return;
         }
 
-        if (prompt_cache->wt_tokens <= 0) {
+        if (prompt_cache->wt_tokens <= 0 && !(prompt_cache->record_grouped && force)) {
             // --cache-wt-tokens 0 is "never", and `force` means "ignore the boundary", not "ignore the policy":
-            // the end of a reply is still a turn, and with write-through off the conversation is written by the
-            // edge that drops it instead
+            // the end of a reply is still a turn. With the grouped record shape that turn's snapshot is the row
+            // groups write-through would have written; with the whole shape the edge that drops it writes it
             return;
         }
 

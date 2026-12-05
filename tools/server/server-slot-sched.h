@@ -475,6 +475,11 @@ struct server_prompt_cache {
     // the cadence that pays is where a span's rows are WT_AUTO_RATIO times the record's own bytes. Groups only.
     bool wt_auto = false;
 
+    // the shape of a snapshot a conversation's end, an eviction or a shutdown writes: rows in the packs (grouped)
+    // or the whole state in one file. A conversation whose rows cannot be read back from a seat is written whole
+    // whatever this says, which is what a tier that survived a restart holds anyway
+    bool record_grouped = true;
+
     // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
     // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown
     // writes it at once through its own path. 0 = write as soon as the boundary is crossed, as before
