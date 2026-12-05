@@ -2514,13 +2514,21 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
-        if (params_base.cache_ram_mib != 0) {
+        // --cache-ram 0 with a disk directory is the disk tier on its own: files, the index of them, and nothing
+        // resident. Without one there is no cache at all, which is what --cache-ram 0 has always meant
+        const bool disk_tier = !params_base.slot_save_path.empty() || !params_base.cache_dirs.empty();
+
+        if (params_base.cache_ram_mib != 0 || disk_tier) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
-            } else {
+            } else if (params_base.cache_ram_mib > 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %d MiB\n", params_base.cache_ram_mib);
+            } else {
+                SRV_INF("%s", "prompt cache: the RAM tier is off (--cache-ram 0), the disk tier is on\n");
             }
-            SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            if (!disk_tier) {
+                SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
+            }
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
