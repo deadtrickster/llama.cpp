@@ -2629,6 +2629,7 @@ private:
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
             prompt_cache->record_grouped = params_base.cache_record_grouped;
+            prompt_cache->write_at_reply_end = params_base.cache_write_at_reply_end;
             // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
@@ -9499,9 +9500,13 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
-                // the reply is done and the conversation's rows are final: they go to disk now, so a later
-                // eviction of this entry has nothing left to write
-                prompt_write_through_slot(slot, /*force*/ true);
+                // the reply is done and the conversation's rows are final: with write-through on they go to disk
+                // now, so a later eviction of this entry has nothing left to write. With it off that write is a
+                // wear decision of its own (--cache-write-at-reply-end): a turn that is followed by another one
+                // would write the conversation twice for nothing
+                if (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end) {
+                    prompt_write_through_slot(slot, /*force*/ true);
+                }
 
                 slot.print_timings();
                 send_final_response(slot);
@@ -9720,8 +9725,11 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
-                    // the reply is done, the rows are final: through to disk before the seat lets go
-                    prompt_write_through_slot(slot, /*force*/ true);
+                    // the reply is done, the rows are final: through to disk before the seat lets go, on the same
+                    // switch as above
+                    if (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end) {
+                        prompt_write_through_slot(slot, /*force*/ true);
+                    }
 
                     slot.print_timings();
                     send_final_response(slot);

@@ -699,6 +699,10 @@ struct common_params {
     // through the row-group path - and whole writes one file holding the whole state. A conversation whose rows can
     // no longer be read back from a seat is written whole either way, so a tier holds both forms
     bool cache_record_grouped = true;
+    // whether the end of a reply writes the conversation down when write-through is off: a turn followed by another
+    // one would otherwise write the whole conversation twice, and what a reply end buys is a record that is there
+    // when the seat is taken away later
+    bool cache_write_at_reply_end = true;
     // the row-group window: with it on, a write-through snapshot writes only the groups past the seat's written
     // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state
