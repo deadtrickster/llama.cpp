@@ -67,6 +67,9 @@ def _mk(log_path: str, n_ctx: int = POOL, n_predict: int = 4) -> ServerProcess:
     # [pool] these tests are about what happens to the CONVERSATIONS when the pool is full, and on CPU the
     # elastic pool would grow instead (the device never says no): pin it, which is what --pool-static is for
     sp.pool_static = True
+    # [pool-admit] and they are about the policy that takes a running generation for room. The server's default
+    # (wait) makes the newcomer wait instead, and is pinned by unit/test_pool_admission.py
+    sp.pool_admit = "quantum"
     sp.n_predict = n_predict
     sp.temperature = 0.0
     sp.cache_ram = 100
