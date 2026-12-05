@@ -4,6 +4,7 @@
 # type: ignore[reportUnusedImport]
 
 import subprocess
+import glob
 import os
 import io
 import math
@@ -58,6 +59,28 @@ class ServerError(Exception):
 # harness used to give a whole run one port, so two servers overlapped within a test, a leftover from an earlier
 # test answered a later one, and a test could "pass" against a process it never started.
 _PORTS_TAKEN: set[int] = set()
+
+
+def payload_files(path: str, prefix: str = "") -> dict:
+    """the payload files under `path`, as name -> bytes, as the filesystem reports them now.
+
+    A file under a temporary name is not a payload yet - the spill writer creates <name>.tmp and renames it into
+    place - and one renamed away between the listing and the stat is skipped: polling a live cache directory is a
+    race about the writer's progress, not a failure."""
+    out = {}
+    for p in sorted(glob.glob(os.path.join(path, prefix + "*"))):
+        if p.endswith(".tmp"):
+            continue
+        try:
+            out[os.path.basename(p)] = os.path.getsize(p)
+        except FileNotFoundError:
+            continue
+    return out
+
+
+def payload_bytes(path: str, prefix: str = "") -> int:
+    """what those files hold in total"""
+    return sum(payload_files(path, prefix).values())
 
 
 def _port_block() -> range:

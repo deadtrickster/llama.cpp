@@ -57,7 +57,7 @@ def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
 
 def dir_state(path: str) -> dict:
     """what a directory holds: every file's size. A peer's directory must look the same after we read it"""
-    return {os.path.basename(p): os.path.getsize(p) for p in sorted(glob.glob(os.path.join(path, "*")))}
+    return payload_files(path)
 
 
 def wait_for_packs(cache_dir: str, timeout_s: float = 20.0) -> list[str]:
@@ -206,7 +206,7 @@ def test_a_peer_of_another_model_key_is_never_restored_from(tmp_path):
 
 
 def peer_files(peer_dir: str) -> dict:
-    return {os.path.basename(p): os.path.getsize(p) for p in sorted(glob.glob(os.path.join(peer_dir, "*")))}
+    return payload_files(peer_dir)
 
 
 def replica_with_a_peer(tmp_path, peer: str, log: str, **knobs) -> ServerProcess:

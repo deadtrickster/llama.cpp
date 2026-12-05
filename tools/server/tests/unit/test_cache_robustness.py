@@ -99,7 +99,7 @@ def settle(cache_dir: str, prefix: str = "l2p-", quiet_s: float = 0.6, timeout_s
     deadline = time.time() + timeout_s
     last, stable = -1, 0.0
     while time.time() < deadline:
-        now = sum(os.path.getsize(p) for p in glob.glob(os.path.join(cache_dir, prefix + "*")))
+        now = payload_bytes(cache_dir, prefix)
         if now == last:
             stable += 0.1
             if stable >= quiet_s:
