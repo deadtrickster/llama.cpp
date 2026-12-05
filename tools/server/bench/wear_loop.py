@@ -106,6 +106,8 @@ def main() -> int:
     # to copy and writes nothing, so the loop would measure an empty tier
     ap.add_argument("--group-tokens", type=int, default=32)
     ap.add_argument("--checkpoint-grid", type=int, default=0, help="0 = the server's own default")
+    ap.add_argument("--ckpt-tokens", type=int, default=None,
+                    help="--cache-ckpt-tokens: -1 every record, 0 only at eviction, N every N tokens")
     ap.add_argument("--slots", type=int, default=1)
     ap.add_argument("--json", action="store_true", help="print the figures as json, for a table")
     args = ap.parse_args()
@@ -138,6 +140,8 @@ def main() -> int:
         cmd += ["--cache-group-tokens", str(args.group_tokens)]
     if args.checkpoint_grid > 0:
         cmd += ["--checkpoint-grid", str(args.checkpoint_grid)]
+    if args.ckpt_tokens is not None:
+        cmd += ["--cache-ckpt-tokens", str(args.ckpt_tokens)]
 
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", LLAMA_SERVER_WEAR_LOG_MS="200")
     log = open(log_path, "w")

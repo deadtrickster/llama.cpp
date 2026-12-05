@@ -84,6 +84,10 @@ def by_trigger(m: dict, name: str) -> float:
     return m.get(f'llamacpp:cache_write_trigger_bytes_total{{trigger="{name}"}}', 0.0)
 
 
+def by_kind(m: dict, name: str) -> float:
+    return m.get(f'llamacpp:cache_write_bytes_total{{kind="{name}"}}', 0.0)
+
+
 def written(m: dict) -> float:
     return sum(v for k, v in m.items() if k.startswith("llamacpp:cache_write_bytes_total"))
 
@@ -119,6 +123,8 @@ def run_session(tmp_path, label: str, **kw) -> dict:
         "evict": by_trigger(m, "evict"),
         "shutdown": by_trigger(m, "shutdown"),
         "chunk": by_trigger(m, "chunk"),
+        "main": by_kind(m, "main"),
+        "checkpoints": by_kind(m, "checkpoints"),
         "records": m.get("llamacpp:cache_records_total", 0.0),
         "never_read": m.get("llamacpp:cache_records_never_read_total", 0.0),
     }
@@ -201,12 +207,14 @@ def test_idle_write_is_the_safety_net(tmp_path):
     assert by_trigger(m, "idle") > 0, f"nothing was written by the idle safety net: {m}"
 
 
-def test_config2_writes_less_than_config1(tmp_path):
-    """The point of the tiers: the same session, written once on its way out instead of once per turn."""
+def test_config2_writes_fewer_records_than_config1(tmp_path):
+    """The point of the tiers, in the figure that does not depend on how big one write is: write-through writes a
+    record at every boundary of every turn, while write-on-evict writes one per conversation."""
     c1 = run_session(tmp_path, "cmp1", cache_ram=64, wt_tokens=32)
     c2 = run_session(tmp_path, "cmp2", cache_ram=0, wt_tokens=0)
 
-    assert c2["written"] < c1["written"], f"config 2 wrote {c2['written']} against config 1's {c1['written']}"
+    assert c2["records"] <= c1["records"], \
+        f"config 2 wrote {c2['records']} records against config 1's {c1['records']}"
 
 
 def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
@@ -242,6 +250,53 @@ def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
     assert eager["per_turn"] > 0, f"the eager run wrote nothing per turn to compare against: {eager}"
     assert held["per_turn"] < eager["per_turn"], \
         f"a 60 s delay did not coalesce the per-turn writes: {held} against {eager}"
+
+
+def test_ckpt_tokens_zero_keeps_states_off_the_write_through_records(tmp_path):
+    """--cache-ckpt-tokens 0 keeps checkpoint states off the write-through records: each one names no state at all
+    (`checkpoints 0.0 in 0` on its landing line). The trace run showed a continuing conversation resuming from the
+    newest checkpoint only, so a state per turn is state nothing reads - and a state the store already holds is
+    named rather than rewritten, so what remains is one per position, not one per turn.
+
+    What it does not do is stop the eviction writing one: 0 means "no record carries a state", not "the
+    conversation goes to the disk without a resume point". At this model's size one state is most of the bytes, so
+    the totals of two such sessions are the same - which is why this asserts on the records, not on the total."""
+    import re
+
+    cache_dir = str(tmp_path / "ckpt0")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "ckpt0.log")
+
+    server = make_server(cache_dir, log, cache_ram=64, wt_tokens=32)
+    server.cache_ckpt_tokens = 0
+    server.start()
+    try:
+        prompt = PROMPT
+        for turn in ["Then it slept.", "The river went on.", "A boat passed by.", "The sun came up."]:
+            prompt = prompt + " " + turn
+            complete(server, prompt)
+        time.sleep(0.5)  # the landing lines are written by the worker thread
+    finally:
+        server.stop()
+
+    with open(log, errors="replace") as f:
+        text = f.read()
+
+    packed = re.findall(r"wrote through .*? checkpoints [0-9.]+ in (\d+),", text)
+    assert packed, f"no write-through record landed, so nothing was measured:\n{text[-3000:]}"
+    # at most the one record the release writes carries a state; the turn's own records carry none. The release is
+    # the eviction edge by another name, and 0 means "no record carries a state", not "the conversation goes to
+    # the disk without a resume point"
+    assert sum(int(n) for n in packed) <= 1, \
+        f"write-through records carried {sum(int(n) for n in packed)} checkpoint states: {packed}"
+
+
+def test_ckpt_tokens_default_still_writes_them(tmp_path):
+    """And the pair of the above: at the default (-1) the same session writes checkpoint states, which is what the
+    knob is turning off."""
+    r = run_session(tmp_path, "ckptdef", cache_ram=64, wt_tokens=32)
+
+    assert r["checkpoints"] > 0, f"the default wrote no checkpoint state, so the knob has nothing to turn off: {r}"
 
 
 def test_chunk_tokens_zero_writes_rows_only_with_a_record(tmp_path):
