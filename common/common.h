@@ -706,6 +706,7 @@ struct common_params {
     // one would otherwise write the whole conversation twice, and what a reply end buys is a record that is there
     // when the seat is taken away later
     bool cache_write_at_reply_end = true;
+    int32_t cache_wt_stage_mib   = 0;       // [stage-cap] the most row bytes one write-through pass walks (0 = the whole snapshot, as before)
     // the row-group window: with it on, a write-through snapshot writes only the groups past the seat's written
     // point and names them in its file. 256 is the window the store was designed around - one copy of a shared
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state

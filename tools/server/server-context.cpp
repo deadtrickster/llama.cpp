@@ -2671,6 +2671,14 @@ private:
             prompt_cache->wt_permit_bytes = params_base.cache_wt_permit_mib > 0
                 ? 1024ull*1024ull*(size_t) params_base.cache_wt_permit_mib
                 : server_prompt_cache_wt_permit_default();
+            prompt_cache->wt_stage_cap = 1024ull*1024ull*(size_t) std::max(0, params_base.cache_wt_stage_mib);
+            // a test sizes the cap in bytes: a MiB never bites on a test model's rows (4 KiB a window)
+            if (const char * v = std::getenv("LLAMA_SERVER_L2_WT_STAGE_BYTES")) {
+                const long long n = std::strtoll(v, nullptr, 10);
+                if (n > 0) {
+                    prompt_cache->wt_stage_cap = (size_t) n;
+                }
+            }
             // the row-group store sits beside the spill files and needs the same disk tier; a store that will
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;

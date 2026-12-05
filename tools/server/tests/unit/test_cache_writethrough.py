@@ -51,7 +51,8 @@ def spill_files(cache_dir: str) -> list[str]:
 
 
 def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
-                group_tokens: int = GROUP_OFF, cache_ram: int = RAM_MIB) -> ServerProcess:
+                group_tokens: int = GROUP_OFF, cache_ram: int = RAM_MIB,
+                n_batch: int = N_BATCH) -> ServerProcess:
     # wt_tokens=None leaves --cache-wt-tokens out of the command line entirely, so the server's own default
     # is what the test measures
     if not os.path.exists(MODEL):
@@ -67,8 +68,8 @@ def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
     sp.n_threads = 2
     sp.n_slots = 1
     sp.n_ctx = 512
-    sp.n_batch = N_BATCH
-    sp.n_ubatch = N_BATCH
+    sp.n_batch = n_batch
+    sp.n_ubatch = n_batch
     sp.temperature = 0.0
     sp.n_predict = 4
     sp.cache_ram = cache_ram
@@ -236,3 +237,67 @@ def test_permit_exhausted_skips_and_the_request_completes(tmp_path):
     assert timings["predicted_n"] > 1, f"the reply was cut short: {timings}"
     assert SKIPPED.search(text) or WROTE.search(text), \
         "neither a write-through nor a skip was recorded: the permit did not bind anything"
+
+
+STAGE_WALK = re.compile(r"write-through walks (\d+) of (\d+) window\(s\)")
+GROUPS_NEW = re.compile(r"\+\s*(\d+) of \d+ row groups new")
+
+
+def _stage_run(cache_dir: str, stage_bytes: int | None) -> str:
+    """one conversation through a grouped write-through, with the stage cap on or off; returns the log"""
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+    os.makedirs(cache_dir)
+    log = os.path.join(cache_dir, "server.log")
+
+    # n_batch covers every window of this prompt, so one pass has a backlog worth capping
+    server = make_server(cache_dir, log, group_tokens=32, n_batch=256)
+    if stage_bytes is not None:
+        server.env["LLAMA_SERVER_L2_WT_STAGE_BYTES"] = str(stage_bytes)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        wait_for_log(log, "stop processing")
+        # a second request makes the server thread touch the pool again, which is when the writer's completion
+        # lines are applied: without it the last passes of a capped run are still in flight when the reply lands
+        complete(server, "a", n_predict=1)
+        wait_for_log(log, "stop processing")
+        text = _settled_groups(log)
+    finally:
+        server.stop()
+    return text
+
+
+def _settled_groups(log: str, timeout_s: float = 20.0) -> str:
+    """the log once its row-group count has stopped moving, so a count of what landed is not a count of what has
+    been polled so far"""
+    deadline = time.time() + timeout_s
+    last, since, text = -1, time.time(), ""
+    while time.time() < deadline:
+        text = read_log(log)
+        n = sum(int(x) for x in GROUPS_NEW.findall(text))
+        if n != last:
+            last, since = n, time.time()
+        elif time.time() - since > 0.5:
+            return text
+        time.sleep(0.1)
+    return text
+
+
+def test_a_capped_pass_walks_fewer_windows_and_the_rows_still_land(tmp_path):
+    """--cache-wt-stage-mib bounds the row bytes one pass walks, so a snapshot of GBs is not one long copy on the
+    server thread: the rest of its windows become the next pass's backlog. What must not change is the store's
+    content - the same row groups reach it either way, only later."""
+    capped = _stage_run(str(tmp_path / "capped"), stage_bytes=8192)   # 2 windows of ~4 KiB
+    whole = _stage_run(str(tmp_path / "whole"), stage_bytes=None)
+
+    walks = STAGE_WALK.findall(capped)
+    assert walks, f"the cap never bit:\n" + "\n".join(log_lines(capped, "write-through", "wrote through"))
+    assert all(int(n) < int(w) for n, w in walks), f"a capped pass walked every window: {walks}"
+    assert max(int(w) for _, w in walks) >= 4, f"no backlog to cap, the run proves nothing: {walks}"
+    assert not STAGE_WALK.search(whole), "the pass was capped without --cache-wt-stage-mib"
+
+    new_capped = sum(int(n) for n in GROUPS_NEW.findall(capped))
+    new_whole = sum(int(n) for n in GROUPS_NEW.findall(whole))
+    assert new_capped == new_whole > 0, \
+        f"capping changed what reached the store: {new_capped} group(s) capped, {new_whole} whole"
