@@ -471,6 +471,16 @@ struct server_prompt_cache {
     // the cadence that pays is where a span's rows are WT_AUTO_RATIO times the record's own bytes. Groups only.
     bool wt_auto = false;
 
+    // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
+    // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown
+    // writes it at once through its own path. 0 = write as soon as the boundary is crossed, as before
+    int32_t wt_delay_ms = 0;
+
+    // [wear] the shortest prompt that is worth chunking (--cache-chunk-tokens). A chunk is rows a record names
+    // anyway, so below this size it is a second copy of a conversation that fits in one record. -1 = no
+    // threshold, 0 = never chunk, N = chunk only for a prompt of at least N tokens
+    int32_t chunk_tokens = -1;
+
     // the cadence until the first grouped snapshot prices it, and the ratio the price is set at
     static constexpr int32_t WT_AUTO_START = 4096;
     static constexpr int32_t WT_AUTO_RATIO = 2;

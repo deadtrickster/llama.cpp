@@ -2189,6 +2189,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         chunk = true;
     }
 
+    // [wear] --cache-chunk-tokens: a chunk is a second copy of rows the record that follows would name anyway, so
+    // a conversation too short to be worth two writes, or one the operator never wants chunked, is written once.
+    // Turned off here rather than at the caller so the record that replaces it still names every window
+    if (chunk && (chunk_tokens == 0 || (chunk_tokens > 0 && n_tokens < chunk_tokens))) {
+        chunk   = false;
+        n_groups = n_groups_all;
+    }
+
     // a release writes the record for the whole conversation: the rows past the last boundary are too few and too
     // specific to be a window of their own, so they ride in the record. without them the tip would have to be
     // saved as a whole state, which copies back every row the groups already hold
