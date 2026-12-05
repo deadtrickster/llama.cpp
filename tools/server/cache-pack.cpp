@@ -186,45 +186,132 @@ static bool l2_pread(int fd, uint8_t * dst, size_t n, uint64_t offset) {
 #endif
 }
 
-// one group out of one pack file, into the buffer the install reads from. Direct where the pack's own alignment
-// allows it: the bytes then travel drive -> this buffer and nowhere else, instead of drive -> page cache -> this
-// buffer with a DONTNEED per group behind them. A pack whose payload is not on the 4 KiB grid, or a filesystem
-// without O_DIRECT, gets the buffered read of exactly the payload
-static bool l2_read_group(int fd, bool direct, const std::string & path, uint64_t offset, size_t n,
-                          cache_group_bytes & dst, std::string & why) {
-    const size_t padded = (size_t) cache_pack_store::align_up(n);
+// where a group's bytes land: the memory, and how many bytes the caller made room for. A buffer of the store's is
+// reserved with room for the padded read so a direct read always fits; a caller's buffer may hold exactly the
+// payload, and then the blocks around it come in through a bounce
+struct l2_group_dst {
+    uint8_t * ptr;
+    size_t    cap;
+};
+
+// one group out of one pack file, into memory the caller owns. Direct where the pack's own alignment allows it:
+// the bytes then travel drive -> this buffer and nowhere else, instead of drive -> page cache -> this buffer with
+// a DONTNEED per group behind them. A destination that cannot take the padded direct read is filled through a
+// bounce and copied once; a filesystem without O_DIRECT gets the buffered read of exactly the payload, which
+// lands in the destination with no copy of ours
+static bool l2_read_group_into(int fd, bool direct, const std::string & path, uint64_t offset, size_t n,
+                               const l2_group_dst & dst, std::string & why) {
+    const size_t padded  = (size_t) cache_pack_store::align_up(n);
+    const bool   aligned = dst.ptr != nullptr && (uintptr_t) dst.ptr % cache_pack_store::ALIGN == 0;
 
     if (direct && offset % cache_pack_store::ALIGN == 0) {
-        if (!dst.reserve(padded)) {
-            why = "cannot allocate " + std::to_string(padded) + " bytes for a group of " + path;
+        if (aligned && dst.cap >= padded) {
+            if (l2_pread(fd, dst.ptr, padded, offset)) {
+                return true;
+            }
+        } else if (dst.ptr != nullptr && dst.cap >= n) {
+            cache_group_bytes bounce;
 
-            return false;
-        }
+            if (bounce.reserve(padded) && l2_pread(fd, bounce.data(), padded, offset)) {
+                std::memcpy(dst.ptr, bounce.data(), n);
 
-        if (l2_pread(fd, dst.data(), padded, offset)) {
-            dst.commit(n);
-
-            return true;
+                return true;
+            }
         }
     }
 
-    if (!dst.reserve(n)) {
-        why = "cannot allocate " + std::to_string(n) + " bytes for a group of " + path;
+    if (dst.ptr == nullptr || dst.cap < n) {
+        why = "no room for " + std::to_string(n) + " bytes of " + path;
 
         return false;
     }
 
-    if (!l2_pread(fd, dst.data(), n, offset)) {
+    if (!l2_pread(fd, dst.ptr, n, offset)) {
         why = "cannot read " + std::to_string(n) + " bytes at " + std::to_string(offset) + " of " + path;
 
         return false;
     }
 
-    dst.commit(n);
-
     // a buffered read is the one that leaves the pack's pages behind, and every layer above works from the copy:
     // leaving them costs the model's pages on every device at the same time
     l2_drop_page_cache_fd(fd, offset, n);
+
+    return true;
+}
+
+int cache_open_read(const std::string & path, bool & direct) {
+    return l2_open_pack(path, direct);
+}
+
+void cache_close_read(int fd) {
+    l2_close_pack(fd);
+}
+
+bool cache_read_direct(int fd, uint8_t * bounce, size_t bounce_n, uint8_t * dst,
+                       uint64_t off, size_t n, uint64_t file_size, std::string & err) {
+    if (n == 0) {
+        return true;
+    }
+
+    if (off + n > file_size) {
+        err = "reading " + std::to_string(n) + " bytes at " + std::to_string(off) + " runs past the file's "
+            + std::to_string(file_size);
+
+        return false;
+    }
+
+    const uint64_t block = cache_pack_store::ALIGN;
+    const uint64_t chunk = bounce_n & ~(block - 1);
+
+    if (bounce == nullptr || chunk < block) {
+        err = "a direct read needs a bounce buffer of at least one block";
+
+        return false;
+    }
+
+    // a file that does not end on a block boundary ends in a partial block, and O_DIRECT cannot read one: the
+    // caller reads that tail - at most a block, at the end of the file - off a buffered stream instead
+    if (off + n > (file_size & ~(block - 1))) {
+        err = "the range ends in the file's partial last block, which a direct read cannot return";
+
+        return false;
+    }
+
+    const uint64_t first = off & ~(block - 1);      // the block the payload starts inside
+    const uint64_t total = (off + n) - first;       // the span that has to be read to cover it
+
+    for (uint64_t p = 0; p < total; p += chunk) {
+        const uint64_t at  = first + p;
+              uint64_t len = std::min<uint64_t>(chunk, total - p);
+
+        len = cache_pack_store::align_up(len);      // a direct read is whole blocks
+
+        if (at + len > file_size) {
+            // the padding of the last block runs past a file that does not end on one: read what is there
+            len = (file_size - at) & ~(block - 1);
+
+            if (len == 0) {
+                err = "no whole block left to read at " + std::to_string(at);
+
+                return false;
+            }
+        }
+
+        if (!l2_pread(fd, bounce, len, at)) {
+            err = "cannot read " + std::to_string(len) + " bytes at " + std::to_string(at) + " directly";
+
+            return false;
+        }
+
+        // the part of this block that belongs to [off, off+n): the first block begins before the payload and the
+        // last ends after it, and the ones in between are all payload
+        const uint64_t c0 = std::max<uint64_t>(at, off);
+        const uint64_t c1 = std::min<uint64_t>(at + len, off + n);
+
+        if (c1 > c0) {
+            std::memcpy(dst + (c0 - off), bounce + (c0 - at), c1 - c0);
+        }
+    }
 
     return true;
 }
@@ -1224,6 +1311,24 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
     out.clear();
     out.resize(ids.size());
 
+    return read_many_impl(ids, &out, nullptr, err);
+}
+
+size_t cache_pack_store::read_many_into(const std::vector<cache_group_id> & ids, std::vector<cache_group_dst> & dsts,
+                                        std::string & err) {
+    if (dsts.size() != ids.size()) {
+        err = "a destination was given for " + std::to_string(dsts.size()) + " of " + std::to_string(ids.size())
+            + " groups";
+
+        return 0;
+    }
+
+    return read_many_impl(ids, nullptr, &dsts, err);
+}
+
+size_t cache_pack_store::read_many_impl(const std::vector<cache_group_id> & ids,
+                                        std::vector<cache_group_bytes> * owned, std::vector<cache_group_dst> * ext,
+                                        std::string & err) {
     // where each group lives, resolved under the lock and read without it: the index does not move during a
     // restore, and the writer only appends to the pack being written
     struct located {
@@ -1242,6 +1347,10 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
         std::lock_guard<std::mutex> lock(mtx_);
 
         for (size_t i = 0; i < ids.size(); ++i) {
+            if (ext != nullptr && (*ext)[i].ptr == nullptr) {
+                continue; // the caller has nowhere for these bytes and does not want them read
+            }
+
             const cache_group_id key = own(ids[i]);
 
             if (key.hash_hi == 0 && key.hash_lo == 0) {
@@ -1257,6 +1366,14 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
 
             if (it->second.pack < 0 || (size_t) it->second.pack >= packs_.size()) {
                 err = "group points at a pack that is not open";
+                return 0;
+            }
+
+            if (ext != nullptr && (it->second.size != (*ext)[i].n || it->second.size > (*ext)[i].cap)) {
+                // the caller took the length off the record's header, so a group that does not match it is not the
+                // state the record means - and writing one over a buffer sized for something else is worse
+                err = "the group " + key.key.to_string() + " holds " + std::to_string(it->second.size)
+                    + " bytes and the destination was sized for " + std::to_string((*ext)[i].n);
                 return 0;
             }
 
@@ -1328,22 +1445,52 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
                 for (size_t k = t; k < jb.at.size(); k += per_job) {
                     const located & l = want[jb.at[k]];
 
+                    // a buffer of the store's is reserved for the padded read; a caller's destination is used as
+                    // it was given, and takes the bounce if it cannot hold the padding
+                    l2_group_dst d;
+
+                    if (owned != nullptr) {
+                        if (!(*owned)[l.i].reserve((size_t) cache_pack_store::align_up(l.size))) {
+                            errs[slot] = "cannot allocate " + std::to_string(cache_pack_store::align_up(l.size))
+                                       + " bytes for a group of " + l.path;
+                            break;
+                        }
+
+                        d.ptr = (*owned)[l.i].data();
+                        d.cap = (*owned)[l.i].capacity();
+                    } else {
+                        d.ptr = (*ext)[l.i].ptr;
+                        d.cap = (*ext)[l.i].cap;
+                    }
+
                     std::string why;
 
-                    if (!l2_read_group(fd, direct, l.path, l.offset, (size_t) l.size, out[l.i], why)) {
+                    if (!l2_read_group_into(fd, direct, l.path, l.offset, (size_t) l.size, d, why)) {
+                        if (owned != nullptr) {
+                            (*owned)[l.i].release();
+                        }
+
                         errs[slot] = why;
                         break;
+                    }
+
+                    if (owned != nullptr) {
+                        (*owned)[l.i].commit((size_t) l.size);
                     }
 
                     uint64_t hi = 0;
                     uint64_t lo = 0;
 
-                    hash128(out[l.i].data(), out[l.i].size(), hi, lo);
+                    hash128(d.ptr, l.size, hi, lo);
 
                     if (hi != l.id.hash_hi || lo != l.id.hash_lo) {
                         errs[slot] = "group " + l.id.key.to_string()
                                 + " does not hash to what the journal says - it is not this conversation's rows";
-                        out[l.i].release();
+
+                        if (owned != nullptr) {
+                            (*owned)[l.i].release();
+                        }
+
                         break;
                     }
                 }
@@ -1361,8 +1508,10 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
         if (!e.empty()) {
             err = e;
 
-            for (auto & b : out) {
-                b.release();
+            if (owned != nullptr) {
+                for (auto & b : *owned) {
+                    b.release();
+                }
             }
 
             return 0;

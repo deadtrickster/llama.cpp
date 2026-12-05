@@ -15,6 +15,9 @@
 
 #include <unistd.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+
 static int n_failed = 0;
 static int n_checks = 0;
 
@@ -719,6 +722,386 @@ static void test_read_many(const std::string & dir_a, const std::string & dir_b)
     printf("\n");
 }
 
+//
+// the same batch read into memory the caller owns, which is how a restore's checkpoint states land in the buffers
+// the resume reads from instead of in a copy in front of them. Three shapes of destination matter: one with room
+// for the padding a direct read asks the drive for, one aligned but sized exactly to the payload, and one not on
+// the grid at all - the last two come through a bounce and must still be byte for byte the group
+//
+static void test_read_many_into(const std::string & dir_a, const std::string & dir_b) {
+    SECTION("a batch read into the caller's memory");
+
+    std::error_code ec;
+
+    std::filesystem::create_directories(dir_b, ec);
+
+    cache_pack_store store({ dir_a, dir_b }, MODEL, WINDOW);
+
+    std::string err;
+
+    if (!store.open(err)) {
+        CHECK(false, "open: %s", err.c_str());
+        return;
+    }
+
+    const std::vector<size_t> sizes = { 4096, 5120, 100, 8192 };
+
+    std::vector<cache_group_id>       ids;
+    std::vector<std::vector<uint8_t>> expect;
+
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto payload = make_payload((llama_pos) i * WINDOW, 3, sizes[i]);
+
+        cache_group_append res;
+
+        if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+            CHECK(false, "append %zu: %s", i, err.c_str());
+            return;
+        }
+
+        ids.push_back(res.id);
+        expect.push_back(payload);
+    }
+
+    std::vector<cache_group_bytes> roomy(ids.size());
+    std::vector<uint8_t *>         tight(ids.size(), nullptr);
+    std::vector<std::vector<uint8_t>> plain(ids.size());
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (!roomy[i].reserve((size_t) cache_pack_store::align_up(expect[i].size()))) {
+            CHECK(false, "no room for group %zu", i);
+        }
+
+        void * p = nullptr;
+
+        if (::posix_memalign(&p, cache_pack_store::ALIGN, expect[i].size()) != 0) {
+            CHECK(false, "no aligned room for group %zu", i);
+            p = nullptr;
+        }
+
+        tight[i] = (uint8_t *) p;
+        plain[i].resize(expect[i].size());
+    }
+
+    const auto verify = [&](const char * what, const std::vector<cache_group_dst> & dsts) {
+        for (size_t i = 0; i < dsts.size(); ++i) {
+            CHECK(dsts[i].ptr != nullptr && memcmp(dsts[i].ptr, expect[i].data(), expect[i].size()) == 0,
+                  "%s: group %zu did not land intact", what, i);
+        }
+    };
+
+    std::vector<cache_group_dst> dsts(ids.size());
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        dsts[i] = cache_group_dst{ roomy[i].data(), expect[i].size(), roomy[i].capacity() };
+    }
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, dsts, err) > 0, "the read into aligned destinations read nothing: %s",
+          err.c_str());
+    CHECK(err.empty(), "the read into aligned destinations failed: %s", err.c_str());
+
+    verify("aligned", dsts);
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        dsts[i] = cache_group_dst{ tight[i], expect[i].size(), expect[i].size() };
+    }
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, dsts, err) > 0, "the read into exact-size destinations read nothing: %s",
+          err.c_str());
+
+    verify("exact size", dsts);
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        dsts[i] = cache_group_dst{ plain[i].data(), expect[i].size(), plain[i].size() };
+    }
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, dsts, err) > 0, "the read into a caller's vectors read nothing: %s", err.c_str());
+
+    verify("unaligned", dsts);
+
+    // a group the caller does not want: it is not read, and the rest of the batch still is
+    const size_t skip = 1;
+
+    std::fill(plain[skip].begin(), plain[skip].end(), 0xA5);
+
+    dsts[skip] = cache_group_dst{ nullptr, 0, 0 };
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, dsts, err) > 0, "a batch with one destination skipped read nothing: %s",
+          err.c_str());
+    CHECK(err.empty(), "a batch with one destination skipped failed: %s", err.c_str());
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i == skip) {
+            CHECK(plain[i][0] == 0xA5, "the skipped group was written anyway");
+            continue;
+        }
+
+        CHECK(memcmp(plain[i].data(), expect[i].data(), expect[i].size()) == 0,
+              "the batch that skipped a group did not read group %zu intact", i);
+    }
+
+    // a destination that does not match the group is refused: the caller took the length off the record's header,
+    // and a group of a different size behind that id is not the state the record means
+    std::vector<cache_group_dst> wrong = dsts;
+
+    wrong[0].ptr = plain[0].data();
+    wrong[0].n   = expect[0].size() + 1;
+    wrong[0].cap = plain[0].size();
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, wrong, err) == 0, "a destination sized for something else was accepted");
+    CHECK(!err.empty(), "a refused destination said nothing about why");
+
+    std::vector<cache_group_dst> short_room = dsts;
+
+    short_room[0].ptr = plain[0].data();
+    short_room[0].n   = expect[0].size();
+    short_room[0].cap = plain[0].size() - 1;
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, short_room, err) == 0, "a destination with no room for the group was accepted");
+
+    std::vector<cache_group_dst> no_dsts;
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, no_dsts, err) == 0,
+          "a destination list of another length was accepted");
+
+    // a byte changed under the first group: the batch is refused as a whole, and the caller's way back is to ask
+    // for the states one by one and keep the ones that answer - which is what a restore does with them
+    patch_byte(current_pack_path(store), 0);
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        dsts[i] = cache_group_dst{ plain[i].data(), expect[i].size(), plain[i].size() };
+    }
+
+    err.clear();
+
+    CHECK(store.read_many_into(ids, dsts, err) == 0, "a group with a byte changed under it still read");
+    CHECK(!err.empty(), "a batch that was refused said nothing about why");
+
+    size_t survived = 0;
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+        std::vector<cache_group_id>   one_id  { ids[i] };
+        std::vector<cache_group_dst>  one_dst { dsts[i] };
+        std::string                   one_err;
+
+        if (store.read_many_into(one_id, one_dst, one_err) == 0 && !one_err.empty()) {
+            continue;
+        }
+
+        CHECK(memcmp(plain[i].data(), expect[i].data(), expect[i].size()) == 0,
+              "group %zu came back from a read of one, changed", i);
+        survived++;
+    }
+
+    CHECK(survived > 0 && survived < ids.size(), "asking one by one kept %zu of %zu groups",
+          survived, ids.size());
+
+    for (auto * p : tight) {
+        free(p);
+    }
+
+    printf("\n");
+}
+
+//
+// a record's payload is not on the block grid, so a direct read of it lands the aligned blocks around it in a
+// bounce and copies the part inside out of them. The bytes have to be exactly the range asked for, a range that
+// ends where a file that does not end on a block ends still has to read, a range past the end is refused - and the
+// pages a buffered read would have left behind are not there
+//
+static void test_read_direct_range() {
+    SECTION("a direct read of an unaligned range");
+
+    test_dir d("direct");
+
+    const size_t      n_bytes = 4u << 20;
+    const std::string path    = (d.path / "record.bin").string();
+
+    std::vector<uint8_t> want(n_bytes);
+
+    for (size_t i = 0; i < n_bytes; ++i) {
+        want[i] = (uint8_t) (i * 31 + (i >> 12));
+    }
+
+    {
+        std::ofstream f(path, std::ios::binary);
+
+        f.write(reinterpret_cast<const char *>(want.data()), (std::streamsize) n_bytes);
+    }
+
+    bool      direct = false;
+    const int fd     = cache_open_read(path, direct);
+
+    if (fd < 0) {
+        CHECK(false, "cannot open %s", path.c_str());
+        return;
+    }
+
+    cache_group_bytes bounce;
+
+    if (!bounce.reserve(256u << 10)) {
+        CHECK(false, "no bounce buffer");
+        cache_close_read(fd);
+        return;
+    }
+
+    std::error_code ec;
+    const uint64_t  size = std::filesystem::file_size(path, ec);
+
+    struct span {
+        uint64_t off;
+        size_t   n;
+    };
+
+    const std::vector<span> spans = {
+        { 0, n_bytes }, { 3, 1000 }, { 4096, 8192 }, { n_bytes - 7, 7 }, { n_bytes - 100000, 100000 },
+    };
+
+    for (const auto & s : spans) {
+        std::vector<uint8_t> got(s.n, 0);
+        std::string          why;
+
+        const bool ok = cache_read_direct(fd, bounce.data(), bounce.capacity(), got.data(), s.off, s.n, size, why);
+
+        CHECK(ok, "reading %llu+%zu directly failed: %s", (unsigned long long) s.off, s.n, why.c_str());
+        CHECK(ok && memcmp(got.data(), want.data() + s.off, s.n) == 0,
+              "the direct read of %llu+%zu is not the bytes that are there", (unsigned long long) s.off, s.n);
+    }
+
+    {
+        std::vector<uint8_t> got(4096, 0);
+        std::string          why;
+
+        CHECK(!cache_read_direct(fd, bounce.data(), bounce.capacity(), got.data(), size - 10, 4096, size, why),
+              "a range that runs past the end of the file was accepted");
+        CHECK(!why.empty(), "a range past the end said nothing about it");
+    }
+
+    cache_close_read(fd);
+
+    // a file that does not end on a block boundary: O_DIRECT cannot return its last partial block, so a range that
+    // ends there is refused and the caller reads that tail off the buffered stream. The two together have to give
+    // the file's own bytes - a section ending inside the final block came back with its tail missing once
+    {
+        const size_t      odd_size = (4u << 20) + 1234;
+        const std::string odd_path = (d.path / "odd.bin").string();
+
+        std::vector<uint8_t> odd_want(odd_size);
+
+        for (size_t i = 0; i < odd_size; ++i) {
+            odd_want[i] = (uint8_t) (i * 7 + 3);
+        }
+
+        {
+            std::ofstream f(odd_path, std::ios::binary);
+
+            f.write(reinterpret_cast<const char *>(odd_want.data()), (std::streamsize) odd_size);
+        }
+
+        bool      odd_direct = false;
+        const int odd_fd     = cache_open_read(odd_path, odd_direct);
+
+        CHECK(odd_fd >= 0, "cannot open %s", odd_path.c_str());
+
+        std::vector<uint8_t> got(odd_size, 0);
+        std::string          why;
+
+        CHECK(!cache_read_direct(odd_fd, bounce.data(), bounce.capacity(), got.data(), 0, odd_size, odd_size, why),
+              "a direct read of a file's partial last block was accepted");
+
+        const uint64_t whole = odd_size & ~(uint64_t) (cache_pack_store::ALIGN - 1);
+
+        why.clear();
+
+        CHECK(cache_read_direct(odd_fd, bounce.data(), bounce.capacity(), got.data(), 0, (size_t) whole, odd_size, why),
+              "the direct part of the file failed: %s", why.c_str());
+
+        {
+            std::ifstream f(odd_path, std::ios::binary);
+
+            f.seekg((std::streamoff) whole);
+            f.read(reinterpret_cast<char *>(got.data()) + whole, (std::streamsize) (odd_size - whole));
+        }
+
+        CHECK(memcmp(got.data(), odd_want.data(), odd_size) == 0,
+              "the direct part and the buffered tail do not add up to the file");
+
+        cache_close_read(odd_fd);
+    }
+
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (!direct) {
+        printf("  (this filesystem will not give O_DIRECT: the page cache is not asked about)\n");
+        return;
+    }
+
+    // the write left the file in the page cache; the read is direct, so it must not have put it back
+    {
+        const int w = ::open(path.c_str(), O_RDWR);
+
+        if (w >= 0) {
+            ::posix_fadvise(w, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(w);
+        }
+
+        bool        again = false;
+        const int   r     = cache_open_read(path, again);
+        std::string why;
+        std::vector<uint8_t> got(1u << 20, 0);
+
+        CHECK(r >= 0 && again && cache_read_direct(r, bounce.data(), bounce.capacity(), got.data(), 1u << 20,
+                1u << 20, size, why), "the second direct read failed: %s", why.c_str());
+
+        cache_close_read(r);
+
+        const int  m    = ::open(path.c_str(), O_RDONLY);
+        const long page = sysconf(_SC_PAGESIZE);
+
+        if (m >= 0 && page > 0) {
+            void * map = mmap(nullptr, n_bytes, PROT_READ, MAP_SHARED, m, 0);
+
+            if (map != MAP_FAILED) {
+                std::vector<unsigned char> vec(n_bytes / (size_t) page);
+
+                const int  rc       = mincore(map, n_bytes, vec.data());
+                size_t     resident = 0;
+
+                if (rc == 0) {
+                    for (const auto b : vec) {
+                        resident += b & 1u;
+                    }
+                }
+
+                CHECK(rc == 0 && resident * 4 < vec.size(),
+                      "the direct read left %zu of %zu pages in the page cache", resident, vec.size());
+
+                munmap(map, n_bytes);
+            }
+        }
+
+        if (m >= 0) {
+            ::close(m);
+        }
+    }
+#endif
+
+    printf("\n");
+}
+
 int main(void) {
     printf("cache-pack: the row-group store\n");
 
@@ -730,6 +1113,8 @@ int main(void) {
     { test_dir d("tail");    test_dead_tail(d.str()); }
     { test_dir d("window");  test_window_is_part_of_the_key(d.str()); }
     { test_dir d("many");    test_dir e("many-b"); test_read_many(d.str(), e.str()); }
+    { test_dir d("into");    test_dir e("into-b"); test_read_many_into(d.str(), e.str()); }
+    { test_read_direct_range(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
 

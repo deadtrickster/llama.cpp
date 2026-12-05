@@ -140,6 +140,16 @@ private:
     size_t    cap_ = 0;
 };
 
+// where a group's bytes go when the caller owns the memory: a checkpoint state's buffer, which the resume reads
+// from directly, so copying the read into it afterwards is a second trip over the same bytes. `n` is the length
+// the caller expects, `cap` how many bytes it made room for - a direct read rounds the payload up to ALIGN and
+// needs the room, and a destination without it comes in through a bounce
+struct cache_group_dst {
+    uint8_t * ptr = nullptr; // null: this id's bytes are not wanted, and the store does not read them
+    size_t    n   = 0;
+    size_t    cap = 0;
+};
+
 class cache_pack_store {
 public:
     // `dir` is the cache directory - the same one the spill files live in, the file prefixes differ.
@@ -208,6 +218,15 @@ public:
     // directories the read spanned. It is 0 when there was nothing to read; a failure is in `err`, and no buffer is
     // left half-filled
     size_t read_many(const std::vector<cache_group_id> & ids, std::vector<cache_group_bytes> & out, std::string & err);
+
+    // the same parallel direct read, into memory the caller owns: nothing is allocated here, and nothing is
+    // copied out of an allocation afterwards. `dsts` is one entry per id - a null `ptr` says the caller does not
+    // want that id's bytes, and an id whose hash is zero names nothing and is skipped either way. A destination
+    // that cannot hold the group it was given is an error, and so is a group that cannot be read: the destinations
+    // then hold bytes that are not the record's, and the caller throws them away. The return is the number of
+    // directories the read spanned, as in read_many()
+    size_t read_many_into(const std::vector<cache_group_id> & ids, std::vector<cache_group_dst> & dsts,
+                          std::string & err);
 
     // a record took / dropped this group. nothing is reclaimable while a record holds it; the store never refs
     // or unrefs anything on its own
@@ -402,6 +421,12 @@ private:
     // the next sequence number unused in a directory
     uint64_t next_seq_in(size_t d) const;
 
+    // the body read_many() and read_many_into() share: locate every wanted group under the lock, then read each
+    // pack file with several threads and verify each group against the hash its journal record gave. Exactly one
+    // of `owned` / `ext` is set: buffers of the store's, or destinations of the caller's
+    size_t read_many_impl(const std::vector<cache_group_id> & ids, std::vector<cache_group_bytes> * owned,
+                          std::vector<cache_group_dst> * ext, std::string & err);
+
     bool   seeded_ = false;
     size_t n_torn_records_ = 0;
     bool   deferred_ = false; // the last reclaim() found a batch in flight and left the punch for the next pass
@@ -414,3 +439,21 @@ private:
     // taken after mtx_, never before it
     mutable std::mutex io_mtx_;
 };
+
+//
+// the same direct read, for a file that is not a pack: a cache record's payload sections. The rule is the pack's
+// rule - those bytes belong to the disk and not to the page cache - and so is the fallback: a filesystem that
+// will not give O_DIRECT gets a buffered descriptor, and a caller that has one reads the way it always did.
+//
+
+// a descriptor for reading, and whether the filesystem gave a direct one
+int cache_open_read(const std::string & path, bool & direct);
+void cache_close_read(int fd);
+
+// read [off, off+n) of a direct descriptor into `dst`. The payload is not on the block grid, so the aligned blocks
+// that cover it are read into `bounce` (bounce_n bytes, ALIGN aligned) and the part inside is copied: one copy,
+// and none of the pages a buffered read leaves behind it. The range has to end at or before the file's last whole
+// block - a file that does not end on a block boundary ends in a partial block, and O_DIRECT cannot read one - so
+// the caller reads that tail off a buffered stream
+bool cache_read_direct(int fd, uint8_t * bounce, size_t bounce_n, uint8_t * dst,
+                       uint64_t off, size_t n, uint64_t file_size, std::string & err);

@@ -1136,13 +1136,43 @@ static bool l2_salvage_grouped(const std::string & path, l2_spill_index_entry & 
     return true;
 }
 
+// the aligned scratch a direct read of a record's payload comes through: a section is then a handful of reads, and
+// the bounce is not a second copy of the conversation
+static const size_t L2_SPILL_BOUNCE_BYTES = 8ull << 20;
+
+// a record read with a direct descriptor alongside the buffered stream: the framing - the length prefixes, the
+// checksums, the manifest - is a few hundred bytes and stays on the stream, while the payload blocks, which are
+// the whole cost, come in direct and never enter the page cache. `fd < 0` says the filesystem would not give a
+// direct one, and the caller reads the stream the way it always did
+struct l2_direct_read {
+    int               fd       = -1;
+    uint8_t *         bounce   = nullptr;
+    size_t            bounce_n = 0;
+    uint64_t          size     = 0;
+    cache_group_bytes buf; // the aligned scratch the blocks land in, for a payload that is not on the block grid
+
+    l2_direct_read() = default;
+
+    ~l2_direct_read() {
+        if (fd >= 0) {
+            cache_close_read(fd);
+        }
+    }
+
+    l2_direct_read(const l2_direct_read &) = delete;
+    l2_direct_read & operator=(const l2_direct_read &) = delete;
+
+    bool active() const { return fd >= 0 && bounce != nullptr; }
+};
+
 // one section at the current position, read in units so that a section of several GiB yields to the task queue the
 // way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may be
 // null, in which case the file's own length/checksum pair is all there is to go on
 template <typename V>
 static bool l2_read_section_units(std::ifstream & f, const std::string & path, const char * name,
         const l2_section_ref * sec, V & v, size_t unit_bytes,
-        const std::function<void(const std::function<void()> &)> & run, bool with_crc) {
+        const std::function<void(const std::function<void()> &)> & run, bool with_crc,
+        const l2_direct_read * direct = nullptr) {
     uint64_t n = 0;
     if (!f.read(reinterpret_cast<char *>(&n), sizeof(n))) {
         SRV_WRN(" - L2: truncated %s section in %s\n", name, path.c_str());
@@ -1162,20 +1192,69 @@ static bool l2_read_section_units(std::ifstream & f, const std::string & path, c
 
     v.resize(n);
 
+    // where the payload itself starts: the length prefix has just come off the stream, in both the manifest case
+    // (which seeked to the section) and the walked one
+    const uint64_t payload_off = (uint64_t) f.tellg();
+
+    // the bytes of the file that a direct read can return: a file that does not end on a block boundary ends in a
+    // partial block, and O_DIRECT cannot read one. What lies there - at most one block, at the end of the record -
+    // comes off the buffered stream instead
+    const uint64_t direct_max = direct != nullptr
+        ? (direct->size & ~(uint64_t) (cache_pack_store::ALIGN - 1))
+        : 0;
+
     for (size_t off = 0; off < n;) {
         const size_t len = unit_bytes > 0 ? std::min<size_t>(unit_bytes, n - off) : (size_t) (n - off);
         char *       dst = reinterpret_cast<char *>(v.data()) + off;
 
-        bool ok = false;
-        run([&] { ok = (bool) f.read(dst, (std::streamsize) len); });
+        bool        ok = false;
+        std::string why;
 
-        if (!ok) {
-            SRV_WRN(" - L2: truncated %s section in %s (%zu of %llu bytes)\n", name, path.c_str(), off,
-                    (unsigned long long) n);
-            return false;
+        if (direct != nullptr) {
+            const uint64_t from       = payload_off + off;
+            const size_t   direct_len = from >= direct_max ? 0
+                : (size_t) std::min<uint64_t>(len, direct_max - from);
+
+            if (direct_len > 0) {
+                run([&] {
+                    ok = cache_read_direct(direct->fd, direct->bounce, direct->bounce_n,
+                            reinterpret_cast<uint8_t *>(v.data()) + off, from, direct_len, direct->size, why);
+                });
+
+                if (!ok) {
+                    SRV_WRN(" - L2: cannot read the %s section of %s (%zu of %llu bytes): %s\n", name, path.c_str(),
+                            off, (unsigned long long) n, why.c_str());
+                    return false;
+                }
+            }
+
+            if (direct_len < len) {
+                f.seekg((std::streamoff) (from + direct_len));
+
+                run([&] { ok = (bool) f.read(dst + direct_len, (std::streamsize) (len - direct_len)); });
+
+                if (!ok) {
+                    SRV_WRN(" - L2: truncated %s section in %s (%zu of %llu bytes)\n", name, path.c_str(),
+                            off + direct_len, (unsigned long long) n);
+                    return false;
+                }
+            }
+        } else {
+            run([&] { ok = (bool) f.read(dst, (std::streamsize) len); });
+
+            if (!ok) {
+                SRV_WRN(" - L2: truncated %s section in %s (%zu of %llu bytes)\n", name, path.c_str(), off,
+                        (unsigned long long) n);
+                return false;
+            }
         }
 
         off += len;
+    }
+
+    if (direct != nullptr) {
+        // the checksum that follows the payload is read off the stream, so the stream comes back into step
+        f.seekg((std::streamoff) (payload_off + n));
     }
 
     uint64_t crc = 0;
@@ -3724,6 +3803,31 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         return false;
     }
 
+    // the payload blocks come in direct where the filesystem gives it. Buffered, this read pays for the pages it
+    // leaves in the cache as well as for the copy, and it measured ~1 GB/s against ~7 for one direct stream on the
+    // same drive. The framing stays on the stream: it is a few hundred bytes and a block of its own
+    l2_direct_read direct;
+    {
+        bool             gave_direct = false;
+        const int        fd          = cache_open_read(meta.spill_path, gave_direct);
+        std::error_code  ec;
+        const uint64_t   size        = std::filesystem::file_size(meta.spill_path, ec);
+
+        if (fd >= 0 && gave_direct && !ec && direct.buf.reserve(L2_SPILL_BOUNCE_BYTES)) {
+            direct.fd       = fd;
+            direct.bounce   = direct.buf.data();
+            direct.bounce_n = direct.buf.capacity();
+            direct.size     = size;
+        } else if (fd >= 0) {
+            cache_close_read(fd);
+        }
+    }
+
+    // what the read actually pulled off the disk, which is not what the record's own size says: a record that
+    // names its checkpoint states reads them from the checkpoint store as well
+    size_t bytes_read       = 0;
+    size_t bytes_ckpt_store = 0;
+
     // the identifying header is already in RAM - skip straight to the bulk, except for a grouped entry, which
     // re-reads it: the file is named by its tokens, so a record of the same prompt written another way lands on the
     // same path, and installing groups behind a payload that was a whole state would put two cells at every position
@@ -3825,7 +3929,14 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
             f.seekg((std::streamoff) sec->offset);
         }
 
-        return l2_read_section_units(f, meta.spill_path, name, sec, v, unit_bytes, run, sectioned);
+        if (!l2_read_section_units(f, meta.spill_path, name, sec, v, unit_bytes, run, sectioned,
+                                   direct.active() ? &direct : nullptr)) {
+            return false;
+        }
+
+        bytes_read += v.size();
+
+        return true;
     };
 
     if (!block(L2_SECTION_MAIN, "main", *sink.main) ||
@@ -3855,6 +3966,36 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
 
         size_t off = 0;
 
+        // a checkpoint the record's header names, with room for the state it says is coming
+        const auto new_ckpt = [](const auto & m, uint64_t n) {
+            auto ckpt      = std::make_shared<common_prompt_checkpoint>();
+            ckpt->n_tokens = m.n_tokens;
+            ckpt->pos_min  = m.pos_min;
+            ckpt->pos_max  = m.pos_max;
+            // not a task's checkpoint: the reuse loop aborts the server when a checkpoint belonging to a task
+            // fails to restore, and state read from a file the previous process wrote can legitimately fail
+            ckpt->id_task  = -1;
+            ckpt->data_tgt.resize(n);
+            return ckpt;
+        };
+
+        // ascending by depth: the reuse loop walks this list backwards from the newest
+        const auto insert_ckpt = [&](std::shared_ptr<common_prompt_checkpoint> ckpt) {
+            auto & ckpts = *sink.ckpts;
+            auto   at    = ckpts.begin();
+            while (at != ckpts.end() && (*at)->n_tokens < ckpt->n_tokens) {
+                ++at;
+            }
+            ckpts.insert(at, std::shared_ptr<const common_prompt_checkpoint>(std::move(ckpt)));
+        };
+
+        // the states the record names in the checkpoint store: read in one call, landing in the buffers the resume
+        // reads from. Per state this was a serial buffered read into a buffer of the store's and then a copy - at
+        // production size those named states are most of what a restore pulls, and they came in at ~1 GB/s
+        std::vector<cache_group_id>  want;
+        std::vector<cache_group_dst> dsts;
+        std::vector<std::shared_ptr<common_prompt_checkpoint>> got;
+
         for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
             const uint64_t n = meta.spilled_ckpt_bytes[i];
             if (n == 0) {
@@ -3863,60 +4004,84 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
 
             const auto & m = meta.spilled_checkpoints[i];
 
-            // where the bytes are: a v8 record names the store entry and the inline blob holds only the states
-            // it does not name. A named state the store cannot produce is a resume point lost, not a conversation
-            // lost: the entry restores from its tip and says so
-            const bool    named = i < meta.spilled_ckpt_named.size()
+            // where the bytes are: a v8 record names the store entry and the inline blob holds only the states it
+            // does not name
+            const bool named = i < meta.spilled_ckpt_named.size()
                 && (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0);
-            const char *  src   = nullptr;
-            std::vector<uint8_t> fetched;
 
-            if (named) {
-                std::string err;
-                if (ckpt == nullptr || !ckpt->read(meta.spilled_ckpt_named[i], fetched, /*verify*/ true, err) ||
-                    fetched.size() != n) {
-                    SRV_WRN(" - L2: the checkpoint state at %d tokens of %s is not in the checkpoint store (%s): "
-                            "no resume point there\n", (int) m.n_tokens, meta.spill_path.c_str(),
-                            ckpt != nullptr ? err.c_str() : "no store");
-                    continue;
+            // the depth before the bytes: a state at a depth the entry already holds is read for nothing, and at
+            // these sizes nothing is most of the read. A staged read has no entry prompt to consult -
+            // install_groups() merges its list and skips the same depths there
+            const bool have = sink.entry_prompt && std::any_of(sink.ckpts->begin(), sink.ckpts->end(),
+                    [&](const auto & c) { return c->n_tokens == m.n_tokens; });
+            if (have) {
+                if (!named) {
+                    off += n; // the inline blob is walked by offset, so skipping a state still moves past it
                 }
-                src = reinterpret_cast<const char *>(fetched.data());
-            } else {
+                continue;
+            }
+
+            if (!named) {
                 if (off + n > blob.size()) {
                     SRV_WRN(" - L2: truncated checkpoint state %zu of %s\n", i, meta.spill_path.c_str());
                     return false;
                 }
-                src = blob.data() + off;
-                off += n;
-            }
 
-            // a depth the entry already holds a checkpoint at keeps the one it has. A staged read has no
-            // entry prompt to consult - install_groups() merges its list and skips the same depths there
-            const bool have = sink.entry_prompt && std::any_of(sink.ckpts->begin(), sink.ckpts->end(),
-                    [&](const auto & c) { return c->n_tokens == m.n_tokens; });
-            if (have) {
+                auto ck = new_ckpt(m, n);
+                std::memcpy(ck->data_tgt.data(), blob.data() + off, n);
+                off += n;
+
+                insert_ckpt(std::move(ck));
+                ckpt_restored++;
                 continue;
             }
 
-            auto ckpt           = std::make_shared<common_prompt_checkpoint>();
-            ckpt->n_tokens      = m.n_tokens;
-            ckpt->pos_min       = m.pos_min;
-            ckpt->pos_max       = m.pos_max;
-            // not a task's checkpoint: the reuse loop aborts the server when a checkpoint belonging to a task
-            // fails to restore, and state read from a file the previous process wrote can legitimately fail
-            ckpt->id_task       = -1;
-            ckpt->data_tgt.resize(n);
-            std::memcpy(ckpt->data_tgt.data(), src, n);
+            auto ck = new_ckpt(m, n);
 
-            // ascending by depth: the reuse loop walks this list backwards from the newest
-            auto & ckpts = *sink.ckpts;
-            auto   at    = ckpts.begin();
-            while (at != ckpts.end() && (*at)->n_tokens < ckpt->n_tokens) {
-                ++at;
+            want.push_back(meta.spilled_ckpt_named[i]);
+            dsts.push_back(cache_group_dst{ ck->data_tgt.data(), (size_t) n, ck->data_tgt.capacity() });
+            got.push_back(std::move(ck));
+        }
+
+        if (!want.empty()) {
+            std::string err;
+
+            if (ckpt != nullptr) {
+                ckpt->read_many_into(want, dsts, err);
+            } else {
+                err = "no checkpoint store is open";
             }
-            ckpts.insert(at, std::shared_ptr<const common_prompt_checkpoint>(std::move(ckpt)));
 
-            ckpt_restored++;
+            for (size_t k = 0; k < want.size(); ++k) {
+                std::string one_err;
+
+                if (!err.empty()) {
+                    // one state the store cannot produce fails the whole batch, and a resume point lost is not a
+                    // conversation lost: ask for them one by one and keep the ones that answer
+                    std::vector<cache_group_id>  one_id  { want[k] };
+                    std::vector<cache_group_dst> one_dst { dsts[k] };
+
+                    bool one_ok = false;
+
+                    if (ckpt != nullptr) {
+                        ckpt->read_many_into(one_id, one_dst, one_err);
+                        one_ok = one_err.empty();
+                    }
+
+                    if (!one_ok) {
+                        SRV_WRN(" - L2: the checkpoint state at %d tokens of %s is not in the checkpoint store "
+                                "(%s): no resume point there\n", (int) got[k]->n_tokens, meta.spill_path.c_str(),
+                                ckpt != nullptr ? one_err.c_str() : "no store");
+                        continue;
+                    }
+                }
+
+                bytes_read       += dsts[k].n;
+                bytes_ckpt_store += dsts[k].n;
+
+                insert_ckpt(got[k]);
+                ckpt_restored++;
+            }
         }
     }
 
@@ -3942,9 +4107,19 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     }
 
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+    // what the read took in, not what the record's own size says: a record that names its checkpoint states reads
+    // most of what it restores from the checkpoint store, and dividing the file's size by the time the whole read
+    // took reported a third of the throughput the drives gave
     SRV_INF(" - L2: restored %7d tokens (%.3f MiB) in %.0f ms (%.2f GB/s) from %s\n",
-            meta.n_tokens, meta.spill_bytes / (1024.0 * 1024.0), t_ms,
-            (meta.spill_bytes / 1e9) / (t_ms / 1000.0), meta.spill_path.c_str());
+            meta.n_tokens, bytes_read / (1024.0 * 1024.0), t_ms,
+            (bytes_read / 1e9) / (t_ms / 1000.0), meta.spill_path.c_str());
+
+    if (bytes_ckpt_store > 0) {
+        SRV_INF(" - L2:   + of those, %.3f MiB were checkpoint states read from the checkpoint store and %.3f MiB "
+                "came from the record itself\n", bytes_ckpt_store / (1024.0 * 1024.0),
+                (bytes_read - bytes_ckpt_store) / (1024.0 * 1024.0));
+    }
 
     return true;
 }
