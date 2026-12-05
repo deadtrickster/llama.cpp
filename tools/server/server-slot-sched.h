@@ -149,6 +149,10 @@ struct server_prompt_cache_state {
     // must not leave the list under a reference. erase() skips it and the LRU pickers pass it by
     bool                        loading = false;
 
+    // [l2-wear] a restore of this record read it back at least once. An entry that is superseded or dropped
+    // without this was written and thrown away: the counter of those is the measure of what the write bought
+    bool                        read_by_restore = false;
+
     // an erase() that found it loading: the entry is wanted gone and cannot leave while a caller holds it. Swept
     // once the caller is out, and never picked for a restore in between
     bool                        dropped = false;
@@ -299,6 +303,58 @@ struct server_prompt_cache {
     uint64_t                                    uid_next     = 1;
     void l2_worker();
     void l2_enqueue(std::shared_ptr<l2_write_job> job);
+
+    //
+    // [l2-wear] the tier's own write accounting: what the bytes are and what made them be written. Every counter
+    // is cumulative from process start and every read is a snapshot under one lock, so nothing here can be lost
+    // by a log line being missed - /metrics carries the same figures
+    //
+    std::atomic<uint64_t> wear_kind[L2_WEAR_KIND_COUNT]            = {};
+    std::atomic<uint64_t> wear_trigger[L2_WEAR_TRIGGER_COUNT]      = {};
+    std::atomic<uint64_t> wear_ckpt_uses[L2_WEAR_CKPT_DEPTH_COUNT] = {};
+    std::atomic<uint64_t> wear_records{0};
+    std::atomic<uint64_t> wear_records_never_read{0};
+    std::atomic<uint64_t> wear_bytes_never_read{0};
+
+    void wear_add(int kind, int trigger, size_t bytes) {
+        if (bytes > 0) {
+            wear_kind[kind]    += bytes;
+            wear_trigger[trigger] += bytes;
+        }
+    }
+    void wear_record_erased(bool read_by_restore, size_t bytes) {
+        if (!read_by_restore) {
+            wear_records_never_read++;
+            wear_bytes_never_read += bytes;
+        }
+    }
+    // a restore resumed from `depth_from_newest`: 0 is the entry's newest checkpoint. The distribution is what
+    // says whether keeping more than one checkpoint pays for itself
+    void wear_ckpt_used(int depth_from_newest) {
+        const int slot = depth_from_newest <= 0 ? L2_WEAR_CKPT_NEWEST
+                       : depth_from_newest == 1 ? L2_WEAR_CKPT_SECOND
+                       : depth_from_newest == 2 ? L2_WEAR_CKPT_THIRD
+                       : L2_WEAR_CKPT_DEEPER;
+        wear_ckpt_uses[slot]++;
+    }
+    server_l2_wear wear_snapshot() const {
+        server_l2_wear w;
+        for (int i = 0; i < L2_WEAR_KIND_COUNT; i++) {
+            w.kind[i] = wear_kind[i].load(std::memory_order_relaxed);
+        }
+        for (int i = 0; i < L2_WEAR_TRIGGER_COUNT; i++) {
+            w.trigger[i] = wear_trigger[i].load(std::memory_order_relaxed);
+        }
+        for (int i = 0; i < L2_WEAR_CKPT_DEPTH_COUNT; i++) {
+            w.ckpt_uses[i] = wear_ckpt_uses[i].load(std::memory_order_relaxed);
+        }
+        w.records            = wear_records.load(std::memory_order_relaxed);
+        w.records_never_read = wear_records_never_read.load(std::memory_order_relaxed);
+        w.bytes_never_read   = wear_bytes_never_read.load(std::memory_order_relaxed);
+        return w;
+    }
+    // the [l2-wear] line, and the same figures for a test that would rather read them than parse a log line
+    std::string wear_line() const;
     // the writer's own thread, between jobs: a punch the request thread had to leave for a pass in flight runs
     // here, where the write lock is free, instead of at whatever pass looks next
     void punch_pending_now();
@@ -398,10 +454,10 @@ struct server_prompt_cache {
     // eviction; without, it is a mirror that leaves the entry resident. Either way the entry keeps its copy while
     // the write runs, so a load of an entry mid-spill is served from RAM and not from the file it is waiting for.
     // Returns the bytes handed to the writer (an entry already on disk answers with its file's size), 0 = nothing
-    // was staged
-    size_t spill(server_prompt_cache_state & state, bool release_ram = true);
+    // was staged. `trigger` is what the accounting of [l2-wear] files these bytes under
+    size_t spill(server_prompt_cache_state & state, bool release_ram = true, int trigger = L2_WEAR_EVICT);
 
-    size_t mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false); }
+    size_t mirror(server_prompt_cache_state & state) { return spill(state, /*release_ram*/ false, L2_WEAR_MIRROR); }
 
     // write-through during prefill. `wt_tokens` is the minimum distance past the seat's written point that makes
     // a chunk worth a write (0 = off); `wt_permit_bytes` caps the host bytes the writer may hold at once, charged
@@ -486,7 +542,8 @@ struct server_prompt_cache {
                                 llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
                                 std::vector<cache_group_id> & groups_out, bool tail = false, int chunk_windows = 0,
                                 int n_whole_prev = -1, const std::vector<cache_group_id> & draft_in = {},
-                                std::vector<cache_group_id> * draft_out = nullptr, wt_record * rec = nullptr);
+                                std::vector<cache_group_id> * draft_out = nullptr, wt_record * rec = nullptr,
+                                int trigger = L2_WEAR_PER_TURN);
 
     // how many windows one write-through call covers: the model's own window cost against a byte budget, so a seat
     // that is far behind its list walks the distance in chunks instead of one copy of the conversation.
