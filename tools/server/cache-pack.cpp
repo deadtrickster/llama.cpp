@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,8 @@
 #include <thread>
 
 #if defined(_WIN32)
+#  include <io.h>
+#  include <malloc.h>
 #  define LLAMA_PACK_PUNCH_SUPPORTED 0
 #else
 #  include <fcntl.h>
@@ -55,14 +58,175 @@ static bool l2_drop_page_cache(const std::string & path, uint64_t offset, size_t
 
 // the same ask on a file the caller already has open, for the reader that holds one pack open and takes groups
 // out of it one after another
-static void l2_drop_page_cache_stream(FILE * f, uint64_t offset, size_t n) {
+static void l2_drop_page_cache_fd(int fd, uint64_t offset, size_t n) {
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
-    ::posix_fadvise(::fileno(f), (off_t) offset, (off_t) n, POSIX_FADV_DONTNEED);
+    ::posix_fadvise(fd, (off_t) offset, (off_t) n, POSIX_FADV_DONTNEED);
 #else
-    (void) f;
+    (void) fd;
     (void) offset;
     (void) n;
 #endif
+}
+
+bool cache_group_bytes::reserve(size_t cap) {
+    release();
+
+    if (cap == 0) {
+        return true;
+    }
+
+#if defined(_WIN32)
+    ptr_ = static_cast<uint8_t *>(_aligned_malloc(cap, cache_pack_store::ALIGN));
+#else
+    void * p = nullptr;
+
+    if (::posix_memalign(&p, cache_pack_store::ALIGN, cap) != 0) {
+        p = nullptr;
+    }
+
+    ptr_ = static_cast<uint8_t *>(p);
+#endif
+
+    if (ptr_ == nullptr) {
+        return false;
+    }
+
+    cap_ = cap;
+
+    return true;
+}
+
+void cache_group_bytes::release() {
+#if defined(_WIN32)
+    if (ptr_ != nullptr) {
+        _aligned_free(ptr_);
+    }
+#else
+    ::free(ptr_);
+#endif
+
+    ptr_ = nullptr;
+    n_   = 0;
+    cap_ = 0;
+}
+
+// a pack opened for reading. Direct is asked for and taken when the filesystem gives it: a filesystem that refuses
+// the flag is read buffered, which is what every restore did before this - the fallback costs speed, never a restore
+static int l2_open_pack(const std::string & path, bool & direct) {
+#if defined(_WIN32)
+    direct = false;
+
+    return ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
+#elif defined(O_DIRECT)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+
+    if (fd >= 0) {
+        direct = true;
+
+        return fd;
+    }
+
+    direct = false;
+
+    return ::open(path.c_str(), O_RDONLY);
+#else
+    direct = false;
+
+    return ::open(path.c_str(), O_RDONLY);
+#endif
+}
+
+static void l2_close_pack(int fd) {
+#if defined(_WIN32)
+    ::_close(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+// one whole read at one offset. A direct read must not be retried at a smaller size: an offset or a length off the
+// block grid is what O_DIRECT refuses, so a short one ends the attempt and the caller reads it buffered
+static bool l2_pread(int fd, uint8_t * dst, size_t n, uint64_t offset) {
+#if defined(_WIN32)
+    if (::_lseeki64(fd, (__int64) offset, SEEK_SET) != (__int64) offset) {
+        return false;
+    }
+
+    size_t done = 0;
+
+    while (done < n) {
+        const int got = ::_read(fd, dst + done, (unsigned) std::min<size_t>(n - done, 1u << 30));
+
+        if (got <= 0) {
+            return false;
+        }
+
+        done += (size_t) got;
+    }
+
+    return true;
+#else
+    size_t done = 0;
+
+    while (done < n) {
+        const ssize_t got = ::pread(fd, dst + done, n - done, (off_t) (offset + done));
+
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (got <= 0) {
+            return false;
+        }
+
+        done += (size_t) got;
+    }
+
+    return true;
+#endif
+}
+
+// one group out of one pack file, into the buffer the install reads from. Direct where the pack's own alignment
+// allows it: the bytes then travel drive -> this buffer and nowhere else, instead of drive -> page cache -> this
+// buffer with a DONTNEED per group behind them. A pack whose payload is not on the 4 KiB grid, or a filesystem
+// without O_DIRECT, gets the buffered read of exactly the payload
+static bool l2_read_group(int fd, bool direct, const std::string & path, uint64_t offset, size_t n,
+                          cache_group_bytes & dst, std::string & why) {
+    const size_t padded = (size_t) cache_pack_store::align_up(n);
+
+    if (direct && offset % cache_pack_store::ALIGN == 0) {
+        if (!dst.reserve(padded)) {
+            why = "cannot allocate " + std::to_string(padded) + " bytes for a group of " + path;
+
+            return false;
+        }
+
+        if (l2_pread(fd, dst.data(), padded, offset)) {
+            dst.commit(n);
+
+            return true;
+        }
+    }
+
+    if (!dst.reserve(n)) {
+        why = "cannot allocate " + std::to_string(n) + " bytes for a group of " + path;
+
+        return false;
+    }
+
+    if (!l2_pread(fd, dst.data(), n, offset)) {
+        why = "cannot read " + std::to_string(n) + " bytes at " + std::to_string(offset) + " of " + path;
+
+        return false;
+    }
+
+    dst.commit(n);
+
+    // a buffered read is the one that leaves the pack's pages behind, and every layer above works from the copy:
+    // leaving them costs the model's pages on every device at the same time
+    l2_drop_page_cache_fd(fd, offset, n);
+
+    return true;
 }
 
 //
@@ -1055,9 +1219,10 @@ bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & ou
     return true;
 }
 
-size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std::vector<std::vector<uint8_t>> & out,
+size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std::vector<cache_group_bytes> & out,
                                    std::string & err) {
-    out.assign(ids.size(), {});
+    out.clear();
+    out.resize(ids.size());
 
     // where each group lives, resolved under the lock and read without it: the index does not move during a
     // restore, and the writer only appends to the pack being written
@@ -1101,9 +1266,9 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
         }
     }
 
-    // one job per pack file: a device holds several packs, and one file is read by one thread at a time. The
-    // jobs are then spread over a bounded set of threads, so a restore whose groups sit on two devices reads
-    // both at once, and a conversation spread over twenty packs does not need twenty threads
+    // one job per pack file: a device holds several packs, and one file is read at a time by each of the threads
+    // that share it, in its own stretch. A restore whose groups sit on two devices reads both at once, and a
+    // conversation spread over twenty packs does not need twenty threads
     struct job {
         std::string         path;
         int                 dir;
@@ -1124,58 +1289,68 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
         }
     }
 
-    // a device serves a handful of streams at once, not a hundred; and a restore that needs eight threads has
-    // eight devices to keep busy, which no replica has
-    const size_t n_thr   = std::min<size_t>(jobs.size(), 8);
-    std::vector<std::string> errs(n_thr);
+    // how many reads one pack file has in flight. A direct read has no readahead behind it, so one group at a time
+    // leaves the device idle between them: one reader per file measured 2.2 GB/s in production. Four is where the
+    // two-drive harness stops improving (2884 MiB: depth 1 8.39, 2 11.41, 4 11.31, 8 10.67 GB/s) and it keeps
+    // eight reads in flight on a device holding two packs
+    size_t depth = 4;
+
+    if (const char * env = std::getenv("LLAMA_SERVER_L2_READ_DEPTH")) {
+        depth = (size_t) std::max(1, std::atoi(env));
+    }
+
+    depth = std::min<size_t>(depth, 64);
+
+    // a device serves a handful of streams at once, not a hundred: a restore over twenty packs gets one thread
+    // each and a restore over two gets the whole depth on both
+    const size_t per_job = std::max<size_t>(1, std::min<size_t>(depth, 32 / std::max<size_t>(1, jobs.size())));
+
+    std::vector<std::string> errs(jobs.size() * per_job);
     std::vector<std::thread> threads;
 
-    for (size_t t = 0; t < n_thr; ++t) {
-        threads.emplace_back([&, t] {
-            for (size_t j = t; j < jobs.size(); j += n_thr) {
+    threads.reserve(jobs.size() * per_job);
+
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        for (size_t t = 0; t < per_job; ++t) {
+            const size_t slot = j * per_job + t;
+
+            threads.emplace_back([&, j, t, slot] {
                 const job & jb = jobs[j];
 
-                FILE * f = std::fopen(jb.path.c_str(), "rb");
+                bool      direct = false;
+                const int fd     = l2_open_pack(jb.path, direct);
 
-                if (f == nullptr) {
-                    errs[t] = "cannot open " + jb.path;
+                if (fd < 0) {
+                    errs[slot] = "cannot open " + jb.path;
                     return;
                 }
 
-                for (size_t w : jb.at) {
-                    const located & l = want[w];
+                for (size_t k = t; k < jb.at.size(); k += per_job) {
+                    const located & l = want[jb.at[k]];
 
-                    std::vector<uint8_t> buf(l.size);
+                    std::string why;
 
-                    if (std::fseek(f, (long) l.offset, SEEK_SET) != 0 ||
-                        std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
-                        errs[t] = "cannot read " + std::to_string(l.size) + " bytes at " + std::to_string(l.offset)
-                                + " of " + l.path;
+                    if (!l2_read_group(fd, direct, l.path, l.offset, (size_t) l.size, out[l.i], why)) {
+                        errs[slot] = why;
                         break;
                     }
 
                     uint64_t hi = 0;
                     uint64_t lo = 0;
 
-                    hash128(buf.data(), buf.size(), hi, lo);
+                    hash128(out[l.i].data(), out[l.i].size(), hi, lo);
 
                     if (hi != l.id.hash_hi || lo != l.id.hash_lo) {
-                        errs[t] = "group " + l.id.key.to_string()
+                        errs[slot] = "group " + l.id.key.to_string()
                                 + " does not hash to what the journal says - it is not this conversation's rows";
+                        out[l.i].release();
                         break;
                     }
-
-                    // the group is copied out and every layer above works from the copy, so the pack's own pages
-                    // are dead weight the moment they have been read - and here they are read for several packs
-                    // at once, so leaving them behind costs the model's pages on every device at the same time
-                    l2_drop_page_cache_stream(f, l.offset, buf.size());
-
-                    out[l.i] = std::move(buf);
                 }
 
-                std::fclose(f);
-            }
-        });
+                l2_close_pack(fd);
+            });
+        }
     }
 
     for (auto & t : threads) {
@@ -1187,7 +1362,7 @@ size_t cache_pack_store::read_many(const std::vector<cache_group_id> & ids, std:
             err = e;
 
             for (auto & b : out) {
-                b.clear();
+                b.release();
             }
 
             return 0;
