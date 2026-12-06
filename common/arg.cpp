@@ -2120,6 +2120,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RESTORE_UNIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-degrade-keep-draft"},
+        {"--no-cache-degrade-keep-draft"},
+        string_format("[cache-ladder] keep an entry's MTP draft state through the rung that sheds RAM (default: %s). "
+            "The draft's rows are only ever written by decoding the tokens they stand for, so an entry that gives it "
+            "up writes a record that restores a seat which cannot speculate for the rest of the conversation. Off "
+            "buys the RAM back at that price. Requires --slot-save-path",
+            params.cache_degrade_keep_draft ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_degrade_keep_draft = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DEGRADE_KEEP_DRAFT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-spill-checkpoint-mib"}, "N",
         string_format("[cache-grid] spill an entry's newest context checkpoints with their state, up to N MiB "
             "per entry, so a conversation that comes back from disk has a point below the tip of its state to "
