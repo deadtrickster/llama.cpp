@@ -189,6 +189,11 @@ struct common_chat_msg_span {
 struct common_chat_msg_spans {
     std::vector<common_chat_msg_span> spans;
 
+    // the end of the leading system/tools block, in prompt tokens (-1 when the conversation does not start with
+    // one). This is the preamble a client re-sends with every conversation, and it does not move as the
+    // conversation grows - unlike the first user turn, which in a resumed tool conversation sits at 170k
+    int32_t preamble_end = -1;
+
     void add(common_chat_role role, size_t pos, size_t len) {
         spans.push_back({ role, pos, len });
     }
