@@ -362,3 +362,93 @@ def test_a_fold_resumes_from_the_prefix_the_next_fold_shares(tmp_path):
         f"the second fold reused {res_b['timings']['cache_n']} of "
         f"{res_b['timings']['prompt_n'] + res_b['timings']['cache_n']} tokens: it re-prefilled from 0 while the "
         f"head ({stable} tokens) was shared")
+
+
+SHARED = re.compile(r"full re-prefill: shared prefix (\d+)")
+
+
+def test_a_fold_inside_one_system_message_pins_the_prefix_the_next_fold_shares(tmp_path):
+    """The test above folds with a SECOND system message, so the leading block has a message boundary in it and
+    lead_ends names it. letibot folds the other way: the summary goes into the SAME leading system message, and
+    darwin's template renders the tools block and the client's system content into one block (chat_template
+    lines 87-101: '<tools>..</tools>', the IMPORTANT reminder, then merged_system) - so the block has no
+    boundary inside it, its end is what moves, and the stable depth is a prefix no message end marks.
+
+    Production folds on rel-27, all the one leading block and all with nothing pinned at the shared prefix:
+    darwin-1 task 98 `shared prefix 26038`, the only pin 54628; darwin-0 task 26572 (an arangodb fold of a 242k
+    conversation) `shared prefix 25449` against `preamble end 29070`, the only pin 29070; and darwin-0 task 36812
+    `shared prefix 25816, cached 55442, 4 checkpoint(s)` at 54620 and above, which the reuse then dropped to
+    `kept 0`, against a 132547-token prompt whose one boundary is at 132115. In every one the prefix the fold
+    shares sits BELOW the only boundary lead_ends can name, and pinning the block's end buys nothing because the
+    end is what moves.
+
+    darwin-0.log has five of these and not one pin under 29k: 26038, 25816, 25520, 25479 and 25449, each against
+    checkpoints clustered at the tip of the cached prompt. The slot's states are all deep, so every fold found
+    nothing to resume from.
+
+    The break landed on the prefix and the too-close gate accepted it, but the gate above it - the one that skips
+    ordinary mid-prompt checkpoints - had no term for a boundary that is not a user start, so the checkpoint was
+    never taken. The shared prefix a refused reuse reports must be pinned here too."""
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "prod")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "prod.log")
+    # production's checkpoints are sparse - ~10 in a 55k prompt - which is why nothing sat below the 26038 prefix
+    # it shared. At the 64-token step the other tests use, a checkpoint lands every 65 tokens and the reuse always
+    # finds one, so this needs production's spacing to reproduce the refusal at all
+    server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True,
+                         checkpoint_min_step=2048)
+    server.start()
+    try:
+        # the leading system message is one piece of text the fold rewrites from its middle on: everything before
+        # `head` is what every fold keeps, and it is not a message end, so no boundary in the render marks it.
+        # `head` is long enough that the cached prompt's own checkpoints all sit above it - which is what makes
+        # the reuse refuse and the re-prefill start at 0, as it did in production
+        head = SYSTEM + " " + FOX * 16
+        # the replaced part is long: the divergence has to land BELOW the cached prompt's lowest checkpoint (its
+        # near-end one sits ~150 tokens under the tip), or the reuse resumes there and there is nothing to fix
+        tail = FOX * 12
+        chat(server, [{"role": "system", "content": head + " " + tail},
+                      {"role": "user", "content": USER_A}])
+        # fold A: the summary replaces the tail of the SAME leading system message
+        chat(server, [{"role": "system", "content": head + " Summary of the conversation so far: " + tail},
+                      {"role": "user", "content": "next question, " + USER_A}])
+        # fold B: a different summary in the same place - it shares `head` and nothing after it
+        res_b = chat(server, [{"role": "system", "content": head + " A different summary: " + tail + " " + tail},
+                              {"role": "user", "content": "another question, " + USER_A}])
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    shared = [int(n) for n in SHARED.findall(text) if int(n) > 0]
+    assert shared, (
+        f"the fold never reported a refused reuse: {[l for l in text.splitlines() if 're-prefill' in l][-3:]}")
+    stable = shared[0]
+
+    # production's signature: the prefix the fold shares is BELOW the one boundary the render can name, so a pin at
+    # the block's end - the only thing lead_ends offers for a single system message - cannot cover it
+    ends = sorted({int(a) for a, _, _ in SPANS_LINE.findall(text)})
+    assert ends, f"the task never reported its spans: {[l for l in text.splitlines() if 'spans' in l][-3:]}"
+    assert stable < min(ends), (
+        f"the shared prefix {stable} is not below the leading block's end {min(ends)}: the fold did not land "
+        f"inside the one system message, so this is not the production case")
+
+    # and the slot did hold states - they were all deep, which is why the reuse refused: task 36812's four were at
+    # 54620 and above against a 25816 prefix, and the drop left the slot with none
+    line = next(l for l in text.splitlines() if "full re-prefill: shared prefix" in l)
+    cks = [int(n) for n in re.findall(r"\[n=(\d+)", line)]
+    assert cks and min(cks) > stable, (
+        f"the refused reuse did not have production's shape: a shared prefix of {stable} against checkpoints "
+        f"{cks} - something sat at or below it, so the reuse would have resumed")
+
+    pins = [int(d) for d in PINNED.findall(text)]
+    assert any(abs(d - stable) <= 2 for d in pins), (
+        f"nothing was pinned at the {stable}-token prefix the next fold shares; pinned {sorted(set(pins))}")
+
+    assert res_b["timings"]["cache_n"] >= stable - 2, (
+        f"the next fold reused {res_b['timings']['cache_n']} of "
+        f"{res_b['timings']['prompt_n'] + res_b['timings']['cache_n']} tokens: it re-prefilled while "
+        f"{stable} tokens were shared")
