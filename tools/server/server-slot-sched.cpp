@@ -1744,16 +1744,19 @@ size_t server_prompt_cache_wt_permit_default() {
 
 // decide which checkpoints a spill file carries the state of, newest first, under the entry's byte budget and the
 // count cap, and return the per-checkpoint sizes in header order (0 = metadata only). The newest one always: it is
-// the resume point a restore wants. An older one only when the store already holds its state, so naming it costs a
-// header entry and no bytes - the grid moves with every pass, and carrying four fresh states per record was 481
-// MiB of a 200k-token conversation's.
+// the resume point a restore wants. An older one is named - a header entry and no bytes - when the store already
+// holds its state; when it does not, it is named only to be carried (`carry_missing`, --cache-carry-ckpt-trail),
+// because the grid moves with every pass and carrying four fresh states per record was 481 MiB of a 200k-token
+// conversation's. Without the carry a record written by a replica whose store never saw a peer's states keeps the
+// newest alone, and the client's next rewrite of the last turn diverges below it: a full re-prefill.
 //
 // `ckpt_tokens` is --cache-ckpt-tokens: past `recorded_depth`, the depth of the newest state this conversation has
 // already written, a new state is only taken every N tokens (0 = never with a record, -1 = with every one). A
 // continuing conversation resumes from the newest state only (measured with --lv 4: 4 of 4 resumes at depth 0), so
 // the positions in between are states nothing reads
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
-        cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr) {
+        cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
+        bool carry_missing = false) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -1803,8 +1806,8 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
         }
 
         if (!newest && store != nullptr) {
-            // a state the store holds is named, not carried: the id is the one the header would give it, and
-            // an older depth nobody can resume from when the store has nothing for it is not worth its bytes
+            // a state the store holds is named, not carried: the id is the one the header would give it. One it
+            // does not hold costs its bytes, which is why only --cache-carry-ckpt-trail takes that trade
             cache_group_id id;
 
             id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
@@ -1812,7 +1815,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
             cache_pack_store::hash128(ckpts[i]->data_tgt.data(), n, id.hash_hi, id.hash_lo);
 
-            if (!store->exists(id)) {
+            if (!store->exists(id) && !carry_missing) {
                 continue;
             }
         }
@@ -1941,7 +1944,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
-                                                  packs_ckpt.get());
+                                                  packs_ckpt.get(), -1, 0, nullptr, carry_ckpt_trail);
     const uint32_t version = l2_record_version(packs_ckpt != nullptr);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -2016,7 +2019,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt);
+                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
@@ -2311,7 +2314,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         : 0;
 
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt);
+                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows

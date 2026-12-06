@@ -734,6 +734,11 @@ struct common_params {
     int32_t cache_stage_mib        = 0;     // [mover] host RAM the staged reads may hold at once (0 = a share of --cache-ram, clamped)
     int32_t cache_restore_unit_mib = 256; // read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
+    // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
+    // under the same byte and count caps. A conversation that hops replicas or comes back from disk otherwise keeps
+    // only the newest state, and a client that rewrites the tail of its last turn then diverges below every state
+    // the record left. On a conversation with a deep trail this writes each state once, then dedupes
+    bool cache_carry_ckpt_trail = false;
     // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM

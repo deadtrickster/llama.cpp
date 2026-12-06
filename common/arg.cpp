@@ -2063,6 +2063,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_SPILL_CHECKPOINT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-carry-ckpt-trail"},
+        {"--no-cache-carry-ckpt-trail"},
+        string_format("[cache-trail] carry the checkpoint states a record names but the local store does not hold yet, "
+            "newest first, under --cache-spill-checkpoint-mib and the count cap (default: %s). A record otherwise keeps "
+            "the newest state's bytes and only NAMES older ones its own store already holds, so a conversation that a "
+            "peer replica built arrives with states this store has never seen - and the next record writes one state, "
+            "above the divergence of a client that rewrote the tail of its last turn",
+            params.cache_carry_ckpt_trail ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_carry_ckpt_trail = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CARRY_CKPT_TRAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
