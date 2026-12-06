@@ -9146,6 +9146,13 @@ private:
                     // resume instead of re-prefilling the preamble
                     const auto first_user_pos = params_base.cache_pin_preamble ? spans.first_user_message_pos() : -1;
 
+                    // a chat template whose delimiters could not be extracted yields no user spans, and then
+                    // nothing can be pinned at all: say so once per prefill instead of leaving it to guesswork
+                    if (params_base.cache_pin_preamble && first_user_pos < 0 && spans.spans.empty() && slot.prompt.n_tokens() == 0) {
+                        SLT_INF(slot, "no message spans for this task (%d tokens): no preamble checkpoint to pin\n",
+                                (int) slot.task->n_tokens());
+                    }
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // schedule fallback: due when no checkpoint has been created for checkpoint_min_step tokens, counted
