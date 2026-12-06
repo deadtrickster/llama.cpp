@@ -272,8 +272,14 @@ bool llama_memory_hybrid_idx::n_ctx_resize(uint32_t n_ctx) {
 
     if (mem_idx && !mem_idx->n_ctx_resize(n_ctx)) {
         llama_memory_hybrid::n_ctx_resize(n_ctx_old);
+        // a refusal can have moved what it rebuilt, so the layout is regrouped on either way out
+        mem_idx_stale_set(-1, 0);
         return false;
     }
+
+    // a shrink packs the live cells toward the front, so every (position, cell) pair the k-pool layout holds
+    // names a row that has moved: regroup from the cells as they are now, before the next decode reads them
+    mem_idx_stale_set(-1, 0);
 
     return true;
 }
@@ -997,6 +1003,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
             if (!cell_state.empty()) {
+                // the layout caches the indexer's cells: a resize that packed them has to rebuild it (see
+                // llama_memory_hybrid_idx::n_ctx_resize), and this is where a stale one corrupted the heap
+                GGML_ASSERT(gcell(sq, rep) < n_cells && "k-pool: a pooled cell outside the cache");
                 cell_state[gcell(sq, rep)] = 2;
             }
 
