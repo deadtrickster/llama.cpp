@@ -210,6 +210,17 @@ struct common_chat_msg_spans {
         }
         return -1;
     }
+
+    // where the first user turn begins: the end of the system/tools preamble, which a client sends again with
+    // every conversation. -1 when the template gives no user span
+    int32_t first_user_message_pos() const {
+        for (const auto & s : spans) {
+            if (s.role == COMMON_CHAT_ROLE_USER) {
+                return (int32_t) s.pos;
+            }
+        }
+        return -1;
+    }
 };
 
 struct common_chat_msg_delimiter {

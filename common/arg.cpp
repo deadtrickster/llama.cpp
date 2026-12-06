@@ -2192,6 +2192,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CARRY_CKPT_TRAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-pin-preamble"},
+        {"--no-cache-pin-preamble"},
+        string_format("[preamble] take a context checkpoint at the first user turn's start and pin it, so it survives "
+            "thinning and the count cap (default: %s). That depth is the end of the system/tools preamble, which a "
+            "client sends again with every conversation: a request that shares only the preamble - a compaction, a "
+            "new thread on the same prompt - resumes there instead of re-prefilling it",
+            params.cache_pin_preamble ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_pin_preamble = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

@@ -39,6 +39,7 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 | `--cache-idle-write-seconds N` | seconds | no idle safety net | 60 |
 | `--cache-ckpt-tokens N` | tokens | 0 = only at eviction; -1 = every record | -1 |
 | `--cache-carry-ckpt-trail` | on/off | off = the newest state's bytes only | on |
+| `--cache-pin-preamble` | on/off | off = no checkpoint at the first user turn | on |
 | `--cache-chunk-tokens N` | tokens | 0 = never chunk; -1 = no threshold | -1 |
 | `--cache-group-tokens N` | tokens | whole-state snapshots instead of row groups | 256 |
 | `--cache-record-tokens N` | tokens | a record with every pass | 0 |
@@ -120,6 +121,19 @@ With the trail on (default) a record carries every state under `--cache-spill-ch
 cap, newest first; the content-addressed store writes each one once, so the extra bytes are paid only for
 positions this replica has not written before. `--no-cache-carry-ckpt-trail` restores the bytes-per-record
 rule, measured at 481 MiB for four states of a 200k-token conversation.
+
+### `--cache-pin-preamble`: a state at the end of the system/tools prefix
+
+A client sends its system prompt and tool definitions again with every conversation - letibot's are about 25.5k
+tokens - so the only prefix a compaction shares is that preamble. Production logged `full re-prefill: shared
+prefix 25562..25632, cached ~250k, checkpoints from n=32768/98304 up`: no state sat at the end of it, so 25k
+tokens were re-prefilled every time.
+
+The first user turn's start is that boundary, from the chat template's own message spans. With this on (default)
+the prompt loop breaks there, takes a checkpoint and pins it - the thinning and the count cap both leave a pinned
+depth alone - and because it is the deepest state the conversation has, a record carries it as its deepest rung.
+A request that shares only the preamble then resumes at it instead of prefilling from 0. `--no-cache-pin-preamble`
+leaves placement to the grid and the min-step schedule.
 
 ### `--cache-record-shape`: the form of a snapshot
 

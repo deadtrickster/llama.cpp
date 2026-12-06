@@ -9483,6 +9483,10 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    // [preamble] the end of the system/tools prefix: the first user turn's start. A compaction or a
+                    // new thread on the same prompt shares exactly this much, so a state here is what makes them
+                    // resume instead of re-prefilling the preamble
+                    const auto first_user_pos = params_base.cache_pin_preamble ? spans.first_user_message_pos() : -1;
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -9602,7 +9606,8 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == last_user_pos || pos == first_user_pos || checkpoints.empty() ||
+                                pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -9660,6 +9665,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_first_user_message = first_user_pos >= 0 && n_tokens_start == first_user_pos;
                     const bool is_sched_start = is_checkpoint_due(n_tokens_start);
                     const bool is_grid_start = is_grid_point(n_tokens_start);
                     const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
@@ -9691,9 +9697,11 @@ private:
                         // checkpointing is on for the chunk that holds it, and --prefill-chunk cuts a long prefill into
                         // chunks that start nowhere in particular
                         const bool reaches_last_user = last_user_pos >= n_tokens_start && last_user_pos < n_tokens_start + n_batch;
+                        // [preamble] and the chunk that holds the end of the preamble, so its break can fire
+                        const bool reaches_preamble_end = first_user_pos >= n_tokens_start && first_user_pos < n_tokens_start + n_batch;
 
                         if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
-                            !reaches_last_user) {
+                            !reaches_last_user && !reaches_preamble_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -9715,7 +9723,7 @@ private:
                     // equal (the default), so it passes on >=: requiring strictly more would drop every other one
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end || is_divergence_start ||
+                            is_last_user_message || is_first_user_message || near_prompt_end || is_divergence_start ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
                             (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
@@ -9740,6 +9748,17 @@ private:
                         // nearest checkpoint left was 101,544 and 12.3k tokens were re-prefilled. The last two
                         // turn starts are kept: the current turn's for a retry of it, the previous one's for a
                         // retry that drops the last exchange.
+                        if (is_first_user_message && !slot.prompt.checkpoints.empty()) {
+                            // the preamble's checkpoint is the deepest state a conversation has, and the one a
+                            // compaction resumes from: pin it so neither the thinning nor the cap takes it
+                            const auto & cur = slot.prompt.checkpoints.back();
+                            auto & pinned = slot.prompt.pinned_n_tokens;
+                            if (std::find(pinned.begin(), pinned.end(), cur->n_tokens) == pinned.end()) {
+                                pinned.push_back(cur->n_tokens);
+                            }
+                            SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", cur->n_tokens);
+                        }
+
                         if (is_last_user_message && !slot.prompt.checkpoints.empty()) {
                             // checkpoints are shared and immutable, so the mark lives on the prompt
                             auto & turns = slot.prompt.turn_start_n_tokens;
