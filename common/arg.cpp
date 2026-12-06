@@ -2036,7 +2036,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cache-wt-permit-mib"}, "N",
         string_format("[cache-wt] host MiB the write-through writer may stage at once; past it a chunk is "
-            "skipped, never waited on. 0 = RAM/128 clamped to 128..1024 MiB (default: %d). "
+            "skipped, never waited on. A deep conversation's unwritten rows are gigabytes - 3.4 GiB at 100k "
+            "tokens on a 180B - and a permit under that refuses its grouped record, so the eviction writes a "
+            "whole-state copy nothing reads instead. 0 = RAM/128 clamped to 128..8192 MiB (default: %d). "
             "Requires --slot-save-path", params.cache_wt_permit_mib),
         [](common_params & params, int value) {
             if (value < 0) {

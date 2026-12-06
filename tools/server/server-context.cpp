@@ -2041,6 +2041,10 @@ private:
 
         flush_grouped_slots();
         prompt_cache->spill_all();
+
+        // and the tier's own accounting for it: the line is printed on a cadence, so without this one the last
+        // figure an operator reads predates the largest writes of the process's life
+        SRV_INF("%s\n", prompt_cache->wear_line().c_str());
     }
 
     // every seat that holds a conversation writes its snapshot now, in the configured shape: grouped is the row
@@ -2708,6 +2712,12 @@ private:
             // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
             prompt_cache->record_grouped = params_base.cache_record_grouped;
             prompt_cache->write_at_reply_end = params_base.cache_write_at_reply_end;
+            // the knobs that decide what a pass writes and whether it may: a refused permit is otherwise silent
+            // until a whole-state copy appears in the tier, which is a GPU run to read off a skip line
+            SRV_INF(" - L2: write permit %zu MiB, write-through %s, records %s\n",
+                    prompt_cache->wt_permit_bytes >> 20,
+                    params_base.cache_wt_tokens == 0 ? "off" : params_base.cache_wt_tokens < 0 ? "auto" : "on",
+                    prompt_cache->record_grouped ? "grouped" : "whole");
             // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
@@ -7491,6 +7501,11 @@ private:
 
     int seq_windows_left(const server_sequence & s) const {
         if (!prompt_cache || s.seq_id < 0 || !prompt_cache->groups_enabled(ctx_tgt)) {
+            return 0;
+        }
+        // the whole shape names no windows: its record is written at the conversation's own edges, and a walk
+        // would put row groups in a tier configured for whole states
+        if (!prompt_cache->record_grouped) {
             return 0;
         }
         const auto & prompt = seq_prompt(s);

@@ -1806,8 +1806,9 @@ bool l2_same_directory(const std::string & a, const std::string & b) {
     return !ec_a && !ec_b && pa == pb;
 }
 
-// the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a
-// small box still pipelines a write and above so a big one does not stage gigabytes per writer
+// the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a small box
+// still pipelines a write and above so a big one does not stage gigabytes per writer - and high enough that a
+// deep conversation's rows fit, because a permit under them refuses the record and writes a dead whole copy
 size_t server_prompt_cache_wt_permit_default() {
     const size_t mib = 1024ull * 1024ull;
 #if !defined(_WIN32)
@@ -1815,7 +1816,7 @@ size_t server_prompt_cache_wt_permit_default() {
     const long page_sz = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page_sz > 0) {
         const size_t phys = (size_t) pages * (size_t) page_sz;
-        return std::min<size_t>(1024ull * mib, std::max<size_t>(128ull * mib, phys / 128));
+        return std::min<size_t>(8192ull * mib, std::max<size_t>(128ull * mib, phys / 128));
     }
 #endif
     return 128ull * mib;
@@ -3176,6 +3177,12 @@ void server_prompt_cache::l2_worker() {
                         batch.size() == 1 ? "" : "s", n_dev, n_dev == 1 ? "" : "s");
             }
 
+            // [l2-wear] the rows are in the store whatever becomes of the record that meant to name them: a pass
+            // whose entry goes while it runs, or one a later pass supersedes, wrote these bytes all the same, and
+            // this is the only place that knows every one of them landed
+            wear_add(job->groups_only ? L2_WEAR_CHUNK_ROWS : L2_WEAR_ROWS, job->trigger, job->bytes_groups_written);
+            wear_add(L2_WEAR_DRAFT_ROWS, job->trigger, job->bytes_draft_written);
+
             // the payloads are dead whether they landed or not: the record names them by hash, and the store's
             // index holds what it needs
             job->new_groups.clear();
@@ -3218,6 +3225,10 @@ void server_prompt_cache::l2_worker() {
                 SRV_INF(" - L2:   %zu checkpoint state%s went in through %zu device%s at once\n", batch.size(),
                         batch.size() == 1 ? "" : "s", n_dev, n_dev == 1 ? "" : "s");
             }
+
+            // [l2-wear] the same rule as the rows: a state is in the store whatever becomes of the record that
+            // meant to name it, and a pass the tier superseded wrote these bytes all the same
+            wear_add(L2_WEAR_CHECKPOINTS, job->trigger, job->bytes_ckpt_written);
 
             job->new_ckpt_states.clear();
         }
@@ -3423,10 +3434,6 @@ void server_prompt_cache::poll_writes() {
             SRV_INF(" - L2:   + %zu of %zu chunk row group(s), %.3f MiB written, %.3f MiB still staged (%s)\n",
                     job->n_groups_new, job->groups.size(), job->bytes_groups_written / (1024.0 * 1024.0),
                     wt_staged_bytes / (1024.0 * 1024.0), packs ? packs->summary().c_str() : "no store");
-            if (job->status == 1) {
-                wear_add(L2_WEAR_CHUNK_ROWS, job->trigger, job->bytes_groups_written);
-                wear_add(L2_WEAR_DRAFT_ROWS, job->trigger, job->bytes_draft_written);
-            }
             continue;
         }
 
@@ -3485,17 +3492,16 @@ void server_prompt_cache::poll_writes() {
                 job->ckpt.size() / (1024.0 * 1024.0), job->n_ckpt_states, job->tail.size() / (1024.0 * 1024.0),
                 t_ms, (written / 1e9) / (t_ms / 1000.0), job->path.c_str());
 
-        // [l2-wear] where this record's bytes went, by what they are and by what made the write happen. Recorded
-        // here because it is the one point where every kind is known to have landed
+        // [l2-wear] what this record's bytes are, by kind and by what made the write happen. Its payload sections
+        // land with the record and are counted here; its ROWS are counted where they reached the packs, which is
+        // the only place a pass whose record never landed at all can be counted
         {
             const int trig = job->trigger;
             wear_add(L2_WEAR_HEADER,      trig, job->header.size() + job->bytes_meta);
             wear_add(L2_WEAR_MAIN,        trig, job->main.size());
             wear_add(L2_WEAR_DRAFT,       trig, job->drft.size() + job->drft_tail.size());
             wear_add(L2_WEAR_TAIL,        trig, job->tail.size());
-            wear_add(L2_WEAR_CHECKPOINTS, trig, job->ckpt.size() + job->bytes_ckpt_written);
-            wear_add(L2_WEAR_ROWS,        trig, job->bytes_groups_written);
-            wear_add(L2_WEAR_DRAFT_ROWS,  trig, job->bytes_draft_written);
+            wear_add(L2_WEAR_CHECKPOINTS, trig, job->ckpt.size());
             wear_records++;
         }
 
