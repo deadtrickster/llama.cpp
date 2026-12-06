@@ -2289,6 +2289,13 @@ void llama_context::layer_inp_dev_alloc() {
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
 
+    // [seq-max] the draft context reads these rows through h_nextn_src on its own streams and records
+    // ev_h_nextn_read for whoever overwrites them; a free overwrites them worst of all, and reset() below
+    // drops the flag - so the wait has to happen here, or the buffer is released under an in-flight read
+    if (ev_h_nextn_read && ev_h_nextn_read_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    }
+
     auto reset = [&]() {
         h_nextn_dev     = nullptr;
         h_nextn_dev_dev = nullptr;
