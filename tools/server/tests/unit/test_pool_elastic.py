@@ -3,7 +3,6 @@ import re
 import tempfile
 import threading
 
-import pytest
 from utils import *
 
 # [pool] The KV cell count is no longer fixed by -c. Under --kv-unified the pool
@@ -456,31 +455,24 @@ def test_resume_keeps_the_id_it_was_handed_when_the_pool_cannot_grow():
 # into exactly that room (2.5 GB back), decoded 16 tokens, and was suspended again. 2.5 s of every 6 s
 # inside a copy, and the third conversation on the server decoding at 3 t/s through it.
 #
-# Two rules, one test each, both on the fake device with ids free:
-#   - a grow that adds fewer than --pool-min-grow cells (default: n_batch) is a crumb: its staging costs
-#     more than the cells are worth, and the ladder has a cheaper move whenever another sequence holds
-#     cells. Refused, unless the pool is tiny or nothing else could move.
-#   - a suspended state comes back only into room for itself plus a batch of growth, so it waits for the
-#     other conversation to finish instead of flip-flopping through the host every few seconds.
+# The rule these two tests hold, after the 2026-12-06 measurement on darwin-0 (3 conversations of ~150k
+# tokens, a 460032-cell pool fully held): a grow is geometric - a quarter of the pool, then half of that,
+# ... - and never adds fewer cells than the floor while another sequence holds cells the ladder could move.
+# The floor is --pool-min-grow, derived as one batch and never less than a 64th of the pool. On the base the
+# quarter step was refused at the wall and the padded exact need still fit, so the pool grew by 256 cells -
+# one step's worth - every ~5 s, each a 3.2 s re-staging of every live cell: 300 resizes, 668 s, ~60% of
+# decode stalled. When no step worth a resize fits, the ladder moves a sequence instead.
 # ---------------------------------------------------------------------------------------------------------
 
-def _crumb_grows(log: str, min_grow: int):
-    """grows that fell back to a sliver while the ladder had a move: a larger target was refused for the
-    same pool size just before, the resize that followed added fewer than min_grow cells, and more than
-    one sequence held cells (a lone conversation may take crumbs: for it the alternative is rung 3)"""
+def _crumb_grows(log: str, n_batch: int):
+    """grows taken from a pool size a larger target was refused for, under the floor of that size, while more
+    than one sequence held cells - a crumb whose resize re-stages every live cell for a step's worth of cells"""
+    refused = set(int(m.group(1)) for m in re.finditer(r"\[pool\] (\d+) -> \d+ cells does not fit", log))
     res = []
-    refused_from = None
-    for line in log.splitlines():
-        m = re.search(r"\[pool\] (\d+) -> (\d+) cells does not fit", line)
-        if m:
-            refused_from = int(m.group(1))
-            continue
-        m = re.search(r"pool_resize: \[pool\] (\d+) -> (\d+) cells \(\d+ held, (\d+) ids of", line)
-        if m:
-            a, b, ids = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            if b > a and a == refused_from and b - a < min_grow and ids >= 2:
-                res.append((a, b))
-            refused_from = None
+    for m in re.finditer(r"pool_resize: \[pool\] (\d+) -> (\d+) cells \(\d+ held, (\d+) ids of", log):
+        a, b, ids = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if b > a and a in refused and ids >= 2 and b - a < max(n_batch, a // 64):
+            res.append((a, b, b - a))
     return res
 
 
@@ -510,65 +502,6 @@ def _two_generations(sp: ServerProcess, n_a: int, n_b: int, gen: int):
     return res
 
 
-# NOTE both tests below are INVARIANT GUARDS, not deterministic red tests. The flip-flop and the crumb
-# grow both need the pool's emergent wall (a budget the grows themselves move) to land in a ~256-cell
-# window against a conversation's size, which is not reproducible run to run. They assert the property
-# holds and fired red on the unfixed binary in some runs; the primary evidence is the production log
-# (2026-09-17 15:32-15:47, GLM: 2.5 s of every 6 s inside a copy, a third conversation at 3 t/s).
-@pytest.mark.skip(reason="the crumb rule is opt-in-off and goes away with the pool scheduler "
-                         "(tools/server/POOL-SCHEDULER.md); this guard pairs a resize with an unrelated earlier "
-                         "refusal and misfires once pool_cells_free() comes from the memory (llama_memory_n_cells_free)")
-def test_pool_refuses_crumb_grows_at_the_wall():
-    log = server_log_path()
-    sp = _mk(log, n_slots=3)
-    sp.n_ctx = 8192
-    sp.n_batch = 512
-    sp.pool_min_grow = 1024
-    sp.n_threads = 1
-    sp.n_gpu_layer = 0
-    sp.debug = True
-    # measured on this fixture: 1.6 KiB per cell, 0.8 MiB used at 768 cells, a batch's grow reserves 1.2 MiB
-    # (--pool-min-ctx, n_batch 512) on top of the cells: free(N) = 5.0 - 0.8 - (N - 768) / 640 MiB.
-    # The quarter steps reach 2304 (1.8 free); the next quarter needs 1.2 + 1.2 and is refused; the exact
-    # need pads to 256 cells, 0.4 + 1.2, and fits: that is the crumb. Three conversations of 1621, 1421 and
-    # 1604 cells fill well past 2304, so two of them still hold cells when the third is suspended and its
-    # resume asks for a crumb; ids are free
-    sp.env = {"LLAMA_SERVER_POOL_SELFTEST": "5.0:0", "CUDA_VISIBLE_DEVICES": ""}
-    sp.start(timeout_seconds=120)
-    try:
-        res = {}
-
-        def go(k, prompt, n):
-            try:
-                res[k] = _gen(sp, prompt, n)
-            except Exception as e:
-                res[k] = e
-
-        threads = []
-        for k, n_prompt, gen in (("A", 1000, 900), ("B", 1000, 900), ("C", 700, 900)):
-            t = threading.Thread(target=go, args=(k, f"{k}. " + _prompt_of(sp, n_prompt), gen))
-            t.start()
-            threads.append(t)
-            _wait_for(log, r"n_gen = 1,", 30)      # the next one arrives once this one is in flight
-        for t in threads:
-            t.join(timeout=300)
-        text = _log(log)
-    finally:
-        sp.stop()
-
-    for k in "ABC":
-        assert k in res and not isinstance(res[k], Exception), f"{k}: {res.get(k)!r}"
-
-    # PRECONDITION: the pool met the budget with more than one sequence on it
-    assert re.search(r"more do not fit", text), "the pool never hit the fake device's budget: nothing is proven"
-
-    crumbs = _crumb_grows(text, 1024)
-    assert not crumbs, f"the pool grew by crumbs at the wall: {crumbs}"
-
-    for k in "ABC":
-        assert res[k].status_code == 200, f"{k}: {res[k].body}"
-
-
 def _n_generations(sp: ServerProcess, convs, gen: int):
     """conversations (name, prompt tokens) generating `gen` tokens each with EOS ignored, started one
     after another once the previous one generates"""
@@ -594,6 +527,91 @@ def _n_generations(sp: ServerProcess, convs, gen: int):
         assert k in res, f"{k}: no response"
         assert not isinstance(res[k], Exception), f"{k}: the server died: {res[k]!r}"
     return res
+
+
+# NOTE the crumb test reproduces the same two crumbs at the wall in every run of this shape on the base
+# (measured 4 runs), and the production log is the primary evidence (2026-12-06 on darwin-0: 300 resizes,
+# 668 s, ~60% of decode stalled). The second test is a guard: what a refused grow must not do is strand the
+# batch, and that half of the story was fixed before this change.
+WALL_BUDGET = "6.0"    # MiB of fake device; the shape below reaches the wall with all three on it
+WALL_BATCH  = 512      # n_batch: the derived floor here, which a 256-cell crumb is under
+WALL_GEN    = 700      # what each conversation generates (--n-predict is a CAP on the request's n_predict)
+def test_a_grow_at_the_wall_is_geometric_not_a_crumb():
+    log = server_log_path()
+    sp = _mk(log, n_slots=3)
+    sp.n_ctx = 2048
+    sp.n_batch = WALL_BATCH
+    sp.n_predict = WALL_GEN
+    sp.n_threads = 1
+    sp.n_gpu_layer = 0
+    sp.debug = True
+    # measured on this fixture: 1.1-1.6 KiB per cell, so 6 MiB holds ~3600 cells - three conversations of 1000
+    # prompt tokens fit, their generation does not: the quarter step is refused at the wall and the padded
+    # exact need (256 cells for a step that wanted 1) fit on the base, every step, for a full re-staging of
+    # every live cell each time
+    sp.env = {"LLAMA_SERVER_POOL_SELFTEST": WALL_BUDGET + ":0", "CUDA_VISIBLE_DEVICES": ""}
+    sp.start(timeout_seconds=120)
+    try:
+        res = _n_generations(sp, [("A", 1000), ("B", 1000), ("C", 1000)], WALL_GEN)
+        text = _log(sp.log_path)
+    finally:
+        sp.stop()
+
+    for k in "ABC":
+        assert res[k].status_code == 200, f"{k}: {res[k].body}"
+
+    # PRECONDITION: the pool met the wall with more than one sequence holding cells. Either the grow was
+    # refused (base: "stays at ... do not fit") or a crumb was turned down for the ladder (fixed)
+    crumbs_refused = re.search(r"\[pool\] stays at \d+ cells: a crumb under --pool-min-grow (\d+) with (\d+) sequences", text)
+    assert re.search(r"\[pool\] stays at \d+ cells: \d+ more do not fit", text) or crumbs_refused, (
+        "the pool never met the fake device's wall: nothing is proven: "
+        f"{[l for l in text.splitlines() if '[pool]' in l][-6:]}")
+
+    crumbs = _crumb_grows(text, WALL_BATCH)
+    assert not crumbs, (
+        "the pool grew by crumbs at the wall - each one re-stages every live cell for a step's worth of cells: "
+        f"{crumbs}; the ladder had a move ({[l for l in text.splitlines() if 'purge' in l or 'suspend' in l][-3:]})")
+
+
+def test_a_refused_grow_hands_the_turn_to_the_ladder_and_never_strands_the_decode():
+    """--pool-min-grow 8192 refuses every fallback grow at this wall. What a refused grow must not do is strand
+    the batch: on 2026-09-18 it drove the n_batch halving retry, a slot's logit row fell outside the decoded
+    sub-batch, and sampling aborted the server - "get_logits_ith: invalid logits id", then a GGML_ASSERT, with
+    the process hung on its port (tools/server/POOL-SCHEDULER.md). Admission now happens before the batch is
+    built and ret = 1 fails one slot; the ladder moves a sequence and the server keeps answering."""
+    log = server_log_path()
+    sp = _mk(log, n_slots=3)
+    sp.n_ctx = 2048
+    sp.n_batch = WALL_BATCH
+    sp.n_predict = WALL_GEN
+    sp.pool_min_grow = 8192
+    sp.n_threads = 1
+    sp.n_gpu_layer = 0
+    sp.debug = True
+    sp.env = {"LLAMA_SERVER_POOL_SELFTEST": WALL_BUDGET + ":0", "CUDA_VISIBLE_DEVICES": ""}
+    sp.start(timeout_seconds=120)
+    try:
+        res = _n_generations(sp, [("A", 1000), ("B", 1000), ("C", 1000)], WALL_GEN)
+        # the server still serves after the wall: a refused grow that stranded the decode would leave the
+        # process spinning on its port with nothing in flight (the 2026-09-18 shape)
+        after = _gen(sp, "Delta. " + _prompt_of(sp, 200), 8)
+        text = _log(sp.log_path)
+    finally:
+        sp.stop()
+
+    for k in "ABC":
+        assert not isinstance(res[k], Exception), f"{k}: the server died: {res[k]!r}"
+        assert res[k].status_code == 200, f"{k}: {res[k].body}"
+    assert after.status_code == 200, f"the server stopped answering after the wall: {after.status_code} {after.body}"
+
+    # PRECONDITION: grows really were refused at the wall, and the ladder answered for them
+    assert re.search(r"\[pool\] stays at \d+ cells: .*a crumb under --pool-min-grow 8192 with \d+ sequences", text), \
+        f"nothing was refused, nothing is proven: {[l for l in text.splitlines() if '[pool]' in l][-6:]}"
+    assert re.search(r"(purging (slot|sequence)|offloaded sequence|suspending)", text), \
+        f"the ladder never moved a sequence for a refused grow: {[l for l in text.splitlines() if '[pool]' in l][-6:]}"
+
+    for bad in ("invalid logits id", "get_logits_ith", "GGML_ASSERT", "fatal error", "terminate called"):
+        assert bad not in text, f"a refused grow aborted the server: {bad!r} in the log"
 
 
 def test_suspended_generation_waits_for_a_batch_of_room():
