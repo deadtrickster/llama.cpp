@@ -3884,6 +3884,14 @@ private:
         return true;
     }
 
+    // [pool] the fewest cells a grow may add: --pool-min-grow, or one batch and never less than a 64th of the pool. A resize re-stages every live cell (3.2 s for 460k cells on the production box), so a grow that adds less pays more than it buys.
+    uint32_t pool_min_grow_cells() const {
+        if (params_base.pool_min_grow > 0) {
+            return (uint32_t) params_base.pool_min_grow;
+        }
+        return std::max<uint32_t>((uint32_t) llama_n_batch(ctx_tgt), pool_size() / 64);
+    }
+
     // cells are short by n_more: grow the pool if the device (after idle ids are given back) can pay for it and
     // the reserve stays. `urgent` may spend the reserve (RULE 1). false: not grown, nothing changed
     bool pool_grow(size_t n_more, bool urgent, const char * why) {
@@ -3894,41 +3902,37 @@ private:
         const uint32_t n_cur = pool_size();
         const size_t   held  = pool_cells_held();
 
-        // a quarter of the pool at a time, unless only the exact need fits
-        std::vector<uint32_t> targets;
-        targets.push_back(pool_pad(n_cur + std::max<size_t>(n_more, n_cur / 4)));
-        if (pool_pad(n_cur + n_more) != targets.back()) {
-            targets.push_back(pool_pad(n_cur + n_more));
-        }
-
-        // [selftest] LLAMA_SERVER_POOL_CRUMB_TEST=1 drops the quarter step, so the exact need is the only candidate
-        // and every grow takes the fallback path. A card's wall is what produces this in production, and the CPU
-        // suite has no device to say no. Test scaffolding only, never set in production
-        static const bool crumb_test = std::getenv("LLAMA_SERVER_POOL_CRUMB_TEST") != nullptr;
-
-        // [pool] the crumb rule: a grow re-stages every live cell (1.6 s for 199k on GLM), so the cells it adds
-        // have to be worth that. At the device's wall the quarter step is refused and the exact need still
-        // fits - 256 cells, padded, for a batch that wanted 5 - and that grow was taken every 6 s, 16 tokens
-        // each, while the ladder had a move that would have ended it. Below --pool-min-grow (n_batch) a
-        // fallback grow is refused when another sequence holds cells the ladder could move; a lone
-        // conversation still gets its crumbs - for it the alternative is rung 3
-        // [pool] crumb rule, OPT-IN (0 = disabled). It defaulted to n_batch and aborted the production server
-        // 2026-09-18: refusing a 256-cell grow at the wall left the decode loop to halve n_batch, and a slot's
-        // logit token fell outside the decoded sub-batch -> "get_logits_ith: invalid logits id" -> a
-        // GGML_ASSERT in sampling. The halving/sampling interaction under a refused grow needs a fix and a red
-        // test before this can default on again; until then it only runs when --pool-min-grow N (N>0) is set.
-        const uint32_t min_grow = (uint32_t) params_base.pool_min_grow;
         size_t n_holders = 0;
         for (const auto & s : seqs) {
             n_holders += s.seq_id >= 0 && !seq_prompt(s).tokens.empty();
         }
 
+        // [pool] the crumb rule: at the wall the quarter step is refused and a 256-cell crumb still fits - taken every ~5 s at 3.2 s a resize, 300 of them, 668 s, ~60% of decode stalled. A crumb is refused only while another sequence holds cells the ladder can move; a lone conversation has no rung that frees its cells, so it keeps its crumbs.
+        const size_t min_grow = n_holders >= 2 ? (size_t) pool_min_grow_cells() : 1;
+        const size_t smallest = std::max(n_more, min_grow);
+
+        // [pool] geometric, and capped by the device: a quarter of the pool, then half of that, ..., never below what this request needs or what the staging is worth. The largest step that fits is the grow; when none does the caller's ladder moves a sequence (pool_make_room, pool_room_for).
+        std::vector<uint32_t> targets;
+        for (size_t step = std::max<size_t>(n_more, n_cur / 4); ; step = std::max(smallest, step / 2)) {
+            const uint32_t n_new = pool_pad(n_cur + step);
+            if (targets.empty() || targets.back() != n_new) {
+                targets.push_back(n_new);
+            }
+            if (step <= smallest) {
+                break;
+            }
+        }
+
+        // [selftest] LLAMA_SERVER_POOL_CRUMB_TEST=1 keeps only the smallest candidate, so every grow takes the fallback path a card's wall produces in production and the CPU suite (no device to say no) can see it. Test scaffolding only.
+        static const bool crumb_test = std::getenv("LLAMA_SERVER_POOL_CRUMB_TEST") != nullptr;
+
         std::string last_str;
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i < targets.size(); ++i) {
                 const uint32_t n_new = targets[i];
-                if (crumb_test && i == 0) {
-                    SRV_DBG("[pool] %u -> %u cells skipped: the quarter step is out of the test's way\n", n_cur, n_new);
+                const bool   smallest_step = i + 1 == targets.size();
+                if (crumb_test && !smallest_step) {
+                    SRV_DBG("[pool] %u -> %u cells skipped: only the smallest step is in the test's way\n", n_cur, n_new);
                     continue;
                 }
                 pool_cost_t need;
@@ -3940,15 +3944,7 @@ private:
 
                 std::string str;
                 if (pool_fits(need, reserve, str)) {
-                    if (min_grow > 0 && i > 0 && n_new - n_cur < min_grow && n_holders >= 2) {
-                        SRV_INF("[pool] stays at %u cells: only %u more fit, a crumb under --pool-min-grow %u with %zu sequences holding cells (%s)\n",
-                                n_cur, n_new - n_cur, min_grow, n_holders, why);
-                        SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_REFUSED__\n");
-                        return false;
-                    }
-                    // [pool] this is the fallback target: the quarter step did not fit, so the cells that do are a
-                    // crumb whose resize re-stages every live cell. A finished conversation gives its cells up for a
-                    // copy instead; rung 1 never runs while a crumb still fits
+                    // [pool] the smallest step the rule allows: a finished conversation gives its cells up for a copy instead, which is cheaper than this resize
                     if (i > 0 && params_base.pool_free_idle_first && pool_evict_resident(/*force*/ false, why)) {
                         SRV_INF("[pool] stays at %u cells: freed a finished conversation's cells instead of growing "
                                 "%u -> %u by a crumb (%s)\n", n_cur, n_cur, n_new, why);
@@ -3971,6 +3967,11 @@ private:
         }
 
         SRV_INF("[pool] stays at %u cells: %zu more do not fit (%s): %s\n", n_cur, n_more, why, last_str.c_str());
+        if (min_grow > n_more && n_holders >= 2) {
+            SRV_INF("[pool] stays at %u cells: a crumb under --pool-min-grow %zu with %zu sequences holding cells is not worth a resize\n",
+                    n_cur, min_grow, n_holders);
+            SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_REFUSED__\n");
+        }
         return false;
     }
 
