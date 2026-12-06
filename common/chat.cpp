@@ -2192,7 +2192,12 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
         // "the first user turn" there puts the state 171k into the conversation and a new one every turn
         if (!msgs.empty() && msgs[0].role == "system") {
             size_t k = 0;
+            // only the system messages are preamble: a leading assistant turn is history, not the head a client
+            // re-sends unchanged, and pinning its end put a second, meaningless pin in every conversation
             while (k < msgs.size() && msgs[k].role == "system") {
+                if (spans.lead_ends.size() < 2) {
+                    spans.lead_ends.push_back(turn_at(k + 1));
+                }
                 k++;
             }
             spans.preamble_end = turn_at(k);

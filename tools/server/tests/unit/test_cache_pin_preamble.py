@@ -313,3 +313,52 @@ def test_the_first_user_turn_does_not_move_and_only_one_preamble_pin_is_kept(tmp
     pins = [int(d) for d in PIN_LINE.findall(text)]
     assert pins, f"nothing was pinned: {[l for l in text.splitlines() if 'pinned' in l][-4:]}"
     assert len(set(pins)) == 1, f"the conversation pinned more than one depth: {sorted(set(pins))}"
+
+
+def test_a_fold_resumes_from_the_prefix_the_next_fold_shares(tmp_path):
+    """A client that folds its history into the leading system block moves the "preamble end" on every fold; what
+    it keeps is the part before the first summary. darwin logged `full re-prefill: shared prefix 25449` and then
+    pinned 30823 - the new block's end - so the next fold, which shares 25449, re-prefilled from 0 again. The
+    shared prefix a refused reuse reports is pinned during that prefill, so the next fold resumes at it."""
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "prod")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "prod.log")
+    server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True)
+    server.start()
+    try:
+        head = [{"role": "system", "content": SYSTEM}]
+        # conversation 1: the head, then a user turn
+        first = chat(server, head + [{"role": "user", "content": USER_A}])
+        # fold A: the same head, a system summary of the conversation so far, then the next user turn
+        fold_a = head + [{"role": "system", "content": "Summary of the conversation: " + FOX * 2},
+                         {"role": "assistant", "content": "understood"},
+                         {"role": "user", "content": "next question, " + USER_A}]
+        res_a = chat(server, fold_a)
+        # fold B: a DIFFERENT summary at the same place - it shares the head and nothing after it
+        fold_b = head + [{"role": "system", "content": "A different summary: " + FOX * 3},
+                         {"role": "assistant", "content": "understood"},
+                         {"role": "user", "content": "another question, " + USER_A}]
+        res_b = chat(server, fold_b)
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    # the stable prefix: the end of the leading block's first message (the head), which the second fold shares
+    spans_seen = [(int(a), int(b)) for a, b, _ in SPANS_LINE.findall(text)]
+    assert spans_seen, f"the task never reported its spans: {[l for l in text.splitlines() if 'spans' in l][-3:]}"
+    stable = min(p for p, _ in spans_seen)
+    assert stable > 0, f"the stable prefix is {stable}: {spans_seen}"
+
+    pins = [int(d) for d in PIN_LINE.findall(text)]
+    assert any(abs(d - stable) <= 2 for d in pins), (
+        f"no checkpoint was pinned at the shared prefix {stable}: pinned {sorted(set(pins))}")
+
+    # the second fold shares the head, so it must resume there and not from 0
+    assert res_b["timings"]["cache_n"] >= stable - 2, (
+        f"the second fold reused {res_b['timings']['cache_n']} of "
+        f"{res_b['timings']['prompt_n'] + res_b['timings']['cache_n']} tokens: it re-prefilled from 0 while the "
+        f"head ({stable} tokens) was shared")
