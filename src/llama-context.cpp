@@ -4469,6 +4469,11 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+    // a batch with no output is left running on the compute stream (the server syncs only when a batch had
+    // one, server-context.cpp:9280) while these rows are copied on the per-thread stream: without this, a
+    // save reads what a running prefill is still writing, and the first device call after a fault reports it
+    synchronize();
+
     llama_io_write_host io(dst, size);
     try {
         return state_write_data(io);
@@ -4479,6 +4484,8 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+    synchronize(); // as state_get_data: a restore must not race a batch that is still running
+
     llama_io_read_host io(src, size);
     try {
         return state_read_data(io);
@@ -4516,6 +4523,8 @@ size_t llama_context::state_seq_get_size_span(llama_seq_id seq_id, llama_pos p0,
 }
 
 size_t llama_context::state_seq_get_data_span(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_pos p0, llama_pos p1) {
+    synchronize(); // the rows of a window are as racy as a whole state, see state_get_data
+
     llama_io_write_host io(dst, size);
 
     try {
@@ -4529,6 +4538,8 @@ size_t llama_context::state_seq_get_data_span(llama_seq_id seq_id, uint8_t * dst
 }
 
 size_t llama_context::state_seq_set_data_span(llama_seq_id seq_id, const uint8_t * src, size_t size) {
+    synchronize(); // as state_set_data
+
     llama_io_read_host io(src, size);
 
     try {
@@ -4555,6 +4566,10 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    // the save of a sequence whose seat was just released: the batch that ran before it may still be on the
+    // compute stream, and these copies are on the per-thread one - see state_get_data
+    synchronize();
+
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -4574,6 +4589,8 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    synchronize(); // as state_seq_get_data
+
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
     try {
