@@ -134,3 +134,12 @@ Two consequences for the scheduler:
    where the abort lives; it goes with the repro harness in place.
 3. The quantum rule for both generations and prefills; `--decode-per-prefill` as a weight.
 4. Delete the ladder's decision code; keep the actions.
+
+## Growth is geometric, and a crumb is refused (2026-12-06)
+
+`pool_grow` tries a quarter of the pool, then half of that, down to the floor - one batch, and never
+less than a 64th of the pool - and when none of those fits the ladder moves a sequence instead. Pulled
+from darwin-0: a 460032-cell pool fully held, three conversations of ~150k, and a 256-cell crumb taken
+every ~5 s at 3.2 s a resize (it re-stages every live cell) - 300 resizes, 668 s, ~60% of decode
+stalled. `--pool-min-grow` sets the floor; its derived default is on. A lone conversation still takes
+crumbs: it has no rung that frees its cells.
