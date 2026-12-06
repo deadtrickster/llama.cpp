@@ -287,6 +287,7 @@ class ServerProcess:
     cache_stage_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
     cache_carry_ckpt_trail: bool | None = None  # [cache-trail] carry the checkpoint states the local store lacks
+    cache_pin_preamble: bool | None = None      # [preamble] checkpoint at the first user turn, pinned
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static

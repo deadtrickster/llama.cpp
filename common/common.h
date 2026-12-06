@@ -751,6 +751,11 @@ struct common_params {
     // only the newest state, and a client that rewrites the tail of its last turn then diverges below every state
     // the record left. Each state is written once, then deduped; off restores the bytes-first-record wear rule
     bool cache_carry_ckpt_trail = true;
+    // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
+    // preamble a client re-sends with every conversation. It is the deepest state a conversation has, so a request
+    // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of
+    // re-prefilling it. Off: no such checkpoint, and the grid/min-step placement alone
+    bool cache_pin_preamble = true;
     // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM
