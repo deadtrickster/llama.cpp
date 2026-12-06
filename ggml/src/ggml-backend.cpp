@@ -634,6 +634,28 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data, 
     buf->iface.get_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
 
+// a tensor's bytes must lie inside the buffer it was allocated from. A tensor whose buffer was freed or
+// rebuilt under it keeps the old address, and the range still looks right against ggml_nbytes() - a device
+// copy through it faults with nothing to say where, a CPU one reads whatever is there. Name both when it does.
+static void ggml_backend_tensor_check_buffer(const char * dir, const struct ggml_tensor * t, size_t offset, size_t size) {
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf == NULL) {
+        return;
+    }
+
+    const char * base = (const char *) ggml_backend_buffer_get_base(buf);
+    const size_t buf_size = ggml_backend_buffer_get_size(buf);
+    const char * data = (const char *) t->data;
+    const size_t nb = ggml_nbytes(t);
+
+    if (base != NULL && (data < base || (size_t) (data - base) + nb > buf_size)) {
+        GGML_ABORT("%s: tensor '%s' lies outside its buffer: data %p, %zu bytes, buffer '%s' base %p size %zu; "
+                   "copy at offset %zu size %zu",
+                dir, t->name, (const void *) data, nb,
+                ggml_backend_buffer_name(buf), (const void *) base, buf_size, offset, size);
+    }
+}
+
 void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void * data,
         const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors) {
     if (n_tensors == 0) {
@@ -654,6 +676,7 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
         GGML_ASSERT(tensor_buf != NULL && "tensor buffer not set");
         GGML_ASSERT(tensors[i]->data != NULL && "tensor not allocated");
         GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor write out of bounds");
+        ggml_backend_tensor_check_buffer("write", tensors[i], offsets[i], sizes[i]);
 
         if (buf == NULL) {
             buf = tensor_buf;
@@ -728,6 +751,7 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
         GGML_ASSERT(tensor_buf != NULL && "tensor buffer not set");
         GGML_ASSERT(tensors[i]->data != NULL && "tensor not allocated");
         GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor read out of bounds");
+        ggml_backend_tensor_check_buffer("read", tensors[i], offsets[i], sizes[i]);
 
         if (buf == NULL) {
             buf = tensor_buf;
