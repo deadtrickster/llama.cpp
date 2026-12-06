@@ -3055,6 +3055,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_MIN_GROW").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-free-idle-first"},
+            {"--no-pool-free-idle-first"},
+            string_format(
+                "[pool] at the device's wall, free a finished conversation's cells before growing the pool by the "
+                "exact need (default: %s)\n"
+                "a crumb grow re-stages every live cell - seconds at the pool sizes production runs - and while a "
+                "crumb still fits the ladder never reaches the rung that would have moved the conversation instead",
+                params.pool_free_idle_first ? "enabled" : "disabled"),
+            [](common_params & params, bool value) {
+                params.pool_free_idle_first = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_FREE_IDLE_FIRST").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-static"},
             "[pool] pin the KV cell count to -c for the life of the server (default: the pool grows for tokens and shrinks for sequence ids under --kv-unified)",
             [](common_params & params) {

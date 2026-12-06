@@ -3882,6 +3882,10 @@ private:
         const uint32_t n_cur = pool_size();
         const bool dft_too = ctx_dft != nullptr && llama_n_ctx(ctx_dft) == n_cur;
 
+        // a resize re-stages every live cell, so what it costs is the number that decides whether a grow or a move
+        // is the cheaper rung of the ladder. Logged on every resize: it is the only place the cost is known
+        const int64_t t_start = ggml_time_us();
+
         if (!llama_set_n_ctx(ctx_tgt, n_new)) {
             return false;
         }
@@ -3890,7 +3894,8 @@ private:
             return false;
         }
 
-        SRV_INF("[pool] %u -> %u cells (%zu held, %zu ids of %u): %s\n", n_cur, n_new, pool_cells_held(), seq_ceiling() - seq_ids_free(), seq_ceiling(), why);
+        SRV_INF("[pool] %u -> %u cells (%zu held, %zu ids of %u, %.1f ms): %s\n", n_cur, n_new, pool_cells_held(),
+                seq_ceiling() - seq_ids_free(), seq_ceiling(), (ggml_time_us() - t_start) / 1000.0, why);
         SRV_DBG("%s", n_new > n_cur ? "__TEST_TAG_POOL_GROW__\n" : "__TEST_TAG_POOL_SHRINK__\n");
 
         return true;
@@ -3913,6 +3918,11 @@ private:
             targets.push_back(pool_pad(n_cur + n_more));
         }
 
+        // [selftest] LLAMA_SERVER_POOL_CRUMB_TEST=1 drops the quarter step, so the exact need is the only candidate
+        // and every grow takes the fallback path. A card's wall is what produces this in production, and the CPU
+        // suite has no device to say no. Test scaffolding only, never set in production
+        static const bool crumb_test = std::getenv("LLAMA_SERVER_POOL_CRUMB_TEST") != nullptr;
+
         // [pool] the crumb rule: a grow re-stages every live cell (1.6 s for 199k on GLM), so the cells it adds
         // have to be worth that. At the device's wall the quarter step is refused and the exact need still
         // fits - 256 cells, padded, for a batch that wanted 5 - and that grow was taken every 6 s, 16 tokens
@@ -3934,6 +3944,10 @@ private:
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i < targets.size(); ++i) {
                 const uint32_t n_new = targets[i];
+                if (crumb_test && i == 0) {
+                    SRV_DBG("[pool] %u -> %u cells skipped: the quarter step is out of the test's way\n", n_cur, n_new);
+                    continue;
+                }
                 pool_cost_t need;
                 if (!pool_grow_cost(n_new, need)) {
                     SRV_INF("[pool] stays at %u cells: a context cannot change its cell count\n", n_cur);
@@ -3947,6 +3961,16 @@ private:
                         SRV_INF("[pool] stays at %u cells: only %u more fit, a crumb under --pool-min-grow %u with %zu sequences holding cells (%s)\n",
                                 n_cur, n_new - n_cur, min_grow, n_holders, why);
                         SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_REFUSED__\n");
+                        return false;
+                    }
+                    // [pool] this is the fallback target: the quarter step did not fit, so the cells that do are a
+                    // crumb, and the resize that takes them re-stages every live cell. A finished conversation
+                    // nobody is decoding gives its cells up for a copy of itself instead, and the ladder's rung 1
+                    // never runs while a crumb still fits
+                    if (i > 0 && params_base.pool_free_idle_first && pool_evict_resident(/*force*/ false, why)) {
+                        SRV_INF("[pool] stays at %u cells: freed a finished conversation's cells instead of growing "
+                                "%u -> %u by a crumb (%s)\n", n_cur, n_cur, n_new, why);
+                        SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_FREED__\n");
                         return false;
                     }
                     if (pool_resize(n_new, why)) {
@@ -7618,10 +7642,24 @@ private:
     }
 
     void prompt_write_through() {
-        // --cache-wt-tokens 0 is "never": no chunk, no record, no idle walk. Row groups used to keep the writer
-        // alive on their own, and a cadence of 0 is a boundary every pass crosses, so the tier wrote a record per
-        // pass with write-through nominally off
-        if (!prompt_cache || prompt_cache->wt_tokens <= 0) {
+        if (!prompt_cache) {
+            return;
+        }
+
+        // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass
+        // is already paid for, and the chunk is bounded. It runs with --cache-wt-tokens 0 as well, because it is
+        // the only thing that finishes a finished conversation's group list: while a walk is pending the sequence
+        // keeps its cells out of the pool (cache_idle_slots leaves it for the walk), and nothing else drives one
+        for (auto * s : seq_evictable()) {
+            if (seq_walk_pending(*s) && prompt_walk_idle(*s)) {
+                break;
+            }
+        }
+
+        // --cache-wt-tokens 0 is "never": no chunk, no record. Row groups used to keep the writer alive on their
+        // own, and a cadence of 0 is a boundary every pass crosses, so the tier wrote a record per pass with
+        // write-through nominally off
+        if (prompt_cache->wt_tokens <= 0) {
             return;
         }
 
@@ -7632,14 +7670,6 @@ private:
         }
 
         prompt_write_pending();
-
-        // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass
-        // is already paid for, and the chunk is bounded
-        for (auto * s : seq_evictable()) {
-            if (seq_walk_pending(*s) && prompt_walk_idle(*s)) {
-                break;
-            }
-        }
     }
 
     // [wear] the held write-through records whose clock has run out. A seat that has finished its prefill is
