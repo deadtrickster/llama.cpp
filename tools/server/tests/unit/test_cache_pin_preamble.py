@@ -28,10 +28,17 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
         pytest.skip(f"test model not available: {MODEL}")
 
     if kw.pop("big_ctx", False):
-        # production's template renders ~250 tokens of boilerplate before the system message; the qwen dummy's
-        # training context is 256, so this route runs on a preset whose context is 2048
-        sp = ServerPreset.tinyllama2()
+        # production's template renders ~250 tokens of boilerplate before the system message, which the qwen
+        # dummy's 256-token context cannot hold. This route needs a context that can AND checkpoints: a recurrent
+        # model (mamba) takes them because its state cannot be rewound, where a pure-attention one takes none
+        sp = ServerProcess()
+        sp.model_hf_repo = "Felladrin/gguf-mamba-130m-hf"
+        sp.model_hf_file = "mamba-130m-hf.Q8_0.gguf"
+        sp.model_alias = "mamba-130m"
+        sp.offline = False
         sp.n_ctx = 2048
+        sp.n_slots = 1
+        sp.kv_unified = True
         sp.n_batch = 64
         sp.n_ubatch = 64
         sp.cache_ram = 16
@@ -232,7 +239,7 @@ def test_both_pins_are_taken_on_every_template_route(tmp_path, route, kw):
         f"{[l for l in text.splitlines() if 'checkpoint' in l or 'spans' in l][-6:]}")
 
 
-SPANS = re.compile(r"message spans: (\d+), first user turn at (-?\d+), last at (-?\d+)")
+SPANS = re.compile(r"message spans: (\d+), preamble end at -?\d+, first user turn at (-?\d+), last at (-?\d+)")
 
 
 def test_production_template_has_user_spans(tmp_path):
@@ -261,3 +268,48 @@ def test_production_template_has_user_spans(tmp_path):
     assert n_spans >= 2, f"only {n_spans} span(s): {m.group(0)}"
     assert first > 0, f"the first user turn is at {first}: the preamble boundary was not found ({m.group(0)})"
     assert last >= first, f"the last user turn ({last}) is above the first ({first}): {m.group(0)}"
+
+
+PIN_LINE = re.compile(r"pinned a context checkpoint at the end of the preamble \(n_tokens = (\d+)\)")
+SPANS_LINE = re.compile(r"message spans: \d+, preamble end at (-?\d+), first user turn at (-?\d+), last at (-?\d+)")
+
+
+def test_the_first_user_turn_does_not_move_and_only_one_preamble_pin_is_kept(tmp_path):
+    """A template renders its newest turn differently from the history turns (a resumed tool conversation's last
+    message carries fields the earlier ones had stripped), so matching a message's own render found the newest
+    user turn while looking for the first: darwin logged `first user turn == last user turn` at 180k on a 180k
+    conversation and a pin per turn. The boundary comes from the render of everything BEFORE the turn now, and a
+    conversation keeps ONE preamble pin, replaced only by a strictly lower depth."""
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "prod")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "prod.log")
+    server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True)
+    server.start()
+    try:
+        messages = [{"role": "system", "content": SYSTEM}]
+        for turn in range(6):
+            # a tool-call turn: an assistant message carrying tool_calls, a tool result, then the user's answer
+            messages.append({"role": "assistant", "content": f"thinking about step {turn}\n\nanswer {turn}"})
+            messages.append({"role": "user", "content": f"step {turn}: " + USER_A})
+            chat(server, messages)
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    spans = [(int(a), int(b), int(c)) for a, b, c in SPANS_LINE.findall(text)]
+    assert len(spans) >= 2, f"the task reported its spans {len(spans)} time(s): {spans}"
+    preambles = {p for p, _, _ in spans}
+    firsts = {f for _, f, _ in spans}
+    assert len(preambles) == 1, f"the preamble boundary moved across turns: {sorted(preambles)}"
+    assert len(firsts) == 1, f"the first user turn moved across turns: {sorted(firsts)}"
+    assert 0 < min(firsts) < max(l for _, _, l in spans), (
+        f"the first user turn ({min(firsts)}) is not below the last ({max(l for _, _, l in spans)}) - the "
+        f"render-match found the newest turn: {spans}")
+
+    pins = [int(d) for d in PIN_LINE.findall(text)]
+    assert pins, f"nothing was pinned: {[l for l in text.splitlines() if 'pinned' in l][-4:]}"
+    assert len(set(pins)) == 1, f"the conversation pinned more than one depth: {sorted(set(pins))}"
