@@ -106,67 +106,61 @@ def test_a_suspended_generation_survives_a_shrink_for_an_id():
     sequence id, the fake device cannot pay for it, the pool gives cells back for it and the raise is
     taken; A resumes and must finish with exactly the tokens it would have produced uninterrupted."""
     with tempfile.TemporaryDirectory() as d:
-        # the reference: the same generation, alone, on a server of its own
-        ref_sp = _mk(os.path.join(d, "ref.log"))
-        ref_sp.start(timeout_seconds=300)
-        try:
-            _wait_ready(ref_sp)
-            prompt_a = _prompt_of(ref_sp, N_A)
-            ref_tokens = _gen(ref_sp, prompt_a, N_GEN)["tokens"]
-        finally:
-            ref_sp.stop()
-        assert len(ref_tokens) == N_GEN, ref_tokens
+        prompt_a, ref_tokens = _reference(d)
 
-        log = os.path.join(d, "server.log")
-        sp = _mk(log)
-        sp.start(timeout_seconds=300)
-        try:
-            _wait_ready(sp)
+        # whether the trade arises depends on when B lands next to A's growth, so the scenario is retried
+        # on a fresh server: a run that never reached the shrink proves nothing and is not a verdict
+        why = "no attempt ran"
+        for attempt in range(3):
+            log = os.path.join(d, f"server{attempt}.log")
+            sp = _mk(log)
+            sp.start(timeout_seconds=300)
+            try:
+                _wait_ready(sp)
 
-            # the pool has to be grown and then under-used before the trade, which is the state the
-            # darwin servers were in (494k cells, 124k held): a deep conversation fills and leaves it
-            filler = _gen(sp, prompt_a, 4)
-            assert filler["tokens"]
+                # the pool has to be grown and then under-used before the trade, which is the state the
+                # darwin servers were in (494k cells, 124k held): a deep conversation fills and leaves it
+                _gen(sp, prompt_a, 4)
 
-            out = {}
+                out = {}
 
-            def run_a():
-                out["a"] = _gen(sp, prompt_a, N_GEN)
+                def run_a():
+                    out["a"] = _gen(sp, prompt_a, N_GEN)
 
-            def run_b():
-                time.sleep(0.05)
-                out["b"] = _gen(sp, PROMPT_B, 40)
+                def run_b():
+                    time.sleep(0.05)
+                    out["b"] = _gen(sp, PROMPT_B, 40)
 
-            ta = threading.Thread(target=run_a)
-            tb = threading.Thread(target=run_b)
-            ta.start()
-            tb.start()
-            for t in (ta, tb):
-                t.join(300)
-            assert not ta.is_alive() and not tb.is_alive(), "a request never came back"
+                ta = threading.Thread(target=run_a)
+                tb = threading.Thread(target=run_b)
+                ta.start()
+                tb.start()
+                for t in (ta, tb):
+                    t.join(300)
+                assert not ta.is_alive() and not tb.is_alive(), "a request never came back"
 
-            text = _log(log)
+                text = _log(log)
+                shrinks = _shrink_lines(text)
+                if not shrinks or not re.search(r"yielded the slot after \d+ tokens", text):
+                    why = (f"attempt {attempt}: the scenario did not arise "
+                           f"(shrinks {shrinks}, suspension {'yes' if 'yielded the slot' in text else 'no'})")
+                    continue
 
-            # the preconditions, from the log: the generation gave its seat up mid-flight and got it back,
-            # and the id trade ran while it was away
-            assert re.search(r"yielded the slot after \d+ tokens", text), \
-                "the generation never yielded its seat: the suspension case did not arise"
-            assert re.search(r"resumed at \d+ generated tokens", text) or "seat_acquire" in text, \
-                "the suspended generation never resumed"
-            shrinks = _shrink_lines(text)
-            assert shrinks, "the pool was never shrunk for a sequence id: the id trade did not run"
-            assert max(h for _, _, h in shrinks) >= N_A, (
-                f"the shrink did not happen while the suspended conversation held its cells ({shrinks})")
-            assert re.search(r"raised the sequence ceiling to (\d+)", text), \
-                "the raise after the shrink was never taken: the production sequence did not arise"
+                assert re.search(r"resumed at \d+ generated tokens", text) or "seat_acquire" in text, \
+                    "the suspended generation never resumed"
+                assert max(h for _, _, h in shrinks) >= N_A, (
+                    f"the shrink did not happen while the suspended conversation held its cells ({shrinks})")
+                assert re.search(r"raised the sequence ceiling to (\d+)", text), \
+                    "the raise after the shrink was never taken: the production sequence did not arise"
 
-            # the property
-            assert out["a"]["tokens"] == ref_tokens, (
-                "a generation suspended through a pool shrink for an id diverged from the "
-                "uninterrupted one:\n"
-                f"  got {out['a']['tokens']}\n  ref {ref_tokens}")
-        finally:
-            sp.stop()
+                assert out["a"]["tokens"] == ref_tokens, (
+                    "a generation suspended through a pool shrink for an id diverged from the "
+                    "uninterrupted one:\n"
+                    f"  got {out['a']['tokens']}\n  ref {ref_tokens}")
+                return
+            finally:
+                sp.stop()
+        pytest.fail(f"the production scenario never arose: {why}")
 
 
 # ---------------------------------------------------------------------------------------------------
