@@ -186,14 +186,17 @@ def test_restored_conversation_survives_a_crash(tmp_path):
         f"A was prefilled from scratch after the crash: prompt_n={t_a3['prompt_n']}, cache_n={t_a3['cache_n']}"
 
 
-# The ladder's one rung drops an entry's draft state (test_cache_ladder.py). Restoring such an entry into a seat
-# whose draft KV still holds the previous conversation leaves the draft at the old positions and every
-# speculative batch fails llama_batch_alloc's position check, so a load that brings no draft must drop the stale.
+# The ladder's one rung sheds an entry's draft state to free RAM (test_cache_ladder.py). A record written from
+# such an entry brings no draft, and a draft's rows are only ever written by decoding the tokens they stand for,
+# so nothing rebuilds the ones below a restored target: production pairs every collapse it logs with a
+# "draft 0.0" record and then reads 0.000 acceptance for hundreds of windows. Two halves answer it - the rung
+# keeps the draft by default (--cache-degrade-keep-draft), and a seat that is restored without one stops drafting
+# for that sequence instead of proposing over the hole, keeping the restore itself.
 
 MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
 
 
-def make_spec_server(cache_dir: str, log_path: str, cache_ram_mib: int) -> ServerProcess:
+def make_spec_server(cache_dir: str, log_path: str, cache_ram_mib: int, keep_draft: bool = True) -> ServerProcess:
     server = ServerPreset.stories15m_moe()
     server.n_slots = 1
     server.n_ctx = 256            # stories15M trains at 256; the server refuses more
@@ -208,6 +211,7 @@ def make_spec_server(cache_dir: str, log_path: str, cache_ram_mib: int) -> Serve
     server.spec_draft_n_min = 4
     server.spec_draft_n_max = 8
     server.log_path = log_path
+    server.cache_degrade_keep_draft = keep_draft
     return server
 
 
@@ -222,12 +226,11 @@ def _tok(server: ServerProcess, text: str, add_special: bool) -> list:
     return r.body["tokens"]
 
 
-def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
+def test_a_shed_entry_keeps_its_draft_so_the_record_carries_it(tmp_path):
     cache_dir = str(tmp_path)
     log_path = server_log_path()
     # a RAM tier that holds a conversation or two at full fidelity and not six (an entry costs about as much
-    # draft KV as target KV): the first one takes the ladder's rung, its draft state dropped, and goes on to
-    # disk before its next turn
+    # draft KV as target KV): the first one comes under pressure and leaves the RAM tier for the disk
     server = make_spec_server(cache_dir, log_path, cache_ram_mib=6)
     server.start(timeout_seconds=120)
     try:
@@ -235,53 +238,44 @@ def test_entry_without_draft_state_loaded_over_a_stale_draft_kv(tmp_path):
         # re-tokenized string of it is a different sequence
         first = _tok(server, _distinct_prompt(0), add_special=True)
 
-        # turn 1: the conversation, prompt plus 8 generated tokens; it is pushed out by five others and
-        # takes the ladder's rung and goes to disk
+        # turn 1: the conversation, prompt plus 8 generated tokens; five others push it out of the RAM tier
         r1 = server.make_request("POST", "/completion", data={
             "prompt": first, "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True,
             "return_tokens": True})
         assert r1.status_code == 200, r1.body
         tail_1 = r1.body["tokens"]
         assert len(tail_1) == 8, r1.body
-        n_entry = len(first) + len(tail_1)
         for i in range(1, 6):
             complete(server, _distinct_prompt(i))
 
-        # turn 2: the same conversation, SHORTER than the entry on disk, prefilled fresh (cache_prompt off,
-        # so the longer entry is not consumed into the seat). The seat now holds a prefix of the entry and
-        # the draft KV tracks the seat, which is the state the rest of this test needs
+        # turn 2: the same conversation and beyond, on the same seat: it asks for the entry the pressure wrote
         r2 = server.make_request("POST", "/completion", data={
-            "prompt": first, "id_slot": 0, "n_predict": 1, "temperature": 0.0, "cache_prompt": False})
-        assert r2.status_code == 200, r2.body
-        n_seat = len(first) + 1
-
-        # turn 3: the conversation exactly as the disk entry has it, and beyond. The longer entry matches
-        # better than the seated prefix and is loaded over it: the target is at n_entry, the draft KV still
-        # at the seat's length
-        r3 = server.make_request("POST", "/completion", data={
             "prompt": first + tail_1 + _tok(server, " And one more thing.", add_special=False),
             "id_slot": 0, "n_predict": 8, "temperature": 0.0, "cache_prompt": True})
-        assert r3.status_code == 200, r3.body
-        timings = r3.body["timings"]
+        assert r2.status_code == 200, r2.body
+        timings = r2.body["timings"]
     finally:
         server.stop()
 
     with open(log_path, errors="replace") as f:
         text = f.read()
 
-    # PRECONDITIONS: the entry lost its draft state on the ladder, and turn 3 loaded it over the shorter seat
-    # (else the draft KV was never a stale prefix under a longer loaded target)
-    assert re.search(r"degraded entry \(\d+ tokens\) level 0 -> 1", text), (
-        "precondition: no entry shed its draft state on the ladder, nothing was loaded without draft state")
-    assert n_seat < n_entry, f"precondition: the seat ({n_seat}) was not shorter than the entry ({n_entry})"
-    assert timings["cache_n"] >= n_entry - 1, (
-        f"precondition: turn 3 did not load the longer entry over the seat: cache_n={timings['cache_n']}, entry={n_entry}, seat={n_seat}")
+    # every whole-state record this server wrote carries its draft: the rung that frees RAM leaves it alone and
+    # the entry goes to disk instead, because a record without it restores a seat that cannot speculate
+    records = re.findall(r" - L2: (?:spilled|wrote through)\s+\d+ tokens \([\d.]+ MiB: main ([\d.]+), draft ([\d.]+)", text)
+    assert records, "precondition: nothing was written to the disk tier:\n" + "\n".join(text.splitlines()[-6:])
+    assert all(float(draft) > 0 for _, draft in records), (
+        "a record was written without its draft: " + repr(records))
+    assert "degraded entry" not in text, (
+        "the ladder shed an entry's draft instead of spilling it: "
+        + "\n".join([l for l in text.splitlines() if "degraded" in l][-3:]))
 
+    # and what came back can speculate: the target and the draft were installed together
+    assert "the entry carries no draft state" not in text, "the restored entry had no draft to install"
+    assert timings["cache_n"] > 0, f"the conversation was prefilled instead of restored: {timings}"
     assert "inconsistent sequence positions" not in text, (
-        "the draft KV kept the seat's shorter positions under the longer loaded target")
-    assert "failed to decode, ret = -1" not in text, "a speculative batch failed on the loaded sequence"
-    assert "continuing without speculation" not in text, "speculation was switched off on the loaded sequence"
-    assert timings.get("draft_n", 0) > 0, f"no tokens were drafted after the load: {timings}"
+        "the draft KV kept the seat's positions under a restored target")
+    assert timings.get("draft_n", 0) > 0, f"nothing was drafted after the restore: {timings}"
 
 
 # A record that DOES carry draft state, installed successfully, must still leave the draft able to speculate.
@@ -329,6 +323,97 @@ def test_record_with_draft_restored_by_a_new_process_still_speculates(tmp_path):
     accepted = t2.get("draft_n_accepted", 0)
     assert accepted > 0, (
         f"the restored record left the draft unable to propose anything accepted: {t2}")
+
+
+# The other half, on the model production runs: an MTP draft, whole-state records (--cache-group-tokens 0), and
+# a record written on a box that does give its draft up for RAM (--no-cache-degrade-keep-draft, the old rung).
+# Restoring that record keeps the conversation - the restore is what the cache is for - and drafts nothing for
+# the sequence, because every proposal over the hole in its draft KV would be rejected.
+
+
+def make_mtp_server(cache_dir: str, log_path: str, keep_draft: bool) -> ServerProcess:
+    server = ServerPreset.small_test()
+    server.n_slots = 1
+    server.n_ctx = 4096
+    server.n_batch = 512
+    server.cache_ram = 16          # a conversation or two, not four: pressure is what sheds a draft
+    server.cache_group_tokens = 0  # whole-state records, which is what the ladder's rung hits
+    server.cache_degrade_keep_draft = keep_draft
+    server.slot_save_path = cache_dir
+    server.cache_disk = 1024
+    server.spec_type = "draft-mtp"
+    server.n_predict = 64
+    server.temperature = 0.0
+    server.n_threads = 8
+    server.log_path = log_path
+    return server
+
+
+def _prose(tag: str, n_words: int = 700) -> str:
+    # deterministic, and no conversation is a prefix of another
+    words = ("the quick brown fox jumps over a lazy dog while a river runs past an old mill "
+             "and the wind lifts dust from a dry road").split()
+    return f"{tag}: " + " ".join(words[i % len(words)] for i in range(n_words))
+
+
+def test_a_draftless_restore_keeps_the_target_and_turns_drafting_off(tmp_path):
+    cache_dir = str(tmp_path)
+    log_a = server_log_path()
+
+    server = make_mtp_server(cache_dir, log_a, keep_draft=False)
+    server.start(timeout_seconds=300)
+    try:
+        r1 = server.make_request("POST", "/completion", data={
+            "prompt": _prose("First"), "id_slot": 0, "n_predict": 16, "temperature": 0.0,
+            "cache_prompt": True})
+        assert r1.status_code == 200, r1.body
+        t1 = r1.body["timings"]
+        assert t1.get("draft_n", 0) > 0, f"precondition: nothing was drafted in the first process: {t1}"
+        # pressure: the conversation above becomes the least recently used entry and takes the ladder's rung
+        for i in range(4):
+            r = server.make_request("POST", "/completion", data={
+                "prompt": _prose(f"Other {i}"), "id_slot": 0, "n_predict": 4, "temperature": 0.0,
+                "cache_prompt": False})
+            assert r.status_code == 200, r.body
+    finally:
+        server.stop()
+
+    with open(log_a, errors="replace") as f:
+        text_a = f.read()
+    assert re.search(r"degraded entry \(\d+ tokens\) level 0 -> 1", text_a), (
+        "precondition: no entry gave its draft up, no draftless record was on offer; last lines:\n"
+        + "\n".join([l for l in text_a.splitlines() if "L2:" in l][-6:]))
+    assert re.search(r" - L2: spilled\s+\d+ tokens \([\d.]+ MiB: main [\d.]+, draft 0\.0", text_a), (
+        "precondition: the record on disk carries a draft, so nothing here is draftless")
+
+    log_b = server_log_path()
+    server2 = make_mtp_server(cache_dir, log_b, keep_draft=False)
+    server2.start(timeout_seconds=300)
+    try:
+        r2 = server2.make_request("POST", "/completion", data={
+            "prompt": _prose("First") + " And one more thing.", "id_slot": 0, "n_predict": 64,
+            "temperature": 0.0, "cache_prompt": True})
+        assert r2.status_code == 200, r2.body
+        t2 = r2.body["timings"]
+    finally:
+        server2.stop()
+
+    with open(log_b, errors="replace") as f:
+        text_b = f.read()
+
+    # the restore stood: the conversation came back rather than being prefilled again, which at production's
+    # depth is minutes of TTFT
+    assert t2["cache_n"] > 0, (
+        f"the draftless record was dropped instead of restored: cache_n={t2['cache_n']}; last lines:\n"
+        + "\n".join(text_b.splitlines()[-6:]))
+    assert re.search(r"the record of \d+ tokens carries no draft state - it installs without one", text_b), (
+        "the restore did not say the draft was missing; last lines:\n" + "\n".join(text_b.splitlines()[-6:]))
+    assert re.search(r"drafting is off for this sequence until it is prefilled again", text_b), (
+        "the seat was not told to stop drafting")
+
+    # and nothing was drafted over the hole: no proposals, no verify batch, nothing wasted
+    assert t2.get("draft_n", 0) == 0, f"the seat drafted over a draft KV with no rows below it: {t2}"
+    assert "inconsistent sequence positions" not in text_b, "a speculative batch failed on the restored sequence"
 
 
 # A draft KV that stops tracking the target rejects every speculative batch, and the seat goes on doing it for

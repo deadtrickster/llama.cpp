@@ -618,6 +618,10 @@ struct server_prompt_cache {
     size_t spill_ckpt_bytes = 0;
     int    spill_ckpt_max   = 8;
 
+    // [cache-ladder] whether the shedding rung leaves the entry its MTP draft state (--cache-degrade-keep-draft).
+    // With it the entry spills instead, which keeps the draft in its record and costs the RAM the spill frees
+    bool degrade_keep_draft = true;
+
     // shed one rung of fidelity from `state`, freeing RAM without making it unusable. false once nothing
     // is left to shed, which is the caller's signal to spill it instead
     bool degrade(server_prompt_cache_state & state);
@@ -728,6 +732,11 @@ struct server_prompt_cache {
     // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows
     // and for a load that installed nothing, and the seat's cursor means different things in the two cases
     bool loaded_state = false;
+
+    // the record installed its target but could not bring its draft (it carries none, or its draft did not fit the
+    // context). The seat restores the conversation all the same - it is the cache's whole point - and stops drafting
+    // for that sequence: every proposal over a hole is rejected, so the calls are pure waste until a prefill
+    bool loaded_no_draft = false;
 
     // sequences whose last chunked snapshot did not land: their seats roll the list back, because the ids it
     // hashed name rows the store never got
