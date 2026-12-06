@@ -2888,6 +2888,10 @@ private:
             // [cache-trail] and whether a record carries the states this store lacks too, which is what keeps a
             // conversation's resume points through a replica hop or a disk round trip
             prompt_cache->carry_ckpt_trail = params_base.cache_carry_ckpt_trail;
+            // the dense band at the top of a record's trail is one grid span: that is the depth promise the grid
+            // makes to a reader, and with the grid off the min-step is the only spacing the seat is held to
+            prompt_cache->ckpt_band_tokens = params_base.checkpoint_grid > 0
+                ? params_base.checkpoint_grid : params_base.checkpoint_min_step;
             // the rung that sheds RAM leaves the entry its draft state unless asked not to: a record without it
             // restores a seat that cannot speculate, and no prefill of it is cheap at the depth a spill is for
             prompt_cache->degrade_keep_draft = params_base.cache_degrade_keep_draft;
