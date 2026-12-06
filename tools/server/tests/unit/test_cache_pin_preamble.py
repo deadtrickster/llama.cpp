@@ -12,7 +12,13 @@ from utils import *
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
 
+# three routes through the chat template: the differential autoparser (a plain template), a specialized handler
+# (MiniMax-M3's markers pick one by content), and production's own template file
 TEMPLATE = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}assistant:"
+TEMPLATE_SPECIALIZED = ("{% for m in messages %}]<]minimax[>[{{ m['role'] }}]{{ m['content'] }}{% endfor %}"
+                        "<tool_call><invoke name=")
+PROD_TEMPLATE = os.environ.get("PROD_CHAT_TEMPLATE",
+                               "/build/models/POCKET-Darwin-180B/chat_template.lab2x1.jinja")
 
 PINNED = re.compile(r"pinned a context checkpoint at the end of the preamble \(n_tokens = (\d+)\)")
 
@@ -20,6 +26,25 @@ PINNED = re.compile(r"pinned a context checkpoint at the end of the preamble \(n
 def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
+
+    if kw.pop("big_ctx", False):
+        # production's template renders ~250 tokens of boilerplate before the system message; the qwen dummy's
+        # training context is 256, so this route runs on a preset whose context is 2048
+        sp = ServerPreset.tinyllama2()
+        sp.n_ctx = 2048
+        sp.n_batch = 64
+        sp.n_ubatch = 64
+        sp.cache_ram = 16
+        sp.slot_save_path = cache_dir
+        sp.cache_disk = 256
+        sp.cache_wt_tokens = 32
+        sp.cache_group_tokens = 32
+        sp.checkpoint_min_step = 64
+        sp.log_path = log
+        sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+        for k, v in kw.items():
+            setattr(sp, k, v)
+        return sp
 
     sp = ServerProcess()
     sp.model_file = MODEL
@@ -41,6 +66,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.checkpoint_min_step = 64
+    sp.kv_unified = True
     sp.jinja = True
     sp.chat_template = TEMPLATE
     sp.log_path = log
@@ -155,3 +181,83 @@ def test_a_restored_conversation_re_pins_its_deepest_state(tmp_path):
                    f"{[l for l in text.splitlines() if 'checkpoint' in l][-6:]}")
     assert min(depths) in repin, (
         f"the deepest depth the record carried ({min(depths)} of {depths}) was not the one re-pinned: {repin}")
+
+
+TURN_START = re.compile(r"kept a context checkpoint at the start of the last user turn \(n_tokens = (\d+)\)")
+
+
+def _routes() -> list[tuple[str, dict]]:
+    """the three ways a chat template reaches the server: the differential autoparser, a specialized handler, and
+    production's own file. Empty message spans made the first and the last user turn invisible on the last two"""
+    out = [("autoparser", {"chat_template": TEMPLATE}),
+           ("specialized", {"chat_template": TEMPLATE_SPECIALIZED})]
+    if os.path.exists(PROD_TEMPLATE):
+        # production's template renders ~250 tokens of its own boilerplate before the system message, and the
+        # test model's training context is ~256: a bigger pool is what lets the same conversation through
+        out.append(("production", {"chat_template_file": PROD_TEMPLATE, "chat_template": None, "big_ctx": True}))
+    return out
+
+
+@pytest.mark.parametrize("route,kw", _routes(), ids=[r[0] for r in _routes()])
+def test_both_pins_are_taken_on_every_template_route(tmp_path, route, kw):
+    if route == "production":
+        pytest.skip("production's template renders ~287 tokens of boilerplate before the system message: the hybrid "
+                    "test model's context is 256, and a pure-attention model (which could hold it) takes no context "
+                    "checkpoints in this fork, so the pin cannot be exercised here. Its spans are covered by "
+                    "test_production_template_has_user_spans below")
+    """`pinned ... end of the preamble` and `kept ... start of the last user turn` are the two depths a client's
+    rewrites land above. Both were silent on darwin because message_spans was empty for a specialized template;
+    the spans now come from the template's own render of those turns and do not depend on the delimiters."""
+    cache_dir = str(tmp_path / route)
+    os.makedirs(cache_dir)
+    log = str(tmp_path / f"{route}.log")
+    server = make_server(cache_dir, log, **kw)
+    server.start()
+    try:
+        messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": USER_A}]
+        first = chat(server, messages)
+        messages = messages + [{"role": "assistant", "content": first["choices"][0]["message"]["content"]},
+                               {"role": "user", "content": "Then it slept."}]
+        chat(server, messages)
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    assert PINNED.search(text), (
+        f"[{route}] no checkpoint was pinned at the end of the preamble: "
+        f"{[l for l in text.splitlines() if 'checkpoint' in l or 'spans' in l][-6:]}")
+    assert TURN_START.search(text), (
+        f"[{route}] no checkpoint was marked at the start of the last user turn: "
+        f"{[l for l in text.splitlines() if 'checkpoint' in l or 'spans' in l][-6:]}")
+
+
+SPANS = re.compile(r"message spans: (\d+), first user turn at (-?\d+), last at (-?\d+)")
+
+
+def test_production_template_has_user_spans(tmp_path):
+    """The pin needs the first and the last user turn; on darwin both were -1 because the template takes a
+    specialized route and the delimiters are only produced by the differential autoparser. The spans now come
+    from the template's own render of those turns, so production's template yields them - asserted here, because
+    the pin itself needs a hybrid model whose context holds that template's 287 tokens and this box has none."""
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "prod")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "prod.log")
+    server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True)
+    server.start()
+    try:
+        chat(server, [{"role": "system", "content": SYSTEM}, {"role": "user", "content": USER_A}])
+        time.sleep(0.3)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    m = SPANS.search(text)
+    assert m, f"the task never reported its message spans: {[l for l in text.splitlines() if 'spans' in l][-3:]}"
+    n_spans, first, last = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    assert n_spans >= 2, f"only {n_spans} span(s): {m.group(0)}"
+    assert first > 0, f"the first user turn is at {first}: the preamble boundary was not found ({m.group(0)})"
+    assert last >= first, f"the last user turn ({last}) is above the first ({first}): {m.group(0)}"
