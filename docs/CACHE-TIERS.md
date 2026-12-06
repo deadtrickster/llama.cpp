@@ -137,6 +137,17 @@ pins it - the thinning and the count cap both leave a pinned depth alone - and b
 conversation has, a record carries it as its deepest rung. A request that shares only the preamble then resumes at
 it instead of prefilling from 0. `--no-cache-pin-preamble` leaves placement to the grid and the min-step schedule.
 
+A client that folds its history does not put the boundary at the preamble's end: letibot's fold moves the summary
+*inside* the leading system message, and production's template renders the tools block and the client's system
+content as one block (`<tools>..</tools>`, the reminder, then the client's text), so that block has no boundary
+inside it and its end moves on every fold. What stays is the prefix the fold shares with what was cached - a depth
+no message end marks. When a reuse is refused the server measures that prefix (`full re-prefill: shared prefix N`)
+and takes and pins a state at N during the re-prefill, so the next fold resumes there. darwin-1 logged
+`shared prefix 26038` against checkpoints at 29998 and above, and pinned only 54628, the moving end of the block:
+the break landed on 26038 and the too-close rule accepted it, but the gate above that skips ordinary mid-prompt
+checkpoints had no term for a boundary which is not a user start, so no state was taken and the next fold prefilled
+those 26k again.
+
 ### `--cache-record-shape`: the form of a snapshot
 
 A conversation written when its turn ends, when it is evicted or when the server stops is written `grouped`

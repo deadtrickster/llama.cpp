@@ -9758,8 +9758,14 @@ private:
                         // [preamble] and the chunk that holds the end of the preamble, so its break can fire
                         const bool reaches_preamble_end = preamble_pos >= n_tokens_start && preamble_pos < n_tokens_start + n_batch;
 
+                        // [fold] and the two boundaries that are not a user start and not the preamble's end: the
+                        // break lands the NEXT batch on them, and this gate - which runs before the too-close one
+                        // below that does accept them - dropped the checkpoint before it was taken. Production hit
+                        // exactly this (darwin-1 on rel-27, task 98: `full re-prefill: shared prefix 26038`, and
+                        // the only pin was 54628, the moving end of the leading block): the state at the prefix
+                        // the next fold shares was never created, so the next fold re-prefilled it again
                         if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
-                            !reaches_last_user && !reaches_preamble_end) {
+                            !reaches_last_user && !reaches_preamble_end && !is_reprefill_start && !is_lead_end) {
                             do_checkpoint = false;
                         }
                     }
