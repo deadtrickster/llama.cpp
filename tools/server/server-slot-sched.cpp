@@ -5753,6 +5753,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.checkpoints         =*/ prompt.checkpoints,
             /*.lora                =*/ prompt.lora,
             /*.pinned_n_tokens     =*/ prompt.pinned_n_tokens,
+            /*.preamble_pin        =*/ prompt.preamble_pin,
             /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
             /*.deep_reuse          =*/ prompt.deep_reuse,
         },
