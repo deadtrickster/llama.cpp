@@ -20,6 +20,7 @@
 #include "llama.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -46,7 +47,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
+    // KPOOL_TEST_NGL: run the same shape on a card, for compute-sanitizer
+    const char * ngl_env = getenv("KPOOL_TEST_NGL");
+    mp.n_gpu_layers = ngl_env != nullptr ? atoi(ngl_env) : 0;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     CHECK(model, "failed to load %s", argv[1]);
     const llama_vocab * vocab = llama_model_get_vocab(model);
