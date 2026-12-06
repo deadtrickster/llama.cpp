@@ -1198,6 +1198,40 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
+    // what a batched read was: the device it reads, how many sections, and the host window they land in. The
+    // last line before a fault names the save that died, and a dst base seen before is a slab reused while
+    // an earlier copy was still landing in it. Loud only for the big batches, which are the ones that fault.
+    {
+        int cur = -1;
+        (void) cudaGetDevice(&cur);
+
+        size_t bytes = 0;
+        char * dst_lo = n_tensors ? (char *) data[0] : nullptr;
+        char * dst_hi = dst_lo;
+
+        for (size_t i = 0; i < n_tensors; i++) {
+            bytes += sizes[i];
+            dst_lo = (char *) data[i] < dst_lo ? (char *) data[i] : dst_lo;
+            if ((char *) data[i] + sizes[i] > dst_hi) {
+                dst_hi = (char *) data[i] + sizes[i];
+            }
+        }
+
+        const char * fmt = "get_n: buffer '%s' base %p size %zu, buffer device %d, current device %d, "
+                           "%zu section(s), %.3f MiB, dst %p..%p\n";
+        const char * bname = ggml_backend_buffer_name(buffer);
+        const void * bbase = ggml_backend_buffer_get_base(buffer);
+        const size_t bsize = ggml_backend_buffer_get_size(buffer);
+
+        if (n_tensors >= 1024) {
+            GGML_LOG_WARN(fmt, bname, bbase, bsize, ctx->device, cur, n_tensors,
+                          bytes / (1024.0 * 1024.0), (const void *) dst_lo, (const void *) dst_hi);
+        } else {
+            GGML_LOG_DEBUG(fmt, bname, bbase, bsize, ctx->device, cur, n_tensors,
+                           bytes / (1024.0 * 1024.0), (const void *) dst_lo, (const void *) dst_hi);
+        }
+    }
+
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
