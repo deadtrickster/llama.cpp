@@ -129,11 +129,13 @@ tokens - so the only prefix a compaction shares is that preamble. Production log
 prefix 25562..25632, cached ~250k, checkpoints from n=32768/98304 up`: no state sat at the end of it, so 25k
 tokens were re-prefilled every time.
 
-The first user turn's start is that boundary, from the chat template's own message spans. With this on (default)
-the prompt loop breaks there, takes a checkpoint and pins it - the thinning and the count cap both leave a pinned
-depth alone - and because it is the deepest state the conversation has, a record carries it as its deepest rung.
-A request that shares only the preamble then resumes at it instead of prefilling from 0. `--no-cache-pin-preamble`
-leaves placement to the grid and the min-step schedule.
+The first user turn's start is that boundary. It comes from the template's own render of that message, not from the
+prompt's delimiters: those are only produced for a template that reaches the differential autoparser, and a
+template a specialized handler owns (production's does) produces none - which is why both the preamble pin and the
+turn-start mark were silent before. With this on (default) the prompt loop breaks there, takes a checkpoint and
+pins it - the thinning and the count cap both leave a pinned depth alone - and because it is the deepest state the
+conversation has, a record carries it as its deepest rung. A request that shares only the preamble then resumes at
+it instead of prefilling from 0. `--no-cache-pin-preamble` leaves placement to the grid and the min-step schedule.
 
 ### `--cache-record-shape`: the form of a snapshot
 

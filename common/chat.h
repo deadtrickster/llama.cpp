@@ -471,6 +471,11 @@ class common_chat_session {
 
     const common_chat_msg_delimiters & message_delimiters() const { return delimiters; }
 
+    // where the user turns begin, in prompt tokens: the first user turn (the end of the system/tools preamble) and
+    // the last. Found from the template's own render of those messages, so it does not depend on the delimiters
+    // being extractable - a specialized handler produces none, and then first/last_user_message_pos() were -1
+    const common_chat_msg_spans & message_spans() const { return spans; }
+
     void apply_sampling(common_params_sampling & sampling) const;
 
     bool has_template() const { return templated; }
@@ -493,6 +498,11 @@ class common_chat_session {
 
     common_chat_parser_params  parser_params;
     common_chat_msg_delimiters delimiters;
+    common_chat_msg_spans      spans;
+    bool                       spans_filled = false;
+    // what message_spans() needs to render a message in context, kept from the constructor
+    const common_chat_templates * tmpls = nullptr;
+    common_chat_templates_inputs  inputs;
     common_chat_input          input;
     common_chat_msg            result;
     bool                       templated = false;

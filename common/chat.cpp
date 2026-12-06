@@ -2155,6 +2155,57 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
 
     templated    = true;
     prompt_parts = std::move(applied.prompt);
+
+    // keep what a span needs to render one message in context, and take the user-turn starts from the template's
+    // own render of them: the delimiters are only produced by the differential autoparser, and a specialized
+    // handler gives none, which left first_user_message_pos()/last_user_message_pos() at -1 for those templates
+    this->tmpls  = tmpls;
+    this->inputs = inputs;
+
+    if (vocab != nullptr) {
+        const std::string full = prompt_parts.str();
+        const auto & msgs = inputs.messages;
+
+        const auto add_turn = [&](size_t k) {
+            if (k >= msgs.size() || full.empty()) {
+                return;
+            }
+            const std::vector<common_chat_msg> past(msgs.begin(), msgs.begin() + k);
+            const std::string one = common_chat_format_single(tmpls, past, msgs[k], /*add_ass*/ false, inputs.use_jinja);
+            if (one.empty()) {
+                return;
+            }
+            // the last turn is searched from the end: a conversation repeats its wording, and the first hit is
+            // some earlier turn's
+            size_t off = k + 1 == msgs.size() ? full.rfind(one) : full.find(one);
+            if (off == std::string::npos) {
+                return;
+            }
+            // one token of slack below the turn's marker: the checkpoint must sit at or under the boundary, and
+            // this tokenization is not the server's (it may differ by BOS)
+            // plain tokenization, the same the server does on the prompt: common_chat_input_tokenize() drops the
+            // pieces that do not round-trip their text, and for some vocabularies that is most of them
+            size_t n = common_tokenize(vocab, full.substr(0, off), /*add_special*/ false, /*parse_special*/ true).size();
+            if (n > 0) {
+                n--;
+            }
+            spans.add(COMMON_CHAT_ROLE_USER, n, 0);
+        };
+
+        for (size_t k = 0; k < msgs.size(); k++) {
+            if (msgs[k].role == "user") {
+                add_turn(k);
+                break;
+            }
+        }
+        for (size_t k = msgs.size(); k-- > 0; ) {
+            if (msgs[k].role == "user") {
+                add_turn(k);
+                break;
+            }
+        }
+        spans_filled = !spans.spans.empty();
+    }
     result.role  = "assistant";
 
     grammar_text           = std::move(applied.grammar);
