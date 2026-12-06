@@ -1307,6 +1307,17 @@ struct server_slot {
         s.prompt.clear();
         prompt.tokens.has_mtmd = mctx != nullptr;
 
+        // what the sequence brought to the seat, before any reuse touches it: a conversation restored with four
+        // states and seated with one lost them on the way here, and nothing else says so at INFO
+        if (!prompt.checkpoints.empty()) {
+            std::string depths;
+            for (const auto & c : prompt.checkpoints) {
+                depths += string_format("%s[n=%" PRId64 " task %d]", depths.empty() ? "" : " ", c->n_tokens, c->id_task);
+            }
+            SLT_INF(*this, "seated with %d checkpoint state(s) of %d tokens:%s\n",
+                    (int) prompt.checkpoints.size(), prompt.n_tokens(), depths.c_str());
+        }
+
         wt_n_tokens   = s.wt_n_tokens;  // and it comes back with the prompt it describes
         s.wt_n_tokens = 0;
         wt_groups     = std::move(s.wt_groups);
@@ -6276,6 +6287,8 @@ private:
             std::list<std::shared_ptr<const common_prompt_checkpoint>> kept;
 
             int64_t keep_dist = 0; // distance from the tip of the last checkpoint kept
+            int     n_thinned = 0; // the states this pass takes, and which: see the line below the loop
+            std::string thinned;
 
             for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
                 const int64_t dist = tip - (*it)->n_tokens;
@@ -6301,6 +6314,17 @@ private:
 
                 SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", dist = %" PRId64 ", size = %.3f MiB)\n",
                         (*it)->pos_min, (*it)->pos_max, (*it)->n_tokens, dist, (float) (*it)->size() / 1024 / 1024);
+                n_thinned++;
+                thinned += string_format("%s[n=%" PRId64 ", dist %" PRId64 ", task %d]", thinned.empty() ? "" : " ",
+                        (*it)->n_tokens, dist, (*it)->id_task);
+            }
+
+            // a restored seat's states carry id_task -1 and sit a span apart, so this rule - which doubles the
+            // distance from the first other-task state it keeps - can take most of them in one pass. Which depths
+            // is what the four-restored-one-left report needs, and TRC is not printed in production
+            if (n_thinned > 0) {
+                SLT_INF(slot, "thinned %d context checkpoint(s) as too close, tip %" PRId64 ", kept %d:%s\n",
+                        n_thinned, tip, (int) kept.size(), thinned.c_str());
             }
 
             slot.prompt.checkpoints = std::move(kept);
@@ -7546,6 +7570,15 @@ private:
         }
         const int gt = prompt_cache->group_tokens;
         const auto & groups = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
+        const int  written  = s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
+
+        // a whole-state record names no group list: the seat's written point is a length and its list is empty.
+        // There is no window to write - its rows are that record's own payload - and counting them as backlog
+        // walked a 212694-token restore from window 0, re-extracting every row into the packs
+        if (groups.empty() && written > 0) {
+            return 0;
+        }
+
         return std::max(0, (int) prompt.n_tokens() / gt - (int) groups.size());
     }
 
