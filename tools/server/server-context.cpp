@@ -9242,14 +9242,24 @@ private:
 
                             {
                                 // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
+                                std::string dropped;
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = **it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        dropped += string_format("%s[n=%" PRId64 ", pos %d..%d]", dropped.empty() ? "" : " ",
+                                                cur.n_tokens, cur.pos_min, cur.pos_max);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;
                                     }
+                                }
+                                // a seat that came back with four states and holds one at the next turn lost them
+                                // here or in create_checkpoint's thinning, and this is the line that says which
+                                if (!dropped.empty()) {
+                                    SLT_INF(slot, "dropped %d context checkpoint(s) above the new prefix %d (pos_next %d):%s | kept %d\n",
+                                            (int) std::count(dropped.begin(), dropped.end(), '['), n_prefix, pos_next,
+                                            dropped.c_str(), (int) slot.prompt.checkpoints.size());
                                 }
                             }
                         }

@@ -1124,8 +1124,15 @@ static size_t l2_drop_carried_ckpts(server_prompt & prompt, const l2_carried_fn 
 
 // whether the entry's RAM copy of the checkpoint at this depth is a second copy, i.e. its record carries the state
 static bool l2_ckpt_is_carried(const server_prompt_cache_state & state, int64_t n_tokens) {
-    return std::any_of(state.spilled_checkpoints.begin(), state.spilled_checkpoints.end(),
-            [&](const common_prompt_checkpoint & m) { return m.n_tokens == n_tokens; });
+    for (size_t i = 0; i < state.spilled_checkpoints.size() && i < state.spilled_ckpt_bytes.size(); ++i) {
+        // listed is not carried: l2_set_spilled_ckpts keeps only the depths with bytes behind them, and a record
+        // that names a depth with no state is a resume point nowhere - the entry's own buffer is the only copy
+        if (state.spilled_checkpoints[i].n_tokens == n_tokens) {
+            return state.spilled_ckpt_bytes[i] > 0;
+        }
+    }
+
+    return false;
 }
 
 // cut a prompt to the state it held at `n_tokens`: the tokens, and only the checkpoints, pins and turn starts
@@ -2299,6 +2306,27 @@ bool server_prompt_cache::shed_checkpoints() {
 
     SRV_INF(" - cache ladder: giving back the %zu checkpoint state(s) of the %d-token entry on disk (%s), the record carries them\n",
             best_n, best->prompt.n_tokens(), best->spill_path.c_str());
+
+    // each depth it takes, and the bytes the record says it has for that depth: a depth dropped on 0 bytes is a
+    // resume point no record can give back, which is what this line exists to make visible
+    {
+        std::string depths;
+        for (const auto & c : best->prompt.checkpoints) {
+            if (!l2_ckpt_is_carried(*best, c->n_tokens)) {
+                continue;
+            }
+            uint64_t bytes = 0;
+            for (size_t i = 0; i < best->spilled_checkpoints.size() && i < best->spilled_ckpt_bytes.size(); ++i) {
+                if (best->spilled_checkpoints[i].n_tokens == c->n_tokens) {
+                    bytes = best->spilled_ckpt_bytes[i];
+                    break;
+                }
+            }
+            depths += string_format("%s[n=%d, %llu B]", depths.empty() ? "" : " ", (int) c->n_tokens,
+                    (unsigned long long) bytes);
+        }
+        SRV_INF(" - cache ladder: shed depths:%s\n", depths.c_str());
+    }
 
     // what goes is a second copy: the restore that wants one reads it back out of the record (or the checkpoint
     // store it names) into this same list, so the entry keeps the depths it offers and loses only the wait. A depth
@@ -4748,10 +4776,20 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     f.close();
 
     if (ckpt_restored > 0) {
+        // every depth the record holds, with the bytes its section carries for it: a depth listed with 0 bytes is a
+        // resume point the record does not have, and a seat left with fewer states than this line lists lost them
+        // after the install, not in the read
+        std::string depths;
+        for (size_t i = 0; i < meta.spilled_checkpoints.size(); ++i) {
+            depths += string_format("%s[n=%d, %llu B]", depths.empty() ? "" : " ",
+                    (int) meta.spilled_checkpoints[i].n_tokens,
+                    (unsigned long long) (i < meta.spilled_ckpt_bytes.size() ? meta.spilled_ckpt_bytes[i] : 0));
+        }
+
         const auto & ckpts = *sink.ckpts;
-        SRV_INF(" - L2: restored %zu checkpoint state%s with the entry (%d tokens), the newest at %d tokens\n",
+        SRV_INF(" - L2: restored %zu checkpoint state%s with the entry (%d tokens), the newest at %d tokens; record depths:%s\n",
                 ckpt_restored, ckpt_restored == 1 ? "" : "s", (int) meta.n_tokens,
-                (int) ckpts.back()->n_tokens);
+                (int) ckpts.back()->n_tokens, depths.c_str());
     }
 
     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
