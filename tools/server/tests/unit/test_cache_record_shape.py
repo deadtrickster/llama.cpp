@@ -127,11 +127,13 @@ RESTORED_CKPT = re.compile(r"restored (\d+) checkpoint state")
 def test_checkpoint_states_land_in_the_store_once(tmp_path):
     """Every pass rewrote the carried checkpoint states with the record, though a state never changes once
     captured. A record now names them in the checkpoint store and carries none of their bytes; the store
-    writes each state once, however many records name it, and a restart restores them from there."""
+    writes each state once, however many records name it, and a restart restores them from there. The wear
+    rule below is what --no-cache-carry-ckpt-trail selects: one state's bytes per record, at most."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "named.log")
     server = record_server(cache_dir, log)
+    server.cache_carry_ckpt_trail = False
     server.start()
 
     try:
@@ -195,12 +197,13 @@ def test_checkpoint_states_land_in_the_store_once(tmp_path):
 
 def test_a_record_carries_only_the_newest_checkpoint_state(tmp_path):
     """The checkpoint grid moves with every pass, so a record that carried up to four states found all of them
-    new: at 200k tokens that is 481 MiB of the record, every record. A record now carries the newest state and
-    names an older one only where the store already has it, so a pass writes one state's bytes at most."""
+    new: at 200k tokens that is 481 MiB of the record, every record. --no-cache-carry-ckpt-trail keeps that
+    rule: the newest state's bytes and an older one only where the store already has it."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "newest.log")
     server = record_server(cache_dir, log)
+    server.cache_carry_ckpt_trail = False
     server.start()
 
     try:
