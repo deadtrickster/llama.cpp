@@ -716,6 +716,7 @@ struct server_slot {
     std::string admit;                 // how this conversation reached the seat, for the heal line
     bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
     int32_t     last_spans_task        = -1;    // the last task whose message spans this seat reported
+    int64_t     reprefill_from         = -1;    // the prefix a refused reuse shared with the cached prompt
 
     // [draft-state] the restored state came without a draft, so this seat drafts nothing: a draft over a hole below
     // its own rows is rejected on every step, and the calls are the only cost speculation still has. A prefill
@@ -9268,6 +9269,11 @@ private:
                                 }
 
                                 if (reuse.n_past == 0 && !reuse.ckpt) {
+                                    // the prefix this prompt shares with the cached one is what the NEXT variant of it
+                                    // will share too (a client that folds its history into the leading block moves
+                                    // everything after it): a checkpoint there is the one that stops the next
+                                    // re-prefill from 0
+                                    slot.reprefill_from = n_prefix > 0 ? n_prefix : -1;
                                     // a re-prefill from token 0 of a conversation that shared a prefix is the costliest outcome: say why
                                     std::string ck_list;
                                     for (const auto & c : slot.prompt.checkpoints) {
@@ -9623,6 +9629,22 @@ private:
                             break;
                         }
 
+                        // [fold] and where the next variant of this prompt diverges: the prefix this one shared
+                        // with what was cached
+                        if (do_checkpoint && slot.reprefill_from > 0 && slot.prompt.n_tokens() == slot.reprefill_from) {
+                            break;
+                        }
+
+                        if (do_checkpoint) {
+                            bool at_lead_end = false;
+                            for (const auto at : spans.lead_ends) {
+                                at_lead_end = at_lead_end || slot.prompt.n_tokens() == at;
+                            }
+                            if (at_lead_end) {
+                                break;
+                            }
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -9695,6 +9717,13 @@ private:
                     const bool is_first_user_message = near_turn(n_tokens_start, first_user_pos);
                     // the preamble's end is not a user start, so nothing else lets a checkpoint be taken there
                     const bool is_preamble_start = near_turn(n_tokens_start, preamble_pos);
+                    const bool is_reprefill_start = slot.reprefill_from > 0 && near_turn(n_tokens_start, slot.reprefill_from);
+                    // and the end of each message inside the leading block: a fold keeps the prefix before its
+                    // first summary, and that boundary is not a user start either
+                    bool is_lead_end = false;
+                    for (const auto at : spans.lead_ends) {
+                        is_lead_end = is_lead_end || near_turn(n_tokens_start, at);
+                    }
                     const bool is_sched_start = is_checkpoint_due(n_tokens_start);
                     const bool is_grid_start = is_grid_point(n_tokens_start);
                     const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
@@ -9752,7 +9781,8 @@ private:
                     // equal (the default), so it passes on >=: requiring strictly more would drop every other one
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || is_first_user_message || is_preamble_start || near_prompt_end || is_divergence_start ||
+                            is_last_user_message || is_first_user_message || is_preamble_start || is_reprefill_start ||
+                            is_lead_end || near_prompt_end || is_divergence_start ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
                             (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
@@ -9782,19 +9812,36 @@ private:
                         // misses it for good
                         const int64_t made = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
 
-                        if (near_turn(made, preamble_pos) && !slot.prompt.checkpoints.empty()) {
+                        // every depth worth pinning: the end of the leading block, the end of each leading
+                        // message (a fold keeps the prefix before its first summary), and the prefix this prompt
+                        // shared with the cached one when the reuse was refused
+                        std::vector<int64_t> pin_want;
+                        for (const auto at : spans.lead_ends) {
+                            pin_want.push_back(at);
+                        }
+                        if (preamble_pos >= 0) {
+                            pin_want.push_back(preamble_pos);
+                        }
+                        if (slot.reprefill_from > 0) {
+                            pin_want.push_back(slot.reprefill_from);
+                        }
+
+                        if (!pin_want.empty() && !slot.prompt.checkpoints.empty() &&
+                            std::find(pin_want.begin(), pin_want.end(), made) != pin_want.end()) {
                             // the preamble's checkpoint is the deepest state a conversation has, and the one a
                             // compaction resumes from: pin it so neither the thinning nor the cap takes it. ONE of
                             // them, replaced only by a strictly lower depth: a pin per turn is a full state per
                             // turn, and a bound that grows with the conversation is not a bound
                             auto & pinned = slot.prompt.pinned_n_tokens;
-                            if (slot.prompt.preamble_pin < 0 || made < slot.prompt.preamble_pin) {
-                                const int64_t old = slot.prompt.preamble_pin;
-                                if (old >= 0) {
-                                    pinned.erase(std::remove(pinned.begin(), pinned.end(), old), pinned.end());
-                                }
-                                slot.prompt.preamble_pin = made;
+                            if (std::find(pinned.begin(), pinned.end(), made) == pinned.end()) {
                                 pinned.push_back(made);
+                                slot.prompt.preamble_pin = made;
+                                // two is what a fold and a retry need; more is a state the thinning may never take
+                                // for every turn of a long session
+                                std::sort(pinned.begin(), pinned.end());
+                                while (pinned.size() > 2) {
+                                    pinned.pop_back();
+                                }
                             }
                             SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", made);
                         }
@@ -9813,6 +9860,9 @@ private:
 
                     if (is_divergence_start || slot.prompt.n_tokens() > slot.divergence_n) {
                         slot.divergence_n = -1;
+                    }
+                    if (slot.reprefill_from > 0 && slot.prompt.n_tokens() > slot.reprefill_from) {
+                        slot.reprefill_from = -1;
                     }
                 }
 
