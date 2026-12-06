@@ -3964,9 +3964,8 @@ private:
                         return false;
                     }
                     // [pool] this is the fallback target: the quarter step did not fit, so the cells that do are a
-                    // crumb, and the resize that takes them re-stages every live cell. A finished conversation
-                    // nobody is decoding gives its cells up for a copy of itself instead, and the ladder's rung 1
-                    // never runs while a crumb still fits
+                    // crumb whose resize re-stages every live cell. A finished conversation gives its cells up for a
+                    // copy instead; rung 1 never runs while a crumb still fits
                     if (i > 0 && params_base.pool_free_idle_first && pool_evict_resident(/*force*/ false, why)) {
                         SRV_INF("[pool] stays at %u cells: freed a finished conversation's cells instead of growing "
                                 "%u -> %u by a crumb (%s)\n", n_cur, n_cur, n_new, why);
@@ -7646,10 +7645,9 @@ private:
             return;
         }
 
-        // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass
-        // is already paid for, and the chunk is bounded. It runs with --cache-wt-tokens 0 as well, because it is
-        // the only thing that finishes a finished conversation's group list: while a walk is pending the sequence
-        // keeps its cells out of the pool (cache_idle_slots leaves it for the walk), and nothing else drives one
+        // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass is
+        // already paid for and the chunk is bounded. It runs with --cache-wt-tokens 0 too, because it is what
+        // finishes a finished conversation's list, and cache_idle_slots leaves that sequence's cells for the walk
         for (auto * s : seq_evictable()) {
             if (seq_walk_pending(*s) && prompt_walk_idle(*s)) {
                 break;
@@ -9508,10 +9506,9 @@ private:
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message, is due on the checkpoint_min_step schedule, sits on the grid, or we are near the
                         // end of the prompt
-                        // [turn-start] or the last user message falls inside this chunk: the batch cannot break at it
-                        // unless checkpointing is on for the chunk that contains it, and --prefill-chunk cuts a long
-                        // prefill into chunks that start nowhere in particular. Without this the state at the start of
-                        // the new user turn - the point the next client rewrite diverges above - is never taken
+                        // [turn-start] or the last user message falls inside this chunk: nothing breaks there unless
+                        // checkpointing is on for the chunk that holds it, and --prefill-chunk cuts a long prefill into
+                        // chunks that start nowhere in particular
                         const bool reaches_last_user = last_user_pos >= n_tokens_start && last_user_pos < n_tokens_start + n_batch;
 
                         if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&

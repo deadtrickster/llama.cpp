@@ -100,7 +100,8 @@ def test_a_peer_record_carries_the_checkpoint_trail_its_store_lacks(tmp_path, tr
     os.makedirs(b)
     log = str(tmp_path / "b.log")
 
-    got = run(b, log, [rewritten], cache_disk_peer=[a], cache_carry_ckpt_trail=True)
+    # no flag: this is the default a replica runs with, and the behaviour the fix is about
+    got = run(b, log, [rewritten], cache_disk_peer=[a])
     assert got[0]["timings"]["cache_n"] > 0, \
         f"precondition: this replica restored nothing from the peer, so it has no trail to carry: {got[0]}"
 

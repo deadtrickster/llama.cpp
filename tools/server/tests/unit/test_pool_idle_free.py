@@ -83,10 +83,11 @@ def test_a_finished_conversation_walks_its_windows_with_write_through_off(tmp_pa
     finally:
         sp.stop()
 
-    assert "with write-through off nothing walks" not in text
     walked = WALKED.findall(text)
     assert walked, ("the finished conversation's windows never advanced: no `while idle` write in the log. "
                     f"windows-left lines: {[l for l in text.splitlines() if 'window(s) left' in l][-3:]}")
+    # and what the walk is for: the sequence's group list caught up, so the next launch may free its cells
+    assert max(int(n) for _, n in walked) >= 96, f"a walk chunk was far too short to catch up: {walked}"
 
 
 def test_at_the_wall_a_finished_conversation_is_freed_before_a_crumb_grow(tmp_path):

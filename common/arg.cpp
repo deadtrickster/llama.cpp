@@ -2148,10 +2148,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-carry-ckpt-trail"},
         {"--no-cache-carry-ckpt-trail"},
         string_format("[cache-trail] carry the checkpoint states a record names but the local store does not hold yet, "
-            "newest first, under --cache-spill-checkpoint-mib and the count cap (default: %s). A record otherwise keeps "
-            "the newest state's bytes and only NAMES older ones its own store already holds, so a conversation that a "
-            "peer replica built arrives with states this store has never seen - and the next record writes one state, "
-            "above the divergence of a client that rewrote the tail of its last turn",
+            "newest first, under --cache-spill-checkpoint-mib and the count cap (default: %s). Off keeps the newest "
+            "state's bytes and NAMES only the older ones this store already holds, which is fewer bytes per record "
+            "but leaves a conversation that a peer built one state below where its client rewrote the tail",
             params.cache_carry_ckpt_trail ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.cache_carry_ckpt_trail = value;

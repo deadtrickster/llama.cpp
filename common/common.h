@@ -761,8 +761,8 @@ struct common_params {
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
     // under the same byte and count caps. A conversation that hops replicas or comes back from disk otherwise keeps
     // only the newest state, and a client that rewrites the tail of its last turn then diverges below every state
-    // the record left. On a conversation with a deep trail this writes each state once, then dedupes
-    bool cache_carry_ckpt_trail = false;
+    // the record left. Each state is written once, then deduped; off restores the bytes-first-record wear rule
+    bool cache_carry_ckpt_trail = true;
     // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM
