@@ -7882,11 +7882,6 @@ private:
         if (!prompt_cache || s.seq_id < 0 || !prompt_cache->groups_enabled(ctx_tgt)) {
             return 0;
         }
-        // the whole shape names no windows: its record is written at the conversation's own edges, and a walk
-        // would put row groups in a tier configured for whole states
-        if (!prompt_cache->record_grouped) {
-            return 0;
-        }
         const auto & prompt = seq_prompt(s);
         if (prompt.tokens.has_media()) {
             return 0;
@@ -7895,10 +7890,11 @@ private:
         const auto & groups = s.slot != nullptr ? s.slot->wt_groups : s.wt_groups;
         const int  written  = s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
 
-        // a whole-state record names no group list: the seat's written point is a length and its list is empty.
-        // There is no window to write - its rows are that record's own payload - and counting them as backlog
-        // walked a 212694-token restore from window 0, re-extracting every row into the packs
-        if (groups.empty() && written > 0) {
+        // no windows is no walk, and two states have none. A tier configured for whole records writes its record at
+        // the conversation's own edges, so a walk would put row groups in it. A restored whole-state conversation
+        // names no group list - its written point is a length - and counting its windows walked a 212694-token
+        // restore from window 0, re-extracting every row into packs the record already covers
+        if (!prompt_cache->record_grouped || (groups.empty() && written > 0)) {
             return 0;
         }
 
