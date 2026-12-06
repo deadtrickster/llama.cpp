@@ -34,7 +34,7 @@ SENTENCE = (
 PROMPT_B = "In a small village by the sea an old fisherman mended his nets every morning"
 
 POOL_R   = 3072       # -c: where the pool starts before it is moved to its floor and grown back on demand
-SELFTEST = "2.2:0.05" # a fake device of 2.2 MiB with 0.05 MiB of it per sequence id
+SELFTEST = "3.3:0.35" # a fake device of 3.3 MiB, 0.35 MiB per id: an id is refused and 256+ idle cells pay for it
 N_A      = 1700       # tokens of the suspended conversation (n_ctx_train of tinyllama2 is 2048)
 N_GEN    = 300        # tokens it generates: long enough for the newcomer to arrive mid-flight
 
@@ -111,7 +111,7 @@ def test_a_suspended_generation_survives_a_shrink_for_an_id():
         # whether the trade arises depends on when B lands next to A's growth, so the scenario is retried
         # on a fresh server: a run that never reached the shrink proves nothing and is not a verdict
         why = "no attempt ran"
-        for attempt in range(3):
+        for attempt in range(6):
             log = os.path.join(d, f"server{attempt}.log")
             sp = _mk(log)
             sp.start(timeout_seconds=300)
@@ -160,7 +160,7 @@ def test_a_suspended_generation_survives_a_shrink_for_an_id():
                 return
             finally:
                 sp.stop()
-        pytest.fail(f"the production scenario never arose: {why}")
+        pytest.fail(f"the production scenario never arose in 6 attempts: {why}")
 
 
 # ---------------------------------------------------------------------------------------------------
