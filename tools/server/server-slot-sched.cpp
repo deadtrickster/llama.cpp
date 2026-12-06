@@ -4385,6 +4385,7 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_c
     sink.tail      = &state.data.tail;
     sink.drft_tail = &state.drft_tail;
     sink.ckpts     = &state.prompt.checkpoints;
+    sink.pinned    = &state.prompt.pinned_n_tokens;
     sink.entry_prompt = true;
     return unspill_into(state, sink);
 }
@@ -4827,6 +4828,19 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         }
 
         const auto & ckpts = *sink.ckpts;
+
+        // the deepest state the record carries is the one a truncation or a compaction resumes from, and a pin on
+        // it is not in the record: re-pin it here, or the first thinning pass after the restore is free to take it
+        // and every restored conversation loses the very depth the trail exists for
+        if (!ckpts.empty() && sink.pinned != nullptr) {
+            const int64_t deepest = ckpts.front()->n_tokens;
+            auto & pinned = *sink.pinned;
+            if (std::find(pinned.begin(), pinned.end(), deepest) == pinned.end()) {
+                pinned.push_back(deepest);
+                SRV_INF(" - L2: re-pinned the deepest restored state (n_tokens = %d)\n", (int) deepest);
+            }
+        }
+
         SRV_INF(" - L2: restored %zu checkpoint state%s with the entry (%d tokens), the newest at %d tokens; record depths:%s\n",
                 ckpt_restored, ckpt_restored == 1 ? "" : "s", (int) meta.n_tokens,
                 (int) ckpts.back()->n_tokens, depths.c_str());
@@ -6609,6 +6623,17 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                         ++at;
                     }
                     it_best->prompt.checkpoints.insert(at, ck);
+                }
+
+                // and the deepest of them is pinned here too: a staged read has no entry prompt while it runs, so
+                // the pin cannot be taken in the read itself
+                if (!it_best->prompt.checkpoints.empty()) {
+                    const int64_t deepest = it_best->prompt.checkpoints.front()->n_tokens;
+                    auto & pinned = it_best->prompt.pinned_n_tokens;
+                    if (std::find(pinned.begin(), pinned.end(), deepest) == pinned.end()) {
+                        pinned.push_back(deepest);
+                        SRV_INF(" - L2: re-pinned the deepest restored state (n_tokens = %d)\n", (int) deepest);
+                    }
                 }
             }
         }
