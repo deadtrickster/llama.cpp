@@ -269,6 +269,9 @@ def test_ckpt_tokens_zero_keeps_states_off_the_write_through_records(tmp_path):
 
     server = make_server(cache_dir, log, cache_ram=64, wt_tokens=32)
     server.cache_ckpt_tokens = 0
+    # the release record still carries the trail (that is what makes a restored conversation resume below its
+    # tip), so this measures the knob's own records with the trail off
+    server.cache_carry_ckpt_trail = False
     server.start()
     try:
         prompt = PROMPT

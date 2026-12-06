@@ -119,6 +119,9 @@ def test_at_the_wall_a_finished_conversation_is_freed_before_a_crumb_grow(tmp_pa
             sp.stop()
 
     off, on = results[False], results[True]
+    assert "[pool] grew for" in off, (
+        "the flag was off and the pool did not take the crumb grow this test is about: "
+        f"{[l for l in off.splitlines() if '[pool]' in l][-6:]}")
     assert "freed a finished conversation's cells instead of growing" not in off, \
         "the flag was off and the pool still freed a conversation instead of growing"
     assert "freed a finished conversation's cells instead of growing" in on, (

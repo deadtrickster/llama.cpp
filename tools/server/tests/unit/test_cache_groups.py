@@ -1694,6 +1694,8 @@ def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
     server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=1)
     server.checkpoint_min_step = GROUP_TOKENS   # a checkpoint state at every window, so states go dead too
     server.n_ctx = 256                          # the model's training context, and the server refuses more
+    # a MiB of disk: the trail a record carries is not what this measures, and its bytes would pay the overage
+    server.cache_carry_ckpt_trail = False
     server.start()
     try:
         complete(server, PROMPT_A)
