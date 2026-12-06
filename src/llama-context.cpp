@@ -3648,31 +3648,35 @@ private:
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {
+        // the batched read in the destructor lands in this buffer: declare it, so a copy that would run past
+        // the mapping says which section it is instead of faulting the device
+        ggml_backend_dst_window_set(p, len);
+    }
 
     ~llama_io_write_host() {
-        if (winfos.empty()) {
-            return;
+        if (!winfos.empty()) {
+            std::vector<ggml_tensor *> tensors;
+            std::vector<size_t> offsets;
+            std::vector<size_t> sizes;
+            std::vector<size_t> data_offsets;
+            tensors.reserve(winfos.size());
+            offsets.reserve(winfos.size());
+            sizes.reserve(winfos.size());
+            data_offsets.reserve(winfos.size());
+
+            for (const auto & winfo : winfos) {
+                tensors.push_back(winfo.tensor);
+                offsets.push_back(winfo.offset);
+                sizes.push_back(winfo.size);
+                data_offsets.push_back(winfo.data_offset);
+            }
+
+            std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
+            ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
         }
 
-        std::vector<ggml_tensor *> tensors;
-        std::vector<size_t> offsets;
-        std::vector<size_t> sizes;
-        std::vector<size_t> data_offsets;
-        tensors.reserve(winfos.size());
-        offsets.reserve(winfos.size());
-        sizes.reserve(winfos.size());
-        data_offsets.reserve(winfos.size());
-
-        for (const auto & winfo : winfos) {
-            tensors.push_back(winfo.tensor);
-            offsets.push_back(winfo.offset);
-            sizes.push_back(winfo.size);
-            data_offsets.push_back(winfo.data_offset);
-        }
-
-        std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        ggml_backend_dst_window_set(NULL, 0);
     }
 
     void write(const void * src, size_t size) override {
@@ -3719,30 +3723,32 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
-    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
+    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {
+        ggml_backend_dst_window_set(p, len); // the batched write reads from this buffer
+    }
 
     ~llama_io_read_host() {
-        if (rinfos.empty()) {
-            return;
+        if (!rinfos.empty()) {
+            std::vector<ggml_tensor *> tensors;
+            std::vector<size_t> offsets;
+            std::vector<size_t> sizes;
+            std::vector<size_t> data_offsets;
+            tensors.reserve(rinfos.size());
+            offsets.reserve(rinfos.size());
+            sizes.reserve(rinfos.size());
+            data_offsets.reserve(rinfos.size());
+
+            for (const auto & rinfo : rinfos) {
+                tensors.push_back(rinfo.tensor);
+                offsets.push_back(rinfo.offset);
+                sizes.push_back(rinfo.size);
+                data_offsets.push_back(rinfo.data_offset);
+            }
+
+            ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
         }
 
-        std::vector<ggml_tensor *> tensors;
-        std::vector<size_t> offsets;
-        std::vector<size_t> sizes;
-        std::vector<size_t> data_offsets;
-        tensors.reserve(rinfos.size());
-        offsets.reserve(rinfos.size());
-        sizes.reserve(rinfos.size());
-        data_offsets.reserve(rinfos.size());
-
-        for (const auto & rinfo : rinfos) {
-            tensors.push_back(rinfo.tensor);
-            offsets.push_back(rinfo.offset);
-            sizes.push_back(rinfo.size);
-            data_offsets.push_back(rinfo.data_offset);
-        }
-
-        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        ggml_backend_dst_window_set(NULL, 0);
     }
 
     void read(void * dst, size_t size) override {

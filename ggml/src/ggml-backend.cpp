@@ -651,6 +651,58 @@ static void ggml_backend_tensor_check_buffer(const char * dir, const struct ggml
     }
 }
 
+// the host side of a batched copy. A state save writes into a buffer its caller mapped, and a copy that runs
+// past it is a DMA into whatever follows: the device reports an illegal access and the host never sees a
+// segfault, so nothing names the section. The owner declares the window; the batch checks itself against it.
+static thread_local const void * ggml_dst_window_base = NULL;
+static thread_local size_t       ggml_dst_window_cap  = 0;
+
+void ggml_backend_dst_window_set(const void * base, size_t cap) {
+    ggml_dst_window_base = base;
+    ggml_dst_window_cap  = cap;
+}
+
+struct ggml_dst_probe {
+    bool   live;      // the destination is a declared window
+    size_t prev_end;  // where the previous copy's destination ended, in window bytes
+};
+
+static ggml_dst_probe ggml_dst_probe_begin(const void * data) {
+    ggml_dst_probe p;
+    p.live     = data != NULL && ggml_dst_window_base != NULL &&
+                 (const char *) data == (const char *) ggml_dst_window_base;
+    p.prev_end = 0;
+    return p;
+}
+
+static void ggml_dst_probe_check(const char * dir, size_t i, size_t n_tensors, const struct ggml_tensor * t,
+        const void * data, size_t offset, size_t size, size_t data_offset, ggml_dst_probe * p) {
+    if (!p->live) {
+        return;
+    }
+
+    if (data_offset > ggml_dst_window_cap || size > ggml_dst_window_cap - data_offset) {
+        GGML_ABORT("%s_n[%zu/%zu]: host window overrun: tensor '%s', offset %zu, size %zu, "
+                   "dst %p at window offset %zu, window base %p, capacity %zu",
+                   dir, i, n_tensors, t->name, offset, size,
+                   (const void *) ((const char *) data + data_offset), data_offset,
+                   ggml_dst_window_base, ggml_dst_window_cap);
+    }
+
+    // the caller lays the sections down end to end, so a destination starting before the previous one ended is
+    // the same bytes written twice: a stale section list, or one window handed to two saves at the same time
+    if (data_offset < p->prev_end) {
+        GGML_ABORT("%s_n[%zu/%zu]: host destination overlaps the copy before it: tensor '%s', offset %zu, "
+                   "size %zu, dst %p at window offset %zu, previous copy ended at %zu, "
+                   "window base %p, capacity %zu",
+                   dir, i, n_tensors, t->name, offset, size,
+                   (const void *) ((const char *) data + data_offset), data_offset, p->prev_end,
+                   ggml_dst_window_base, ggml_dst_window_cap);
+    }
+
+    p->prev_end = data_offset + size;
+}
+
 void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void * data,
         const size_t * offsets, const size_t * sizes, const size_t * data_offsets, size_t n_tensors) {
     if (n_tensors == 0) {
@@ -658,6 +710,8 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
     }
 
     std::vector<const void *> data_ptrs(n_tensors);
+    ggml_dst_probe dst = ggml_dst_probe_begin(data);
+
     for (size_t i = 0; i < n_tensors; i++) {
         data_ptrs[i] = (const char *) data + data_offsets[i];
     }
@@ -672,6 +726,7 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
         GGML_ASSERT(tensors[i]->data != NULL && "tensor not allocated");
         GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor write out of bounds");
         ggml_backend_tensor_check_buffer("write", tensors[i], offsets[i], sizes[i]);
+        ggml_dst_probe_check("write", i, n_tensors, tensors[i], data, offsets[i], sizes[i], data_offsets[i], &dst);
 
         if (buf == NULL) {
             buf = tensor_buf;
@@ -733,6 +788,8 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
     }
 
     std::vector<void *> data_ptrs(n_tensors);
+    ggml_dst_probe dst = ggml_dst_probe_begin(data);
+
     for (size_t i = 0; i < n_tensors; i++) {
         data_ptrs[i] = (char *) data + data_offsets[i];
     }
@@ -747,6 +804,7 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
         GGML_ASSERT(tensors[i]->data != NULL && "tensor not allocated");
         GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor read out of bounds");
         ggml_backend_tensor_check_buffer("read", tensors[i], offsets[i], sizes[i]);
+        ggml_dst_probe_check("read", i, n_tensors, tensors[i], data, offsets[i], sizes[i], data_offsets[i], &dst);
 
         if (buf == NULL) {
             buf = tensor_buf;
