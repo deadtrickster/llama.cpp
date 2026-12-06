@@ -193,3 +193,52 @@ def test_a_restored_conversation_keeps_making_checkpoints(tmp_path):
     made = [(int(m[2])) for m in CREATED.findall(text)]
     assert made, ("the restored seat created no context checkpoint while it grew: "
                   f"{[l for l in text.splitlines() if 'checkpoint' in l][-6:]}")
+
+
+THINNED = re.compile(r"thinned (\d+) context checkpoint\(s\) as too close, tip (\d+), kept (\d+):(.*?) thinned:")
+
+
+def test_the_thinning_never_leaves_only_the_state_nearest_the_tip(tmp_path):
+    """A restored trail sits packed near the tip (darwin: 178408/178620/179106/179132 at a tip of 179136). The
+    thinning measured its floor from --checkpoint-min-step, so every state within one step of the newest went -
+    `thinned 3 ... kept 1:[n=179106, dist 30]` - and the next rewrite below the tip re-prefilled the whole
+    conversation. Retention is log-spaced from the tip now, and the deepest state is never taken."""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache, log, cache_group_tokens=0, checkpoint_min_step=64, n_ctx=1024)
+    server.debug = True
+    server.start()
+    try:
+        prompt = PROMPT
+        # several turns; each one checkpoints near the tip, so the states pile up within a turn of each other
+        for turn in ["Then it slept.", "The river went on.", "A boat passed by.", "The sun came up.",
+                     "A bird sang.", "The road went on."]:
+            prompt = prompt + " " + turn
+            complete(server, prompt)
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    passes = []
+    deepest_ever = None
+    for line in text.splitlines():
+        m = CREATED.search(line)
+        if m:
+            d = int(m.group(3))
+            deepest_ever = d if deepest_ever is None else min(deepest_ever, d)
+            continue
+        m = THINNED.search(line)
+        if m:
+            passes.append((int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)))
+
+    assert passes, ("the thinning never ran, so nothing was measured: "
+                    f"{[l for l in text.splitlines() if 'checkpoint' in l][-6:]}")
+    # every pass left more than the state nearest the tip, and the deepest state the seat ever had is still there
+    for n_thinned, tip, kept, depths in passes:
+        assert kept >= 2, f"the thinning left {kept} state(s) of {kept + n_thinned} at tip {tip}: {depths}"
+        kept_depths = [int(d.split("n=")[1].split(",")[0]) for d in depths.split("[") if "n=" in d]
+        assert deepest_ever in kept_depths, (
+            f"the deepest state the seat had ({deepest_ever}) was thinned at tip {tip}: kept {kept_depths}")
