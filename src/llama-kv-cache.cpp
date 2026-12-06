@@ -1470,6 +1470,22 @@ bool llama_kv_cache::seq_max_resize(uint32_t n_seq_max_new) {
 bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     const uint32_t n_old = get_size();
 
+    // [pool] where a resize's time goes. A resize moves every live cell, so this is the number that decides
+    // whether a grow is worth taking at all: one line per resize, at INFO, with the phases in it.
+    struct resize_prof {
+        int64_t plan = 0, probe = 0, ctx = 0, alloc = 0, clear = 0, move = 0, fence = 0, install = 0, free = 0;
+        size_t  n_buf = 0, n_copy = 0, n_vrow = 0, n_batch = 0;
+        size_t  bytes = 0;
+    } prof;
+    const int64_t t_all  = ggml_time_us();
+    int64_t       t_mark = t_all;
+    auto lap = [&t_mark]() {
+        const int64_t now = ggml_time_us();
+        const int64_t us  = now - t_mark;
+        t_mark = now;
+        return us;
+    };
+
     if (n_new == n_old) {
         return true;
     }
@@ -1578,6 +1594,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     // 3. ask the devices first, as the recurrent module does: room for both, room in place, or neither
     bool room_for_both = true;
     bool room_in_place = true;
+    prof.plan = lap();
     {
         std::map<ggml_backend_buffer_type_t, size_t> old_bytes;
         for (const auto & [ctx, buf] : ctxs_bufs) {
@@ -1617,6 +1634,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     if (!room_in_place) {
         return false; // nothing was touched
     }
+    prof.probe = lap();
 
     // 4. build a full set of tensors for n_cells cells, one no_alloc context per buffer type, as the constructor does
     struct ggml_backend_buft_comparator {
@@ -1632,6 +1650,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
 
         out.clear();
         out_layers = layers; // il and the per-layer shape come from the old ones; the tensors are replaced below
+        const int64_t t_build = ggml_time_us();
 
         for (size_t i = 0; i < n_layer; ++i) {
             const ggml_backend_buffer_type_t buft_il = buft_override ? buft_override : buft_l[i];
@@ -1676,20 +1695,27 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
             }
         }
 
+        prof.ctx += ggml_time_us() - t_build;
+
         for (auto & [buft, ctx] : ctx_map) {
             // a refused allocation throws in llama_memory_bufs; a resize reports it as a clean false
             ggml_backend_buffer_ptr buf;
+            const int64_t t_alloc = ggml_time_us();
             try {
                 buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "kv cache");
             } catch (const std::exception &) {
                 // already logged by llama_memory_bufs, at a level that knows a probe is expected
             }
+            prof.alloc += ggml_time_us() - t_alloc;
             if (!buf) {
                 out.clear();
                 return false;
             }
             // the fork cleared its buffers: an unstaged cell with stale bytes in it is a NaN waiting for a mask
+            const int64_t t_clear = ggml_time_us();
             ggml_backend_buffer_clear(buf.get(), 0);
+            prof.clear += ggml_time_us() - t_clear;
+            prof.n_buf++;
             out.emplace_back(std::move(ctx), std::move(buf));
         }
 
@@ -1700,6 +1726,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     //    layout), or staging them to the host and putting them back. `size_src`/`size_dst` are the cell
     //    counts of the tensors the offsets are computed on.
     auto move_on_device = [&](const std::vector<kv_layer> & src_l, uint32_t size_src, std::vector<kv_layer> & dst_l, uint32_t size_dst) {
+        const int64_t t_move = ggml_time_us();
         // a scratch context for the views; per layer, so it stays small even with a transposed V
         for (size_t i = 0; i < n_layer; ++i) {
             size_t n_views = 0;
@@ -1718,12 +1745,22 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
             ggml_context_ptr ctx { ggml_init(params) };
             GGML_ASSERT(ctx);
 
+            // one batch per layer: a batch is synchronized once, and a transposed V is one copy per embedding
+            // row, so a synchronize per row is what made a resize take seconds on the production box
+            std::vector<const ggml_tensor *> batch_src;
+            std::vector<ggml_tensor *>       batch_dst;
+            batch_src.reserve(n_views / 2);
+            batch_dst.reserve(n_views / 2);
+
             auto copy_rows = [&](ggml_tensor * src, ggml_tensor * dst, const run & r) {
                 ggml_tensor * vs = ggml_view_2d(ctx.get(), src, src->ne[0], r.n, row_bytes(src), (size_t) r.src * row_bytes(src));
                 ggml_tensor * vd = ggml_view_2d(ctx.get(), dst, dst->ne[0], r.n, row_bytes(dst), (size_t) r.dst * row_bytes(dst));
                 ggml_backend_view_init(vs);
                 ggml_backend_view_init(vd);
-                ggml_backend_tensor_copy(vs, vd);
+                batch_src.push_back(vs);
+                batch_dst.push_back(vd);
+                prof.n_copy++;
+                prof.bytes += ggml_nbytes(vs);
             };
 
             for (const auto & r : plan) {
@@ -1745,13 +1782,21 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                     ggml_tensor * vd = ggml_view_1d(ctx.get(), vdst, r.n, v_trans_slice(vdst, size_dst, (uint32_t) j, r.dst));
                     ggml_backend_view_init(vs);
                     ggml_backend_view_init(vd);
-                    ggml_backend_tensor_copy(vs, vd);
+                    batch_src.push_back(vs);
+                    batch_dst.push_back(vd);
+                    prof.n_copy++;
+                    prof.n_vrow++;
+                    prof.bytes += ggml_nbytes(vs);
                 }
             }
+
+            ggml_backend_tensor_copy_n(batch_src.data(), batch_dst.data(), batch_src.size());
+            prof.n_batch++;
         }
 
         // the device copies may be asynchronous on the backend's stream; a synchronous read from the
         // destination orders after them, and the old tensors are freed only once this returns
+        const int64_t t_fence = ggml_time_us();
         for (size_t i = 0; i < n_layer; ++i) {
             ggml_tensor * t = dst_l[i].k ? dst_l[i].k : dst_l[i].v;
             if (t && ggml_nbytes(t) > 0) {
@@ -1760,6 +1805,8 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                 break;
             }
         }
+        prof.fence += ggml_time_us() - t_fence;
+        prof.move  += ggml_time_us() - t_move;
     };
 
     // staged rows: [layer][run] -> bytes; K rows, then V (rows, or every embedding row's slice in turn)
@@ -1880,7 +1927,11 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     }
 
     // 6. install the tensors; the cells follow only when the new size is in
-    ctxs_bufs.bufs = std::move(new_ctxs_bufs);
+    {
+        const int64_t t_free = ggml_time_us();
+        ctxs_bufs.bufs = std::move(new_ctxs_bufs);   // the old buffers go here
+        prof.free = ggml_time_us() - t_free;
+    }
     layers         = std::move(new_layers);
 
     if (n_install != n_new) {
@@ -1888,12 +1939,14 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     }
 
     {
+        const int64_t t_install = ggml_time_us();
         llama_kv_cells cells_new;
         cells_new.resize(n_new);
         for (const auto & r : plan) {
             cells_new.set(r.dst, cells.cp(r.src, r.n));
         }
         cells = std::move(cells_new);
+        prof.install = ggml_time_us() - t_install;
     }
 
     v_heads[0] = 0; // a search hint only
@@ -1908,6 +1961,16 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
             moved_on_device ? "moved on the device" : "staged through the host",
             compact ? ", packed" : "",
             (size_k_bytes() + size_v_bytes()) / (1024.0 * 1024.0));
+
+    // the phases, in the same breath as the resize: `total` is wall time, the rest are parts of it
+    LLAMA_LOG_INFO("%s: phases %.1f ms total (%.1f MiB moved in %zu copy(ies) as %zu batch(es), %zu of them a transposed V row): "
+            "plan %.1f, probe %.1f, build %.1f (context %.1f, alloc %.1f, clear %.1f, %zu buffer(s)), "
+            "move %.1f (fence %.1f), install %.1f, free %.1f, other %.1f\n",
+            __func__, (ggml_time_us() - t_all) / 1000.0, prof.bytes / 1048576.0, prof.n_copy, prof.n_batch, prof.n_vrow,
+            prof.plan / 1000.0, prof.probe / 1000.0,
+            (prof.ctx + prof.alloc + prof.clear) / 1000.0, prof.ctx / 1000.0, prof.alloc / 1000.0, prof.clear / 1000.0, prof.n_buf,
+            prof.move / 1000.0, prof.fence / 1000.0, prof.install / 1000.0, prof.free / 1000.0,
+            ((ggml_time_us() - t_all) - (prof.plan + prof.probe + prof.ctx + prof.alloc + prof.clear + prof.move + prof.install + prof.free)) / 1000.0);
 
     return true;
 }
