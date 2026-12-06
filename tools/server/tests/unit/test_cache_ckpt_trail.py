@@ -154,3 +154,42 @@ def test_the_trail_survives_one_more_hop(tmp_path, trail):
     assert int(restored.group(1)) >= 2, (
         f"the second hop's record left {restored.group(1)} checkpoint state(s): the conversation's resume points "
         f"below its tip were lost on the way")
+
+
+# a checkpoint the seat creates, with its depth: the count after a restore is the question below
+CREATED = re.compile(r"created context checkpoint \d+ of \d+ \(pos_min = (\d+), pos_max = (\d+), n_tokens = (\d+)")
+
+
+def test_a_restored_conversation_keeps_making_checkpoints(tmp_path):
+    """A seat that came back from disk resumed from its newest state and then grew 17k tokens over six hours
+    without creating one of its own: darwin logged `cached 125613 ... 1 checkpoint(s): [n=108401]` - still the
+    state it resumed from. create_checkpoint() is gated on `pos_min >= 0` from the memory, and on the min-step
+    spacing measured from the newest state, so a restore that leaves either wrong stops it for good."""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+
+    # one conversation, whole-state records (no row groups): this is the path darwin's 15.36 restore took
+    first = run(cache, str(tmp_path / "a.log"), [PROMPT], cache_group_tokens=0)
+    r1 = first[0]["content"]
+    prompt = PROMPT + r1 + " And then the fox said: "
+    run(cache, str(tmp_path / "a2.log"), [prompt], cache_group_tokens=0)
+
+    # the restored process: several turns, each one a chance to checkpoint
+    log = str(tmp_path / "b.log")
+    server = make_server(cache, log, cache_group_tokens=0, debug=True, checkpoint_min_step=64)
+    server.start()
+    try:
+        got = complete(server, prompt)
+        assert got["timings"]["cache_n"] > 0, \
+            f"precondition: nothing was restored, so there is nothing to grow from: {got['timings']}"
+        for turn in ["Then it slept.", "The river went on.", "A boat passed by.", "The sun came up."]:
+            prompt = prompt + " " + turn
+            assert complete(server, prompt)["timings"] is not None
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    made = [(int(m[2])) for m in CREATED.findall(text)]
+    assert made, ("the restored seat created no context checkpoint while it grew: "
+                  f"{[l for l in text.splitlines() if 'checkpoint' in l][-6:]}")
