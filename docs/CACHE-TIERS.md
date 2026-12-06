@@ -38,6 +38,7 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 | `--cache-wt-delay N` | seconds | write as soon as the boundary is crossed | 0 |
 | `--cache-idle-write-seconds N` | seconds | no idle safety net | 60 |
 | `--cache-ckpt-tokens N` | tokens | 0 = only at eviction; -1 = every record | -1 |
+| `--cache-carry-ckpt-trail` | on/off | off = the newest state's bytes only | on |
 | `--cache-chunk-tokens N` | tokens | 0 = never chunk; -1 = no threshold | -1 |
 | `--cache-group-tokens N` | tokens | whole-state snapshots instead of row groups | 256 |
 | `--cache-record-tokens N` | tokens | a record with every pass | 0 |
@@ -105,6 +106,20 @@ continuing conversation reads only the newest, and the positions between are sta
 `-1` (default) writes one with every record, `0` only when the conversation is evicted, `N` at most every `N`
 tokens past the deepest state the conversation already holds. A state the store already holds is named rather
 than rewritten whatever this says, so an unchanged checkpoint never costs a byte.
+
+### `--cache-carry-ckpt-trail`: whose checkpoint states a record writes
+
+Each replica keeps its own checkpoint store beside its spill files. A record writes the bytes of the states
+this store does not hold and names the ones it does; with the trail off it wrote only the newest state's. A
+conversation whose record came from a peer or from disk therefore arrived with states no local pack had, its
+next record kept one of them, and the trail collapsed by one state per hop. A client that rewrites the tail of
+its last turn then diverges below the only state left: on darwin-0 a shared prefix of 207,204 tokens against a
+single checkpoint at 207,245 re-prefilled the whole 211k-token conversation.
+
+With the trail on (default) a record carries every state under `--cache-spill-checkpoint-mib` and the count
+cap, newest first; the content-addressed store writes each one once, so the extra bytes are paid only for
+positions this replica has not written before. `--no-cache-carry-ckpt-trail` restores the bytes-per-record
+rule, measured at 481 MiB for four states of a 200k-token conversation.
 
 ## The three configurations
 
