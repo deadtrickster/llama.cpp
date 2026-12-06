@@ -57,6 +57,17 @@ def chat(server: ServerProcess, messages: list[dict], n_predict: int = 8) -> dic
     return res.body
 
 
+def run(cache_dir: str, log: str, chats: list[list[dict]], **kw) -> list[dict]:
+    server = make_server(cache_dir, log, **kw)
+    server.start()
+    try:
+        out = [chat(server, m) for m in chats]
+        time.sleep(0.5)
+    finally:
+        server.stop()
+    return out
+
+
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 SYSTEM = "You are a careful assistant with a long and detailed set of instructions. " * 4
 USER_A = "First question about the river. " + FOX
@@ -100,3 +111,47 @@ def test_a_request_that_shares_only_the_preamble_resumes_at_its_end(tmp_path):
     assert timings["cache_n"] >= at - 2, (
         f"the request reused {timings['cache_n']} of its {timings['prompt_n'] + timings['cache_n']} tokens while a "
         f"state at the end of the preamble ({at}) was there to resume from: {timings}")
+
+
+REPIN = re.compile(r"re-pinned the deepest restored state \(n_tokens = (\d+)\)")
+RECORD_DEPTHS = re.compile(r"record depths:(.*)")
+DEPTH = re.compile(r"n=(\d+)")
+
+
+def test_a_restored_conversation_re_pins_its_deepest_state(tmp_path):
+    """A pin lives on the prompt, not in the record, so a restore arrives with none: the deepest state the trail
+    carries is then free to be thinned away by the restored seat's first checkpoint - and that depth is the one a
+    compaction or a deep truncation resumes from."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": USER_A}]
+    first = run(cache_dir, str(tmp_path / "a1.log"), [messages])
+    reply = first[0]["choices"][0]["message"]["content"]
+    grown = messages + [{"role": "assistant", "content": reply}, {"role": "user", "content": "Then it slept."}]
+    run(cache_dir, str(tmp_path / "a2.log"), [grown])
+
+    log = str(tmp_path / "b.log")
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        back = chat(server, grown)
+        assert back["timings"]["cache_n"] > 0, \
+            f"precondition: nothing was restored, so there is no trail to re-pin: {back['timings']}"
+        # and one turn more: the restored seat's own checkpoint runs the thinning over the restored trail
+        chat(server, grown + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "A boat."}])
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    depths = []
+    m = RECORD_DEPTHS.search(text)
+    if m:
+        depths = [int(d) for d in DEPTH.findall(m.group(1))]
+    assert depths, f"the restored record named no depths: {[l for l in text.splitlines() if 'L2:' in l][-6:]}"
+
+    repin = [int(d) for d in REPIN.findall(text)]
+    assert repin, ("the restored trail was not re-pinned: "
+                   f"{[l for l in text.splitlines() if 'checkpoint' in l][-6:]}")
+    assert min(depths) in repin, (
+        f"the deepest depth the record carried ({min(depths)} of {depths}) was not the one re-pinned: {repin}")

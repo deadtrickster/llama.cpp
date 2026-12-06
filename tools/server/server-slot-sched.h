@@ -685,6 +685,9 @@ struct server_prompt_cache {
         // prompt and skips a state it already has; a staged read fills a list of its own, which
         // install_groups() merges into the entry at install
         std::list<std::shared_ptr<const common_prompt_checkpoint>> * ckpts = nullptr;
+        // where the pin of the deepest restored state goes: a pin is not in the record, and without it the first
+        // thinning pass after a restore is free to take the depth the trail exists for
+        std::vector<int64_t> * pinned = nullptr;
         bool entry_prompt = true;
     };
 
