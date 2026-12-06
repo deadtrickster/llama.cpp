@@ -3355,19 +3355,21 @@ private:
         }
 
         // the raise resizes every context that shares the ids, all or nothing
-        resize_fail_arm();
-        if (!llama_set_n_seq_max(ctx_tgt, n_new)) {
-            return false;
-        }
-        if (ctx_dft != nullptr && !llama_set_n_seq_max(ctx_dft, n_new)) {
+        const int armed = resize_fail_arm();
+        bool ok = llama_set_n_seq_max(ctx_tgt, n_new);
+        if (ok && ctx_dft != nullptr && !llama_set_n_seq_max(ctx_dft, n_new)) {
             llama_set_n_seq_max(ctx_tgt, n_cur);
-            return false;
+            ok = false;
         }
-        if (spec && !common_speculative_set_n_seq(spec.get(), n_new)) {
+        if (ok && spec && !common_speculative_set_n_seq(spec.get(), n_new)) {
             if (ctx_dft != nullptr) {
                 llama_set_n_seq_max(ctx_dft, n_cur);
             }
             llama_set_n_seq_max(ctx_tgt, n_cur);
+            ok = false;
+        }
+        resize_fail_disarm(armed);
+        if (!ok) {
             return false;
         }
 
@@ -3698,14 +3700,23 @@ private:
     // [pool] SELF-TEST, test-only: LLAMA_SERVER_RESIZE_FAIL=<n> makes the next n buffer allocations of
     // every pool resize fail, so the fallback branches a device at its memory wall takes - the
     // side-by-side probe, the build in the old tensors' place, the rebuild of the old size in host memory -
-    // run on a box whose device never says no. Inert when unset.
-    static void resize_fail_arm() {
+    // run on a box whose device never says no. The budget is cleared after each call: a resize that
+    // allocates nothing (the ceiling is already where it was asked to go) must not leave it armed for
+    // whatever allocates next. Inert when unset.
+    static int resize_fail_arm() {
         static const int n = []() {
             const char * e = std::getenv("LLAMA_SERVER_RESIZE_FAIL");
             return e != nullptr ? atoi(e) : 0;
         }();
         if (n > 0) {
             ggml_backend_alloc_fail_next(n);
+        }
+        return n;
+    }
+
+    static void resize_fail_disarm(int n) {
+        if (n > 0) {
+            ggml_backend_alloc_fail_next(0);
         }
     }
 
@@ -3714,12 +3725,19 @@ private:
         const uint32_t n_cur = pool_size();
         const bool dft_too = ctx_dft != nullptr && llama_n_ctx(ctx_dft) == n_cur;
 
-        resize_fail_arm();
-        if (!llama_set_n_ctx(ctx_tgt, n_new)) {
-            return false;
-        }
-        if (dft_too && !llama_set_n_ctx(ctx_dft, n_new)) {
-            llama_set_n_ctx(ctx_tgt, n_cur);
+        const int armed = resize_fail_arm();
+        const bool ok = [&]() {
+            if (!llama_set_n_ctx(ctx_tgt, n_new)) {
+                return false;
+            }
+            if (dft_too && !llama_set_n_ctx(ctx_dft, n_new)) {
+                llama_set_n_ctx(ctx_tgt, n_cur);
+                return false;
+            }
+            return true;
+        }();
+        resize_fail_disarm(armed);
+        if (!ok) {
             return false;
         }
 
