@@ -512,6 +512,9 @@ struct server_sequence {
 
     // speculative decoding
     bool                     spec_is_replay = false;
+    // [draft-state] the sequence's draft has no rows below the restored target: nothing drafts for it until a
+    // prefill fills one (see prompt_load). Kept with the sequence, because the draft that is short is the id's
+    bool                     spec_off = false;
     llama_tokens             spec_draft;
     llama_tokens             spec_prompt;
     std::vector<int32_t>     spec_i_batch;
@@ -618,6 +621,11 @@ struct server_slot {
     std::string admit;                 // how this conversation reached the seat, for the heal line
     bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
 
+    // [draft-state] the restored state came without a draft, so this seat drafts nothing: a draft over a hole below
+    // its own rows is rejected on every step, and the calls are the only cost speculation still has. A prefill
+    // (prompt_clear) or a record that brings its draft clears this
+    bool        spec_off = false;
+
     // [park] this seat resumed a parked prefill: the prefix in `prompt` is reused whatever cache_prompt says
     bool prefill_resumed = false;
     bool pool_waiting = false; // refused admission this tick (pool_admit); the wait is logged once per episode
@@ -691,7 +699,10 @@ struct server_slot {
     int wt_n_whole = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache, bool must_save = false) const {
-        return prompt_state_save(prompt_cache, ctx_tgt, ctx_dft, seq_id, prompt, wt_n_tokens,
+        // [draft-state] a seat that drafts nothing records no draft either: a draft with no rows below the
+        // conversation is what a later restore cannot use, so it is left out and the record stays one that a
+        // restore can bring whole (see prompt_load)
+        return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, wt_n_tokens,
                 wt_groups.empty() ? nullptr : &wt_groups,
                 wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save,
                 prompt_cache.ckpt_tokens, wt_ckpt_depth);
@@ -717,6 +728,18 @@ struct server_slot {
                 // a grouped record carries row groups and a whole-state record does not, which is the difference
                 // the heal line needs: the two install a draft in different shapes
                 admit = prompt_cache.loaded_groups.empty() ? "restore-whole" : "restore-grouped";
+
+                // [draft-state] the target came back but its draft did not: the draft's rows are only ever written
+                // by decoding the tokens they stand for, so nothing rebuilds the ones below this seat, and every
+                // proposal over that hole is rejected. One line, and this seat drafts nothing until it prefills
+                if (prompt_cache.loaded_no_draft && ctx_dft != nullptr) {
+                    spec_off = true;
+                    SLT_WRN(*this, "the restored record left the draft with no rows below the %d restored: drafting "
+                            "is off for this sequence until it is prefilled again (the restore itself stands)\n",
+                            prompt.n_tokens());
+                } else {
+                    spec_off = false;
+                }
 
                 // [draft-heal] self-test hook: a draft KV that does not track the target is the one fault a test
                 // cannot reach from outside the process - there is no way over HTTP to remove a range of the
@@ -796,6 +819,8 @@ struct server_slot {
         draft_after   = 0;
         draft_low_windows = 0;
         admit.clear();
+        // [draft-state] and its draft is gone with the cells, so the next prompt fills one from the start
+        spec_off = false;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1194,6 +1219,7 @@ struct server_slot {
             s.n_predict_max          = n_predict_max;
             s.alora_invocation_start = alora_invocation_start;
             s.spec_is_replay         = spec_is_replay;
+            s.spec_off               = spec_off;
             s.spec_draft             = spec_draft;
             s.spec_prompt            = spec_prompt;
             s.spec_i_batch           = spec_i_batch;
@@ -1287,6 +1313,7 @@ struct server_slot {
         n_predict_max          = s.n_predict_max;
         alora_invocation_start = s.alora_invocation_start;
         spec_is_replay         = s.spec_is_replay;
+        spec_off               = s.spec_off;
         spec_draft             = s.spec_draft;
         spec_prompt            = s.spec_prompt;
         spec_i_batch           = s.spec_i_batch;
@@ -2660,6 +2687,9 @@ private:
             // after a restart resumes from; the writer copies it out of the checkpoints the slot already holds, so
             // the file's size is bounded here, not by how many checkpoints the conversation accumulated
             prompt_cache->spill_ckpt_bytes = 1024ull*1024ull*(size_t) (params_base.cache_spill_ckpt_mib < 0 ? 0 : params_base.cache_spill_ckpt_mib);
+            // the rung that sheds RAM leaves the entry its draft state unless asked not to: a record without it
+            // restores a seat that cannot speculate, and no prefill of it is cheap at the depth a spill is for
+            prompt_cache->degrade_keep_draft = params_base.cache_degrade_keep_draft;
             prompt_cache->restore_yield    = [this](const std::function<void()> & work) {
                 queue_tasks.yield_to_queue(std::function<void()>(work));
             };
@@ -7248,7 +7278,7 @@ private:
             rec.n_recorded = slot.wt_n_recorded;
 
             staged = prompt_cache->write_through_groups(
-                slot.prompt, n_snap, slot.wt_groups, ctx_tgt, ctx_dft, slot.seq_id, groups,
+                slot.prompt, n_snap, slot.wt_groups, ctx_tgt, slot.spec_off ? nullptr : ctx_dft, slot.seq_id, groups,
                 /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
                 L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
 
@@ -8162,7 +8192,9 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // [draft-state] a seat restored without its draft drafts nothing: every proposal over the hole in
+                // its draft KV is rejected, so the call is the only cost speculation still has (see prompt_load)
+                const int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
 
                 // a draft starts from the last accepted token; without one the draft would read a junk id
                 if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {

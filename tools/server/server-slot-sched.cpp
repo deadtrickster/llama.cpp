@@ -1515,10 +1515,17 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
     return states.erase(it);
 }
 
-// the one rung: shed the MTP draft state. It costs acceptance on a later restore and nothing else - the entry
-// still resumes where it did, it only decodes unaccelerated until MTP warms up again. Nothing else is sheddable:
-// a checkpoint is the only state below an entry's tip, so thinning them leaves the next turn re-prefilling
+// the one rung: shed the MTP draft state. It gives the RAM of the draft back and the entry still resumes where it
+// did, but the record written from it carries no draft, and a draft's rows are only ever written by decoding the
+// tokens they stand for - so the seat that restores it can never rebuild them, and speculation stays off there until
+// the conversation is prefilled again (see prompt_load). Nothing else is sheddable: a checkpoint is the only state
+// below an entry's tip, so thinning them leaves the next turn re-prefilling. --cache-degrade-keep-draft (default on)
+// therefore keeps the draft and lets the caller spill the entry instead, which costs a disk read and nothing else
 bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
+    if (degrade_keep_draft) {
+        return false;
+    }
+
     if (!state.can_degrade()) {
         return false;
     }
@@ -4201,12 +4208,12 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         }
     } else if (ctx_dft != nullptr) {
         // [draft-state] the record carries no draft material, so nothing above touched the draft: the seat's draft
-        // KV may still hold the conversation that had the seat before, or a longer snapshot of this one, while the
-        // target has just been installed from the record. Those cells sit at positions this conversation does not
-        // have, so every speculative batch is rejected: the task runs at acceptance 0 and so does every task after
-        // it on that seat. Drop them - an empty draft sequence tracks the target again from the next batch
+        // KV may still hold the conversation that had the seat before, while the target has just been installed
+        // from the record. Those cells sit at positions this conversation does not have, so every speculative batch
+        // is rejected. Drop them, and draft nothing over the hole they leave until a prefill fills it
         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
         SRV_INF(" - L2: the record carries no draft state: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
+        loaded_no_draft = true;
     }
 
     // a window named with no hash is one whose span held no rows when the record was written. For a cache of
@@ -5558,6 +5565,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     loaded_groups.clear();
     loaded_state = false;
     loaded_from_peer = false;
+    loaded_no_draft = false;
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
@@ -5660,6 +5668,22 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
         }
 
+        // [draft-restore] the target installs below whatever the draft's fate, and a record that cannot bring the
+        // draft says so instead of pretending: the draft's rows are only ever written by decoding the tokens they
+        // stand for, so nothing rebuilds them below this seat's rows and every proposal over the hole is rejected
+        // (production: 533 windows at 0.000 acceptance after one such restore). The seat turns drafting off for the
+        // sequence rather than refuse the conversation - a prefill of 100-250k tokens is minutes of TTFT
+        if (ctx_dft != nullptr) {
+            const common_state_buf & drft      = staged != nullptr ? staged->drft      : it_best->data.drft;
+            const common_state_buf & drft_tail = staged != nullptr ? staged->drft_tail : it_best->drft_tail;
+
+            if (drft.empty() && drft_tail.empty() && it_best->draft_groups.empty()) {
+                SRV_WRN(" - L2: the record of %d tokens carries no draft state - it installs without one, and drafting "
+                        "is off for this sequence until it is prefilled again\n", (int) it_best->prompt.n_tokens());
+                loaded_no_draft = true;
+            }
+        }
+
         const int64_t t_start = ggml_time_us();
 
         if (!it_best->groups.empty()) {
@@ -5735,16 +5759,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 SRV_WRN("cached entry carries %zu bytes of draft state and this server has no draft context - dropping the draft state\n", data.size());
             }
 
-            // the entry brings no draft state (the ladder's rung 3 dropped it) while the seat's draft KV may
-            // still hold the previous conversation, or a SHORTER snapshot of this one which nothing cuts:
-            // under the restored target those cells sit at the wrong positions and every speculative batch
-            // fails llama_batch_allocr's check (measured: target restored to 3511 tokens, draft at 3488,
-            // "inconsistent sequence positions" on every step). drop them: an empty draft sequence skips the
-            // check and tracks the target again from the next batch - what the speculative layer does for a
-            // skipped media span. only acceptance suffers, until the draft has re-seen enough context
+            // the entry brings no draft state (an old record, or a ladder that shed it) while the seat's draft KV may
+            // still hold the previous conversation, or a SHORTER snapshot of this one which nothing cuts: under the
+            // restored target those cells sit at the wrong positions and every speculative batch fails
+            // llama_batch_allocr's check (measured: target restored to 3511 tokens, draft at 3488, "inconsistent
+            // sequence positions" on every step). drop them: an empty draft sequence skips the check, and the seat
+            // drafts nothing at all for this sequence until a prefill fills it (loaded_no_draft, see prompt_load)
             if (!have_draft && ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
                 SRV_INF(" - the entry carries no draft state: dropped the seat's draft KV for sequence %d\n", id_slot);
+                loaded_no_draft = true;
             }
 
             if (have_draft) {
@@ -5752,11 +5776,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
                     // the draft half of the record does not fit this draft context. The target is already in, and
-                    // it is the conversation: drop the draft's KV and let speculation re-warm. The grouped path
-                    // has done exactly this for as long as it has existed - a whole restore lost to the draft is
-                    // the conversation gone for a cache the model can rebuild
+                    // it is the conversation: drop the draft's KV, and draft nothing over the hole it leaves. The
+                    // grouped path has done exactly this for as long as it has existed - a whole restore lost to
+                    // the draft is the conversation gone for a cache the model can rebuild
                     SRV_WRN("the record's draft state (%zu bytes) did not install - keeping the restored target and dropping the draft\n", size);
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                    loaded_no_draft = true;
                 }
             }
         }

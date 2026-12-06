@@ -734,6 +734,10 @@ struct common_params {
     int32_t cache_stage_mib        = 0;     // [mover] host RAM the staged reads may hold at once (0 = a share of --cache-ram, clamped)
     int32_t cache_restore_unit_mib = 256; // read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
+    // [cache-ladder] whether the pressure rung that sheds RAM leaves the entry its MTP draft state. The draft is not
+    // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
+    // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM
+    bool cache_degrade_keep_draft = true;
 
     // llama-connect params
     bool        server_connect      = false;

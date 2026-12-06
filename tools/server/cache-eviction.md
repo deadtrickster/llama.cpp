@@ -39,9 +39,27 @@ Per entry, under RAM pressure, in increasing cost:
 
 | rung | what is shed | restore cost |
 |---|---|---|
-| 0→1 | MTP draft state dropped | decode is unaccelerated until MTP warms up |
+| 0→1 | MTP draft state — **retired by default**: the entry spills instead (`--no-cache-degrade-keep-draft` brings the rung back) | a seat restored without it drafts nothing until it prefills |
 | exhausted | entry spilled (RAM released; the disk copy is already there or is written now) | a disk read |
 | nothing resident | the checkpoint states its record carries | those states are read back out of the record |
+
+The draft's rows are only ever written by decoding the tokens they stand for, so a
+seat restored without them drafts from a hole below its own rows that nothing
+fills again: acceptance stays near zero for the rest of the conversation
+(measured on production: 0.000 for 533 consecutive windows after one such
+restore, 18 of 23 collapses). The rung therefore does not cost a re-warm, it
+costs the conversation's speculation, while what it frees is a few percent of the
+entry. So the rung is retired by default: the entry is spilled instead, its record
+carries the draft, and the restore brings it back. `--no-cache-degrade-keep-draft`
+(the flag is `--cache-degrade-keep-draft`, default on) asks for the RAM back and
+accepts that the entry it sheds cannot restore a seat that speculates.
+
+The refusal is *not* the answer either: reprefilling 100-250k tokens at
+production depth is 1-2.5 minutes of TTFT, which is what the tier exists to
+avoid. A record that brings no draft is installed all the same (old records on
+disk, a draft that did not fit) and the seat stops drafting for that sequence
+until a prefill fills the draft again - the restore stands, one line says so, and
+no proposal is made over the hole. See `load()` and `prompt_load()`.
 
 A checkpoint is the only state an entry has below its tip. A spill file carries
 those states, so the RAM copy of one of them is a second copy and giving it back
