@@ -573,6 +573,38 @@ def test_a_grow_at_the_wall_is_geometric_not_a_crumb():
         f"{crumbs}; the ladder had a move ({[l for l in text.splitlines() if 'purge' in l or 'suspend' in l][-3:]})")
 
 
+def test_a_resize_copies_a_layer_in_one_batch_not_a_row_at_a_time():
+    """A cache without flash attention keeps V transposed, so a resize moves one slice per embedding row per
+    layer. Each of those used to be its own synchronize (ggml_backend_cuda_buffer_cpy_tensor syncs the stream
+    after every copy): 28,700 copies of 37 KiB, 226 ms for 1 GiB on card 2, and 2.85 s for the 10 GiB grow on
+    darwin@1. The copies of a layer go to the backend in one batch now, which it synchronizes once."""
+    log = server_log_path()
+    sp = _mk(log, n_slots=1)
+    sp.n_ctx = 2048
+    sp.n_batch = 256
+    sp.fa = "off"              # no flash attention: a transposed V, one copy per embedding row
+    sp.n_threads = 1
+    sp.n_gpu_layer = 0
+    sp.debug = True            # --verbose: libllama's own INFO lines reach the log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.start(timeout_seconds=120)
+    try:
+        r = _gen(sp, "Alpha. " + _prompt_of(sp, 1500), 4)
+        assert r.status_code == 200, r.body
+        text = _log(sp.log_path)
+    finally:
+        sp.stop()
+
+    phases = re.findall(r"([\d.]+) MiB moved in (\d+) copy\(ies\) as (\d+) batch\(es\), (\d+) of them a transposed V row", text)
+    assert phases, f"the resize never said where its time went: {[l for l in text.splitlines() if 'phases' in l][-2:]}"
+    mib, copies, batches, vrows = float(phases[-1][0]), int(phases[-1][1]), int(phases[-1][2]), int(phases[-1][3])
+    assert mib > 0 and copies > 0, phases[-1]
+    assert vrows > 0, f"this fixture did not produce a transposed V move: {phases[-1]}"
+    assert 0 < batches < copies // 2, (
+        f"{copies} copies went to the backend in {batches} batch(es): a batch is one synchronize, so this is a "
+        "synchronize per copy again - at 28,700 rows that is seconds per resize")
+
+
 def test_a_refused_grow_hands_the_turn_to_the_ladder_and_never_strands_the_decode():
     """--pool-min-grow 8192 refuses every fallback grow at this wall. What a refused grow must not do is strand
     the batch: on 2026-09-18 it drove the n_batch halving retry, a slot's logit row fell outside the decoded
