@@ -261,6 +261,7 @@ class ServerProcess:
     cache_wt_permit_mib: int | None = None
     cache_wt_stage_mib: int | None = None
     cache_group_tokens: int | None = None
+    cache_degrade_keep_draft: bool | None = None  # [cache-ladder] keep an entry's draft through the shedding rung
     cache_record_tokens: int | None = None
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
     cache_write_at_reply_end: str | None = None  # on (default) writes when a reply ends, off only at evict/stop
@@ -567,6 +568,9 @@ class ServerProcess:
             server_args.extend(["--cache-wt-stage-mib", self.cache_wt_stage_mib])
         if self.cache_group_tokens is not None:
             server_args.extend(["--cache-group-tokens", self.cache_group_tokens])
+        if self.cache_degrade_keep_draft is not None:
+            server_args.extend(["--cache-degrade-keep-draft" if self.cache_degrade_keep_draft
+                                else "--no-cache-degrade-keep-draft"])
         if self.cache_record_tokens is not None:
             server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
         if self.cache_record_shape is not None:
