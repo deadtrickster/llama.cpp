@@ -374,3 +374,49 @@ def test_a_resize_with_no_memory_at_all_aborts_the_server():
             "the resize did not get as far as the last-resort rebuild: nothing is proven"
         assert re.search(r"no device and no host memory for them", text), \
             "the last-resort throw was not the cause: something else killed the server"
+
+
+def test_a_save_after_make_room_keeps_the_conversation():
+    """The lab1x3 shape: a RAM tier smaller than the conversations in it, so saving a seat's state runs
+    make_room first and the oldest entry is removed - and the state of the seat that is being saved must
+    still come out whole and come back. On CPU a stale or unregistered host buffer shows as an ASan report;
+    on the box it was an illegal access inside the batched copy."""
+    with tempfile.TemporaryDirectory() as d:
+        # the reference: the same conversation on a server with a tier big enough never to evict
+        ref_sp = _mk(os.path.join(d, "ref.log"))
+        ref_sp.cache_ram = 1000
+        ref_sp.start(timeout_seconds=300)
+        try:
+            _wait_ready(ref_sp)
+            prompt_a = _prompt_of(ref_sp, N_A)
+            prompt_b = _prompt_of(ref_sp, N_A - 200) + " and then the road turned north"
+            ref_b = _gen(ref_sp, prompt_b, N_GEN)["tokens"]
+        finally:
+            ref_sp.stop()
+
+        log = os.path.join(d, "server.log")
+        sp = _mk(log)
+        sp.cache_ram = 2          # MiB: two 1700-1900 token states do not fit, so a save runs make_room
+        sp.start(timeout_seconds=300)
+        try:
+            _wait_ready(sp)
+            _gen(sp, prompt_a, 4)      # fills the tier
+            b = _gen(sp, prompt_b, N_GEN)   # this save is the one that has to make room
+            assert b["tokens"] == ref_b, (
+                "a conversation diverged when its save ran make_room:\n"
+                f"  got {b['tokens']}\n  ref {ref_b}")
+
+            text = _log(log)
+            assert "make_room" in text or "cache size limit reached" in text, \
+                "the tier never had to make room: nothing about a save after make_room is proven"
+            assert re.search(r"saving prompt with length \d+", text), "no state was saved"
+
+            # and the entry that was written comes back whole
+            back = _gen(sp, prompt_b, N_GEN)
+            assert back["timings"]["cache_n"] >= N_A - 300, (
+                f"the saved conversation did not restore after make_room: {back['timings']}")
+            assert back["tokens"] == ref_b, (
+                "a conversation restored after a save that ran make_room diverged:\n"
+                f"  got {back['tokens']}\n  ref {ref_b}")
+        finally:
+            sp.stop()
