@@ -3089,10 +3089,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         add_opt(common_arg(
             {"--pool-min-grow"}, "N",
             string_format(
-                "[pool] the fewest cells a grow may add while another sequence holds cells (default: %d, 0 = disabled)\n"
-                "a grow re-stages every live cell; at the device's wall the cells that still fit are not worth that,\n"
-                "and the ladder moves a sequence instead. OFF by default: enabling it aborted the server via the\n"
-                "batch-halving path (see server-context.cpp) - do not set until that is fixed with a red test", params.pool_min_grow),
+                "[pool] the fewest cells a grow may add while another sequence holds cells (default: %d)\n"
+                "0 derives it: one batch, and never less than a 64th of the pool. A grow re-stages every live cell\n"
+                "(3.2 s for 460k on the production box), so at the wall the cells that still fit are not worth it\n"
+                "and the ladder moves a sequence instead. 1 lifts the floor: every grow is allowed", params.pool_min_grow),
             [](common_params & params, int value) {
                 if (value < 0) {
                     throw std::invalid_argument("error: invalid value for --pool-min-grow\n");
