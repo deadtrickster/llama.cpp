@@ -184,6 +184,7 @@ llama_build(test-seq-max-resize.cpp)
 llama_build(test-memory-cells-free.cpp)
 llama_build(test-kv-resize-tensor.cpp)
 llama_build(test-n-ctx-resize.cpp)
+llama_build(test-kpool-resize.cpp)
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
@@ -351,6 +352,17 @@ foreach(seq_max_model mamba-dense qwen35-dense)
         FIXTURES_REQUIRED generate-models
     )
 endforeach()
+
+# a pool resize packs live cells, so the k-pool layout the pooled indexer is built from must be regrouped
+llama_test(
+    test-kpool-resize
+    NAME test-kpool-resize-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-kpool-resize-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
 
 # the KV cell count of a live context: grown, shrunk with live cells packed, refused without a throw
 foreach(n_ctx_model llama-dense qwen35-dense glm5next-moe)
