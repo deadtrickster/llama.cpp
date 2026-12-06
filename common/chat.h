@@ -183,6 +183,11 @@ struct common_chat_msg_spans {
     // conversation grows - unlike the first user turn, which in a resumed tool conversation sits at 170k
     int32_t preamble_end = -1;
 
+    // the end of each message inside the leading non-user block (system, a tool/definitions message), in prompt
+    // tokens, shallowest first, at most two: a client that folds its history into a system summary keeps the
+    // prefix before the first summary stable, and that is where the next fold resumes
+    std::vector<int32_t> lead_ends;
+
     void add(common_chat_role role, size_t pos, size_t len) {
         spans.push_back({ role, pos, len });
     }
