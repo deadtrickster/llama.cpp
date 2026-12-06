@@ -1864,7 +1864,7 @@ size_t server_prompt_cache_wt_permit_default() {
 // the positions in between are states nothing reads
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
-        bool carry_missing = false) {
+        bool carry_missing = false, int band_tokens = 0) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -1904,6 +1904,13 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
     size_t used    = 0;
     bool   newest  = true;
 
+    // the trail is a dense band then a ladder: every state within `band_tokens` of the newest (the tail pair a
+    // divergence inside the last few tokens resumes from, and the grid points one span apart that a reader
+    // prices in advance), then each older one at twice the distance of the last, then the deepest - which is the
+    // only resume point a truncation deeper than the ladder has
+    const int64_t newest_depth = ckpts.empty() ? 0 : (int64_t) ckpts[order.front()]->n_tokens;
+    int64_t last_dist = 0;
+
     for (const auto i : order) {
         const size_t n = ckpts[i]->data_tgt.size();
         if (n == 0) {
@@ -1911,6 +1918,20 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
         }
         if ((int) carried >= max_ckpt || used + n > budget) {
             break;
+        }
+
+        const int64_t dist = newest_depth - (int64_t) ckpts[i]->n_tokens;
+
+        if (!newest && band_tokens > 0) {
+            if (dist <= (int64_t) band_tokens) {
+                // inside the band: kept whatever its spacing
+            } else if (last_dist == 0) {
+                last_dist = dist;   // the first below the band opens the ladder
+            } else if (dist < last_dist * 2) {
+                continue;
+            } else {
+                last_dist = dist;
+            }
         }
 
         if (!newest && store != nullptr) {
@@ -1934,6 +1955,25 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
         sizes[i]  = n;
         used     += n;
         carried++;
+    }
+
+    // the deepest state goes whatever the ladder did: a divergence deeper than the last rung otherwise has no
+    // state below it, and that is the case the report is about
+    if (!order.empty()) {
+        const size_t d  = order.back();
+        const size_t dn = ckpts[d]->data_tgt.size();
+        if (sizes[d] == 0 && dn > 0 && (int) carried < max_ckpt && used + dn <= budget) {
+            if (store != nullptr) {
+                cache_group_id id;
+                id.key.pos_lo   = (llama_pos) ckpts[d]->n_tokens;
+                id.key.n_window = 1;
+                cache_pack_store::hash128(ckpts[d]->data_tgt.data(), dn, id.hash_hi, id.hash_lo);
+                if (!store->exists(id) && !carry_missing) {
+                    return sizes;
+                }
+            }
+            sizes[d] = dn;
+        }
     }
 
     // which depth a state was taken at, so the caller can start counting the next interval from it
@@ -2056,7 +2096,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
-                                                  packs_ckpt.get(), -1, 0, nullptr, carry_ckpt_trail);
+                                                  packs_ckpt.get(), -1, 0, nullptr, carry_ckpt_trail, ckpt_band_tokens);
     const uint32_t version = l2_record_version(packs_ckpt != nullptr);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -2135,7 +2175,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail);
+                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
@@ -2430,7 +2470,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         : 0;
 
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail);
+                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows

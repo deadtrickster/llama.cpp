@@ -638,6 +638,11 @@ struct server_prompt_cache {
     // is empty of the trail a peer brought, so the next hop has no state below the divergence to resume from
     bool carry_ckpt_trail = false;
 
+    // the dense band at the top of a record's trail: every checkpoint state within this many tokens of the newest
+    // is carried, and below it the ladder doubles. One --checkpoint-grid span, because the grid is the depth
+    // promise a reader prices in advance; --checkpoint-min-step when the grid is off
+    int32_t ckpt_band_tokens = 0;
+
     // [cache-ladder] whether the shedding rung leaves the entry its MTP draft state (--cache-degrade-keep-draft).
     // With it the entry spills instead, which keeps the draft in its record and costs the RAM the spill frees
     bool degrade_keep_draft = true;
