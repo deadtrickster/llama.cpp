@@ -267,9 +267,11 @@ class ServerProcess:
     cache_restore_unit_mib: int | None = None
     cache_stage_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
+    cache_carry_ckpt_trail: bool | None = None  # [cache-trail] carry the checkpoint states the local store lacks
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static
+    pool_free_idle_first: bool | None = None  # [pool] free a finished conversation's cells before a crumb grow
     pool_min_grow: int | None = None  # [pool] --pool-min-grow
     env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
     no_kv_unified_preempt: bool = False
@@ -602,6 +604,9 @@ class ServerProcess:
             server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
         if self.cache_spill_checkpoint_mib is not None:
             server_args.extend(["--cache-spill-checkpoint-mib", self.cache_spill_checkpoint_mib])
+        if self.cache_carry_ckpt_trail is not None:
+            server_args.extend(["--cache-carry-ckpt-trail" if self.cache_carry_ckpt_trail
+                                else "--no-cache-carry-ckpt-trail"])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.pool_min_ctx is not None:
@@ -610,6 +615,9 @@ class ServerProcess:
             server_args.append("--pool-static")
         if self.pool_min_grow is not None:
             server_args.extend(["--pool-min-grow", self.pool_min_grow])
+        if self.pool_free_idle_first is not None:
+            server_args.extend(["--pool-free-idle-first" if self.pool_free_idle_first
+                                else "--no-pool-free-idle-first"])
         if self.no_kv_unified_preempt:
             server_args.append("--no-kv-unified-preempt")
         if self.ui_mcp_proxy:

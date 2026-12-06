@@ -712,6 +712,11 @@ struct server_prompt_cache {
     size_t spill_ckpt_bytes = 0;
     int    spill_ckpt_max   = 8;
 
+    // [cache-trail] carry the checkpoint states the local store lacks too, not only name the ones it holds
+    // (--cache-carry-ckpt-trail). Without it a record keeps the newest state alone, and a replica's own store
+    // is empty of the trail a peer brought, so the next hop has no state below the divergence to resume from
+    bool carry_ckpt_trail = false;
+
     // [cache-ladder] whether the shedding rung leaves the entry its MTP draft state (--cache-degrade-keep-draft).
     // With it the entry spills instead, which keeps the draft in its record and costs the RAM the spill frees
     bool degrade_keep_draft = true;

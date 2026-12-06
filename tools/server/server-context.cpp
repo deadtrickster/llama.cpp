@@ -2813,6 +2813,9 @@ private:
             // after a restart resumes from; the writer copies it out of the checkpoints the slot already holds, so
             // the file's size is bounded here, not by how many checkpoints the conversation accumulated
             prompt_cache->spill_ckpt_bytes = 1024ull*1024ull*(size_t) (params_base.cache_spill_ckpt_mib < 0 ? 0 : params_base.cache_spill_ckpt_mib);
+            // [cache-trail] and whether a record carries the states this store lacks too, which is what keeps a
+            // conversation's resume points through a replica hop or a disk round trip
+            prompt_cache->carry_ckpt_trail = params_base.cache_carry_ckpt_trail;
             // the rung that sheds RAM leaves the entry its draft state unless asked not to: a record without it
             // restores a seat that cannot speculate, and no prefill of it is cheap at the depth a spill is for
             prompt_cache->degrade_keep_draft = params_base.cache_degrade_keep_draft;
@@ -9475,7 +9478,14 @@ private:
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message, is due on the checkpoint_min_step schedule, sits on the grid, or we are near the
                         // end of the prompt
-                        if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start) {
+                        // [turn-start] or the last user message falls inside this chunk: the batch cannot break at it
+                        // unless checkpointing is on for the chunk that contains it, and --prefill-chunk cuts a long
+                        // prefill into chunks that start nowhere in particular. Without this the state at the start of
+                        // the new user turn - the point the next client rewrite diverges above - is never taken
+                        const bool reaches_last_user = last_user_pos >= n_tokens_start && last_user_pos < n_tokens_start + n_batch;
+
+                        if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
+                            !reaches_last_user) {
                             do_checkpoint = false;
                         }
                     }
