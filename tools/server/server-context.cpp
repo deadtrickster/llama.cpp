@@ -6566,6 +6566,12 @@ private:
             int     n_thinned = 0; // the states this pass takes, and which: see the line below the loop
             std::string thinned;
 
+            // the deepest state is the only resume point a deep truncation has: the log-spaced rule below can
+            // leave it out, and a restored trail sits packed near the tip, so it always kept one shallow state
+            // and took every deep one. Held here, put back after the pass
+            std::shared_ptr<const common_prompt_checkpoint> deepest = slot.prompt.checkpoints.empty()
+                ? nullptr : slot.prompt.checkpoints.front();
+
             for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
                 const int64_t dist = tip - (*it)->n_tokens;
 
@@ -6580,7 +6586,11 @@ private:
                 const bool pinned = std::find(slot.prompt.pinned_n_tokens.begin(), slot.prompt.pinned_n_tokens.end(), (*it)->n_tokens) != slot.prompt.pinned_n_tokens.end();
                 const bool turn_start = std::find(slot.prompt.turn_start_n_tokens.begin(), slot.prompt.turn_start_n_tokens.end(), (*it)->n_tokens) != slot.prompt.turn_start_n_tokens.end();
 
-                if ((*it)->id_task == id_task || pinned || turn_start || keep_dist == 0 || dist >= std::max(step, keep_dist*CHECKPOINT_EXP_FACTOR) || gap_floor) {
+                // retention is log-spaced from the tip: the span between two kept states doubles, and there is
+                // no min-step floor here - that floor governs when a NEW state is taken (is_checkpoint_due), not
+                // which of the ones the seat already has survives. With the floor the rule kept the newest and
+                // took everything else: a restored trail sits 30..1000 tokens from the tip and all of it went
+                if ((*it)->id_task == id_task || pinned || turn_start || keep_dist == 0 || dist >= keep_dist*CHECKPOINT_EXP_FACTOR || gap_floor) {
                     if ((*it)->id_task != id_task) {
                         keep_dist = dist;
                     }
@@ -6599,21 +6609,39 @@ private:
             // distance from the first other-task state it keeps - can take most of them in one pass. Which depths
             // is what the four-restored-one-left report needs, and TRC is not printed in production
             if (n_thinned > 0) {
-                SLT_INF(slot, "thinned %d context checkpoint(s) as too close, tip %" PRId64 ", kept %d:%s\n",
-                        n_thinned, tip, (int) kept.size(), thinned.c_str());
+                std::string kept_depths;
+                for (const auto & c : kept) {
+                    kept_depths += string_format("%s[n=%" PRId64 ", dist %" PRId64 ", task %d]",
+                            kept_depths.empty() ? "" : " ", c->n_tokens, tip - c->n_tokens, c->id_task);
+                }
+                if (deepest != nullptr) {
+                    kept_depths += string_format(" +deepest[n=%" PRId64 ", dist %" PRId64 ", task %d]",
+                            deepest->n_tokens, tip - deepest->n_tokens, deepest->id_task);
+                }
+                SLT_INF(slot, "thinned %d context checkpoint(s) as too close, tip %" PRId64 ", kept %d:%s thinned:%s\n",
+                        n_thinned, tip, (int) kept.size() + (deepest != nullptr ? 1 : 0), kept_depths.c_str(), thinned.c_str());
             }
 
             slot.prompt.checkpoints = std::move(kept);
+
+            // the deepest state survives every pass: a divergence deeper than the log-spaced set reaches has
+            // nothing else to resume from, and that is the case the rule above was taking away
+            if (deepest != nullptr &&
+                (slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.front()->n_tokens != deepest->n_tokens)) {
+                slot.prompt.checkpoints.push_front(deepest);
+            }
         }
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints &&
+               slot.prompt.checkpoints.size() > 2) {
+            // make room for the new checkpoint, if needed. The one nearest the tip goes, not the deepest: the
+            // depths are what a truncation resumes from, and the tip has a state of its own next pass anyway
+            const auto & cur = *slot.prompt.checkpoints.back();
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.pop_back();
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
