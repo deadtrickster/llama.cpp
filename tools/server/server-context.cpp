@@ -3599,6 +3599,8 @@ private:
             }
         }
 
+        // the raise resizes every context that shares the ids, all or nothing
+        resize_fail_arm();
         if (!llama_set_n_seq_max(ctx_tgt, n_new)) {
             return false;
         }
@@ -3938,6 +3940,20 @@ private:
         return fits;
     }
 
+    // [pool] SELF-TEST, test-only: LLAMA_SERVER_RESIZE_FAIL=<n> makes the next n buffer allocations of
+    // every pool resize fail, so the fallback branches a device at its memory wall takes - the
+    // side-by-side probe, the build in the old tensors' place, the rebuild of the old size in host memory -
+    // run on a box whose device never says no. Inert when unset.
+    static void resize_fail_arm() {
+        static const int n = []() {
+            const char * e = std::getenv("LLAMA_SERVER_RESIZE_FAIL");
+            return e != nullptr ? atoi(e) : 0;
+        }();
+        if (n > 0) {
+            ggml_backend_alloc_fail_next(n);
+        }
+    }
+
     // the cell count of every context that holds cells moves together, all or nothing
     bool pool_resize(uint32_t n_new, const char * why) {
         const uint32_t n_cur = pool_size();
@@ -3947,6 +3963,7 @@ private:
         // is the cheaper rung of the ladder. Logged on every resize: it is the only place the cost is known
         const int64_t t_start = ggml_time_us();
 
+        resize_fail_arm();
         if (!llama_set_n_ctx(ctx_tgt, n_new)) {
             return false;
         }
