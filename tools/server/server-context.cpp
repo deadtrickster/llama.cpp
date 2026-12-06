@@ -7488,14 +7488,11 @@ private:
     }
 
     // a finished conversation whose group list is behind its windows: the rest of its walk is still to do, and
-    // its record lands once the list reaches the tip. Only when a writer will actually walk them: with write-through
-    // off and the reply-end write off nothing ever writes those windows, so counting them as a walk in progress kept
-    // the idle valve from releasing a finished conversation at all - its cells stayed resident until pressure forced
-    // an eviction, which is disk and RAM the conversation did not need
+    // its record lands once the list reaches the tip. The walk has its own driver now (it does not hang off the
+    // write-through cadence), and rel-24's fix for production's dead conversations is that it runs with
+    // --cache-wt-tokens 0 - so it is counted whenever a window is left, whatever the other writers are doing.
+    // With the reply-end write on, that write has usually finished the list already and there is nothing to walk
     bool seq_walk_pending(const server_sequence & s) const {
-        if (!prompt_cache || (prompt_cache->wt_tokens == 0 && !prompt_cache->write_at_reply_end)) {
-            return false;
-        }
         return seq_windows_left(s) > 0;
     }
 
