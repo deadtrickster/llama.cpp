@@ -121,6 +121,29 @@ cap, newest first; the content-addressed store writes each one once, so the extr
 positions this replica has not written before. `--no-cache-carry-ckpt-trail` restores the bytes-per-record
 rule, measured at 481 MiB for four states of a 200k-token conversation.
 
+### `--cache-record-shape`: the form of a snapshot
+
+A conversation written when its turn ends, when it is evicted or when the server stops is written `grouped`
+(default) - its rows into the packs, named by the record - or `whole`: one file holding the whole state, the
+form the tier had before the flag. Grouped is what makes a restore read its rows in parallel across the disks
+and what keeps a 200k-token conversation's record at 254 MiB of payload plus 5.86 GB of rows instead of one
+6.2 GB read; whole carries no draft rows, so a seat restored from one drafts nothing until it warms again
+(MTP acceptance 0.43 against 0.59 at 100k tokens, card 1). Both restore correctly, so one tier may hold both.
+
+### `--cache-write-at-reply-end`: the per-turn write
+
+On (default) a conversation writes its snapshot as each reply ends, which is rel-24's behaviour brought to the
+new shapes; `off` writes only when it leaves its seat, is evicted or stops, and is the setting that makes the
+A/B's grouped columns (6 records for 350k tokens against 89) reproducible.
+
+### `--cache-wt-permit-mib`: what the writer may stage at once
+
+Past this the chunk is skipped, never waited on, and the seat writes the record at its next edge instead. A
+deep conversation stages gigabytes - 3.4 GiB at 100k tokens and 6.6 GiB at 200k on a 180B - so a permit under
+that refuses the grouped record and the eviction writes a whole-state copy nothing reads: 19.4 GB found on
+restart for 350k tokens at 1024 MiB against 9.9 GB at 8192. The default is 8192 MiB; `0` is RAM/128 clamped to
+128..8192 MiB for a box that would rather follow its own size.
+
 ## The three configurations
 
 Each is expressible with the knobs alone, and `tools/server/tests/unit/test_cache_tiers.py` drives a

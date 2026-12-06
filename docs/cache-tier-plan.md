@@ -13,9 +13,9 @@ write-through during prefill, content-addressed row groups, and a restore that i
 | flag | default | what it does |
 |---|---|---|
 | `--slot-save-path DIR` | off | the disk tier. Without it every flag below is inert |
-| `--cache-wt-tokens N` | -1 | write a snapshot once N tokens exist past the seat's written point. 0 = off, -1 = price the boundary from this model's sizes (grouped mode only) |
+| `--cache-wt-tokens N` | 0 | write a snapshot once N tokens exist past the seat's written point. 0 = off, -1 = price the boundary from this model's sizes (grouped mode only) |
 | `--cache-group-tokens N` | 256 | write snapshots as content-addressed row groups of N tokens into the pack store. 0 = whole-state snapshots |
-| `--cache-wt-permit-mib N` | 0 | host MiB the writer may stage at once; 0 = RAM/128 clamped to 128..1024 MiB. Past it a chunk is skipped, never waited on |
+| `--cache-wt-permit-mib N` | 8192 | host MiB the writer may stage at once. Past it a chunk is skipped, never waited on - and a deep conversation's rows are gigabytes, so a permit under them refuses its grouped record and a whole-state copy nothing reads is written instead. 0 = RAM/128 clamped to 128..8192 MiB |
 | `--cache-restore-unit-mib N` | 256 | read a spilled state in units of N MiB, yielding to the task queue between them. 0 = one read |
 | `--cache-spill-checkpoint-mib N` | 512 | how much checkpoint state one record may carry. 0 = metadata only |
 | `--checkpoint-grid N` | 8192 | take context checkpoints at absolute multiples of N tokens. 0 = relative placement only |
