@@ -349,7 +349,12 @@ struct server_task {
         session.apply_sampling(params.sampling);
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
-        params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        // the session's own spans come from the template's render of the user turns and work for every template;
+        // the delimiters are only produced by the differential autoparser, so they are the fallback
+        params.message_spans = session.message_spans();
+        if (params.message_spans.spans.empty()) {
+            params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        }
     }
 
     void add_child(int id_parent, int id_child) {

@@ -9490,9 +9490,9 @@ private:
 
                     // a chat template whose delimiters could not be extracted yields no user spans, and then
                     // nothing can be pinned at all: say so once per prefill instead of leaving it to guesswork
-                    if (params_base.cache_pin_preamble && first_user_pos < 0 && spans.spans.empty() && slot.prompt.n_tokens() == 0) {
-                        SLT_INF(slot, "no message spans for this task (%d tokens): no preamble checkpoint to pin\n",
-                                (int) slot.task->n_tokens());
+                    if (params_base.cache_pin_preamble && slot.prompt.n_tokens() == 0) {
+                        SLT_INF(slot, "message spans: %zu, first user turn at %d, last at %d (%d tokens)\n",
+                                spans.spans.size(), (int) first_user_pos, (int) last_user_pos, (int) slot.task->n_tokens());
                     }
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
@@ -9671,8 +9671,13 @@ private:
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos;
-                    const bool is_first_user_message = first_user_pos >= 0 && n_tokens_start == first_user_pos;
+                    // a turn's boundary comes from the template's render (chat.cpp), which tokenizes the prefix on
+                    // its own: a BOS either way must not cost the checkpoint, so a couple of tokens of slack
+                    const auto near_turn = [](int64_t at, int64_t turn) {
+                        return turn >= 0 && std::llabs(at - turn) <= 2;
+                    };
+                    const bool is_last_user_message = near_turn(n_tokens_start, last_user_pos);
+                    const bool is_first_user_message = near_turn(n_tokens_start, first_user_pos);
                     const bool is_sched_start = is_checkpoint_due(n_tokens_start);
                     const bool is_grid_start = is_grid_point(n_tokens_start);
                     const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
@@ -9755,7 +9760,12 @@ private:
                         // nearest checkpoint left was 101,544 and 12.3k tokens were re-prefilled. The last two
                         // turn starts are kept: the current turn's for a retry of it, the previous one's for a
                         // retry that drops the last exchange.
-                        if (is_first_user_message && !slot.prompt.checkpoints.empty()) {
+                        // keyed on the depth the checkpoint was actually taken at, not on the batch's start: the
+                        // break lands the NEXT batch on the boundary, and a tolerance of a token or two otherwise
+                        // misses it for good
+                        const int64_t made = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
+
+                        if (near_turn(made, first_user_pos) && !slot.prompt.checkpoints.empty()) {
                             // the preamble's checkpoint is the deepest state a conversation has, and the one a
                             // compaction resumes from: pin it so neither the thinning nor the cap takes it
                             const auto & cur = slot.prompt.checkpoints.back();
@@ -9766,10 +9776,12 @@ private:
                             SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", cur->n_tokens);
                         }
 
-                        if (is_last_user_message && !slot.prompt.checkpoints.empty()) {
+                        if (near_turn(made, last_user_pos) && !slot.prompt.checkpoints.empty()) {
                             // checkpoints are shared and immutable, so the mark lives on the prompt
                             auto & turns = slot.prompt.turn_start_n_tokens;
-                            turns.push_back(slot.prompt.checkpoints.back()->n_tokens);
+                            const int64_t turn_at = slot.prompt.checkpoints.back()->n_tokens;
+                            turns.push_back(turn_at);
+                            SLT_INF(slot, "kept a context checkpoint at the start of the last user turn (n_tokens = %" PRId64 ")\n", turn_at);
                             if (turns.size() > 2) {
                                 turns.erase(turns.begin(), turns.end() - 2);
                             }
