@@ -43,6 +43,11 @@ struct server_prompt {
     // lands on it. kept here because checkpoints themselves are shared and immutable
     std::vector<int64_t> pinned_n_tokens;
 
+    // the one preamble pin (--cache-pin-preamble): a pinned depth is a state the thinning may never take, so a
+    // conversation that took one per turn would hold one full state per turn. Replaced only by a strictly
+    // lower depth, which is the shared prefix of the conversation getting shorter
+    int64_t preamble_pin = -1;
+
     // n_tokens of the checkpoints at the start of a user message: where a retry, an edit or a regeneration
     // of that turn lands. survives thinning; the server keeps the last two turn boundaries
     std::vector<int64_t> turn_start_n_tokens;
@@ -67,6 +72,7 @@ struct server_prompt {
             checkpoints,
             lora,
             pinned_n_tokens,
+            preamble_pin,
             turn_start_n_tokens,
             deep_reuse,
         };

@@ -2166,41 +2166,47 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
         const std::string full = prompt_parts.str();
         const auto & msgs = inputs.messages;
 
-        const auto add_turn = [&](size_t k) {
-            if (k >= msgs.size() || full.empty()) {
-                return;
+        // where message k begins in the prompt: the template's render of everything BEFORE it is a prefix of the
+        // full render (both go through the same template in the same state), so its length is the boundary. A
+        // render of message k itself is not usable: a template that treats its last message specially - the
+        // newest turn carries fields the history turns had stripped - renders history differently, and matching
+        // it put the first user turn at 180k in a 180k conversation
+        const auto turn_at = [&](size_t k) -> int32_t {
+            if (k == 0 || full.empty()) {
+                return 0;
             }
-            const std::vector<common_chat_msg> past(msgs.begin(), msgs.begin() + k);
-            const std::string one = common_chat_format_single(tmpls, past, msgs[k], /*add_ass*/ false, inputs.use_jinja);
-            if (one.empty()) {
-                return;
+            common_chat_templates_inputs in = inputs;
+            in.messages.assign(msgs.begin(), msgs.begin() + k);
+            in.add_generation_prompt = false;
+            const std::string past = common_chat_templates_apply(tmpls, in).prompt.str();
+            size_t chars = 0;
+            while (chars < past.size() && chars < full.size() && past[chars] == full[chars]) {
+                chars++;
             }
-            // the last turn is searched from the end: a conversation repeats its wording, and the first hit is
-            // some earlier turn's
-            size_t off = k + 1 == msgs.size() ? full.rfind(one) : full.find(one);
-            if (off == std::string::npos) {
-                return;
-            }
-            // one token of slack below the turn's marker: the checkpoint must sit at or under the boundary, and
-            // this tokenization is not the server's (it may differ by BOS)
-            // plain tokenization, the same the server does on the prompt: common_chat_input_tokenize() drops the
-            // pieces that do not round-trip their text, and for some vocabularies that is most of them
-            size_t n = common_tokenize(vocab, full.substr(0, off), /*add_special*/ false, /*parse_special*/ true).size();
-            if (n > 0) {
-                n--;
-            }
-            spans.add(COMMON_CHAT_ROLE_USER, n, 0);
+            return (int32_t) common_tokenize(vocab, full.substr(0, chars),
+                                             /*add_special*/ false, /*parse_special*/ true).size();
         };
+
+        // the end of the leading system/tools block: the preamble, and the depth that must not move. A resumed
+        // tool conversation starts with system, then assistant/tool messages, and only then a user turn - pinning
+        // "the first user turn" there puts the state 171k into the conversation and a new one every turn
+        if (!msgs.empty() && msgs[0].role == "system") {
+            size_t k = 0;
+            while (k < msgs.size() && msgs[k].role == "system") {
+                k++;
+            }
+            spans.preamble_end = turn_at(k);
+        }
 
         for (size_t k = 0; k < msgs.size(); k++) {
             if (msgs[k].role == "user") {
-                add_turn(k);
+                spans.add(COMMON_CHAT_ROLE_USER, turn_at(k), 0);
                 break;
             }
         }
         for (size_t k = msgs.size(); k-- > 0; ) {
             if (msgs[k].role == "user") {
-                add_turn(k);
+                spans.add(COMMON_CHAT_ROLE_USER, turn_at(k), 0);
                 break;
             }
         }

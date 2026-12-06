@@ -649,6 +649,7 @@ struct server_slot {
     int         draft_low_windows = 0; // consecutive windows under the floor; survives seat hits on purpose
     std::string admit;                 // how this conversation reached the seat, for the heal line
     bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
+    int32_t     last_spans_task        = -1;    // the last task whose message spans this seat reported
 
     // [draft-state] the restored state came without a draft, so this seat drafts nothing: a draft over a hole below
     // its own rows is rejected on every step, and the calls are the only cost speculation still has. A prefill
@@ -9146,12 +9147,18 @@ private:
                     // new thread on the same prompt shares exactly this much, so a state here is what makes them
                     // resume instead of re-prefilling the preamble
                     const auto first_user_pos = params_base.cache_pin_preamble ? spans.first_user_message_pos() : -1;
+                    // the pin's depth is the end of the leading system/tools block - it does not move as the
+                    // conversation grows. The first user turn is the fallback for a request with no system message
+                    const auto preamble_pos = !params_base.cache_pin_preamble ? -1
+                        : (spans.preamble_end >= 0 ? spans.preamble_end : first_user_pos);
 
                     // a chat template whose delimiters could not be extracted yields no user spans, and then
                     // nothing can be pinned at all: say so once per prefill instead of leaving it to guesswork
-                    if (params_base.cache_pin_preamble && slot.prompt.n_tokens() == 0) {
-                        SLT_INF(slot, "message spans: %zu, first user turn at %d, last at %d (%d tokens)\n",
-                                spans.spans.size(), (int) first_user_pos, (int) last_user_pos, (int) slot.task->n_tokens());
+                    if (params_base.cache_pin_preamble && slot.last_spans_task != slot.task->id) {
+                        slot.last_spans_task = slot.task->id;
+                        SLT_INF(slot, "message spans: %zu, preamble end at %d, first user turn at %d, last at %d (%d tokens)\n",
+                                spans.spans.size(), (int) preamble_pos, (int) first_user_pos, (int) last_user_pos,
+                                (int) slot.task->n_tokens());
                     }
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
@@ -9262,6 +9269,13 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        // [preamble] break where the system/tools block ends, so the next batch starts on it and
+                        // the checkpoint is taken there: the pin's depth is not a user start, so the break below
+                        // (keyed on those) never reached it
+                        if (do_checkpoint && preamble_pos > 0 && slot.prompt.n_tokens() == preamble_pos) {
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -9332,6 +9346,8 @@ private:
                     };
                     const bool is_last_user_message = near_turn(n_tokens_start, last_user_pos);
                     const bool is_first_user_message = near_turn(n_tokens_start, first_user_pos);
+                    // the preamble's end is not a user start, so nothing else lets a checkpoint be taken there
+                    const bool is_preamble_start = near_turn(n_tokens_start, preamble_pos);
                     const bool is_sched_start = is_checkpoint_due(n_tokens_start);
                     const bool is_grid_start = is_grid_point(n_tokens_start);
                     const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
@@ -9364,7 +9380,7 @@ private:
                         // chunks that start nowhere in particular
                         const bool reaches_last_user = last_user_pos >= n_tokens_start && last_user_pos < n_tokens_start + n_batch;
                         // [preamble] and the chunk that holds the end of the preamble, so its break can fire
-                        const bool reaches_preamble_end = first_user_pos >= n_tokens_start && first_user_pos < n_tokens_start + n_batch;
+                        const bool reaches_preamble_end = preamble_pos >= n_tokens_start && preamble_pos < n_tokens_start + n_batch;
 
                         if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
                             !reaches_last_user && !reaches_preamble_end) {
@@ -9389,7 +9405,7 @@ private:
                     // equal (the default), so it passes on >=: requiring strictly more would drop every other one
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || is_first_user_message || near_prompt_end || is_divergence_start ||
+                            is_last_user_message || is_first_user_message || is_preamble_start || near_prompt_end || is_divergence_start ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
                             (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
@@ -9419,15 +9435,21 @@ private:
                         // misses it for good
                         const int64_t made = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
 
-                        if (near_turn(made, first_user_pos) && !slot.prompt.checkpoints.empty()) {
+                        if (near_turn(made, preamble_pos) && !slot.prompt.checkpoints.empty()) {
                             // the preamble's checkpoint is the deepest state a conversation has, and the one a
-                            // compaction resumes from: pin it so neither the thinning nor the cap takes it
-                            const auto & cur = slot.prompt.checkpoints.back();
+                            // compaction resumes from: pin it so neither the thinning nor the cap takes it. ONE of
+                            // them, replaced only by a strictly lower depth: a pin per turn is a full state per
+                            // turn, and a bound that grows with the conversation is not a bound
                             auto & pinned = slot.prompt.pinned_n_tokens;
-                            if (std::find(pinned.begin(), pinned.end(), cur->n_tokens) == pinned.end()) {
-                                pinned.push_back(cur->n_tokens);
+                            if (slot.prompt.preamble_pin < 0 || made < slot.prompt.preamble_pin) {
+                                const int64_t old = slot.prompt.preamble_pin;
+                                if (old >= 0) {
+                                    pinned.erase(std::remove(pinned.begin(), pinned.end(), old), pinned.end());
+                                }
+                                slot.prompt.preamble_pin = made;
+                                pinned.push_back(made);
                             }
-                            SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", cur->n_tokens);
+                            SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", made);
                         }
 
                         if (near_turn(made, last_user_pos) && !slot.prompt.checkpoints.empty()) {
