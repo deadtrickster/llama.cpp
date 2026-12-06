@@ -314,6 +314,144 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
+# [pool] A draft writes cells of its own into the draft context BEFORE the trunk asks for the step's, so a
+# pool that is full when a seat starts generating leaves the draft nowhere to write: its decode fails, that
+# step's draft is lost, and the trunk's own grow lands one line later. From the production log (qwen4exp,
+# --kv-unified --kv-unified-per-slot --spec-type draft-mtp):
+#   W decode: failed to find a memory slot for batch of size 1
+#   E spec draft: llama_process[0] returned 1
+#   pool_resize: [pool] 6144 -> 7680 cells (6144 held, 1 ids of 4): a generation's next step
+def test_mtp_draft_asks_the_pool_before_it_decodes():
+    global server
+    n_batch = 256     # the elastic pool's floor and its padding step
+    n_max = 8         # one draft step writes one cell, so a draft wants up to n_max of them
+    n_gen = 240
+
+    log = server_log_path()
+    server = ServerPreset.small_test()
+    server.n_ctx = 1024             # the KV buffer: the pool starts at n_batch and grows from there
+    server.n_batch = n_batch
+    server.n_slots = 1
+    server.kv_unified = True
+    server.kv_unified_per_slot = 1024
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = n_max
+    server.spec_synth_rates = [1.0] * n_max   # every draft accepted, so the pool is crossed on a fixed cadence
+    server.cache_ram = 0
+    server.log_path = log
+    server.start(timeout_seconds=180)
+
+    try:
+        # a prompt of exactly two batches: the prefill fills the pool to its edge, so the first draft of the
+        # generation has no cell to write until somebody asks the pool for one
+        prompt = " a" * (2 * n_batch)
+        n_prompt = len(server.make_request("POST", "/tokenize", data={"content": prompt}).body["tokens"])
+        assert n_prompt == 2 * n_batch, f"the fixture counts the prompt as {n_prompt} tokens, not {2 * n_batch}"
+
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n_gen, "temperature": 0.0, "ignore_eos": True,
+            "cache_prompt": True}, timeout=300)
+        text = open(log, errors="replace").read()
+    finally:
+        server.stop()
+
+    assert res.status_code == 200, res.body
+    assert res.body["timings"]["predicted_n"] == n_gen, res.body["timings"]
+
+    # PRECONDITION: the pool ran out while the seat was generating. That is the state a draft has to
+    # survive; without it nothing here is proven
+    assert re.search(r"\[pool\] \d+ -> \d+ cells \(\d+ held.*\): (the draft's cells|a generation's next step)", text), \
+        "the pool never ran out during a generation: nothing is proven"
+
+    # the bug: the draft decoded without asking the pool, so the decode failed and the step lost its draft
+    assert "failed to find a memory slot" not in text
+    assert "failed to prepare attention ubatches" not in text
+    assert not re.search(r"llama_process\[\d+\] returned [1-9]", text), "a draft decode failed on a full pool"
+
+    # the fix leaves its footprint: the pool grew FOR the draft, and the draft still ran
+    assert "the draft's cells" in text, "the pool was never asked to grow for the draft's cells"
+    assert res.body["timings"]["draft_n"] > 0, res.body["timings"]
+
+
+# [pool] the same shortage with more than one seat drafting in a tick. The draft batch carries one row per
+# drafting sequence, so a pool that is short of the last few cells fails a batch of as many tokens as there
+# are conversations, and the ask has to count every seat committed to the tick rather than the one being
+# decided. From a loaded qwen4 production log (3 conversations, 592896 cells with 592895 held):
+#   E init_batch: failed to prepare attention ubatches
+#   W decode: failed to find a memory slot for batch of size 3
+#   E spec draft: llama_process[1] returned 1
+def test_mtp_draft_asks_the_pool_for_every_seats_batch():
+    global server
+    n_batch = 256         # the elastic pool's floor and its padding step
+    n_max = 8
+    n_seats = 3
+    n_prompt = 170        # three of these fill the pool to its 512-cell edge
+    n_gen = 120
+
+    log = server_log_path()
+    server = ServerPreset.small_test()
+    server.n_ctx = 2048
+    server.n_batch = n_batch
+    server.n_slots = n_seats
+    server.kv_unified = True
+    server.kv_unified_per_slot = 2048
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = n_max
+    server.spec_synth_rates = [1.0] * n_max   # every draft accepted, so the pool is crossed on a fixed cadence
+    server.cache_ram = 0
+    server.log_path = log
+    server.start(timeout_seconds=180)
+
+    # each seat gets its own first token, so the three prompts share no prefix and no seat reads another's cache
+    def seat_prompt(key):
+        return key + " a" * (n_prompt - 1)
+
+    def go(key, results):
+        try:
+            results[key] = server.make_request("POST", "/completion", data={
+                "prompt": seat_prompt(key), "n_predict": n_gen, "temperature": 0.0, "ignore_eos": True,
+                "cache_prompt": True}, timeout=300)
+        except Exception as e:      # a died server shows up here
+            results[key] = e
+
+    try:
+        counts = {k: len(server.make_request("POST", "/tokenize", data={"content": seat_prompt(k)}).body["tokens"])
+                  for k in "ABC"}
+        assert all(abs(n - n_prompt) <= 2 for n in counts.values()), \
+            f"the fixture counts the seats' prompts as {counts}, not {n_prompt} each"
+
+        res = {}
+        threads = [threading.Thread(target=go, args=(k, res)) for k in "ABC"]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=300)
+        text = open(log, errors="replace").read()
+    finally:
+        server.stop()
+
+    for k in "ABC":
+        assert k in res, f"{k}: no response at all"
+        assert not isinstance(res[k], Exception), f"{k}: the server died: {res[k]!r}"
+        assert res[k].status_code == 200, f"{k}: {res[k].body}"
+        assert res[k].body["timings"]["predicted_n"] == n_gen, f"{k}: {res[k].body['timings']}"
+
+    # PRECONDITION: the pool ran out while the seats were generating, and every seat drafted. Without that
+    # state nothing here is proven
+    assert re.search(r"\[pool\] \d+ -> \d+ cells \(\d+ held.*\): (the draft's cells|a generation's next step)", text), \
+        "the pool never ran out during a generation: nothing is proven"
+    for k in "ABC":
+        assert res[k].body["timings"]["draft_n"] > 0, f"{k}: never drafted: {res[k].body['timings']}"
+
+    # the bug: the draft decoded without asking for the seats' cells, so a step lost its draft mid-batch
+    assert "failed to find a memory slot" not in text
+    assert "failed to prepare attention ubatches" not in text
+    assert not re.search(r"llama_process\[\d+\] returned [1-9]", text), "a draft decode failed on a full pool"
+
+    # the fix leaves its footprint: the pool grew FOR the draft
+    assert "the draft's cells" in text, "the pool was never asked to grow for the draft's cells"
+
+
 def test_mtp_draft_matches_target():
     # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
     global server

@@ -3522,19 +3522,23 @@ private:
 
     using pool_cost_t = std::map<ggml_backend_buffer_type_t, size_t>;
 
+    // a draft that VIEWS the target's KV tensors (gemma4-assistant) instead of holding its own: the cells its
+    // draft writes are the target's, so it needs one cell per step rather than one per draft token
+    bool draft_shares_target_kv() const {
+        if (ctx_dft == nullptr) {
+            return false;
+        }
+        char arch[64] = {0};
+        llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
+        return std::strcmp(arch, "gemma4-assistant") == 0;
+    }
+
     bool pool_elastic() const {
         if (!params_base.kv_unified || params_base.pool_static) {
             return false;
         }
-        // a draft that VIEWS the target's KV tensors (gemma4-assistant) would be left pointing at freed memory
-        if (ctx_dft != nullptr) {
-            char arch[64] = {0};
-            llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
-            if (std::strcmp(arch, "gemma4-assistant") == 0) {
-                return false;
-            }
-        }
-        return true;
+        // a draft that views the target's KV tensors would be left pointing at freed memory by a resize
+        return !draft_shares_target_kv();
     }
 
     uint32_t pool_size() const {
@@ -4798,6 +4802,21 @@ private:
                 return false; // it was the victim: suspended or parked, nothing of it goes in the batch
             }
         }
+    }
+
+    // [pool] may `n_need` draft cells be written this tick? A draft decodes before the trunk asks for the
+    // step's cells and its head writes its own, so a full pool fails that decode and the step loses its
+    // draft. It asks the pool to grow and nothing else: a draft is a speedup, and it never takes another
+    // conversation's rows to get one.
+    bool pool_room_for_draft(int32_t n_need) {
+        if (!params_base.kv_unified || ctx_dft == nullptr || n_need <= 0) {
+            return true;
+        }
+        if ((size_t) n_need <= pool_cells_free()) {
+            return true;
+        }
+        pool_grow((size_t) n_need - pool_cells_free(), /*urgent*/ false, "the draft's cells");
+        return (size_t) n_need <= pool_cells_free();
     }
 
     // [pool-restore] the ladder for a state coming back into `slot`: the pool grows for it (rung 0), finished
@@ -8262,6 +8281,12 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // the cells a draft step writes in the draft context: one per drafted token, except a draft that shares
+        // the target's KV, whose steps all land in the cell the step itself owns
+        const int32_t n_draft_cells = ctx_dft == nullptr
+            ? 0
+            : (draft_shares_target_kv() ? 1 : common_speculative_n_max(spec.get()));
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -8304,6 +8329,14 @@ private:
                             GGML_ASSERT(!slot.spec_ckpt.empty());
                         }
                     } else {
+                        // the draft decodes before the trunk asks for this step's cells, so a pool that is full
+                        // fails it. the ask counts the slots already committed this tick: their decodes all
+                        // happen later in one call, so each would otherwise see the pool as still free
+                        if (!pool_room_for_draft((int32_t) (drafting.size() + 1) * n_draft_cells)) {
+                            SLT_DBG(slot, "%s", "no pool room for the draft, not drafting this step\n");
+                            return;
+                        }
+
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
                         slot.spec_ckpt.update_pos(
