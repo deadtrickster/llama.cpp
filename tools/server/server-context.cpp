@@ -9092,7 +9092,7 @@ private:
                                                 depth, cur.n_tokens, n_newest,
                                                 (int) slot.prompt.tokens.size() - (int) cur.n_tokens);
 
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                        SLT_INF(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
 
                                     if (n_past < n_diverge) {
@@ -9101,8 +9101,14 @@ private:
                                 }
 
                                 if (reuse.n_past == 0 && !reuse.ckpt) {
-                                    SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
-                                            "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
+                                    // a re-prefill from token 0 of a conversation that shared a prefix is the costliest outcome: say why
+                                    std::string ck_list;
+                                    for (const auto & c : slot.prompt.checkpoints) {
+                                        ck_list += string_format(" [n=%" PRId64 " pos %d..%d]", c->n_tokens, c->pos_min, c->pos_max);
+                                    }
+                                    SLT_WRN(slot, "full re-prefill: shared prefix %d, cached %d, pos_min %d, pos_next %d, has_new %d, n_swa %d, %d checkpoint(s):%s\n",
+                                            n_prefix, (int) slot.prompt.tokens.size(), pos_min, slot.prompt.tokens.pos_next(n_prefix),
+                                            (int) has_new_tokens, n_swa_reuse, (int) slot.prompt.checkpoints.size(), ck_list.c_str());
                                 }
 
                                 // [draft-heal] the heal line says how the conversation reached the seat: the restore's
