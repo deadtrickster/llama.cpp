@@ -44,6 +44,9 @@ SKIPPED = re.compile(r"write-through skipped")
 SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens")
 ADOPTED = re.compile(r"adopted the write-through file of (\d+) tokens")
 STOPPED = re.compile(r"stop processing: n_tokens = (\d+)")
+# the tier's own figure for what it may stage at once, logged once the cache is built: the permit is invisible
+# otherwise until a pass is refused for it, which is exactly the reading that cost a GPU run
+PERMIT = re.compile(r"write permit (\d+) MiB")
 
 
 def spill_files(cache_dir: str) -> list[str]:
@@ -236,3 +239,28 @@ def test_permit_exhausted_skips_and_the_request_completes(tmp_path):
     assert timings["predicted_n"] > 1, f"the reply was cut short: {timings}"
     assert SKIPPED.search(text) or WROTE.search(text), \
         "neither a write-through nor a skip was recorded: the permit did not bind anything"
+
+
+def test_the_default_write_permit_holds_a_deep_conversation(tmp_path):
+    """The permit is what decides whether a deep conversation's grouped record is written at all. At 1024 MiB a
+    100k conversation staged 3427.9 MiB, the pass was refused, and a whole-state copy nothing reads was written
+    in its place: 19.4 GB found on restart for 350k tokens against 9.9 GB with the permit raised (card-1 A/B). A
+    CPU fixture stages a megabyte, so this pins the figure the tier says it uses rather than the refusal.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log)
+    server.start()
+    try:
+        text = wait_for_log(log, "write permit")
+    finally:
+        server.stop()
+
+    found = PERMIT.search(text)
+
+    assert found, "the tier never said what its write permit is:\n" + "\n".join(log_lines(text, "L2:")[-10:])
+    assert int(found.group(1)) == 8192, \
+        (f"the default write permit is {found.group(1)} MiB: a conversation past ~35k tokens stages more than "
+         "1024 MiB, its grouped record is refused, and the eviction writes a whole-state copy nothing reads")

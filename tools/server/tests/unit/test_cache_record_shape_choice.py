@@ -47,9 +47,27 @@ PHASES = re.compile(r"phases: rows read ([\d.]+) ms \(disk ([\d.]+), verify ([\d
 # the whole-state restore: one payload, in milliseconds
 WHOLE_RESTORE = re.compile(r"L2: restored\s+(\d+) tokens \(([\d.]+) MiB\) in (\d+) ms")
 SPILL_NAME = re.compile(r"-(\d+)-[0-9a-f]{16}\.spill$")
+# the pack store's own payload total, from the summary it prints beside every batch that landed
+PAYLOAD = re.compile(r"([\d.]+) MiB of payloads")
 
 
-def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens: int = 0,
+def metrics(server: ServerProcess) -> dict:
+    """the tier's counters as /metrics reports them: the log line rounds to a tenth of a MiB, these do not"""
+    res = server.make_request("GET", "/metrics")
+
+    assert res.status_code == 200, f"/metrics failed: {res.body}"
+
+    out = {}
+
+    for line in res.body.splitlines():
+        if line.startswith("llamacpp:cache_"):
+            name, value = line.rsplit(" ", 1)
+            out[name] = float(value)
+
+    return out
+
+
+def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens: int | None = 0,
                 group_tokens: int = GROUP_TOKENS, n_predict: int = 4,
                 attention: bool = False, cache_ram: int | None = None,
                 reply_end: str | None = None, mem_log_ms: int | None = None) -> ServerProcess:
@@ -79,7 +97,7 @@ def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens
     sp.slot_save_path = cache_dir
     sp.cache_disk = 256
     sp.kv_unified = True
-    sp.cache_wt_tokens = wt_tokens          # off: the record is written when the conversation stops
+    sp.cache_wt_tokens = wt_tokens        # None leaves the flag out: the server's own default is what is measured
     sp.cache_group_tokens = group_tokens
     sp.cache_record_shape = shape
     sp.cache_write_at_reply_end = reply_end
@@ -100,6 +118,19 @@ def complete(server: ServerProcess, prompt: str, n_predict: int = 4) -> dict:
 def read_log(path: str) -> str:
     with open(path) as f:
         return f.read()
+
+
+def wait_for_log(path: str, needle: str, timeout_s: float = 15.0) -> str:
+    """the log once it holds the line: the server writes it from a worker thread, so a line is in the file some
+    time after the event that logged it"""
+    deadline = time.time() + timeout_s
+    text = read_log(path)
+
+    while needle not in text and time.time() < deadline:
+        time.sleep(0.05)
+        text = read_log(path)
+
+    return text
 
 
 def spill_files(cache_dir: str) -> list[str]:
@@ -199,7 +230,9 @@ def test_the_whole_shape_with_a_ram_tier_keeps_the_entry_path(tmp_path):
     os.makedirs(cache_dir)
     log = str(tmp_path / "one.log")
 
-    server = make_server(cache_dir, log, shape="whole", mem_log_ms=100)
+    # the tier is sized for what an entry holds now: a record carries the conversation's checkpoint trail
+    # (--cache-carry-ckpt-trail, on by default), so one entry is its state plus several states at one position
+    server = make_server(cache_dir, log, shape="whole", mem_log_ms=100, cache_ram=64)
     server.start()
     try:
         complete(server, PROMPT_A)
@@ -640,3 +673,83 @@ def test_a_shutdown_with_write_through_off_writes_the_rows(tmp_path):
     assert ROWGROUPS_NEW.search(text), \
         (f"the shutdown wrote no row groups for the conversation it was holding:\n"
          + "\n".join(evidence[-25:]))
+
+
+def test_the_default_tier_writes_grouped_records_and_no_write_through(tmp_path):
+    """The shipped defaults, pinned: records grouped and write-through off. Grouped is the form the row-group
+    restore reads and the one the card-1 A/B measured; write-through off keeps a boundary's worth of non-row
+    state off the disk at every turn. Both are the same paths the flags select, so this pins the default.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    server = make_server(cache_dir, log, shape=None, wt_tokens=None)
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        text = wait_for_log(log, "records grouped")
+    finally:
+        server.stop()
+
+    assert re.search(r"write-through off, records grouped", text), \
+        ("the default tier is not the grouped shape with write-through off:\n"
+         + "\n".join(log_lines(text, "L2:")[-10:]))
+    # one write for one conversation, at its reply's end: with a write-through boundary there would be one per
+    # chunk, which is the cadence this default is not
+    writes = log_lines(text, "slot prompt_write")
+
+    assert len(writes) == 1, \
+        (f"the default tier wrote {len(writes)} times for one conversation, not the reply-end write alone:\n"
+         + "\n".join(writes[:6]))
+
+
+def test_the_wear_line_counts_the_rows_a_grouped_pass_wrote(tmp_path):
+    """[l2-wear] is the figure an operator reads for what the tier cost, so every row byte that reached a pack is in
+    it, whether or not the record that meant to name it survived. Measured on card 1 with the old accounting:
+    `rows 0.0` while 9115 MiB of row payloads sat in the packs and every restore read them back. The counters are
+    read off /metrics because the log line rounds to a tenth of a MiB and this conversation's rows are smaller.
+    """
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+
+    # write-through on, so rows land turn after turn and a record can be superseded before its completion is
+    # applied - which is the pass whose bytes the old accounting charged to nobody
+    server = make_server(cache_dir, log, wt_tokens=GROUP_TOKENS)
+    server.server_metrics = True
+    server.start()
+    try:
+        complete(server, PROMPT_A)
+        complete(server, PROMPT_B)
+
+        # the writer appends on its own thread: read until two scrapes agree, so the figure is the quiescent one
+        was = None
+        wear = metrics(server)
+        for _ in range(100):
+            now = metrics(server)
+            if was is not None and now == wear:
+                break
+            was, wear = wear, now
+            time.sleep(0.05)
+    finally:
+        server.stop()
+
+    rows = sum(v for k, v in wear.items()
+               if 'kind="rows"' in k or 'kind="draft_rows"' in k or 'kind="chunk_rows"' in k)
+
+    text = read_log(log)
+    # the pack store's own total, off the lines a ROW batch prints: a checkpoint state's line carries its own
+    # store's summary, and the two are different files
+    payload = [float(PAYLOAD.search(line).group(1)) for line in text.splitlines()
+               if "row group" in line and PAYLOAD.search(line)]
+
+    assert payload, "precondition: no row group reached a pack:\n" + "\n".join(log_lines(text, "L2:")[-20:])
+
+    in_packs = max(payload) * 1024.0 * 1024.0
+
+    assert in_packs > 1024.0, f"precondition: the packs hold only {in_packs:.0f} bytes of rows"
+    assert rows == pytest.approx(in_packs, abs=1024.0), \
+        (f"the tier counts {rows / 1048576.0:.3f} MiB of rows and the packs hold {in_packs / 1048576.0:.3f} MiB:"
+         " a pass whose record never landed was charged to nobody")
+
