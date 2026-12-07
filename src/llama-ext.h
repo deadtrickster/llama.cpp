@@ -228,5 +228,8 @@ LLAMA_API size_t llama_state_blob_get_data_span(const struct llama_state_blob * 
 LLAMA_API size_t llama_state_blob_visit_span(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1,
                                              void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud);
 
+// the highest position of a row in the blob, -1 when it holds none: a state with media has more tokens than positions
+LLAMA_API llama_pos llama_state_blob_pos_max(const struct llama_state_blob * blob);
+
 LLAMA_API size_t llama_state_blob_get_size_partial(const struct llama_state_blob * blob);
 LLAMA_API size_t llama_state_blob_get_data_partial(const struct llama_state_blob * blob, uint8_t * dst, size_t size);

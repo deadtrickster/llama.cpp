@@ -309,6 +309,7 @@ struct server_prompt_cache::l2_write_job {
     server_prompt_cache_state         split_hdr;
     std::vector<char>                 split_packed;
     int                               split_window = 0;
+    bool                              split_media  = false;
 };
 
 // [mover] one record being read for a restore, on the mover thread. It carries everything the read needs,
@@ -2323,8 +2324,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // [wear] the rows as the windows a seat would write them: a long conversation's next record names the windows
     // its last one wrote, and only the rows past them reach the disk. Whole when the blob cannot be split
     if (release_ram && spill_grouped && record_grouped && split_ctx && packs && group_tokens > 0 &&
-            version >= L2_SPILL_VERSION_SECTIONS && !state.prompt.tokens.has_media() &&
-            state.prompt.n_tokens() >= group_tokens) {
+            version >= L2_SPILL_VERSION_SECTIONS && state.prompt.n_tokens() >= group_tokens) {
         llama_context * ctx_t = split_ctx(false);
         llama_context * ctx_d = split_ctx(true);
 
@@ -2354,15 +2354,21 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
             job->split_hdr.prompt = state.prompt.clone();
             job->split_packed   = std::move(packed);
             job->split_window   = group_tokens;
+            job->split_media    = state.prompt.tokens.has_media();
             job->main = common_state_buf();
             if (draft_rows) {
                 job->drft = common_state_buf();
             }
             job->header.clear();
         } else {
-            SRV_DBG(" - L2: the state of %d tokens cannot be split into row groups, written whole\n",
-                    (int) state.prompt.n_tokens());
+            SRV_INF(" - L2: the state of %d tokens cannot be split into row groups (%s), written whole\n",
+                    (int) state.prompt.n_tokens(),
+                    ctx_t == nullptr ? "no context" : !groups_enabled(ctx_t) ? "the model has no row groups"
+                    : (ctx_d == nullptr) != src_drft.empty() ? "the draft state is gone" : "the blob did not index");
         }
+    } else if (release_ram && spill_grouped && record_grouped && packs && group_tokens > 0) {
+        SRV_INF(" - L2: the state of %d tokens is written whole (%s)\n", (int) state.prompt.n_tokens(),
+                !split_ctx ? "no context" : version < L2_SPILL_VERSION_SECTIONS ? "record version" : "shorter than a window");
     }
 
     if (state.uid == 0) {
@@ -3798,8 +3804,21 @@ void server_prompt_cache::l2_append_rows(l2_write_job & job) {
 }
 
 bool server_prompt_cache::l2_split(l2_write_job & job) {
-    const int gt       = job.split_window;
-    const int n_tokens = job.n_tokens;
+    const int gt = job.split_window;
+
+    // windows are positions. A text prompt has one per token; media has fewer positions than tokens, so its windows
+    // and tail run to the last position the blob holds instead
+    int n_tokens = job.n_tokens;
+    if (job.split_media) {
+        llama_pos p_max = llama_state_blob_pos_max(job.split_tgt.get());
+        if (job.split_dft) {
+            p_max = std::max(p_max, llama_state_blob_pos_max(job.split_dft.get()));
+        }
+        if (p_max < 0) {
+            return false;
+        }
+        n_tokens = (int) p_max + 1;
+    }
     const int n_groups = n_tokens / gt;
 
     // held while the list is built, as write_through_groups holds what the store says it has: the job's own pin
