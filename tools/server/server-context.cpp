@@ -2951,6 +2951,8 @@ private:
             // naming the states the store already holds (naming one writes nothing)
             prompt_cache->ckpt_trail_keep      = params_base.cache_ckpt_trail_keep;
             prompt_cache->ckpt_interval_names  = params_base.cache_ckpt_interval_names;
+            // [wear] and the same for a superseded record's row groups, which a whole-state successor names none of
+            prompt_cache->wt_trail_keep        = params_base.cache_wt_trail_keep;
             // [wear] and whether the reply-end record is the conversation's tip record, which is what lets the
             // release adopt it rather than write the same state again
             prompt_cache->record_at_tip        = params_base.cache_record_at_tip;

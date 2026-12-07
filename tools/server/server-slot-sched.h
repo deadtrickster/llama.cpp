@@ -174,6 +174,13 @@ struct server_prompt_cache_state {
     common_state_buf            drft_tail;
     bool                        spilled_drft_tail = false;
 
+    // [wear] the row groups a superseded record of this conversation named, held for it by --cache-wt-trail-keep. A
+    // whole-state successor covers those rows in its own file and names no list, so without this the punch takes
+    // them and the seat's own cursor - which still names them - re-extracts every window from its KV. Released when
+    // the entry leaves, and replaced by the next supersession: the lists are nested prefixes, so the longest one
+    // stands for the ones behind it
+    std::vector<cache_group_id> wt_trail;
+
     // this entry is in a caller's hands across a poll: the installer or the copy-out is reading it, and the entry
     // must not leave the list under a reference. erase() skips it and the LRU pickers pass it by
     bool                        loading = false;
@@ -759,6 +766,10 @@ struct server_prompt_cache {
     // [wear] a closed --cache-ckpt-tokens gate names the states the store holds instead of dropping the trail
     bool ckpt_interval_names = false;
 
+    // [wear] how many row groups of a superseded record the successor holds for it (0 = none). See
+    // server_prompt_cache_state::wt_trail
+    int32_t wt_trail_keep = 0;
+
     // the dense band at the top of a record's trail: every checkpoint state within this many tokens of the newest
     // is carried, and below it the ladder doubles. One --checkpoint-grid span, because the grid is the depth
     // promise a reader prices in advance; --checkpoint-min-step when the grid is off
@@ -798,6 +809,12 @@ struct server_prompt_cache {
     // up to ckpt_trail_keep. Ids the store no longer holds are skipped, and ones the successor already names are
     // released at once - its own reference covers them
     void hold_ckpt_trail(server_prompt_cache_state & state, const std::vector<cache_group_id> & ids);
+
+    // [wear] claim a superseded record's row groups for the record that outranked it, up to wt_trail_keep of them.
+    // A whole-state successor names no window list, so these groups would otherwise lose their only namer, be
+    // punched, and be re-extracted from the seat by the next record of the same conversation. Held whole or not at
+    // all: a hole in the middle of a cursor's list restarts the list. Ids the store no longer holds are skipped
+    void hold_row_trail(server_prompt_cache_state & state, const std::vector<cache_group_id> & ids);
 
     // [mover] where a record's bytes land: the entry's own buffers (a read on the server thread) or a
     // fetch job's staging (the same read on the mover thread, then installed from there). One body reads

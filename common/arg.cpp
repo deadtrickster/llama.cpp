@@ -2168,6 +2168,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CKPT_INTERVAL_NAMES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-wt-trail-keep"}, "N",
+        string_format("[wear] a whole-state record that supersedes a grouped one of the same conversation holds the "
+            "superseded record's row groups, up to N of them. A whole state covers those rows inside its own file but "
+            "names no window list, so the record that dies was their only namer: the next punch takes the bytes, and "
+            "the seat still writing the conversation - whose cursor names exactly those windows - finds them gone and "
+            "re-extracts every one out of its own KV, writing the same rows a second time. The hold costs references, "
+            "not bytes: the windows held are the ones that next record names anyway. The list is held whole or not at "
+            "all, since a hole anywhere in it restarts the whole list. 0 = a row group lives only while a record names "
+            "it (default: %d)",
+            params.cache_wt_trail_keep),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-wt-trail-keep must be 0 (off) or a positive count");
+            }
+            params.cache_wt_trail_keep = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_WT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-record-at-tip"},
         {"--no-cache-record-at-tip"},
         string_format("[wear] the reply-end record covers the conversation's tip (rows past the last whole window "

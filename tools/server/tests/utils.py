@@ -299,6 +299,7 @@ class ServerProcess:
     cache_carry_ckpt_trail: bool | None = None  # [cache-trail] carry the checkpoint states the local store lacks
     cache_ckpt_trail_keep: int | None = None    # [cache-wear] hold a superseded record's ckpt states for its successor
     cache_ckpt_interval_names: bool | None = None  # [cache-wear] a closed ckpt interval still names stored states
+    cache_wt_trail_keep: int | None = None      # [cache-wear] hold a superseded record's row groups for its successor
     cache_record_at_tip: bool | None = None     # [cache-wear] reply-end record covers the tip; release adopts it
     cache_pin_preamble: bool | None = None      # [preamble] checkpoint at the first user turn, pinned
     no_cache_idle_slots: bool = False
@@ -657,6 +658,8 @@ class ServerProcess:
                                 else "--no-cache-carry-ckpt-trail"])
         if self.cache_ckpt_trail_keep is not None:
             server_args.extend(["--cache-ckpt-trail-keep", self.cache_ckpt_trail_keep])
+        if self.cache_wt_trail_keep is not None:
+            server_args.extend(["--cache-wt-trail-keep", self.cache_wt_trail_keep])
         if self.cache_ckpt_interval_names is not None:
             server_args.extend(["--cache-ckpt-interval-names" if self.cache_ckpt_interval_names
                                 else "--no-cache-ckpt-interval-names"])
