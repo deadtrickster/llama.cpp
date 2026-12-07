@@ -645,6 +645,111 @@ def test_the_deepest_resume_point_wins_over_a_shorter_entry_of_the_same_conversa
         f"wrong depth looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty!r}"
 
 
+def test_the_keep_floor_does_not_skip_the_entry_that_can_serve_the_request(tmp_path):
+    """The 0.25 keep floor ran ahead of the ranking, so the one entry that could serve was skipped for being
+    large, and the request fell to an entry with nothing below where it diverges - which load() then refuses.
+
+    `find_better` ranks a recurrent candidate by the depth it can serve from - its deepest checkpoint state at
+    or below where the request diverges - and that ranking is what stops a stateless entry winning the match.
+    But the keep floor, `f_keep = lcp / entry_len < 0.25`, meant to stop a large entry being consumed by an
+    unrelated short prompt, ran first with a bare `continue`. An entry whose usable checkpoint sits near its
+    head is large relative to a request that diverges early, so its keep fraction is small: the floor skipped
+    the only entry that could serve, and the stateless entry that cleared the floor won and was refused. The
+    production shape is exactly this - a preamble state near the start of a long conversation entry, and a fold
+    that shares only the preamble and diverges high above the tip.
+
+    Measured, not derived: the divergence is chosen from the two entries' real lengths so the carrier sits
+    under the floor and the stateless entry over it, and the carrier's shallowest carried state is read off
+    the file the conversation left.
+    """
+    FLOOR_GRID = 32  # a checkpoint at 32 tokens: shallow enough to sit under an early divergence, which 64 is not
+
+    bare_dir, _, _ = leave_a_conversation_on_disk(tmp_path / "bare", n_predict=8,
+                                                  spill_ckpt_mib=0, checkpoint_grid=FLOOR_GRID)
+    carrier_dir, _, conversation = leave_a_conversation_on_disk(tmp_path / "carrier", n_predict=64,
+                                                                checkpoint_grid=FLOOR_GRID)
+
+    tier = str(tmp_path / "tier")
+    os.makedirs(tier, exist_ok=True)
+    for src in (carrier_dir, bare_dir):  # the state-carrying files win a name collision
+        for name in os.listdir(src):
+            # the checkpoint states a v8 record names live in the store's packs, so the tier is the records
+            # and those together: an entry without its states is the stateless one this test measures
+            if (name.endswith(".spill") or name.startswith("pkc-")) and not os.path.exists(os.path.join(tier, name)):
+                shutil.copy(os.path.join(src, name), tier)
+
+    files   = spill_files(tier)
+    entries = {int(SPILL_NAME.search(p).group(1)): p for p in files}
+    carried = {int(SPILL_NAME.search(p).group(1)):
+                  [n for n, state_bytes, _named in spill_checkpoints(p) if state_bytes > 0] for p in files}
+
+    # the entry written before checkpoint states were carried (nothing below its tip) and the one that carries
+    # states; the request diverges high above both tips, so only a checkpoint state can serve it
+    stateless = min(n for n, ds in carried.items() if not ds)
+    carrier   = max(n for n, ds in carried.items() if ds)
+
+    # the divergence sits in the band where the carrier is under the 0.25 floor and the stateless entry is over
+    # it: f_keep = cut / len, so cut in [ceil(stateless/4), the largest integer strictly under carrier/4)
+    lo = -(-stateless // 4)
+    hi = (carrier - 1) // 4
+    assert lo < hi, \
+        f"the two entries ({stateless} and {carrier} tokens) leave no divergence under the 0.25 floor for one " \
+        f"and over it for the other - the shape this test needs is not present: {sorted(entries)}"
+    cut = (lo + hi) // 2
+
+    shallowest = min(carried[carrier])
+    assert cut >= shallowest, \
+        f"the carrier's shallowest carried state ({shallowest}) is above the divergence ({cut}): with grid " \
+        f"{FLOOR_GRID} it has nothing at or below where the request diverges, so it cannot serve this request " \
+        f"and the ranking question is gone: {carried[carrier]}"
+    deep = max(d for d in carried[carrier] if d <= cut)
+
+    # the shape's preconditions: the carrier CAN serve (deep > 0) but the floor skips it on keep fraction, and
+    # the stateless entry clears the floor with nothing to serve - which is what makes it win the match today
+    assert cut / carrier < 0.25, \
+        f"the carrier's f_keep {cut/carrier:.3f} is not under the 0.25 floor - the precondition is gone"
+    assert cut / stateless >= 0.25, \
+        f"the stateless entry's f_keep {cut/stateless:.3f} is under the floor too - the precondition is gone"
+
+    log = str(tmp_path / "server_b.log")
+    server = make_server(tier, log)
+    server.start()
+    try:
+        timings, answer = complete_turn(server, conversation[:cut], n_predict=8)
+        text = read_log(log)
+    finally:
+        server.stop()
+
+    evidence = log_lines(text, "L2:", "prompt cache", "checkpoint", "refused", "re-prefill", "no entry")
+    assert timings["cache_n"] == deep, \
+        f"a {cut}-token request diverges above the carrier's {deep}-token checkpoint state and below its " \
+        f"{carrier}-token tip, so the carrier can serve it from {deep}. but the carrier keeps only " \
+        f"{cut}/{carrier} = {cut/carrier:.3f} of itself, under the 0.25 floor, so the floor skips it before the " \
+        f"ranking ever sees it; the stateless {stateless}-token entry (f_keep {cut/stateless:.3f}, over the " \
+        f"floor, carries no state at all) wins the match and load() refuses it - the whole prompt is re-prefilled " \
+        f"from zero. cache_n {timings['cache_n']}, expected {deep}. entries {sorted(entries)}, " \
+        f"carried {carried}\n" + "\n".join(evidence[-25:])
+    assert timings["cache_n"] + timings["prompt_n"] == cut, \
+        f"the resume and the prefill do not account for the request: {timings}"
+    assert timings["predicted_n"] >= 1, f"the request produced nothing: {timings}"
+
+    # the depth has to be the right depth, not merely a deeper one: a state restored from the wrong position
+    # answers 200 with plausible text. compare against the same turn on a server that cached nothing
+    empty_dir = str(tmp_path / "cache_empty")
+    os.makedirs(empty_dir, exist_ok=True)
+    empty_log = str(tmp_path / "empty.log")
+    server = make_server(empty_dir, empty_log)
+    server.start()
+    try:
+        _, answer_empty = complete_turn(server, conversation[:cut], n_predict=8, cache_prompt=False)
+    finally:
+        server.stop()
+
+    assert answer == answer_empty, \
+        f"resuming at {deep} answered differently from a full prefill of the same {cut} tokens - a state at the " \
+        f"wrong depth looks exactly like a working one:\n  resumed: {answer!r}\n  empty:   {answer_empty!r}"
+
+
 def test_a_replaced_model_file_starts_a_new_cache_namespace(tmp_path):
     """The disk cache is keyed by what the model file *is*, not only by where it is and what shape it has.
 
