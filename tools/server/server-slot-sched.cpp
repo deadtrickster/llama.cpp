@@ -1580,6 +1580,49 @@ void server_prompt_cache::hold_ckpt_trail(server_prompt_cache_state & state, con
     }
 }
 
+// [wear] the row groups of the record that just died, claimed for the record that outranked it. A whole-state
+// successor covers those rows inside its own file and names no window list, so the dead record was their only
+// namer: the punch takes them, and the seat still writing this conversation - whose cursor names exactly those
+// windows - finds them gone in write_through_groups()'s pin_missing check and re-extracts every one of them out of
+// its own KV. That is the same rows written a second time, and the reason the punched bytes of row groups in
+// production (darwin-0: 1.23 TB, darwin-1: 1.52 TB, over the lifetimes that print [l2-wear]) run past what the
+// records landed by. A hold is a reference, not a copy: the windows held here are the ones that next record names
+void server_prompt_cache::hold_row_trail(server_prompt_cache_state & state, const std::vector<cache_group_id> & ids) {
+    if (packs == nullptr || wt_trail_keep <= 0 || ids.empty()) {
+        return;
+    }
+
+    // the whole list or none of it: a cursor with a hole anywhere in its list restarts the whole list from window
+    // 0, which is the rewrite this is here to prevent, so a truncated hold buys nothing
+    if (ids.size() > (size_t) wt_trail_keep) {
+        SRV_TRC(" - L2: %zu row group(s) of a superseded record are past --cache-wt-trail-keep %d - left to "
+                "the punch\n", ids.size(), wt_trail_keep);
+        return;
+    }
+
+    std::vector<cache_group_id> held;
+
+    for (const auto & g : ids) {
+        if (!packs->ref(g)) {
+            // the store no longer holds this window, so the list would have a hole in it: give back what this pass
+            // claimed and hold nothing, which is what the tier did before the flag
+            for (const auto & r : held) {
+                packs->unref(r);
+            }
+            return;
+        }
+        held.push_back(g);
+    }
+
+    // the new list first, the old hold back after it: the lists of one conversation are nested prefixes, so a group
+    // in both must never stand at zero references between the two steps - a punch runs on the writer thread
+    for (const auto & g : state.wt_trail) {
+        packs->unref(g);
+    }
+
+    state.wt_trail = std::move(held);
+}
+
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
     if (it->loading) {
         // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
@@ -1654,6 +1697,14 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             packs_ckpt->unref(g);
         }
         it->ckpt_trail.clear();
+    }
+    if (packs && !it->wt_trail.empty()) {
+        // the same, for the row groups --cache-wt-trail-keep held across a supersession: nothing is punched here,
+        // but from here they are nobody's and the budget's punch can take them back
+        for (const auto & g : it->wt_trail) {
+            packs->unref(g);
+        }
+        it->wt_trail.clear();
     }
 
     return states.erase(it);
@@ -3921,6 +3972,10 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
         // erase gives the references back, so the next record names those depths instead of writing them again
         hold_ckpt_trail(state, it->ckpt_groups);
         hold_ckpt_trail(state, it->ckpt_trail);
+        // and its row groups, for the same reason: a successor that names no window list (a whole-state snapshot)
+        // would otherwise leave them at zero references, and the seat's cursor would re-extract every one of them
+        hold_row_trail(state, it->groups);
+        hold_row_trail(state, it->draft_groups);
 
         it = erase(it);
     }
