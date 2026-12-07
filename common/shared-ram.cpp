@@ -972,6 +972,21 @@ bool common_shared_ram::publish(uint64_t key_hi, uint64_t key_lo, uint32_t kind,
         }
 
         if (!off) {
+            // a writer that died mid-publish left a run that nothing can read and nothing can evict: a torn entry
+            // is in no LRU and an unpublished one is not a cache of anything, so the region can be full of a crash
+            // rather than of state. Reap what the dead left, and only then call it full
+            if (reap_dead_locked()) {
+                rebuild_index_locked();
+
+                if (!run_alloc_locked(cap, off)) {
+                    if (evict_locked(cap, true)) {
+                        run_alloc_locked(cap, off);
+                    }
+                }
+            }
+        }
+
+        if (!off) {
             const size_t free_now = free_bytes_locked();
             counters.refused++;
             unlock();
