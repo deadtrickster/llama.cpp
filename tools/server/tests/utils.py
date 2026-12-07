@@ -299,6 +299,8 @@ class ServerProcess:
     cache_spill_grouped: bool | None = None     # [wear] an off-seat state is written as row groups
     cache_covered_release: bool | None = None   # [wear] a release writes only rows past the disk's record
     cache_pin_preamble: bool | None = None      # [preamble] checkpoint at the first user turn, pinned
+    cache_near_superseded: int | None = None    # [near-superseded] % of an older record a longer one must cover
+    cache_near_superseded_min_tokens: int | None = None  # [near-superseded] least tokens that may be covered
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
     pool_static: bool = False         # [pool] --pool-static
@@ -661,6 +663,10 @@ class ServerProcess:
         if self.cache_covered_release is not None:
             server_args.extend(["--cache-covered-release" if self.cache_covered_release
                                 else "--no-cache-covered-release"])
+        if self.cache_near_superseded is not None:
+            server_args.extend(["--cache-near-superseded", self.cache_near_superseded])
+        if self.cache_near_superseded_min_tokens is not None:
+            server_args.extend(["--cache-near-superseded-min-tokens", self.cache_near_superseded_min_tokens])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.pool_min_ctx is not None:
