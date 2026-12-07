@@ -2621,6 +2621,18 @@ struct state_buf_pool {
         live_total   += best->cap;
         n_live++;
         slabs.erase(best);
+        // A slab mapped while the cap was full went into the free list unlocked and came out of it that way
+        // for as long as nobody took the cap back. This is the last moment before a device writes into it, so
+        // it is pinned here, on fresh()'s rung: idle slabs pay for a destination.
+        if (!locked_out) {
+            const std::string why = lock_in_place(p, cap_out, true);
+            if (why.empty()) {
+                locked_out = true;
+            } else {
+                LOG_WRN("state buf: %zu MiB taken from the pool is not locked (%s); a device copy into it can fault\n",
+                        cap_out >> 20, why.c_str());
+            }
+        }
         // [trace] the lock state is printed here because a slab pooled unlocked comes back out of take()
         // unlocked: an unlocked destination is what the pin warnings are about, and this is where it arrives
         if (traced() && cap_out >= (256ull<<20)) {
@@ -2666,12 +2678,14 @@ struct state_buf_pool {
             const slab out = *smallest;
             pooled_total -= out.cap;
             slabs.erase(smallest);
+            locked = pin_before_pooling(p, cap, locked);   // only what is staying is pinned
             slabs.push_back({p, cap, locked});
             pooled_total += cap;
             lk.unlock();
             unmap(out.ptr, out.cap, out.locked);
             return;
         }
+        locked = pin_before_pooling(p, cap, locked);
         slabs.push_back({p, cap, locked});
         pooled_total += cap;
     }
@@ -2751,6 +2765,39 @@ struct state_buf_pool {
         return freed;
     }
 
+    // Pin a slab in place, giving idle pinned slabs back first when `reclaim` is set. mtx held. Returns why it
+    // stayed unlocked - empty on success. Never unmaps `p` itself.
+    std::string lock_in_place(uint8_t * p, size_t cap, bool reclaim) {
+        const size_t given_back = reclaim ? reclaim_idle_for(cap) : 0;
+        if (locked_total + cap > locked_cap) {
+            std::string why = "over the locked cap";
+            if (given_back) {
+                why += ", after giving back " + std::to_string(given_back >> 20) + " MiB of idle slabs";
+            }
+            return why;
+        }
+        errno = 0;
+        if (mlock(p, cap) != 0) {
+            return std::string("mlock failed: ") + std::strerror(errno);
+        }
+        locked_total += cap;                 // pinned: the 4x
+        return {};
+    }
+
+    // mtx held. A slab pooled unlocked comes back out of take() unlocked, so the free list is where a pin
+    // belongs: it is off the save's critical path, and it reclaims nothing - an idle slab must not unmap
+    // another idle slab just to be pinned. take() does that reclaiming when a destination needs it.
+    bool pin_before_pooling(uint8_t * p, size_t cap, bool locked) {
+        if (locked || locked_total + cap > locked_cap) {
+            return locked;
+        }
+        if (mlock(p, cap) != 0) {
+            return false;
+        }
+        locked_total += cap;
+        return true;
+    }
+
     uint8_t * fresh(size_t need, bool & locked_out) {
         void * p = mmap(nullptr, need, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
@@ -2765,21 +2812,8 @@ struct state_buf_pool {
             n_live++;
             // VmLck charges a live slab and an idle one to the same cap, and warm slabs are only a speed: the
             // destination a device is about to write into outranks the free list, which pays for it instead
-            const size_t reclaimed = reclaim_idle_for(need);
-            if (locked_total + need > locked_cap) {
-                why = "over the locked cap";
-                if (reclaimed) {
-                    why += ", after giving back " + std::to_string(reclaimed >> 20) + " MiB of idle slabs";
-                }
-            } else {
-                errno = 0;
-                if (mlock(p, need) == 0) {
-                    locked_total += need;        // pinned: the 4x
-                    locked = true;
-                } else {
-                    why = std::string("mlock failed: ") + std::strerror(errno);
-                }
-            }
+            why    = lock_in_place((uint8_t *) p, need, true);
+            locked = why.empty();
         }
         if (!locked) {
             // the mapping is still valid and prefaulted, so it stays usable at ~11 GiB/s - but the kernel may

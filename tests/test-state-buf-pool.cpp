@@ -237,6 +237,55 @@ int main() {
               "the trace did not time the reuse of a slab: %s", text.c_str());
     }
 
+    // 8. an unlocked slab is a defect the pool fixes by itself once the cap has room. take() handed a slab
+    // back with whatever lock state it was pooled with, so one mapped over the cap stayed an unlocked
+    // destination for the rest of its life - even after the cap was free again. give() pins what it keeps,
+    // off the save's critical path; take() re-pins what the free list could not, and that is the last moment
+    // before a device writes into it.
+    if (may_lock(128 * MIB)) {
+        // 8a. the free list pins it: the room arrives after the buffer was mapped and before it is released
+        common_state_buf_pool_set_cap(0);            // an empty free list, so the slab under test is the only one
+        common_state_buf_pool_set_cap(64 * MIB);
+        {
+            common_state_buf_pool_set_locked_cap(0); // nothing can be pinned, so this slab is mapped unlocked
+            common_state_buf a;
+            a.resize(8 * MIB);
+            CHECK(a.data() != nullptr, "an 8 MiB slab was not mapped");
+            CHECK(!a.locked(), "an 8 MiB slab claimed a pin under a lock cap of 0");
+            common_state_buf_pool_set_locked_cap(64 * MIB);
+        }                                            // released here: give() is what can pin it now
+        {
+            common_state_buf_pool_set_locked_cap(0); // take() cannot pin, so only give() can have
+            common_state_buf b;
+            b.resize(8 * MIB);
+            CHECK(b.locked(), "a slab the free list kept came back out of take() unlocked");
+        }
+
+        // 8b. and a slab the free list could not pin - the cap had no room when it was released - is pinned
+        // by take() when the room is there, which is the last moment before the destination is handed out
+        common_state_buf_pool_set_cap(0);
+        common_state_buf_pool_set_cap(64 * MIB);
+        {
+            common_state_buf_pool_set_locked_cap(0);
+            common_state_buf c;
+            c.resize(8 * MIB);
+            CHECK(!c.locked(), "an 8 MiB slab claimed a pin under a lock cap of 0");
+            c.data()[0] = 0x33;                      // pooled unlocked: the cap had no room at the release
+        }
+        {
+            common_state_buf_pool_set_locked_cap(64 * MIB);
+            common_state_buf d;
+            d.resize(8 * MIB);
+            CHECK(d.locked(), "take() handed out an unlocked destination while the lock cap had room");
+            CHECK(d.data()[0] == 0x33, "the recycled slab lost its bytes");
+        }
+        common_state_buf_pool_set_cap(0);
+    } else {
+        printf("skip: RLIMIT_MEMLOCK is below %zu MiB, the pin cannot be observed here\n", (size_t) 128);
+    }
+
+    common_state_buf_pool_set_locked_cap(24ull << 30);
+
     // leave the process as we found it
     common_state_buf_pool_set_cap(64u << 20);
 
