@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 
 import pytest
 from utils import *
@@ -275,6 +276,153 @@ def test_a_grouped_record_parks_its_row_groups_in_the_region(tmp_path):
 
         assert timings_b1["cache_n"] > 0, \
             f"the state came back and nothing was reused ({timings_b1}):\n" + "\n".join(evidence[-25:])
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A suspended generation's state: the one copy no other process can see.
+#
+# A yielded generation's KV leaves the pool as a plain vector. On production that was 27.3 GiB of darwin@1's RAM
+# against darwin@0's 0.7 the same minute, and nothing in the region knew the bytes existed, so no budget covered
+# them and no deficit could name them. Parked in the region under a lease they count against the host's one
+# budget, and the lease is what keeps the keeper off them while the generation waits for a seat.
+#
+# The wall here is a real one, not a hook: --pool-static 1024 cells with two sequences entitled to all of it, so
+# llama_decode() fails and the ladder must suspend one of them. --pool-admit quantum decides who pays: the running
+# generation is suspended for the newcomer, and it comes back when the newcomer is done.
+# ---------------------------------------------------------------------------------------------------------------
+
+SUSPEND_GEN = 600          # each of the two generations; together they need more cells than the pool has
+SUSPEND_REGION_MIB = 64
+
+PARKED = "parked in the shared RAM tier under a lease"
+RESUME_PARKED = re.compile(r"restored task \d+ under sequence \d+ \([^)]*read out of the shared RAM tier")
+
+
+def suspend_server(cache_dir: str, log: str, region: str | None) -> ServerProcess:
+    sp = ServerPreset.tinyllama2()
+    sp.n_slots = 2
+    sp.n_ctx = 2048
+    sp.n_batch = 256
+    sp.kv_unified = True          # one pool every slot is entitled to all of: how two sequences oversubscribe
+    sp.pool_static = True         # a CPU device never says no, so an elastic pool would just grow instead
+    sp.pool_admit = "quantum"     # who pays for room: the running generation is suspended for the newcomer
+    sp.n_predict = 0              # the preset's own value is a CAP on the request's n_predict
+    sp.temperature = 0.0
+    sp.cache_ram = 8
+    sp.cache_disk = 256
+    sp.slot_save_path = cache_dir
+    sp.cache_write_at_reply_end = "on"
+    sp.cache_record_shape = "whole"
+    if region is not None:
+        sp.cache_ram_shared = region
+        sp.cache_ram_shared_mib = SUSPEND_REGION_MIB
+        # the tier also sheds to the host's MemAvailable floor, and this test is not about that
+        sp.cache_ram_host_floor_mib = 0
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def prompt_of(sp: ServerProcess, n_tokens: int) -> str:
+    r = sp.make_request("POST", "/tokenize", data={"content": PROMPT})
+    assert r.status_code == 200, r.body
+    per = len(r.body["tokens"])
+    assert per > 0
+    return PROMPT * (n_tokens // per + 1)
+
+
+def two_generations(sp: ServerProcess) -> dict:
+    """A long prompt and a short one, both generating, on two seats of one pinned pool: the pool runs out with
+    both of them mid-flight, which is the only way a generation is yielded."""
+    res = {}
+    prompt_a = prompt_of(sp, 300)
+    prompt_b = prompt_of(sp, 20)
+
+    def go(name: str, prompt: str, slot: int):
+        res[name] = sp.make_request("POST", "/completion", data={
+            "prompt": prompt, "id_slot": slot, "n_predict": SUSPEND_GEN, "temperature": 0.0,
+            "top_k": 1, "seed": 42, "ignore_eos": True, "cache_prompt": True}, timeout=300)
+
+    threads = [threading.Thread(target=go, args=("A", prompt_a, 0)),
+               threading.Thread(target=go, args=("B", prompt_b, 1))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=300)
+
+    return res
+
+
+def run_suspended(cache_dir: str, log: str, region: str | None) -> dict:
+    sp = suspend_server(cache_dir, log, region)
+    sp.start(timeout_seconds=180)
+    try:
+        res = two_generations(sp)
+    finally:
+        sp.stop()
+
+    for name in ("A", "B"):
+        r = res.get(name)
+        assert r is not None, f"{name}: the request never came back"
+        assert r.status_code == 200, f"{name}: {r.status_code} {r.body}"
+
+    text = read_log(log)
+    return {"text": text, "a": res["A"].body.get("content", ""), "b": res["B"].body.get("content", ""),
+            "a_n": res["A"].body["timings"]["predicted_n"], "b_n": res["B"].body["timings"]["predicted_n"]}
+
+
+def test_a_suspended_generation_parks_its_state_in_the_region(tmp_path):
+    """The state leaves the pool as a vector and comes back out of the region. Two claims, and neither is visible
+    from the answer alone: the offload line says the bytes were parked under a lease, and the resume line says
+    they were read back from it. The answer is the control's - the tier is allowed to change what a resume costs
+    and not what it generates."""
+    # the control: the same two generations on the same wall with no region at all
+    ctrl_dir = str(tmp_path / "ctrl")
+    os.makedirs(ctrl_dir)
+    ctrl = run_suspended(ctrl_dir, str(tmp_path / "ctrl.log"), None)
+    assert ctrl["a_n"] == SUSPEND_GEN and ctrl["b_n"] == SUSPEND_GEN, \
+        f"the control did not generate its tokens: {ctrl['a_n']} {ctrl['b_n']}"
+
+    region = region_name("suspend")
+    path = region_path(region)
+    if os.path.exists(path):
+        os.unlink(path)
+
+    cache_dir = str(tmp_path / "cache")
+    log = str(tmp_path / "region.log")
+
+    try:
+        # the wall is met where the two generations happen to grow past each other, so a run that never suspended
+        # anyone proves nothing and is not a verdict: retry on a fresh server and a fresh cache directory
+        run = {}
+        for i in range(3):
+            d = cache_dir if i == 0 else "%s-%d" % (cache_dir, i)
+            os.makedirs(d)
+            run = run_suspended(d, log if i == 0 else "%s.%d" % (log, i), region)
+            if PARKED in run["text"]:
+                break
+
+        assert PARKED in run["text"], \
+            "no generation was suspended for the room, so nothing was parked:\n" + \
+            "\n".join(log_lines(run["text"], "offloaded", "pool", "SHM")[-20:])
+
+        text = run["text"]
+        assert RESUME_PARKED.search(text), \
+            "the parked state was not the one the resume installed:\n" + \
+            "\n".join(log_lines(text, "restored task", "offloaded", "SHM")[-20:])
+
+        # the conversation, not half of it: the tier may serve a resume from RAM and may not shorten it
+        assert run["a_n"] == SUSPEND_GEN, f"A came back short: {run['a_n']} of {SUSPEND_GEN}"
+        assert run["b_n"] == SUSPEND_GEN, f"B came back short: {run['b_n']} of {SUSPEND_GEN}"
+        assert run["a"] == ctrl["a"], \
+            "the parked state did not come back as it went in: A's completion differs from the run with no region"
+
+        # and the bytes really are the region's: nothing else counts a parked generation's state
+        assert os.path.getsize(path) == SUSPEND_REGION_MIB << 20, \
+            f"{path} is {os.path.getsize(path)} bytes, not the {SUSPEND_REGION_MIB} MiB asked for"
     finally:
         if os.path.exists(path):
             os.unlink(path)
