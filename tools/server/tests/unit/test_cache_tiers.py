@@ -111,10 +111,17 @@ def run_session(tmp_path, label: str, **kw) -> dict:
         # and the scrape after it sees everything the session wrote
         complete(server, "A different conversation entirely, so that this one writes too.", n_predict=8)
         # and the landing is asynchronous even then: wait for the figure to move before reading it
+        # a row is counted when it reaches a pack and its record only when it lands later, so the figure has moved
+        # before the records have: wait until neither moves between two passes
         deadline = time.time() + 10.0
         m = metrics(server)
-        while written(m) == 0 and time.time() < deadline:
-            time.sleep(0.05)
+        prev = None
+        while time.time() < deadline:
+            cur = (written(m), m.get("llamacpp:cache_records_total", 0.0))
+            if cur[0] > 0 and cur == prev:
+                break
+            prev = cur
+            time.sleep(0.1)
             complete(server, "A third conversation, so the loop passes again.", n_predict=1)
             m = metrics(server)
     finally:
