@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "llama-state-blob.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -4611,4 +4612,20 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+// [wear] state_write()'s section for one sequence: the meta and data framing, with the rows located per cell
+bool llama_kv_cache::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
+    if (other) {
+        return false;
+    }
+
+    uint32_t n_v = 0;
+    for (const auto & layer : layers) {
+        n_v += !layer.v_stream.empty() && layer.v_stream[0] != nullptr ? 1 : 0;
+    }
+
+    out.add_kv(c, has_cell_ext(), n_v);
+
+    return true;
 }

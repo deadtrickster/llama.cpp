@@ -785,6 +785,9 @@ struct common_params {
     // all when the record is as long. Off: every release copies the state whole however much of it is already on
     // disk, and the tier writes that whole copy out again when it evicts it
     bool cache_covered_release = true;
+    // [wear] a state that left its seat is split into the row groups a seat would write, deduped against the packs,
+    // instead of being written whole. Off: the whole state, as before
+    bool cache_spill_grouped = true;
     // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
     // preamble a client re-sends with every conversation. It is the deepest state a conversation has, so a request
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of

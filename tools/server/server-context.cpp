@@ -2870,6 +2870,9 @@ private:
             prompt_cache->record_at_tip        = params_base.cache_record_at_tip;
             // [wear] and whether a release the disk already covers writes only the rows past its record
             prompt_cache->covered_release      = params_base.cache_covered_release;
+            // [wear] and whether a state off its seat is written as the row groups a seat would write
+            prompt_cache->spill_grouped        = params_base.cache_spill_grouped;
+            prompt_cache->split_ctx            = [this](bool dft) { return dft ? ctx_dft : ctx_tgt; };
             // the dense band at the top of a record's trail is one grid span: that is the depth promise the grid
             // makes to a reader, and with the grid off the min-step is the only spacing the seat is held to
             prompt_cache->ckpt_band_tokens = params_base.checkpoint_grid > 0

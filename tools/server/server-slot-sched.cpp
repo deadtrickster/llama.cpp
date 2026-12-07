@@ -299,6 +299,16 @@ struct server_prompt_cache::l2_write_job {
     // punch may take for it. A group it deduped belongs to whoever wrote it, and is another record's to name
     std::vector<cache_group_id> wrote;
     std::vector<cache_group_id> wrote_ckpt;
+
+    // [wear] an entry from RAM written as row groups: the writer splits these blobs by window, and the header is
+    // built there once the list is known. split_dft is null when the draft rides whole in `drft`
+    std::shared_ptr<llama_state_blob> split_tgt;
+    std::shared_ptr<llama_state_blob> split_dft;
+    common_state_buf                  split_src_main;
+    common_state_buf                  split_src_drft;
+    server_prompt_cache_state         split_hdr;
+    std::vector<char>                 split_packed;
+    int                               split_window = 0;
 };
 
 // [mover] one record being read for a restore, on the mover thread. It carries everything the read needs,
@@ -2253,6 +2263,51 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     job->main = state.data.main;
     job->drft = state.data.drft;
 
+    // [wear] the rows as the windows a seat would write them: a long conversation's next record names the windows
+    // its last one wrote, and only the rows past them reach the disk. Whole when the blob cannot be split
+    if (release_ram && spill_grouped && split_ctx && packs && group_tokens > 0 &&
+            version >= L2_SPILL_VERSION_SECTIONS && !state.prompt.tokens.has_media() &&
+            state.prompt.n_tokens() >= group_tokens) {
+        llama_context * ctx_t = split_ctx(false);
+        llama_context * ctx_d = split_ctx(true);
+
+        const common_state_buf & src_main = state.data.main;
+        const common_state_buf & src_drft = state.data.drft;
+
+        const bool draft_rows = ctx_d != nullptr && version >= L2_SPILL_VERSION_DRAFT &&
+            llama_state_seq_span_supported(ctx_d) && !llama_state_seq_partial_has_rows(ctx_d);
+
+        std::shared_ptr<llama_state_blob> b_tgt;
+        std::shared_ptr<llama_state_blob> b_dft;
+
+        // a draft context with no draft state is a degraded entry: it stays whole, as a restore expects of it
+        if (ctx_t != nullptr && groups_enabled(ctx_t) && (ctx_d == nullptr) == src_drft.empty()) {
+            b_tgt.reset(llama_state_blob_init(ctx_t, src_main.data(), src_main.size()), llama_state_blob_free);
+
+            if (b_tgt && draft_rows) {
+                b_dft.reset(llama_state_blob_init(ctx_d, src_drft.data(), src_drft.size()), llama_state_blob_free);
+            }
+        }
+
+        if (b_tgt && (!draft_rows || b_dft)) {
+            job->split_tgt      = std::move(b_tgt);
+            job->split_dft      = std::move(b_dft);
+            job->split_src_main = state.data.main;
+            job->split_src_drft = state.data.drft;
+            job->split_hdr.prompt = state.prompt.clone();
+            job->split_packed   = std::move(packed);
+            job->split_window   = group_tokens;
+            job->main = common_state_buf();
+            if (draft_rows) {
+                job->drft = common_state_buf();
+            }
+            job->header.clear();
+        } else {
+            SRV_DBG(" - L2: the state of %d tokens cannot be split into row groups, written whole\n",
+                    (int) state.prompt.n_tokens());
+        }
+    }
+
     if (state.uid == 0) {
         state.uid = uid_next++;
     }
@@ -3413,6 +3468,12 @@ void server_prompt_cache::l2_worker() {
             l2_queue.pop_front();
         }
 
+        if (job->split_tgt && !l2_split(*job)) {
+            job->status = -1;
+            job->err    = "the state could not be split into row groups";
+            job->new_groups.clear();
+        }
+
         // the groups go first: a record must not name rows the store does not hold. a group that
         // cannot land fails the snapshot the same way a failed record file does below, and the conversation in
         // RAM is unaffected - it never stopped owning its rows
@@ -3664,6 +3725,116 @@ std::string server_prompt_cache::wear_line() const {
             (unsigned long long) w.ckpt_uses_total(), (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_NEWEST],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_SECOND], (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_THIRD],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER]);
+}
+
+bool server_prompt_cache::l2_split(l2_write_job & job) {
+    const int gt       = job.split_window;
+    const int n_tokens = job.n_tokens;
+    const int n_groups = n_tokens / gt;
+
+    // held while the list is built, as write_through_groups holds what the store says it has: the job's own pin
+    // below replaces them before they are let go
+    std::vector<cache_group_id> held;
+
+    const auto stage = [&](const llama_state_blob * b, llama_pos p0, llama_pos p1, std::vector<cache_group_id> & list) {
+        cache_group_id id;
+        id.key.pos_lo   = p0;
+        id.key.n_window = gt;
+
+        // hashed where it lies, the XXH3-128 hash128() computes over the copy: most windows are in the store
+        // already, and only the ones it lacks are copied out
+        XXH3_state_t * st = XXH3_createState();
+        XXH3_128bits_reset(st);
+        const size_t sz = llama_state_blob_visit_span(b, p0, p1, [](void * ud, const uint8_t * p, size_t n) {
+            XXH3_128bits_update(static_cast<XXH3_state_t *>(ud), p, n);
+        }, st);
+        const XXH128_hash_t h = XXH3_128bits_digest(st);
+        XXH3_freeState(st);
+
+        if (sz == 0) {
+            return false;
+        }
+
+        id.hash_lo = h.low64;
+        id.hash_hi = h.high64;
+
+        list.push_back(id);
+
+        if (packs->exists_and_pin(id)) {
+            held.push_back(id);
+            return true;
+        }
+
+        std::vector<char> buf(sz);
+
+        if (llama_state_blob_get_data_span(b, reinterpret_cast<uint8_t *>(buf.data()), sz, p0, p1) != sz) {
+            return false;
+        }
+
+        job.bytes_groups += sz;
+        job.new_groups.emplace_back(id, std::move(buf));
+
+        return true;
+    };
+
+    const auto copy_span = [&](const llama_state_blob * b, llama_pos p0, llama_pos p1, common_state_buf & dst) {
+        const size_t sz = llama_state_blob_get_size_span(b, p0, p1);
+        dst.resize(sz);
+        return llama_state_blob_get_data_span(b, dst.data(), sz, p0, p1) == sz;
+    };
+
+    bool ok = true;
+
+    for (int g = 0; ok && g < n_groups; ++g) {
+        const llama_pos p0 = (llama_pos) g * gt;
+
+        ok = stage(job.split_tgt.get(), p0, p0 + gt, job.groups);
+
+        if (ok && job.split_dft) {
+            ok = stage(job.split_dft.get(), p0, p0 + gt, job.draft_groups);
+        }
+    }
+
+    const llama_pos p_tail0 = (llama_pos) n_groups * gt;
+
+    if (ok) {
+        const size_t sz = llama_state_blob_get_size_partial(job.split_tgt.get());
+        job.main.resize(sz);
+        ok = llama_state_blob_get_data_partial(job.split_tgt.get(), job.main.data(), sz) == sz;
+    }
+    if (ok && job.split_dft) {
+        const size_t sz = llama_state_blob_get_size_partial(job.split_dft.get());
+        job.drft.resize(sz);
+        ok = llama_state_blob_get_data_partial(job.split_dft.get(), job.drft.data(), sz) == sz;
+    }
+    if (ok && n_tokens > p_tail0) {
+        ok = copy_span(job.split_tgt.get(), p_tail0, n_tokens, job.tail);
+        job.has_tail = ok;
+
+        if (ok && job.split_dft) {
+            ok = copy_span(job.split_dft.get(), p_tail0, n_tokens, job.drft_tail);
+            job.bytes_drft_tail = job.drft_tail.size();
+        }
+    }
+
+    // the job names these from here to its landing, as l2_enqueue pins a seat's list
+    packs->pin(job.groups);
+    packs->pin(job.draft_groups);
+    packs->unpin(held);
+
+    if (ok) {
+        job.header = l2_make_header(job.version, job.split_hdr, job.split_packed, job.ckpt_sizes, &job.groups,
+                                    &job.ckpt_named, job.split_dft ? &job.draft_groups : nullptr);
+        job.bytes  = job.main.size() + job.drft.size() + job.tail.size() + job.drft_tail.size();
+    }
+
+    // the source is the entry's own copy, still resident until this lands: nothing here needs it any more
+    job.split_tgt.reset();
+    job.split_dft.reset();
+    job.split_src_main = common_state_buf();
+    job.split_src_drft = common_state_buf();
+
+    return ok;
 }
 
 void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {

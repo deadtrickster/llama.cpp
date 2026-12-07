@@ -1057,6 +1057,90 @@ private:
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
+// [wear] a whole-state blob split the way the live sequence is: every window's span and the PARTIAL_ONLY state must
+// be the bytes the seat itself writes, or a store naming rows by their hash never dedups an off-seat state. The
+// sequence is decoded after another one, so its cells do not start at 0 and the blob's cell order is not position order
+struct case_kv_blob_split : ctx_test {
+    const char * name() const override { return "kv_blob_split"; }
+
+    const char * description() const override {
+        return "a whole-state blob split by window gives the bytes of the live sequence's spans and partial state";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_seq_max = 2;
+
+        auto ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        if (!llama_state_seq_span_supported(ctx.get()) || llama_state_seq_partial_has_rows(ctx.get())) {
+            return case_result::skip("the model's state is not split into spans and a partial");
+        }
+
+        llama_tokens other(mr.tokens.begin(), mr.tokens.begin() + std::min<size_t>(3, mr.tokens.size()));
+        llama_tokens prefix(mr.tokens.begin(), mr.tokens.end() - 1);
+
+        if (prefix.size() < 6) {
+            return case_result::skip("the prompt is too short to split into windows");
+        }
+
+        for (const auto & [seq, toks] : { std::make_pair(1, &other), std::make_pair(0, &prefix) }) {
+            common_batch batch(ctx.get());
+            for (size_t i = 0; i < toks->size(); ++i) {
+                batch.add((*toks)[i], (llama_pos) i, (llama_seq_id) seq, i + 1 == toks->size());
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return case_result::fail("failed to decode");
+            }
+        }
+
+        std::vector<uint8_t> whole(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        if (whole.empty() || llama_state_seq_get_data_ext(ctx.get(), whole.data(), whole.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != whole.size()) {
+            return case_result::fail("failed to read the whole state");
+        }
+
+        std::unique_ptr<llama_state_blob, decltype(&llama_state_blob_free)> blob(
+                llama_state_blob_init(ctx.get(), whole.data(), whole.size()), llama_state_blob_free);
+        if (!blob) {
+            return case_result::fail("the whole state could not be indexed");
+        }
+
+        const llama_pos n  = (llama_pos) prefix.size();
+        const llama_pos gt = 4;
+
+        for (llama_pos p0 = 0; p0 < n + gt; p0 += gt) {
+            const llama_pos p1 = p0 + gt;
+
+            std::vector<uint8_t> live(llama_state_seq_get_size_span(ctx.get(), 0, p0, p1));
+            llama_state_seq_get_data_span(ctx.get(), live.data(), live.size(), 0, p0, p1);
+
+            std::vector<uint8_t> got(llama_state_blob_get_size_span(blob.get(), p0, p1));
+            llama_state_blob_get_data_span(blob.get(), got.data(), got.size(), p0, p1);
+
+            if (got != live) {
+                TLOG_ERR("%s: window [%d, %d): %zu bytes from the blob, %zu live\n", __func__, p0, p1, got.size(), live.size());
+                return case_result::fail("a window split from the blob is not the live span");
+            }
+        }
+
+        std::vector<uint8_t> live(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        llama_state_seq_get_data_ext(ctx.get(), live.data(), live.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+        std::vector<uint8_t> got(llama_state_blob_get_size_partial(blob.get()));
+        llama_state_blob_get_data_partial(blob.get(), got.data(), got.size());
+
+        if (got != live) {
+            TLOG_ERR("%s: partial: %zu bytes from the blob, %zu live\n", __func__, got.size(), live.size());
+            return case_result::fail("the partial state split from the blob is not the live one");
+        }
+
+        return case_result::pass();
+    }
+};
+
     cases.push_back(std::make_unique<case_baseline>());
     cases.push_back(std::make_unique<case_seq_rm_isolated>());
     cases.push_back(std::make_unique<case_state_load>());
@@ -1070,6 +1154,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_kv_span>());
+    cases.push_back(std::make_unique<case_kv_blob_split>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 

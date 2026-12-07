@@ -18,6 +18,9 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+struct llama_state_blob;
+struct llama_state_blob_cursor;
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
@@ -285,6 +288,15 @@ struct llama_memory_i {
         GGML_UNUSED(p1);
 
         GGML_ABORT("%s: state spans are not supported by this memory backend", __func__);
+    }
+
+    // [wear] walk this memory's section of a whole single-sequence blob in state_write() order, recording where the
+    // rows are, so a window of a state that left its seat can be written as a span. false: not walkable
+    virtual bool state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
+        GGML_UNUSED(c);
+        GGML_UNUSED(out);
+
+        return false;
     }
 
     virtual void state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
