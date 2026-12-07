@@ -30,6 +30,10 @@ extern "C" {
         size_t                (*get_alloc_size_n)(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
         // (optional) check if tensor data is in host memory and uses standard ggml tensor layout (defaults to false)
         bool                  (*is_host)         (ggml_backend_buffer_type_t buft);
+        // (optional) a buffer type like this one whose buffers can be grown in place (ggml_backend_buffer_set_size):
+        // the same device and tensor layout, a virtual range reserved so more pages can be mapped at its end.
+        // NULL when this backend has no such type - the default, and what the fallback paths test for
+        ggml_backend_buffer_type_t (*get_growable) (ggml_backend_buffer_type_t buft);
     };
 
     struct ggml_backend_buffer_type {
@@ -77,6 +81,12 @@ extern "C" {
         void         (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+        // (optional) grow the buffer to `size` bytes in place: every byte already in it keeps its address, so
+        // the tensors placed in it only need their shape changed. false leaves the buffer untouched. see also
+        // get_size_max, and ggml_backend_buffer_set_size() - which is what callers use
+        bool         (*set_size)     (ggml_backend_buffer_t buffer, size_t size);
+        // (optional) the largest size set_size() can take without moving anything; 0 when the buffer cannot grow
+        size_t       (*get_size_max) (ggml_backend_buffer_t buffer);
     };
 
     struct ggml_backend_buffer {

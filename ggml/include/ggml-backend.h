@@ -44,6 +44,10 @@ extern "C" {
     GGML_API bool                  ggml_backend_buft_is_host         (ggml_backend_buffer_type_t buft);
     GGML_API ggml_backend_dev_t    ggml_backend_buft_get_device      (ggml_backend_buffer_type_t buft);
 
+    // [grow] the growable variant of this buffer type (same device, same layout, buffers extendable in place),
+    // or NULL when this backend has none - the default for every backend that has not implemented one
+    GGML_API ggml_backend_buffer_type_t ggml_backend_buft_growable    (ggml_backend_buffer_type_t buft);
+
     // [alloc-probe] An allocation the caller EXPECTS may fail, because it is trying the larger of two
     // layouts first and has a fallback for the smaller: wrap the attempt in begin/end and the backends
     // report a failed allocation at GGML_LOG_LEVEL_DEBUG instead of ERROR. Outside a probe nothing
@@ -80,6 +84,13 @@ extern "C" {
     GGML_API enum ggml_backend_buffer_usage ggml_backend_buffer_get_usage     (ggml_backend_buffer_t buffer);
     GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_reset         (ggml_backend_buffer_t buffer);
+
+    // [grow] a buffer that was given a reserved virtual range can be grown in place: set_size moves no byte,
+    // so a tensor in it keeps its data pointer and the rows below its old size stay where they are.
+    // get_size_max is the largest size set_size can take (0: the buffer cannot grow). A buffer type whose
+    // buffers can grow says so through ggml_backend_buft_growable().
+    GGML_API size_t                         ggml_backend_buffer_get_size_max  (ggml_backend_buffer_t buffer);
+    GGML_API bool                           ggml_backend_buffer_set_size      (ggml_backend_buffer_t buffer, size_t size);
 
     // tensor copy between different backends
     GGML_API void ggml_backend_tensor_copy  (const struct ggml_tensor * src, struct ggml_tensor * dst);

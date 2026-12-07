@@ -258,6 +258,14 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
     return buft->device;
 }
 
+ggml_backend_buffer_type_t ggml_backend_buft_growable(ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(buft);
+    if (buft->iface.get_growable) {
+        return buft->iface.get_growable(buft);
+    }
+    return nullptr;
+}
+
 // backend buffer
 
 ggml_backend_buffer_t ggml_backend_buffer_init(
@@ -294,6 +302,24 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
 size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
     return buffer->size;
+}
+
+size_t ggml_backend_buffer_get_size_max(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer);
+    if (buffer->iface.get_size_max) {
+        return buffer->iface.get_size_max(buffer);
+    }
+    return 0;
+}
+
+bool ggml_backend_buffer_set_size(ggml_backend_buffer_t buffer, size_t size) {
+    GGML_ASSERT(buffer);
+    if (buffer->iface.set_size == nullptr || !buffer->iface.set_size(buffer, size)) {
+        return false;
+    }
+    // the buffer's size follows what it now holds: ggml_backend_buffer_get_size() is what a caller reads after
+    buffer->size = size;
+    return true;
 }
 
 void * ggml_backend_buffer_get_base(ggml_backend_buffer_t buffer) {
