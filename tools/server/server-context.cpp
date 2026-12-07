@@ -910,6 +910,10 @@ struct server_slot {
     // from an offload, so the copy it just cost is paid for by the turn before it is taken twice. 0 = not floored.
     int64_t n_gen_floor = 0;
 
+    // [prefill-fair] the ms at which this prompt last had a chunk in a capped pass. 0 = never, so a prompt that
+    // just arrived is served before one that has been waiting through passes. Reset with the seat.
+    int64_t t_last_chunk_ms = 0;
+
     // [divergence-checkpoint] token count at which the current prompt diverged from the cached one
     // while no checkpoint sat at or below it; the re-prefill breaks a batch there and pins a
     // checkpoint, so the next prompt sharing that prefix restores instead of re-prefilling.
@@ -949,6 +953,7 @@ struct server_slot {
         n_accepted_per_pos.clear();
         next_yield_at = 0;
         n_gen_floor   = 0;
+        t_last_chunk_ms = 0;
 
         n_predict_max = -1;
 
@@ -8677,6 +8682,27 @@ private:
             n_decode_only = 0;
         }
 
+        // [prefill-fair] --prefill-fair: the pass's chunk goes to the waiting prompt that has gone longest without
+        // one. Without it the first slot in slot order spends the whole budget and the prompts behind it get only the
+        // slack it leaves (darwin-1, task 12915: 2696 tokens got 6 of 46 passes, 149 t/s against 1400 alone). A prompt
+        // the pool refused admission this tick cannot be the holder - it is waiting for cells, not for a pass.
+        server_slot * prefill_holder = nullptr;
+        if (params_base.prefill_fair && params_base.prefill_chunk > 0 && admit_prefill) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
+                        (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
+                        !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                    continue;
+                }
+                if (prefill_holder == nullptr || slot.t_last_chunk_ms < prefill_holder->t_last_chunk_ms) {
+                    prefill_holder = &slot;
+                }
+            }
+        }
+        bool holder_offered = false;   // the loop passed the holder without its chunk, so the budget is open again
+        bool holder_served  = false;   // the holder took the pass
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -9339,6 +9365,13 @@ private:
                     // and the cap is for the pass, not for the slot: two prefills in one tick each paying
                     // the whole cap would put twice as many tokens in front of the generating slots
                     const bool capped = params_base.prefill_chunk > 0 && watching && may_chunk;
+                    if (capped && params_base.prefill_fair && prefill_holder != nullptr) {
+                        if (&slot == prefill_holder) {
+                            holder_offered = true;
+                        } else if (!holder_offered || holder_served) {
+                            return;   // the pass is the holder's, and it has not declined it
+                        }
+                    }
                     if (capped) {
                         if (prefill_budget < (int32_t) n_ubatch) {
                             // nothing worth starting: a sliver of a chunk is a batch for a handful of tokens, and
@@ -9355,6 +9388,8 @@ private:
                         // only a capped chunk spends the pass's budget: an embedding, a decision or a prompt that
                         // cannot be split is not what the budget is protecting the generating slots from
                         prefill_budget -= n_chunk;
+                        slot.t_last_chunk_ms = ggml_time_ms();
+                        holder_served |= (&slot == prefill_holder);
                     }
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
