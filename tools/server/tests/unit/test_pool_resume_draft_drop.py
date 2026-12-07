@@ -28,6 +28,11 @@ B_GEN = 400
 DROP_LINE = "keeping the restored target and dropping the draft"
 FAIL_LINE = "restore: failed to restore draft KV state"
 OFFLOAD_LINE = "offloaded sequence"
+# ", giving up" is the end of the retry: the state does not fit an empty pool, so the task is answered with a 500
+# and the conversation is dropped. The other line with the same prefix ("no room in the KV pool yet, waiting") is
+# the ordinary wait and says nothing about the flag.
+GIVE_UP_LINE = "), giving up"
+WAIT_LINE = "no room in the KV pool yet, waiting"
 
 SENTENCE = (
     "Once upon a time in a land far away, there lived a brave knight "
@@ -91,8 +96,10 @@ def _complete(sp: ServerProcess, prompt: str, n_predict: int, id_slot: int) -> d
 
 
 def _run(log_path: str, drop: bool) -> dict:
-    """A generates; B asks for the room A holds, so A is suspended with a copy; B finishes, the room appears,
-    and A's restore meets a draft half that will not install. Whether the conversation comes back is the flag."""
+    """A generates; B arrives and asks for room, the pool runs out while both are growing, and the ladder suspends
+    the generation holding the most cells (measured here: B, at its own 685-token prompt plus what it has decoded).
+    When the room appears its restore meets a draft half that will not install. Whether the conversation comes
+    back is the flag."""
     sp = _mk(log_path, drop)
     sp.start(timeout_seconds=300)
     try:
@@ -107,13 +114,14 @@ def _run(log_path: str, drop: bool) -> dict:
 
         t = threading.Thread(target=gen_a)
         t.start()
-        time.sleep(0.5)   # A is generating when B arrives, so it is A that has to give the room up
+        time.sleep(0.5)   # A is generating when B arrives, so the pool is already committed when B asks for room
         b = _complete(sp, b_prompt, B_GEN, 1)
         t.join(timeout=300)
 
         text = _log(log_path)
         return {"log": text, "suspended": OFFLOAD_LINE in text,
                 "dropped": DROP_LINE in text, "failed": FAIL_LINE in text,
+                "gave_up": GIVE_UP_LINE in text, "waited": WAIT_LINE in text,
                 "a_status": a.get("status"), "a_n": (a.get("body") or {}).get("timings", {}).get("predicted_n"),
                 "a_error": (a.get("body") or {}).get("error"),
                 "b_status": b.get("status"),
@@ -140,16 +148,19 @@ def test_a_resume_whose_draft_half_will_not_land_keeps_the_conversation(tmp_path
     r = _run_suspended(str(tmp_path / "drop.log"), drop=True)
     assert r["dropped"], f"the draft half refused and nothing said so: {r['a_status']} {r['a_error']}"
     assert not r["failed"], f"the restore was rolled back although the flag is on: {r}"
-    # the conversation, not half of it: A answers all of its tokens with the draft gone
+    # the conversation, not half of it: the generation that was suspended comes back and answers all its tokens,
+    # and no resume is given up on - that is the whole point of keeping the target half
     assert r["a_status"] == 200, f"A did not come back: {r['a_status']} {r['a_error']}"
     assert r["a_n"] == A_GEN, f"A came back short: {r}"
+    assert r["b_status"] == 200, f"B did not come back: {r}"
+    assert not r["gave_up"], f"a resume was given up on although the flag is on: {r}"
 
 
 def test_without_the_drop_the_whole_restore_is_rolled_back(tmp_path):
     r = _run_suspended(str(tmp_path / "keep.log"), drop=False)
     assert r["failed"], f"the draft half installed although the hook refused it: {r}"
     assert not r["dropped"], f"the drop ran with the flag off: {r}"
-    # half a state is worse than none, which is the old answer: the task is lost with the draft, and this is the
-    # behaviour --pool-resume-draft-drop exists to change
-    assert r["a_status"] != 200 or r["a_n"] != A_GEN, \
-        f"without the drop, A still finished its tokens: {r}"
+    # half a state is worse than none, which is the old answer: the restore is rolled back, retried once, and the
+    # generation is given up on with a 500 - the conversation is lost along with the draft. This is what
+    # --pool-resume-draft-drop exists to change; if it stops holding, the flag is not what decides it
+    assert r["gave_up"], f"the rollback did not lose the generation, so the flag decided nothing: {r}"
