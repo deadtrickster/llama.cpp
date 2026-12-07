@@ -37,6 +37,10 @@ extern "C" {
     GGML_API const char *          ggml_backend_buft_name            (ggml_backend_buffer_type_t buft);
     GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer    (ggml_backend_buffer_type_t buft, size_t size);
     GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n  (ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+    // [grow] as ggml_backend_buft_alloc_buffer, with the address range reserved for `reserve` bytes: a type whose
+    // buffers can grow maps `size` now and keeps the rest for set_size. A type that cannot reserve ignores the
+    // hint, so the caller's later grows are refused exactly as before
+    GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_reserved(ggml_backend_buffer_type_t buft, size_t size, size_t reserve);
     GGML_API size_t                ggml_backend_buft_get_alignment   (ggml_backend_buffer_type_t buft);
     GGML_API size_t                ggml_backend_buft_get_max_size    (ggml_backend_buffer_type_t buft);
     GGML_API size_t                ggml_backend_buft_get_alloc_size  (ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
