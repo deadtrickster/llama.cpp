@@ -223,9 +223,10 @@ ENTRIES = re.compile(r"cache ([\d.]+) \[(\d+) of (\d+) entries resident")
 SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens \(([\d.]+) MiB: main")
 
 
-def test_the_whole_shape_with_a_ram_tier_keeps_the_entry_path(tmp_path):
-    """The other half of the seat write: with a RAM tier the whole shape still puts the conversation in an entry and
-    lets the spill write it, so nothing is read out of a seat twice and the restart path is the one it was."""
+def test_the_whole_shape_with_a_ram_tier_still_writes_only_the_rows_past_the_record(tmp_path):
+    """A conversation the disk already covers is released with the rows past its record whatever the shape says: a
+    record that names what is already on disk can only be grouped, and the whole form is what a turn then pays for
+    a prefix it already holds."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "one.log")
@@ -242,14 +243,14 @@ def test_the_whole_shape_with_a_ram_tier_keeps_the_entry_path(tmp_path):
     finally:
         server.stop()
 
-    # the seat writer never ran, and the shutdown spilled the entry instead: that is the entry path, unchanged
+    # the record is taken from the seat, whatever the shape says: the shape no longer keeps a conversation the disk
+    # must restore off the disk, and the entry the RAM tier holds is the one the idle clock and the shutdown used to
+    # write out whole
     written = read_log(log)
-    evidence_w = log_lines(written, "L2:", "spilled", "wrote through", "refus")
-    assert not log_lines(written, "wrote through"), \
-        (f"the whole shape wrote from a seat although a RAM tier holds the conversation:\n"
+    evidence_w = log_lines(written, "L2:", "spilled", "wrote through", "refus", "on disk")
+    assert log_lines(written, "wrote through"), \
+        (f"the conversation never reached the disk although a record must cover it:\n"
          + "\n".join(evidence_w[-25:]))
-    assert log_lines(written, "spilled") and SPILLED.search(written), \
-        (f"the shutdown spilled no entry for the whole shape:\n" + "\n".join(evidence_w[-25:]))
 
     log2 = str(tmp_path / "two.log")
     server = make_server(cache_dir, log2, shape="whole")
