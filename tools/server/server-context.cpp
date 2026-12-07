@@ -9079,6 +9079,59 @@ private:
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
+                            if (n_prefix == 0 && slot.task->params.cache_prompt && params_base.cache_pin_preamble
+                                    && !input_tokens.has_media()) {
+                                // a conversation starting here shares its leading block with the other conversations
+                                // of the same client, and a fold of it shares exactly that much and nothing after.
+                                // The render cannot name the depth: darwin's template puts the tools block and the
+                                // client's own system content in ONE block (chat_template lines 87-101), so the
+                                // boundary it offers is the end of this conversation's text, which is BELOW the part
+                                // the conversations share. The second fold of a conversation is cheap - the refused
+                                // reuse below leaves a checkpoint at the shared prefix - but the first one pays the
+                                // whole preamble: darwin-0 task 26572 re-prefilled 25449 tokens with its only pin at
+                                // 29070. What the depth is, the conversations already here can say, so ask them and
+                                // take the state there now, while this prompt is being prefilled anyway
+                                int shared    = 0;
+                                int from_seat = -1; // -1: a record in the prompt cache, >= 0: the seat sharing it
+
+                                for (const auto & other : slots) {
+                                    if (&other == &slot || other.prompt.tokens.empty()) {
+                                        continue;
+                                    }
+                                    const int lcp = (int) other.prompt.tokens.get_common_prefix(input_tokens);
+                                    if (lcp > shared) {
+                                        shared    = lcp;
+                                        from_seat = other.id;
+                                    }
+                                }
+
+                                if (prompt_cache) {
+                                    for (const auto & st : prompt_cache->states) {
+                                        if (st.prompt.tokens.empty()) {
+                                            continue;
+                                        }
+                                        const int lcp = (int) st.prompt.tokens.get_common_prefix(input_tokens);
+                                        if (lcp > shared) {
+                                            shared    = lcp;
+                                            from_seat = -1;
+                                        }
+                                    }
+                                }
+
+                                // half the prompt is the floor for a state being worth the memory it pins, the same
+                                // floor the pricing of a restore uses; and a prompt shared to its end is the same
+                                // conversation, whose tip is checkpointed regardless
+                                slot.reprefill_from = (shared > 0 && shared < (int) input_tokens.size()
+                                        && shared >= (int) input_tokens.size() / 2) ? shared : -1;
+
+                                if (slot.reprefill_from > 0) {
+                                    SLT_INF(slot, "new conversation shares %d of %d tokens with %s: a state there is what its first fold resumes from\n",
+                                            shared, (int) input_tokens.size(),
+                                            from_seat >= 0 ? string_format("seat %d", from_seat).c_str()
+                                                           : "a cached conversation");
+                                }
+                            }
+
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.seq_id);
                                 if (pos_min == -1) {
