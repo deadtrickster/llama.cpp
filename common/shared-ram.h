@@ -50,6 +50,12 @@ enum common_shm_kind {
     COMMON_SHM_ROWS       = 7,   // one window of the target model's rows
     COMMON_SHM_ROWS_DFT   = 8,   // one window of the draft model's rows
     COMMON_SHM_CKPT_STATE = 9,   // one checkpoint's state, as the checkpoint store holds it
+
+    // a suspended generation's whole state, parked under a lease for the life of the suspension. Unlike the two
+    // above there is no file anywhere with these bytes: this entry IS the state, which is why it is never taken
+    // by the keeper and only this process lets go of it
+    COMMON_SHM_SEQ_TGT    = 10,  // the conversation, in the target model's KV
+    COMMON_SHM_SEQ_DFT    = 11,  // its draft rows, in the draft context
 };
 
 // a read's hold on a published entry. A published entry is never rewritten and never freed under a live

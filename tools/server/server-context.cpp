@@ -587,9 +587,13 @@ struct server_sequence {
     // is in the state, and the resume goes back through the prompt loop, not the generation loop
     bool in_prefill = false;
 
-    // OFFLOADED only: the whole KV state, target and draft
+    // OFFLOADED only: the whole KV state, target and draft - parked in the shared RAM tier when there is one, in
+    // these vectors otherwise. The accessors below are the only way to the bytes, so nothing reads an empty vector
+    // for a state that is really in the region
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
+    common_shm_lease     shm_tgt;
+    common_shm_lease     shm_dft;
 
     // [host-ram] the prompt cache entry the budget wrote this generation into when it gave the vectors back;
     // 0 means its state is here in the vectors
@@ -650,6 +654,24 @@ struct server_sequence {
     bool seated()     const { return slot != nullptr; }
     bool mid_flight() const { return task != nullptr; }
     bool offloaded()  const { return seq_id < 0; }
+
+    // the state, wherever it is: a parked half answers from the region, and the vector is empty for it
+    const uint8_t * tgt_data() const { return shm_tgt.ptr != nullptr ? shm_tgt.ptr : data_tgt.data(); }
+    size_t          tgt_size() const { return shm_tgt.ptr != nullptr ? shm_tgt.size : data_tgt.size(); }
+    const uint8_t * dft_data() const { return shm_dft.ptr != nullptr ? shm_dft.ptr : data_dft.data(); }
+    size_t          dft_size() const { return shm_dft.ptr != nullptr ? shm_dft.size : data_dft.size(); }
+    bool            parked()   const { return shm_tgt.ptr != nullptr || shm_dft.ptr != nullptr; }
+
+    // one place that gives the region back, so a lease is dropped once and a cleared field is never dropped
+    // again. drop() clears the lease it is handed, so the second call is a no-op
+    void release_shared() {
+        if (common_shared_ram * r = common_shared_ram::get()) {
+            r->drop(shm_tgt);
+            r->drop(shm_dft);
+        }
+        shm_tgt = common_shm_lease();
+        shm_dft = common_shm_lease();
+    }
 
     // forget the task (cancelled or aborted): what is left is a finished conversation
     void drop_mid_flight() {
@@ -2257,7 +2279,7 @@ private:
         for (auto & s : seqs) {
             if (s.offloaded()) {
                 n_offl++;
-                auto * cur = prompt_cache->alloc(s.prompt, s.data_tgt.size(), s.data_dft.size());
+                auto * cur = prompt_cache->alloc(s.prompt, s.tgt_size(), s.dft_size());
                 if (cur == nullptr) {
                     if (prompt_cache->contains(s.prompt)) {
                         n_cached++;
@@ -2267,9 +2289,13 @@ private:
                     }
                     continue;
                 }
-                std::memcpy(cur->data.main.data(), s.data_tgt.data(), s.data_tgt.size());
-                if (!s.data_dft.empty()) {
-                    std::memcpy(cur->data.drft.data(), s.data_dft.data(), s.data_dft.size());
+                // the bytes come from wherever the state is: a parked one reads out of the region, and its lease
+                // outlives this - the cache entry is a copy, and the resume still has to find the original
+                if (s.tgt_size() > 0) {
+                    std::memcpy(cur->data.main.data(), s.tgt_data(), s.tgt_size());
+                }
+                if (s.dft_size() > 0) {
+                    std::memcpy(cur->data.drft.data(), s.dft_data(), s.dft_size());
                 }
                 n_offl_saved++;
                 continue;
@@ -3465,6 +3491,10 @@ private:
 
     // drop a record: unseat it, remove its cells (unless the context is already gone), forget it
     void seq_erase(server_sequence & s, bool rm_cells = true) {
+        // the conversation is over, so nothing will ask the region for its state again - a lease left here would
+        // pin those bytes in the tier for the life of the process
+        s.release_shared();
+
         if (s.slot != nullptr) {
             auto & slot = *s.slot;
             GGML_ASSERT(!slot.is_processing());
@@ -3745,6 +3775,63 @@ private:
         return out;
     }
 
+    // [shm-tier] a suspended generation's state is the largest thing a replica holds outside the pool (27.3 GiB on
+    // darwin@1), and a plain vector is the one copy no other process can see or price. Under a lease it counts
+    // against the host's one budget and the keeper never hands it back behind a live generation
+    bool seq_shm_park(server_sequence & s) {
+        common_shared_ram * r = common_shared_ram::get();
+
+        if (r == nullptr || s.task == nullptr || s.tgt_size() == 0) {
+            return false;
+        }
+
+        // the key names this process's copy and nothing else: these bytes are on no disk, so there is no content
+        // another replica could agree on, and a key a later incarnation of this pid inherited would install a
+        // state nobody asked for. The nonce is per process, the task id per request, the kind per half
+        static const uint64_t nonce = (uint64_t) ggml_time_us() * 0x9E3779B97F4A7C15ull ^ ((uint64_t) getpid() << 32);
+
+        char name[128];
+        const struct { const char * half; uint32_t kind; } halves[] = {
+            { "tgt", COMMON_SHM_SEQ_TGT },
+            { "dft", COMMON_SHM_SEQ_DFT },
+        };
+
+        common_shm_lease parked[2];
+
+        for (int i = 0; i < 2; ++i) {
+            const size_t n   = i == 0 ? s.tgt_size() : s.dft_size();
+            const void * src = i == 0 ? (const void *) s.data_tgt.data() : (const void *) s.data_dft.data();
+
+            if (n == 0) {
+                continue;
+            }
+
+            snprintf(name, sizeof(name), "seqcopy/%llu/%d/%s", (unsigned long long) nonce, (int) s.task->id,
+                    halves[i].half);
+
+            uint64_t hi = 0;
+            uint64_t lo = 0;
+            common_shared_ram::hash(name, strlen(name), hi, lo);
+
+            if (!r->publish(hi, lo, halves[i].kind, src, n) || !r->hold(hi, lo, halves[i].kind, parked[i])) {
+                // the region would not take it, or lost it between the two calls: the vectors are the state then,
+                // exactly as they were before the tier existed
+                r->drop(parked[0]);
+                r->drop(parked[1]);
+                return false;
+            }
+        }
+
+        s.shm_tgt = parked[0];
+        s.shm_dft = parked[1];
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+
+        return true;
+    }
+
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
     void seq_offload(server_sequence & s) {
@@ -3788,8 +3875,13 @@ private:
             s.n_cells_dft = 0;
         }
 
-        SRV_INF("offloaded sequence %d mid-flight (task %d, %zu tokens in, %.1f MiB target + %.1f MiB draft state, %zu draft cells)\n",
-                s.seq_id, s.task->id, seq_prompt(s).tokens.size(), sz_tgt / 1048576.0, s.data_dft.size() / 1048576.0, s.n_cells_dft);
+        // park AFTER the drop: seq_shm_park publishes data_tgt/data_dft into the region, and a draft half
+        // rel-38.3 decided not to save must not reach the region either (park skips a zero-size half itself)
+        const bool parked = seq_shm_park(s);
+
+        SRV_INF("offloaded sequence %d mid-flight (task %d, %zu tokens in, %.1f MiB target + %.1f MiB draft state, %zu draft cells%s)\n",
+                s.seq_id, s.task->id, seq_prompt(s).tokens.size(), sz_tgt / 1048576.0, s.data_dft.size() / 1048576.0, s.n_cells_dft,
+                parked ? ", parked in the shared RAM tier under a lease" : "");
 
         s.seq_id = -1;
     }
@@ -3956,15 +4048,25 @@ private:
 
         // a budget pass wrote this state down and gave its bytes back: it comes back out of the entry it named,
         // which is the record's own read and never a second sampling of anything. A miss is the resume pass's
-        // retry, and the state it wants is still on disk
+        // retry, and the state it wants is still on disk. A parked state never names a cache_uid, so the two
+        // sources cannot both claim it
         if (s.data_tgt.empty() && s.cache_uid != 0 && !seq_restore_from_cache(s)) {
             SRV_WRN("restore: task %d's state is not in the entry the host budget wrote it to (%llu)\n",
                     s.task->id, (unsigned long long) s.cache_uid);
             return false;
         }
 
-        if (llama_state_seq_set_data_ext(ctx_tgt, s.data_tgt.data(), s.data_tgt.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
-            SRV_ERR("restore: failed to restore target KV state (%zu bytes) for task %d\n", s.data_tgt.size(), s.task->id);
+        // the state, wherever it is: a parked half is copied straight out of the region, which is one copy out of
+        // the lease and no second one into a vector. The lease lasts until this restore has installed everything,
+        // so a failure leaves the state where the retry finds it
+        const uint8_t * tgt_data = s.tgt_data();
+        const uint8_t * dft_data = s.dft_data();
+        const size_t    n_tgt    = s.tgt_size();
+        const size_t    n_dft    = s.dft_size();
+        const bool      from_shm = s.parked();
+
+        if (llama_state_seq_set_data_ext(ctx_tgt, tgt_data, n_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
+            SRV_ERR("restore: failed to restore target KV state (%zu bytes) for task %d\n", n_tgt, s.task->id);
             // an id past the ceiling (the restore failed for that very reason) has nothing to clear, and
             // common_memory::seq_rm aborts on it
             if ((uint32_t) id < seq_ceiling()) {
@@ -3972,16 +4074,16 @@ private:
             }
             return false;
         }
-        if (ctx_dft && !s.data_dft.empty()) {
+        if (ctx_dft && n_dft > 0) {
             // [draft-price] test hook: every CPU model here has one geometry, so a draft half that does not fit
             // while the target's does cannot be produced from outside the process any other way
             static const bool test_dft_fail = getenv("LLAMA_SERVER_DRAFT_RESTORE_TEST") != nullptr;
-            const size_t n_dft = test_dft_fail ? 0 : llama_state_seq_set_data_ext(ctx_dft, s.data_dft.data(),
-                    s.data_dft.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE);
-            if (n_dft != s.data_dft.size()) {
+            const size_t n_inst = test_dft_fail ? 0 : llama_state_seq_set_data_ext(ctx_dft, dft_data,
+                    n_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_inst != n_dft) {
                 if (!params_base.pool_resume_draft_drop) {
                     // the target half is in; half a state is worse than none
-                    SRV_ERR("restore: failed to restore draft KV state (%zu bytes) for task %d\n", s.data_dft.size(), s.task->id);
+                    SRV_ERR("restore: failed to restore draft KV state (%zu bytes) for task %d\n", n_dft, s.task->id);
                     if ((uint32_t) id < seq_ceiling()) {
                         seq_mem.seq_rm(id, -1, -1);
                     }
@@ -3993,17 +4095,19 @@ private:
                 // restore: the rollback retried it every tick for 58 s on darwin-0 (task 24024), 2241 MiB a time
                 SRV_WRN("restore: the draft KV state (%zu bytes, %zu cells) did not install under sequence %d for task %d - "
                         "keeping the restored target and dropping the draft\n",
-                        s.data_dft.size(), s.n_cells_dft, id, s.task->id);
+                        n_dft, s.n_cells_dft, id, s.task->id);
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), id, -1, -1);
                 s.spec_off = true;
             }
         }
 
-        SRV_INF("restored task %d under sequence %d (%.1f MiB target + %.1f MiB draft state)\n",
-                s.task->id, id, s.data_tgt.size() / 1048576.0, s.data_dft.size() / 1048576.0);
+        SRV_INF("restored task %d under sequence %d (%.1f MiB target + %.1f MiB draft state%s)\n",
+                s.task->id, id, n_tgt / 1048576.0, n_dft / 1048576.0,
+                from_shm ? ", read out of the shared RAM tier" : "");
 
         s.seq_id = id;
         s.cache_uid = 0;   // the state is in the pool now, so nothing has to read that entry again
+        s.release_shared();
         s.data_tgt.clear();
         s.data_tgt.shrink_to_fit();
         s.data_dft.clear();
