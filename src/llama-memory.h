@@ -115,6 +115,20 @@ static inline int64_t llama_memory_min_cells_free(std::initializer_list<int64_t>
     return res;
 }
 
+// [draft-price] the cells one sequence holds in a composite memory: the maximum over its parts that know
+// (-1 = unknown). Every part writes its own count into the state and checks it against its own cells, so a
+// caller sizing room for a blob has to fit the deepest one: too much room costs bytes, too little the state
+static inline int64_t llama_memory_max_cells_known(std::initializer_list<int64_t> parts) {
+    int64_t res = -1;
+    for (const int64_t p : parts) {
+        if (p < 0) {
+            continue;
+        }
+        res = res < 0 ? p : std::max(res, p);
+    }
+    return res;
+}
+
 struct llama_memory_i {
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
@@ -175,6 +189,15 @@ struct llama_memory_i {
     // This is the truth the server's pool accounting must derive from, not compute beside: every pool
     // failure of 2026-09-17/18 was two bookkeepings disagreeing (see tools/server/POOL-SCHEDULER.md).
     virtual int64_t n_cells_free() const { return -1; }
+
+    // [draft-price] the cells this memory holds for one sequence: the number a state blob written for it names as
+    // its cell_count, so a caller can size a context before reading the blob instead of being refused after it.
+    // The maximum over the parts that know; -1 when none does (recurrent state) or the id is not one.
+    virtual int64_t seq_n_cells(llama_seq_id seq_id) const {
+        GGML_UNUSED(seq_id);
+
+        return -1;
+    }
 
     // [pool] for a dry run of the compute graph only: the full-memory context reports at most n_kv
     // cells (0 = every cell), so the compute buffers can be sized as if the pool were smaller without
