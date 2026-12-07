@@ -2019,6 +2019,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CKPT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-ckpt-trail-keep"}, "N",
+        string_format("[wear] hold a superseded record's checkpoint states for the longer record that replaced it, "
+            "up to N states, newest first. A record that dies is the only namer of what it named, so those states "
+            "become punchable and the conversation's next record writes the same state again to name the depth - a "
+            "full state of bytes, for a depth the store had. The pin holds them until a record names the depth "
+            "itself and then lets go, so the extra disk occupancy is N states per live conversation. "
+            "Coverage is unchanged: the same depths are named. 0 = a state lives only while a live record names it "
+            "(default: %d)",
+            params.cache_ckpt_trail_keep),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-ckpt-trail-keep must be 0 (off) or a positive count");
+            }
+            params.cache_ckpt_trail_keep = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ckpt-interval-names"},
+        {"--no-cache-ckpt-interval-names"},
+        string_format("[wear] with --cache-ckpt-tokens closed, a record still names the checkpoint states the store "
+            "already holds, instead of naming none. Naming a state the store holds writes no bytes, so the interval "
+            "stays a write cadence and the record keeps the resume points it could have had. (default: %s)",
+            params.cache_ckpt_interval_names ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_ckpt_interval_names = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_INTERVAL_NAMES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-record-at-tip"},
+        {"--no-cache-record-at-tip"},
+        string_format("[wear] the reply-end record covers the conversation's tip (rows past the last whole window "
+            "included), so the release that follows a second later adopts that file instead of writing the same "
+            "conversation again - one record per turn instead of two. The release has always been the better of the "
+            "two (deeper, with the tail); this makes the reply-end write be it. (default: %s)",
+            params.cache_record_at_tip ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_record_at_tip = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RECORD_AT_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-chunk-tokens"}, "N",
         string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "
             "chunk is rows a later record would name anyway, so below some size it is a second copy of a "

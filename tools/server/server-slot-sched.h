@@ -139,6 +139,12 @@ struct server_prompt_cache_state {
     std::vector<cache_group_id> spilled_ckpt_named;
     std::vector<cache_group_id> ckpt_groups;
 
+    // [wear] states a superseded record of this conversation named, held for it by --cache-ckpt-trail-keep. The
+    // successor's own record does not name them (its trail is chosen from its own tip), so without this the punch
+    // takes the bytes and the next record re-writes them to name the same depth. Dropped the moment a record names
+    // a depth itself, and released with the entry
+    std::vector<cache_group_id> ckpt_trail;
+
     // the record has a tail block after the checkpoint states: unspill() reads it into data.tail and
     // install_groups() installs it after the groups
     bool spilled_tail = false;
@@ -493,6 +499,10 @@ struct server_prompt_cache {
     // before the seat can be taken away. Off: one write per conversation, at eviction or at shutdown
     bool write_at_reply_end = true;
 
+    // [wear] the reply-end record covers the conversation's tip (a tail section, not just whole windows), and the
+    // release that follows it adopts that file instead of writing the same state a second time. One record per turn
+    bool record_at_tip = false;
+
     // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
     // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown
     // writes it at once through its own path. 0 = write as soon as the boundary is crossed, as before
@@ -644,6 +654,13 @@ struct server_prompt_cache {
     // is empty of the trail a peer brought, so the next hop has no state below the divergence to resume from
     bool carry_ckpt_trail = false;
 
+    // [wear] how many of a superseded record's checkpoint states the successor holds for it (0 = none). See
+    // server_prompt_cache_state::ckpt_trail
+    int32_t ckpt_trail_keep = 0;
+
+    // [wear] a closed --cache-ckpt-tokens gate names the states the store holds instead of dropping the trail
+    bool ckpt_interval_names = false;
+
     // the dense band at the top of a record's trail: every checkpoint state within this many tokens of the newest
     // is carried, and below it the ladder doubles. One --checkpoint-grid span, because the grid is the depth
     // promise a reader prices in advance; --checkpoint-min-step when the grid is off
@@ -677,7 +694,12 @@ struct server_prompt_cache {
     // (a prefix of it, no RAM) have served their purpose and their files go. called once a write has landed,
     // never before - between a longer snapshot's save into RAM and its mirror, the older file is the only
     // copy of the conversation a crash leaves
-    void release_superseded(const server_prompt_cache_state & state);
+    void release_superseded(server_prompt_cache_state & state);
+
+    // [wear] claim a superseded record's checkpoint states for the record that outranked it, newest depths first,
+    // up to ckpt_trail_keep. Ids the store no longer holds are skipped, and ones the successor already names are
+    // released at once - its own reference covers them
+    void hold_ckpt_trail(server_prompt_cache_state & state, const std::vector<cache_group_id> & ids);
 
     // [mover] where a record's bytes land: the entry's own buffers (a read on the server thread) or a
     // fetch job's staging (the same read on the mover thread, then installed from there). One body reads
