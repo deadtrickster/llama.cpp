@@ -193,6 +193,12 @@ llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cach
 target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash)
 
+# the shared RAM tier: the budget, the leases, what a killed writer leaves, and whether a slab given back by
+# one process is really the same pages for another. /dev/shm, fork and mlock, so it is a Linux question
+if (UNIX AND NOT APPLE)
+    llama_build_and_test(test-shared-ram.cpp LABEL behavior)
+endif()
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)

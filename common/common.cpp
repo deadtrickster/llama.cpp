@@ -11,6 +11,7 @@
 #include "log.h"
 #include "llama.h"
 #include "sampling.h"
+#include "shared-ram.h"
 #include "speculative.h"
 #include "unicode.h"
 
@@ -2544,6 +2545,7 @@ struct state_buf_pool {
     size_t            pooled_total = 0;   // bytes held by the free slabs: resident (MAP_POPULATE), owned by nobody
     size_t            live_total   = 0;   // bytes mapped by slabs a buffer owns right now
     size_t            n_live       = 0;
+    size_t            private_total = 0;  // bytes mapped by this process, outside the shared region
     size_t            pool_cap     = default_pool_cap();
 
     // Cap on how much this process will keep locked. mlock competes with the
@@ -2591,6 +2593,19 @@ struct state_buf_pool {
         std::unique_lock<std::mutex> lk(mtx);
         if (live_total >= cap) live_total -= cap; else live_total = 0;
         if (n_live > 0) n_live--;
+
+        // A slab that lives in the shared region goes back to the region, never to munmap. The mapping is the
+        // region's and another replica may be reading these very pages; handing the run back is what lets it
+        // be the next buffer anybody on the host takes. It never counts against this process's locked_total
+        // either, because the region pinned it once for everybody
+        if (common_shared_ram * r = common_shared_ram::get()) {
+            if (r->contains(p)) {
+                lk.unlock();
+                r->slab_return(p, cap);
+                return;
+            }
+        }
+
         if (pooled_total + cap > pool_cap) {
             lk.unlock();
             unmap(p, cap);
@@ -2636,29 +2651,72 @@ struct state_buf_pool {
         }
     }
 
+    // The region holds the host-wide budget and the region cannot shed what it cannot see. This is the only place
+    // that knows how much state memory this process mapped for itself rather than took from the region, and on
+    // the box this tier was designed on that figure - 30 GiB of pooled slabs - was the largest part of what filled
+    // the machine. Reported after the pool's own lock is dropped: the region never calls back in here
+    void report_private() {
+        size_t n;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            n = private_total;
+        }
+        if (common_shared_ram * r = common_shared_ram::get()) {
+            r->set_private(common_shared_ram::COMMON_SHM_PRIVATE_POOL, n);
+        }
+    }
+
     void unmap(uint8_t * p, size_t cap) {
         munlock(p, cap);
         munmap(p, cap);
-        std::lock_guard<std::mutex> lk(mtx);
-        if (locked_total >= cap) locked_total -= cap; else locked_total = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (locked_total >= cap) locked_total -= cap; else locked_total = 0;
+            if (private_total >= cap) private_total -= cap; else private_total = 0;
+        }
+        report_private();
     }
 
-    uint8_t * fresh(size_t need) {
+    // The caller's `cap` comes out the real capacity of what was handed back, which is not always what was
+    // asked for: a region run is 2 MiB-rounded and a pooled slab is whatever the last user of it was sized at.
+    // Getting this wrong would return the wrong length to give(), which in the region means a wrong run
+    uint8_t * fresh(size_t need, size_t & cap_out) {
+        cap_out = 0;
+
+        // The shared region first. A slab that lives there is a run some other replica could read state from,
+        // it costs this process no mapping of its own, and the region's lock thread has already pinned and
+        // registered it - so nothing here mlocks, and region bytes never count against LOCKED_CAP
+        if (common_shared_ram * r = common_shared_ram::get()) {
+            uint8_t * p = r->slab_take(need, cap_out);
+            if (!p) {
+                p = r->slab_alloc(need, cap_out);
+            }
+            if (p) {
+                std::lock_guard<std::mutex> lk(mtx);
+                live_total += cap_out;
+                n_live++;
+                return p;
+            }
+        }
+
         void * p = mmap(nullptr, need, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
         if (p == MAP_FAILED) {
             return nullptr;
         }
+        cap_out = need;
         {
             std::lock_guard<std::mutex> lk(mtx);
             live_total += need;
             n_live++;
+            private_total += need;       // the region said no: this one is the host budget's to count
             if (locked_total + need <= LOCKED_CAP && mlock(p, need) == 0) {
                 locked_total += need;        // pinned: the 4x
             }
             // If the cap is reached or mlock is refused, the mapping is still
             // valid and prefaulted - it just runs at ~11 GiB/s instead of ~25.
         }
+        report_private();
         return (uint8_t *) p;
     }
 };
@@ -2732,8 +2790,8 @@ void common_state_buf::resize(size_t n) {
         // 2 MiB: a checkpoint's draft/spec blobs are a few MB and mapped 64 MiB each, ~4 GB per conversation
         const size_t unit = n >= (256ull<<20) ? (64ull<<20) : (2ull<<20);
         cap = ((n + unit - 1) / unit) * unit;
-        mem = pool().fresh(cap);
-        if (!mem) { cap = n; mem = pool().fresh(cap); }
+        mem = pool().fresh(cap, cap);
+        if (!mem) { mem = pool().fresh(n, cap); }
         if (!mem) { throw std::runtime_error("common_state_buf: mmap failed"); }
     }
 

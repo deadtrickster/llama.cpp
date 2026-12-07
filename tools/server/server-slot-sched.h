@@ -761,6 +761,11 @@ struct server_prompt_cache {
     // the same read from the metadata, so a fetch job can do it without the entry
     bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt = nullptr);
 
+    // [shm-tier] is this record's state parked in the shared RAM tier. The probe asks: a spilled record whose
+    // sections a replica left there restores at the cost of a copy, not of a disk read, and that is worth knowing
+    // before a request is placed
+    static bool shm_has_record(const std::string & spill_path);
+
     // a row-group read in flight: the groups are read and verified on other threads while this thread reads the
     // record's payload off the file, and the caller installs each one as it becomes ready. Nothing is installed by
     // the stream itself: install_groups() drains it in the record's order

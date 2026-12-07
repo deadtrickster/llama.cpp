@@ -22,6 +22,7 @@
 #include "llama.h"
 #include "log.h"
 #include "sampling.h"
+#include "shared-ram.h"
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -2277,6 +2278,28 @@ private:
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
+        // [shm-tier] attach before anything has allocated a state buffer: the state-buffer pool draws its slabs
+        // from the region, so a buffer mapped before the attach is a private one the peer can neither see nor
+        // take, and the first checkpoint of the day would be the last one the tier holds. A region that will not
+        // attach is not fatal - every read falls back to the disk tier - but it is loud, because the operator
+        // asked for one budget and is about to run with two
+        if (!params_base.cache_ram_shared.empty() && !common_shared_ram::get()) {
+            std::string shm_err;
+            const size_t shm_budget = (size_t) std::max<int32_t>(params_base.cache_ram_shared_mib, 0) << 20;
+
+            // the host-wide numbers belong to the region, not to this process: the replicas share one machine, and
+            // a floor that only one of them knows about is a floor that half of the tier respects
+            const size_t host_budget = (size_t) std::max<int32_t>(params_base.cache_ram_host_mib, 0) << 20;
+            const long long host_floor = params_base.cache_ram_host_floor_mib < 0
+                ? -1
+                : ((long long) params_base.cache_ram_host_floor_mib << 20);
+
+            if (!common_shared_ram::open(params_base.cache_ram_shared, shm_budget, shm_err,
+                        host_budget, host_floor)) {
+                SRV_WRN(" - SHM: %s - running with a private RAM tier\n", shm_err.c_str());
+            }
+        }
+
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
@@ -3382,8 +3405,8 @@ private:
         // ram, disk and peer: the prompt cache's own entries, ranked the way a launch ranks them - the keep
         // floor of find_better(), the lora of this configuration, and the depth a restore would actually resume
         // from (a recurrent state resumes at a checkpoint, never at a prefix)
-        int ram = 0, disk = 0, peer = 0;
-        size_t ram_bytes = 0, disk_bytes = 0, peer_bytes = 0;
+        int ram = 0, disk = 0, peer = 0, shm = 0;
+        size_t ram_bytes = 0, disk_bytes = 0, peer_bytes = 0, shm_bytes = 0;
         if (prompt_cache) {
             for (const auto & st : prompt_cache->states) {
                 if (lora_should_clear_cache(st.prompt.lora, params_base.lora_adapters)) {
@@ -3402,8 +3425,11 @@ private:
                     continue;   // nothing of this request would resume there
                 }
                 const size_t bytes = st.spilled() ? st.spill_bytes : (st.data.main.size() + st.data.drft.size());
-                auto & tier_depth = st.from_peer ? peer : (st.spilled() ? disk : ram);
-                auto & tier_bytes = st.from_peer ? peer_bytes : (st.spilled() ? disk_bytes : ram_bytes);
+                // a spilled record whose sections are in the shared RAM tier is the same depth at the cost of a
+                // copy, so it is offered as its own tier rather than folded into disk
+                const bool parked = st.spilled() && !st.from_peer && server_prompt_cache::shm_has_record(st.spill_path);
+                auto & tier_depth = parked ? shm : (st.from_peer ? peer : (st.spilled() ? disk : ram));
+                auto & tier_bytes = parked ? shm_bytes : (st.from_peer ? peer_bytes : (st.spilled() ? disk_bytes : ram_bytes));
                 if (depth > tier_depth) {
                     tier_depth = depth;
                     tier_bytes = bytes;
@@ -3411,6 +3437,8 @@ private:
             }
         }
         offer("ram",  ram,  1000.0 * (double) ram_bytes  / copy_bps);
+        // between the seat and the disk: no file read, but a copy into a buffer that is not the seat's
+        offer("shm",  shm,  1000.0 * (double) shm_bytes  / copy_bps);
         offer("disk", disk, 1000.0 * (double) disk_bytes / disk_bps + 1000.0 * (double) disk_bytes / copy_bps);
         offer("peer", peer, 1000.0 * (double) peer_bytes / disk_bps + 1000.0 * (double) peer_bytes / copy_bps);
 
@@ -7994,6 +8022,15 @@ private:
                     }
                 }
                 const size_t owned = cache_mapped + slot_ckpt + seq_ckpt; // may exceed live: a slot and the cache can share a checkpoint payload
+
+                // The sequence copies are the tier's responsibility and the region cannot see them: they are plain
+                // vectors, not pool slabs, so nothing else in the region knows this process is holding them. The
+                // day MemAvailable reached 11 GiB, 20 GiB of the 62 one replica held was exactly this figure. It
+                // is reported where it is already added up, on the same cadence as the line below
+                if (common_shared_ram * shm = common_shared_ram::get()) {
+                    shm->set_private(common_shared_ram::COMMON_SHM_PRIVATE_COPIES, seq_copies);
+                }
+
                 const struct mallinfo2 mi = mallinfo2();
                 const double G = 1024.0 * 1024.0 * 1024.0;
                 // the MiB tail is the same numbers at the resolution a small tier is read at
@@ -8007,6 +8044,13 @@ private:
                         mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res);
+
+                // the shared region on the same cadence and for the same reason as every other number here: its
+                // budget belongs to no process, so it is invisible in all of them - and a full region is exactly
+                // why a restore that should have cost a copy went to the disk instead
+                if (common_shared_ram * shm = common_shared_ram::get()) {
+                    SRV_INF("%s\n", shm->line().c_str());
+                }
             }
         }
 

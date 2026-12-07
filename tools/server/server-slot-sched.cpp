@@ -3,6 +3,7 @@
 #include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-group-tokens
 
 #include "common.h"
+#include "shared-ram.h"
 #include "llama.h"
 #include "log.h"
 #include "hash/xxhash/xxhash.h" // the record sections' checksums, the same hash the row groups are named by
@@ -1171,6 +1172,83 @@ struct l2_direct_read {
 
     bool active() const { return fd >= 0 && bounce != nullptr; }
 };
+
+// [shm-tier] the key a record's sections are parked under: its own name, which l2_spill_name builds as
+// "l2p-<model>-<n_tokens>-<hex of the token hash>". That name already says which model, how many tokens and
+// which tokens, so two replicas of one model land on the same key for the same conversation without a second
+// identity scheme, and a record rewritten under its own name replaces its own entries and nobody else's
+static uint64_t l2_shm_key(const std::string & path, uint64_t & lo_out) {
+    const std::string name = std::filesystem::path(path).filename().string();
+
+    uint64_t hi, lo;
+    common_shared_ram::hash(name.data(), name.size(), hi, lo);
+
+    lo_out = lo;
+    return hi;
+}
+
+// [shm-tier] a section that is already parked in the shared RAM tier, copied out in the same units the file read
+// uses so a several-GiB restore still yields to the task queue. The lease is held only for the copy: the sink's
+// own buffer is what has to outlive it. False means no entry, or one whose length is not the manifest's - and the
+// caller reads the file, which is always the slower truth.
+//
+// no checksum on this path on purpose: these bytes came out of the same memory the writer checksummed for the
+// file, so the failure worth guarding against is a wrong entry, and the manifest's length catches that
+template <typename V>
+static bool l2_shm_read_section(const std::string & path, uint32_t kind, uint64_t len, V & v, size_t unit_bytes,
+        const std::function<void(const std::function<void()> &)> & run) {
+    common_shared_ram * r = common_shared_ram::get();
+    if (!r || len == 0) {
+        return false;
+    }
+
+    uint64_t lo;
+    const uint64_t hi = l2_shm_key(path, lo);
+
+    common_shm_lease ls;
+    if (!r->hold(hi, lo, kind, ls)) {
+        return false;
+    }
+
+    if (ls.size != len) {
+        r->drop(ls);
+        return false;
+    }
+
+    v.resize(len);
+
+    char * dst = reinterpret_cast<char *>(v.data());
+
+    for (size_t off = 0; off < len; ) {
+        const size_t n = unit_bytes > 0 ? std::min<size_t>(unit_bytes, (size_t) (len - off)) : (size_t) (len - off);
+
+        run([&] { std::memcpy(dst + off, ls.ptr + off, n); });
+
+        off += n;
+    }
+
+    r->drop(ls);
+    return true;
+}
+
+bool server_prompt_cache::shm_has_record(const std::string & spill_path) {
+    common_shared_ram * r = common_shared_ram::get();
+    if (!r) {
+        return false;
+    }
+
+    uint64_t lo;
+    const uint64_t hi = l2_shm_key(spill_path, lo);
+
+    // the main section is the one a restore cannot do without, so it is the one worth asking about
+    common_shm_lease ls;
+    if (!r->hold(hi, lo, COMMON_SHM_MAIN, ls)) {
+        return false;
+    }
+
+    r->drop(ls);
+    return true;
+}
 
 // one section at the current position, read in units so that a section of several GiB yields to the task queue the
 // way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may be
@@ -3490,6 +3568,36 @@ void server_prompt_cache::l2_worker() {
                         // the bytes are on NVMe now and will not be read again unless this entry is restored, so
                         // do not let them sit in the page cache
                         l2_drop_page_cache(job->path, /*flush_first*/ true);
+
+                        // [shm-tier] and now the same bytes go into the region every replica on this host reads,
+                        // keyed by the name this record has. After the rename, so the region is never the only
+                        // copy of a state; on this thread, so a few hundred ms of copying is the writer's cost and
+                        // not the request's; and a refusal is quiet here because the region logs it and the disk
+                        // tier already has the record
+                        if (common_shared_ram * shm = common_shared_ram::get()) {
+                            uint64_t shm_lo;
+                            const uint64_t shm_hi = l2_shm_key(job->path, shm_lo);
+
+                            size_t shm_bytes = 0;
+
+                            const auto park = [&](uint32_t kind, const auto & v) {
+                                if (!v.empty() && shm->publish(shm_hi, shm_lo, kind, v.data(), v.size())) {
+                                    shm_bytes += v.size();
+                                }
+                            };
+
+                            park(L2_SECTION_MAIN,      job->main);
+                            park(L2_SECTION_DRFT,      job->drft);
+                            park(L2_SECTION_CKPT,      job->ckpt);
+                            park(L2_SECTION_TAIL,      job->tail);
+                            park(L2_SECTION_DRFT_TAIL, job->drft_tail);
+
+                            if (shm_bytes > 0) {
+                                SRV_DBG(" - SHM: parked %.1f MiB of %s for every replica on this host\n",
+                                        shm_bytes / (1024.0 * 1024.0), job->path.c_str());
+                            }
+                        }
+
                         job->status = 1;
                     }
                 }
@@ -4074,6 +4182,7 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
     // names its checkpoint states reads them from the checkpoint store as well
     size_t bytes_read       = 0;
     size_t bytes_ckpt_store = 0;
+    size_t bytes_shm        = 0;   // what the shared RAM tier answered, so the line at the end can say so
 
     // the identifying header is already in RAM - skip straight to the bulk, except for a grouped entry, which
     // re-reads it: the file is named by its tokens, so a record of the same prompt written another way lands on the
@@ -4171,6 +4280,17 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
             if (sec == nullptr) {
                 SRV_WRN(" - L2: the manifest of %s names no %s section\n", meta.spill_path.c_str(), name);
                 return false;
+            }
+
+            // [shm-tier] the region first: these bytes may be in RAM already, parked here when this process wrote
+            // the record or when the other replica did, and a copy out of a pinned region is a fraction of the
+            // cost of the read it replaces. The section ids are the region's kinds, which is why this is a lookup
+            // and not a translation. A miss - or an entry whose length is not the manifest's - falls through to
+            // the file, which is the tier below and always answers
+            if (l2_shm_read_section(meta.spill_path, id, sec->len, v, unit_bytes, run)) {
+                bytes_read += v.size();
+                bytes_shm  += v.size();
+                return true;
             }
 
             f.seekg((std::streamoff) sec->offset);
@@ -4389,6 +4509,13 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         SRV_INF(" - L2:   + of those, %.3f MiB were checkpoint states read from the checkpoint store and %.3f MiB "
                 "came from the record itself\n", bytes_ckpt_store / (1024.0 * 1024.0),
                 (bytes_read - bytes_ckpt_store) / (1024.0 * 1024.0));
+    }
+
+    // the line that says the tier above the disk did its job: the same restore, with the file never read for these
+    // bytes. Its own line, because an operator and a test both want to grep for it
+    if (bytes_shm > 0) {
+        SRV_INF(" - L2:   + %.3f MiB of it came out of the shared RAM tier, no file read\n",
+                bytes_shm / (1024.0 * 1024.0));
     }
 
     return true;
