@@ -245,6 +245,7 @@ class ServerProcess:
     prefill_fair: bool | None = None  # [chunk] --prefill-fair: the capped pass rotates to the prompt that waited longest
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
+    spec_adaptive_n_max: bool = False
     spec_draft_n_ubatch: int | None = None
     spec_draft_n_gpu_layer: int | None = None
     spec_synth_len: float | None = None
@@ -537,8 +538,10 @@ class ServerProcess:
             server_args.extend(["--api-key", self.api_key])
         if self.spec_draft_n_max:
             server_args.extend(["--spec-draft-n-max", self.spec_draft_n_max])
-        if self.spec_draft_n_min:
+        if self.spec_draft_n_min is not None:
             server_args.extend(["--spec-draft-n-min", self.spec_draft_n_min])
+        if self.spec_adaptive_n_max:
+            server_args.append("--spec-adaptive-n-max")
         if self.spec_draft_n_ubatch:
             server_args.extend(["--spec-draft-n-ubatch", self.spec_draft_n_ubatch])
         if self.spec_draft_n_gpu_layer:

@@ -544,6 +544,9 @@ struct server_sequence {
     // [draft-state] the sequence's draft has no rows below the restored target: nothing drafts for it until a
     // prefill fills one (see prompt_load). Kept with the sequence, because the draft that is short is the id's
     bool                     spec_off = false;
+    // [spec-adaptive] the draft cap the sequence earned from its own acceptance travels with it across a suspend
+    int                      spec_adapt_level = 0;
+    int                      spec_adapt_cap   = 0;
     llama_tokens             spec_draft;
     llama_tokens             spec_prompt;
     std::vector<int32_t>     spec_i_batch;
@@ -652,6 +655,11 @@ struct server_slot {
     int         draft_win_acc = 0;     // of which accepted
     int         draft_after   = 0;     // 1: a heal ran, the window in flight is the re-warm; 2: report the next one
     int         draft_low_windows = 0; // consecutive windows under the floor; survives seat hits on purpose
+
+    // [spec-adaptive] the draft cap this sequence's recent acceptance earned: 0 = the full --spec-draft-n-max,
+    // else the literal cap. One rung down per window under 0.25 accepted, one up per window at/above 0.50
+    int         spec_adapt_level = 0;
+    int         spec_adapt_cap   = 0;
     std::string admit;                 // how this conversation reached the seat, for the heal line
     bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
     int32_t     last_spans_task        = -1;    // the last task whose message spans this seat reported
@@ -863,6 +871,10 @@ struct server_slot {
         admit.clear();
         // [draft-state] and its draft is gone with the cells, so the next prompt fills one from the start
         spec_off = false;
+        // [spec-adaptive] and the next conversation starts at the full length: the acceptance that earned a
+        // shorter one belonged to the conversation that just left
+        spec_adapt_level = 0;
+        spec_adapt_cap   = 0;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -1272,6 +1284,8 @@ struct server_slot {
             s.alora_invocation_start = alora_invocation_start;
             s.spec_is_replay         = spec_is_replay;
             s.spec_off               = spec_off;
+            s.spec_adapt_level       = spec_adapt_level;
+            s.spec_adapt_cap         = spec_adapt_cap;
             s.spec_draft             = spec_draft;
             s.spec_prompt            = spec_prompt;
             s.spec_i_batch           = spec_i_batch;
@@ -1359,6 +1373,10 @@ struct server_slot {
         s.wt_pending_due_ms = 0;
 
         if (!s.mid_flight()) {
+            // [spec-adaptive] a new conversation gets a clean slate: the cap the previous occupant earned
+            // belongs to the conversation that just left, and its acceptance says nothing about this one
+            spec_adapt_level = 0;
+            spec_adapt_cap   = 0;
             return;
         }
 
@@ -1377,6 +1395,8 @@ struct server_slot {
         alora_invocation_start = s.alora_invocation_start;
         spec_is_replay         = s.spec_is_replay;
         spec_off               = s.spec_off;
+        spec_adapt_level       = s.spec_adapt_level;
+        spec_adapt_cap         = s.spec_adapt_cap;
         spec_draft             = s.spec_draft;
         spec_prompt            = s.spec_prompt;
         spec_i_batch           = s.spec_i_batch;
@@ -8549,7 +8569,12 @@ private:
 
                 // [draft-state] a seat restored without its draft drafts nothing: every proposal over the hole in
                 // its draft KV is rejected, so the call is the only cost speculation still has (see prompt_load)
-                const int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
+                int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
+
+                // [spec-adaptive] and the cap this sequence's recent acceptance earned (0 = uncapped)
+                if (n_draft_max > 0 && slot.spec_adapt_cap > 0) {
+                    n_draft_max = std::min(n_draft_max, slot.spec_adapt_cap);
+                }
 
                 // a draft starts from the last accepted token; without one the draft would read a junk id
                 if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {
@@ -10246,6 +10271,35 @@ private:
                     SLT_INF(slot, "draft acceptance after the heal: %.3f over %d drafted tokens (%d accepted)\n",
                             (double) acc / drafted, drafted, acc);
                     slot.draft_after = 0;
+                }
+
+                // [spec-adaptive] same window, other question: has this sequence earned its full draft length?
+                // The rungs stay at or above --spec-draft-n-min, under which a draft is dropped unverified
+                if (params_base.speculative.draft.adaptive_n_max && spec) {
+                    const int32_t full  = common_speculative_n_max(spec.get());
+                    const int32_t floor = std::max<int32_t>(1, params_base.speculative.draft.n_min);
+                    const double  rate  = (double) acc / (double) drafted;
+
+                    int level = slot.spec_adapt_level;
+                    if (rate < 0.25) {
+                        level = std::min(level + 1, 2);
+                    } else if (rate >= 0.50) {
+                        level = std::max(level - 1, 0);
+                    }
+
+                    auto cap_at = [&](int lvl) {
+                        const int cap = lvl == 0 ? full : (lvl == 1 ? std::max<int32_t>(2, full / 2) : 1);
+                        return std::min<int32_t>(full, std::max(cap, floor));
+                    };
+
+                    const int prev = slot.spec_adapt_cap ? slot.spec_adapt_cap : full;
+                    const int next = cap_at(level);
+                    if (next != prev) {
+                        SLT_INF(slot, "draft cap %d -> %d: acceptance %.3f over the last %d drafted tokens\n",
+                                prev, next, rate, drafted);
+                    }
+                    slot.spec_adapt_level = level;
+                    slot.spec_adapt_cap   = level == 0 ? 0 : next;
                 }
 
                 slot.draft_win_n   = 0;

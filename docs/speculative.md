@@ -310,6 +310,9 @@ Use exactly one of these options:
 --spec-draft-n-min                      N
                                         minimum number of draft tokens to use for speculative decoding (default: 0)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN)
+--spec-adaptive-n-max, --no-spec-adaptive-n-max
+                                        [spec] shorten a sequence's draft length from its own recent acceptance (default: disabled). A window of 64 drafted tokens under 0.25 accepted drafts half the length, then to 1; a window at or above 0.50 restores it. A sequence whose draft stopped tracking the target then costs one small draft per token instead of the full block, until its acceptance recovers (the MTP and draft-simple drafts honor the cap)
+                                        (env: LLAMA_ARG_SPEC_ADAPTIVE_N_MAX)
 --spec-draft-n-ubatch                   N
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
