@@ -514,6 +514,11 @@ struct server_prompt_cache {
     // release that follows it adopts that file instead of writing the same state a second time. One record per turn
     bool record_at_tip = false;
 
+    // [wear] a conversation the disk already covers is released with only the rows past its record, and not at all
+    // when the record is already as long. Off: the release copies the state whole however much of it is on disk,
+    // which is what a tier that evicts it later writes out whole again (--cache-covered-release)
+    bool covered_release = true;
+
     // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
     // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown
     // writes it at once through its own path. 0 = write as soon as the boundary is crossed, as before
@@ -637,6 +642,18 @@ struct server_prompt_cache {
     // metadata update instead of another copy. `n_written` is the seat's write-through cursor: the file is
     // trusted for the length the seat itself submitted, for nothing longer or shorter
     bool adopt_disk_copy(const server_prompt & prompt, int n_written);
+
+    // what the records already on disk hold of a conversation: how far its prefix goes, and the row groups the
+    // record that holds it names. `covered` is 0 when nothing records it, so nothing here has to be written again
+    struct l2_cover {
+        int covered = 0;
+        // empty unless the record's own lists agree window for window, which is what a caller may continue from
+        std::vector<cache_group_id> groups;
+        std::vector<cache_group_id> draft_groups;
+    };
+
+    // the longest prefix of `prompt` a record on disk holds, ignoring `exclude` (the entry asking about itself)
+    l2_cover covered_by(const server_prompt & prompt, const server_prompt_cache_state * exclude = nullptr) const;
 
     // [probe] the depth a request whose common prefix with this entry is `lcp` would actually resume from:
     // the entry's tip when the request reaches it, else the deepest checkpoint the entry carries (a

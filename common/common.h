@@ -781,6 +781,10 @@ struct common_params {
     // release adopt that file instead of writing the same conversation a second time one second later. One record
     // per turn instead of two: the second one is a full state plus a trail, and it supersedes the first
     bool cache_record_at_tip = false;
+    // [wear] a conversation the disk already covers is released with only the rows past its record, and nothing at
+    // all when the record is as long. Off: every release copies the state whole however much of it is already on
+    // disk, and the tier writes that whole copy out again when it evicts it
+    bool cache_covered_release = true;
     // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
     // preamble a client re-sends with every conversation. It is the deepest state a conversation has, so a request
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of
