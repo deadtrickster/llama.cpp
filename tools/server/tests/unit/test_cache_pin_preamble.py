@@ -460,6 +460,103 @@ def test_a_fold_inside_one_system_message_pins_the_prefix_the_next_fold_shares(t
 
 BORROWED = re.compile(r"borrowed context checkpoint from seat (\d+) at n_tokens = (\d+) \(shared (\d+)")
 
+MEASURED = re.compile(r"new conversation shares (\d+) of (\d+) tokens with (seat \d+|a cached conversation)")
+
+
+def test_the_first_fold_resumes_at_the_prefix_other_conversations_share(tmp_path):
+    """The fold tests above fix a conversation's own fold: the refused reuse reports the shared prefix and the
+    checkpoint is taken there, so the SECOND fold resumes. The first one does not - it pays the whole preamble,
+    and in production that is 25.4k tokens on the first compaction of every conversation. darwin-0 task 26572
+    re-prefilled 25449 with its only pin at 29070 because nothing sat at 25449: the depth the fold shares is
+    where this client's own system text stops, and darwin's template renders the tools block and that text as
+    one block, so no message end marks it.
+
+    A conversation starting on a seat can still know that depth: it is the prefix the conversations already
+    here share with it. Seat 0 and seat 1 are two conversations of one client - the same leading text, then
+    their own notes, which is where they part. Seat 1's own render puts its only boundary at the end of its
+    note, below the part they share, so without the measurement its first fold re-prefills from 0.
+
+    The tiers are off so the seats are the only holders: the measurement is asked about the state of things the
+    server has in hand, not about a record that happens to carry one.
+    """
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "prod")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "prod.log")
+    server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True,
+                         checkpoint_min_step=2048, n_slots=2, temperature=0.0,
+                         cache_ram=1, cache_disk=0, cache_wt_tokens=0, cache_write_at_reply_end="off")
+    server.start()
+    try:
+        head = SYSTEM + " " + FOX * 16
+        tail = FOX * 12
+        # two conversations of one client: the same leading text, then their own notes, so they part at the end
+        # of `head` - the depth a fold of either one shares and nothing in the render marks
+        chat(server, [{"role": "system", "content": head + " Alpha notes: " + tail},
+                      {"role": "user", "content": USER_A}], id_slot=0)
+        chat(server, [{"role": "system", "content": head + " Beta notes: " + tail},
+                      {"role": "user", "content": USER_A}], id_slot=1)
+
+        lines_before_fold = len(open(log).read().splitlines())
+        # seat 1's FIRST fold: a summary in place of its own note. It shares `head` with its cached prompt and
+        # nothing after it, and this is the fold no earlier fix can reach - there is no earlier fold
+        res = chat(server, [{"role": "system", "content": head + " Summary of the conversation so far: " + tail},
+                            {"role": "user", "content": "next question, " + USER_A}], id_slot=1)
+        time.sleep(0.5)
+        text = open(log).read()
+        lines = text.splitlines()
+    finally:
+        server.stop()
+
+    # the precondition, in the server's own words: the depth was measured at seat 1's FIRST prefill, from the
+    # conversations already here - before there was any fold to learn it from
+    pre_fold = lines[:lines_before_fold]
+    measured = MEASURED.findall("\n".join(pre_fold))
+    assert measured, (
+        f"no prefill measured what it shares with the conversations already here: "
+        f"{[l for l in pre_fold if 'shares' in l]}")
+    depth, n_new = int(measured[-1][0]), int(measured[-1][1])
+    assert depth > 0, f"the measurement found nothing to share: {measured[-1]}"
+    assert depth < n_new, (
+        f"the measured depth {depth} is the whole prompt {n_new}: this is the same conversation, not two that "
+        f"share a preamble")
+
+    spans = SPANS_LINE.findall("\n".join(pre_fold))
+    assert spans, f"the prefills never reported their spans: {[l for l in pre_fold if 'spans' in l]}"
+    ends = [int(a) for a, _, _ in spans]
+    assert any(end > depth for end in ends), (
+        f"the render already puts a boundary at or below the shared depth {depth} ({ends}): the fold would have "
+        f"resumed from a template boundary, so this is not the production case")
+
+    # and the first fold resumed there instead of re-prefilling it
+    fold_lines = lines[lines_before_fold:]
+    refused = [l for l in fold_lines if "full re-prefill: shared prefix" in l]
+    assert not refused, (
+        f"the first fold re-prefilled the shared preamble from 0 even though it was measured at {depth}: {refused}")
+
+    n_prompt = res["timings"]["prompt_n"] + res["timings"]["cache_n"]
+    assert res["timings"]["cache_n"] >= depth - 2, (
+        f"the first fold reused {res['timings']['cache_n']} of {n_prompt} tokens, short of the {depth} it shares "
+        f"with the conversations already here")
+
+    # a state at the WRONG depth answers differently, so the resume is checked against a cold server
+    cold_dir = str(tmp_path / "cold")
+    os.makedirs(cold_dir)
+    cold = make_server(cold_dir, str(tmp_path / "cold.log"), chat_template_file=PROD_TEMPLATE, chat_template=None,
+                       big_ctx=True, checkpoint_min_step=2048, n_slots=1, temperature=0.0)
+    cold.start()
+    try:
+        ref = chat(cold, [{"role": "system", "content": head + " Summary of the conversation so far: " + tail},
+                          {"role": "user", "content": "next question, " + USER_A}])
+    finally:
+        cold.stop()
+    assert res["choices"][0]["message"]["content"] == ref["choices"][0]["message"]["content"], (
+        f"the first fold resumed from a state at {depth} and answered differently from the same turn on an empty "
+        f"cache ({res['choices'][0]['message']['content']!r} vs {ref['choices'][0]['message']['content']!r}): the "
+        f"state is not the state of that prefix")
+
 
 def test_a_seat_borrows_the_preamble_state_another_seat_holds(tmp_path):
     """darwin-0 at 08.09: slot 1 task 3780 got `full re-prefill: shared prefix 25478, cached 34549` with its four
@@ -493,10 +590,12 @@ def test_a_seat_borrows_the_preamble_state_another_seat_holds(tmp_path):
     try:
         head = SYSTEM + " " + FOX * 16
         tail = FOX * 12
+        # seat 1 FIRST, while nothing else is here: its first prefill measures no shared depth and pins nothing below
+        # its own block end, so every state it holds sits above the depth its fold will diverge at. Seat 0 arriving
+        # second is what puts a state at that depth - in the only seat that is not going to fold
+        chat(server, [{"role": "system", "content": head + " " + tail}, {"role": "user", "content": USER_A}], id_slot=1)
         # seat 0: the tools text and nothing after it, so a state of its own lands on the depth seat 1 diverges at
         chat(server, [{"role": "system", "content": head}, {"role": "user", "content": USER_A}], id_slot=0)
-        # seat 1: a conversation of its own whose states all sit above the depth its fold will diverge at
-        chat(server, [{"role": "system", "content": head + " " + tail}, {"role": "user", "content": USER_A}], id_slot=1)
         # seat 1's fold: the summary replaces the tail of the SAME leading system message, so it diverges from seat 1's
         # cached prompt at the end of `head` - exactly where a state seat 0 holds sits
         res = chat(server, [{"role": "system", "content": head + " Summary of the conversation so far: " + tail},
