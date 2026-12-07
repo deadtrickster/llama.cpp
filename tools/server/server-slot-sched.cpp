@@ -6345,6 +6345,21 @@ int server_prompt_cache::restorable_depth(const server_prompt_cache_state & stat
     return l2_restorable_depth(state, lcp, state_recurrent);
 }
 
+bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_recurrent) {
+    if (entry_tokens == 0) {
+        return false;
+    }
+
+    // don't trash large prompts - but not one a recurrent request can resume from. the keep fraction asks
+    // how much of the entry survives, not whether it carries a checkpoint at or below where the request
+    // diverges; a long entry with a usable state near its head (a preamble state at the start of a long
+    // conversation) skipped here leaves a stateless entry to win the match at depth 0 and be refused by
+    // load(), re-prefilling the whole prompt from zero
+    const float f_keep = float(lcp) / entry_tokens;
+
+    return f_keep >= 0.25f || (state_recurrent && restorable > 0);
+}
+
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
@@ -6398,12 +6413,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, resume = %7d, f_keep = %.3f, f_sim = %.3f\n",
                 it->prompt.tokens.size(), lcp_cur, restorable_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts - but not one a recurrent request can resume from. the keep fraction asks
-        // how much of the entry survives, not whether it carries a checkpoint at or below where the request
-        // diverges; a long entry with a usable state near its head (a preamble state at the start of a long
-        // conversation) skipped here leaves a stateless entry to win the match at depth 0 and be refused by
-        // load(), re-prefilling the whole prompt from zero
-        if (f_keep_cur < 0.25f && !(state_recurrent && restorable_cur > 0)) {
+        if (!l2_keep_candidate(it->prompt.tokens.size(), lcp_cur, restorable_cur, state_recurrent)) {
             continue;
         }
 
