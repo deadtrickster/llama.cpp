@@ -2116,6 +2116,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RECORD_AT_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-covered-release"},
+        {"--no-cache-covered-release"},
+        string_format("[wear] a release whose conversation the disk already covers writes only the rows past its "
+            "record, and nothing at all when the record is as long: the state a span cannot carry plus the windows "
+            "the record does not name. Off, every release copies the state whole however much of it is on disk, "
+            "and the tier writes that copy out again whole when it evicts it. (default: %s)",
+            params.cache_covered_release ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_covered_release = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_COVERED_RELEASE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-chunk-tokens"}, "N",
         string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "
             "chunk is rows a later record would name anyway, so below some size it is a second copy of a "
