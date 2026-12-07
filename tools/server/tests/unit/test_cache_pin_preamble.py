@@ -83,9 +83,13 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     return sp
 
 
-def chat(server: ServerProcess, messages: list[dict], n_predict: int = 8) -> dict:
-    res = server.make_request("POST", "/v1/chat/completions", data={
-        "messages": messages, "n_predict": n_predict, "cache_prompt": True})
+def chat(server: ServerProcess, messages: list[dict], n_predict: int = 8, id_slot: int | None = None) -> dict:
+    data = {"messages": messages, "n_predict": n_predict, "cache_prompt": True}
+    if id_slot is not None:
+        # the seat is named, not left to the scheduler's LCP similarity: the borrow tests turn on which seat
+        # holds which state, and a request that lands on the wrong seat tests nothing
+        data["id_slot"] = id_slot
+    res = server.make_request("POST", "/v1/chat/completions", data=data)
     assert res.status_code == 200, f"request failed: {res.body}"
     return res.body
 
@@ -452,3 +456,83 @@ def test_a_fold_inside_one_system_message_pins_the_prefix_the_next_fold_shares(t
         f"the next fold reused {res_b['timings']['cache_n']} of "
         f"{res_b['timings']['prompt_n'] + res_b['timings']['cache_n']} tokens: it re-prefilled while "
         f"{stable} tokens were shared")
+
+
+BORROWED = re.compile(r"borrowed context checkpoint from seat (\d+) at n_tokens = (\d+) \(shared (\d+)")
+
+
+def test_a_seat_borrows_the_preamble_state_another_seat_holds(tmp_path):
+    """darwin-0 at 08.09: slot 1 task 3780 got `full re-prefill: shared prefix 25478, cached 34549` with its four
+    checkpoints at 29070 and above, so the reuse dropped them all (`kept 0`) and it prefilled 25478 tokens from 0 -
+    about twenty seconds - while slot 2 of the same server held a pin at 25479 for the same tools text, one token
+    above the depth task 3780 shared with it. A seat that has no state at or below the shared prefix should take one
+    another seat holds there instead of going to 0: checkpoints are shared and immutable, so this is a reference and
+    the same restore, not a copy. The donor depth is recomputed against the DONOR's tokens, not this seat's prefix -
+    the two seats' conversations diverge at different depths, so n_prefix here would be the wrong number.
+
+    Two seats, placed by id_slot so the geometry is the one under test and not the scheduler's: seat 0 holds only the
+    tools text, so a state of its own sits on the depth seat 1 is going to diverge at; seat 1 holds a longer system
+    message whose states all sit above that depth. Seat 1's fold rewrites the same leading block from its middle, so
+    its own reuse is refused (every checkpoint above the divergence) and the only state at the divergence is seat 0's.
+
+    The tiers are switched off (no RAM to hold a saved conversation, no disk tier, no write-through, nothing written at
+    reply end) so the seats are the ONLY holders of a state. With a tier enabled the fold resumes from the saved record
+    of seat 0's conversation - which is the right answer, and is what `load()` + the ranking of usable depth is for -
+    and this path is never reached. The point here is the case the record cannot serve: the state lives in a seat.
+    """
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "prod")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "prod.log")
+    server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True,
+                         checkpoint_min_step=2048, n_slots=2, temperature=0.0,
+                         cache_ram=1, cache_disk=0, cache_wt_tokens=0, cache_write_at_reply_end="off")
+    server.start()
+    try:
+        head = SYSTEM + " " + FOX * 16
+        tail = FOX * 12
+        # seat 0: the tools text and nothing after it, so a state of its own lands on the depth seat 1 diverges at
+        chat(server, [{"role": "system", "content": head}, {"role": "user", "content": USER_A}], id_slot=0)
+        # seat 1: a conversation of its own whose states all sit above the depth its fold will diverge at
+        chat(server, [{"role": "system", "content": head + " " + tail}, {"role": "user", "content": USER_A}], id_slot=1)
+        # seat 1's fold: the summary replaces the tail of the SAME leading system message, so it diverges from seat 1's
+        # cached prompt at the end of `head` - exactly where a state seat 0 holds sits
+        res = chat(server, [{"role": "system", "content": head + " Summary of the conversation so far: " + tail},
+                            {"role": "user", "content": "next question, " + USER_A}], id_slot=1)
+        time.sleep(0.5)
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    # the fold must have crossed seats: seat 1 holds nothing at or below the divergence, and no record could serve it
+    borrowed = BORROWED.findall(text)
+    assert borrowed, (
+        f"seat 1's fold did not borrow the state seat 0 holds at the depth they share: it re-prefilled the shared "
+        f"preamble from 0. re-prefill lines: "
+        f"{[l for l in text.splitlines() if 're-prefill' in l][-3:]}")
+    from_seat, depth = int(borrowed[0][0]), int(borrowed[0][1])
+    assert from_seat != 1, f"the fold borrowed from its own seat ({from_seat}); the borrow has to cross seats"
+    assert depth > 0, f"the borrow landed at depth 0: {borrowed}"
+
+    n_prompt = res["timings"]["prompt_n"] + res["timings"]["cache_n"]
+    assert res["timings"]["cache_n"] >= depth - 2, (
+        f"the fold reused {res['timings']['cache_n']} of {n_prompt} tokens after borrowing seat {from_seat}'s state "
+        f"at {depth}: it re-prefilled the {depth}-token preamble from 0 while another seat held a state at it")
+
+    # a state at the WRONG depth answers differently, so the reuse is checked against a cold server on the same prompt
+    cold_dir = str(tmp_path / "cold")
+    os.makedirs(cold_dir)
+    cold = make_server(cold_dir, str(tmp_path / "cold.log"), chat_template_file=PROD_TEMPLATE, chat_template=None,
+                       big_ctx=True, checkpoint_min_step=2048, n_slots=1, temperature=0.0)
+    cold.start()
+    try:
+        ref = chat(cold, [{"role": "system", "content": head + " Summary of the conversation so far: " + tail},
+                          {"role": "user", "content": "next question, " + USER_A}])
+    finally:
+        cold.stop()
+    assert res["choices"][0]["message"]["content"] == ref["choices"][0]["message"]["content"], (
+        f"the fold resumed from a state at {depth} and answered differently from the same turn on an empty cache "
+        f"({res['choices'][0]['message']['content']!r} vs {ref['choices'][0]['message']['content']!r}): the borrowed "
+        f"state is not the state of that prefix")
