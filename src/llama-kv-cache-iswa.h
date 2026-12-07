@@ -72,6 +72,10 @@ public:
 
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] this resize's halves, snapshotted as they ran. Read live off the parts they would lie: after the
+    // SWA size hits its clamp, kv_swa->n_ctx_resize is never called again, so its line would keep reporting
+    // the one old resize that crossed the clamp - on every grow, forever
+    std::string n_ctx_resize_report() const override { return resize_report; }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     void clear(bool data) override;
@@ -116,6 +120,9 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+
+    // [pool] what the last n_ctx_resize on THIS cache did; see n_ctx_resize_report()
+    std::string resize_report;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {
