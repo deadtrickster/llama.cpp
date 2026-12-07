@@ -244,6 +244,9 @@ class ServerProcess:
     decode_per_prefill: int | None = None
     prefill_chunk: int | None = None
     prefill_fair: bool | None = None  # [chunk] --prefill-fair: the capped pass rotates to the prompt that waited longest
+    prefill_order: str | None = None  # [srf] --prefill-order rotate|srf: who spends a capped prefill pass
+    prefill_max_wait_ms: int | None = None  # [srf] --prefill-max-wait-ms: a prompt that has gone this long without a chunk goes next
+    decode_share_ms: int | None = None  # [ratio] --decode-share-ms: pay the generating slots in forward time, not batch counts
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
     spec_adaptive_n_max: bool = False
@@ -549,6 +552,12 @@ class ServerProcess:
             server_args.extend(["--prefill-chunk", self.prefill_chunk])
         if self.prefill_fair is not None:
             server_args.append("--prefill-fair" if self.prefill_fair else "--no-prefill-fair")
+        if self.prefill_order is not None:
+            server_args.extend(["--prefill-order", self.prefill_order])
+        if self.prefill_max_wait_ms is not None:
+            server_args.extend(["--prefill-max-wait-ms", self.prefill_max_wait_ms])
+        if self.decode_share_ms is not None:
+            server_args.extend(["--decode-share-ms", self.decode_share_ms])
         if self.api_key:
             server_args.extend(["--api-key", self.api_key])
         if self.spec_draft_n_max:

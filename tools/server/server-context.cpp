@@ -1099,6 +1099,10 @@ struct server_slot {
     // just arrived is served before one that has been passing the pass around. Reset with the seat.
     int64_t t_last_chunk_ms = 0;
 
+    // [srf] the ms at which this prompt was first seen waiting for a chunk. t_last_chunk_ms is 0 until one lands,
+    // and a prompt that never had one has been waiting since it arrived - that is the wait shortest-first ages on.
+    int64_t t_prompt_start_ms = 0;
+
     // [divergence-checkpoint] token count at which the current prompt diverged from the cached one
     // while no checkpoint sat at or below it; the re-prefill breaks a batch there and pins a
     // checkpoint, so the next prompt sharing that prefix restores instead of re-prefilling.
@@ -1139,6 +1143,7 @@ struct server_slot {
         next_yield_at = 0;
         n_gen_floor   = 0;
         t_last_chunk_ms = 0;
+        t_prompt_start_ms = 0;
 
         n_predict_max = -1;
 
@@ -2101,6 +2106,10 @@ private:
 
     // [ratio] decode-only batches run since the last prefill batch, while both kinds of work exist
     int n_decode_only = 0;
+
+    // [ratio] ms of forward time spent on decode-only batches since the last batch that carried a prefill chunk;
+    // --decode-share-ms pays the generating slots in wall time instead of a count of these batches
+    int64_t decode_ms_since_prefill = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -3155,6 +3164,17 @@ private:
         });
 
         metrics.init();
+
+        // [srf] the order decides who spends a capped pass; with no cap the whole batch goes to one prompt, so a
+        // server started this way runs the old rule while reading like shortest-first
+        if (params_base.prefill_order_policy == 1 && params_base.prefill_chunk <= 0) {
+            SRV_WRN("%s", "--prefill-order srf has no effect without --prefill-chunk\n");
+        }
+        // darwin runs --prefill-fair, and srf's aged key replaces the rotation it chooses with, so fair adds
+        // nothing while srf is set: say which rule is in force instead of letting the flags argue silently
+        if (params_base.prefill_order_policy == 1 && params_base.prefill_fair) {
+            SRV_WRN("%s", "--prefill-order srf picks the holder; --prefill-fair is ignored while it is set\n");
+        }
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -8732,6 +8752,7 @@ private:
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
+                const int64_t dt_us = ggml_time_us() - t_decode_us;
 
                 if (ok) {
                     // the live counters move with the work, not with the request: a prefill under way reads
@@ -8748,7 +8769,7 @@ private:
                             }
                         }
 
-                        metrics.add_decode(n_prompt, n_gen, (uint64_t) (ggml_time_us() - t_decode_us));
+                        metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
 
                         // [spec-cost] the round's price at the shape it ran at. Only a pure-decode view: a view
                         // carrying prompt tokens is priced by its chunk, not by its rows
@@ -8764,8 +8785,19 @@ private:
                             });
 
                             round_cost.add(n_gen, n_depth,
-                                (float) (ggml_time_us() - t_decode_us) / 1000.0f + t_draft_ms);
+                                (float) dt_us / 1000.0f + t_draft_ms);
                             t_draft_ms = 0.0f;
+                        }
+
+                        // [wall] --decode-share-ms: what the generating slots have been paid since the last batch that
+                        // carried a chunk. The same sample the metrics take, so a step is priced as the forward plus
+                        // its sync, which is what a decoder actually waits through.
+                        if (params_base.decode_share_ms > 0) {
+                            if (n_prompt > 0) {
+                                decode_ms_since_prefill = 0;
+                            } else {
+                                decode_ms_since_prefill += dt_us / 1000;
+                            }
                         }
                     }
 
@@ -9158,7 +9190,11 @@ private:
         int32_t prefill_budget = params_base.prefill_chunk > 0
             ? std::max(params_base.prefill_chunk, (int32_t) llama_n_ubatch(ctx_tgt))
             : INT32_MAX;
-        if (params_base.decode_per_prefill > 0 && !generating.empty()) {
+        // [wall] --decode-share-ms pays the generating slots in ms of forward time rather than in batches: the
+        // same count is a different share once drafting changes the step time (8 batches are 8 tokens at a 20 ms
+        // step and 8 tokens at a 120 ms one). It replaces the count when both are set.
+        const bool share_wall = params_base.decode_share_ms > 0;
+        if ((share_wall || params_base.decode_per_prefill > 0) && !generating.empty()) {
             bool prefill_pending = false;
             for (const auto & slot : slots) {
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
@@ -9167,11 +9203,19 @@ private:
                 }
             }
             if (prefill_pending) {
-                if (n_decode_only < params_base.decode_per_prefill) {
+                const bool owed = share_wall
+                    ? decode_ms_since_prefill < params_base.decode_share_ms
+                    : n_decode_only < params_base.decode_per_prefill;
+                if (owed) {
                     admit_prefill = false;
                     n_decode_only++;
-                    SRV_DBG("prefill held back: decode-only batch %d of %d (%zu generating)\n",
-                            n_decode_only, params_base.decode_per_prefill, generating.size());
+                    if (share_wall) {
+                        SRV_DBG("prefill held back: the generating slots have had %" PRId64 " ms of %" PRId32 " ms (%zu generating)\n",
+                                decode_ms_since_prefill, params_base.decode_share_ms, generating.size());
+                    } else {
+                        SRV_DBG("prefill held back: decode-only batch %d of %d (%zu generating)\n",
+                                n_decode_only, params_base.decode_per_prefill, generating.size());
+                    }
                 } else {
                     n_decode_only = 0;
                 }
@@ -9186,8 +9230,17 @@ private:
         // one. Without it the first slot in slot order spends the whole budget and the prompts behind it get only the
         // slack it leaves (darwin-1, task 12915: 2696 tokens got 6 of 46 passes beside an 88k prefill, 149 t/s against
         // 1400 alone). A prompt the pool refused admission this tick cannot be the holder - it is waiting for cells.
+        // [srf] --prefill-order srf picks the holder by what it still has to do instead of by how long it has waited:
+        // fewest tokens left wins, so a short prompt arriving behind a deep one is answered in its own passes. Aging
+        // bounds what that starves: a key falls with the time gone without a chunk and reaches 0 at
+        // --prefill-max-wait-ms, where that prompt goes next whatever its length (sushi's pickPrefill ages in units of
+        // work, sched_policy.zig:794; a first token is bounded by wall time, not by a count of tokens).
         server_slot * prefill_holder = nullptr;
-        if (params_base.prefill_fair && params_base.prefill_chunk > 0 && admit_prefill) {
+        const bool    order_srf      = params_base.prefill_order_policy == 1;
+        if ((params_base.prefill_fair || order_srf) && params_base.prefill_chunk > 0 && admit_prefill) {
+            const int64_t now_ms   = ggml_time_ms();
+            const int64_t max_wait = params_base.prefill_max_wait_ms;
+            int64_t       best_key = 0;
             for (auto & slot : slots) {
                 if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
                         (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
@@ -9195,9 +9248,29 @@ private:
                         slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
                     continue;
                 }
-                if (prefill_holder == nullptr || slot.t_last_chunk_ms < prefill_holder->t_last_chunk_ms) {
-                    prefill_holder = &slot;
+                const int64_t remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
+                int64_t key = slot.t_last_chunk_ms;
+                if (order_srf) {
+                    // srf replaces the --prefill-fair key, it does not blend with it: with both flags the holder
+                    // is the aged shortest-remaining, which is what the init notice above promises
+                    if (slot.t_prompt_start_ms == 0) {
+                        slot.t_prompt_start_ms = now_ms;
+                    }
+                    const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
+                                                                           : slot.t_prompt_start_ms);
+                    key = max_wait <= 0 ? remaining
+                        : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
                 }
+                if (prefill_holder == nullptr || key < best_key ||
+                        (key == best_key && order_srf && slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)) {
+                    prefill_holder = &slot;
+                    best_key       = key;
+                }
+            }
+            if (prefill_holder != nullptr && order_srf) {
+                SRV_DBG("prefill pass goes to seat %d with %" PRId64 " tokens left (aged key %" PRId64 ")\n",
+                        prefill_holder->id, prefill_holder->task->n_tokens() - prefill_holder->prompt.n_tokens(),
+                        best_key);
             }
         }
         bool holder_offered = false;   // the loop passed the holder without its chunk, so the budget is open again
@@ -9999,7 +10072,7 @@ private:
                     // and the cap is for the pass, not for the slot: two prefills in one tick each paying
                     // the whole cap would put twice as many tokens in front of the generating slots
                     const bool capped = params_base.prefill_chunk > 0 && watching && may_chunk;
-                    if (capped && params_base.prefill_fair && prefill_holder != nullptr) {
+                    if (capped && (params_base.prefill_fair || order_srf) && prefill_holder != nullptr) {
                         if (&slot == prefill_holder) {
                             holder_offered = true;
                         } else if (!holder_offered || holder_served) {
