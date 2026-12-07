@@ -2185,7 +2185,8 @@ private:
             // disk is adopted here instead of copied out of the pool a second time, which is what makes the
             // flush cheap - idle sleep and shutdown are the two moments the file has to be complete
             if (prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt, seq_wt_written(s), seq_wt_groups(s),
-                                    seq_wt_draft_groups(s), /*must_save*/ true)) {
+                                    seq_wt_draft_groups(s), /*must_save*/ true,
+                                    prompt_cache->ckpt_tokens)) {
                 n_saved++;
             } else if (prompt_cache->contains(prompt)) {
                 // the normal case: this conversation is already in the cache, so declining
@@ -3504,7 +3505,8 @@ private:
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
-                                                      seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force);
+                                                      seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
+                                                      prompt_cache->ckpt_tokens);
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -5458,7 +5460,8 @@ private:
             SRV_TRC("saving idle sequence %d to prompt cache\n", s->seq_id);
 
             const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s->seq_id, prompt,
-                                                 seq_wt_written(*s), seq_wt_groups(*s), seq_wt_draft_groups(*s));
+                                                 seq_wt_written(*s), seq_wt_groups(*s), seq_wt_draft_groups(*s),
+                                                 /*must_save*/ false, prompt_cache->ckpt_tokens);
             if (saved) {
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                 prompt_cache->update();

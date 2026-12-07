@@ -427,6 +427,9 @@ struct server_prompt_cache {
     // the header that names them. false: the job fails and the entry stays in RAM
     bool l2_split(l2_write_job & job);
     void l2_append_rows(l2_write_job & job);
+    // [wear] the newest checkpoint depth whose state the store holds for this conversation, where
+    // --cache-ckpt-tokens counts from
+    int stored_ckpt_depth(const server_prompt & prompt) const;
 
     //
     // [l2-wear] the tier's own write accounting: what the bytes are and what made them be written. Every counter
@@ -789,7 +792,7 @@ struct server_prompt_cache {
     int32_t ckpt_trail_keep = 0;
 
     // [wear] a closed --cache-ckpt-tokens gate names the states the store holds instead of dropping the trail
-    bool ckpt_interval_names = false;
+    bool ckpt_interval_names = true;
 
     // [wear] how many row groups of a superseded record the successor holds for it (0 = none). See
     // server_prompt_cache_state::wt_trail
