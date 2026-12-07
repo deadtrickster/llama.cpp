@@ -318,3 +318,61 @@ def test_a_hybrid_cache_grown_in_place_answers_like_one_that_copied():
     assert answers[0] == answers[1], (
         f"a hybrid cache grown in place answered differently from one whose rows were copied:\n"
         f"  vmm   : {answers[0]!r}\n  copied: {answers[1]!r}")
+
+
+# [grow] A grow is not only a buffer: it replaces every layer's tensors, and with them the per-stream views the
+# cache writes itself out through. The ctor and build() give a layer one view slot per stream whether or not it has
+# the tensor - a nullptr for a cache with no V, which is what the QSA indexer key cache is (MLA shape). grow() left
+# no such slot, so after the SECOND grow `v_stream` is empty and `state_write_data`'s `v_stream[stream]` reads through
+# a null vector: darwin@1 SIGSEGV at 60 s, in the size-only pass that prices a write-through window right after a
+# 31.6k prefill that had grown the pool 10 times.
+WROTE = re.compile(r"wrote through\s+(\d+) tokens")
+
+
+def _mk_vmm_idx_wt(log_path: str, cache_dir: str) -> ServerProcess:
+    sp = _mk_vmm_idx(log_path, vmm=True)
+    sp.cache_ram = 0             # the disk tier on its own, as file unit/test_cache_writethrough.py does
+    sp.slot_save_path = cache_dir
+    sp.cache_disk = 256
+    sp.cache_wt_tokens = 32      # a pass lands while the prompt is still arriving, so it follows the grows
+    sp.cache_group_tokens = 64   # grouped: a pass prices a window with state_seq_get_size_span
+    return sp
+
+
+def test_a_cache_grown_in_place_can_still_write_itself_out(tmp_path):
+    """The pass that prices a write-through window walks every layer's stream views; after a few grows those views
+    have to be there, one per stream, for the caches that carry no V as well. The window is written, the reply
+    arrives, and the server is still answerable afterwards."""
+    if not os.path.exists(IDX_MODEL):
+        pytest.skip(f"test model not available: {IDX_MODEL}")
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = server_log_path()
+
+    sp = _mk_vmm_idx_wt(log, cache_dir)
+    sp.start(timeout_seconds=120)
+    try:
+        _skip_if_unavailable(_log(log))
+        try:
+            first = _idx_answer(sp)
+        except Exception as err:  # a crashed server is a dead socket, not a status code
+            pytest.fail(f"the server died writing a cache that grew in place: {err}{_why(log)}")
+
+        text = _log(log)
+        grows = [r for r in _idx_resizes(log) if r[1] > r[0] and r[2] > 0]
+        assert len(grows) > 1, (
+            f"the prompt grew the pool {len(grows)} time(s) with rows in it, so the views a grow replaces were "
+            f"never replaced twice - raise IDX_PROMPT{_why(log)}")
+        assert WROTE.search(text), (
+            f"no write-through pass landed after {len(grows)} grows, so nothing priced a window{_why(log)}")
+
+        # the second request is the same seat: the cache that wrote itself out is the one that serves it
+        r = sp.make_request("POST", "/completion", data={
+            "prompt": FOX * 4, "n_predict": 4, "temperature": 0.0, "cache_prompt": True})
+        assert r.status_code == 200, f"the grown cache stopped serving: {r.body}{_why(log)}"
+        assert r.body["content"] != ""
+    finally:
+        sp.stop()
+
+    assert first is not None
