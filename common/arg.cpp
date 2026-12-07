@@ -2104,6 +2104,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_WT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-near-superseded"}, "PCT",
+        string_format("[near-superseded] a snapshot is a stale depth of a longer record of the same conversation "
+            "when that record covers at least PCT%% of its own tokens: a client that re-tokenizes the reply it "
+            "re-sends leaves turn N's record 99%% shared with turn N+1's and not a prefix of it, so an exact-prefix "
+            "test finds almost nothing and every depth of every conversation stays on disk. Such a snapshot is "
+            "dropped first under --cache-disk and reaped at startup, even under budget; a restore of its prompt "
+            "still runs, from the longer record, and re-prefills only the tail past the shared prefix. 0 = off, "
+            "exact prefixes only (default: %d)",
+            params.cache_near_superseded_pct),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 100) {
+                throw std::invalid_argument("cache-near-superseded must be 0 (off) or a percentage up to 100");
+            }
+            params.cache_near_superseded_pct = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_NEAR_SUPERSEDED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-near-superseded-min-tokens"}, "N",
+        string_format("[near-superseded] and at least N of the older snapshot's tokens must be covered, so two short "
+            "prompts that begin alike are not one conversation. 0 = no floor (default: %d)",
+            params.cache_near_superseded_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-near-superseded-min-tokens must be 0 (no floor) or positive");
+            }
+            params.cache_near_superseded_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_NEAR_SUPERSEDED_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-near-superseded-report"},
+        {"--no-cache-near-superseded-report"},
+        string_format("[near-superseded] print what the startup scan would reap from every --cache-dir, per "
+            "directory, and exit: headers are read and nothing is unlinked, renamed or opened for writing. (default: "
+            "%s)", params.cache_near_superseded_report ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_near_superseded_report = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_NEAR_SUPERSEDED_REPORT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-record-at-tip"},
         {"--no-cache-record-at-tip"},
         string_format("[wear] the reply-end record covers the conversation's tip (rows past the last whole window "
