@@ -78,6 +78,7 @@ public:
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+    bool state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     // one row per sequence, not per token: what the partial state carries is this sequence's slot and nothing

@@ -329,6 +329,9 @@ struct server_prompt_cache {
     uint64_t                                    uid_next     = 1;
     void l2_worker();
     void l2_enqueue(std::shared_ptr<l2_write_job> job);
+    // [wear] on the writer thread: split an entry's blobs into row groups, stage the ones the store lacks, and build
+    // the header that names them. false: the job fails and the entry stays in RAM
+    bool l2_split(l2_write_job & job);
 
     //
     // [l2-wear] the tier's own write accounting: what the bytes are and what made them be written. Every counter
@@ -518,6 +521,10 @@ struct server_prompt_cache {
     // when the record is already as long. Off: the release copies the state whole however much of it is on disk,
     // which is what a tier that evicts it later writes out whole again (--cache-covered-release)
     bool covered_release = true;
+    // [wear] an entry written from RAM is split into the row groups a seat would write and deduped against the packs
+    // (--cache-spill-grouped). The live contexts describe the blob's layout; asked on the server thread, null asleep
+    bool spill_grouped = true;
+    std::function<llama_context *(bool dft)> split_ctx;
 
     // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
     // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown

@@ -1,5 +1,6 @@
 #include "llama-kv-cache-msa.h"
 
+#include "llama-state-blob.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-model.h"
@@ -432,4 +433,9 @@ int64_t llama_kv_cache_msa::n_cells_free() const {
 int64_t llama_kv_cache_msa::seq_n_cells(llama_seq_id seq_id) const {
     return llama_memory_max_cells_known({(kv_base ? kv_base->seq_n_cells(seq_id) : -1),
                                          (kv_idx ? kv_idx->seq_n_cells(seq_id) : -1)});
+}
+
+// [wear] the children in state_write() order
+bool llama_kv_cache_msa::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
+    return kv_base->state_blob_index(c, out) && kv_idx->state_blob_index(c, out);
 }
