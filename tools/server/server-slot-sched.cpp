@@ -5374,6 +5374,27 @@ void server_prompt_cache::mapped_breakdown(size_t & data, size_t & ckpt, size_t 
     }
 }
 
+void server_prompt_cache::held_breakdown(size_t & bytes, size_t & n_held) const {
+    bytes  = 0;
+    n_held = 0;
+
+    for (const auto & state : states) {
+        // no file covers it and no write is carrying it: this state exists only in this process's RAM
+        if (state.dropped || state.writing || state.spilled()) {
+            continue;
+        }
+
+        const size_t own = state.data.main.capacity() + state.data.drft.capacity() + state.data.tail.capacity();
+
+        if (own == 0) {
+            continue;
+        }
+
+        bytes += own;
+        n_held++;
+    }
+}
+
 size_t server_prompt_cache::n_tokens_resident() const {
     size_t res = 0;
 
