@@ -1117,6 +1117,37 @@ bool common_shared_ram::hold(uint64_t key_hi, uint64_t key_lo, uint32_t kind, co
     return out.ptr != nullptr;
 }
 
+size_t common_shared_ram::holds(const uint64_t * key_his, const uint64_t * key_los, size_t n, uint32_t kind,
+        uint8_t * have) {
+    if (!base || !key_his || !key_los || !have || n == 0) {
+        return 0;
+    }
+
+    size_t got = 0;
+
+    lock();
+
+    for (size_t i = 0; i < n; ++i) {
+        have[i] = 0;
+
+        const uint32_t idx = find_locked(key_his[i], key_los[i], kind, false);
+        if (!idx) {
+            continue;
+        }
+
+        // a half-written entry is a miss here exactly as in hold(): the bytes behind it are still arriving, and a
+        // caller that planned on it reads them from the disk tier instead
+        if ((entries()[idx - 1].seq & 1) == 0) {
+            have[i] = 1;
+            got++;
+        }
+    }
+
+    unlock();
+
+    return got;
+}
+
 void common_shared_ram::drop(common_shm_lease & lease) {
     if (!base || !lease.idx) {
         return;

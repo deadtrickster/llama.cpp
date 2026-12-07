@@ -737,20 +737,33 @@ struct server_prompt_cache {
 
     // [shm-tier] is this record's state parked in the shared RAM tier. The probe asks: a spilled record whose
     // sections a replica left there restores at the cost of a copy, not of a disk read, and that is worth knowing
-    // before a request is placed
-    static bool shm_has_record(const std::string & spill_path);
+    // before a request is placed. A grouped record carries no sections - its state is the row groups the manifest
+    // names, and the record file is read either way - so for one of those the answer is whether every group is
+    // there: a partial claim would price the whole depth and then read the packs for the rest
+    static bool shm_has_record(const std::string & spill_path, const std::vector<cache_group_id> & groups = {});
+
+    // [shm-tier] how a restore's row groups are split between the region and the pack store, in the order the
+    // record names them. begin_rows_read() works it out once, because it decides what the stream reads at all, and
+    // install_groups() installs from both sources in that same order - a span is a position, and the sequence only
+    // comes back with one cell per position if the groups go in window order
+    struct l2_rows_plan {
+        std::vector<uint8_t>        from_shm;   // one flag per group of the list it was planned for
+        std::vector<cache_group_id> need;       // the groups the store still has to produce, in that order
+    };
 
     // a row-group read in flight: the groups are read and verified on other threads while this thread reads the
     // record's payload off the file, and the caller installs each one as it becomes ready. Nothing is installed by
-    // the stream itself: install_groups() drains it in the record's order
-    void begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out);
+    // the stream itself: install_groups() drains it in the record's order. `plan` carries what the region holds, so
+    // the stream is never asked to read a group the restore is not going to take from it
+    void begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out,
+            l2_rows_plan * plan = nullptr);
 
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
     // restore gets that from state_read(). False on a missing or mis-hashing group, after a rollback to empty.
     // `pre` is a read already in flight: drained here, each group installed as its read finished
     bool install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_context * ctx_dft,
-            llama_seq_id seq_id, cache_pack_store::stream * pre = nullptr);
+            llama_seq_id seq_id, cache_pack_store::stream * pre = nullptr, const l2_rows_plan * plan = nullptr);
 
     // punch the row groups no record names any more. Driven by the disk budget (trim_disk), not by every drop:
     // a punch costs a syscall per group and the moment it matters is when the tier is full. Nothing before
