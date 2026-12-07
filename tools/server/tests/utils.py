@@ -243,6 +243,7 @@ class ServerProcess:
     slot_defer_aging: int | None = None
     decode_per_prefill: int | None = None
     prefill_chunk: int | None = None
+    prefill_fair: bool | None = None  # [chunk] --prefill-fair: the capped pass rotates to the prompt that waited longest
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
     spec_draft_n_ubatch: int | None = None
@@ -535,6 +536,8 @@ class ServerProcess:
             server_args.extend(["--decode-per-prefill", self.decode_per_prefill])
         if self.prefill_chunk is not None:
             server_args.extend(["--prefill-chunk", self.prefill_chunk])
+        if self.prefill_fair is not None:
+            server_args.append("--prefill-fair" if self.prefill_fair else "--no-prefill-fair")
         if self.api_key:
             server_args.extend(["--api-key", self.api_key])
         if self.spec_draft_n_max:
