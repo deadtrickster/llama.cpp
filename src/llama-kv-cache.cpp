@@ -1275,6 +1275,23 @@ int64_t llama_kv_cache::n_cells_free() const {
     return res;
 }
 
+// [draft-price] what state_write() will name as this sequence's cell_count, counted the same way it counts them:
+// the cells that carry the id. The maximum over streams, because a non-unified layout gives an id one stream and
+// a unified one gives it stream 0, and the reader checks the count against the stream it is restoring into.
+// A masked-out row (an SWA window) is missing from the blob's count, never extra, so this is never too small.
+int64_t llama_kv_cache::seq_n_cells(llama_seq_id seq_id) const {
+    if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+        return -1;
+    }
+
+    int64_t res = -1;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const int64_t n = (int64_t) v_cells[s].seq_n_cells(seq_id);
+        res = res < 0 ? n : std::max(res, n);
+    }
+    return res;
+}
+
 // [seq-max] under a unified layout every id lives on stream 0 and seq_to_stream is sized LLAMA_MAX_SEQ,
 // so the ceiling is a number and nothing has to move. One stream per id would need every K/V tensor
 // reallocated, which this does not do.

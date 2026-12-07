@@ -2475,3 +2475,10 @@ uint32_t llama_kv_cache_dsv4_context::get_n_rs_seq() const {
 int64_t llama_kv_cache_dsv4::n_cells_free() const {
     return llama_memory_min_cells_free({(kv_raw ? kv_raw->n_cells_free() : -1), (kv_csa ? kv_csa->n_cells_free() : -1), (kv_hca ? kv_hca->n_cells_free() : -1), (kv_lid ? kv_lid->n_cells_free() : -1)});
 }
+
+int64_t llama_kv_cache_dsv4::seq_n_cells(llama_seq_id seq_id) const {
+    return llama_memory_max_cells_known({(kv_raw ? kv_raw->seq_n_cells(seq_id) : -1),
+                                         (kv_csa ? kv_csa->seq_n_cells(seq_id) : -1),
+                                         (kv_hca ? kv_hca->seq_n_cells(seq_id) : -1),
+                                         (kv_lid ? kv_lid->seq_n_cells(seq_id) : -1)});
+}

@@ -882,6 +882,11 @@ extern "C" {
     // -1 when the memory has no token cells (recurrent state)
     LLAMA_API int64_t llama_memory_n_cells_free(llama_memory_t mem);
 
+    // [draft-price] KV cells one sequence holds (max over its cell-backed parts): the count a state blob written
+    // for it names, so a caller can size a context before reading the blob instead of being refused after it.
+    // -1 when the memory cannot say (recurrent state) or the id is not one
+    LLAMA_API int64_t llama_memory_seq_n_cells(llama_memory_t mem, llama_seq_id seq_id);
+
     //
     // State / sessions
     //
