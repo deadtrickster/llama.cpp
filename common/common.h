@@ -791,6 +791,7 @@ struct common_params {
 
     // a suspended task waiting longer than this resumes even when new work is still queued
     int32_t slot_resume_after_ms = 30000;
+    bool    pool_resume_draft_drop = true; // [resume] a state whose draft half cannot be paid for comes back as the conversation without drafting; see --pool-resume-draft-drop
     bool    slot_deadline_preempt = false; // [deadline] past --slot-resume-after, take a seat/id/room from a running generation; see --slot-deadline-preempt
     int32_t decode_per_prefill    = 0;     // [ratio] decode-only batches between two prefill batches while both exist (0 = merge them, the old greedy loop); see --decode-per-prefill
     int32_t prefill_chunk         = 0;     // [chunk] tokens of one prompt this server evaluates in one batch while another slot is generating (0 = the whole n_batch); see --prefill-chunk

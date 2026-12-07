@@ -238,6 +238,7 @@ class ServerProcess:
     slot_quantum: int | None = None
     slot_resume_after: int | None = None
     slot_deadline_preempt: bool = False
+    pool_resume_draft_drop: bool | None = None  # [resume] --pool-resume-draft-drop: price both state halves, come back without the draft past the bound
     slot_defer_aging: int | None = None
     decode_per_prefill: int | None = None
     prefill_chunk: int | None = None
@@ -520,6 +521,8 @@ class ServerProcess:
             server_args.extend(["--slot-quantum", self.slot_quantum])
         if self.slot_resume_after is not None:
             server_args.extend(["--slot-resume-after", self.slot_resume_after])
+        if self.pool_resume_draft_drop is not None:
+            server_args.append("--pool-resume-draft-drop" if self.pool_resume_draft_drop else "--no-pool-resume-draft-drop")
         if self.slot_deadline_preempt:
             server_args.append("--slot-deadline-preempt")
         if self.slot_defer_aging is not None:
