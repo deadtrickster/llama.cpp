@@ -1034,7 +1034,14 @@ int llama_server(int argc, char ** argv) {
     // [near-superseded] the dry run: what the startup scan would reap from the directories given, read-only, before
     // a model is loaded and before anything of the tier is opened. No unlink, no rename, no pack store
     if (params.cache_near_superseded_report) {
-        const auto report = l2_report_near_superseded(params.cache_dirs, params.cache_near_superseded_pct,
+        // the directories a replica indexes: its own pool, or the one --slot-save-path names
+        std::vector<std::string> dirs = params.cache_dirs;
+
+        if (dirs.empty() && !params.slot_save_path.empty()) {
+            dirs.push_back(params.slot_save_path);
+        }
+
+        const auto report = l2_report_near_superseded(dirs, params.cache_near_superseded_pct,
                 params.cache_near_superseded_min_tokens);
 
         size_t files = 0, bytes = 0, reap_files = 0, reap_bytes = 0, media = 0;
