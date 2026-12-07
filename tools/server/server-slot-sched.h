@@ -244,6 +244,12 @@ size_t server_prompt_cache_wt_permit_default();
 // Where neither exists the trimmed names are compared, which is all that can be said
 bool l2_same_directory(const std::string & a, const std::string & b);
 
+// whether an entry is a candidate for a request that shares `lcp` tokens with it: the keep floor (an entry that
+// holds less than a quarter of itself back is not a match) with the recurrent exception a launch makes - a model
+// that resumes at a state, not at a prefix, takes a long entry carrying a usable one near its head. One
+// predicate because the loader and POST /v1/cache/probe must not disagree about the same entry
+bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_recurrent);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0) {
         // --cache-ram 0 with a disk directory is the disk tier on its own, where no entry may hold RAM: 0 and -1
