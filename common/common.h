@@ -685,6 +685,20 @@ struct common_params {
     int32_t checkpoint_grid     = 8192;  // take a context checkpoint at every multiple of N tokens, so a request that diverges from a restored conversation re-prefills at most N (0 = relative placement only)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    // [shm-tier] one RAM budget for every process that names the same file, so state one replica parks (a cache
+    // entry, a checkpoint, a freed slab) is restorable by any of them straight from RAM with disk staying the
+    // tier below. Empty = off, and each process keeps its private pool. A bare name is /dev/shm/llama-<name>
+    std::string cache_ram_shared;
+    // the budget when the file is created. An existing file's own size is the budget and a request that differs
+    // from it is logged, not argued with: two replicas that disagree about the size are a misconfiguration
+    int32_t cache_ram_shared_mib = 0;
+    // [host budget] the region's size bounds the region; these bound the machine. The budget is one number for
+    // every process sharing the file, covering the region's runs plus each process's private state buffers and
+    // sequence copies (0 = the region's size alone). The floor is the MemAvailable level the tier sheds to before
+    // the machine runs out (-1 = the region decides, which is 25 GiB or a quarter of the host, whichever is
+    // smaller; 0 = never shed on pressure). Measured reason: MemAvailable hit 11 GiB with 97 GiB mlocked
+    int32_t cache_ram_host_mib       = 0;
+    int32_t cache_ram_host_floor_mib = -1;
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited
     // [cache-pool] the directories this replica writes its disk cache into, one per device; repeatable. The
     // budget (--cache-disk) is one figure across all of them. Empty = --slot-save-path alone
