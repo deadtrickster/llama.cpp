@@ -577,7 +577,10 @@ def test_a_resize_copies_a_layer_in_one_batch_not_a_row_at_a_time():
     """A cache without flash attention keeps V transposed, so a resize moves one slice per embedding row per
     layer. Each of those used to be its own synchronize (ggml_backend_cuda_buffer_cpy_tensor syncs the stream
     after every copy): 28,700 copies of 37 KiB, 226 ms for 1 GiB on card 2, and 2.85 s for the 10 GiB grow on
-    darwin@1. The copies of a layer go to the backend in one batch now, which it synchronizes once."""
+    darwin@1. The copies of a layer go to the backend in one batch now, which it synchronizes once.
+
+    At the server's DEFAULT verbosity, and read off the server's own [pool] line: libllama logs at INFO, which
+    common/log.cpp drops below --verbose, and the resize on darwin@1 that needed this was logged without it."""
     log = server_log_path()
     sp = _mk(log, n_slots=1)
     sp.n_ctx = 2048
@@ -585,7 +588,6 @@ def test_a_resize_copies_a_layer_in_one_batch_not_a_row_at_a_time():
     sp.fa = "off"              # no flash attention: a transposed V, one copy per embedding row
     sp.n_threads = 1
     sp.n_gpu_layer = 0
-    sp.debug = True            # --verbose: libllama's own INFO lines reach the log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     sp.start(timeout_seconds=120)
     try:
@@ -595,11 +597,23 @@ def test_a_resize_copies_a_layer_in_one_batch_not_a_row_at_a_time():
     finally:
         sp.stop()
 
-    phases = re.findall(r"([\d.]+) MiB moved in (\d+) copy\(ies\) as (\d+) batch\(es\), (\d+) of them a transposed V row", text)
-    assert phases, f"the resize never said where its time went: {[l for l in text.splitlines() if 'phases' in l][-2:]}"
-    mib, copies, batches, vrows = float(phases[-1][0]), int(phases[-1][1]), int(phases[-1][2]), int(phases[-1][3])
-    assert mib > 0 and copies > 0, phases[-1]
-    assert vrows > 0, f"this fixture did not produce a transposed V move: {phases[-1]}"
+    # every phase line in the log must be the server's own: if libllama's INFO were reaching the log (it is
+    # dropped below --verbose) the test would be proving the library's verbosity, not the server's report
+    reported = [l for l in text.splitlines() if "packed=" in l]
+    assert reported, f"nothing reported the resize phases: {[l for l in text.splitlines() if '[pool]' in l][-4:]}"
+    assert all("[pool]" in l for l in reported), f"a phase line came from libllama's INFO, not the server: {reported[:2]}"
+
+    line = [l for l in reported if re.search(r"\[pool\] \d+ -> \d+ cells .* resize \d+->\d+ ", l)]
+    assert line, f"the server's [pool] line carried no resize phases: {reported[:2]}"
+
+    phases = dict(re.findall(r"(\w+)=(-?[\d.]+)(?:ms|MiB)?", line[-1].split(" resize ", 1)[1]))
+    for key in ("wall", "sync", "sched", "total", "plan", "probe", "ctx", "alloc", "clear",
+                "move", "fence", "stage", "unstage", "drop", "install", "free", "other"):
+        assert key in phases, f"phases are missing {key}=: {line[-1]}"
+
+    copies, batches, vrows = int(phases["copies"]), int(phases["batches"]), int(phases["vrows"])
+    assert float(phases["moved"]) > 0 and copies > 0, phases
+    assert vrows > 0, f"this fixture did not produce a transposed V move: {phases}"
     assert 0 < batches < copies // 2, (
         f"{copies} copies went to the backend in {batches} batch(es): a batch is one synchronize, so this is a "
         "synchronize per copy again - at 28,700 rows that is seconds per resize")

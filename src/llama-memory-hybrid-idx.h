@@ -76,6 +76,19 @@ public:
     bool seq_max_resize(uint32_t n_seq_max) override;
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] the hybrid's parts (attn, and its own indexer when it has one) plus this k-pool indexer cache,
+    // which resizes in lockstep with the attention cache and pays for it separately. The parts are the base's
+    // snapshot and this class's own, both taken as they ran; the outcome marker goes last.
+    std::string n_ctx_resize_report() const override {
+        std::string res = resize_report_parts;
+        if (!resize_report_kidx.empty()) {
+            res = res.empty() ? std::string("kidx[") + resize_report_kidx + ']' : res + " kidx[" + resize_report_kidx + ']';
+        }
+        if (resize_refused) {
+            res = res.empty() ? "refused=1" : res + " refused=1";
+        }
+        return res;
+    }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     // [draft-price] the indexer cache is this class's own member, so the base's answer would miss its rows
@@ -140,6 +153,9 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    // [pool] this k-pool's line of the last resize, taken as it ran (see n_ctx_resize in the .cpp)
+    std::string resize_report_kidx;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;

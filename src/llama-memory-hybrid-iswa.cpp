@@ -163,11 +163,21 @@ bool llama_memory_hybrid_iswa::seq_max_resize(uint32_t n_seq_max) {
 bool llama_memory_hybrid_iswa::n_ctx_resize(uint32_t n_ctx) {
     const uint32_t n_ctx_old = mem_attn->get_base()->get_size();
 
-    if (!mem_attn->n_ctx_resize(n_ctx)) {
-        return false;
+    // [pool] the half's line is taken as it runs, and the outcome is marked here: see
+    // llama_kv_cache_iswa::n_ctx_resize for why reading a part back after the fact is the wrong question
+    resize_report.clear();
+
+    bool ok = mem_attn->n_ctx_resize(n_ctx);
+
+    const std::string rep_attn = mem_attn->n_ctx_resize_report();
+
+    if (ok) {
+        ok = mem_recr->n_ctx_resize(n_ctx);
     }
 
-    return mem_recr->n_ctx_resize(n_ctx);
+    resize_report = llama_memory_resize_report_join({ { "attn", rep_attn } }, !ok);
+
+    return ok;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::n_ctx_cost(uint32_t n_ctx) const {

@@ -1441,9 +1441,33 @@ bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
 
     n_ctx_new = GGML_PAD(n_ctx_new, 256);
 
+    // a report describes the resize that ran, never the one before it
+    resize_report_str.clear();
+
     if (n_ctx_new == n_ctx_cur) {
         return true;
     }
+
+    // [pool] the two costs that are this context's own rather than the memory's: draining the device before
+    // any tensor moves, and re-reserving the worst-case graph for the new n_kv. Published with the memory's
+    // phases so a slow resize names the phase, not just the total.
+    const int64_t t_all = ggml_time_us();
+    int64_t us_sync = 0;
+    int64_t us_sched = 0;
+    auto publish = [&](uint32_t n_to) {
+        char buf[256];
+        const int n = snprintf(buf, sizeof(buf), "resize %u->%u wall=%.1fms sync=%.1fms sched=%.1fms",
+                n_ctx_cur, n_to, (ggml_time_us() - t_all) / 1000.0, us_sync / 1000.0, us_sched / 1000.0);
+        GGML_ASSERT(n > 0 && (size_t) n < sizeof(buf));
+
+        resize_report_str = buf;
+
+        const std::string mem = memory ? memory->n_ctx_resize_report() : std::string();
+        if (!mem.empty()) {
+            resize_report_str += ' ';
+            resize_report_str += mem;
+        }
+    };
 
     if (n_ctx_new < cparams.n_batch) {
         LLAMA_LOG_ERROR("%s: n_ctx = %u is below n_batch = %u\n", __func__, n_ctx_new, cparams.n_batch);
@@ -1460,7 +1484,9 @@ bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
         return false;
     }
 
+    const int64_t t_sync = ggml_time_us();
     synchronize();
+    us_sync = ggml_time_us() - t_sync;
 
     if (!memory->n_ctx_resize(n_ctx_new)) {
         LLAMA_LOG_ERROR("%s: the memory module refused n_ctx = %u\n", __func__, n_ctx_new);
@@ -1468,12 +1494,16 @@ bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
         // as in set_n_seq_max: a refusal can have MOVED the tensors (rebuilt in place, or in host memory),
         // and the graph kept for reuse holds the old pointers
         sched_need_reserve = true;
+        const int64_t t_sched = ggml_time_us();
         try {
             sched_reserve();
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: re-reserving compute buffers after the refusal failed (%s); left for the next decode\n", __func__, e.what());
             sched_need_reserve = true;
         }
+        us_sched = ggml_time_us() - t_sched;
+
+        publish(n_ctx_cur);
 
         return false;
     }
@@ -1482,9 +1512,11 @@ bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
     cparams.n_ctx_seq = n_ctx_new; // unified: every sequence may use the whole pool
 
     sched_need_reserve = true;
+    const int64_t t_sched = ggml_time_us();
     try {
         sched_reserve();
     } catch (const std::exception & e) {
+        us_sched = ggml_time_us() - t_sched; // the reserve that failed also cost its time
         LLAMA_LOG_ERROR("%s: reserving compute buffers for n_ctx = %u failed (%s), rolling back to %u\n",
                 __func__, n_ctx_new, e.what(), n_ctx_cur);
 
@@ -1504,6 +1536,7 @@ bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
         }
 
         sched_need_reserve = true;
+        const int64_t t_sched2 = ggml_time_us();
         try {
             sched_reserve();
         } catch (const std::exception & e2) {
@@ -1511,11 +1544,17 @@ bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
                     __func__, n_ctx_cur, e2.what());
             sched_need_reserve = true;
         }
+        us_sched += ggml_time_us() - t_sched2;
+
+        publish(n_ctx_cur);
 
         return false;
     }
+    us_sched = ggml_time_us() - t_sched;
 
     LLAMA_LOG_INFO("%s: n_ctx %u -> %u\n", __func__, n_ctx_cur, n_ctx_new);
+
+    publish(n_ctx_new);
 
     return true;
 }
@@ -5355,6 +5394,13 @@ bool llama_set_n_seq_max(llama_context * ctx, uint32_t n_seq_max) {
 
 bool llama_set_n_ctx(llama_context * ctx, uint32_t n_ctx) {
     return ctx->set_n_ctx(n_ctx);
+}
+
+// [pool] where the last llama_set_n_ctx() on this context went, as one key=value line (phases in ms). Valid
+// until the next resize on the same context; "" before the first one. The server prints it with its own
+// [pool] line, which is the only place a resize's cost is visible without --verbose.
+const char * llama_get_resize_report(const llama_context * ctx) {
+    return ctx->resize_report().c_str();
 }
 
 int32_t llama_n_ctx_cost(llama_context * ctx, uint32_t n_ctx, ggml_backend_buffer_type_t * bufts, size_t * sizes, int32_t n_max) {

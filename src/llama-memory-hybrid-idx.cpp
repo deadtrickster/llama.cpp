@@ -266,20 +266,39 @@ bool llama_memory_hybrid_idx::seq_max_resize(uint32_t n_seq_max) {
 bool llama_memory_hybrid_idx::n_ctx_resize(uint32_t n_ctx) {
     const uint32_t n_ctx_old = get_mem_attn()->get_size();
 
+    resize_report_kidx.clear();
+
     if (!llama_memory_hybrid::n_ctx_resize(n_ctx)) {
-        return false;
+        return false;   // the base's snapshot already holds its parts and its refusal
     }
 
-    if (mem_idx && !mem_idx->n_ctx_resize(n_ctx)) {
-        llama_memory_hybrid::n_ctx_resize(n_ctx_old);
-        // a refusal can have moved what it rebuilt, so the layout is regrouped on either way out
-        mem_idx_stale_set(-1, 0);
-        return false;
+    // the rollback below re-runs the base and rewrites its snapshot, so hold on to what this resize's parts
+    // said before it does (see llama_kv_cache_iswa::n_ctx_resize)
+    const std::string rep_hybrid = resize_report_parts;
+
+    if (mem_idx) {
+        const bool ok_idx = mem_idx->n_ctx_resize(n_ctx);
+
+        resize_report_kidx = mem_idx->n_ctx_resize_report();
+
+        if (!ok_idx) {
+            llama_memory_hybrid::n_ctx_resize(n_ctx_old);
+            // a refusal can have moved what it rebuilt, so the layout is regrouped on either way out
+            mem_idx_stale_set(-1, 0);
+
+            resize_report_parts = rep_hybrid;
+            resize_refused = true;
+
+            return false;
+        }
     }
 
     // a shrink packs the live cells toward the front, so every (position, cell) pair the k-pool layout holds
     // names a row that has moved: regroup from the cells as they are now, before the next decode reads them
     mem_idx_stale_set(-1, 0);
+
+    resize_report_parts = rep_hybrid;
+    resize_refused = false;
 
     return true;
 }

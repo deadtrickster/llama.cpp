@@ -1353,14 +1353,20 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     const uint32_t n_old = get_size();
 
     // [pool] where a resize's time goes. A resize moves every live cell, so this is the number that decides
-    // whether a grow is worth taking at all: one line per resize, at INFO, with the phases in it.
+    // whether a grow is worth taking at all: one key=value line per resize, published to the caller through
+    // n_ctx_resize_report() (libllama's INFO is dropped by a server running quieter than --verbose).
     struct resize_prof {
         int64_t plan = 0, probe = 0, ctx = 0, alloc = 0, clear = 0, move = 0, fence = 0, install = 0, free = 0;
+        int64_t stage = 0, unstage = 0, drop = 0;
         size_t  n_buf = 0, n_copy = 0, n_vrow = 0, n_batch = 0;
-        size_t  bytes = 0;
+        size_t  bytes = 0, staged = 0;
     } prof;
     const int64_t t_all  = ggml_time_us();
     int64_t       t_mark = t_all;
+
+    // a report describes the resize that just ran, never an earlier one
+    resize_report.clear();
+
     auto lap = [&t_mark]() {
         const int64_t now = ggml_time_us();
         const int64_t us  = now - t_mark;
@@ -1695,6 +1701,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     using staged_t = std::vector<std::vector<std::vector<uint8_t>>>;
 
     auto stage = [&](const std::vector<kv_layer> & src_l, uint32_t size_src, staged_t & st_k, staged_t & st_v) -> size_t {
+        const int64_t t_stage = ggml_time_us();
         size_t n_bytes = 0;
         st_k.assign(n_layer, {});
         st_v.assign(n_layer, {});
@@ -1727,11 +1734,13 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                 n_bytes += b.size();
             }
         }
+        prof.stage += ggml_time_us() - t_stage;
         return n_bytes;
     };
 
     // put staged rows into dst_l at `to` (the run's src for a rebuild of the old layout, its dst otherwise)
     auto unstage = [&](std::vector<kv_layer> & dst_l, uint32_t size_dst, const staged_t & st_k, const staged_t & st_v, bool to_dst) {
+        const int64_t t_unstage = ggml_time_us();
         for (size_t i = 0; i < n_layer; ++i) {
             for (size_t ir = 0; ir < plan.size(); ++ir) {
                 const run & r = plan[ir];
@@ -1755,6 +1764,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                 }
             }
         }
+        prof.unstage += ggml_time_us() - t_unstage;
     };
 
     ctxs_bufs_t new_ctxs_bufs;
@@ -1763,6 +1773,33 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     uint32_t n_install = n_new;
     bool     moved_on_device = false;
     size_t   n_staged = 0;
+
+    // the phases, as one key=value line: `total` is wall time, the rest are parts of it. `drop` is the old
+    // buffers being freed in the staging path, `free` the same in the device path, and `other` is what no
+    // phase claimed. A resize that was refused after it had already staged and freed still says what it spent
+    // - and says `packed=0`, because the layout it restored is the one it started from, not a packed one.
+    auto report = [&](bool refused) {
+        const int64_t t_total = ggml_time_us() - t_all;
+        const int64_t sum     = prof.plan + prof.probe + prof.ctx + prof.alloc + prof.clear + prof.move
+                              + prof.stage + prof.unstage + prof.drop + prof.install + prof.free;
+
+        char buf[1024];
+        const int n = snprintf(buf, sizeof(buf),
+                "path=%s total=%.1fms moved=%.3fMiB copies=%zu batches=%zu vrows=%zu bufs=%zu "
+                "plan=%.1fms probe=%.1fms ctx=%.1fms alloc=%.1fms clear=%.1fms "
+                "move=%.1fms fence=%.1fms stage=%.1fms unstage=%.1fms staged=%.3fMiB drop=%.1fms "
+                "install=%.1fms free=%.1fms other=%.1fms packed=%d refused=%d",
+                moved_on_device ? "device" : "host",
+                t_total / 1000.0, prof.bytes / 1048576.0, prof.n_copy, prof.n_batch, prof.n_vrow, prof.n_buf,
+                prof.plan / 1000.0, prof.probe / 1000.0, prof.ctx / 1000.0, prof.alloc / 1000.0, prof.clear / 1000.0,
+                prof.move / 1000.0, prof.fence / 1000.0, prof.stage / 1000.0, prof.unstage / 1000.0,
+                prof.staged / 1048576.0, prof.drop / 1000.0,
+                prof.install / 1000.0, prof.free / 1000.0, (t_total - sum) / 1000.0,
+                (!refused && compact) ? 1 : 0, refused ? 1 : 0);
+        GGML_ASSERT(n > 0 && (size_t) n < sizeof(buf));
+
+        resize_report = buf;
+    };
 
     if (room_for_both) {
         // a probe: the device said yes, but its accounting is not the allocator's, so a failure here is
@@ -1783,7 +1820,11 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         staged_t st_k, st_v;
         n_staged = stage(layers, n_old, st_k, st_v);
 
+        // the old buffers go here: on a device that is a free of every KV tensor, which is not free
+        const int64_t t_drop = ggml_time_us();
         ctxs_bufs.bufs.clear();
+        prof.drop = ggml_time_us() - t_drop;
+        prof.staged = n_staged;
         // the contexts go with the buffers: the old tensors are gone after this point
         for (auto & layer : layers) {
             layer.k = nullptr;
@@ -1817,7 +1858,8 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
     layers         = std::move(new_layers);
 
     if (n_install != n_new) {
-        return false; // restored the old layout after a refused allocation
+        report(true); // restored the old layout after a refused allocation
+        return false;
     }
 
     {
@@ -1844,15 +1886,11 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
             compact ? ", packed" : "",
             (size_k_bytes() + size_v_bytes()) / (1024.0 * 1024.0));
 
-    // the phases, in the same breath as the resize: `total` is wall time, the rest are parts of it
-    LLAMA_LOG_INFO("%s: phases %.1f ms total (%.1f MiB moved in %zu copy(ies) as %zu batch(es), %zu of them a transposed V row): "
-            "plan %.1f, probe %.1f, build %.1f (context %.1f, alloc %.1f, clear %.1f, %zu buffer(s)), "
-            "move %.1f (fence %.1f), install %.1f, free %.1f, other %.1f\n",
-            __func__, (ggml_time_us() - t_all) / 1000.0, prof.bytes / 1048576.0, prof.n_copy, prof.n_batch, prof.n_vrow,
-            prof.plan / 1000.0, prof.probe / 1000.0,
-            (prof.ctx + prof.alloc + prof.clear) / 1000.0, prof.ctx / 1000.0, prof.alloc / 1000.0, prof.clear / 1000.0, prof.n_buf,
-            prof.move / 1000.0, prof.fence / 1000.0, prof.install / 1000.0, prof.free / 1000.0,
-            ((ggml_time_us() - t_all) - (prof.plan + prof.probe + prof.ctx + prof.alloc + prof.clear + prof.move + prof.install + prof.free)) / 1000.0);
+    // the phases go out with the resize: kept as the report (n_ctx_resize_report) so the caller - llama_context,
+    // and through it the server's [pool] line - can put them in a log the library's verbosity does not govern
+    report(false);
+
+    LLAMA_LOG_INFO("%s: %s\n", __func__, resize_report.c_str());
 
     return true;
 }

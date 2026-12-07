@@ -81,6 +81,10 @@ struct llama_context {
     // [pool] change the KV cell count of this live context; false = refused, nothing changed
     bool set_n_ctx(uint32_t n_ctx);
 
+    // [pool] where the last set_n_ctx() went: the memory's phase report plus this context's own sync and
+    // graph-reserve terms, as one key=value line. Empty before the first resize. see llama_get_resize_report()
+    const std::string & resize_report() const { return resize_report_str; }
+
     // [pool] extra bytes per buffer type that growing to n_ctx cells would need.
     // ok = false when the cell count cannot change at all (non-unified cache, no memory, out of range)
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx, bool & ok);
@@ -458,6 +462,9 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // [pool] the phases of the last set_n_ctx(); see resize_report()
+    std::string resize_report_str;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

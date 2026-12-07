@@ -273,14 +273,29 @@ bool llama_kv_cache_iswa::n_ctx_resize(uint32_t n_ctx) {
     const uint32_t size_swa_old  = kv_swa->get_size();
     const uint32_t size_swa_new  = swa_size_for(n_ctx, swa_full, unified, n_swa, kv_base->get_n_seq_max(), n_ubatch);
 
-    if (!kv_base->n_ctx_resize(n_ctx)) {
-        return false;
+    // [pool] take each half's line as it runs. The SWA size is derived from the base, so once it reaches its
+    // cap it stops changing and kv_swa->n_ctx_resize is never called again: reading the halves back after the
+    // fact would report the one old resize that crossed the cap on every grow after it. The rollback below is
+    // the same trap in the other direction - it re-runs a half, and what that says is about the rollback.
+    resize_report.clear();
+
+    bool ok = kv_base->n_ctx_resize(n_ctx);
+
+    std::string rep_base = kv_base->n_ctx_resize_report();
+    std::string rep_swa;
+
+    if (ok && size_swa_new != size_swa_old) {
+        ok = kv_swa->n_ctx_resize(size_swa_new);
+        rep_swa = kv_swa->n_ctx_resize_report();
+
+        if (!ok) {
+            kv_base->n_ctx_resize(size_base_old);
+        }
     }
-    if (size_swa_new != size_swa_old && !kv_swa->n_ctx_resize(size_swa_new)) {
-        kv_base->n_ctx_resize(size_base_old);
-        return false;
-    }
-    return true;
+
+    resize_report = llama_memory_resize_report_join({ { "base", rep_base }, { "swa", rep_swa } }, !ok);
+
+    return ok;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::n_ctx_cost(uint32_t n_ctx) const {

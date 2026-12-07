@@ -3974,8 +3974,18 @@ private:
             return false;
         }
 
-        SRV_INF("[pool] %u -> %u cells (%zu held, %zu ids of %u, %.1f ms): %s\n", n_cur, n_new, pool_cells_held(),
-                seq_ceiling() - seq_ids_free(), seq_ceiling(), (ggml_time_us() - t_start) / 1000.0, why);
+        // [pool] where the milliseconds went, in the contexts' own words. libllama logs its phases at INFO, which
+        // the server's verbosity drops (common/log.cpp), so without this a slow resize is one number with no parts.
+        std::string phases  = llama_get_resize_report(ctx_tgt);
+        if (dft_too) {
+            const std::string phases_dft = llama_get_resize_report(ctx_dft);
+            if (!phases_dft.empty()) {   // an empty one contributes nothing, as it does inside the library
+                phases += phases.empty() ? "dft[" + phases_dft + ']' : " dft[" + phases_dft + ']';
+            }
+        }
+
+        SRV_INF("[pool] %u -> %u cells (%zu held, %zu ids of %u, %.1f ms): %s | %s\n", n_cur, n_new, pool_cells_held(),
+                seq_ceiling() - seq_ids_free(), seq_ceiling(), (ggml_time_us() - t_start) / 1000.0, why, phases.c_str());
         SRV_DBG("%s", n_new > n_cur ? "__TEST_TAG_POOL_GROW__\n" : "__TEST_TAG_POOL_SHRINK__\n");
 
         return true;

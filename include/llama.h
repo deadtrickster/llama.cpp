@@ -611,6 +611,14 @@ extern "C" {
     // when the live cells would not fit; n_ctx below n_batch is refused.
     LLAMA_API bool llama_set_n_ctx(struct llama_context * ctx, uint32_t n_ctx);
 
+    // [pool] Where the last llama_set_n_ctx() on this context went, as one key=value line of phase timings
+    // in ms: this context's own sync and graph-reserve terms, then each attention cache's alloc, copy,
+    // host-staging and buffer-free phases. The library's INFO is dropped by a server at default verbosity,
+    // so this is how a resize's cost reaches a log. Cleared at the start of every llama_set_n_ctx(), so it
+    // is "" when no resize has run yet, or when the last request was refused before anything moved. The
+    // returned pointer is valid until the next llama_set_n_ctx() on the same context.
+    LLAMA_API const char * llama_get_resize_report(const struct llama_context * ctx);
+
     // [pool] Estimated extra memory that growing to n_ctx cells would need, per buffer type, asked of
     // the loaded model: the KV rows exactly, plus the marginal compute-buffer cost measured on this
     // context's worst-case graphs. Writes up to n_max entries and returns the number of entries there
