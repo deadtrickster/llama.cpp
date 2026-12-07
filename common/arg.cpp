@@ -5030,6 +5030,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
     add_opt(common_arg(
+        {"--spec-adaptive-n-max"},
+        {"--no-spec-adaptive-n-max"},
+        string_format("[spec] shorten a sequence's draft length from its own recent acceptance (default: %s). "
+            "A window of 64 drafted tokens under 0.25 accepted drafts half the length, then to 1; a window at or "
+            "above 0.50 restores it. A sequence whose draft stopped tracking the target then costs one small draft "
+            "per token instead of the full block, until its acceptance recovers (the MTP and draft-simple drafts "
+            "honor the cap)",
+            params.speculative.draft.adaptive_n_max ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.adaptive_n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_ADAPTIVE_N_MAX"));
+    add_opt(common_arg(
         {"--spec-draft-n-ubatch"}, "N",
         string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
