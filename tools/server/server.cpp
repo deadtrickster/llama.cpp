@@ -1,6 +1,7 @@
 #include "server-connect.h"
 #include "server-context.h"
 #include "server-http.h"
+#include "server-slot-sched.h"
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
@@ -1028,6 +1029,38 @@ int llama_server(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    // [near-superseded] the dry run: what the startup scan would reap from the directories given, read-only, before
+    // a model is loaded and before anything of the tier is opened. No unlink, no rename, no pack store
+    if (params.cache_near_superseded_report) {
+        const auto report = l2_report_near_superseded(params.cache_dirs, params.cache_near_superseded_pct,
+                params.cache_near_superseded_min_tokens);
+
+        size_t files = 0, bytes = 0, reap_files = 0, reap_bytes = 0, media = 0;
+
+        for (const auto & d : report) {
+            SRV_INF(" - L2: %s: %zu record(s), %.3f GiB | superseded: %zu exact (%.3f GiB), %zu near (%.3f GiB) "
+                    "| reaped: %zu (%.3f GiB) | kept for their images: %zu | unreadable: %zu\n",
+                    d.dir.c_str(), d.files, d.bytes / (1024.0 * 1024.0 * 1024.0),
+                    d.exact_files, d.exact_bytes / (1024.0 * 1024.0 * 1024.0),
+                    d.near_files, d.near_bytes / (1024.0 * 1024.0 * 1024.0),
+                    d.reap_files, d.reap_bytes / (1024.0 * 1024.0 * 1024.0), d.media_files, d.unreadable);
+
+            files      += d.files;
+            bytes      += d.bytes;
+            reap_files += d.reap_files;
+            reap_bytes += d.reap_bytes;
+            media      += d.media_files;
+        }
+
+        SRV_INF(" - L2: %zu record(s), %.3f GiB: a reap at --cache-near-superseded %d (floor %d tokens) would take "
+                "%zu file(s), %.3f GiB; %zu kept because an image inside the shared span differs\n",
+                files, bytes / (1024.0 * 1024.0 * 1024.0), params.cache_near_superseded_pct,
+                params.cache_near_superseded_min_tokens, reap_files, reap_bytes / (1024.0 * 1024.0 * 1024.0), media);
+
+        common_log_flush(common_log_main());
+        return 0;
     }
 
     SRV_INF("%s", "initializing ...\n");

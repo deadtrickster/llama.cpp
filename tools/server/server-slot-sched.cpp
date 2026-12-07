@@ -4291,6 +4291,41 @@ size_t server_prompt_cache::pending_release_tokens() const {
     return res;
 }
 
+// [near-superseded] a longer record that covers at least `pct` per cent of an older one's own tokens makes the older
+// one a stale depth: a restore of its prompt resumes from the shared prefix and prefills only its tail, which is the
+// trade --cache-near-superseded makes. Integer arithmetic on purpose - a float comparison at the boundary of 95% of
+// 260,000 tokens decides a file's fate
+static bool l2_near_superseded(size_t lcp, size_t n_older, int pct, int min_tokens) {
+    if (pct <= 0 || n_older == 0 || lcp >= n_older) {
+        return false; // off, or the whole record is covered and that is the exact-prefix rule's business
+    }
+
+    if ((int64_t) lcp < (int64_t) min_tokens) {
+        return false;
+    }
+
+    return (int64_t) lcp * 100 >= (int64_t) pct * (int64_t) n_older;
+}
+
+bool server_prompt_cache::near_superseded(size_t lcp, size_t n_older) const {
+    return l2_near_superseded(lcp, n_older, near_superseded_pct, near_superseded_min_tokens);
+}
+
+// [near-superseded] the tokens of a trail that a shared prefix of `n` tokens covers. A state or a window that starts
+// at or past the divergence is the dead record's own continuation, and holding it for the successor keeps bytes
+// nothing will read
+static std::vector<cache_group_id> l2_trail_within(const std::vector<cache_group_id> & ids, size_t n) {
+    std::vector<cache_group_id> out;
+
+    for (const auto & g : ids) {
+        if (g.key.pos_lo >= 0 && (size_t) (g.key.pos_lo + g.key.n_window) <= n) {
+            out.push_back(g);
+        }
+    }
+
+    return out;
+}
+
 void server_prompt_cache::release_superseded(server_prompt_cache_state & state) {
     // strictly shorter, never the same length: an entry with the same tokens names the same file, so releasing it
     // here would unlink the file the entry that just landed points at - the write-through entry of a conversation
@@ -4301,23 +4336,39 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
             ++it;
             continue;
         }
-        const int len = it->prompt.tokens.size() == 0 ? 0 :
-            it->prompt.tokens.get_common_prefix(state.prompt.tokens);
-        if (len != (int) it->prompt.tokens.size()) {
+        const size_t n_old = it->prompt.tokens.size();
+        const int len = n_old == 0 ? 0 : it->prompt.tokens.get_common_prefix(state.prompt.tokens);
+        const bool exact = (size_t) len == n_old;
+        // [near-superseded] and the shape a client that re-tokenizes its own reply leaves behind: shared all the way
+        // to within a few tokens of the older record's tip. The whole prompt is compared, images included
+        const bool near = !exact && near_superseded((size_t) len, n_old);
+
+        if (!exact && !near) {
             ++it;
             continue;
         }
-        SRV_INF(" - L2: releasing a superseded snapshot of %d tokens (%.3f MiB) under the new %d-token one\n",
-                (int) it->prompt.tokens.size(), it->spill_bytes / (1024.0 * 1024.0), (int) state.prompt.tokens.size());
+
+        SRV_INF(" - L2: releasing a %ssuperseded snapshot of %d tokens (%.3f MiB) under the new %d-token one%s\n",
+                near ? "near-" : "", (int) n_old, it->spill_bytes / (1024.0 * 1024.0),
+                (int) state.prompt.tokens.size(), near ? " - its tail past the shared prefix is all it held" : "");
 
         // the states it named are this conversation's, not the dead file's: hold them for the successor before the
-        // erase gives the references back, so the next record names those depths instead of writing them again
-        hold_ckpt_trail(state, it->ckpt_groups);
-        hold_ckpt_trail(state, it->ckpt_trail);
-        // and its row groups, for the same reason: a successor that names no window list (a whole-state snapshot)
-        // would otherwise leave them at zero references, and the seat's cursor would re-extract every one of them
-        hold_row_trail(state, it->groups);
-        hold_row_trail(state, it->draft_groups);
+        // erase gives the references back, so the next record names those depths instead of writing them again. A
+        // near prefix covers only what it reaches: past the divergence the trail is the dead record's own tail, and
+        // a hold there keeps bytes nothing will read
+        const size_t cover = (size_t) len;
+
+        if (exact) {
+            hold_ckpt_trail(state, it->ckpt_groups);
+            hold_ckpt_trail(state, it->ckpt_trail);
+            hold_row_trail(state, it->groups);
+            hold_row_trail(state, it->draft_groups);
+        } else {
+            hold_ckpt_trail(state, l2_trail_within(it->ckpt_groups, cover));
+            hold_ckpt_trail(state, l2_trail_within(it->ckpt_trail, cover));
+            hold_row_trail(state, l2_trail_within(it->groups, cover));
+            hold_row_trail(state, l2_trail_within(it->draft_groups, cover));
+        }
 
         it = erase(it);
     }
@@ -5505,6 +5556,200 @@ void server_prompt_cache::mirror_resident() {
     }
 }
 
+// [near-superseded] one record the scan keeps as a candidate superseder: the tokens it names, with their images,
+// whether it came from a peer's directory (never ours to remove, and not a copy to lean on) and the file it is in
+struct l2_prefix_root {
+    std::shared_ptr<l2_spill_index_entry> idx;
+    bool                                  from_peer = false;
+    std::string                           path;
+};
+
+// [near-superseded] how a record stands against the longer ones a scan has already accepted
+struct l2_prefix_scan {
+    int    kind  = 0;     // 0 no longer record covers it, 1 its tokens are a prefix of one, 2 near-prefixed enough
+    size_t lcp   = 0;     // what the record it loses to covers of it
+    size_t by    = 0;     // that record's index in the scan's list
+    bool   media = false; // the text alone agreed with a longer record and an image inside the span did not
+};
+
+// [near-superseded] what the test asked before this: the text tokens, images stripped. It is kept for one purpose -
+// saying how often the whole prompt disagrees with it, which is the count a dry run reports and the reason the
+// comparison is not on text tokens
+static bool l2_text_prefix_agrees(const server_tokens & a, const server_tokens & b, int pct, int min_tokens) {
+    const auto ta = a.get_text_tokens();
+    const auto tb = b.get_text_tokens();
+
+    if (tb.size() <= ta.size()) {
+        return false;
+    }
+
+    size_t n = 0;
+    while (n < ta.size() && ta[n] == tb[n]) {
+        n++;
+    }
+
+    return n == ta.size() || l2_near_superseded(n, ta.size(), pct, min_tokens);
+}
+
+static l2_prefix_scan l2_scan_prefix(const server_tokens & toks, const std::vector<l2_prefix_root> & roots,
+        int pct, int min_tokens) {
+    l2_prefix_scan res;
+
+    for (size_t i = 0; i < roots.size(); i++) {
+        const auto & rt = roots[i].idx->tokens;
+
+        if (rt.size() <= toks.size()) {
+            continue; // only a longer record leaves an older one with nothing but its tail to prefill
+        }
+
+        // the whole prompt, images included: get_common_prefix compares a media chunk by its id, so two records
+        // whose screenshots differ stop at the image rather than at whatever their text does
+        const size_t lcp = toks.get_common_prefix(rt);
+
+        if (lcp == toks.size()) {
+            res.kind = 1;
+            res.lcp  = lcp;
+            res.by   = i;
+            return res;
+        }
+
+        if (l2_near_superseded(lcp, toks.size(), pct, min_tokens)) {
+            res.kind = 2;
+            res.lcp  = lcp;
+            res.by   = i;
+            return res;
+        }
+
+        // the divergence is an image: the text alone would have called this a superseded depth of that record, and
+        // the whole prompt does not. Counted, because it is the count a dry run reports and the reason the scan is
+        // not on text tokens
+        if (!res.media && (toks.has_media() || rt.has_media()) && l2_text_prefix_agrees(toks, rt, pct, min_tokens)) {
+            res.media = true;
+        }
+    }
+
+    return res;
+}
+
+// [near-superseded] the token count a record's name carries: l2p-<model key>-<n_tokens>-<hash>.spill, and the key
+// itself holds a dash, so the count is the field between the last two separators
+static int l2_tokens_from_name(const std::string & name) {
+    std::string stem = name;
+    const std::string ext = ".spill";
+
+    if (stem.size() > ext.size() && stem.compare(stem.size() - ext.size(), ext.size(), ext) == 0) {
+        stem.resize(stem.size() - ext.size());
+    }
+
+    const size_t last = stem.rfind('-');
+    const size_t prev = last == std::string::npos || last == 0 ? std::string::npos : stem.rfind('-', last - 1);
+
+    if (prev == std::string::npos) {
+        return -1;
+    }
+
+    return std::atoi(stem.substr(prev + 1, last - prev - 1).c_str());
+}
+
+std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<std::string> & dirs, int pct, int min_tokens) {
+    std::vector<l2_near_superseded_dir> out(dirs.size());
+
+    for (size_t i = 0; i < dirs.size(); i++) {
+        out[i].dir = dirs[i];
+    }
+
+    struct candidate {
+        size_t   dir      = 0;
+        std::string path;
+        size_t   bytes    = 0;
+        int      n_tokens = 0;
+        std::shared_ptr<l2_spill_index_entry> idx = std::make_shared<l2_spill_index_entry>();
+    };
+
+    std::vector<candidate> found;
+
+    for (size_t d = 0; d < dirs.size(); d++) {
+        std::error_code ec;
+
+        // read-only: a directory that is not there, or not readable, is a line and not a failure
+        if (!std::filesystem::is_directory(dirs[d], ec)) {
+            continue;
+        }
+
+        for (const auto & entry : std::filesystem::directory_iterator(dirs[d], ec)) {
+            if (ec) {
+                break;
+            }
+
+            const std::string name = entry.path().filename().string();
+
+            // every record in the directory, whatever its key: the point is to measure a box whose model this is
+            // not, and a header alone says what the record holds
+            if (name.rfind(L2_SPILL_PREFIX, 0) != 0 || entry.path().extension() != ".spill") {
+                continue;
+            }
+
+            std::error_code es;
+            const auto bytes = std::filesystem::file_size(entry.path(), es);
+            if (es) {
+                continue;
+            }
+
+            candidate c;
+            c.dir      = d;
+            c.path     = entry.path().string();
+            c.bytes    = (size_t) bytes;
+            c.n_tokens = l2_tokens_from_name(name);
+
+            found.push_back(std::move(c));
+        }
+    }
+
+    // longest first, as the scan does: a longer record can only be covered by a record longer than it
+    std::sort(found.begin(), found.end(),
+              [](const candidate & a, const candidate & b) { return a.n_tokens > b.n_tokens; });
+
+    std::vector<l2_prefix_root> roots;
+
+    for (auto & c : found) {
+        auto & r = out[c.dir];
+
+        r.files++;
+        r.bytes += c.bytes;
+
+        // has_mtmd is true whatever this box runs: the record says whether it carries a chunk, and a reader that
+        // passed false would refuse the record rather than measure it
+        std::ifstream f(c.path, std::ios::binary);
+        uint32_t      version = 0;
+
+        if (!f || !l2_read_header(f, c.path, /*has_mtmd*/ true, c.idx.get(), &version, nullptr) || c.idx->tokens.size() == 0) {
+            r.unreadable++;
+            continue;
+        }
+
+        const auto scan = l2_scan_prefix(c.idx->tokens, roots, pct, min_tokens);
+
+        if (scan.kind == 1) {
+            r.exact_files++;
+            r.exact_bytes += c.bytes;
+        } else if (scan.kind == 2) {
+            r.near_files++;
+            r.near_bytes += c.bytes;
+            // every directory given is one of ours, so a near-superseded record here is what the reap would take
+            r.reap_files++;
+            r.reap_bytes += c.bytes;
+        } else {
+            roots.push_back(l2_prefix_root{ c.idx, false, c.path });
+        }
+
+        if (scan.media) {
+            r.media_files++;
+        }
+    }
+
+    return out;
+}
+
 void server_prompt_cache::index_disk() {
     if (disk_dir.empty()) {
         return;
@@ -5621,8 +5866,12 @@ void server_prompt_cache::index_disk() {
     std::sort(found.begin(), found.end(),
               [](const candidate & a, const candidate & b) { return a.n_tokens > b.n_tokens; });
 
-    std::vector<llama_tokens> roots;
+    std::vector<l2_prefix_root> roots;
     size_t n_superseded = 0;
+    size_t n_near       = 0;
+    size_t n_media_kept = 0;
+    size_t n_reaped     = 0;
+    size_t n_reaped_bytes = 0;
     size_t n_grouped    = 0;
     size_t n_torn       = 0;
 
@@ -5705,17 +5954,36 @@ void server_prompt_cache::index_disk() {
             continue;
         }
 
-        const auto toks = c.idx->tokens.get_text_tokens(); // not get_tokens(): that asserts !has_mtmd, and media placeholders are not what a prefix match is about
-        for (const auto & root : roots) {
-            if (root.size() > toks.size() && std::equal(toks.begin(), toks.end(), root.begin())) {
-                c.superseded = true;
-                break;
-            }
+        // [near-superseded] the whole prompt is compared, images included, and a longer record that covers almost
+        // all of this one makes it a stale depth of that record: its tail past the shared prefix is all a restore
+        // of its prompt has left to prefill. Text alone is not the test - two records whose screenshots differ are
+        // two conversations, and the scan says so rather than calling the older one a depth of the newer
+        const auto scan = l2_scan_prefix(c.idx->tokens, roots, near_superseded_pct, near_superseded_min_tokens);
+
+        c.superseded = scan.kind != 0;
+        if (scan.media) {
+            n_media_kept++;
         }
+
         if (c.superseded) {
             n_superseded++;
+
+            if (scan.kind == 2) {
+                n_near++;
+
+                // and the file goes now, not when the budget next runs out: the bytes it holds are another
+                // conversation's room. Only ours, and only when the record that outranks it is ours too - a peer's
+                // file is not ours to remove, and a record on another disk is not a copy to lean on
+                const bool ours = !c.from_peer && !roots[scan.by].from_peer;
+
+                if (ours && unlink_own(c.path, "near-superseded at startup")) {
+                    n_reaped++;
+                    n_reaped_bytes += c.bytes;
+                    c.n_tokens = -1; // the file is gone: nothing to index, and no budget to charge
+                }
+            }
         } else {
-            roots.push_back(toks);
+            roots.push_back(l2_prefix_root{ c.idx, c.from_peer, c.path });
         }
         } catch (const std::exception & err) {
             // every field the readers size a buffer from is bounded; this keeps a shape nobody thought of from
@@ -5740,8 +6008,23 @@ void server_prompt_cache::index_disk() {
     }
 
     if (n_superseded > 0) {
-        SRV_INF(" - L2: %zu superseded intermediate snapshot(s) found on disk; they are dropped first under the budget\n",
-                n_superseded);
+        SRV_INF(" - L2: %zu superseded intermediate snapshot(s) found on disk (%zu of them near-prefixed: a longer "
+                "record covers %d%% of their tokens); they are dropped first under the budget\n",
+                n_superseded, n_near, near_superseded_pct);
+    }
+
+    if (n_near > 0) {
+        // the bytes are worth nothing once a longer record serves the prefix: its own tail is all a restore of it
+        // would prefill. Said at startup because a reap that took nothing is otherwise indistinguishable from a
+        // scan that found nothing
+        SRV_INF(" - L2: reaped %zu near-superseded snapshot(s), %.3f MiB: a longer record of the same conversation "
+                "covers at least %d%% of their tokens, so a restore of that prefix re-prefills only its tail\n",
+                n_reaped, n_reaped_bytes / (1024.0 * 1024.0), near_superseded_pct);
+    }
+
+    if (n_media_kept > 0) {
+        SRV_INF(" - L2: %zu record(s) whose text alone looked superseded were kept: an image inside the shared span "
+                "differs, so they are not the same conversation\n", n_media_kept);
     }
 
     if (n_grouped > 0) {
