@@ -2845,7 +2845,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     // [wear] the rows as the windows a seat would write them: a long conversation's next record names the windows
     // its last one wrote, and only the rows past them reach the disk. Whole when the blob cannot be split
-    if (release_ram && spill_grouped && split_ctx && packs && group_tokens > 0 &&
+    if (release_ram && spill_grouped && record_grouped && split_ctx && packs && group_tokens > 0 &&
             version >= L2_SPILL_VERSION_SECTIONS && !state.prompt.tokens.has_media() &&
             state.prompt.n_tokens() >= group_tokens) {
         llama_context * ctx_t = split_ctx(false);
@@ -4054,68 +4054,8 @@ void server_prompt_cache::l2_worker() {
             job->new_groups.clear();
         }
 
-        // the groups go first: a record must not name rows the store does not hold. a group that
-        // cannot land fails the snapshot the same way a failed record file does below, and the conversation in
-        // RAM is unaffected - it never stopped owning its rows
-        if (packs && !job->new_groups.empty()) {
-            std::vector<cache_pack_store::group_write> batch;
-
-            batch.reserve(job->new_groups.size());
-
-            for (const auto & g : job->new_groups) {
-                batch.push_back(cache_pack_store::group_write { g.first, g.second.data(), g.second.size() });
-            }
-
-            std::vector<char> deduped;
-            std::vector<char> written;
-            std::string       err;
-
-            // the whole batch at once, one thread per device: a pass writes its groups to the devices it is
-            // spread over, and reading them back one device at a time is what this store just stopped doing
-            const size_t n_dev = packs->append_groups(batch, deduped, written, err);
-
-            for (size_t i = 0; i < batch.size(); ++i) {
-                if (!written[i]) {
-                    job->status = -1;
-                    job->err    = err.empty() ? "a group of rows did not land" : err;
-                    break;
-                }
-
-                if (deduped[i]) {
-                    continue;
-                }
-
-                // the draft's rows are staged in the same list: which of them a group is decides where the
-                // count goes, not the store
-                const bool is_draft = std::find_if(job->draft_groups.begin(), job->draft_groups.end(),
-                        [&](const cache_group_id & id) { return id == batch[i].id; }) != job->draft_groups.end();
-
-                if (is_draft) {
-                    job->n_draft_new++;
-                    job->bytes_draft_written += batch[i].n;
-                } else {
-                    job->n_groups_new++;
-                    job->bytes_groups_written += batch[i].n;
-                }
-
-                job->wrote.push_back(batch[i].id);
-            }
-
-            if (job->status == 0 && !batch.empty()) {
-                SRV_INF(" - L2:   %zu row group%s went in through %zu device%s at once\n", batch.size(),
-                        batch.size() == 1 ? "" : "s", n_dev, n_dev == 1 ? "" : "s");
-            }
-
-            // [l2-wear] the rows are in the store whatever becomes of the record that meant to name them: a pass
-            // whose entry goes while it runs, or one a later pass supersedes, wrote these bytes all the same, and
-            // this is the only place that knows every one of them landed
-            wear_add(job->groups_only ? L2_WEAR_CHUNK_ROWS : L2_WEAR_ROWS, job->trigger, job->bytes_groups_written);
-            wear_add(L2_WEAR_DRAFT_ROWS, job->trigger, job->bytes_draft_written);
-
-            // the payloads are dead whether they landed or not: the record names them by hash, and the store's
-            // index holds what it needs
-            job->new_groups.clear();
-        }
+        // the groups go first: a record must not name rows the store does not hold
+        l2_append_rows(*job);
 
         // the checkpoint states go the same way, and for the same reason: a record must not name a state the
         // store does not hold. One that cannot land fails the record like a row group does
@@ -4307,6 +4247,75 @@ std::string server_prompt_cache::wear_line() const {
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER]);
 }
 
+// the rows a job staged go to the packs; a failure fails the job. A split job calls it once per batch
+void server_prompt_cache::l2_append_rows(l2_write_job & job) {
+    // the groups go first: a record must not name rows the store does not hold. a group that
+    // cannot land fails the snapshot the same way a failed record file does below, and the conversation in
+    // RAM is unaffected - it never stopped owning its rows
+    if (packs && !job.new_groups.empty()) {
+        const size_t rows0  = job.bytes_groups_written;
+        const size_t draft0 = job.bytes_draft_written;
+
+        std::vector<cache_pack_store::group_write> batch;
+
+        batch.reserve(job.new_groups.size());
+
+        for (const auto & g : job.new_groups) {
+            batch.push_back(cache_pack_store::group_write { g.first, g.second.data(), g.second.size() });
+        }
+
+        std::vector<char> deduped;
+        std::vector<char> written;
+        std::string       err;
+
+        // the whole batch at once, one thread per device: a pass writes its groups to the devices it is
+        // spread over, and reading them back one device at a time is what this store just stopped doing
+        const size_t n_dev = packs->append_groups(batch, deduped, written, err);
+
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (!written[i]) {
+                job.status = -1;
+                job.err    = err.empty() ? "a group of rows did not land" : err;
+                break;
+            }
+
+            if (deduped[i]) {
+                continue;
+            }
+
+            // the draft's rows are staged in the same list: which of them a group is decides where the
+            // count goes, not the store
+            const bool is_draft = std::find_if(job.draft_groups.begin(), job.draft_groups.end(),
+                    [&](const cache_group_id & id) { return id == batch[i].id; }) != job.draft_groups.end();
+
+            if (is_draft) {
+                job.n_draft_new++;
+                job.bytes_draft_written += batch[i].n;
+            } else {
+                job.n_groups_new++;
+                job.bytes_groups_written += batch[i].n;
+            }
+
+            job.wrote.push_back(batch[i].id);
+        }
+
+        if (job.status == 0 && !batch.empty()) {
+            SRV_INF(" - L2:   %zu row group%s went in through %zu device%s at once\n", batch.size(),
+                    batch.size() == 1 ? "" : "s", n_dev, n_dev == 1 ? "" : "s");
+        }
+
+        // [l2-wear] the rows are in the store whatever becomes of the record that meant to name them: a pass
+        // whose entry goes while it runs, or one a later pass supersedes, wrote these bytes all the same, and
+        // this is the only place that knows every one of them landed
+        wear_add(job.groups_only ? L2_WEAR_CHUNK_ROWS : L2_WEAR_ROWS, job.trigger, job.bytes_groups_written - rows0);
+        wear_add(L2_WEAR_DRAFT_ROWS, job.trigger, job.bytes_draft_written - draft0);
+
+        // the payloads are dead whether they landed or not: the record names them by hash, and the store's
+        // index holds what it needs
+        job.new_groups.clear();
+    }
+}
+
 bool server_prompt_cache::l2_split(l2_write_job & job) {
     const int gt       = job.split_window;
     const int n_tokens = job.n_tokens;
@@ -4315,6 +4324,13 @@ bool server_prompt_cache::l2_split(l2_write_job & job) {
     // held while the list is built, as write_through_groups holds what the store says it has: the job's own pin
     // below replaces them before they are let go
     std::vector<cache_group_id> held;
+
+    // test hook: a small batch makes the batching visible at test scale
+    static const size_t L2_SPLIT_BATCH_BYTES = [] {
+        const char * e = std::getenv("LLAMA_SERVER_L2_SPLIT_BATCH_KIB");
+        return e != nullptr ? std::max<size_t>(1, (size_t) std::atoi(e)) << 10 : 256ull << 20;
+    }();
+    size_t staged = 0;
 
     const auto stage = [&](const llama_state_blob * b, llama_pos p0, llama_pos p1, std::vector<cache_group_id> & list) {
         cache_group_id id;
@@ -4353,6 +4369,16 @@ bool server_prompt_cache::l2_split(l2_write_job & job) {
 
         job.bytes_groups += sz;
         job.new_groups.emplace_back(id, std::move(buf));
+        staged += sz;
+
+        // a conversation's first write is all new rows: in batches, so the copy beside the entry stays bounded
+        if (staged >= L2_SPLIT_BATCH_BYTES) {
+            l2_append_rows(job);
+            staged = 0;
+            if (job.status != 0) {
+                return false;
+            }
+        }
 
         return true;
     };
