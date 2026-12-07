@@ -651,6 +651,12 @@ struct server_metrics {
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
 
+    // Rounds whose verdict the device's own picks decided, and rounds that asked for the device and fell back to
+    // the host chain. Only rounds that asked are counted, so a canary can tell a flag that is on from a flag that
+    // is doing anything
+    uint64_t n_spec_round_device   = 0;
+    uint64_t n_spec_round_fallback = 0;
+
     // live counters, moved after every successful decode of the main batch: the totals above are only settled
     // when a request finishes, so a long prefill would read as one jump instead of as work in progress
     uint64_t batch_prompt_tokens = 0; // prompt tokens decoded
@@ -662,6 +668,14 @@ struct server_metrics {
         batch_prompt_tokens += n_prompt;
         batch_gen_tokens    += n_gen;
         batch_decode_us     += t_us;
+    }
+
+    void add_spec_round(bool decided_on_device) {
+        if (decided_on_device) {
+            n_spec_round_device++;
+        } else {
+            n_spec_round_fallback++;
+        }
     }
 
     void init() {
