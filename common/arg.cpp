@@ -1820,6 +1820,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_CHUNK"));
     add_opt(common_arg(
+        {"--prefill-fair"},
+        {"--no-prefill-fair"},
+        string_format("[chunk] a capped prefill pass goes to the prompt that has gone longest without a chunk, instead of "
+            "to the first slot in slot order (default: %s). Under a cap one pass carries one chunk and the first waiting "
+            "prompt spends it, so a deep prefill leaves the prompts behind it only the slack it does not take: a "
+            "2696-token prompt beside an 88k one got 6 of 46 passes and 149 tokens/s against 1400 alone (darwin-1). "
+            "Rotating the pass bounds a newcomer's first token without lengthening the batch the generating slots wait on",
+            params.prefill_fair ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.prefill_fair = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_FAIR"));
+    add_opt(common_arg(
         {"--cache-dir"}, "DIR",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
         "and records are spread over them, a group lives in exactly one, and --cache-disk stays one budget across "
