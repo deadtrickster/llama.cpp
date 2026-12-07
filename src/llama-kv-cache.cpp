@@ -112,6 +112,10 @@ llama_kv_cache::llama_kv_cache(
 
     const uint32_t n_layer = hparams.n_layer_all;
 
+    // [grow] the cells this cache was built for are the ceiling a grow may reach without copying: the pool is
+    // created at its ceiling and shrunk to its floor, so this is what a rebuild has to reserve (see build())
+    n_ctx_max = kv_size;
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -1606,6 +1610,12 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         return false;
     }
 
+    // [grow] a resize past the cells this cache was built for raises the ceiling the buffers reserve: this resize
+    // may have to copy (the range it has does not reach), but the buffers it builds reach
+    if (n_new > n_ctx_max) {
+        n_ctx_max = n_new;
+    }
+
     if (get_has_shift()) {
         LLAMA_LOG_ERROR("%s: a position shift is pending; it has to be applied (llama_memory_update) before cells can move\n", __func__);
         return false;
@@ -1824,13 +1834,44 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
 
         prof.ctx += ggml_time_us() - t_build;
 
+        // [grow] the bytes one tensor of this context would take at `n_want` cells. A growable context holds exactly
+        // one root tensor - its stream views have no storage of their own - so a scratch tensor of the same shape is
+        // the answer, and it costs a few hundred bytes to ask
+        auto bytes_at = [&](ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t n_want) -> size_t {
+            ggml_tensor * t = ggml_get_first_tensor(ctx);
+            if (t == nullptr) {
+                return 0;
+            }
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * sctx = ggml_init(params);
+            if (sctx == nullptr) {
+                return 0;
+            }
+            const size_t bytes = ggml_backend_buft_get_alloc_size(buft, ggml_new_tensor_3d(sctx, t->type, t->ne[0], n_want, t->ne[2]));
+            ggml_free(sctx);
+            return bytes;
+        };
+
         // one buffer per context: for a growable type that is one per tensor, for the others one per type
         auto alloc_one = [&](ggml_context_ptr ctx, ggml_backend_buffer_type_t buft) -> bool {
             // a refused allocation throws in llama_memory_bufs; a resize reports it as a clean false
             ggml_backend_buffer_ptr buf;
             const int64_t t_alloc = ggml_time_us();
             try {
-                buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "kv cache");
+                if (ggml_backend_buft_growable(buft) != nullptr) {
+                    // [grow] reserve the range this cache can grow into, not the one this resize happens to need: the
+                    // pool is shrunk to its floor before it serves anything, and a buffer rebuilt here reserves 4x
+                    // THAT - so a cache grown from the floor could only ever reach 4x the floor, and would copy
+                    // (with a warn) for the rest of its life. Only the pages this resize needs are mapped
+                    buf = llama_memory_bufs::alloc_buf_reserved(ctx.get(), buft, ctxs_bufs.no_alloc,
+                            n_ctx_max > n_cells ? bytes_at(ctx.get(), buft, n_ctx_max) : 0, "kv cache");
+                } else {
+                    buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, ctxs_bufs.no_alloc, "kv cache");
+                }
             } catch (const std::exception &) {
                 // already logged by llama_memory_bufs, at a level that knows a probe is expected
             }

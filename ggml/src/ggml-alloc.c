@@ -1248,6 +1248,59 @@ ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors_from_buft(struct ggml_conte
     return buffer;
 }
 
+ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors_from_buft_reserved(struct ggml_context * ctx, ggml_backend_buffer_type_t buft, size_t reserve) {
+    GGML_ASSERT(ggml_get_no_alloc(ctx) == true);
+
+    int n_tensors = 0;
+    struct ggml_tensor ** tensors = ggml_backend_alloc_ctx_tensors_from_buft_collect(ctx, &n_tensors);
+    if (tensors == NULL) {
+        return NULL;
+    }
+
+    // one buffer for the whole context, the shape a growable KV buffer takes: the size is what the tensors need now,
+    // the reservation is what they may need later, and the pages in between are mapped by a grow
+    const size_t alignment = ggml_backend_buft_get_alignment(buft);
+    size_t size = 0;
+    for (int i = 0; i < n_tensors; i++) {
+        if (tensors[i]->data == NULL && tensors[i]->view_src == NULL) {
+            size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, tensors[i]), alignment);
+        }
+    }
+    if (size == 0) {
+        free(tensors);
+        return NULL;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_reserved(buft, size, reserve);
+    if (buffer == NULL) {
+        free(tensors);
+        return NULL;
+    }
+
+    // bind the tensors into it, as ggml_backend_buft_alloc_buffer_n_default() does: the roots by the tallocr, the
+    // views once their source has a data pointer
+    struct ggml_tallocr tallocr = ggml_tallocr_new(buffer);
+    for (int i = 0; i < n_tensors; i++) {
+        struct ggml_tensor * t = tensors[i];
+        if (t->data == NULL && t->view_src == NULL) {
+            if (ggml_tallocr_alloc(&tallocr, t) != GGML_STATUS_SUCCESS) {
+                GGML_LOG_ERROR("%s: failed to allocate tensor %s\n", __func__, t->name);
+                ggml_backend_buffer_free(buffer);
+                free(tensors);
+                return NULL;
+            }
+        } else if (t->buffer == NULL && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+            GGML_LOG_ERROR("%s: failed to initialize tensor %s\n", __func__, t->name);
+            ggml_backend_buffer_free(buffer);
+            free(tensors);
+            return NULL;
+        }
+    }
+
+    free(tensors);
+    return buffer;
+}
+
 size_t ggml_backend_alloc_ctx_tensors_from_buft_size(struct ggml_context * ctx, ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(ggml_get_no_alloc(ctx) == true);
 

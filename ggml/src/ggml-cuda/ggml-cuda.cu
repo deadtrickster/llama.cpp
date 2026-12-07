@@ -1632,7 +1632,7 @@ static const char * ggml_backend_cuda_vmm_buffer_type_get_name(ggml_backend_buff
     return ctx->name.c_str();
 }
 
-static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_type_alloc_buffer_reserved(ggml_backend_buffer_type_t buft, size_t size, size_t reserve) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
     const int device = buft_ctx->device;
 
@@ -1640,10 +1640,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_type_alloc_buffer(ggml
 
     const size_t granularity = ggml_cuda_info().devices[device].vmm_granularity;
     const size_t size_first  = size == 0 ? 0 : granularity * ((size + granularity - 1) / granularity);
+    const size_t size_want   = reserve == 0 ? 0 : granularity * ((reserve + granularity - 1) / granularity);
 
     // the address range: nothing is spent on it until it has pages behind it, so ask for room to grow. A card that
     // will not reserve that much gets the largest range it will take, down to the size being asked for now
-    size_t reserved = std::max<size_t>(size_first, granularity) * GGML_CUDA_VMM_GROW_FACTOR;
+    size_t reserved = std::max(std::max(size_first, granularity), size_want);
     CUdeviceptr addr = 0;
     while (true) {
         if (cuMemAddressReserve(&addr, reserved, granularity, 0, 0) == CUDA_SUCCESS) {
@@ -1670,6 +1671,12 @@ static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_type_alloc_buffer(ggml
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
 
+static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    // nothing says how far this buffer will grow: leave room for GGML_CUDA_VMM_GROW_FACTOR times the bytes it takes
+    // now. A caller that knows - a KV cache built at the ceiling - asks for its own range instead
+    return ggml_backend_cuda_vmm_buffer_type_alloc_buffer_reserved(buft, size, std::max<size_t>(size, 1) * GGML_CUDA_VMM_GROW_FACTOR);
+}
+
 static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type_get_growable(ggml_backend_buffer_type_t buft) {
     // already the growable type
     return buft;
@@ -1685,6 +1692,7 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_vmm_buffer_type_interf
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,
     /* .get_growable        = */ ggml_backend_cuda_vmm_buffer_type_get_growable,
+    /* .alloc_buffer_reserved = */ ggml_backend_cuda_vmm_buffer_type_alloc_buffer_reserved,
 };
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type(int device) {

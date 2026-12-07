@@ -52,6 +52,10 @@ struct llama_memory_bufs {
     // allocate a single ctx buffer - for the memory instances that keep their own buffer layout
     static ggml_backend_buffer_ptr alloc_buf(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name);
 
+    // [grow] as alloc_buf, with the buffer's address range reserved for `reserve` bytes: a buffer type that can grow
+    // maps what the context holds now and keeps the rest for a later resize (see ggml_backend_buft_alloc_buffer_reserved)
+    static ggml_backend_buffer_ptr alloc_buf_reserved(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, size_t reserve, const char * name);
+
     bool empty() const { return bufs.empty(); }
 
     auto begin()       { return bufs.begin(); }
