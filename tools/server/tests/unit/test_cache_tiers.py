@@ -222,8 +222,10 @@ def test_config2_writes_fewer_records_than_config1(tmp_path):
 
 
 def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
-    """RAM on, write-through off: nothing is written per turn, and while the RAM tier can hold the conversation
-    the disk never sees it at all - the second turn resumes from RAM, so no prefill was paid for the eviction."""
+    """RAM on, write-through off: nothing is written per turn, and the second turn resumes from RAM rather than from
+    a prefill. The disk does get the conversation's record, taken while the seat still holds the rows: an entry left
+    to the idle clock or an eviction is a serialized state and can only be written whole, and that whole write per
+    turn is what this tier used to pay for a prefix its own record already held."""
     cache_dir = str(tmp_path / "config3")
     os.makedirs(cache_dir)
     log = str(tmp_path / "config3.log")
@@ -233,6 +235,7 @@ def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
     try:
         complete(server, PROMPT)
         timings = complete(server, PROMPT_LONGER)
+        time.sleep(0.5)   # the record lands on the writer thread, and what it named is the assertion below
         m = metrics(server)
     finally:
         server.stop()
@@ -241,7 +244,16 @@ def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
     assert per_turn == 0, f"write-through is off, yet a turn wrote {per_turn} bytes"
     # the RAM tier is the one holding it: the second turn resumed from the prompt cache instead of prefilling
     assert timings["cache_n"] > 0, f"the conversation was not kept anywhere: {timings}"
-    assert written(m) == 0, f"the RAM tier could hold it and the disk was written anyway: {written(m)} bytes"
+    # and the disk's copy carries no row twice: the second turn's record names the groups the first one wrote, and
+    # adds only what is past them. What the whole write cost this tier was a state per turn for a prefix it held
+    with open(log, errors="replace") as f:
+        text = f.read()
+    assert "+ 0 of " in text and "row groups new" in text, (
+        "the second turn wrote rows the store already held:\n"
+        + "\n".join([l for l in text.splitlines() if "row groups new" in l][-4:]))
+    assert "104 tokens of this conversation are already on disk" in text, (
+        "the idle clock or the eviction wrote a state the record already held:\n"
+        + "\n".join([l for l in text.splitlines() if "spilled" in l or "on disk" in l][-4:]))
 
 
 def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
