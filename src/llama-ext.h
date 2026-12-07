@@ -273,3 +273,21 @@ LLAMA_API size_t llama_state_seq_get_data_span(struct llama_context * ctx, uint8
 // add the rows of a span written by the call above to seq_id, leaving the rows it already holds in place.
 // returns the bytes consumed, 0 on error; on error only this span's rows are rolled back, the conversation stays
 LLAMA_API size_t llama_state_seq_set_data_span(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
+
+// [wear] a whole-state blob of one sequence (llama_state_seq_get_data_ext, no flags) indexed so it can be split the
+// way the live sequence would have been: the same span bytes for a window, and the same PARTIAL_ONLY state. nullptr
+// when the model cannot be split (see the span functions above). The blob must outlive the index, which reads no
+// context state after init and may be used from another thread
+struct llama_state_blob;
+
+LLAMA_API struct llama_state_blob * llama_state_blob_init(struct llama_context * ctx, const uint8_t * src, size_t size);
+LLAMA_API void   llama_state_blob_free(struct llama_state_blob * blob);
+
+LLAMA_API size_t llama_state_blob_get_size_span(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1);
+LLAMA_API size_t llama_state_blob_get_data_span(const struct llama_state_blob * blob, uint8_t * dst, size_t size, llama_pos p0, llama_pos p1);
+// the same bytes in order, as the pieces they lie in: a caller can hash a window without copying it
+LLAMA_API size_t llama_state_blob_visit_span(const struct llama_state_blob * blob, llama_pos p0, llama_pos p1,
+                                             void (*visit)(void * ud, const uint8_t * p, size_t n), void * ud);
+
+LLAMA_API size_t llama_state_blob_get_size_partial(const struct llama_state_blob * blob);
+LLAMA_API size_t llama_state_blob_get_data_partial(const struct llama_state_blob * blob, uint8_t * dst, size_t size);

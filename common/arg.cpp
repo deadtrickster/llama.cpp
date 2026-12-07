@@ -2210,6 +2210,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_COVERED_RELEASE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-spill-grouped"},
+        {"--no-cache-spill-grouped"},
+        string_format("[wear] a conversation written from the RAM tier (an eviction, the idle write) is split into the "
+            "same row groups a seat writes, by position, and the record names them: rows the packs already hold are "
+            "not written again, so a long conversation costs its new rows per turn instead of its whole state. The "
+            "record is the grouped record a seat writes, so nothing new is read. Off: the whole state in one file "
+            "(default: %s)",
+            params.cache_spill_grouped ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_spill_grouped = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_SPILL_GROUPED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-chunk-tokens"}, "N",
         string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "
             "chunk is rows a later record would name anyway, so below some size it is a second copy of a "

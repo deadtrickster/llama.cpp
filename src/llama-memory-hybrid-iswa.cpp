@@ -1,5 +1,6 @@
 #include "llama-memory-hybrid-iswa.h"
 
+#include "llama-state-blob.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-context.h"
@@ -363,4 +364,9 @@ int64_t llama_memory_hybrid_iswa::n_cells_free() const {
 
 int64_t llama_memory_hybrid_iswa::seq_n_cells(llama_seq_id seq_id) const {
     return llama_memory_max_cells_known({(mem_attn ? mem_attn->seq_n_cells(seq_id) : -1)});
+}
+
+// [wear] the children in state_write() order
+bool llama_memory_hybrid_iswa::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
+    return mem_attn->state_blob_index(c, out) && mem_recr->state_blob_index(c, out);
 }

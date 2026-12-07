@@ -1,5 +1,6 @@
 #include "llama-memory-recurrent.h"
 
+#include "llama-state-blob.h"
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1987,4 +1988,66 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         }
     }
     return (int32_t)(idx * mem->size) + src0;
+}
+
+// [wear] state_write()'s section walked without reading it: it has no rows to split, only a length to skip
+bool llama_memory_recurrent::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
+    const size_t off = c.off;
+
+    const uint32_t n = c.get<uint32_t>();
+
+    for (uint32_t i = 0; i < n; ++i) {
+        c.skip(sizeof(llama_pos));
+        const uint32_t n_seq_id = c.get<uint32_t>();
+        c.skip((uint64_t) n_seq_id * sizeof(llama_seq_id) + (rs_replay ? sizeof(cells[0].rs_pend) : 0));
+    }
+
+    const uint32_t s_trans = c.get<uint32_t>();
+    const uint32_t n_layer = c.get<uint32_t>();
+
+    if (n_layer != hparams.n_layer()) {
+        return false;
+    }
+
+    const auto has = [](const std::vector<ggml_tensor *> & v, uint32_t il) {
+        return il < v.size() && v[il] != nullptr;
+    };
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (!has(r_l, il)) {
+            continue;
+        }
+        c.skip(sizeof(int32_t));
+        c.skip(n * c.get<uint64_t>());
+        if (has(p_l, il)) {
+            c.skip(n * c.get<uint64_t>());
+        }
+    }
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (!has(s_l, il)) {
+            continue;
+        }
+        c.skip(sizeof(int32_t));
+        if (!s_trans) {
+            c.skip(n * c.get<uint64_t>());
+        } else {
+            const uint64_t el = c.get<uint32_t>();
+            c.skip(n * el * c.get<uint32_t>());
+        }
+    }
+
+    if (rs_replay) {
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (const auto * v : { &spk_l, &spv_l, &spgb_l }) {
+                if (has(*v, il)) {
+                    c.skip(n * c.get<uint64_t>());
+                }
+            }
+        }
+    }
+
+    out.add_opaque(off, c.off);
+
+    return true;
 }

@@ -1,5 +1,6 @@
 #include "llama-memory-hybrid-idx.h"
 
+#include "llama-state-blob.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -1256,4 +1257,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     }
+}
+
+// [wear] the children in state_write() order
+bool llama_memory_hybrid_idx::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
+    return llama_memory_hybrid::state_blob_index(c, out) && (!mem_idx || mem_idx->state_blob_index(c, out));
 }
