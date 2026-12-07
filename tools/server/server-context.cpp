@@ -3486,11 +3486,9 @@ private:
                     return false;
                 }
 
-                // The target half is the conversation. A draft's rows are only ever rebuilt by decoding the tokens
-                // they stand for, so the seat stops drafting instead of paying for a state that cannot land: rolling
-                // the whole restore back retried it every tick for 58 s on darwin-0 (task 24024), each attempt
-                // copying the target's 2241 MiB again and logging three error lines. spec_off travels with the
-                // sequence, so the seat that takes it drafts nothing until it is prefilled again.
+                // the target half is the conversation; a draft's rows only come back by decoding the tokens they
+                // stand for, so the seat stops drafting (spec_off travels with the sequence) rather than lose the
+                // restore: the rollback retried it every tick for 58 s on darwin-0 (task 24024), 2241 MiB a time
                 SRV_WRN("restore: the draft KV state (%zu bytes, %zu cells) did not install under sequence %d for task %d - "
                         "keeping the restored target and dropping the draft\n",
                         s.data_dft.size(), s.n_cells_dft, id, s.task->id);
@@ -6785,8 +6783,13 @@ private:
             return 0;
         }
         if (!data_dft.empty()) {
-            if (ctx_dft == nullptr ||
-                llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
+            // [draft-price] test hook, as in seq_restore: every CPU model here has one geometry, so a draft half
+            // that does not fit its draft context cannot be produced from outside the process any other way
+            static const bool test_dft_fail = getenv("LLAMA_SERVER_DRAFT_RESTORE_TEST") != nullptr;
+            const size_t n_inst = (ctx_dft == nullptr || test_dft_fail)
+                    ? 0 : llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.seq_id,
+                                                       LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (ctx_dft == nullptr || n_inst != data_dft.size()) {
                 if (ctx_dft != nullptr) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.seq_id, -1, -1);
                 }
