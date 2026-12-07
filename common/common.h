@@ -890,6 +890,9 @@ struct common_params {
     int32_t decode_per_prefill    = 0;     // [ratio] decode-only batches between two prefill batches while both exist (0 = merge them, the old greedy loop); see --decode-per-prefill
     int32_t prefill_chunk         = 0;     // [chunk] tokens of one prompt this server evaluates in one batch while another slot is generating (0 = the whole n_batch); see --prefill-chunk
     bool    prefill_fair          = false; // [chunk] a capped prefill pass goes to the prompt that has gone longest without one, not to the first slot; see --prefill-fair
+    int32_t prefill_order_policy  = 0;     // [srf] who spends a capped prefill pass: 0 = rotate by wait, 1 = shortest remaining first; see --prefill-order
+    int32_t prefill_max_wait_ms   = 2000;  // [srf] a prompt that has gone this long without a chunk goes next whatever its length; 0 = no bound; see --prefill-max-wait-ms
+    int32_t decode_share_ms       = 0;     // [ratio] ms of forward time the generating slots get between two prefill passes; 0 = off, --decode-per-prefill counts batches instead; see --decode-share-ms
     int32_t slot_defer_aging_ms   = 2000;  // [admission] a deferred task that has waited this long outranks every state in the deferred queue; see --slot-defer-aging
     bool    slot_defer_rank      = false; // [admission] order deferred tasks by the depth their conversation would resume from; off = arrival order; see --slot-defer-rank
 

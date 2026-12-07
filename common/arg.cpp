@@ -1898,6 +1898,56 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_FAIR"));
     add_opt(common_arg(
+        {"--prefill-order"}, "POLICY",
+        string_format(
+            "[srf] which waiting prompt spends a capped prefill pass. Both orders need --prefill-chunk: with no cap the\n"
+            "whole batch goes to one prompt and there is no pass to share. 'rotate' (default) is today's rule - with\n"
+            "--prefill-fair the prompt that has gone longest without a chunk, without it the first slot in slot order.\n"
+            "'srf' gives the pass to the prompt with the fewest tokens left, so a short prompt arriving behind a deep one\n"
+            "is answered in its own passes and the deep one waits (sushi's pickPrefill, sched_policy.zig:794).\n"
+            "--prefill-max-wait-ms bounds what that can starve. (default: %s)",
+            params.prefill_order_policy == 0 ? "rotate" : "srf"
+        ),
+        [](common_params & params, const std::string & value) {
+            if (value == "rotate") {
+                params.prefill_order_policy = 0;
+            } else if (value == "srf") {
+                params.prefill_order_policy = 1;
+            } else {
+                throw std::invalid_argument("error: --prefill-order must be 'rotate' or 'srf'\n");
+            }
+        }
+    ).set_env("LLAMA_ARG_PREFILL_ORDER").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-max-wait-ms"}, "N",
+        string_format(
+            "[srf] how long a prompt may go without a chunk before it goes next whatever its length (default: %d ms,\n"
+            "0 = no bound). Shortest-first starves the deep prompt by design - every arrival is shorter than what is left\n"
+            "of it - so a prompt's priority rises with the time it has waited and reaches the front at this bound: no\n"
+            "prompt waits longer than this for a pass", params.prefill_max_wait_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-max-wait-ms must be >= 0");
+            }
+            params.prefill_max_wait_ms = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_MAX_WAIT_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--decode-share-ms"}, "N",
+        string_format(
+            "[ratio] ms of forward time the generating slots get between two prefill passes while both kinds of work\n"
+            "exist (default: %d, 0 = off, and --decode-per-prefill's batch count decides). A count of batches is the\n"
+            "wrong unit once drafting changes the step time: 8 batches are 8 tokens at a 20 ms step and 8 tokens at a\n"
+            "120 ms one. Wall time keeps the share the same at any step time (sushi's decode share, sched_policy.zig:530)",
+            params.decode_share_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--decode-share-ms must be >= 0");
+            }
+            params.decode_share_ms = value;
+        }
+    ).set_env("LLAMA_ARG_DECODE_SHARE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-dir"}, "DIR",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
         "and records are spread over them, a group lives in exactly one, and --cache-disk stays one budget across "
