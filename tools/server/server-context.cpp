@@ -16,6 +16,8 @@
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
+#include "../../src/llama-ext.h" // staging API: the row-window serializer the slot file's draft half is read with
+
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
@@ -7022,6 +7024,31 @@ private:
     // returns false if the draft state could not be written completely
     bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
+
+        // [draft-price] test hook: darwin's files hold a draft half deeper than the conversation the file names - a
+        // turn that ended with the head ahead of the trunk left the draft rows the target never had. No CPU model
+        // here has two geometries, so the shape is made inside: add a window of the draft's own rows back into it,
+        // the way the L2 draft-row restore does, and the blob then names more cells than the target has tokens
+        static const size_t test_dft_deep = []() {
+            const char * e = getenv("LLAMA_SERVER_DRAFT_DEEP_TEST");
+            return e != nullptr ? (size_t) atoi(e) : 0;
+        }();
+
+        if (ctx_dft != nullptr && test_dft_deep > 0) {
+            const llama_pos hi = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.seq_id);
+            const llama_pos lo = std::max<llama_pos>(0, hi - (llama_pos) test_dft_deep + 1);
+            const size_t    sz = llama_state_seq_get_size_span(ctx_dft, slot.seq_id, lo, hi + 1);
+
+            std::vector<uint8_t> buf(sz);
+
+            const bool added = sz > 0
+                && llama_state_seq_get_data_span(ctx_dft, buf.data(), sz, slot.seq_id, lo, hi + 1) == sz
+                && llama_state_seq_set_data_span(ctx_dft, buf.data(), sz, slot.seq_id) == sz;
+
+            SLT_INF(slot, "test: duplicated the draft's rows [%d, %d) into the draft context: %s\n",
+                    lo, hi + 1, added ? "ok" : "refused");
+        }
+
         std::vector<uint8_t> data_dft;
         common_state_buf    data_spec;
         if (ctx_dft != nullptr) {
