@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unistd.h>
@@ -192,6 +193,49 @@ int main() {
 
     // the caps the pool starts with: a 64 MiB lock cap would starve every test that runs after this one
     common_state_buf_pool_set_locked_cap(24ull << 30);
+
+    // 7. the trace. With LLAMA_STATE_BUF_TRACE=1 the pool says which large slab it took back and how long ago
+    // that address was last free, which is the one thing the field crashes could not establish: the save's
+    // destination and the entry evicted moments earlier are the same mapping. Asserted here because a debug
+    // path that prints nothing reads as a clean run.
+    {
+        common_state_buf_pool_set_cap(512 * MIB);
+        setenv("LLAMA_STATE_BUF_TRACE", "1", 1);
+
+        std::string text;
+        bool        mapped   = false;
+        bool        recycled = false;
+        uint8_t *   first    = nullptr;
+        uint8_t *   second   = nullptr;
+        {
+            // a CHECK inside the capture writes its message into the tmpfile and is lost, so the window only
+            // records and the assertions below run once fd 2 is back
+            log_capture said;
+            {
+                common_state_buf save;
+                save.resize(256 * MIB);              // fresh: mapped and pinned
+                first = save.data();
+            }                                        // released into the free list: the handoff under test
+            {
+                common_state_buf again;
+                again.resize(256 * MIB);             // best fit takes the very same slab back
+                second = again.data();
+            }
+            mapped   = first != nullptr;
+            recycled = second == first;
+            text     = said.text();
+        }
+
+        unsetenv("LLAMA_STATE_BUF_TRACE");
+
+        CHECK(mapped, "a 256 MiB destination was not mapped");
+        CHECK(recycled, "the 256 MiB slab was not recycled (released %p, took %p)",
+              (void *) first, (void *) second);
+        CHECK(text.find("released by a buffer") != std::string::npos,
+              "the trace did not say a slab was released: %s", text.c_str());
+        CHECK(text.find("left the pool") != std::string::npos,
+              "the trace did not time the reuse of a slab: %s", text.c_str());
+    }
 
     // leave the process as we found it
     common_state_buf_pool_set_cap(64u << 20);

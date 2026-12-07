@@ -2540,6 +2540,13 @@ struct state_buf_pool {
     struct slab { uint8_t * ptr; size_t cap; bool locked; };
     std::mutex        mtx;
     std::vector<slab> slabs;
+
+    // [trace] the slabs this process last let go of, and the moment they went. A save whose destination was
+    // released - or whose address was just unmapped and handed straight back by the kernel - milliseconds
+    // earlier is the make_room->save fault, and this is what says so instead of leaving it to be inferred.
+    // Off unless LLAMA_STATE_BUF_TRACE=1, and bounded so the map cannot follow the traffic.
+    struct handoff { uint8_t * ptr; size_t cap; int64_t us; bool unmapped; };
+    std::vector<handoff> handoffs;
     size_t            locked_total = 0;
     size_t            pooled_total = 0;   // bytes held by the free slabs: resident (MAP_POPULATE), owned by nobody
     size_t            live_total   = 0;   // bytes mapped by slabs a buffer owns right now
@@ -2565,6 +2572,33 @@ struct state_buf_pool {
         return 32ull<<30;
     }
 
+    // [trace] the handoff lines are off unless LLAMA_STATE_BUF_TRACE=1: a save logs one line per large slab it
+    // takes, releases, reclaims or unmaps, which is a handful per turn and not something to leave on always.
+    // Read per call, not latched: one getenv next to a GiB mlock is nothing, and it keeps the flag settable
+    // after the pool has already handed out a slab (which is exactly when a test wants to turn it on).
+    static bool traced() {
+        const char * v = std::getenv("LLAMA_STATE_BUF_TRACE");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+
+    // [trace] mtx held. Newest last, oldest dropped past 128 entries.
+    void note(uint8_t * p, size_t cap, bool unmapped) {
+        handoffs.push_back({ p, cap, ggml_time_us(), unmapped });
+        if (handoffs.size() > 128) {
+            handoffs.erase(handoffs.begin());
+        }
+    }
+
+    // [trace] mtx held. Ms since this address last left the pool or was unmapped, -1 if it never did.
+    int64_t ms_since_handoff(const uint8_t * p) const {
+        for (auto it = handoffs.rbegin(); it != handoffs.rend(); ++it) {
+            if (it->ptr == p) {
+                return (ggml_time_us() - it->us) / 1000;
+            }
+        }
+        return -1;
+    }
+
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
     // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
     // conversation keeps its 256 MiB floor so the next turn reuses its slab (the 4x DMA path)
@@ -2582,10 +2616,24 @@ struct state_buf_pool {
             return nullptr;
         }
         uint8_t * p = best->ptr; cap_out = best->cap; locked_out = best->locked;
+        const int64_t since = traced() ? ms_since_handoff(p) : -1;
         pooled_total -= best->cap;
         live_total   += best->cap;
         n_live++;
         slabs.erase(best);
+        // [trace] the lock state is printed here because a slab pooled unlocked comes back out of take()
+        // unlocked: an unlocked destination is what the pin warnings are about, and this is where it arrives
+        if (traced() && cap_out >= (256ull<<20)) {
+            if (since >= 0) {
+                LOG_WRN("state slab: %p taken for %zu MiB (cap %zu MiB, %s) - this address left the pool %lld ms ago\n",
+                        (void *) p, need >> 20, cap_out >> 20, locked_out ? "locked" : "UNLOCKED",
+                        (long long) since);
+            } else {
+                LOG_WRN("state slab: %p taken for %zu MiB (cap %zu MiB, %s, pooled %.1f GiB in %zu)\n",
+                        (void *) p, need >> 20, cap_out >> 20, locked_out ? "locked" : "UNLOCKED",
+                        (double) pooled_total / (1ull<<30), slabs.size());
+            }
+        }
         return p;                        // already populated, locked only if its mlock succeeded
     }
 
@@ -2593,6 +2641,13 @@ struct state_buf_pool {
         std::unique_lock<std::mutex> lk(mtx);
         if (live_total >= cap) live_total -= cap; else live_total = 0;
         if (n_live > 0) n_live--;
+        if (traced()) {
+            note(p, cap, false);         // unmap() below records the harder event, and wins the later lookup
+            if (cap >= (256ull<<20)) {
+                LOG_WRN("state slab: %p (%zu MiB, %s) released by a buffer\n",
+                        (void *) p, cap >> 20, locked ? "locked" : "UNLOCKED");
+            }
+        }
         if (pooled_total + cap > pool_cap) {
             lk.unlock();
             unmap(p, cap, locked);
@@ -2639,11 +2694,24 @@ struct state_buf_pool {
     }
 
     void unmap(uint8_t * p, size_t cap, bool locked) {
+        if (traced()) {
+            std::lock_guard<std::mutex> lk(mtx);   // the VA is about to be free for mmap to hand back
+            note(p, cap, true);
+        }
+
         if (locked) {
             munlock(p, cap);
         }
         munmap(p, cap);
+
         std::lock_guard<std::mutex> lk(mtx);
+        // [trace] an unmapped multi-GB range is an invalidation of that address range to the device; how long
+        // before a copy ran into the same address is the number the next crash is read against
+        if (traced()) {
+            LOG_WRN("state slab: %p (%zu MiB, %s) unmapped, pooled %.1f GiB in %zu, pinned %.1f GiB\n",
+                    (void *) p, cap >> 20, locked ? "locked" : "UNLOCKED",
+                    (double) pooled_total / (1ull<<30), slabs.size(), (double) locked_total / (1ull<<30));
+        }
         // only bytes an mlock actually took come back out of the cap, or the pool would give the
         // 24 GiB away twice and pin far more than it means to
         if (!locked) {
@@ -2674,6 +2742,11 @@ struct state_buf_pool {
             if (locked_total >= out.cap) locked_total -= out.cap; else locked_total = 0;
             munmap(out.ptr, out.cap);
             freed += out.cap;
+            if (traced()) {
+                note(out.ptr, out.cap, true);
+                LOG_WRN("state slab: %p (%zu MiB) reclaimed from the idle pool to make room to pin\n",
+                        (void *) out.ptr, out.cap >> 20);
+            }
         }
         return freed;
     }
@@ -2713,6 +2786,16 @@ struct state_buf_pool {
             // reclaim a page a device copy is writing into, and that is a page fault inside the host buffer
             LOG_WRN("state buf: %zu MiB is not locked (%s); a device copy into it can fault\n",
                     need >> 20, why.c_str());
+        }
+        // [trace] only the interesting case: the kernel handed this mmap the address another slab was unmapped
+        // at, so the driver was told to invalidate that range moments before the device writes into it
+        if (traced()) {
+            int64_t since = -1;
+            { std::lock_guard<std::mutex> lk(mtx); since = ms_since_handoff((uint8_t *) p); }
+            if (since >= 0) {
+                LOG_WRN("state slab: %p mapped fresh at %zu MiB (%s) - the same address was unmapped %lld ms ago\n",
+                        (void *) p, need >> 20, locked ? "locked" : "UNLOCKED", (long long) since);
+            }
         }
         locked_out = locked;
         return (uint8_t *) p;
