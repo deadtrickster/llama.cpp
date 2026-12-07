@@ -2110,6 +2110,56 @@ void server_prompt_cache::set_entry_ckpt_groups(server_prompt_cache_state & stat
     state.ckpt_groups = std::move(ids);
 }
 
+// [wear] a record that dies is the only namer of the states it named, so they become punchable - and the next record
+// of the same conversation names those depths again from its own band, and pays a full state of bytes for each one
+// they lost. Hand them to the successor instead: the state is then in the store when that record is staged, naming it
+// costs nothing, and the pin lets go as soon as a record names the depth itself. Newest depths first, because the
+// dense band a record names sits just below its own tip
+void server_prompt_cache::hold_ckpt_trail(server_prompt_cache_state & state, const std::vector<cache_group_id> & ids) {
+    if (packs_ckpt == nullptr || ckpt_trail_keep <= 0) {
+        return;
+    }
+
+    for (const auto & g : ids) {
+        bool covered = false;
+
+        for (const auto & own : state.ckpt_groups) {
+            if (own == g) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            for (const auto & held : state.ckpt_trail) {
+                if (held == g) {
+                    covered = true;
+                    break;
+                }
+            }
+        }
+
+        // already named by the successor, or no longer in the store: nothing to hold, and nothing of ours to unref
+        if (covered || !packs_ckpt->ref(g)) {
+            continue;
+        }
+
+        state.ckpt_trail.push_back(g);
+    }
+
+    while ((int) state.ckpt_trail.size() > ckpt_trail_keep) {
+        size_t shallowest = 0;
+
+        for (size_t i = 1; i < state.ckpt_trail.size(); i++) {
+            if (state.ckpt_trail[i].key.pos_lo < state.ckpt_trail[shallowest].key.pos_lo) {
+                shallowest = i;
+            }
+        }
+
+        packs_ckpt->unref(state.ckpt_trail[shallowest]);
+        state.ckpt_trail.erase(state.ckpt_trail.begin() + shallowest);
+    }
+}
+
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::list<server_prompt_cache_state>::iterator it) {
     if (it->loading) {
         // a caller is inside this entry, waiting for its write or installing it. Dropping it here frees what that
@@ -2176,6 +2226,14 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
             packs_ckpt->unref(g);
         }
         it->ckpt_groups.clear();
+    }
+    if (packs_ckpt && !it->ckpt_trail.empty()) {
+        // held for a record that no longer exists: the conversation is leaving the tier, so there is nothing left to
+        // hand them to and they are punchable again from here
+        for (const auto & g : it->ckpt_trail) {
+            packs_ckpt->unref(g);
+        }
+        it->ckpt_trail.clear();
     }
 
     return states.erase(it);
@@ -2444,7 +2502,7 @@ size_t server_prompt_cache_wt_permit_default() {
 // the positions in between are states nothing reads
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
-        bool carry_missing = false, int band_tokens = 0) {
+        bool carry_missing = false, int band_tokens = 0, bool interval_names = false) {
     // the checkpoints are a list, and the file indexes them by position, so walk it once into something the
     // sort can order. ascending, as stored - which is the order the header lists them in
     std::vector<const common_prompt_checkpoint *> ckpts;
@@ -2461,18 +2519,35 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
     // how far past what the conversation already holds a new state would be. A conversation whose newest state is
     // already at or above that distance carries nothing new, and its record names the states the store has
+    //
+    // [wear] a closed gate used to return an empty list, which stopped the *naming* too - and naming a state the
+    // store already holds writes no bytes at all, so the interval cost a record its resume points for nothing.
+    // --cache-ckpt-interval-names keeps the naming and drops only the writing: nothing is carried, and a depth the
+    // store lacks is left out of the record exactly as an off gate leaves it out
+    bool naming_only = false;
+
     if (ckpt_tokens == 0) {
-        return sizes;
+        if (!interval_names || store == nullptr) {
+            return sizes;
+        }
+        naming_only = true;
     }
-    if (ckpt_tokens > 0 && recorded_depth > 0) {
+    if (!naming_only && ckpt_tokens > 0 && recorded_depth > 0) {
         int newest_depth = 0;
         for (const auto & c : ckpts) {
             newest_depth = std::max<int>(newest_depth, (int) c->n_tokens);
         }
         if (newest_depth - recorded_depth < ckpt_tokens) {
-            return sizes;
+            if (!interval_names || store == nullptr) {
+                return sizes;
+            }
+            naming_only = true;
         }
     }
+
+    // with the gate closed, a state the store lacks is not carried either: the point of the gate is that no state
+    // is written at this pass
+    const bool carry = carry_missing && !naming_only;
 
     std::vector<size_t> order(ckpts.size());
     std::iota(order.begin(), order.end(), 0);
@@ -2514,7 +2589,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             }
         }
 
-        if (!newest && store != nullptr) {
+        if (store != nullptr && (!newest || naming_only)) {
             // a state the store holds is named, not carried: the id is the one the header would give it. One it
             // does not hold costs its bytes, which is why only --cache-carry-ckpt-trail takes that trade
             cache_group_id id;
@@ -2526,7 +2601,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
             // a state an earlier pass has promised but not landed yet counts as here: asking exists() here left a
             // state the store was about to hold out of this record's list, and a reader then resumed one depth higher
-            if (!store->exists_or_pinned(id) && !carry_missing) {
+            if (!store->exists_or_pinned(id) && !carry) {
                 continue;
             }
         }
@@ -2548,7 +2623,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
                 id.key.pos_lo   = (llama_pos) ckpts[d]->n_tokens;
                 id.key.n_window = 1;
                 cache_pack_store::hash128(ckpts[d]->data_tgt.data(), dn, id.hash_hi, id.hash_lo);
-                if (!store->exists(id) && !carry_missing) {
+                if (!store->exists(id) && !carry) {
                     return sizes;
                 }
             }
@@ -2676,7 +2751,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
-                                                  packs_ckpt.get(), -1, 0, nullptr, carry_ckpt_trail, ckpt_band_tokens);
+                                                  packs_ckpt.get(), -1, 0, nullptr, carry_ckpt_trail, ckpt_band_tokens,
+                                                  ckpt_interval_names);
     const uint32_t version = l2_record_version(packs_ckpt != nullptr);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -2755,7 +2831,8 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens);
+                                                   ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
+                                                   ckpt_interval_names);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
 
     // the permit bounds what the writer may hold at once. a snapshot larger than the whole permit goes when
@@ -3050,7 +3127,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         : 0;
 
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens);
+                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
+                                                  ckpt_interval_names);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows
@@ -3365,14 +3443,19 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
     // for other entries too
     uint64_t uid = 0;
     for (const auto & state : states) {
-        if (state.dropped || state.resident || state.uid == 0) {
-            continue; // a resident entry is the normal save's business, not this one's, and one on its way out is
-                      // not here to be adopted
+        if (state.dropped || state.resident || state.broken || state.uid == 0) {
+            continue; // a resident entry is the normal save's business, not this one's, one on its way out is
+                      // not here to be adopted, and a broken record names groups the store has dropped
         }
-        if (!state.groups.empty()) {
+        if (!state.groups.empty() && !record_at_tip) {
             // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
             // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
             // eviction writes the whole state instead. The restore side reads these records fine
+            //
+            // [wear] with --cache-record-at-tip the reply-end record already covers this prompt to its tip (the
+            // length check above is the whole prompt, and the tail section carries the rows past the last window),
+            // so the release has nothing left to write: the entry's group list is the one the tier computed for the
+            // very prompt being saved here
             continue;
         }
         if (state.prompt.tokens.size() != prompt.tokens.size() ||
@@ -4356,7 +4439,7 @@ size_t server_prompt_cache::pending_release_tokens() const {
     return res;
 }
 
-void server_prompt_cache::release_superseded(const server_prompt_cache_state & state) {
+void server_prompt_cache::release_superseded(server_prompt_cache_state & state) {
     // strictly shorter, never the same length: an entry with the same tokens names the same file, so releasing it
     // here would unlink the file the entry that just landed points at - the write-through entry of a conversation
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
@@ -4374,6 +4457,12 @@ void server_prompt_cache::release_superseded(const server_prompt_cache_state & s
         }
         SRV_INF(" - L2: releasing a superseded snapshot of %d tokens (%.3f MiB) under the new %d-token one\n",
                 (int) it->prompt.tokens.size(), it->spill_bytes / (1024.0 * 1024.0), (int) state.prompt.tokens.size());
+
+        // the states it named are this conversation's, not the dead file's: hold them for the successor before the
+        // erase gives the references back, so the next record names those depths instead of writing them again
+        hold_ckpt_trail(state, it->ckpt_groups);
+        hold_ckpt_trail(state, it->ckpt_trail);
+
         it = erase(it);
     }
 }

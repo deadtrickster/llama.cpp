@@ -293,6 +293,9 @@ class ServerProcess:
     cache_stage_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
     cache_carry_ckpt_trail: bool | None = None  # [cache-trail] carry the checkpoint states the local store lacks
+    cache_ckpt_trail_keep: int | None = None    # [cache-wear] hold a superseded record's ckpt states for its successor
+    cache_ckpt_interval_names: bool | None = None  # [cache-wear] a closed ckpt interval still names stored states
+    cache_record_at_tip: bool | None = None     # [cache-wear] reply-end record covers the tip; release adopts it
     cache_pin_preamble: bool | None = None      # [preamble] checkpoint at the first user turn, pinned
     no_cache_idle_slots: bool = False
     pool_min_ctx: int | None = None   # [pool] --pool-min-ctx
@@ -637,6 +640,14 @@ class ServerProcess:
         if self.cache_carry_ckpt_trail is not None:
             server_args.extend(["--cache-carry-ckpt-trail" if self.cache_carry_ckpt_trail
                                 else "--no-cache-carry-ckpt-trail"])
+        if self.cache_ckpt_trail_keep is not None:
+            server_args.extend(["--cache-ckpt-trail-keep", self.cache_ckpt_trail_keep])
+        if self.cache_ckpt_interval_names is not None:
+            server_args.extend(["--cache-ckpt-interval-names" if self.cache_ckpt_interval_names
+                                else "--no-cache-ckpt-interval-names"])
+        if self.cache_record_at_tip is not None:
+            server_args.extend(["--cache-record-at-tip" if self.cache_record_at_tip
+                                else "--no-cache-record-at-tip"])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.pool_min_ctx is not None:
