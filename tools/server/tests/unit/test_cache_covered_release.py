@@ -5,14 +5,13 @@ import time
 import pytest
 from utils import *
 
-# [wear] a conversation the disk already holds must not be written out whole again. An evicted conversation that
-# comes back, grows a little and leaves its seat once more was written as a full state every turn: on darwin-0 that
-# was 58 records of one conversation growing 144k -> 250k tokens, ~8 GiB each, one per turn (354 GB/h of evict
-# writes). The prefix of every one of them was already in a record, and none of the writes said so.
+# [wear] a conversation the disk already holds must not be written out whole again. On darwin-0 that was 58
+# records of one conversation growing 144k -> 250k tokens, ~8 GiB each, one per turn (354 GB/h of evict writes);
+# every one of them wrote a prefix that a record already held.
 #
 # The shape below is that one in miniature: a conversation that outgrows its seat between turns, a tier that keeps
-# nothing in RAM (so every release writes), and whole-state records - the shape whose record carries no window list,
-# which is what production's disk held and what leaves a seat with nothing to continue from.
+# nothing in RAM (so every release writes), and whole-state records - the shape that leaves a seat with nothing to
+# continue from, which is what production's disk held.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
@@ -21,6 +20,9 @@ FOX = "The quick brown fox jumps over the lazy dog near the river bank while the
 PROMPT = FOX * 40
 # a second conversation, so the first one leaves its seat instead of being decoded again in place
 OTHER = "A passing remark, and the seat has to change hands."
+# and one that keeps the update loop turning while an idle clock runs: prompt_idle_write() is a pass, and a server
+# with no work sleeps through it
+NUDGE = "One more remark, so the loop keeps turning while the idle clock runs."
 
 GROUP_TOKENS = 32
 TURNS = 6
@@ -157,6 +159,56 @@ def test_a_covered_conversation_is_not_written_out_whole_again(tmp_path):
     assert got["main"] < 0.5 * one * TURNS, (
         f"the tier wrote {got['main']:.2f} MiB of sequence state for a conversation whose state is {one:.2f} MiB: "
         f"each release took a copy the next eviction had to write out again")
+
+
+def test_a_turn_through_the_ram_tier_writes_only_its_new_rows(tmp_path):
+    """The shape darwin-0 is in: a turn ends, the state goes into the RAM tier, and the idle clock writes it down.
+    That write used to carry the whole state again. Two turns, no eviction: the second write must be the rows the
+    disk does not hold plus the little a span cannot carry, not the state a second time."""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    log = str(tmp_path / "server.log")
+
+    # a RAM tier that holds the state, and an idle clock short enough for a test: the write under test is the one
+    # --cache-idle-write-seconds makes, not an eviction's. Room for both turns, so no eviction muddies the count
+    server = make_server(cache, log, cache_ram=32, idle_write_seconds=1)
+    server.start()
+    prompt = PROMPT
+    try:
+        for n in range(2):
+            body = complete(server, prompt)
+            prompt = prompt + body["content"] + f" Filler for turn {n}, the river went on and a boat passed by. "
+            # the seat changes hands, so the conversation is in the RAM tier and the idle clock starts
+            complete(server, OTHER, cache_prompt=False)
+            time.sleep(2.2)   # past the idle clock, so the write is due
+            complete(server, NUDGE, cache_prompt=False)   # a pass, so the idle write runs
+            time.sleep(0.3)
+    finally:
+        server.stop()
+
+    text = read(log)
+    conv = [(int(n), float(mib)) for n, mib, _ in RECORD.findall(text) if int(n) > 100]
+
+    assert len(conv) >= 2, f"the conversation was written fewer than twice, so nothing was compared: {conv}"
+
+    # the first record is the state; every later one is what the disk did not already hold. At this scale the
+    # record is almost all of the state a span cannot carry (a tenth of the whole thing here), so the sizes, not a
+    # ratio to the tokens this turn added, are what say the state was not written again
+    first = conv[0][1]
+    later = [mib for _, mib in conv[1:]]
+
+    assert max(later) <= 0.3 * first, (
+        f"a turn wrote {max(later):.2f} MiB of a conversation whose state is {first:.2f} MiB: the idle write "
+        f"carried the whole state again for the tokens this turn added ({conv})")
+    assert sum(mib for _, mib in conv) <= 1.4 * first, (
+        f"the conversation's state was paid for more than once across two turns: {sum(mib for _, mib in conv):.2f} "
+        f"MiB written for a {first:.2f} MiB state ({conv})")
+
+    # the idle clock found the record the release had already written, which is what makes the second turn cost
+    # nothing: the write that used to carry the state is the one that has to say so
+    assert "are already on disk, not writing the state again" in text or "the release writes nothing" in text, (
+        f"the idle write never saw a record to stand on:\n" + "\n".join(
+            [l for l in text.splitlines() if "L2:" in l and ("record" in l or "spilled" in l)][-6:]))
 
 
 def test_a_covered_release_still_restores_the_same_depth(tmp_path):
