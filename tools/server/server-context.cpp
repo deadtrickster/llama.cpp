@@ -605,6 +605,7 @@ struct server_sequence {
 
     server_slot_stats     stats;
     std::vector<uint64_t> n_accepted_per_pos;
+    std::vector<uint64_t> n_draft_pos_attempt;
 
     std::vector<common_adapter_lora_info> lora;
 
@@ -639,6 +640,7 @@ struct server_sequence {
         spec_ckpt.clear();
         stats = {};
         n_accepted_per_pos.clear();
+        n_draft_pos_attempt.clear();
     }
 };
 
@@ -679,6 +681,39 @@ static std::string div_token_ids(const server_tokens & toks, int lo, int n) {
     return out;
 }
 
+// What a speculative round costs, measured rather than modelled: the wall ms of a round at a given number of
+// verify rows and a given KV depth. A deeper draft adds a row per token to the verify batch and one more draft
+// pass, and the step is not linear in rows - at a few rows the weights are read once per row, past a cliff the
+// group shares the read - so the cheapest draft per token moves with the concurrency and is not the deepest
+struct server_round_cost {
+    static constexpr int n_row    = 32; // verify rows in the group
+    static constexpr int n_bucket = 32; // how deep the seats are, 8192 tokens per bucket
+
+    // ewma of the round's ms; 0 means this shape has never run
+    float ms[n_row][n_bucket] = {};
+
+    static int row_of(int n) {
+        if (n < 0) {
+            return 0;
+        }
+        return n < n_row ? n : n_row - 1;
+    }
+
+    static int bucket_of(int n_tokens) {
+        const int b = n_tokens / 8192;
+        return b < n_bucket ? b : n_bucket - 1;
+    }
+
+    void add(int n_rows, int n_tokens, float ms_round) {
+        float & cell = ms[row_of(n_rows)][bucket_of(n_tokens)];
+        cell = cell > 0.0f ? 0.9f * cell + 0.1f * ms_round : ms_round;
+    }
+
+    // exact shape or nothing: a marginal cost made of two different shapes is not a price
+    float at(int n_rows, int n_tokens) const {
+        return ms[row_of(n_rows)][bucket_of(n_tokens)];
+    }
+};
 
 struct server_slot {
     int id;
@@ -747,6 +782,11 @@ struct server_slot {
     // else the literal cap. One rung down per window under 0.25 accepted, one up per window at/above 0.50
     int         spec_adapt_level = 0;
     int         spec_adapt_cap   = 0;
+
+    // [--spec-cost-depth] the shape this seat's last round ran at, so a pick prices one more draft token against
+    // a round that happened rather than against a model
+    int         cost_last_rows  = 0;
+    int         cost_last_draft = 0;
 
     // [--spec-device-round] this seat reads its round's verdict from the device's own picks. Config, not state:
     // every seat has it, and a round that cannot (a grammar, pre-sampling logprobs, rejection) falls back
@@ -1029,6 +1069,10 @@ struct server_slot {
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
+
+    // draft tokens offered at each position. A depth that was never offered has no acceptance and must not be
+    // divided by the steps that ran at another depth, so the two counters travel together
+    std::vector<uint64_t> n_draft_pos_attempt;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -1423,6 +1467,7 @@ struct server_slot {
             s.spec_synth_rng         = spec_synth_rng;
             s.stats                  = stats;
             s.n_accepted_per_pos     = n_accepted_per_pos;
+            s.n_draft_pos_attempt    = n_draft_pos_attempt;
             s.lora                   = lora;
             s.n_decoded_at_suspend   = (int) stats.n_gen;
             s.next_yield_at          = next_yield_at;
@@ -1534,6 +1579,7 @@ struct server_slot {
         spec_synth_rng         = s.spec_synth_rng;
         stats                  = s.stats;
         n_accepted_per_pos     = s.n_accepted_per_pos;
+        n_draft_pos_attempt    = s.n_draft_pos_attempt;
         lora                   = s.lora;
         next_yield_at          = s.next_yield_at;
 
@@ -2357,13 +2403,6 @@ private:
         fp += "|n_max="  + std::to_string(params_base.speculative.draft.n_max);
         fp += "|n_min="  + std::to_string(params_base.speculative.draft.n_min);
 
-        // --spec-cost-depth allocates those rows for the deepest round it may choose rather than for n_max, so
-        // the blob is a different shape under the same n_max. Named only when the two differ, or every boot
-        // that has the flag off would lose the records it wrote before it had it on
-        if (params_base.speculative.rs_depth_alloc() != (uint32_t) params_base.speculative.draft.n_max) {
-            fp += "|rs_alloc=" + std::to_string(params_base.speculative.rs_depth_alloc());
-        }
-
         for (const auto & type : params_base.speculative.types) {
             fp += "|spec=" + type;
         }
@@ -2434,6 +2473,17 @@ private:
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+
+        // [--spec-cost-depth] the ceiling it asks for is folded into n_max here, at the point where every buffer
+        // that depends on the depth is still ahead: the rollback rows a draft needs are laid out from n_max and
+        // are part of the state blob's shape, so a depth chosen later could not grow them. The picker then only
+        // ever shortens a draft, and the cache key that names n_max names the deepest round too
+        if (params_base.speculative.draft.cost_depth_max > params_base.speculative.draft.n_max) {
+            SRV_INF("spec: --spec-cost-depth %d is above --spec-draft-n-max %d, drafting to %d and sizing the "
+                    "state rows for it\n", params_base.speculative.draft.cost_depth_max,
+                    params_base.speculative.draft.n_max, params_base.speculative.draft.cost_depth_max);
+            params_base.speculative.draft.n_max = params_base.speculative.draft.cost_depth_max;
+        }
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -7752,6 +7802,11 @@ private:
     int64_t n_decode      = 0;
     int64_t n_post_decode = 0;
     int64_t n_sampl       = 0;
+
+    // [spec-cost] the measured price of a round, and the draft time of the round in flight: the draft happens
+    // before the batch is built, and it joins the verify time where the round is priced
+    server_round_cost round_cost;
+    float             t_draft_ms = 0.0f;
 // #define DEBUG_TIMINGS
 #ifdef DEBUG_TIMINGS
     struct scoped_timer {
@@ -8694,6 +8749,24 @@ private:
                         }
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) (ggml_time_us() - t_decode_us));
+
+                        // [spec-cost] the round's price at the shape it ran at. Only a pure-decode view: a view
+                        // carrying prompt tokens is priced by its chunk, not by its rows
+                        if (params_base.speculative.draft.cost_depth_max > 0 && n_prompt == 0 && n_gen > 0) {
+                            int n_depth = 0;
+
+                            // only the seats inside this view ran a round of this shape
+                            iterate(slots, [&](server_slot & s) {
+                                if (s.state == SLOT_STATE_GENERATING && s.i_batch >= off && s.i_batch < off + n_tokens) {
+                                    n_depth = std::max(n_depth, s.prompt.n_tokens());
+                                    s.cost_last_rows = n_gen;
+                                }
+                            });
+
+                            round_cost.add(n_gen, n_depth,
+                                (float) (ggml_time_us() - t_decode_us) / 1000.0f + t_draft_ms);
+                            t_draft_ms = 0.0f;
+                        }
                     }
 
                     // move the head of the batch forward with the number of tokens we just processed
@@ -8934,6 +9007,11 @@ private:
                     n_draft_max = std::min(n_draft_max, slot.spec_adapt_cap);
                 }
 
+                // [--spec-cost-depth] and the depth this seat can afford at the shape its rounds run at
+                if (n_draft_max > 0 && params_base.speculative.draft.cost_depth_max > 0) {
+                    n_draft_max = cost_pick_depth(slot, n_draft_max);
+                }
+
                 // a draft starts from the last accepted token; without one the draft would read a junk id
                 if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {
                     SLT_WRN(slot, "%s", "no sampled token yet, not drafting this step\n");
@@ -8984,9 +9062,14 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_draft_us = ggml_time_us();
+
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+
+            // a deeper draft is one more pass like this one, so it belongs in the round's price
+            t_draft_ms = (float) (ggml_time_us() - t_draft_us) / 1000.0f;
         }
 
         // make checkpoints if needed
@@ -10296,6 +10379,55 @@ private:
         return true;
     }
 
+    // [--spec-cost-depth] the depth that pays best for this seat now. One more draft token is one more draft
+    // pass plus one more row in the group's verify batch, and that price is not constant: the draft that is
+    // nearly free at conc 3 is expensive at conc 1. The gain is the seat's own per-position acceptance, the
+    // price is the measured round at the shape this seat's last round ran at. A shape that has never been
+    // measured prices nothing, and then the configured depth stands
+    int cost_pick_depth(const server_slot & slot, int n_max) const {
+        const int d_cap  = std::min(n_max, params_base.speculative.draft.cost_depth_max);
+        const int bucket = slot.prompt.n_tokens();
+        const int base   = std::max(0, slot.cost_last_rows - slot.cost_last_draft);
+
+        const float m_base = round_cost.at(base, bucket);
+
+        if (m_base <= 0.0f || slot.n_draft_pos_attempt.empty()) {
+            return n_max;
+        }
+
+        int    best       = d_cap;
+        double best_score = -1.0;
+        double reach      = 1.0;
+        double expect     = 0.0;
+
+        for (int d = 1; d <= d_cap; ++d) {
+            const uint64_t att = (size_t) (d - 1) < slot.n_draft_pos_attempt.size()
+                ? slot.n_draft_pos_attempt[d - 1] : 0;
+            const uint64_t acc = (size_t) (d - 1) < slot.n_accepted_per_pos.size()
+                ? slot.n_accepted_per_pos[d - 1] : 0;
+
+            // a position never offered has no measured acceptance, so nothing can be expected of it
+            reach *= att > 0 ? std::min(1.0, (double) acc / (double) att) : 0.0;
+            expect += reach;
+
+            const float m = round_cost.at(base + d, bucket);
+
+            if (m <= m_base) {
+                continue; // unmeasured, or not slower than the base: no price to divide by
+            }
+
+            const double score = expect / (double) (m - m_base);
+
+            // strictly greater, so a tie goes to the shallower draft
+            if (score > best_score) {
+                best_score = score;
+                best = d;
+            }
+        }
+
+        return best;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -10626,6 +10758,9 @@ private:
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
+            // the depth this round offered, which is the base the next pick adds its rows to
+            slot.cost_last_draft = (int) n_draft;
+
             GGML_ASSERT(n_draft > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
@@ -10812,6 +10947,15 @@ private:
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
+            }
+
+            if (params_base.speculative.draft.cost_depth_max > 0) {
+                if (slot.n_draft_pos_attempt.size() < n_accepted_per_pos.size()) {
+                    slot.n_draft_pos_attempt.resize(n_accepted_per_pos.size(), 0);
+                }
+                for (size_t i = 0; i < n_draft && i < slot.n_draft_pos_attempt.size(); ++i) {
+                    slot.n_draft_pos_attempt[i]++;
+                }
             }
 
             // add accepted tokens to the prompt
