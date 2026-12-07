@@ -10,7 +10,9 @@ from utils import *
 # windows from. Production (darwin-0, rel-30, 90 min): 363 GB of 424 GB written were such whole states, one
 # 144k-250k token conversation costing 6-8 GB a turn for a few thousand new tokens.
 #
-# --cache-spill-grouped splits the entry's blob into the same row groups a seat writes, by position, and the
+# --cache-covered-release takes the record from the seat at the release, so the eviction of a covered entry writes
+# nothing; these tests turn it off to reach the entries it does not cover (a record trimmed away, a whole-state
+# record, an entry restored from RAM). --cache-spill-grouped splits the entry's blob into the same row groups a seat writes, by position, and the
 # record names them: the windows the last record wrote are already in the packs and are not written again.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
@@ -59,6 +61,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.cache_write_at_reply_end = "off"
     sp.cache_ram = 256
     sp.idle_write_seconds = 1
+    sp.cache_covered_release = False
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "1"}
     for k, v in kw.items():
@@ -199,20 +202,25 @@ def test_off_writes_whole(tmp_path):
 CKPT_NAMED = re.compile(r"\+\s+(\d+) checkpoint state\(s\) named, (\d+) new, ([0-9.]+) MiB written")
 
 
-def test_a_write_from_ram_keeps_to_the_checkpoint_interval(tmp_path):
-    """--cache-ckpt-tokens N: a new checkpoint state is written at most every N tokens of the conversation. The
-    seat's records kept to it; a write from RAM passed -1 and carried the newest state and the missing band every
-    time, so each turn of a long conversation wrote ~3 states (375 MiB on darwin) the interval was meant to save.
-    The states the store already holds are still named, so a restore resumes as deep as the store allows"""
+RECORD_ANY = re.compile(r"L2: (?:spilled|wrote through)\s+(\d+) tokens")
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_a_record_keeps_to_the_checkpoint_interval(tmp_path, covered):
+    """--cache-ckpt-tokens N: a new checkpoint state is written at most every N tokens of the conversation, counted
+    from the newest state the store holds. A write from RAM passed -1, and a release counted from the seat's
+    write-through cursor, which is 0 with write-through off: either way the gate stayed open and each turn of a long
+    conversation wrote ~3 states (375 MiB on darwin). Inside the interval the stored states are still named, so a
+    restore resumes as deep as the store allows"""
     cache = str(tmp_path / "k")
     os.makedirs(cache)
     log = str(tmp_path / "k.log")
-    got = drive(cache, log, turns=4, cache_ckpt_tokens=512)
+    got = drive(cache, log, turns=4, cache_ckpt_tokens=512, cache_covered_release=covered)
 
     text = read(log)
     recs = []
     for line in text.splitlines():
-        m = SPILLED.search(line)
+        m = RECORD_ANY.search(line)
         if m:
             recs.append([int(m[1]), None])
             continue
@@ -223,8 +231,8 @@ def test_a_write_from_ram_keeps_to_the_checkpoint_interval(tmp_path):
     conv = [r for r in recs if r[0] > 100]
     assert len(conv) >= 3, (recs, got)
 
-    # the first write opens the interval; the later ones are 12 tokens past it and write no state
+    # the first record opens the interval; the later ones are 12 tokens past it and write no state
     later = [r[1] for r in conv[1:]]
-    assert all(c is not None and c[1] == 0 for c in later), f"a write from RAM inside the interval wrote states: {recs}"
+    assert all(c is not None and c[1] == 0 for c in later), f"a record inside the interval wrote states: {recs}"
     # and still names what the store holds, so the record keeps its resume points
     assert all(c[0] > 0 for c in later), recs

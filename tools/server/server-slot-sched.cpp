@@ -2144,6 +2144,39 @@ static int l2_stored_ckpt_depth(const server_prompt & prompt, cache_pack_store *
     return depth;
 }
 
+// [wear] the same, asked of every record too: the seat's own list thins the states an older record wrote, and a
+// state is this conversation's as long as its depth is inside the prefix the record shares with it
+int server_prompt_cache::stored_ckpt_depth(const server_prompt & prompt) const {
+    if (!packs_ckpt) {
+        return 0;
+    }
+
+    int depth = l2_stored_ckpt_depth(prompt, packs_ckpt.get());
+
+    for (const auto & st : states) {
+        if (st.from_peer || st.dropped) {
+            continue;
+        }
+        int top = 0;
+        for (const auto & id : st.spilled_ckpt_named) {
+            if (id.hash_hi != 0 || id.hash_lo != 0) {
+                top = std::max<int>(top, id.key.pos_lo);
+            }
+        }
+        if (top <= depth) {
+            continue;
+        }
+        const int lcp = (int) st.prompt.tokens.get_common_prefix(prompt.tokens);
+        for (const auto & id : st.spilled_ckpt_named) {
+            if ((id.hash_hi != 0 || id.hash_lo != 0) && id.key.pos_lo <= lcp && id.key.pos_lo > depth) {
+                depth = id.key.pos_lo;
+            }
+        }
+    }
+
+    return depth;
+}
+
 // the selected checkpoints' states, in the order the header lists their checkpoints. With a checkpoint store each
 // state is named by its depth and its hash, and only the ones the store does not hold yet are copied for the
 // writer to append: a state is written once however many records name it. Without one they go inline into the
@@ -2263,13 +2296,13 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
     // [wear] --cache-ckpt-tokens holds here too: a long conversation's entry goes down once per turn, and the
-    // interval counts from the newest state the store already holds for it. Inside it, the stored ones are named
+    // interval counts from the newest state the store already holds for it
     const int ckpt_gate = ckpt_tokens > 0 && packs_ckpt ? ckpt_tokens : -1;
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
                                                   packs_ckpt.get(), ckpt_gate,
-                                                  ckpt_gate > 0 ? l2_stored_ckpt_depth(state.prompt, packs_ckpt.get()) : 0,
+                                                  ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
-                                                  ckpt_interval_names || ckpt_gate > 0);
+                                                  ckpt_interval_names);
     const uint32_t version = l2_record_version(packs_ckpt != nullptr);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
@@ -2709,8 +2742,12 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         ? llama_state_seq_get_size_ext(ctx_dft, seq_id, draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE)
         : 0;
 
+    // [wear] the seat's cursor only moves with write-through, so a release with it off counted from 0 and the gate
+    // never closed. The store knows what this conversation has; inside the interval its states are named
+    const bool ckpt_gate = ckpt_tokens > 0 && packs_ckpt != nullptr;
+    const int  ckpt_from = ckpt_gate ? std::max(recorded_ckpt, stored_ckpt_depth(prefix)) : recorded_ckpt;
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
-                                                  ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
+                                                  ckpt_tokens, ckpt_from, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk

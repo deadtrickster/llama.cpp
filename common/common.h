@@ -769,7 +769,7 @@ struct common_params {
     // instead of naming none. Naming a stored state writes no bytes, so with this the interval is a write cadence
     // and not a coverage cliff: the record keeps the resume points the store has, it only stops adding new ones.
     // false = a closed gate drops the whole trail, which is what it did before the flag
-    bool cache_ckpt_interval_names = false;
+    bool cache_ckpt_interval_names = true;
     // [wear] hold a superseded record's ROW groups for the longer record that replaced it. A whole-state snapshot
     // covers those rows inside its own file but names no window list, so the record that dies was the only namer of
     // them, the next punch takes the bytes, and the seat still writing the conversation - whose cursor names those

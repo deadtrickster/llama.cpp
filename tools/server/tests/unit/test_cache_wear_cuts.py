@@ -213,7 +213,8 @@ def test_a_closed_ckpt_interval_still_names_the_states_the_store_holds(tmp_path)
     os.makedirs(b)
 
     # an interval no conversation of this size ever reaches: the gate closes after the first state
-    base = drive_conversation(a, str(tmp_path / "closed.log"), cache_ckpt_tokens=100000)
+    base = drive_conversation(a, str(tmp_path / "closed.log"), cache_ckpt_tokens=100000,
+                              cache_ckpt_interval_names=False)
     kept = drive_conversation(b, str(tmp_path / "closed-named.log"), cache_ckpt_tokens=100000,
                              cache_ckpt_interval_names=True)
 
