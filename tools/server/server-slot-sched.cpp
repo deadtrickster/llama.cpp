@@ -4872,9 +4872,8 @@ size_t server_prompt_cache::pending_release_tokens() const {
 }
 
 // [near-superseded] a longer record that covers at least `pct` per cent of an older one's own tokens makes the older
-// one a stale depth: a restore of its prompt resumes from the shared prefix and prefills only its tail, which is the
-// trade --cache-near-superseded makes. Integer arithmetic on purpose - a float comparison at the boundary of 95% of
-// 260,000 tokens decides a file's fate
+// one a stale depth: a restore of its prompt resumes from the shared prefix and prefills only its tail. The arithmetic
+// is integer on purpose - 95% of 260,000 tokens decides a file's fate, and a float at the boundary does not
 static bool l2_near_superseded(size_t lcp, size_t n_older, int pct, int min_tokens) {
     if (pct <= 0 || n_older == 0 || lcp >= n_older) {
         return false; // off, or the whole record is covered and that is the exact-prefix rule's business
@@ -6152,9 +6151,9 @@ struct l2_prefix_scan {
     bool   media = false; // the text alone agreed with a longer record and an image inside the span did not
 };
 
-// [near-superseded] what the test asked before this: the text tokens, images stripped. It is kept for one purpose -
-// saying how often the whole prompt disagrees with it, which is the count a dry run reports and the reason the
-// comparison is not on text tokens
+// [near-superseded] the comparison on text tokens, images stripped: the old test, and what a near verdict would be
+// without the images. Kept only to count how often the whole prompt disagrees with it, which is what a dry run
+// reports and why the scan is not on text tokens
 static bool l2_text_prefix_agrees(const server_tokens & a, const server_tokens & b, int pct, int min_tokens) {
     const auto ta = a.get_text_tokens();
     const auto tb = b.get_text_tokens();
@@ -6447,13 +6446,13 @@ void server_prompt_cache::index_disk() {
               [](const candidate & a, const candidate & b) { return a.n_tokens > b.n_tokens; });
 
     std::vector<l2_prefix_root> roots;
-    size_t n_superseded = 0;
-    size_t n_near       = 0;
-    size_t n_media_kept = 0;
-    size_t n_reaped     = 0;
+    size_t n_superseded   = 0;
+    size_t n_near         = 0;
+    size_t n_media_kept   = 0;
+    size_t n_reaped       = 0;
     size_t n_reaped_bytes = 0;
-    size_t n_grouped    = 0;
-    size_t n_torn       = 0;
+    size_t n_grouped      = 0;
+    size_t n_torn         = 0;
 
     // a record whose header cannot be read is put aside under a name nothing matches: it stays for whoever wants
     // to look at it, and no later start pays for it again. A peer's file is not ours to rename
@@ -6534,10 +6533,9 @@ void server_prompt_cache::index_disk() {
             continue;
         }
 
-        // [near-superseded] the whole prompt is compared, images included, and a longer record that covers almost
-        // all of this one makes it a stale depth of that record: its tail past the shared prefix is all a restore
-        // of its prompt has left to prefill. Text alone is not the test - two records whose screenshots differ are
-        // two conversations, and the scan says so rather than calling the older one a depth of the newer
+        // [near-superseded] the whole prompt is compared, images included: a longer record that covers almost all of
+        // this one makes it a stale depth, since its tail past the shared prefix is all a restore would prefill. On
+        // text alone two records whose screenshots differ would be one conversation
         const auto scan = l2_scan_prefix(c.idx->tokens, roots, near_superseded_pct, near_superseded_min_tokens);
 
         c.superseded = scan.kind != 0;
