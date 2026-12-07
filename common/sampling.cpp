@@ -729,6 +729,65 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 }
 
+// The round's verdict read from the device's own picks. What it saves is the vocab of logits per verify row:
+// at 150k tokens that is a copy plus a full pass through the host chain for every row, every round. The read of
+// all rows comes before any accept, so a row the device did not sample leaves the sampler untouched and the
+// caller's host fallback starts from the state it expects.
+std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    llama_synchronize(ctx);
+
+    // a grammar or a reasoning budget masks the distribution on the host, and the device chain has not seen
+    // either, so its picks are not the ones the host chain would have made
+    if (gsmpl->grmr || gsmpl->rbudget) {
+        return {};
+    }
+
+    std::vector<llama_token> ids(idxs.size());
+
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        ids[i] = llama_get_sampled_token_ith(ctx, idxs[i]);
+
+        if (ids[i] == LLAMA_TOKEN_NULL) {
+            return {};
+        }
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    std::vector<llama_token> result;
+    result.reserve(ids.size());
+
+    size_t i = 0;
+    for (; i < draft.size(); i++) {
+        common_sampler_accept(gsmpl, ids[i], true);
+
+        result.push_back(ids[i]);
+
+        // same rule as common_sampler_sample_and_accept_n: draft tokens past an EOG are not output
+        if (draft[i] != ids[i] || (llama_vocab_is_eog(vocab, ids[i]) && i + 1 < draft.size())) {
+            break;
+        }
+    }
+
+    if (i == draft.size()) {
+        common_sampler_accept(gsmpl, ids[i], true);
+
+        result.push_back(ids[i]);
+    }
+
+    return result;
+}
+
+bool common_sampler_backend_sampling(const struct common_sampler * gsmpl) {
+    // not the request's flag: a round asks for the device whether the request did or not. What rules the backend
+    // out is a grammar or a reasoning budget, which mask the distribution on the host, so a device pick would
+    // not be the pick this chain makes. Anything else the chain cannot run is caught by the row coming back
+    // LLAMA_TOKEN_NULL, and the round falls back
+    return gsmpl != nullptr && gsmpl->grmr == nullptr && gsmpl->rbudget == nullptr;
+}
+
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     for (size_t k = 0; k < n; ++k) {
         if (data[k].id == id) {
