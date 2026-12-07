@@ -109,6 +109,8 @@ add_library(${TARGET}
     reasoning-budget.h
     sampling.cpp
     sampling.h
+    shared-ram.cpp
+    shared-ram.h
     speculative.cpp
     speculative.h
     subproc.cpp

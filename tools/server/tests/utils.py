@@ -260,6 +260,9 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_ram_shared: str | None = None  # [shm-tier] one RAM budget for every process naming this file
+    cache_ram_shared_mib: int | None = None  # the region's size, used only when the file is created
+    cache_ram_host_floor_mib: int | None = None  # the MemAvailable the tier sheds to; 0 turns the shed off
     override_kv: str | None = None
     n_cache_reuse: int | None = None
     n_ctx_checkpoints: int | None = None
@@ -596,6 +599,12 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_ram_shared is not None:
+            server_args.extend(["--cache-ram-shared", self.cache_ram_shared])
+        if self.cache_ram_shared_mib is not None:
+            server_args.extend(["--cache-ram-shared-mib", self.cache_ram_shared_mib])
+        if self.cache_ram_host_floor_mib is not None:
+            server_args.extend(["--cache-ram-host-floor-mib", self.cache_ram_host_floor_mib])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.n_cache_reuse is not None:

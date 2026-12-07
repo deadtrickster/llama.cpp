@@ -1735,6 +1735,61 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-ram-shared"}, "PATH",
+        "[shm-tier] one RAM budget shared by every process that names this file: state this replica parks (a cache "
+        "entry, a checkpoint, a freed buffer) is restorable by any of them straight from RAM, with the disk tier "
+        "staying below. A bare name is /dev/shm/llama-<name>; the file is created on the first start and is not "
+        "deleted on exit, so a restart finds what was parked before it. Empty = off, which is the default: each "
+        "process then keeps its private pool and a peer's state costs it a disk read",
+        [](common_params & params, const std::string & value) {
+            params.cache_ram_shared = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_SHARED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-shared-mib"}, "N",
+        string_format("[shm-tier] the size in MiB of the region named by --cache-ram-shared, used when the file is "
+            "created (default: %d = the file's own size). Once the file exists its size is the budget for every "
+            "process that attaches it, and a request that differs from it is logged rather than honoured: two "
+            "replicas with different budgets would each evict what the other sized the tier for",
+            params.cache_ram_shared_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cache-ram-shared-mib must be >= 0");
+            }
+            params.cache_ram_shared_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_SHARED_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-host-mib"}, "N",
+        string_format("[host budget] one host-wide budget in MiB for everything the shared RAM tier costs the "
+            "machine: the region's runs plus every process's private state buffers and sequence copies. The number "
+            "lives in the region's header, so the replicas sharing it cannot hold two ideas of what the host can "
+            "spare, and a request that differs from it is logged (default: %d = the region's own size is the only "
+            "bound)",
+            params.cache_ram_host_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cache-ram-host-mib must be >= 0");
+            }
+            params.cache_ram_host_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_HOST_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-host-floor-mib"}, "N",
+        string_format("[host budget] the MemAvailable level in MiB the shared RAM tier sheds to before the machine "
+            "runs out: while available memory is below it, empty slabs and then the oldest parked records are "
+            "dropped and their pages go back to the host - the bytes stay on disk, so a restore costs a read and "
+            "not a conversation (default: %d = the region decides, which is 25 GiB or a quarter of the host, "
+            "whichever is smaller; 0 turns the shed off)",
+            params.cache_ram_host_floor_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cache-ram-host-floor-mib must be >= 0, or -1 to let the region decide");
+            }
+            params.cache_ram_host_floor_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_HOST_FLOOR_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-quantum"}, "N",
         string_format("[preempt] number of generated tokens after which a slot yields its seat to waiting work. The "
             "cells stay where they are, so it resumes producing an identical continuation from its own KV "
