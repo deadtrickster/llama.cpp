@@ -5971,8 +5971,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, resume = %7d, f_keep = %.3f, f_sim = %.3f\n",
                 it->prompt.tokens.size(), lcp_cur, restorable_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        // don't trash large prompts - but not one a recurrent request can resume from. the keep fraction asks
+        // how much of the entry survives, not whether it carries a checkpoint at or below where the request
+        // diverges; a long entry with a usable state near its head (a preamble state at the start of a long
+        // conversation) skipped here leaves a stateless entry to win the match at depth 0 and be refused by
+        // load(), re-prefilling the whole prompt from zero
+        if (f_keep_cur < 0.25f && !(state_recurrent && restorable_cur > 0)) {
             continue;
         }
 
