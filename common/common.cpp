@@ -2551,6 +2551,8 @@ struct state_buf_pool {
     static constexpr size_t LOCKED_CAP  = 24ull<<30;   // 24 GiB
     static constexpr size_t MAX_SLABS   = 12;
 
+    size_t            locked_cap     = LOCKED_CAP;   // what set_locked_cap moves; the default is the constant
+
     // Cap on how many BYTES the free slabs may hold, on top of the count. Measured 2026-09-18 on lab2x1:
     // with 262144-token conversations a slab is ~24 GB, twelve of them are ~290 GB, and the kernel
     // OOM-killed the server at 174 GB anonymous RSS while the prompt cache reported 45 GB - the rest was
@@ -2650,6 +2652,32 @@ struct state_buf_pool {
         if (locked_total >= cap) locked_total -= cap; else locked_total = 0;
     }
 
+    // unmap idle slabs, biggest first, until `need` fits under the lock cap; returns the bytes given back.
+    // mtx held. Idle slabs that were never pinned are left alone - they return no credit, and dropping them
+    // would cost reuse for nothing.
+    size_t reclaim_idle_for(size_t need) {
+        size_t freed = 0;
+        while (locked_total + need > locked_cap) {
+            auto worst = slabs.end();
+            for (auto it = slabs.begin(); it != slabs.end(); ++it) {
+                if (it->locked && (worst == slabs.end() || it->cap > worst->cap)) {
+                    worst = it;
+                }
+            }
+            if (worst == slabs.end()) {
+                break;
+            }
+            const slab out = *worst;
+            pooled_total -= out.cap;
+            slabs.erase(worst);
+            munlock(out.ptr, out.cap);
+            if (locked_total >= out.cap) locked_total -= out.cap; else locked_total = 0;
+            munmap(out.ptr, out.cap);
+            freed += out.cap;
+        }
+        return freed;
+    }
+
     uint8_t * fresh(size_t need, bool & locked_out) {
         void * p = mmap(nullptr, need, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
@@ -2662,8 +2690,14 @@ struct state_buf_pool {
             std::lock_guard<std::mutex> lk(mtx);
             live_total += need;
             n_live++;
-            if (locked_total + need > LOCKED_CAP) {
+            // VmLck charges a live slab and an idle one to the same cap, and warm slabs are only a speed: the
+            // destination a device is about to write into outranks the free list, which pays for it instead
+            const size_t reclaimed = reclaim_idle_for(need);
+            if (locked_total + need > locked_cap) {
                 why = "over the locked cap";
+                if (reclaimed) {
+                    why += ", after giving back " + std::to_string(reclaimed >> 20) + " MiB of idle slabs";
+                }
             } else {
                 errno = 0;
                 if (mlock(p, need) == 0) {
@@ -2708,6 +2742,12 @@ void common_state_buf_live_stats(size_t & n_live, size_t & bytes) {
 
 void common_state_buf_pool_set_cap(size_t bytes) {
     pool().trim_to(bytes);
+}
+
+void common_state_buf_pool_set_locked_cap(size_t bytes) {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    p.locked_cap = bytes;
 }
 
 common_state_buf::payload::~payload() {

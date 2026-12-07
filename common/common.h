@@ -1507,6 +1507,9 @@ void common_state_buf_pool_stats(size_t & n_slabs, size_t & bytes);
 // slabs currently owned by live buffers: their count and the bytes they map (what RSS sees for them)
 void common_state_buf_live_stats(size_t & n_live, size_t & bytes);
 void common_state_buf_pool_set_cap(size_t bytes);
+// the cap on how much this process pins, LOCKED_CAP by default. Only the tests move it: a real run
+// never does, and the server's VmLck is live + pooled, so the idle free list spends that cap too
+void common_state_buf_pool_set_locked_cap(size_t bytes);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

@@ -12,11 +12,76 @@
 // No model, no server.
 
 #include "common.h"
+#include "log.h"
+
+#include <sys/resource.h>
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unistd.h>
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); return 1; } } while (0)
+
+static const size_t MIB = 1u << 20;
+
+// a pin can only be observed where the process is allowed to pin: under a small RLIMIT_MEMLOCK an
+// unlocked slab says something about the box and nothing about the pool, so those cases are skipped
+static bool may_lock(size_t bytes) {
+    struct rlimit r;
+    if (getrlimit(RLIMIT_MEMLOCK, &r) != 0) {
+        return false;
+    }
+    return r.rlim_cur == RLIM_INFINITY || r.rlim_cur >= bytes;
+}
+
+// common_log prints from its own worker thread, so a capture flushes the log before fd 2 goes back -
+// a warning still queued at the swap would land on the console and read as silence
+struct log_capture {
+    std::FILE * tmp   = nullptr;
+    int         saved = -1;
+
+    log_capture() {
+        tmp = tmpfile();
+        fflush(stderr);
+        saved = dup(fileno(stderr));
+        if (tmp && saved >= 0) {
+            dup2(fileno(tmp), fileno(stderr));
+        }
+    }
+
+    ~log_capture() {
+        if (saved >= 0) {
+            dup2(saved, fileno(stderr));
+            close(saved);
+        }
+        if (tmp) {
+            fclose(tmp);
+        }
+    }
+
+    std::string text() {
+        common_log_flush(common_log_main());
+        fflush(stderr);
+        if (saved >= 0) {
+            dup2(saved, fileno(stderr));
+            close(saved);
+            saved = -1;
+        }
+        std::string out;
+        if (tmp) {
+            char chunk[4096];
+            size_t n = 0;
+            rewind(tmp);
+            while ((n = fread(chunk, 1, sizeof(chunk), tmp)) > 0) {
+                out.append(chunk, n);
+            }
+            fclose(tmp);
+            tmp = nullptr;
+        }
+        return out;
+    }
+};
 
 int main() {
     const size_t sz = 4u << 20;
@@ -74,6 +139,59 @@ int main() {
             CHECK(c.data()[i] == 0x11, "the fresh slab is not writable at %zu", i);
         }
     }
+
+    // 5. the lock cap is spent by live AND idle slabs - the server's VmLck is exactly live + pooled - so a
+    // save has to be able to take the cap back from slabs nobody is holding. The crashed run of 2026-12-07
+    // was at live 8710 + pooled 12306 MiB of a 24576 MiB cap when a 5.2 GiB destination could not be pinned.
+    if (may_lock(128 * MIB)) {
+        common_state_buf_pool_set_locked_cap(64 * MIB);
+        common_state_buf_pool_set_cap(32 * MIB);
+        {
+            common_state_buf warm;
+            warm.resize(32 * MIB);
+            warm.data()[0] = 0xa5;
+        } // 32 MiB idle in the free list, and pinned: it spends half of the lock cap
+
+        size_t n_idle = 0, b_idle = 0;
+        common_state_buf_pool_stats(n_idle, b_idle);
+        CHECK(b_idle >= 32 * MIB, "the released 32 MiB slab was not pooled (%zu MiB)", b_idle / MIB);
+
+        {
+            common_state_buf save;
+            save.resize(48 * MIB);              // 32 idle + 48 = 80 MiB, over the 64 MiB lock cap
+            CHECK(save.data() != nullptr, "a 48 MiB destination was not mapped at all");
+            CHECK(save.locked(), "a live destination went unpinned because idle slabs were holding the lock cap");
+            save.data()[0] = 0x5a;              // pinned or not, the slab has to be writable
+
+            common_state_buf_pool_stats(n_idle, b_idle);
+            CHECK(b_idle == 0, "the idle slab that blocked the pin is still pooled (%zu MiB)", b_idle / MIB);
+        }
+
+        // 6. the other edge: with no idle slab to take back, a need larger than the whole lock cap is still
+        // a usable buffer - unlocked and warned, never an error, because the fallback is what the tree runs on
+        common_state_buf_pool_set_cap(0);       // the free list gives up everything it holds
+        {
+            log_capture said;
+            common_state_buf big;
+            big.resize(96 * MIB);               // more than the entire 64 MiB lock cap
+            const bool pinned = big.locked();
+            big.data()[0] = 0x11;
+            const std::string text = said.text();
+
+            CHECK(big.data() != nullptr, "a need over the lock cap was refused instead of falling back");
+            CHECK(!pinned, "a 96 MiB slab claimed the pin under a 64 MiB lock cap");
+            CHECK(text.find("is not locked") != std::string::npos,
+                  "the cap refusal was swallowed: stderr held %zu bytes: %s", text.size(), text.c_str());
+            CHECK(text.find("over the locked cap") != std::string::npos,
+                  "the warning did not name the cap as the reason: %s", text.c_str());
+        }
+        common_state_buf_pool_set_cap(0);
+    } else {
+        printf("skip: RLIMIT_MEMLOCK is below %zu MiB, the pin cannot be observed here\n", (size_t) 128);
+    }
+
+    // the caps the pool starts with: a 64 MiB lock cap would starve every test that runs after this one
+    common_state_buf_pool_set_locked_cap(24ull << 30);
 
     // leave the process as we found it
     common_state_buf_pool_set_cap(64u << 20);
