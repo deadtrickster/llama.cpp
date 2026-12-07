@@ -282,6 +282,8 @@ class ServerProcess:
     cache_group_tokens: int | None = None
     cache_degrade_keep_draft: bool | None = None  # [cache-ladder] keep an entry's draft through the shedding rung
     cache_record_tokens: int | None = None
+    cache_respell: bool | None = None    # take the cached spelling of a reply the client re-sent, see --cache-respell
+    cache_hold_tip: bool | None = None   # keep a conversation's tip state in RAM until it leaves RAM
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
     cache_write_at_reply_end: str | None = None  # on (default) writes when a reply ends, off only at evict/stop
     cache_reap_seconds: int | None = None
@@ -626,6 +628,10 @@ class ServerProcess:
                                 else "--no-cache-degrade-keep-draft"])
         if self.cache_record_tokens is not None:
             server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
+        if self.cache_respell is not None:
+            server_args.extend(["--cache-respell" if self.cache_respell else "--no-cache-respell"])
+        if self.cache_hold_tip is not None:
+            server_args.extend(["--cache-hold-tip" if self.cache_hold_tip else "--no-cache-hold-tip"])
         if self.cache_record_shape is not None:
             server_args.extend(["--cache-record-shape", self.cache_record_shape])
         if self.cache_write_at_reply_end is not None:

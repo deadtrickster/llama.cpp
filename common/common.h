@@ -801,6 +801,17 @@ struct common_params {
     // [near-superseded] say what the rule would reap from --cache-dir and exit, without unlinking or opening
     // anything for writing: the dry run for a box that has the files but not the disk
     bool cache_near_superseded_report = false;
+    // [respell] where a returning prompt diverges inside the reply the record already carries, but the detokenized
+    // bytes of the two spellings are equal, keep the cached tokens and tokenize only what is past them. The prompt
+    // then extends the record instead of branching off it, which is what makes the next record supersede it. Off:
+    // the prompt is used as the client sent it, and a divergence inside the reply leaves a record nobody reads
+    bool cache_respell = false;
+    // [wear] keep the newest prompt-end and reply-end state in host RAM and write it only when the conversation
+    // leaves RAM (an eviction, --cache-idle-write-seconds, an unload or a shutdown). Agent turns arrive seconds
+    // apart, so most of those states are superseded before anything reads them. Off: one record per turn.
+    // A crash loses the states still held in RAM: one --cache-ckpt-tokens interval per conversation that already has
+    // a record, and everything of one that has not written its first yet
+    bool cache_hold_tip = false;
     // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
     // preamble a client re-sends with every conversation. It is the deepest state a conversation has, so a request
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of
