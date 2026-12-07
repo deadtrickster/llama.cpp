@@ -312,3 +312,92 @@ So the ordering of the two changes in the section above stands, with one correct
 the few-row/MMVQ ceiling so that 9-12 columns stay off plain MMQ would recover ~0.65 ms per step, which
 is worth having because it is a one-line change, but it is an order of magnitude smaller than the
 per-token weight traffic it is often mistaken for.
+
+## 6. The two buckets, kernel by kernel
+
+Section 3 buckets a conc-1 burst into six groups. Two of them are the targets of kernel work: attention
+(3.29 ms) and the GDN layers. Splitting them per kernel answers what is actually there to win.
+
+**Provenance**: the existing `winprof2` trace (card 1, release build, `darwin@1`, 115k depth), window
+`[164.096e9, 166.98e9]` ns trace-relative, which `winprof2.json` maps to the conc-1 round: 75 decode
+steps, `cache_n` 115207, acceptance 0.808, 2.92 tokens per step. Sum of `CUPTI_ACTIVITY_KIND_KERNEL`
+durations is **17.32 ms of GPU kernel time per step**, against the 18.89 ms GPU-busy burst of section 3 -
+the difference is inter-kernel gaps and memops, neither of which is in the table.
+
+| bucket | ms/step | share | launches/step |
+|---|---|---|---|
+| QSA mask round-trip | 1.626 | 9.4% | 23 |
+| QSA select (indexer + top-k) | 0.606 | 3.5% | 149 |
+| QSA kpool gather | 0.445 | 2.6% | 24 |
+| attention math (sparse + MTP head + rope) | 0.879 | 5.1% | 84 |
+| GDN (recurrence + prework) | 0.641 | 3.7% | 350 |
+| norms | 0.579 | 3.3% | 231 |
+| MoE (experts, select, reduce) | 2.762 | 15.9% | 195 |
+| Q8_0 gemv (R3, ssm_out, LM head) | ~6.0 | ~35% | 770 |
+| other state and elementwise | ~3.8 | ~22% | 1200 |
+
+The first three rows are the QSA part of the section-3 attention bucket; add the rope and the MTP head's
+dense attention over 115k and it is the 3.29 ms.
+
+### The mask round-trip is the largest single item
+
+| kernel | ms/step | launches/step | avg us |
+|---|---|---|---|
+| `flash_attn_mask_to_sparse_indices<1,false>` | 1.3154 | 11.7 | 111.98 |
+| `top_k_mask_kernel<__half>` | 0.2305 | 11.9 | 19.36 |
+| `top_k_radix_select<256,8>` (+ histogram, gather, init) | 0.4062 | 55.2 | 5.42 |
+| `lightning_indexer_kernel_vec<8,64,128,4,0>` | 0.1951 | 11.7 | 16.61 |
+| `flash_attn_ext_f16<256,256,1,8,...,sparse>` | 0.1995 | 11.7 | 16.99 |
+| `k_get_rows_float<__half,float>` (kpool gather) | 0.4452 | 23.8 | 18.69 |
+
+12 QSA layers, 3 queries per step. The graph builds the visible set as a **dense f16 row** (`fill(-inf)`
++ `top_k_mask` writing `n_sel` cells, 0.23 ms), and the attention kernel then **reads all 115207 columns
+of that row back** to recover the `n_sel` cells the selection already named (1.32 ms). The ids exist before
+the mask is built - `ggml_top_k` returns them at `qwen4exp.cpp:923` - and the mask base row is all zeros
+(`keep`, `:934`), so it carries nothing the ids do not.
+
+The scan is not just redundant, it is stranded: its grid is `(3,1,1)` blocks of 256 threads on 76 SMs,
+each walking 115207 columns in 57 chunks of 2048 with two `__syncthreads` per chunk. 230 KB in 112 us is
+2.1 GB/s from one block, with the rest of the card idle.
+
+So **1.546 ms of a 17.32 ms step (8.9%) is the trip from ids to dense mask and back**, and the attention
+math itself is only 0.20 ms. That puts SUSHI-SPEED item 4 at the top of its 0.5-1 ms estimate.
+
+The fix is in the backend, not the graph: at the FA node, when the mask is a `TOP_K_MASK` node and the
+tile is one query wide (`ncols1 == 1`), build the index list from that node's own `top_k` / `score` /
+`blocks` / `extra` instead of scanning its row. The candidates, the visibility test and the ascending
+order are the same, so the list is identical to the scan's; only the number of bytes touched changes
+(`n_sel` ids and one bit per mask column of shared memory instead of 230 KB of mask). `GGML_CUDA_QSA_SPARSE_IDS=1`
+enables it; off by default until it is measured end to end.
+
+### The GDN bucket
+
+| kernel | ms/step | launches/step | avg us |
+|---|---|---|---|
+| `gated_delta_net_cuda<128,0,0,1,4>` | 0.2446 | 35.7 | 6.85 |
+| `unary_op_kernel<&op_sigmoid>` (beta, and the MoE gates) | 0.1005 | 87.2 | 1.15 |
+| `scale_unary_kernel<&op_silu>` (conv output) | 0.0906 | 103.9 | 0.87 |
+| `unary_gated_op_kernel<&op_sigmoid>` (MoE shared gate) | 0.0760 | 50.5 | 1.50 |
+| `ssm_conv_f32<1,128,4>` | 0.0704 | 35.7 | 1.97 |
+| `unary_op_kernel<&op_softplus>` (alpha + `ssm_dt`) | 0.0558 | 35.2 | 1.58 |
+| `rms_norm_f32<float,32,1,1,0,0,1,float>` | 0.1507 | 71.4 | 2.11 |
+
+36 GDN layers per step (48 blocks, `full_attention_interval=4`). The recurrence is 35.7 launches/step,
+and everything at 35.7 or a multiple of it is GDN prework: the two q/k normalisations at 71.4 = 2 x 35.7,
+the conv and its silu, the beta sigmoid, the alpha softplus. Note that **`l2_norm_f32` appears nowhere in
+the trace** - the q/k norms run on `rms_norm_f32` with a flag, so the `l2_norm` kernel in the SUSHI-SPEED
+map is not what this tree dispatches.
+
+The GDN prework that a fused kernel could absorb is therefore about 0.35-0.45 ms/step (conv + silu +
+softplus + sigmoid + the two norms, plus their launch overhead at ~1.5 us each), which matches the
+-0.33 to -0.45 ms SUSHI-SPEED reports for the same fusion. The `k_bin_bcast<op_add/op_mul>` rows
+(0.39 ms/step) are shared with other nodes and are not attributable to GDN from this trace.
+
+### Why these numbers come from card 1
+
+Step 0 asked for a fresh trace on card 2. Card 2 is a 16 GiB RTX 4080 SUPER and darwin's GPU census is
+about 73 GB (67.95 GB NVFP4 experts + 5.17 GB Q8_0 R3), so nothing on card 2 can run it: `darwin@1`
+holds 95.3 GB on card 1 and `darwin@0` 93.0 GB on card 0. What card 2 *can* do is run the individual
+kernels at the exact shapes, because the two buckets above are shape-determined and need a few MB, not
+95 GB - and card 2 is the same GPU class as card 1, so a kernel-level A/B there transfers.
+
