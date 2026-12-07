@@ -426,6 +426,14 @@ struct server_prompt_cache {
     // that really carries one. find_better() ranks on l2_restorable_depth() for that reason.
     bool state_recurrent = false;
 
+    // [state-dtype] a stored state's recurrent half is bf16 rather than f32, which halves that stream. It travels
+    // in every state blob this cache takes and installs: a RAM entry, a checkpoint, a record, a yielded sequence
+    bool state_bf16 = false;
+
+    // the flags a state capture or install carries. A read needs nothing from it - every blob names its own
+    // dtype - but the size a write prices must be the size it produces, so the two always travel together
+    llama_state_seq_flags state_flags(llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE) const;
+
     size_t disk_size() const;
 
     // unlink a file of this tier, and refuse one that is not in this replica's directory: a peer's records are
