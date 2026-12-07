@@ -1971,6 +1971,16 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
             if ((sh.ne0_k > 0 && lay[i].k == nullptr) || (sh.ne0_v > 0 && lay[i].v == nullptr)) {
                 return false; // nothing has been grown yet
             }
+
+            // [grow] a tensor this layer does not have still gets one slot per stream, as the constructor and
+            // build() leave it: the indexer key cache has no V, and state_write_data indexes v_stream[stream] for
+            // every layer. Unfilled it is empty, and the next grow's copy of the layers drops even its capacity
+            if (sh.ne0_k == 0) {
+                lay[i].k_stream.resize(n_stream, nullptr);
+            }
+            if (sh.ne0_v == 0) {
+                lay[i].v_stream.resize(n_stream, nullptr);
+            }
         }
 
         prof.ctx += ggml_time_us() - t_ctx;
