@@ -76,6 +76,16 @@ public:
     bool seq_max_resize(uint32_t n_seq_max) override;
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] the hybrid's parts (attn, and its own indexer when it has one) plus this k-pool indexer cache,
+    // which resizes in lockstep with the attention cache and pays for it separately
+    std::string n_ctx_resize_report() const override {
+        std::string res = llama_memory_hybrid::n_ctx_resize_report();
+        const std::string kidx = mem_idx ? mem_idx->n_ctx_resize_report() : std::string();
+        if (!kidx.empty()) {
+            res = res.empty() ? std::string("kidx[") + kidx + ']' : res + " kidx[" + kidx + ']';
+        }
+        return res;
+    }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     // state write/load

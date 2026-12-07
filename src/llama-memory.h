@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <memory>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct llama_ubatch;
@@ -115,6 +116,25 @@ static inline int64_t llama_memory_min_cells_free(std::initializer_list<int64_t>
     return res;
 }
 
+// [pool] the resize reports of the parts of a composite memory, each under a tag and in brackets (a part is
+// itself a list of key=value pairs, so it needs delimiting). Empty parts are dropped.
+static inline std::string llama_memory_resize_report_join(std::initializer_list<std::pair<const char *, std::string>> parts) {
+    std::string res;
+    for (const auto & [tag, part] : parts) {
+        if (part.empty()) {
+            continue;
+        }
+        if (!res.empty()) {
+            res += ' ';
+        }
+        res += tag;
+        res += '[';
+        res += part;
+        res += ']';
+    }
+    return res;
+}
+
 struct llama_memory_i {
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
@@ -168,6 +188,12 @@ struct llama_memory_i {
     // [pool] bytes, per buffer type, that n_ctx_resize(n_ctx) would ADD: the KV rows of the new
     // cells, exact. Growth only - a shrink frees and reports nothing.
     virtual std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const { GGML_UNUSED(n_ctx); return {}; }
+
+    // [pool] what the last n_ctx_resize() did, as one key=value line of phase timings in ms. The library's own
+    // INFO never reaches a server running quieter than --verbose (common/log.cpp drops it), and a resize is the
+    // one event whose cost the caller has to see: this is how it gets there. "" when nothing has been resized.
+    // A composite concatenates its parts, each tagged with the cache that made them.
+    virtual std::string n_ctx_resize_report() const { return ""; }
 
     // [pool] KV cells this memory can still place, as the memory itself counts them: size minus used, the
     // minimum over every cell-backed cache it is made of (a composite is only as free as its fullest part).

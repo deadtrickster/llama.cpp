@@ -69,6 +69,13 @@ public:
 
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] the attention cache and the indexer report (the recurrent state holds no cells and says nothing)
+    std::string n_ctx_resize_report() const override {
+        return llama_memory_resize_report_join({
+            { "attn", mem_attn->n_ctx_resize_report() },
+            { "idx",  mem_idx  ? mem_idx->n_ctx_resize_report() : "" },
+        });
+    }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     void clear(bool data) override;

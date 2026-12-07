@@ -65,6 +65,10 @@ public:
 
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] the iSWA cache reports both of its halves; the recurrent state holds no cells
+    std::string n_ctx_resize_report() const override {
+        return llama_memory_resize_report_join({ { "attn", mem_attn->n_ctx_resize_report() } });
+    }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     void clear(bool data) override;
