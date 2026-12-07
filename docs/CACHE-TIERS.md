@@ -39,6 +39,9 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
 | `--cache-idle-write-seconds N` | seconds | no idle safety net | 60 |
 | `--cache-ckpt-tokens N` | tokens | 0 = only at eviction; -1 = every record | -1 |
 | `--cache-carry-ckpt-trail` | on/off | off = the newest state's bytes only | on |
+| `--cache-ckpt-trail-keep N` | states | a superseded record's states go punchable | 0 |
+| `--cache-ckpt-interval-names` | on/off | a closed `--cache-ckpt-tokens` gate stops the naming too | off |
+| `--cache-record-at-tip` | on/off | the reply-end record stops at the last whole window | off |
 | `--cache-pin-preamble` | on/off | off = no checkpoint at the first user turn | on |
 | `--cache-chunk-tokens N` | tokens | 0 = never chunk; -1 = no threshold | -1 |
 | `--cache-group-tokens N` | tokens | whole-state snapshots instead of row groups | 256 |
@@ -121,6 +124,34 @@ With the trail on (default) a record carries every state under `--cache-spill-ch
 cap, newest first; the content-addressed store writes each one once, so the extra bytes are paid only for
 positions this replica has not written before. `--no-cache-carry-ckpt-trail` restores the bytes-per-record
 rule, measured at 481 MiB for four states of a 200k-token conversation.
+
+### `--cache-ckpt-trail-keep`: what a record leaves behind when it is superseded
+
+A checkpoint state is kept alive by the records that name it. A longer record of the same conversation supersedes
+a shorter one, the states only the shorter one named lose their namer, the budget's next punch takes their bytes -
+and the next record's trail reaches those same depths, so it writes them again. A 37-minute production window wrote
+39,027 MiB of checkpoint states, and 148 of its 311 states were that re-write. With `N`, the successor takes the
+superseded record's `N` deepest states with it and lets each one go the moment a record names that depth itself.
+Measured on that shape at 12 and 16 turns: the 4 and 5 punches become none, the 36 and 46 states written become 34
+and 43, and the depths named are unchanged - the same resume points for fewer bytes. What it costs is occupancy:
+`N` states per live conversation, about 3.8 GiB at `N 3` across 20 conversations of a 500 GiB budget.
+
+### `--cache-ckpt-interval-names`: a closed gate still names what the store holds
+
+`--cache-ckpt-tokens N` asks for a new state only every `N` tokens, and a gate that closed returned no states at
+all - which stopped the *naming* as well as the writing, so a record stopped holding the states it could have
+named. Naming a state the store already holds copies nothing, so the interval was a coverage cliff that bought no
+bytes back. With the flag a closed gate still names the states the record carries and writes no more than before:
+over a conversation whose gate closed after its first state, 5 states named across 2 records became 21 across 18,
+at the same bytes per state.
+
+### `--cache-record-at-tip`: one record per reply, not two
+
+The record a reply ends with stopped at the last whole window, and the release a second later - the same
+conversation, now at its tip - wrote the state again: 125 MiB of `main` on the production model, with the first
+file superseded on the way. With the flag the reply-end record reaches the tip and carries the rows past the last
+window, so the release adopts that file and copies nothing. A boundary crossed mid-prefill keeps the window-aligned
+shape: a tail written there would only be rewritten at the next boundary.
 
 ### `--cache-pin-preamble`: a state at the end of the system/tools prefix
 

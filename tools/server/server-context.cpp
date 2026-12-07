@@ -733,7 +733,13 @@ struct server_slot {
         // [draft-state] a seat that drafts nothing records no draft either: a draft with no rows below the
         // conversation is what a later restore cannot use, so it is left out and the record stays one that a
         // restore can bring whole (see prompt_load)
-        return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, wt_n_tokens,
+        //
+        // [wear] with --cache-record-at-tip the reply-end record already covers this conversation to its tip, so the
+        // release offers the tier the depth that record reached rather than its own window-rounded cursor: that is
+        // what makes the file adoptable, and the release then copies nothing a second time
+        const int n_written = prompt_cache.record_at_tip ? std::max(wt_n_tokens, wt_n_recorded) : wt_n_tokens;
+
+        return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, n_written,
                 wt_groups.empty() ? nullptr : &wt_groups,
                 wt_draft_groups.empty() ? nullptr : &wt_draft_groups, must_save,
                 prompt_cache.ckpt_tokens, wt_ckpt_depth);
@@ -2764,6 +2770,14 @@ private:
             // [cache-trail] and whether a record carries the states this store lacks too, which is what keeps a
             // conversation's resume points through a replica hop or a disk round trip
             prompt_cache->carry_ckpt_trail = params_base.cache_carry_ckpt_trail;
+            // [wear] and how many of a superseded record's states the successor holds for it, so the next record
+            // names those depths instead of writing them again, and whether a closed --cache-ckpt-tokens gate keeps
+            // naming the states the store already holds (naming one writes nothing)
+            prompt_cache->ckpt_trail_keep      = params_base.cache_ckpt_trail_keep;
+            prompt_cache->ckpt_interval_names  = params_base.cache_ckpt_interval_names;
+            // [wear] and whether the reply-end record is the conversation's tip record, which is what lets the
+            // release adopt it rather than write the same state again
+            prompt_cache->record_at_tip        = params_base.cache_record_at_tip;
             // the dense band at the top of a record's trail is one grid span: that is the depth promise the grid
             // makes to a reader, and with the grid off the min-step is the only spacing the seat is held to
             prompt_cache->ckpt_band_tokens = params_base.checkpoint_grid > 0
@@ -3034,7 +3048,12 @@ private:
     // how far this conversation is known to have reached the disk tier, from whichever side holds its prompt:
     // the seat while it is driven, the record while it waits
     int seq_wt_written(const server_sequence & s) const {
-        return s.slot != nullptr ? s.slot->wt_n_tokens : s.wt_n_tokens;
+        const int cursor   = s.slot != nullptr ? s.slot->wt_n_tokens   : s.wt_n_tokens;
+        const int recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
+
+        // [wear] --cache-record-at-tip: a reply-end record reaches the conversation's tip, past the last whole window
+        // the cursor counts, so that file is the one the release should take instead of writing the state again
+        return prompt_cache != nullptr && prompt_cache->record_at_tip ? std::max(cursor, recorded) : cursor;
     }
 
     // the groups that written point was made of, or null when the conversation was written as whole states; the
@@ -7415,7 +7434,13 @@ private:
             slot.wt_groups.clear();
         }
 
-        const int n_snap = grouped
+        // [wear] --cache-record-at-tip: the forced record of a finished reply covers the conversation's tip, tail
+        // rows and all, so the release that follows it a second later has a file to adopt instead of writing the same
+        // state again. A boundary crossed mid-prefill keeps the window-aligned shape - a tail written there would be
+        // rewritten at the next boundary, which is wear for nothing
+        const bool at_tip = prompt_cache->record_at_tip && force;
+
+        const int n_snap = grouped && !at_tip
             ? (n / prompt_cache->group_tokens) * prompt_cache->group_tokens
             : n;
 
@@ -7460,7 +7485,7 @@ private:
 
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, slot.spec_off ? nullptr : ctx_dft, slot.seq_id, groups,
-                /*tail*/ false, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
+                /*tail*/ at_tip, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
                 L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
 
             if (staged > 0 && chosen_ckpt > 0) {

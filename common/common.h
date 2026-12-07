@@ -751,6 +751,22 @@ struct common_params {
     // only the newest state, and a client that rewrites the tail of its last turn then diverges below every state
     // the record left. Each state is written once, then deduped; off restores the bytes-first-record wear rule
     bool cache_carry_ckpt_trail = true;
+    // [wear] keep a superseded record's checkpoint states for the longer record that replaced it, up to N depths,
+    // newest first. A dead record is the only namer of the states it named, so they become punchable, and the
+    // conversation's next record writes the same state again to name that depth (measured: 148 of 311 states written
+    // in 38 min were such rewrites). The pin makes that a naming of bytes the store already holds, which costs
+    // nothing, and it lets go as soon as a record names the depth itself. 0 = a state lives only while a live
+    // record names it, which is what the tier did before
+    int32_t cache_ckpt_trail_keep = 0;
+    // [wear] when --cache-ckpt-tokens says no new state is due, name the checkpoint states the store already holds
+    // instead of naming none. Naming a stored state writes no bytes, so with this the interval is a write cadence
+    // and not a coverage cliff: the record keeps the resume points the store has, it only stops adding new ones.
+    // false = a closed gate drops the whole trail, which is what it did before the flag
+    bool cache_ckpt_interval_names = false;
+    // [wear] write the reply-end record at the conversation's tip instead of at its last whole window, and let the
+    // release adopt that file instead of writing the same conversation a second time one second later. One record
+    // per turn instead of two: the second one is a full state plus a trail, and it supersedes the first
+    bool cache_record_at_tip = false;
     // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
     // preamble a client re-sends with every conversation. It is the deepest state a conversation has, so a request
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of
