@@ -427,6 +427,11 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool kv_vmm;      // keep the KV buffers in a reserved address range, so that growing the cache maps pages
+                          // behind the same addresses instead of carrying every live row into a second set of buffers
+                          // CUDA only: a device that cannot reserve address space says so when the cache is built and
+                          // resizes the way it does today. needs a unified cache and a non-transposed V (-fa on),
+                          // because both of those put bytes of the cache past the cell count
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

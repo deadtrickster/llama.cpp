@@ -2582,8 +2582,9 @@ private:
         GGML_ASSERT(n_seq_max >= (uint32_t) params_base.n_parallel);
 
         // setup slots
-        SRV_INF("initializing, n_slots = %d, n_seq_max = %u, n_ctx_slot = %d, kv_unified = '%s'\n",
-                params_base.n_parallel, n_seq_max, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+        SRV_INF("initializing, n_slots = %d, n_seq_max = %u, n_ctx_slot = %d, kv_unified = '%s', kv_vmm = '%s'\n",
+                params_base.n_parallel, n_seq_max, n_ctx_slot(), params_base.kv_unified ? "true" : "false",
+                params_base.kv_vmm ? "true" : "false");
 
         if (pool_elastic()) {
             // [pool] start minimal and grow on demand. -c only sizes the ceiling
