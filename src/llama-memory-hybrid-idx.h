@@ -41,6 +41,9 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
+                            /* --kv-vmm: forwarded to the attention cache and to the indexer key cache, both of
+                               which grow with the pool */
+                     bool   vmm = false,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
     const layer_filter_cb & filter_attn_mmap = nullptr);

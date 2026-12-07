@@ -670,69 +670,6 @@ llama_model_glm5next::graph::graph(const llama_model & model, const llm_graph_pa
     ggml_build_forward_expand(gf, cur);
 }
 
-llama_memory_i * llama_model_glm5next::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
-    // the draft runs only the NextN block, so it gets a cache for that one layer. the trunk's
-    // cache would let the KDA layers take cells it can never roll back (n_rs_seq = 0), and a
-    // rejected draft then fails seq_rm
-    const bool mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_all > hparams.n_layer();
-
-    llama_memory_hybrid::layer_filter_cb filter_attn = [this, mtp_ctx](uint32_t il) {
-        if (mtp_ctx) {
-            return il >= hparams.n_layer() && il < hparams.n_layer_all;
-        }
-        return il < hparams.n_layer() && !hparams.is_recr(il);
-    };
-    llama_memory_hybrid::layer_filter_cb filter_recr = [this, mtp_ctx](uint32_t il) {
-        return !mtp_ctx && il < hparams.n_layer() && hparams.is_recr(il);
-    };
-
-    llama_memory_hybrid::layer_filter_cb filter_idx = nullptr;
-    ggml_type type_idx = GGML_TYPE_F16;
-    if (hparams.indexer_head_size > 0) {
-        // unified is fine, the pool map is per SEQUENCE. see [TAG_KPOOL_SEQ_PARTITION]
-
-        filter_idx = [this, mtp_ctx](uint32_t il) {
-            if (mtp_ctx) {
-                return il >= hparams.n_layer() && il < hparams.n_layer_all;
-            }
-            return il < hparams.n_layer() && !hparams.is_recr(il);
-        };
-
-        // the gate cached beside the key feeds a softmax, unlike -ctk q8_0's target
-        type_idx = params.type_k;
-        if (ggml_is_quantized(type_idx)) {
-            LLAMA_LOG_WARN("%s: indexer key cache stays %s rather than %s: it also holds the compressor gates\n",
-                    __func__, ggml_type_name(GGML_TYPE_F16), ggml_type_name(type_idx));
-            type_idx = GGML_TYPE_F16;
-        }
-    }
-
-    // llama_memory_hybrid_iswa has no indexer cache, so SWA would silently lose it
-    GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "glm5next: hybrid-iswa cannot carry an indexer cache");
-
-    return new llama_memory_hybrid(
-        /* model             */ *this,
-        /* no_alloc          */ params.no_alloc,
-        /* attn_type_k       */ params.type_k,
-        /* attn_type_v       */ params.type_v,
-        /* attn_v_trans      */ !cparams.flash_attn,
-        /* attn_kv_size      */ cparams.n_ctx_seq,
-        /* attn_n_swa        */ hparams.n_swa,
-        /* attn_swa_type     */ hparams.swa_type,
-        /* recurrent_type_k  */ GGML_TYPE_F32,
-        /* recurrent_type_v  */ GGML_TYPE_F32,
-        /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
-        /* n_seq_max         */ cparams.n_seq_max,
-        /* n_rs_seq          */ cparams.n_rs_seq,
-        /* rs_replay         */ cparams.rs_replay,
-        /* offload           */ cparams.offload_kqv,
-        /* unified           */ cparams.kv_unified,
-        /* filter_attn       */ std::move(filter_attn),
-        /* filter_recr       */ std::move(filter_recr),
-        /* filter_idx        */ std::move(filter_idx),
-        /* type_idx          */ type_idx);
-}
-
 // NextN draft head: an ordinary DSA layer, but a plain residual and no hc_* tensors
 llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params)
     : graph(params) {
@@ -845,6 +782,68 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     res->t_logits = cur;
     ggml_build_forward_expand(gf, cur);
+}
+
+llama_memory_i * llama_model_glm5next::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // the draft runs only the NextN block, so it gets a cache for that one layer. the trunk's cache would let the
+    // KDA layers take cells it can never roll back (n_rs_seq = 0), and a rejected draft then fails seq_rm
+    const bool mtp_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_all > hparams.n_layer();
+
+    llama_memory_hybrid::layer_filter_cb filter_attn = [this, mtp_ctx](uint32_t il) {
+        if (mtp_ctx) {
+            return il >= hparams.n_layer() && il < hparams.n_layer_all;
+        }
+        return il < hparams.n_layer() && !hparams.is_recr(il);
+    };
+    llama_memory_hybrid::layer_filter_cb filter_recr = [this, mtp_ctx](uint32_t il) {
+        return !mtp_ctx && il < hparams.n_layer() && hparams.is_recr(il);
+    };
+
+    llama_memory_hybrid::layer_filter_cb filter_idx = nullptr;
+    ggml_type type_idx = GGML_TYPE_F16;
+    if (hparams.indexer_head_size > 0) {
+        // unified is fine, the pool map is per SEQUENCE. see [TAG_KPOOL_SEQ_PARTITION]
+        filter_idx = [this, mtp_ctx](uint32_t il) {
+            if (mtp_ctx) {
+                return il >= hparams.n_layer() && il < hparams.n_layer_all;
+            }
+            return il < hparams.n_layer() && !hparams.is_recr(il);
+        };
+
+        // the gate cached beside the key feeds a softmax, unlike -ctk q8_0's target
+        type_idx = params.type_k;
+        if (ggml_is_quantized(type_idx)) {
+            LLAMA_LOG_WARN("%s: indexer key cache stays %s rather than %s: it also holds the compressor gates\n",
+                    __func__, ggml_type_name(GGML_TYPE_F16), ggml_type_name(type_idx));
+            type_idx = GGML_TYPE_F16;
+        }
+    }
+
+    // llama_memory_hybrid_iswa has no indexer cache, so SWA would silently lose it
+    GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "glm5next: hybrid-iswa cannot carry an indexer cache");
+
+    return new llama_memory_hybrid(
+        /* model             */ *this,
+        /* no_alloc          */ params.no_alloc,
+        /* attn_type_k       */ params.type_k,
+        /* attn_type_v       */ params.type_v,
+        /* attn_v_trans      */ !cparams.flash_attn,
+        /* attn_kv_size      */ cparams.n_ctx_seq,
+        /* attn_n_swa        */ hparams.n_swa,
+        /* attn_swa_type     */ hparams.swa_type,
+        /* recurrent_type_k  */ GGML_TYPE_F32,
+        /* recurrent_type_v  */ GGML_TYPE_F32,
+        /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+        /* n_seq_max         */ cparams.n_seq_max,
+        /* n_rs_seq          */ cparams.n_rs_seq,
+        /* rs_replay         */ cparams.rs_replay,
+        /* offload           */ cparams.offload_kqv,
+        /* unified           */ cparams.kv_unified,
+        /* filter_attn       */ std::move(filter_attn),
+        /* filter_recr       */ std::move(filter_recr),
+        /* filter_idx        */ std::move(filter_idx),
+        /* type_idx          */ type_idx,
+        /* vmm               */ cparams.kv_vmm);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_glm5next::build_arch_graph(const llm_graph_params & params) const {

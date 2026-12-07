@@ -225,7 +225,8 @@ llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params 
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(filter_attn),
         /* filter_recr       */ std::move(filter_recr),
-        /* filter_idx        */ std::move(filter_idx));
+        /* filter_idx        */ std::move(filter_idx),
+        /* vmm               */ cparams.kv_vmm);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_glm5_next::build_arch_graph(const llm_graph_params & params) const {
