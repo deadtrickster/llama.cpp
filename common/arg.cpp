@@ -1844,6 +1844,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_DEADLINE_PREEMPT"));
     add_opt(common_arg(
+        {"--pool-resume-draft-drop"},
+        {"--no-pool-resume-draft-drop"},
+        string_format("[resume] a suspended generation's two state halves are priced together before either is copied: its draft cells "
+            "are counted by the draft's own memory, and past --slot-resume-after the conversation comes back with the draft it "
+            "cannot pay for dropped (drafting stays off for that sequence until it is prefilled again) instead of waiting on cells "
+            "nobody may take from anyone (default: %s). Off: the all-or-nothing restore, where a draft half that does not fit loses "
+            "the whole state and every retry pays the target's copy again (darwin-0, task 24024: 32 attempts, 58 s)",
+            params.pool_resume_draft_drop ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.pool_resume_draft_drop = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_POOL_RESUME_DRAFT_DROP"));
+    add_opt(common_arg(
         {"--decode-per-prefill"}, "N",
         string_format("[ratio] while a prompt is being prefilled and other slots are generating, run N decode-only batches "
             "between two prefill batches (default: %d, 0 = merge prefill and decode into every batch). Merged, a "

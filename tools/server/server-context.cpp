@@ -624,6 +624,11 @@ struct server_sequence {
     int64_t t_suspended_ms = 0;
     int     n_decoded_at_suspend = 0;
 
+    // [draft-price] the cells the offloaded draft state occupied, measured on the draft's own memory as the state
+    // was copied out. The pool counts a sequence in the target's tokens, and a draft model can occupy more cells
+    // per token than the target does, so the resume half has nothing else to price that half against.
+    size_t  n_cells_dft = 0;
+
     uint64_t next_yield_at = 0;
 
     // how many times a restore of the offloaded state has failed. The resume pass retries
@@ -997,7 +1002,7 @@ struct server_slot {
     int64_t n_gen_floor = 0;
 
     // [prefill-fair] the ms at which this prompt last had a chunk in a capped pass. 0 = never, so a prompt that
-    // just arrived is served before one that has been waiting through passes. Reset with the seat.
+    // just arrived is served before one that has been passing the pass around. Reset with the seat.
     int64_t t_last_chunk_ms = 0;
 
     // [divergence-checkpoint] token count at which the current prompt diverged from the cached one
@@ -3562,10 +3567,18 @@ private:
             llama_state_seq_get_data_ext(ctx_dft, s.data_dft.data(), sz_dft, s.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
 
+        const int64_t free_dft_before = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+
         seq_mem.seq_rm(s.seq_id, -1, -1);
 
-        SRV_INF("offloaded sequence %d mid-flight (task %d, %d tokens in, %.1f MiB target + %.1f MiB draft state)\n",
-                s.seq_id, s.task->id, s.n_decoded_at_suspend, sz_tgt / 1048576.0, sz_dft / 1048576.0);
+        // [draft-price] what the draft half cost in cells, from the memory that held it, while it is still known:
+        // the resume cannot ask a state that is sitting in RAM how many cells it will want
+        const int64_t free_dft_after = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+        s.n_cells_dft = free_dft_before >= 0 && free_dft_after > free_dft_before
+                ? (size_t) (free_dft_after - free_dft_before) : 0;
+
+        SRV_INF("offloaded sequence %d mid-flight (task %d, %d tokens in, %.1f MiB target + %.1f MiB draft state, %zu draft cells)\n",
+                s.seq_id, s.task->id, s.n_decoded_at_suspend, sz_tgt / 1048576.0, sz_dft / 1048576.0, s.n_cells_dft);
 
         s.seq_id = -1;
     }
@@ -3586,13 +3599,31 @@ private:
             return false;
         }
         if (ctx_dft && !s.data_dft.empty()) {
-            if (llama_state_seq_set_data_ext(ctx_dft, s.data_dft.data(), s.data_dft.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
-                // the target half is in; half a state is worse than none
-                SRV_ERR("restore: failed to restore draft KV state (%zu bytes) for task %d\n", s.data_dft.size(), s.task->id);
-                if ((uint32_t) id < seq_ceiling()) {
-                    seq_mem.seq_rm(id, -1, -1);
+            // [draft-price] test hook: every CPU model here has one geometry, so a draft half that does not fit
+            // while the target's does cannot be produced from outside the process any other way
+            static const bool test_dft_fail = getenv("LLAMA_SERVER_DRAFT_RESTORE_TEST") != nullptr;
+            const size_t n_dft = test_dft_fail ? 0 : llama_state_seq_set_data_ext(ctx_dft, s.data_dft.data(),
+                    s.data_dft.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (n_dft != s.data_dft.size()) {
+                if (!params_base.pool_resume_draft_drop) {
+                    // the target half is in; half a state is worse than none
+                    SRV_ERR("restore: failed to restore draft KV state (%zu bytes) for task %d\n", s.data_dft.size(), s.task->id);
+                    if ((uint32_t) id < seq_ceiling()) {
+                        seq_mem.seq_rm(id, -1, -1);
+                    }
+                    return false;
                 }
-                return false;
+
+                // The target half is the conversation. A draft's rows are only ever rebuilt by decoding the tokens
+                // they stand for, so the seat stops drafting instead of paying for a state that cannot land: rolling
+                // the whole restore back retried it every tick for 58 s on darwin-0 (task 24024), each attempt
+                // copying the target's 2241 MiB again and logging three error lines. spec_off travels with the
+                // sequence, so the seat that takes it drafts nothing until it is prefilled again.
+                SRV_WRN("restore: the draft KV state (%zu bytes, %zu cells) did not install under sequence %d for task %d - "
+                        "keeping the restored target and dropping the draft\n",
+                        s.data_dft.size(), s.n_cells_dft, id, s.task->id);
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), id, -1, -1);
+                s.spec_off = true;
             }
         }
 
@@ -8997,8 +9028,8 @@ private:
 
         // [prefill-fair] --prefill-fair: the pass's chunk goes to the waiting prompt that has gone longest without
         // one. Without it the first slot in slot order spends the whole budget and the prompts behind it get only the
-        // slack it leaves (darwin-1, task 12915: 2696 tokens got 6 of 46 passes, 149 t/s against 1400 alone). A prompt
-        // the pool refused admission this tick cannot be the holder - it is waiting for cells, not for a pass.
+        // slack it leaves (darwin-1, task 12915: 2696 tokens got 6 of 46 passes beside an 88k prefill, 149 t/s against
+        // 1400 alone). A prompt the pool refused admission this tick cannot be the holder - it is waiting for cells.
         server_slot * prefill_holder = nullptr;
         if (params_base.prefill_fair && params_base.prefill_chunk > 0 && admit_prefill) {
             for (auto & slot : slots) {
