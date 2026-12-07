@@ -291,6 +291,7 @@ class ServerProcess:
     cache_respell: bool | None = None    # take the cached spelling of a reply the client re-sent, see --cache-respell
     cache_hold_tip: bool | None = None   # keep a conversation's tip state in RAM until it leaves RAM
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
+    cache_state_dtype: str | None = None  # [state-dtype] f32 (default) or bf16 for a stored state's recurrent half
     cache_write_at_reply_end: str | None = None  # on (default) writes when a reply ends, off only at evict/stop
     cache_reap_seconds: int | None = None
     cache_disk_peer: list[str] | None = None  # other replicas' cache dirs, read-only on a local miss
@@ -650,6 +651,8 @@ class ServerProcess:
             server_args.extend(["--cache-hold-tip" if self.cache_hold_tip else "--no-cache-hold-tip"])
         if self.cache_record_shape is not None:
             server_args.extend(["--cache-record-shape", self.cache_record_shape])
+        if self.cache_state_dtype is not None:
+            server_args.extend(["--cache-state-dtype", self.cache_state_dtype])
         if self.cache_write_at_reply_end is not None:
             server_args.extend(["--cache-write-at-reply-end", self.cache_write_at_reply_end])
         if self.cache_disk_peer is not None:
