@@ -241,7 +241,8 @@ def _idx_answer(sp: ServerProcess) -> str:
 def _part_phases(text: str) -> dict:
     out = {}
     for name, body in PART_RE.findall(text):
-        out[name] = {k: v for k, v in re.findall(r"(\w+)=([^\s\]]+)", body)}
+        # the values carry their unit: `moved=0.000MiB`, `total=4.8ms`, and `path=`, which is a word
+        out[name] = {k: re.sub(r"^(.*?)(ms|MiB)$", r"\1", v) for k, v in re.findall(r"(\w+)=([^\s\]]+)", body)}
     return out
 
 
