@@ -737,6 +737,59 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
+// grant read/write access to a range of virtual memory that was just mapped: the physical GPU behind `device`,
+// and - with P2P enabled or an NCCL build - every peer that can reach it. Both users of the driver's mapping
+// API (the compute pool below and a growable buffer) need exactly this
+static void ggml_cuda_vmm_grant_access(int device, CUdeviceptr ptr, size_t size) {
+    const int physical_device = ggml_cuda_get_physical_device(device);
+
+    // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build
+    bool use_peer_access = ggml_cuda_p2p_enabled();
+#if defined(GGML_USE_NCCL)
+    use_peer_access = true;
+#endif // defined(GGML_USE_NCCL)
+
+    if (!use_peer_access) {
+        // set access for non P2P
+        CUmemAccessDesc access = {};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = physical_device;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CU_CHECK(cuMemSetAccess(ptr, size, &access, 1));
+        return;
+    }
+
+    // NCCL implicitly enables peer access (cudaDeviceEnablePeerAccess), and
+    // GGML_CUDA_P2P enables it explicitly. Unlike cudaMalloc buffers, VMM
+    // allocations do not become peer-accessible from that alone, so access
+    // must be granted explicitly here. With virtual devices, grant access
+    // on the backing *physical* devices (deduplicated, since several
+    // virtual devices can map to the same physical GPU).
+    std::vector<CUmemAccessDesc> access_descs;
+    bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
+    const int device_count = ggml_cuda_info().device_count;
+    for (int id = 0; id < device_count; ++id) {
+        const int id_physical = ggml_cuda_get_physical_device(id);
+        if (id_physical != physical_device) {
+            int can_access_peer = 0;
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
+            if (!can_access_peer) {
+                continue;
+            }
+        }
+        if (physical_seen[id_physical]) {
+            continue;
+        }
+        physical_seen[id_physical] = true;
+        CUmemAccessDesc access = {};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id = id_physical;
+        access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access_descs.push_back(access);
+    }
+    CU_CHECK(cuMemSetAccess(ptr, size, access_descs.data(), access_descs.size()));
+}
+
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
@@ -817,50 +870,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             // the memory allocation handle is no longer needed after mapping
             CU_CHECK(cuMemRelease(handle));
 
-            // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build
-            bool use_peer_access = ggml_cuda_p2p_enabled();
-#if defined(GGML_USE_NCCL)
-            use_peer_access = true;
-#endif // defined(GGML_USE_NCCL)
-
-            if (use_peer_access) {
-                // NCCL implicitly enables peer access (cudaDeviceEnablePeerAccess), and
-                // GGML_CUDA_P2P enables it explicitly. Unlike cudaMalloc buffers, VMM
-                // allocations do not become peer-accessible from that alone, so access
-                // must be granted explicitly here. With virtual devices, grant access
-                // on the backing *physical* devices (deduplicated, since several
-                // virtual devices can map to the same physical GPU).
-                std::vector<CUmemAccessDesc> access_descs;
-                bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
-                const int device_count = ggml_cuda_info().device_count;
-                for (int id = 0; id < device_count; ++id) {
-                    const int id_physical = ggml_cuda_get_physical_device(id);
-                    if (id_physical != physical_device) {
-                        int can_access_peer = 0;
-                        CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
-                        if (!can_access_peer) {
-                            continue;
-                        }
-                    }
-                    if (physical_seen[id_physical]) {
-                        continue;
-                    }
-                    physical_seen[id_physical] = true;
-                    CUmemAccessDesc access = {};
-                    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                    access.location.id = id_physical;
-                    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                    access_descs.push_back(access);
-                }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
-            } else {
-                // set access for non P2P
-                CUmemAccessDesc access = {};
-                access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                access.location.id = physical_device;
-                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
-            }
+            // the pages are this device's (and its peers'): see ggml_cuda_vmm_grant_access
+            ggml_cuda_vmm_grant_access(device, start_ptr, reserve_size);
 
             // add to the pool
             pool_size += reserve_size;
@@ -1176,6 +1187,14 @@ struct ggml_backend_cuda_buffer_context {
     }
 #endif // GGML_USE_HIP
 
+    // [grow] set only for a buffer from the growable buffer type: `reserved` bytes of address space were taken
+    // once, and `mapped` bytes of it have physical pages behind them. Growing the buffer maps more pages at the
+    // end of the same range, so every byte already in it keeps its address - see ggml_backend_cuda_buffer_set_size.
+    // reserved == 0 is a plain device allocation, which cannot grow at all.
+    size_t reserved    = 0;
+    size_t mapped      = 0;
+    size_t granularity = 0;
+
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
@@ -1190,7 +1209,16 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (reserved == 0) {
+            CUDA_CHECK(cudaFree(dev_ptr));
+            return;
+        }
+
+        ggml_cuda_set_device(device);
+        if (mapped > 0) {
+            CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr, mapped));
+        }
+        CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, reserved));
     }
 };
 
@@ -1421,6 +1449,83 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// [grow] the buffer a growable buffer type hands out can be extended in place: more physical pages are mapped at
+// the end of the address range it was given, so every byte already in it keeps its address. A plain device
+// allocation has no such range and says so, which is what sends a caller to its copy path
+#if defined(GGML_CUDA_VMM_BUFFERS)
+// map pages behind the first `size` bytes of the range; false when the device has no free physical memory for them,
+// which leaves the buffer exactly as it was
+static bool ggml_backend_cuda_vmm_map(ggml_backend_cuda_buffer_context * ctx, size_t size) {
+    const size_t gran = ctx->granularity;
+    const size_t need = size == 0 ? 0 : gran * ((size + gran - 1) / gran);
+
+    if (need <= ctx->mapped || need > ctx->reserved) {
+        return true;
+    }
+
+    ggml_cuda_set_device(ctx->device);
+
+    const size_t bytes = need - ctx->mapped;
+
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = ggml_cuda_get_physical_device(ctx->device);
+
+    CUmemGenericAllocationHandle handle;
+    if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) {
+        GGML_LOG_ALLOC_FAIL("%s: no %.2f MiB of free device memory for the grow (%s)\n", __func__, bytes / 1048576.0, GGML_CUDA_NAME);
+        return false;
+    }
+
+    const CUdeviceptr addr = (CUdeviceptr) ((char *) ctx->dev_ptr + ctx->mapped);
+    CU_CHECK(cuMemMap(addr, bytes, 0, handle, 0));
+
+    // the handle is no longer needed once the pages are mapped
+    CU_CHECK(cuMemRelease(handle));
+
+    ggml_cuda_vmm_grant_access(ctx->device, addr, bytes);
+
+    ctx->mapped = need;
+    return true;
+}
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
+
+static size_t ggml_backend_cuda_buffer_get_size_max(ggml_backend_buffer_t buffer) {
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    return ctx->reserved;
+}
+
+static bool ggml_backend_cuda_buffer_set_size(ggml_backend_buffer_t buffer, size_t size) {
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+#if defined(GGML_CUDA_VMM_BUFFERS)
+    if (ctx->reserved == 0 || size > ctx->reserved) {
+        // a plain allocation, or more than the range that was set aside: the caller keeps its copy path
+        return false;
+    }
+
+    if (!ggml_backend_cuda_vmm_map(ctx, size)) {
+        return false;
+    }
+
+    // a shrink gives the pages back: the range only keeps what the new size reaches into, and a later grow maps
+    // them again. Rows below the new size are untouched either way
+    const size_t gran = ctx->granularity;
+    const size_t keep = size == 0 ? 0 : gran * ((size + gran - 1) / gran);
+    if (keep < ctx->mapped) {
+        ggml_cuda_set_device(ctx->device);
+        CU_CHECK(cuMemUnmap((CUdeviceptr) ((char *) ctx->dev_ptr + keep), ctx->mapped - keep));
+        ctx->mapped = keep;
+    }
+
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(size);
+    return false;
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
+}
+
 static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
@@ -1436,6 +1541,8 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .set_tensor_n    = */ ggml_backend_cuda_buffer_set_tensor_n,
     /* .get_tensor_n    = */ ggml_backend_cuda_buffer_get_tensor_n,
     /* .cpy_tensor_n    = */ ggml_backend_cuda_buffer_cpy_tensor_n,
+    /* .set_size        = */ ggml_backend_cuda_buffer_set_size,
+    /* .get_size_max    = */ ggml_backend_cuda_buffer_get_size_max,
 };
 
 // cuda buffer type
@@ -1450,9 +1557,122 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
     return ctx->name.c_str();
 }
 
+#if defined(GGML_CUDA_VMM_BUFFERS)
+static const char * ggml_backend_cuda_vmm_buffer_type_get_name(ggml_backend_buffer_type_t buft);
+static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type(int device);
+// the growable type reuses the plain type's alignment and per-tensor size, both defined below it
+static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
+static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor);
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
+
+// the growable buffer type holds its tensors on the same device and in the same layout, so a tensor in either of
+// them is a tensor on this backend
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
+    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name
+#if defined(GGML_CUDA_VMM_BUFFERS)
+        || buft->iface.get_name == ggml_backend_cuda_vmm_buffer_type_get_name
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
+        ;
 }
+
+#if defined(GGML_CUDA_VMM_BUFFERS)
+// [grow] how much address space a growable buffer sets aside for the size it is asked for: enough that a memory
+// which grows keeps its rows where they are, and small enough that the reservation cannot starve a card with a
+// narrow address space. A grow past it is refused (the caller copies, as before) and the buffers that copy
+// rebuilds get a fresh reservation of their own
+#define GGML_CUDA_VMM_GROW_FACTOR 4
+
+static const char * ggml_backend_cuda_vmm_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+
+    return ctx->name.c_str();
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_vmm_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+    const int device = buft_ctx->device;
+
+    ggml_cuda_set_device(device);
+
+    const size_t granularity = ggml_cuda_info().devices[device].vmm_granularity;
+    const size_t size_first  = size == 0 ? 0 : granularity * ((size + granularity - 1) / granularity);
+
+    // the address range: nothing is spent on it until it has pages behind it, so ask for room to grow. A card that
+    // will not reserve that much gets the largest range it will take, down to the size being asked for now
+    size_t reserved = std::max<size_t>(size_first, granularity) * GGML_CUDA_VMM_GROW_FACTOR;
+    CUdeviceptr addr = 0;
+    while (true) {
+        if (cuMemAddressReserve(&addr, reserved, granularity, 0, 0) == CUDA_SUCCESS) {
+            break;
+        }
+        if (reserved <= std::max<size_t>(size_first, granularity)) {
+            GGML_LOG_ALLOC_FAIL("%s: reserving %.2f MiB of virtual memory on device %d failed%s\n", __func__, reserved / 1048576.0, device,
+                    ggml_backend_alloc_is_probe() ? " (probe, expected)" : "");
+            return nullptr;
+        }
+        reserved = std::max(std::max<size_t>(size_first, granularity), reserved / 2);
+    }
+
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) addr);
+    ctx->reserved    = reserved;
+    ctx->granularity = granularity;
+
+    // the pages the caller asked for now; a failure here is an allocation failure, as cudaMalloc would be
+    if (!ggml_backend_cuda_vmm_map(ctx, size)) {
+        delete ctx;
+        return nullptr;
+    }
+
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type_get_growable(ggml_backend_buffer_type_t buft) {
+    // already the growable type
+    return buft;
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_cuda_vmm_buffer_type_interface = {
+    /* .get_name            = */ ggml_backend_cuda_vmm_buffer_type_get_name,
+    /* .alloc_buffer        = */ ggml_backend_cuda_vmm_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n      = */ NULL,
+    /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
+    /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
+    /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n    = */ NULL,
+    /* .is_host             = */ NULL,
+    /* .get_growable        = */ ggml_backend_cuda_vmm_buffer_type_get_growable,
+};
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+    if (!ggml_cuda_info().devices[device].vmm) {
+        // the card cannot reserve address space (or the build was configured without VMM): no growable type at all
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_type ggml_backend_cuda_vmm_buffer_types[GGML_CUDA_MAX_DEVICES];
+
+    static bool ggml_backend_cuda_vmm_buffer_type_initialized = false;
+
+    if (!ggml_backend_cuda_vmm_buffer_type_initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            ggml_backend_cuda_vmm_buffer_types[i] = {
+                /* .iface    = */ ggml_backend_cuda_vmm_buffer_type_interface,
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i) + " (vmm)"},
+            };
+        }
+        ggml_backend_cuda_vmm_buffer_type_initialized = true;
+    }
+
+    return &ggml_backend_cuda_vmm_buffer_types[device];
+}
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
@@ -1501,6 +1721,18 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     return size;
 }
 
+static ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_get_growable(ggml_backend_buffer_type_t buft) {
+#if defined(GGML_CUDA_VMM_BUFFERS)
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+
+    // nullptr on a card that cannot reserve address space, and on a build configured without VMM
+    return ggml_backend_cuda_vmm_buffer_type(buft_ctx->device);
+#else
+    GGML_UNUSED(buft);
+    return nullptr;
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
+}
+
 static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface = {
     /* .get_name            = */ ggml_backend_cuda_buffer_type_get_name,
     /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
@@ -1510,6 +1742,7 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface 
     /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,
+    /* .get_growable        = */ ggml_backend_cuda_buffer_type_get_growable,
 };
 
 ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
@@ -1536,6 +1769,19 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// a tensor on `device` of this backend: the plain device buffer type, or the growable one - which holds its
+// tensors on the same device, in the same layout, so both are this backend's
+static bool ggml_backend_buft_is_cuda_device(ggml_backend_buffer_type_t buft, int device) {
+    if (buft == ggml_backend_cuda_buffer_type(device)) {
+        return true;
+    }
+#if defined(GGML_CUDA_VMM_BUFFERS)
+    return buft == ggml_backend_cuda_vmm_buffer_type(device);
+#else
+    return false;
+#endif // defined(GGML_CUDA_VMM_BUFFERS)
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -2401,7 +2647,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_buft_is_cuda_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2410,7 +2656,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_buft_is_cuda_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2420,7 +2666,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_buft_is_cuda_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -2431,7 +2677,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_buft_is_cuda_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -2901,12 +3147,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
                 // handles. Allow that here, mirroring the src-tensor check below.
-                assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                assert(ggml_backend_buft_is_cuda_device(node->buffer->buft, cuda_ctx->device) ||
                        (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                        assert(ggml_backend_buft_is_cuda_device(node->src[j]->buffer->buft, cuda_ctx->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
