@@ -22,6 +22,8 @@ PROMPT = "The quick brown fox jumps over the lazy dog near the river bank while 
 
 # the line the read path prints when the region answered: the same restore, with the file never read for these bytes
 SHM_RESTORE = re.compile(r"L2:\s+\+ ([\d.]+) MiB of it came out of the shared RAM tier")
+# the same claim for a grouped record, whose state is row groups in the packs and not sections in the record
+SHM_ROWS = re.compile(r"L2:\s+\+ ([\d.]+) MiB of the row groups came out of the shared RAM tier")
 SHM_ATTACHED = re.compile(r"\[shm\] \S+ (created|attached) of")
 
 
@@ -36,7 +38,7 @@ def region_path(name: str) -> str:
     return "/dev/shm/llama-%s" % name
 
 
-def make_server(cache_dir: str, log: str, region: str | None) -> ServerProcess:
+def make_server(cache_dir: str, log: str, region: str | None, shape: str = "whole") -> ServerProcess:
     # an attention-only model: a restored state is something a turn is served from at any depth, which is the
     # claim here. (A recurrent one resumes only at its tip, and would be measuring something else.)
     sp = ServerPreset.tinyllama2()
@@ -55,7 +57,7 @@ def make_server(cache_dir: str, log: str, region: str | None) -> ServerProcess:
     # packs, and a record whose rows are in the packs carries no sections for the region. The record this test
     # needs is the one written when the reply ends, in `whole` shape - one file whose sections the manifest names
     sp.cache_write_at_reply_end = "on"
-    sp.cache_record_shape = "whole"
+    sp.cache_record_shape = shape
     if region is not None:
         sp.cache_ram_shared = region
         sp.cache_ram_shared_mib = REGION_MIB
@@ -211,3 +213,68 @@ def test_a_region_that_cannot_be_sized_still_starts_and_serves(tmp_path):
     assert "running with a private RAM tier" in text, \
         "a region that failed to attach was not said out loud:\n" + "\n".join(log_lines(text, "SHM", "[shm]"))
     assert spill_files(cache_dir), "the disk tier did not get the conversation either"
+
+
+def test_a_grouped_record_parks_its_row_groups_in_the_region(tmp_path):
+    """The shape production runs: write-through off, so the record is `grouped` and names its rows instead of
+    carrying them. A grouped record has no sections, so nothing of it reaches the region today and the tier is
+    invisible to the replicas that need it most. The rows are keyed by their content hash, which every replica
+    computes the same way - so B, having written nothing, must restore from A's copy and say the bytes cost no
+    pack read."""
+    region = region_name("grouped")
+    path = region_path(region)
+    if os.path.exists(path):
+        os.unlink(path)
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log_a = str(tmp_path / "a.log")
+
+    try:
+        a = make_server(cache_dir, log_a, region, shape="grouped")
+        a.start()
+        try:
+            complete_turn(a, PROMPT)
+        finally:
+            a.stop()
+
+        text_a = read_log(log_a)
+        # the precondition, asserted on its own: if the record this server wrote has no row groups in it, the test
+        # is measuring nothing and the shape flag is not doing what the production config does
+        groups = re.search(r"(\d+) of (\d+) row groups new", text_a)
+        assert groups and int(groups.group(2)) > 0, \
+            "the record carried no row groups, so there was nothing for the tier to park:\n" + \
+            "\n".join(log_lines(text_a, "L2:")[-12:])
+
+        files = spill_files(cache_dir)
+        assert files, f"nothing reached the disk tier: {os.listdir(cache_dir)}"
+        conversation = spill_token_ids(max(files, key=lambda p: os.path.getsize(p)))
+
+        b1_log = str(tmp_path / "b1.log")
+        b1 = make_server(cache_dir, b1_log, region, shape="grouped")
+        b1.start()
+        try:
+            probe = b1.make_request("POST", "/v1/cache/probe", data={"tokens": conversation})
+            assert probe.status_code == 200, (probe.status_code, probe.body)
+            parked = tier_tokens(probe.body, "shm")
+
+            timings_b1, answer_b1 = complete_turn(b1, conversation)
+        finally:
+            b1.stop()
+
+        text_b1 = read_log(b1_log)
+        evidence = log_lines(text_b1, "[shm]", "L2:", "restored", "cache_n")
+
+        assert parked > 0, \
+            f"the probe did not see A's row groups in the shared RAM tier: {probe.body}\n" + \
+            "\n".join(evidence[-10:])
+
+        hit = SHM_ROWS.search(text_b1)
+        assert hit and float(hit.group(1)) > 0, \
+            "B read the row groups out of the packs instead of the region:\n" + "\n".join(evidence[-25:])
+
+        assert timings_b1["cache_n"] > 0, \
+            f"the state came back and nothing was reused ({timings_b1}):\n" + "\n".join(evidence[-25:])
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
