@@ -642,6 +642,13 @@ struct server_prompt_cache {
     // release that follows it adopts that file instead of writing the same state a second time. One record per turn
     bool record_at_tip = false;
 
+    // [hold-tip] a conversation's newest prompt-end and reply-end state stays in RAM: no record is written at the end
+    // of a turn, the release keeps the state as a resident entry, and the write happens when it leaves RAM - an
+    // eviction, the idle clock, an unload or a shutdown. A newer turn whose prompt extends the entry (--cache-respell)
+    // replaces it there, so the state the turn wrote is never written at all. Needs the RAM tier: without it there is
+    // nowhere to hold one and every write happens as before
+    bool hold_tip = false;
+
     // [wear] a conversation the disk already covers is released with only the rows past its record, and not at all
     // when the record is already as long. Off: the release copies the state whole however much of it is on disk,
     // which is what a tier that evicts it later writes out whole again (--cache-covered-release)
@@ -1031,6 +1038,12 @@ struct server_prompt_cache {
     // what size_mapped() is made of: the entries' own states against the checkpoint states they keep alive,
     // and how many entries hold any RAM at all against how many of those are resident and evictable
     void mapped_breakdown(size_t & data, size_t & ckpt, size_t & n_entries, size_t & n_resident) const;
+
+    // [hold-tip] the state this tier is holding in RAM that no record covers yet: what a conversation's tip is kept
+    // as until it leaves RAM (an eviction, the idle clock, an unload, a shutdown). It is inside size_mapped(), so it
+    // is charged to --cache-ram like any other resident entry, and a tier that is full writes the oldest one out
+    // (make_room) rather than refuse the newest
+    void held_breakdown(size_t & bytes, size_t & n_held) const;
 
     // tokens held by the entries that still count toward limit_size, which is what the token limit is about.
     // n_tokens() also counts the spilled ones, and those are the disk budget's business

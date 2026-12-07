@@ -458,6 +458,12 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
     const bool no_media = !prompt.tokens.has_media();
 
+    // [hold-tip] the state of a conversation leaving its seat is kept in RAM until the conversation itself leaves
+    // RAM: a resident entry is what the next turn replaces, and an eviction, the idle clock, an unload or a shutdown
+    // writes it once. A conversation with media has no grouped form to hold, and a tier that cannot take the entry
+    // (a refusal below) still writes it, since the seat is what it is being taken from
+    const bool hold = prompt_cache.hold_tip && no_media;
+
     // the seat's rows go to the packs in the configured shape: the grouped shape names its windows, the whole shape
     // writes the state it cannot name. Used by both the seat that has rows already and the tier that refused one
     const auto write_from_seat = [&]() -> bool {
@@ -483,7 +489,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // record extends them whatever the shape says. Otherwise the RAM tier takes the state as an entry and nothing
     // reaches the disk, whatever the shape. Only a state the tier refuses (no tier, or over its limit) is written
     // from the seat, in the configured shape: a tier kept from writing what it could hold is wear nothing asked for
-    if (wt_groups != nullptr && no_media) {
+    if (wt_groups != nullptr && no_media && !hold) {
         std::vector<cache_group_id> groups_out;
         std::vector<cache_group_id> draft_out;
 
@@ -499,7 +505,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // [wear] the disk already covers this conversation, so the release writes only what is past its record, and
     // nothing when the record is as long. A copy taken whole here is what an eviction writes out whole again - one
     // growing conversation on darwin-0 paid 5-8 GiB a turn for a prefix its own records already held
-    if (prompt_cache.covered_release && no_media && prompt_cache.groups_enabled(ctx_tgt)) {
+    if (prompt_cache.covered_release && no_media && !hold && prompt_cache.groups_enabled(ctx_tgt)) {
         const auto cover = prompt_cache.covered_by(prompt);
 
         if (cover.covered >= (int) prompt.tokens.size()) {
@@ -544,7 +550,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
             // takes is a serialized state and nothing else: what leaves it later, at the idle clock or at an
             // eviction, can only be written whole, and that is the write that cost a conversation its state on
             // every turn. Writing it from the seat now costs the rows the packs do not hold, once
-            if (prompt_cache.covered_release && prompt_cache.groups_enabled(ctx_tgt) && !prompt_cache.disk_dir.empty()) {
+            if (!hold && prompt_cache.covered_release && prompt_cache.groups_enabled(ctx_tgt) && !prompt_cache.disk_dir.empty()) {
                 write_from_seat();
             }
 
@@ -3069,6 +3075,17 @@ private:
             // [wear] and whether the reply-end record is the conversation's tip record, which is what lets the
             // release adopt it rather than write the same state again
             prompt_cache->record_at_tip        = params_base.cache_record_at_tip;
+            // [hold-tip] and whether that state is kept in RAM instead, until the conversation leaves it. Without a
+            // RAM tier there is nowhere to hold it: the seat is the only copy, so every write happens as before
+            prompt_cache->hold_tip             = params_base.cache_hold_tip && prompt_cache->ram_tier;
+            if (params_base.cache_hold_tip && !prompt_cache->ram_tier) {
+                SRV_WRN(" - L2: %s", "--cache-hold-tip needs --cache-ram (a state is held in a resident entry): the "
+                        "flag is inert, one record per turn as before\n");
+            }
+            if (prompt_cache->hold_tip) {
+                SRV_INF(" - L2: %s", "the tip state is held in RAM: a conversation writes its record when it leaves "
+                        "RAM, and a crash loses at most one --cache-ckpt-tokens interval of it\n");
+            }
             // [wear] and whether a release the disk already covers writes only the rows past its record
             prompt_cache->covered_release      = params_base.cache_covered_release;
             // [wear] and whether a state off its seat is written as the row groups a seat would write
@@ -5800,6 +5817,78 @@ private:
         return ret;
     }
 
+    // [respell] the prompt of a returning conversation, spelled the way the sequence it is about to reuse already
+    // holds it. A reply's tokens are the model's own split of the text, and a client that re-sends that text gets a
+    // slightly different one, so the prompt diverges inside the reply and every per-turn record stays a branch
+    // nobody reads. Runs once, before the cache is consulted, so the restore and the write both see the longer
+    // prefix. Returns the tokens it took from the cached spelling (0 = the prompt is left exactly as it arrived)
+    int respell_prompt(server_slot & slot, server_task & task) {
+        if (!params_base.cache_respell || prompt_cache == nullptr || task.type != SERVER_TASK_TYPE_COMPLETION ||
+            task.prompt_ids || task.is_parent() || task.is_child() || !task.params.cache_prompt ||
+            task.tokens.empty() || task.tokens.has_media()) {
+            return 0;
+        }
+
+        // the seat's own sequence first - a conversation that comes back to its seat reuses it directly - and then
+        // the record the cache would hand a fresh seat. Each attempt only lengthens the prefix
+        int taken = 0;
+        size_t best = 0;
+
+        const auto take = [&](const server_tokens & cached) {
+            if (taken > 0 && cached.get_common_prefix(task.tokens) <= best) {
+                return; // shorter than what this prompt already holds: nothing to gain, and a walk to pay for
+            }
+
+            auto r = task.tokens.respell(ctx_tgt, cached);
+
+            // the extra tokens are the cached spelling's, not the client's: they may not push the prompt past what
+            // this seat can hold. Nothing is taken from n_predict to make room
+            if (r.cached_taken == 0 || r.tokens.size() >= (size_t) slot.n_ctx) {
+                return;
+            }
+
+            taken += r.cached_taken;
+            best   = std::max(best, (size_t) r.lcp + (size_t) r.cached_taken);
+
+            SLT_INF(slot, "respelled %d token(s) of the cached sequence: shared prefix %d, took %d cached token(s), "
+                    "%+d token(s) overall\n", r.old_taken, r.lcp, r.cached_taken, r.added);
+
+            // every index the prefill reads off these spans (a user turn's start, the preamble's end) has to keep
+            // pointing at the same text: below the divergence nothing moved, and past the cached run everything
+            // moved by the tokens it took and gave back
+            const std::vector<int32_t> lead_ends = task.params.message_spans.lead_ends;
+            const auto shift = [&](int64_t i) -> int64_t {
+                if (i < 0 || i <= r.lcp) {
+                    return i;
+                }
+                const int64_t old_end = r.lcp + r.old_taken;
+                if (i < old_end) {
+                    return r.lcp;
+                }
+                return i - r.old_taken + r.cached_taken;
+            };
+
+            for (auto & span : task.params.message_spans.spans) {
+                span.pos = (size_t) shift((int64_t) span.pos);
+            }
+            task.params.message_spans.preamble_end = (int32_t) shift(task.params.message_spans.preamble_end);
+            task.params.message_spans.lead_ends.clear();
+            for (const auto at : lead_ends) {
+                task.params.message_spans.lead_ends.push_back((int32_t) shift(at));
+            }
+
+            task.tokens = server_tokens(r.tokens, task.tokens.has_mtmd);
+        };
+
+        take(slot.prompt.tokens);
+
+        if (const auto * st = prompt_cache->best_for(task.tokens, get_task_lora(task))) {
+            take(st->prompt.tokens);
+        }
+
+        return taken;
+    }
+
     // The prompt cache is consulted here and not inside get_available_slot(), because the caller can still
     // defer the task after the seat has been chosen: a parent task whose child completions cannot all be
     // seated is deferred at the scheduling check below. Restoring before that installs the whole
@@ -7382,6 +7471,10 @@ private:
 
                     // the task is not deferred past this point
 
+                    // [respell] before the cache is consulted, so both the restore and the write see the same,
+                    // longer prefix: the seat's own conversation or the record it would restore from
+                    respell_prompt(*slot, task);
+
                     uint64_t fetch_key = 0;
                     if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key)) {
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
@@ -8014,9 +8107,18 @@ private:
     // hand the KV rows a seat has just finished prefilling to the disk writer while its request runs; the call
     // follows a decoded view, so the rows are whole. The writer is the cache's one thread: a full permit skips
     // the chunk rather than making the request wait for it
-    void prompt_write_through_slot(server_slot & slot, bool force) {
+    void prompt_write_through_slot(server_slot & slot, bool force, bool at_reply_end = false) {
         if (!prompt_cache || slot.seq_id < 0 || !slot.task ||
             slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+
+        // [hold-tip] the end of a turn writes nothing: the state the record would carry is the one the next turn
+        // supersedes, and a state that only leaves this seat with the conversation is written when it does (an
+        // eviction, the idle clock, an unload, a shutdown). A turn that is not a reply's end - a chunk, a flush -
+        // keeps its write, and a conversation with media has no grouped form to hold
+        if (at_reply_end && prompt_cache->hold_tip && !slot.prompt.tokens.has_media()) {
+            SLT_DBG(slot, "%s", "holding the tip state in RAM (--cache-hold-tip)\n");
             return;
         }
 
@@ -8494,6 +8596,12 @@ private:
                 if (prompt_cache) {
                     prompt_cache->mapped_breakdown(cache_data, cache_ckpt, cache_n, cache_n_res);
                 }
+                // [hold-tip] and the part of that state no record covers yet: what a conversation's tip is held as
+                // until it leaves RAM. Charged to --cache-ram with everything else the tier maps
+                size_t cache_held = 0, n_held = 0;
+                if (prompt_cache) {
+                    prompt_cache->held_breakdown(cache_held, n_held);
+                }
                 size_t slot_ckpt = 0, n_slot_ckpt = 0;
                 for (const auto & slot : slots) {
                     for (const auto & c : slot.prompt.checkpoints) {
@@ -8518,14 +8626,16 @@ private:
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu\n",
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
+                        cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
                         slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
                         (live > owned ? live - owned : 0) / G, pooled / G, n_pooled,
                         seq_copies / G, staging / (1024.0 * 1024.0), prompt_cache ? prompt_cache->stage_bytes_peak.load() / (1024.0 * 1024.0) : 0.0,
                         mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
-                        cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res);
+                        cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
+                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0);
             }
         }
 
@@ -10766,7 +10876,7 @@ private:
                 // wear decision of its own (--cache-write-at-reply-end): a turn that is followed by another one
                 // would write the conversation twice for nothing
                 if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
-                    prompt_write_through_slot(slot, /*force*/ true);
+                    prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
                 }
 
                 slot.print_timings();
@@ -11018,7 +11128,7 @@ private:
                     // the reply is done, the rows are final: through to disk before the seat lets go, on the same
                     // switch as above
                     if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
-                        prompt_write_through_slot(slot, /*force*/ true);
+                        prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
                     }
 
                     slot.print_timings();
@@ -11451,6 +11561,25 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
+        // [respell] a prompt given as token ids says which tokens to run, so it is never respelled: the client chose
+        // the spelling, and re-tokenizing the text of it is not what it asked for
+        const bool prompt_ids = [](const json & p) {
+            std::function<bool(const json &)> has_number = [&](const json & v) {
+                if (v.is_number()) {
+                    return true;
+                }
+                if (v.is_array()) {
+                    for (const auto & e : v) {
+                        if (has_number(e)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            return has_number(p);
+        }(prompt);
+
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
@@ -11476,6 +11605,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            task.prompt_ids = prompt_ids;
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,

@@ -162,6 +162,18 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 // server_tokens
 //
 
+// [respell] what a prompt gains from the cached spelling of the same text: the tokens it becomes, where the two
+// diverge, how many cached tokens that takes and what the prompt gained or lost. `tokens` is empty when nothing was
+// taken, and the prompt is the one it arrived as. The index fields are what a caller needs to move its own token
+// indices (a message span's start) across the rewrite
+struct server_respell {
+    llama_tokens tokens;
+    int lcp          = 0;  // where the two spellings first differ
+    int cached_taken = 0;  // cached tokens kept past the divergence
+    int old_taken    = 0;  // the prompt's own tokens those cached tokens replace
+    int added        = 0;  // tokens the prompt gained (+) or lost (-)
+};
+
 /**
  * server_tokens is a helper to manage the input tokens and image for the server.
  * it is made this way to simplify the logic of KV cache management.
@@ -282,6 +294,10 @@ public:
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
+
+    // [respell] the same prompt spelled the way a cached sequence already holds it, where the two say the same
+    // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's
+    server_respell respell(const struct llama_context * ctx, const server_tokens & cached) const;
 };
 
 

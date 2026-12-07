@@ -2249,6 +2249,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_COVERED_RELEASE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-respell"},
+        {"--no-cache-respell"},
+        string_format("[wear] a returning prompt whose tokens diverge from the cached sequence inside the reply the "
+            "record already carries, while the two spellings say the same bytes, takes the cached spelling and "
+            "tokenizes only the text past it. The prompt then extends the record instead of branching off it: the "
+            "release writes only the rows past that record, and the record is reaped when the new one lands. The "
+            "prompt is never changed in what it says - the respelled tokens detokenize to the bytes the client sent - "
+            "and a prompt sent as token ids, a prompt with media, or one whose reply holds a control token is left "
+            "as sent. (default: %s)",
+            params.cache_respell ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_respell = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESPELL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-hold-tip"},
+        {"--no-cache-hold-tip"},
+        string_format("[wear] keep a conversation's newest prompt-end and reply-end state in host RAM and write it "
+            "only when the conversation leaves RAM: an eviction, --cache-idle-write-seconds, an unload or a "
+            "shutdown. Agent turns arrive seconds apart, so most of those states are superseded by the next turn "
+            "before anything reads them, and a write per turn is a record that dies unread. Interval states "
+            "(--cache-ckpt-tokens) keep their cadence. A crash loses the states still held in RAM: one "
+            "--cache-ckpt-tokens interval of re-prefill per live conversation that already has a record, and "
+            "everything a conversation that has not written its first record yet had. Needs --cache-ram for the "
+            "state to be held in. (default: %s)",
+            params.cache_hold_tip ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_hold_tip = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_HOLD_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-spill-grouped"},
         {"--no-cache-spill-grouped"},
         string_format("[wear] a conversation written from the RAM tier (an eviction, the idle write) is split into the "

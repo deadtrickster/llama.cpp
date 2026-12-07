@@ -192,6 +192,10 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // [respell] the prompt arrived as token ids rather than as text, so it is used exactly as sent: a client that
+    // named the tokens itself is not asking for a tokenizer's opinion of them
+    bool prompt_ids = false;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;

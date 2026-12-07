@@ -930,6 +930,138 @@ common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_de
     return delims.split(tokens, skips);
 }
 
+// [respell] The bytes a token list spells, from `i` on. A token boundary is not a byte boundary, so a suffix is
+// compared as the pieces it is made of: two detokenizations of the same text can differ at the seam where a
+// tokenizer would have merged across it, and the pieces are what the model is conditioned on
+static bool server_tokens_pieces(const llama_vocab * vocab, const llama_tokens & tokens, size_t i, std::string & out) {
+    out.clear();
+
+    for (; i < tokens.size(); ++i) {
+        if (tokens[i] == LLAMA_TOKEN_NULL) {
+            return false; // media: no piece to compare, the caller has to skip the prompt
+        }
+        out += common_token_to_piece(vocab, tokens[i], /*special*/ true);
+    }
+
+    return true;
+}
+
+server_respell server_tokens::respell(const llama_context * ctx, const server_tokens & cached) const {
+    server_respell res;
+
+    // a media chunk has no piece to compare, and a control token is compared by the text it renders rather than by
+    // what the model reads: a reply that spelled "<|im_end|>" as text must not take the cached control token
+    if (ctx == nullptr || has_media() || cached.has_media() || empty() || cached.empty()) {
+        return res;
+    }
+
+    // the media-free views: a sequence with a media chunk has no piece to compare, and one without it has the same
+    // tokens either way (get_tokens() refuses a server that merely has a projector loaded)
+    const llama_tokens mine = get_text_tokens();
+    const llama_tokens old  = cached.get_text_tokens();
+
+    const size_t lcp = cached.get_common_prefix(*this);
+
+    // the prompt is the shorter of the two: nothing is past the divergence to take, and a prefix is already
+    // reused as it is
+    if (lcp == 0 || lcp >= cached.size() || lcp >= size()) {
+        return res;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    std::string old_bytes;
+    std::string new_bytes;
+
+    if (!server_tokens_pieces(vocab, old, lcp, old_bytes) || !server_tokens_pieces(vocab, mine, lcp, new_bytes)) {
+        return res;
+    }
+
+    // the bytes both spellings agree on. They are the same text up to here, spelled differently
+    const size_t agree = std::mismatch(old_bytes.begin(), old_bytes.end(), new_bytes.begin(), new_bytes.end()).first
+                       - old_bytes.begin();
+
+    if (agree == 0) {
+        return res;
+    }
+
+    // the longest offset that is a token boundary on both sides and inside those bytes: the cached run may be taken
+    // up to it and the prompt's own tokens carry on from it, so every token in the result is a token one of the two
+    // spellings already had. A boundary in one is not a boundary in the other - that is what a divergence is - and a
+    // fragment between two boundaries is text the tokenizer cannot spell on its own (its dummy prefix makes the
+    // fragment start a word), which is why nothing here tokenizes a fragment
+    std::vector<size_t> cum_old(1, 0);
+    std::vector<size_t> cum_new(1, 0);
+
+    for (size_t i = lcp; i < old.size(); ++i) {
+        if (old[i] == LLAMA_TOKEN_NULL) {
+            return res;
+        }
+        cum_old.push_back(cum_old.back() + common_token_to_piece(vocab, old[i], true).size());
+    }
+    for (size_t i = lcp; i < mine.size(); ++i) {
+        if (mine[i] == LLAMA_TOKEN_NULL) {
+            return res;
+        }
+        cum_new.push_back(cum_new.back() + common_token_to_piece(vocab, mine[i], true).size());
+    }
+
+    size_t taken     = 0;
+    size_t old_taken = 0;
+
+    for (size_t i = 0, j = 0; i < cum_old.size() && j < cum_new.size(); ) {
+        if (cum_old[i] == cum_new[j]) {
+            if (cum_old[i] > agree) {
+                break;
+            }
+            taken     = i;
+            old_taken = j;
+            ++i;
+            ++j;
+        } else if (cum_old[i] < cum_new[j]) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+
+    if (taken == 0) {
+        SRV_DBG("[respell] no: no boundary in common inside the %zu byte(s) both spellings agree on\n", agree);
+        return res;
+    }
+
+    // a control token taken for text would change what the model reads, and the run stops being equivalent there
+    for (size_t i = lcp; i < lcp + taken; ++i) {
+        if (llama_vocab_is_control(vocab, old[i]) || llama_vocab_is_eog(vocab, old[i])) {
+            SRV_DBG("[respell] no: the cached run holds a control token at %zu\n", lcp + i);
+            return res;
+        }
+    }
+
+    llama_tokens out;
+    out.reserve(mine.size() + 8);
+    out.insert(out.end(), old.begin(), old.begin() + lcp + taken);
+    out.insert(out.end(), mine.begin() + lcp + old_taken, mine.end());
+
+    // the whole point is that nothing said changes: a spelling that does not detokenize to exactly the bytes the
+    // client sent is not an equivalent prefix, whatever its pieces added up to
+    const std::string want = detokenize(ctx, /*special*/ true);
+    const server_tokens candidate(out, has_mtmd);
+
+    if (candidate.detokenize(ctx, /*special*/ true) != want) {
+        SRV_DBG("[respell] no: the respelled prompt does not detokenize to the same %zu byte(s)\n", want.size());
+        return res;
+    }
+
+    res.lcp          = (int) lcp;
+    res.cached_taken = (int) taken;
+    res.old_taken    = (int) old_taken;
+    res.added        = (int) out.size() - (int) mine.size();
+    res.tokens       = std::move(out);
+
+    return res;
+}
+
 bool server_tokens::validate(const struct llama_context * ctx) const {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
