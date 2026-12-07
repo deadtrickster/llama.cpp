@@ -154,6 +154,12 @@ struct llama_context {
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
+
+    // sampler feedback buffer, see llama_set_sampler_feedback()
+    bool set_sampler_feedback(int32_t n_steps);
+    bool get_sampler_feedback(int32_t * out, int64_t n_rows);
+    bool set_sampler_feedback_rows(int64_t row0, int64_t n_rows, const int32_t * ids);
+    ggml_tensor * get_sampler_feedback_tensor() const { return fb_sampled; }
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
@@ -536,6 +542,15 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // sampler feedback buffer, F32 [(n_steps+1)*n_seq_max]: the backend sampler chain writes the id it sampled for an
+    // entry to that entry's sampler row, and a later decode reads its token ids from rows of it. F32 because
+    // ggml_set_rows (the only row-addressed write that takes a graph-computed index) takes floats and no ints.
+    ggml_context_ptr        ctx_fb_sampled;
+    ggml_backend_buffer_ptr buf_fb_sampled;
+    ggml_tensor *           fb_sampled = nullptr;
+    int32_t                 fb_n_steps = 0;
+    std::vector<float>      fb_sampled_host;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

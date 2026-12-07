@@ -218,7 +218,11 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_tokens = ubatch->n_tokens;
 
-    if (ubatch->token) {
+    if (tok_rows) {
+        // the ids come from the sampler feedback buffer, gathered by the graph itself
+        GGML_ASSERT(ubatch->data && ubatch->data->token_row.size() == (size_t) n_tokens);
+        ggml_backend_tensor_set(tok_rows, ubatch->data->token_row.data(), 0, n_tokens*ggml_element_size(tok_rows));
+    } else if (ubatch->token) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     } else {
         // note: mtmd embedding input goes through here
@@ -243,7 +247,11 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
-    res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
+    const bool has_tok_rows = params.ubatch.data && !params.ubatch.data->token_row.empty();
+    res &= has_tok_rows == (tok_rows != nullptr);
+    res &= !has_tok_rows || tok_rows->ne[0] == params.ubatch.n_tokens;
+
+    res &= (!params.ubatch.token || has_tok_rows) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)       || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd_state) || (h      && h->ne[1]      == params.ubatch.n_tokens);
 
@@ -1565,6 +1573,30 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
     return true;
 }
 
+void llm_graph_input_fb_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->data && ubatch->data->sampler_row.size() == (size_t) ubatch->n_tokens);
+    GGML_ASSERT(rows.size() == out_rows.size());
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const int32_t row = ubatch->data->sampler_row[out_rows[i]];
+
+        ggml_backend_tensor_set(rows[i], &row, 0, sizeof(row));
+    }
+}
+
+bool llm_graph_input_fb_rows::can_reuse(const llm_graph_params & params) {
+    if (!params.ubatch.data || params.ubatch.data->sampler_row.empty()) {
+        return rows.empty();
+    }
+
+    uint32_t n_out = 0;
+    for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
+        n_out += params.ubatch.output[i] != 0;
+    }
+
+    return n_out == rows.size();
+}
+
 //
 // llm_graph_result
 //
@@ -1764,6 +1796,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    tok_fb           (params.tok_fb),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -2946,6 +2979,23 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     ggml_build_forward_expand(gf, cur);
 
     return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_tokens(llm_graph_input_embd_h * inp) const {
+    if (tok_fb != nullptr && ubatch.data && !ubatch.data->token_row.empty()) {
+        // the ids are written to the buffer by the sampler of the previous decode, which is why they are floats there
+        inp->tok_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tok_rows);
+        ggml_set_name(inp->tok_rows, "mtp_tok_rows");
+
+        ggml_tensor * ids = ggml_get_rows(ctx0, tok_fb, inp->tok_rows);
+        return ggml_cast(ctx0, ggml_reshape_1d(ctx0, ids, n_tokens), GGML_TYPE_I32);
+    }
+
+    ggml_tensor * tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(tokens);
+
+    return tokens;
 }
 
 ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const {
@@ -4904,6 +4954,23 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
+    // the sampler feedback buffer: each active chain's pick lands at its own row, so the next decode reads it
+    std::unique_ptr<llm_graph_input_fb_rows> inp_fb_rows;
+    if (tok_fb != nullptr && ubatch.data && !ubatch.data->sampler_row.empty()) {
+        inp_fb_rows = std::make_unique<llm_graph_input_fb_rows>();
+    }
+
+    // the batch index of each output row, the sampled id of output row r goes to feedback row fb_rows[r]
+    std::vector<uint32_t> out_row(n_rows, 0);
+    {
+        uint32_t r = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.output[i]) {
+                out_row[r++] = i;
+            }
+        }
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
@@ -4939,6 +5006,19 @@ void llm_graph_context::build_sampling() const {
                 }
                 outs[1] = data.sampled;
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+
+                if (active && inp_fb_rows) {
+                    ggml_tensor * idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+                    ggml_set_input(idx);
+                    ggml_format_name(idx, "fb_row_%d_%u", seq_id, i);
+
+                    inp_fb_rows->rows.push_back(idx);
+                    inp_fb_rows->out_rows.push_back(out_row[row]);
+
+                    // set_rows writes floats only, so the token id travels as an exact float
+                    ggml_tensor * dst = ggml_reshape_2d(ctx0, data.sampled, 1, 1);
+                    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, tok_fb, ggml_cast(ctx0, dst, GGML_TYPE_F32), idx));
+                }
             }
 
             if (data.probs != nullptr) {
@@ -4965,6 +5045,10 @@ void llm_graph_context::build_sampling() const {
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
         }
+    }
+
+    if (inp_fb_rows) {
+        res->add_input(std::move(inp_fb_rows));
     }
 
     // TODO: Call backend_accept after all samplers have been applied.

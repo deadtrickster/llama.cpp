@@ -1132,6 +1132,15 @@ extern "C" {
     // All entries of a batch have a state row, or none.
     LLAMA_API bool llama_batch_ext_set_embd_state_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
 
+    // The token id of entry idx is row `row` of the sampler feedback buffer (see llama_set_sampler_feedback()).
+    // The id is then not part of the batch: the graph reads it on the device, and the entry's id is a placeholder.
+    // All entries of a batch have a token row, or none.
+    LLAMA_API bool llama_batch_ext_set_token_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
+
+    // The token sampled for entry idx is written to row `row` of the sampler feedback buffer by the backend sampler
+    // chain of the decode. All entries of a batch have a sampler row, or none.
+    LLAMA_API bool llama_batch_ext_set_sampler_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
+
     // Set if output embeddings should be available for the token at index idx in the batch
     // Note: for now, this is equivalent to setting the output logits
     LLAMA_API bool llama_batch_ext_set_output_embd(
@@ -1279,6 +1288,17 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // Enable a sampler feedback buffer of n_steps+1 rows of n_seq_max entries: the backend sampler chain of a decode
+    // writes the sampled id of an entry to its sampler row, and a later decode can read token ids from rows of it
+    // (see llama_batch_ext_set_token_row()) instead of from host memory. n_steps <= 0 frees the buffer.
+    LLAMA_API bool llama_set_sampler_feedback(struct llama_context * ctx, int32_t n_steps);
+
+    // Copy n_rows rows of the feedback buffer to host memory, ordered after the last decode
+    LLAMA_API bool llama_get_sampler_feedback(struct llama_context * ctx, int32_t * out, int64_t n_rows);
+
+    // Write token ids into rows of the feedback buffer, e.g. the first token of a round that the graph has not sampled
+    LLAMA_API bool llama_set_sampler_feedback_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const int32_t * ids);
 
     //
     // backend sampling API [EXPERIMENTAL]

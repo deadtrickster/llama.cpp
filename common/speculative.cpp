@@ -2044,6 +2044,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // chained draft steps: the round's steps read their ids and their h rows from the draft's own device buffers,
+    // so the host only reads the whole round's picks once, after the last step
+    bool    chained   = false;
+    int32_t fb_stride = 0; // feedback rows per step, one per sequence
+    std::vector<int32_t> fb_host;    // the round's picked ids, stride rows per step
+    std::vector<int32_t> fb_first;   // the ids step 0 reads, one per sequence
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2135,10 +2142,93 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        // chained draft: the round's steps read their ids and their h from the draft's own device buffers. Only a
+        // single trained head and a device sampler can feed each step, and the p_min gate needs a per-step
+        // confidence the round no longer has on the host, so those configs keep the per-step host loop
+        const bool arch_ok = std::strcmp(arch, "qwen35") == 0 || std::strcmp(arch, "qwen35moe") == 0 ||
+                             std::strcmp(arch, "qwen4exp") == 0;
+        chained = this->params.chained && arch_ok && !is_mem_shared && !chain_heads &&
+                  this->params.backend_sampling && !this->params.probabilistic && this->params.p_min <= 0.0f;
+
+        if (this->params.chained && !chained) {
+            SPC_WRN("chained draft steps unavailable (arch '%s' ok %d, shared %d, chained heads %d, "
+                    "device sampling %d, probabilistic %d, p_min %.2f); drafting one host step at a time\n",
+                    arch, (int) arch_ok, (int) is_mem_shared, (int) chain_heads,
+                    (int) this->params.backend_sampling, (int) this->params.probabilistic, (double) this->params.p_min);
+        }
+
+        if (chained) {
+            // the ids of step 0 are the host's, so the draft needs its own sampler feedback buffer
+            fb_stride = (int32_t) llama_n_seq_max(ctx_dft);
+
+            llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ false);
+
+            // the draft reads the rows it wrote, so its own h_nextn buffer is the source
+            chained = llama_set_embeddings_nextn_dev(ctx_dft, true) &&
+                      llama_set_ctx_state_src(ctx_dft, ctx_dft) &&
+                      llama_set_sampler_feedback(ctx_dft, this->params.n_max);
+
+            if (!chained) {
+                llama_set_sampler_feedback     (ctx_dft, 0);
+                llama_set_ctx_state_src        (ctx_dft, nullptr);
+                llama_set_embeddings_nextn_dev (ctx_dft, false);
+                llama_set_embeddings_nextn     (ctx_dft, true, /*masked*/ true);
+                fb_stride = 0;
+            }
+        }
+
+        if (chained) {
+            // a chain that stops at top-k picks nothing, and the host loop drafts the top candidate, not a draw
+            // (see "cur_p->data[0].id"): the device runs the same argmax over the same 10 candidates
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (backend_chains[seq_id] == nullptr) {
+                    chained = false;
+                    break;
+                }
+
+                llama_set_sampler(ctx_dft, seq_id, nullptr);
+                llama_sampler_free(backend_chains[seq_id]);
+
+                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+
+                if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                    SPC_WRN("chained draft steps unavailable: the device cannot run the drafting chain of seq_id=%d\n", (int) seq_id);
+                    llama_sampler_free(chain);
+                    chained = false;
+                    break;
+                }
+
+                backend_chains[seq_id] = chain;
+            }
+
+            if (!chained) {
+                // back to the chain the constructor registered, or to no chain at all: a half-replaced set would
+                // leave some sequences sampling on the device and some on the host
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (backend_chains[seq_id] == nullptr) {
+                        continue;
+                    }
+                    llama_set_sampler(ctx_dft, seq_id, nullptr);
+                    llama_sampler_free(backend_chains[seq_id]);
+                    backend_chains[seq_id] = nullptr;
+                }
+
+                chained_disable();
+            }
+        }
+        SPC_TRC("- chained draft steps: %s\n", chained ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (chained) {
+            llama_set_sampler_feedback    (ctx_dft, 0);
+            llama_set_ctx_state_src       (ctx_dft, nullptr);
+            llama_set_embeddings_nextn_dev(ctx_dft, false);
+        }
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
@@ -2185,12 +2275,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
 
+                // a chained round needs the pick on the device too, see the constructor
+                if (chained) {
+                    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+                }
+
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
                     llama_sampler_free(chain);
                     chain = nullptr;
                 }
                 backend_chains[seq_id] = chain;
+            }
+        }
+
+        if (chained) {
+            // the feedback buffer's stride is the new sequence bound
+            fb_stride = (int32_t) llama_n_seq_max(ctx_dft);
+            if (!llama_set_sampler_feedback(ctx_dft, this->params.n_max)) {
+                chained_disable();
             }
         }
 
@@ -2383,7 +2486,160 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // drop the device buffers the chained path needs, so a fallback to the host loop reads host rows again
+    void chained_disable() {
+        if (!chained) {
+            return;
+        }
+
+        auto * ctx_dft = params.ctx_dft;
+
+        llama_set_sampler_feedback     (ctx_dft, 0);
+        llama_set_ctx_state_src        (ctx_dft, nullptr);
+        llama_set_embeddings_nextn_dev (ctx_dft, false);
+        llama_set_embeddings_nextn     (ctx_dft, true, /*masked*/ true);
+
+        chained   = false;
+        fb_stride = 0;
+    }
+
+    // the depth one sequence may draft this round, min(--spec-draft-n-max, its own adaptive cap)
+    int32_t seq_cap(const common_speculative_draft_params & dp) const {
+        return dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+    }
+
+    // the whole round's draft on the device: step k reads the id step k-1 sampled and the h row step k-1 wrote,
+    // so the host only waits for the picks once, after the last step. Returns false to use the host loop
+    bool draft_chained(common_speculative_draft_params_vec & dparams) {
+        auto * ctx_dft = params.ctx_dft;
+
+        const int32_t stride = fb_stride;
+        if (stride <= 0) {
+            return false;
+        }
+
+        // every sequence that starts a round runs all its steps: dropping one mid-round would change the batch
+        // shape, and the draft context caches one graph. Each sequence is truncated to its own cap at the end
+        std::vector<llama_seq_id> seqs;
+        int32_t n_steps = 0;
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+
+            if (!dp.drafting) {
+                continue;
+            }
+
+            if (dp.result_q) {
+                // rejection sampling needs the distribution of every step
+                return false;
+            }
+
+            dp.result_q = nullptr;
+
+            seqs.push_back(seq_id);
+
+            n_steps = std::max(n_steps, seq_cap(dp));
+        }
+
+        if (seqs.empty() || n_steps <= 0) {
+            return true;
+        }
+
+        // the ids of the first step are the host's, the rest the graph's
+        fb_first.resize(seqs.size());
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            fb_first[i] = dparams[seqs[i]].id_last;
+        }
+        if (!llama_set_sampler_feedback_rows(ctx_dft, 0, (int64_t) seqs.size(), fb_first.data())) {
+            return false;
+        }
+
+        // the h row of a sequence is its batch row, which is where its own graph writes it
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            const llama_seq_id seq_id = seqs[i];
+
+            if (!llama_set_embeddings_nextn_rows(ctx_dft, (int64_t) i, 1, pending_h[seq_id].data())) {
+                return false;
+            }
+        }
+
+        for (int32_t step = 0; step < n_steps; ++step) {
+            batch.clear();
+
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                const llama_seq_id seq_id = seqs[i];
+                const auto & dp = dparams[seq_id];
+
+                // the id is a placeholder, the graph reads the real one from its feedback row
+                const int32_t idx = batch.add(dp.id_last, dp.pos0 + step, seq_id, true);
+
+                if (!batch.set_embd_state_row(idx, (int32_t) i)) {
+                    return false;
+                }
+
+                const int32_t row = step*stride + (int32_t) seq_id;
+                if (!batch.set_sampler_feedback_row(idx, row, row + stride)) {
+                    return false;
+                }
+            }
+
+            const int32_t ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (ret != 0) {
+                SPC_ERR("chained draft step %d failed rc=%d\n", (int) step, (int) ret);
+
+                for (const llama_seq_id seq_id : seqs) {
+                    dparams[seq_id].result->clear();
+                }
+
+                chained_disable();
+                return true;
+            }
+        }
+
+        // one readback for the whole round; each step's pick sits at the row its next step read
+        const int64_t n_rows = (int64_t) (n_steps + 1)*stride;
+
+        fb_host.assign(n_rows, LLAMA_TOKEN_NULL);
+        if (!llama_get_sampler_feedback(ctx_dft, fb_host.data(), n_rows)) {
+            chained_disable();
+            return false;
+        }
+
+        for (const llama_seq_id seq_id : seqs) {
+            auto & dp     = dparams[seq_id];
+            auto & result = *dp.result;
+
+            const int32_t n = std::min(n_steps, seq_cap(dp));
+
+            for (int32_t step = 0; step < n; ++step) {
+                const llama_token id = fb_host[(int64_t) (step + 1)*stride + seq_id];
+
+                if (id == LLAMA_TOKEN_NULL) {
+                    break;
+                }
+
+                result.push_back(id);
+                common_sampler_accept(smpls[seq_id].get(), id, true);
+            }
+
+            if ((int32_t) result.size() < params.n_min) {
+                result.clear();
+            }
+        }
+
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (chained) {
+            if (draft_chained(dparams)) {
+                return;
+            }
+
+            chained_disable();
+        }
+
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();

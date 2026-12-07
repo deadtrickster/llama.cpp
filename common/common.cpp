@@ -2270,6 +2270,15 @@ bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
     return true;
 }
 
+bool common_batch::set_sampler_feedback_row(int32_t idx, int32_t token_row, int32_t sampler_row) {
+    if (idx < 0 || idx >= size() || token_row < 0 || sampler_row < 0) {
+        return false;
+    }
+    tokens[idx].token_row   = token_row;
+    tokens[idx].sampler_row = sampler_row;
+    return true;
+}
+
 int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
     for (int32_t j = 0; j < n_pos; ++j) {
@@ -2337,6 +2346,12 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.state_row >= 0 && !llama_batch_ext_set_embd_state_row(res, idx, t.state_row)) {
             GGML_ABORT("%s: failed to set the state row of the entry at index %d\n", __func__, i);
+        }
+        if (t.token_row >= 0 && !llama_batch_ext_set_token_row(res, idx, t.token_row)) {
+            GGML_ABORT("%s: failed to set the token row of the entry at index %d\n", __func__, i);
+        }
+        if (t.sampler_row >= 0 && !llama_batch_ext_set_sampler_row(res, idx, t.sampler_row)) {
+            GGML_ABORT("%s: failed to set the sampler row of the entry at index %d\n", __func__, i);
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);

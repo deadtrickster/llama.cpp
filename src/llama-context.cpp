@@ -2005,9 +2005,9 @@ bool llama_context::h_nextn_dev_alloc() {
         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
         ev_h_nextn_read.reset(ggml_backend_event_new(h_nextn_dev_dev));
     }
-    if (!ev_h_nextn_written || !ev_h_nextn_read) {
-        return fail("the device has no events");
-    }
+
+    // no events only costs a host sync around the rows, and a context reading its own rows does not need them;
+    // a reader on ANOTHER context does, and supports_state_row() refuses without them
 
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
@@ -2077,6 +2077,12 @@ bool llama_context::supports_state_row() const {
         return false;
     }
 
+    // rows written by another context need its events: a stream is not ordered against a different context's
+    if (cparams.ctx_state_src != this &&
+            (cparams.ctx_state_src->ev_h_nextn_written == nullptr || ev_h_nextn_read == nullptr)) {
+        return false;
+    }
+
     // one of our backends must be able to read the buffer
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     for (const auto & backend : backends) {
@@ -2086,6 +2092,82 @@ bool llama_context::supports_state_row() const {
     }
 
     return false;
+}
+
+bool llama_context::set_sampler_feedback(int32_t n_steps) {
+    synchronize();
+
+    fb_sampled     = nullptr;
+    fb_n_steps     = 0;
+    fb_sampled_host.clear();
+    buf_fb_sampled.reset();
+    ctx_fb_sampled.reset();
+
+    // the graphs that read the buffer or sample into it have a different topology
+    sched_need_reserve = true;
+
+    if (n_steps <= 0) {
+        return true;
+    }
+
+    // the writer is a graph node on the model output device, so the buffer lives there
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev == nullptr) {
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_fb_sampled.reset(ggml_init(params));
+
+    fb_n_steps = n_steps;
+    fb_sampled = ggml_new_tensor_2d(ctx_fb_sampled.get(), GGML_TYPE_F32, 1, (int64_t) (n_steps + 1)*cparams.n_seq_max);
+    ggml_set_name(fb_sampled, "sampler_feedback");
+
+    buf_fb_sampled.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_fb_sampled.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_fb_sampled) {
+        fb_sampled = nullptr;
+        fb_n_steps = 0;
+        return false;
+    }
+
+    return true;
+}
+
+bool llama_context::get_sampler_feedback(int32_t * out, int64_t n_rows) {
+    if (fb_sampled == nullptr || out == nullptr || n_rows < 0 || n_rows > fb_sampled->ne[1]) {
+        return false;
+    }
+
+    synchronize();
+
+    fb_sampled_host.resize(n_rows);
+    ggml_backend_tensor_get(fb_sampled, fb_sampled_host.data(), 0, n_rows*sizeof(float));
+
+    // the ids are written as floats, see the buffer's comment in llama-context.h
+    for (int64_t i = 0; i < n_rows; ++i) {
+        out[i] = (int32_t) fb_sampled_host[i];
+    }
+
+    return true;
+}
+
+bool llama_context::set_sampler_feedback_rows(int64_t row0, int64_t n_rows, const int32_t * ids) {
+    if (fb_sampled == nullptr || ids == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > fb_sampled->ne[1]) {
+        return false;
+    }
+
+    fb_sampled_host.resize(n_rows);
+    for (int64_t i = 0; i < n_rows; ++i) {
+        fb_sampled_host[i] = (float) ids[i];
+    }
+
+    ggml_backend_tensor_set(fb_sampled, fb_sampled_host.data(), row0*sizeof(float), n_rows*sizeof(float));
+
+    return true;
 }
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
@@ -2569,6 +2651,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    const bool has_token_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].token_row >= 0;
+    if (has_token_row && fb_sampled == nullptr) {
+        LLAMA_LOG_ERROR("%s: this context has no sampler feedback buffer, see llama_set_sampler_feedback()\n", __func__);
+        return -1;
+    }
+
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
@@ -2733,7 +2821,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // ordering for the h_nextn device buffer, as for the layer input buffer
     llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
-    if (state_src) {
+    if (state_src == this) {
+        // a context reading its own rows is ordered by its own stream, and the graph reads the row before it
+        // writes it. waiting here would put the host between every step of a draft
+        state_src = nullptr;
+    } else if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
@@ -2936,7 +3028,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
-    if (write_h_nextn) {
+    if (write_h_nextn && ev_h_nextn_written) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
     }
@@ -3472,6 +3564,7 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.tok_fb      =*/ fb_sampled,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -5247,6 +5340,18 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
+}
+
+bool llama_set_sampler_feedback(llama_context * ctx, int32_t n_steps) {
+    return ctx->set_sampler_feedback(n_steps);
+}
+
+bool llama_get_sampler_feedback(llama_context * ctx, int32_t * out, int64_t n_rows) {
+    return ctx->get_sampler_feedback(out, n_rows);
+}
+
+bool llama_set_sampler_feedback_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const int32_t * ids) {
+    return ctx->set_sampler_feedback_rows(row0, n_rows, ids);
 }
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {

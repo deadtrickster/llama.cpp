@@ -361,6 +361,10 @@ struct common_params_speculative_draft {
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
+    // keep the whole round's draft steps on the device: each step's sampled id and h row feed the next step's graph,
+    // so the host is not between the steps. see --spec-draft-chained
+    bool chained = false;
+
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
     common_params_model mparams;
@@ -1282,6 +1286,8 @@ struct common_batch {
         int32_t      decision_group = 0; // see llama_batch_ext_set_decision_group()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      token_row = -1; // see set_sampler_feedback_row(), -1 if none
+        int32_t      sampler_row = -1; // see set_sampler_feedback_row(), -1 if none
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1322,6 +1328,10 @@ struct common_batch {
 
     // the state of entry idx is row `row` of the h_nextn device buffer of the state source context, see llama_set_ctx_state_src()
     bool set_embd_state_row(int32_t idx, int32_t row);
+
+    // the id of entry idx is row `token_row` of the sampler feedback buffer, and the id sampled for it goes to row
+    // `sampler_row` of it, see llama_set_sampler_feedback()
+    bool set_sampler_feedback_row(int32_t idx, int32_t token_row, int32_t sampler_row);
 
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions

@@ -69,6 +69,8 @@ struct llama_ubatch {
         std::vector<float>          embd_state;
         std::vector<int32_t>        embd_row;
         std::vector<int32_t>        embd_state_row; // the state is this row of ctx_state_src's h_nextn device buffer, empty if none
+        std::vector<int32_t>        token_row;    // the id is this row of the sampler feedback buffer, empty if none
+        std::vector<int32_t>        sampler_row;  // the sampled id goes to this row of the sampler feedback buffer, empty if none
         std::vector<llama_pos>      pos;
         std::vector<int32_t>        n_seq_id;
         std::vector<llama_seq_id *> seq_id;      // these point into the seq_id_data below
@@ -124,6 +126,8 @@ struct llama_batch_ext {
         size_t       state_off = 0; // index offset in the state array
         int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
         int32_t      state_row = -1; // row of ctx_state_src's h_nextn device buffer used as state, -1 if none
+        int32_t      token_row = -1; // the id of this entry is this row of the sampler feedback buffer, -1 if none
+        int32_t      sampler_row = -1; // the id sampled for this entry lands in this row of the sampler feedback buffer, -1 if none
         bool         output = false; // TODO: have dedicated output flags
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
         int32_t      decision_group = 0; // see llama_batch_ext_set_decision_group()
@@ -158,6 +162,9 @@ struct llama_batch_ext {
     bool set_token_state(int32_t idx, llama_embd state_in);
     bool set_token_embd_row(int32_t idx, int32_t row);
     bool set_token_state_row(int32_t idx, int32_t row);
+    // sampler feedback rows, see llama_set_sampler_feedback()
+    bool set_token_fb_row(int32_t idx, int32_t row);
+    bool set_sampler_fb_row(int32_t idx, int32_t row);
     bool set_token_pos(int32_t idx, const llama_pos * pos_in);
     bool set_output(int32_t idx, bool output_last);
     bool set_decision_order(int32_t idx, int32_t order);
@@ -239,6 +246,8 @@ private:
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        state_row_vec; // owned state rows built from llama_batch_ext, llama_batch has no slot for them
+    std::vector<int32_t>        token_row_vec;   // owned sampler feedback rows, llama_batch has no slot for them
+    std::vector<int32_t>        sampler_row_vec; // owned sampler feedback rows, llama_batch has no slot for them
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below
 
     std::vector<llama_pos>      pos;

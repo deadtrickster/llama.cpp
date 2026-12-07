@@ -4970,6 +4970,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COST_DEPTH"));
     add_opt(common_arg(
+        {"--spec-draft-chained"},
+        {"--no-spec-draft-chained"},
+        string_format("[spec] hold a round's whole draft on the device (default: %s). Each draft step's sampled token and "
+            "h row feed the next step's graph, so the host does not wait between the steps; the ids the draft proposed "
+            "are read once, at the end of the round, which is also where p_min and the per-sequence cap apply. Needs "
+            "backend draft sampling and a single trained MTP head, and falls back to the per-step host loop otherwise",
+            params.speculative.draft.chained ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.chained = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_CHAINED"));
+    add_opt(common_arg(
         {"--spec-draft-n-ubatch"}, "N",
         string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {

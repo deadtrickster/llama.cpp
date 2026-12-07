@@ -166,6 +166,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
+    ggml_tensor * tok_rows = nullptr; // I32 [n_batch], rows of the sampler feedback buffer holding the ids, nullptr on the host path
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
@@ -849,6 +850,20 @@ public:
     std::map<llama_seq_id, llama_sampler *> samplers;
 };
 
+// destination rows of the sampler feedback buffer, one tensor per active chain (see llama_set_sampler_feedback())
+class llm_graph_input_fb_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_fb_rows() = default;
+    virtual ~llm_graph_input_fb_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    // one tensor per output row, the rows themselves can only be read from the ubatch
+    std::vector<ggml_tensor *> rows;
+    std::vector<uint32_t>      out_rows; // the batch index each tensor belongs to
+};
+
 //
 // llm_graph_result
 //
@@ -886,6 +901,7 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * tok_fb        = nullptr; // own sampler feedback buffer, F32 [1, rows], holds token ids
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -929,6 +945,13 @@ struct llm_graph_params {
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
             (!ubatch.embd_row   == !other.ubatch.embd_row);
+
+        // the sampler feedback rows turn the token input from a host upload into a device gather
+        if (can_reuse_ubatch) {
+            const bool fb_lhs = ubatch.data       && !ubatch.data      ->token_row.empty();
+            const bool fb_rhs = other.ubatch.data && !other.ubatch.data->token_row.empty();
+            can_reuse_ubatch = fb_lhs == fb_rhs;
+        }
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -984,6 +1007,7 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            tok_fb        == other.tok_fb        &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1163,6 +1187,7 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * tok_fb;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1325,6 +1350,10 @@ struct llm_graph_context {
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
     // or uploaded from ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
+
+    // the token ids of an MTP graph: gathered on the device from the sampler feedback rows the ubatch names
+    // (see llama_set_sampler_feedback()), or uploaded from ubatch.token
+    ggml_tensor * build_inp_tokens(llm_graph_input_embd_h * inp) const;
 
     ggml_tensor * build_inp_pos() const;
 
