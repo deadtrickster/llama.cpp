@@ -5999,6 +5999,14 @@ int64_t llama_memory_n_cells_free(llama_memory_t mem) {
     return mem->n_cells_free();
 }
 
+int64_t llama_memory_seq_n_cells(llama_memory_t mem, llama_seq_id seq_id) {
+    if (!mem || seq_id < 0) {
+        return -1;
+    }
+
+    return mem->seq_n_cells(seq_id);
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.

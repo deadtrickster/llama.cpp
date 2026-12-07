@@ -375,3 +375,8 @@ const llama_kv_cache_context * llama_kv_cache_dsa_iswa_context::get_swa() const 
 int64_t llama_kv_cache_dsa_iswa::n_cells_free() const {
     return llama_memory_min_cells_free({(kv_dsa ? kv_dsa->n_cells_free() : -1), (kv_swa ? kv_swa->n_cells_free() : -1)});
 }
+
+int64_t llama_kv_cache_dsa_iswa::seq_n_cells(llama_seq_id seq_id) const {
+    return llama_memory_max_cells_known({(kv_dsa ? kv_dsa->seq_n_cells(seq_id) : -1),
+                                         (kv_swa ? kv_swa->seq_n_cells(seq_id) : -1)});
+}

@@ -193,6 +193,8 @@ public:
 
     // [pool] size - used, the minimum over streams
     int64_t n_cells_free() const override;
+    // [draft-price] the cells one sequence holds, the maximum over streams
+    int64_t seq_n_cells(llama_seq_id seq_id) const override;
     uint32_t get_n_stream() const;
     uint32_t get_n_seq_max() const { return n_seq_max; }
 

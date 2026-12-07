@@ -498,3 +498,8 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_idx() const {
 int64_t llama_memory_hybrid::n_cells_free() const {
     return llama_memory_min_cells_free({(mem_attn ? mem_attn->n_cells_free() : -1), (mem_idx ? mem_idx->n_cells_free() : -1)});
 }
+
+int64_t llama_memory_hybrid::seq_n_cells(llama_seq_id seq_id) const {
+    return llama_memory_max_cells_known({(mem_attn ? mem_attn->seq_n_cells(seq_id) : -1),
+                                         (mem_idx ? mem_idx->seq_n_cells(seq_id) : -1)});
+}

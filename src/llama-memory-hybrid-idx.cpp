@@ -343,6 +343,13 @@ bool llama_memory_hybrid_idx::state_partial_has_rows() const {
     return llama_memory_hybrid::state_partial_has_rows() || (mem_idx && mem_idx->state_partial_has_rows());
 }
 
+// [draft-price] a k-pool indexer holds pooled cells that share a position, so its count for a sequence can be
+// deeper than the attention part's; the blob names both and each part checks its own, so the answer is the max
+int64_t llama_memory_hybrid_idx::seq_n_cells(llama_seq_id seq_id) const {
+    return llama_memory_max_cells_known({ llama_memory_hybrid::seq_n_cells(seq_id),
+                                         (mem_idx ? mem_idx->seq_n_cells(seq_id) : -1) });
+}
+
 void llama_memory_hybrid_idx::state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     llama_memory_hybrid::state_write_span(io, seq_id, p0, p1);
 
