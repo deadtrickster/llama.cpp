@@ -205,16 +205,33 @@ bool llama_memory_hybrid::seq_max_resize(uint32_t n_seq_max) {
 bool llama_memory_hybrid::n_ctx_resize(uint32_t n_ctx) {
     const uint32_t n_ctx_old = mem_attn->get_size();
 
-    if (!mem_attn->n_ctx_resize(n_ctx)) {
-        return false;
+    // [pool] each part's line is taken as it runs, and the outcome is marked here rather than left to the
+    // parts: a rollback re-runs the attention cache, and the line it leaves behind is about the rollback
+    resize_report_parts.clear();
+    resize_refused = false;
+
+    bool ok = mem_attn->n_ctx_resize(n_ctx);
+
+    std::string rep_attn = mem_attn->n_ctx_resize_report();
+    std::string rep_idx;
+
+    if (ok && mem_idx) {
+        ok = mem_idx->n_ctx_resize(n_ctx);
+        rep_idx = mem_idx->n_ctx_resize_report();
+
+        if (!ok) {
+            mem_attn->n_ctx_resize(n_ctx_old);
+        }
     }
 
-    if (mem_idx && !mem_idx->n_ctx_resize(n_ctx)) {
-        mem_attn->n_ctx_resize(n_ctx_old);
-        return false;
+    if (ok) {
+        ok = mem_recr->n_ctx_resize(n_ctx);
     }
 
-    return mem_recr->n_ctx_resize(n_ctx);
+    resize_report_parts = llama_memory_resize_report_join({ { "attn", rep_attn }, { "idx", rep_idx } }, false);
+    resize_refused = !ok;
+
+    return ok;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::n_ctx_cost(uint32_t n_ctx) const {

@@ -23,6 +23,8 @@
 #include "ggml-backend.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -132,6 +134,85 @@ static int32_t print_cost(llama_context * ctx, uint32_t n_ctx, const char * tag)
     return n;
 }
 
+// [pool] llama_get_resize_report(): the phases of the resize that just ran, in the caller's hands rather than
+// in a libllama INFO line that a server at default verbosity drops. Every phase has to be named - the point of
+// the report is that a resize which costs seconds says WHICH part cost them (alloc, the copy, the host staging,
+// the buffer free, this context's sync and graph reserve), and a resize that was refused after it had already
+// moved bytes says so too.
+static double report_val(const std::string & r, const char * key) {
+    const size_t k = strlen(key);
+    for (size_t p = r.find(key); p != std::string::npos; p = r.find(key, p + 1)) {
+        // a key starts the line, follows a space, or follows the '[' of a tagged part (a hybrid memory names
+        // each cache it is made of: attn[path=device ...] idx[path=device ...])
+        if (p > 0 && r[p - 1] != ' ' && r[p - 1] != '[') {
+            continue;
+        }
+        if (r.compare(p, k + 1, std::string(key) + "=") != 0) {
+            continue;
+        }
+        return atof(r.c_str() + p + k + 1);
+    }
+
+    return NAN;   // not -1: a phase measured slightly negative (a clock step) is a value, not a missing key
+}
+
+static const char * check_report(llama_context * ctx, const char * want) {
+    static std::string msg;
+
+    static const char * keys[] = {
+        "wall", "sync", "sched", "total", "plan", "probe", "ctx", "alloc", "clear",
+        "move", "fence", "stage", "unstage", "staged", "drop", "install", "free", "other",
+        "copies", "batches", "vrows", "bufs", "moved",
+    };
+
+    const std::string r = llama_get_resize_report(ctx);
+    if (r.empty()) {
+        msg = "the report is empty after a resize";
+        return msg.c_str();
+    }
+    if (r.find("path=") == std::string::npos) {
+        msg = "the report does not say which path the rows took: " + r;
+        return msg.c_str();
+    }
+    for (const char * k : keys) {
+        if (std::isnan(report_val(r, k))) {
+            msg = std::string("the report has no ") + k + ": " + r;
+            return msg.c_str();
+        }
+    }
+
+    // a composite memory (iswa, hybrid) tags the caches it is made of, and a part is only there because it ran
+    // in THIS resize - so it has to be a report of its own, not a fragment
+    for (size_t p = r.find('['); p != std::string::npos; p = r.find('[', p + 1)) {
+        const size_t e = r.find(']', p);
+        if (e == std::string::npos) {
+            msg = "an unterminated part in the report: " + r;
+            return msg.c_str();
+        }
+        const std::string part = r.substr(p + 1, e - p - 1);
+        if (part.find("path=") == std::string::npos || part.find("total=") == std::string::npos) {
+            msg = "a part of the report is not a report: " + part + " in " + r;
+            return msg.c_str();
+        }
+        p = e;
+    }
+    if (want && r.find(want) == std::string::npos) {
+        msg = std::string("the report does not say ") + want + ": " + r;
+        return msg.c_str();
+    }
+
+    // the memory's phases are inside the context's wall time, and the copy is inside the memory's
+    const double wall = report_val(r, "wall"), total = report_val(r, "total"), move = report_val(r, "move");
+    if (total > wall + 1.0 || move > total + 1.0) {
+        msg = "the phases do not nest: wall=" + std::to_string(wall) + " total=" + std::to_string(total)
+            + " move=" + std::to_string(move) + " in " + r;
+        return msg.c_str();
+    }
+
+    printf("resize report: %s\n", r.c_str());
+    return nullptr;
+}
+
 static int run(llama_model * model, const char * path) {
     const char * argv[2] = { "", path };
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -191,6 +272,7 @@ static int run(llama_model * model, const char * path) {
     llama_context * ctx = make_ctx(model, 512);
     CHECK(ctx, "context");
     CHECK(llama_n_ctx(ctx) == 512, "n_ctx should start at 512, is %u", llama_n_ctx(ctx));
+    CHECK(llama_get_resize_report(ctx)[0] == '\0', "a context that never resized reported: %s", llama_get_resize_report(ctx));
 
     std::vector<std::vector<llama_token>> g;
     CHECK(decode_tokens(ctx, P, 0, 0) == 0, "decode P");
@@ -202,6 +284,12 @@ static int run(llama_model * model, const char * path) {
     CHECK(print_cost(ctx, 1024, argv[1]) >= 0, "llama_n_ctx_cost(1024) refused a unified context");
     CHECK(llama_set_n_ctx(ctx, 1024), "llama_set_n_ctx(1024) refused");
     CHECK(llama_n_ctx(ctx) == 1024, "n_ctx is %u after the grow", llama_n_ctx(ctx));
+    {
+        const char * bad = check_report(ctx, "path=device");
+        CHECK(bad == nullptr, "the grow's report: %s", bad);
+        const std::string r = llama_get_resize_report(ctx);
+        CHECK(report_val(r, "moved") > 0 && report_val(r, "copies") >= 1, "a grow over live cells moved nothing: %s", r.c_str());
+    }
 
     CHECK(decode_tokens(ctx, Q, 1, 0) == 0, "decode Q on seq 1 after the grow");
     const llama_token q_first = greedy(ctx, -1);
@@ -231,6 +319,9 @@ static int run(llama_model * model, const char * path) {
         CHECK(!ok, "llama_set_n_ctx(4096) succeeded with every allocation refused");
         CHECK(llama_n_ctx(ctx) == 1024, "a refused grow left n_ctx at %u", llama_n_ctx(ctx));
         printf("refused grow: returned false, %d error line(s) said why\n", g_log_n_error);
+        // it spent the time anyway: the report says so, with the phase that refused
+        const char * bad = check_report(ctx, "refused=1");
+        CHECK(bad == nullptr, "the refused grow's report: %s", bad);
     }
 
     CHECK(generate(ctx, {0, 1}, {R0b.back(), A1.back()}, {p0_2, p1_1}, N4, g) == 0, "gen 0+1 after the refused grow");
@@ -275,6 +366,10 @@ static int run(llama_model * model, const char * path) {
     CHECK(llama_n_ctx(ctx) == 256, "n_ctx is %u after the shrink", llama_n_ctx(ctx));
     CHECK(g_log_n_packed > 0, "the shrink to 256 did not pack anything: sequence 2 was not above cell 256, the test proves nothing");
     printf("packing shrink: %d cache(s) packed their live cells\n", g_log_n_packed);
+    {
+        const char * bad = check_report(ctx, "packed=1");
+        CHECK(bad == nullptr, "the packing shrink's report: %s", bad);
+    }
     CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx), 2) == p2_1 - 1, "seq 2 lost positions in the shrink");
 
     CHECK(generate(ctx, {2}, {A2.back()}, {p2_1}, N6, g) == 0, "gen 2 after the shrink");
@@ -283,6 +378,7 @@ static int run(llama_model * model, const char * path) {
     // out-of-range requests are refused without effect
     CHECK(!llama_set_n_ctx(ctx, 0), "n_ctx 0 accepted");
     CHECK(llama_n_ctx(ctx) == 256, "a refused request changed n_ctx to %u", llama_n_ctx(ctx));
+    CHECK(llama_get_resize_report(ctx)[0] == '\0', "a request refused before anything moved still reported: %s", llama_get_resize_report(ctx));
 
     // and a bigger jump works too, with the sequence still there
     CHECK(llama_set_n_ctx(ctx, 8192), "grow to 8192 refused");

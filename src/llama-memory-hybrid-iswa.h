@@ -66,6 +66,8 @@ public:
 
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] the iSWA cache reports both of its halves (tagged inside it); the recurrent state holds no cells
+    std::string n_ctx_resize_report() const override { return resize_report; }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     void clear(bool data) override;
@@ -106,6 +108,9 @@ private:
 
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+    // [pool] what the last n_ctx_resize on THIS cache did, snapshotted as its parts ran
+    std::string resize_report;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {

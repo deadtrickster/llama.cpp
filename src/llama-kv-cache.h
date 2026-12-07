@@ -152,6 +152,7 @@ public:
 
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    std::string n_ctx_resize_report() const override { return resize_report; }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     // [pool] the cell count the full-memory context builds the graph for: the size, or the dry-run limit
@@ -367,6 +368,9 @@ private:
 
     // [pool] a dry-run cap on the n_kv the full-memory context reports; 0 = none. see set_n_kv_limit()
     uint32_t n_kv_limit = 0;
+
+    // [pool] the phases of the last n_ctx_resize(), as key=value: see n_ctx_resize_report()
+    std::string resize_report;
 
     // [pool] the buffer type each layer's tensors belong on, in `layers` order: after a refused resize
     // rebuilt them in host memory, the next resize puts them back where the constructor chose

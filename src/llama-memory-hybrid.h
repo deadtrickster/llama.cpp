@@ -73,6 +73,15 @@ public:
 
     bool n_ctx_resize(uint32_t n_ctx) override;
     std::map<ggml_backend_buffer_type_t, size_t> n_ctx_cost(uint32_t n_ctx) const override;
+    // [pool] the parts of THIS cache's last resize, snapshotted as they ran (see n_ctx_resize in the .cpp),
+    // plus this cache's own outcome. Read live off the parts they would lie: one that was skipped, or re-run
+    // by a rollback, keeps the line of the last resize it did run.
+    std::string n_ctx_resize_report() const override {
+        if (resize_report_parts.empty()) {
+            return resize_refused ? "refused=1" : "";
+        }
+        return resize_refused ? resize_report_parts + " refused=1" : resize_report_parts;
+    }
     void set_n_kv_limit(uint32_t n_kv) override;
 
     void clear(bool data) override;
@@ -110,6 +119,12 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
     llama_kv_cache * get_mem_idx()  const;   // nullptr when the model has no indexer
+
+protected:
+    // [pool] the parts of the last n_ctx_resize on THIS cache and its outcome, kept apart so that
+    // llama_memory_hybrid_idx can put its own part in before the marker
+    std::string resize_report_parts;
+    bool resize_refused = false;
 
 private:
     const llama_hparams & hparams;
