@@ -207,9 +207,13 @@ static int child_body() {
 
     if (!strcmp(role, "fault")) {
         uint64_t hi, lo;
-        key_of("killed-writer", hi, lo);
+        key_of(getenv("SHM_TEST_FAULT_KEY") != nullptr ? getenv("SHM_TEST_FAULT_KEY") : "killed-writer", hi, lo);
 
-        std::vector<uint8_t> blob(2ull << 20);
+        // the size is the parent's when it names one: a run big enough to be the only room the next publish needs
+        const char * mib = getenv("SHM_TEST_FAULT_MIB");
+        const size_t n   = (size_t) (mib != nullptr ? strtoull(mib, nullptr, 10) : 2) << 20;
+
+        std::vector<uint8_t> blob(n);
         fill(blob, 33);
 
         // LLAMA_SERVER_SHM_FAULT=publish is set in the environment: this call dies after the copy
@@ -539,7 +543,10 @@ static int run_child(const char * role) {
 
         if (!strcmp(role, "fault")) {
             setenv("LLAMA_SERVER_SHM_FAULT", "publish", 1);
-            setenv("LLAMA_SERVER_SHM_FAULT_MIB", "1", 1);
+            // the parent may name the size it wants the writer to die at; the default is the 2 MiB blob below
+            if (getenv("LLAMA_SERVER_SHM_FAULT_MIB") == nullptr) {
+                setenv("LLAMA_SERVER_SHM_FAULT_MIB", "1", 1);
+            }
         }
 
         setenv("SHM_TEST_HOST_PATH", host_region_path().c_str(), 1);
@@ -857,6 +864,59 @@ static void test_killed_writer() {
     printf("ok\n");
 }
 
+static void test_a_dead_writers_run_comes_back() {
+    SECTION("the room a killed writer left half-copied is room the next publish gets");
+
+    // 48 MiB under a lease: eviction may not touch it, so the room left in a 64 MiB region is only what the torn
+    // run holds. That is the shape of a region that a crash has filled - it looks full and holds nothing readable
+    std::vector<uint8_t> keep(48ull << 20);
+    fill(keep, 0x21);
+    uint64_t hi_k, lo_k;
+    key_of("crash-floor", hi_k, lo_k);
+    CHECK(region->publish(hi_k, lo_k, COMMON_SHM_MAIN, keep.data(), keep.size()), "the 48 MiB publish failed");
+
+    common_shm_lease lease;
+    CHECK(region->hold(hi_k, lo_k, COMMON_SHM_MAIN, lease), "cannot lease the entry that fills the region");
+
+    // a child dies 7 MiB into an 8 MiB publish: its run is allocated and half written, it is in no LRU because it
+    // never went visible, and the eviction walks the LRU - so nothing in the region can take those bytes back
+    setenv("SHM_TEST_FAULT_KEY", "crash-torn", 1);
+    setenv("SHM_TEST_FAULT_MIB", "8", 1);
+    setenv("LLAMA_SERVER_SHM_FAULT_MIB", "7", 1);
+
+    const int rc = run_child("fault");
+
+    unsetenv("SHM_TEST_FAULT_KEY");
+    unsetenv("SHM_TEST_FAULT_MIB");
+    unsetenv("LLAMA_SERVER_SHM_FAULT_MIB");
+
+    CHECK(rc == 70, "the faulted writer exited %d, expected 70", rc);
+
+    uint64_t hi_t, lo_t;
+    key_of("crash-torn", hi_t, lo_t);
+
+    common_shm_lease torn;
+    CHECK(!region->hold(hi_t, lo_t, COMMON_SHM_MAIN, torn), "half a payload is readable after the writer died");
+
+    // the next publish of the size the dead one was making: the reap is the only thing that can have made the room
+    std::vector<uint8_t> blob(8ull << 20);
+    fill(blob, 0x55);
+    uint64_t hi, lo;
+    key_of("crash-after", hi, lo);
+    CHECK(region->publish(hi, lo, COMMON_SHM_MAIN, blob.data(), blob.size()),
+            "the region stayed full of a crash: the dead writer's run was never reclaimed");
+
+    common_shm_lease got;
+    CHECK(region->hold(hi, lo, COMMON_SHM_MAIN, got), "the publish that landed is not readable");
+    CHECK(got.size == blob.size() && match(got.ptr, got.size, 0x55), "the entry that landed is not the one written");
+    region->drop(got);
+
+    region->remove(hi, lo, COMMON_SHM_MAIN);
+    region->drop(lease);
+    region->remove(hi_k, lo_k, COMMON_SHM_MAIN);
+    printf("ok\n");
+}
+
 static void test_dead_reader() {
     SECTION("a lease out of a process that died is dropped by the reap");
 
@@ -1074,6 +1134,7 @@ int main(int argc, char ** argv) {
     test_nothing_fits();
     test_peer_reads();
     test_killed_writer();
+    test_a_dead_writers_run_comes_back();
     test_dead_reader();
     test_slabs_cross();
     test_slabs_are_the_first_to_go();
