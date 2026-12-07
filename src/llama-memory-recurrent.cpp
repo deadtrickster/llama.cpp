@@ -1465,14 +1465,17 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             io.write_tensor_as(r_l[il], range.first * r_l[il]->nb[1], buf_size, r_store);
         }
 
-        // the PLE conv history is a second recurrent row, so it has to travel with the first
+        // the PLE conv history is a second recurrent row, so it has to travel with the first. It carries no type
+        // of its own, so it narrows exactly with the r rows above and a reader takes its dtype from that tag
         if (p_l[il] != nullptr) {
-            const uint64_t p_size_row = p_l[il]->nb[1];
+            const size_t    p_row_src = p_l[il]->nb[1];
+            const ggml_type p_store   = p_l[il]->type == GGML_TYPE_F32 ? r_store : p_l[il]->type;
+            const uint64_t  p_size_row = llama_io_stored_size(p_l[il], p_row_src, p_store);
             io.write(&p_size_row, sizeof(p_size_row));
 
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
-                io.write_tensor(p_l[il], range.first * p_size_row, range_size * p_size_row);
+                io.write_tensor_as(p_l[il], range.first * p_row_src, range_size * p_row_src, p_store);
             }
         }
     }
@@ -1717,14 +1720,16 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         if (p_l[il] != nullptr) {
             uint64_t p_size_row_ref;
             io.read(&p_size_row_ref, sizeof(p_size_row_ref));
-            const size_t p_size_row = p_l[il]->nb[1];
-            if (p_size_row != p_size_row_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_row, (size_t) p_size_row_ref, il);
+            const size_t    p_size_row        = p_l[il]->nb[1];
+            const ggml_type p_store           = p_l[il]->type == GGML_TYPE_F32 ? r_store : p_l[il]->type;
+            const size_t    p_size_row_stored = llama_io_stored_size(p_l[il], p_size_row, p_store);
+            if (p_size_row_stored != p_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_row_stored, (size_t) p_size_row_ref, il);
                 return false;
             }
 
             if (cell_count) {
-                io.read_tensor(p_l[il], head * p_size_row, cell_count * p_size_row);
+                io.read_tensor_as(p_l[il], head * p_size_row, cell_count * p_size_row_stored, p_store);
             }
         }
     }
