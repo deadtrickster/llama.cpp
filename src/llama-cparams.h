@@ -51,6 +51,7 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool kv_vmm;             // reserve the KV buffers' address range so a resize maps pages instead of copying rows
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
