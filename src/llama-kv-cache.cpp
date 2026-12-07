@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1832,73 +1833,185 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         prof.move  += ggml_time_us() - t_move;
     };
 
-    // staged rows: [layer][run] -> bytes; K rows, then V (rows, or every embedding row's slice in turn)
-    using staged_t = std::vector<std::vector<std::vector<uint8_t>>>;
+    // Staging is one host arena for K and one for V, described by a list of copies. It used to
+    // be a std::vector per (layer, run), and each of those zero-filled its pages on the way out
+    // before the copy overwrote every byte of them. Measured on a RTX 4080 SUPER with 48 layers
+    // at 80% live: staging 8 GiB that way cost 3868 ms, the same copies into already-faulted
+    // buffers 2631 ms (3.2 GiB: 2000 vs 1071 ms). The push never paid it, because it reuses the
+    // buffers the pull just filled - which is why only one direction looked slow in the log.
+    //
+    // The arenas are malloc'd and not zeroed. Not a ggml buffer on purpose:
+    // ggml_backend_buft_alloc_buffer() is where the allocation-failure test hook bites
+    // (ggml-backend.cpp:67) and that hook is armed to budget the KV tensor builds - an arena
+    // taken out of it moves a test's injected failure from the build it was aimed at. malloc of
+    // a GiB or two is mmap'd, so the span is page aligned in practice; a genuine OOM throws, as
+    // the per-run vectors' resize did.
+    //
+    // The batched ggml_backend_tensor_get_n / set_n was tried and rejected by the same bench:
+    // 1.97 vs 3.04 GiB/s pulling and 1.96 vs 3.00 pushing at 10 GiB, in 512 MiB chunks. The
+    // reason is not a sync per chunk - the batched path is one sync per call, which is its
+    // point - it is that ggml_cuda_batch_copy_mapping (batch-copy.cu:148) registers the whole
+    // CPU span of the run list and unregisters it on the way out, on every call. Measured on
+    // this card: cudaHostRegister 53-124 ms per GiB, cudaHostUnregister 200-390 ms per GiB,
+    // so a call pays ~310 ms/GiB before it copies anything - ~990 ms for the 3.2 GiB bench,
+    // where the measured gap was 1015 ms. The plain path pays no pin (the driver stages its
+    // own), and at runs of tens of megabytes the batched path runs no kernel either
+    // (n_reads_small < 128 leaves n_reads_kernel = 0), so it is the same DMA plus a pin.
+    // Keeping an arena pinned across resizes would amortise the pin, at the price of holding
+    // GiB of unreclaimable host memory for the server's life; not worth 1 s on a resize.
+    // A transposed V, where each embedding row of each run is its own small copy, is the shape
+    // that might still want it - not the FA-on shape the pool runs in, and not measured here.
+    struct stage_arena {
+        uint8_t * data = nullptr;
 
-    auto stage = [&](const std::vector<kv_layer> & src_l, uint32_t size_src, staged_t & st_k, staged_t & st_v) -> size_t {
+        stage_arena() = default;
+        stage_arena(const stage_arena &) = delete;
+        stage_arena & operator=(const stage_arena &) = delete;
+
+        ~stage_arena() {
+            free(data);
+        }
+
+        void alloc(size_t bytes) {
+            if (bytes == 0) {
+                return; // nothing staged: no arena, and no copy to point at one
+            }
+            data = (uint8_t *) malloc(bytes);
+            if (!data) {
+                throw std::runtime_error("failed to allocate the KV staging buffer");
+            }
+        }
+    };
+
+    // one copy in an arena: layer `il`, its K or its V, embedding row `j` of a transposed V
+    // (-1 for a row-major copy), run `ir`, `n` bytes at `host`. Only the host side is stored:
+    // the device side depends on the tensors being read or written and on the run's cell for
+    // that call (`at_dst`), which differ between staging and the two unstages, so it is
+    // derived per call and one list serves all three.
+    struct stage_copy {
+        uint32_t il;
+        bool     is_v;
+        int32_t  j;
+        uint32_t ir;
+        size_t   host;
+        size_t   n;
+    };
+
+    std::vector<ggml_tensor *> sc_t;
+    std::vector<size_t>        sc_dev, sc_size, sc_host;
+
+    // the same list, read against a given set of tensors: `ksz` cells each, sitting at the
+    // run's dst when `at_dst`, at its src otherwise (a rebuild of the layout it came from).
+    // Cell index only - it says nothing about which way the bytes move.
+    auto stage_emit = [&](const std::vector<kv_layer> & l, uint32_t ksz, bool at_dst,
+                          const std::vector<stage_copy> & cps) {
+        sc_t.clear();
+        sc_dev.clear();
+        sc_size.clear();
+        sc_host.clear();
+
+        for (const stage_copy & c : cps) {
+            ggml_tensor * t = c.is_v ? l[c.il].v : l[c.il].k;
+            if (!t) {
+                continue; // the layout this list was built against had a tensor here
+            }
+            const run &   r = plan[c.ir];
+
+            sc_t.push_back(t);
+            sc_dev.push_back(c.j < 0
+                    ? (size_t) (at_dst ? r.dst : r.src) * row_bytes(t)
+                    : v_trans_slice(t, ksz, (uint32_t) c.j, at_dst ? r.dst : r.src));
+            sc_size.push_back(c.n);
+            sc_host.push_back(c.host);
+        }
+    };
+
+    // the copies of one arena, one backend call each. `to_dev` and `at_dst` are separate
+    // arguments on purpose: `to_dev` says whether the arena is the destination (a pull out of
+    // the device) or the source (a push back into it), `at_dst` picks the run's dst or src cell.
+    // The restore path pushes into a rebuilt layout at the run's src, so welding the two
+    // together would turn that push into a read and overwrite the staged bytes with the cleared
+    // tensors that took the old ones' place.
+    auto stage_move = [&](stage_arena & ar, const std::vector<kv_layer> & l, uint32_t ksz,
+                          const std::vector<stage_copy> & cps, bool to_dev, bool at_dst) {
+        if (cps.empty()) {
+            return;
+        }
+
+        stage_emit(l, ksz, at_dst, cps);
+
+        for (size_t i = 0; i < sc_t.size(); ++i) {
+            uint8_t * p = ar.data + sc_host[i];
+
+            if (to_dev) {
+                ggml_backend_tensor_set(sc_t[i], p, sc_dev[i], sc_size[i]);
+            } else {
+                ggml_backend_tensor_get(sc_t[i], p, sc_dev[i], sc_size[i]);
+            }
+        }
+
+        prof.n_copy += sc_t.size();
+    };
+
+    auto stage = [&](const std::vector<kv_layer> & src_l, uint32_t size_src,
+                     stage_arena & ar_k, stage_arena & ar_v,
+                     std::vector<stage_copy> & cps_k, std::vector<stage_copy> & cps_v) -> size_t {
         const int64_t t_stage = ggml_time_us();
-        size_t n_bytes = 0;
-        st_k.assign(n_layer, {});
-        st_v.assign(n_layer, {});
+
+        cps_k.clear();
+        cps_v.clear();
+
+        size_t off_k = 0, off_v = 0;
         for (size_t i = 0; i < n_layer; ++i) {
-            st_k[i].resize(plan.size());
-            st_v[i].resize(plan.size());
             for (size_t ir = 0; ir < plan.size(); ++ir) {
                 const run & r = plan[ir];
                 if (src_l[i].k) {
-                    auto & b = st_k[i][ir];
-                    b.resize((size_t) r.n * row_bytes(src_l[i].k));
-                    ggml_backend_tensor_get(src_l[i].k, b.data(), (size_t) r.src * row_bytes(src_l[i].k), b.size());
-                    n_bytes += b.size();
+                    const size_t n = (size_t) r.n * row_bytes(src_l[i].k);
+                    if (n != 0) {
+                        cps_k.push_back({ (uint32_t) i, false, -1, (uint32_t) ir, off_k, n });
+                        off_k += n;
+                    }
                 }
                 if (!src_l[i].v) {
                     continue;
                 }
-                auto & b = st_v[i][ir];
                 if (!v_trans) {
-                    b.resize((size_t) r.n * row_bytes(src_l[i].v));
-                    ggml_backend_tensor_get(src_l[i].v, b.data(), (size_t) r.src * row_bytes(src_l[i].v), b.size());
+                    const size_t n = (size_t) r.n * row_bytes(src_l[i].v);
+                    if (n != 0) {
+                        cps_v.push_back({ (uint32_t) i, true, -1, (uint32_t) ir, off_v, n });
+                        off_v += n;
+                    }
                 } else {
-                    const ggml_tensor * v = src_l[i].v;
-                    const size_t slice = ggml_row_size(v->type, r.n);
-                    b.resize(slice * v->ne[0]);
-                    for (int64_t j = 0; j < v->ne[0]; ++j) {
-                        ggml_backend_tensor_get(v, b.data() + j * slice, v_trans_slice(v, size_src, (uint32_t) j, r.src), slice);
+                    const ggml_tensor * v     = src_l[i].v;
+                    const size_t        slice = ggml_row_size(v->type, r.n);
+                    for (int64_t j = 0; slice != 0 && j < v->ne[0]; ++j) {
+                        cps_v.push_back({ (uint32_t) i, true, (int32_t) j, (uint32_t) ir, off_v, slice });
+                        off_v += slice;
                     }
                 }
-                n_bytes += b.size();
             }
         }
+
+        ar_k.alloc(off_k);
+        ar_v.alloc(off_v);
+
+        stage_move(ar_k, src_l, size_src, cps_k, /*to_dev*/ false, /*at_dst*/ false);
+        stage_move(ar_v, src_l, size_src, cps_v, /*to_dev*/ false, /*at_dst*/ false);
+
         prof.stage += ggml_time_us() - t_stage;
-        return n_bytes;
+        return off_k + off_v;
     };
 
-    // put staged rows into dst_l at `to` (the run's src for a rebuild of the old layout, its dst otherwise)
-    auto unstage = [&](std::vector<kv_layer> & dst_l, uint32_t size_dst, const staged_t & st_k, const staged_t & st_v, bool to_dst) {
+    // put staged rows into dst_l: always a push out of the arena, at the run's dst, or at its
+    // src when the layout being written is the one the rows came from
+    auto unstage = [&](std::vector<kv_layer> & dst_l, uint32_t size_dst,
+                       stage_arena & ar_k, stage_arena & ar_v,
+                       const std::vector<stage_copy> & cps_k, const std::vector<stage_copy> & cps_v, bool at_dst) {
         const int64_t t_unstage = ggml_time_us();
-        for (size_t i = 0; i < n_layer; ++i) {
-            for (size_t ir = 0; ir < plan.size(); ++ir) {
-                const run & r = plan[ir];
-                const uint32_t to = to_dst ? r.dst : r.src;
-                if (dst_l[i].k) {
-                    const auto & b = st_k[i][ir];
-                    ggml_backend_tensor_set(dst_l[i].k, b.data(), (size_t) to * row_bytes(dst_l[i].k), b.size());
-                }
-                if (!dst_l[i].v) {
-                    continue;
-                }
-                const auto & b = st_v[i][ir];
-                if (!v_trans) {
-                    ggml_backend_tensor_set(dst_l[i].v, b.data(), (size_t) to * row_bytes(dst_l[i].v), b.size());
-                } else {
-                    ggml_tensor * v = dst_l[i].v;
-                    const size_t slice = ggml_row_size(v->type, r.n);
-                    for (int64_t j = 0; j < v->ne[0]; ++j) {
-                        ggml_backend_tensor_set(v, b.data() + j * slice, v_trans_slice(v, size_dst, (uint32_t) j, to), slice);
-                    }
-                }
-            }
-        }
+
+        stage_move(ar_k, dst_l, size_dst, cps_k, /*to_dev*/ true, at_dst);
+        stage_move(ar_v, dst_l, size_dst, cps_v, /*to_dev*/ true, at_dst);
+
         prof.unstage += ggml_time_us() - t_unstage;
     };
 
@@ -1952,8 +2065,9 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         LLAMA_LOG_INFO("%s: no room for the old and the new KV tensors at once (%u -> %u cells), staging %u live cells through the host\n",
                 __func__, n_old, n_new, n_used);
 
-        staged_t st_k, st_v;
-        n_staged = stage(layers, n_old, st_k, st_v);
+        stage_arena ar_k, ar_v;
+        std::vector<stage_copy> cps_k, cps_v;
+        n_staged = stage(layers, n_old, ar_k, ar_v, cps_k, cps_v);
 
         // the old buffers go here: on a device that is a free of every KV tensor, which is not free
         const int64_t t_drop = ggml_time_us();
@@ -1969,7 +2083,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         }
 
         if (build(n_new, new_ctxs_bufs, new_layers)) {
-            unstage(new_layers, n_new, st_k, st_v, /*to_dst*/ true);
+            unstage(new_layers, n_new, ar_k, ar_v, cps_k, cps_v, /*at_dst*/ true);
         } else {
             LLAMA_LOG_ERROR("%s: failed to allocate KV tensors for %u cells, restoring the previous %u\n", __func__, n_new, n_old);
             n_install = n_old;
@@ -1980,7 +2094,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                     throw std::runtime_error("failed to restore the KV tensors after a refused resize: no device and no host memory for them");
                 }
             }
-            unstage(new_layers, n_old, st_k, st_v, /*to_dst*/ false);
+            unstage(new_layers, n_old, ar_k, ar_v, cps_k, cps_v, /*at_dst*/ false);
         }
     }
 
