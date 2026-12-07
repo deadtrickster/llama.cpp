@@ -80,8 +80,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
-    model(model), hparams(hparams), v_trans(v_trans),
+                     bool   is_indexer,
+                     bool   vmm) :
+    model(model), hparams(hparams), v_trans(v_trans), vmm(vmm),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -109,8 +110,30 @@ llama_kv_cache::llama_kv_cache(
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
 
-    // create a context for each buffer type
+    // [grow] the tensors of a type whose buffers can grow in place, one context per tensor (and so one buffer per
+    // tensor). A grow maps pages at the end of the range it is given, so two tensors that shared a buffer would have
+    // to move each other; on their own, every row a tensor holds keeps its address (see n_ctx_resize)
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> ctx_own;
+
+    // create a context for a tensor of this buffer type
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        if (ggml_backend_buft_growable(buft) != nullptr) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead() + 4096),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_own.emplace_back(buft, ggml_context_ptr(ctx));
+
+            return ctx;
+        }
+
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
@@ -223,16 +246,26 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
-        if (!ctx) {
-            throw std::runtime_error("failed to create ggml context for kv cache");
+        // [grow] take the buffer type whose buffers can be extended in place, when this context asked for one and
+        // the layer's device has it. The type is kept in buft_pref_l: a later resize rebuilds on the same one
+        if (vmm) {
+            if (ggml_backend_buffer_type_t buft_grow = ggml_backend_buft_growable(buft)) {
+                buft = buft_grow;
+            }
         }
 
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        // one context per tensor for a growable type (a buffer each), one per buffer type otherwise
+        ggml_context * ctx_k = has_k ? ctx_for_buft(buft) : nullptr;
+        ggml_context * ctx_v = has_v ? ctx_for_buft(buft) : nullptr;
+        if ((has_k && !ctx_k) || (has_v && !ctx_v)) {
+            throw std::runtime_error("failed to create ggml context for kv cache");
+        }
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx_k, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx_v, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -241,8 +274,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx_k, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx_v, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -280,6 +313,20 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    // [grow] one buffer per tensor: logged as one line, the count is what matters - a memory whose rows can be grown
+    // in place has as many buffers as tensors, and every one of them keeps its rows
+    if (!ctx_own.empty()) {
+        size_t bytes = 0;
+        for (auto & [buft, ctx] : ctx_own) {
+            ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+            bytes += ggml_backend_buffer_get_size(buf);
+        }
+
+        ggml_backend_buffer_t first = ctxs_bufs.bufs.front().second.get();
+        LLAMA_LOG_INFO("%s: %10s KV buffers = %8zu x %.2f MiB (one per tensor, growable in place)\n", __func__,
+                ggml_backend_buffer_name(first), ctxs_bufs.bufs.size(), bytes/1024.0/1024.0/ctxs_bufs.bufs.size());
     }
 
     {
@@ -1574,6 +1621,144 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         return true;
     };
 
+    // [grow] the same set of tensors, one cell count larger, in the buffers the cache already holds: every buffer is
+    // extended in place (more pages behind the same addresses) and the tensor objects are re-pointed at it, so no row
+    // is copied, no second set of buffers is built and nothing is staged. `out`/`out_layers` are filled exactly as
+    // build() fills them, so the caller installs either one the same way. false leaves the cache untouched
+    auto grow = [&](uint32_t n_cells, ctxs_bufs_t & out, std::vector<kv_layer> & out_layers) -> bool {
+        const int64_t t_ctx = ggml_time_us();
+
+        std::vector<kv_layer> lay = layers; // il and the rotation views come from the old set; the tensors are new
+
+        std::vector<ggml_context_ptr>      ctx_l;
+        std::vector<ggml_backend_buffer_t> buf_l;
+        std::vector<ggml_tensor *>         root_l;
+        std::vector<size_t>                offs_l;
+
+        // a new tensor object for one of the old ones, in a context of its own: the buffer it lives in is the one the
+        // old tensor is in, which is the one being extended
+        auto add = [&](ggml_type type, int64_t ne0, const char * name, ggml_tensor * old_t,
+                       std::vector<ggml_tensor *> & streams) -> ggml_tensor * {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead() + 4096),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+            ggml_context_ptr ctx_ptr { ctx };
+
+            ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, n_cells, n_stream);
+            ggml_set_name(t, name);
+
+            ggml_backend_buffer_t buf = old_t->buffer;
+            if (buf == nullptr || ggml_backend_buffer_get_size_max(buf) < ggml_backend_buffer_get_alloc_size(buf, t)) {
+                // not a buffer that was set aside for growth, or not enough of it: the caller copies instead
+                return nullptr;
+            }
+
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                streams.push_back(ggml_view_2d(ctx, t, ne0, n_cells, t->nb[1], s*t->nb[2]));
+            }
+
+            ctx_l.push_back(std::move(ctx_ptr));
+            buf_l.push_back(buf);
+            root_l.push_back(t);
+            offs_l.push_back((size_t) ((const char *) old_t->data - (const char *) ggml_backend_buffer_get_base(buf)));
+
+            return t;
+        };
+
+        for (size_t i = 0; i < n_layer; ++i) {
+            const shape & sh = shape_l[i];
+
+            lay[i].k_stream.clear();
+            lay[i].v_stream.clear();
+
+            lay[i].k = sh.ne0_k > 0 ? add(sh.type_k, sh.ne0_k, sh.name_k.c_str(), layers[i].k, lay[i].k_stream) : nullptr;
+            lay[i].v = sh.ne0_v > 0 ? add(sh.type_v, sh.ne0_v, sh.name_v.c_str(), layers[i].v, lay[i].v_stream) : nullptr;
+
+            if ((sh.ne0_k > 0 && lay[i].k == nullptr) || (sh.ne0_v > 0 && lay[i].v == nullptr)) {
+                return false; // nothing has been grown yet
+            }
+        }
+
+        prof.ctx += ggml_time_us() - t_ctx;
+
+        // extend the buffers, all or nothing: a buffer that refuses (no free pages, or a range set aside too small)
+        // is enough to send the whole resize down its copy path, and the ones already extended give the pages back
+        const int64_t t_alloc = ggml_time_us();
+
+        std::map<ggml_backend_buffer_t, size_t> need;
+        for (size_t i = 0; i < buf_l.size(); ++i) {
+            need[buf_l[i]] = std::max(need[buf_l[i]], ggml_backend_buffer_get_alloc_size(buf_l[i], root_l[i]));
+        }
+
+        std::vector<std::pair<ggml_backend_buffer_t, size_t>> grown;
+        for (const auto & [buf, bytes] : need) {
+            const size_t before = ggml_backend_buffer_get_size(buf);
+            if (bytes <= before) {
+                continue;
+            }
+            if (!ggml_backend_buffer_set_size(buf, bytes)) {
+                for (const auto & [b, size_before] : grown) {
+                    ggml_backend_buffer_set_size(b, size_before);
+                }
+                prof.alloc += ggml_time_us() - t_alloc;
+                return false;
+            }
+            grown.emplace_back(buf, before);
+        }
+
+        prof.alloc += ggml_time_us() - t_alloc;
+        prof.n_buf    = need.size();
+
+        // the tensor objects take their place in the extended buffers, at the offset they already had (a buffer per
+        // tensor: 0), and their stream views follow them
+        for (size_t i = 0; i < buf_l.size(); ++i) {
+            const ggml_status st = ggml_backend_tensor_alloc(buf_l[i], root_l[i],
+                    (char *) ggml_backend_buffer_get_base(buf_l[i]) + offs_l[i]);
+            if (st != GGML_STATUS_SUCCESS) {
+                return false; // cannot happen after the size check above; the old tensors are still the live ones
+            }
+        }
+        for (auto & layer : lay) {
+            for (auto * v : layer.k_stream) {
+                if (v) {
+                    ggml_backend_view_init(v);
+                }
+            }
+            for (auto * v : layer.v_stream) {
+                if (v) {
+                    ggml_backend_view_init(v);
+                }
+            }
+        }
+
+        // the old buffers go on living in their new contexts: only the tensor objects they held are dropped here
+        GGML_ASSERT(ctxs_bufs.bufs.size() == buf_l.size());
+
+        std::map<ggml_backend_buffer_t, ggml_context_ptr> ctx_of;
+        for (size_t i = 0; i < buf_l.size(); ++i) {
+            ctx_of[buf_l[i]] = std::move(ctx_l[i]);
+        }
+
+        out.clear();
+        for (auto & [ctx_old, buf_old] : ctxs_bufs.bufs) {
+            auto it = ctx_of.find(buf_old.get());
+            GGML_ASSERT(it != ctx_of.end());
+            out.emplace_back(std::move(it->second), std::move(buf_old));
+            ctx_of.erase(it);
+        }
+
+        out_layers = std::move(lay);
+
+        return true;
+    };
+
     // 5. moving the rows of a plan between two tensor sets (device to device, through views of the same
     //    layout), or staging them to the host and putting them back. `size_src`/`size_dst` are the cell
     //    counts of the tensors the offsets are computed on.
@@ -1736,6 +1921,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
 
     uint32_t n_install = n_new;
     bool     moved_on_device = false;
+    bool     grown_in_place = false;
     size_t   n_staged = 0;
 
     // the phases, as one key=value line: `total` is wall time, the rest are parts of it. `drop` is the old
@@ -1751,19 +1937,27 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
                 "path=%s total=%.1fms moved=%.1fMiB copies=%zu batches=%zu vrows=%zu bufs=%zu "
                 "plan=%.1fms probe=%.1fms ctx=%.1fms alloc=%.1fms clear=%.1fms "
                 "move=%.1fms fence=%.1fms stage=%.1fms unstage=%.1fms staged=%.1fMiB drop=%.1fms "
-                "install=%.1fms free=%.1fms other=%.1fms packed=%d refused=%d",
-                moved_on_device ? "device" : "host",
+                "install=%.1fms free=%.1fms other=%.1fms packed=%d refused=%d vmm=%d",
+                grown_in_place ? "vmm" : moved_on_device ? "device" : "host",
                 t_total / 1000.0, prof.bytes / 1048576.0, prof.n_copy, prof.n_batch, prof.n_vrow, prof.n_buf,
                 prof.plan / 1000.0, prof.probe / 1000.0, prof.ctx / 1000.0, prof.alloc / 1000.0, prof.clear / 1000.0,
                 prof.move / 1000.0, prof.fence / 1000.0, prof.stage / 1000.0, prof.unstage / 1000.0,
                 prof.staged / 1048576.0, prof.drop / 1000.0,
-                prof.install / 1000.0, prof.free / 1000.0, (t_total - sum) / 1000.0, compact ? 1 : 0, refused ? 1 : 0);
+                prof.install / 1000.0, prof.free / 1000.0, (t_total - sum) / 1000.0, compact ? 1 : 0, refused ? 1 : 0,
+                grown_in_place ? 1 : 0);
         GGML_ASSERT(n > 0 && (size_t) n < sizeof(buf));
 
         resize_report = buf;
     };
 
-    if (room_for_both) {
+    // [grow] a grow that moves no cell grows the buffers this cache already holds: no second set, no copy, no host
+    // staging. A shrink has to pack cells toward the front and a transposed V stores a cell's bytes across every
+    // embedding row, so both of those keep the copy path; so does a card whose buffers were not set aside to grow
+    if (vmm && !v_trans && !compact && n_new > n_old) {
+        grown_in_place = grow(n_new, new_ctxs_bufs, new_layers);
+    }
+
+    if (!grown_in_place && room_for_both) {
         // a probe: the device said yes, but its accounting is not the allocator's, so a failure here is
         // a fallback and not an error - the backends log it as such (ggml_backend_alloc_probe_begin)
         ggml_backend_alloc_probe_begin();
@@ -1775,7 +1969,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
         }
     }
 
-    if (!moved_on_device) {
+    if (!grown_in_place && !moved_on_device) {
         LLAMA_LOG_INFO("%s: no room for the old and the new KV tensors at once (%u -> %u cells), staging %u live cells through the host\n",
                 __func__, n_old, n_new, n_used);
 
@@ -1844,7 +2038,7 @@ bool llama_kv_cache::n_ctx_resize(uint32_t n_new) {
 
     LLAMA_LOG_INFO("%s: %u -> %u cells (%u live, %zu run(s), %s%s), KV now %.2f MiB\n",
             __func__, n_old, n_new, n_used, plan.size(),
-            moved_on_device ? "moved on the device" : "staged through the host",
+            grown_in_place ? "grown in place" : moved_on_device ? "moved on the device" : "staged through the host",
             compact ? ", packed" : "",
             (size_k_bytes() + size_v_bytes()) / (1024.0 * 1024.0));
 
