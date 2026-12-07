@@ -72,6 +72,20 @@ ggml_backend_buffer_t ggml_backend_buft_alloc_buffer(ggml_backend_buffer_type_t 
     return buft->iface.alloc_buffer(buft, size);
 }
 
+ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_reserved(ggml_backend_buffer_type_t buft, size_t size, size_t reserve) {
+    GGML_ASSERT(buft);
+    if (size == 0 || buft->iface.alloc_buffer_reserved == NULL) {
+        // a type that cannot reserve, and the zero-sized dummy: the caller gets the buffer it would have got
+        return ggml_backend_buft_alloc_buffer(buft, size);
+    }
+    if (g_alloc_fail_next > 0) {
+        g_alloc_fail_next--;
+        GGML_LOG_ALLOC_FAIL("%s: injected failure allocating %zu bytes on %s (%d more to go)\n", __func__, size, ggml_backend_buft_name(buft), g_alloc_fail_next);
+        return NULL;
+    }
+    return buft->iface.alloc_buffer_reserved(buft, size, reserve);
+}
+
 // shared planning logic for allocating a list of tensors into one or more buffers of the given type
 struct ggml_backend_buft_alloc_buffer_n_plan_item {
     size_t size;  // total bytes for this buffer
