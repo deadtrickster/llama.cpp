@@ -747,6 +747,10 @@ struct server_slot {
     // else the literal cap. One rung down per window under 0.25 accepted, one up per window at/above 0.50
     int         spec_adapt_level = 0;
     int         spec_adapt_cap   = 0;
+
+    // [--spec-device-round] this seat reads its round's verdict from the device's own picks. Config, not state:
+    // every seat has it, and a round that cannot (a grammar, pre-sampling logprobs, rejection) falls back
+    bool        spec_device_round = false;
     std::string admit;                 // how this conversation reached the seat, for the heal line
     bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
     int32_t     last_spans_task        = -1;    // the last task whose message spans this seat reported
@@ -1123,6 +1127,12 @@ struct server_slot {
             const bool need_pre_sample_logits = t.params.sampling.n_probs > 0 && !t.params.post_sampling_probs;
 
             bool use_backend_sampling = t.params.sampling.backend_sampling;
+
+            // the round asks for device sampling even when the request did not: a speculative round costs a
+            // vocab of logits per verify row on the host. The sampler's own veto still wins - a grammar or a
+            // reasoning budget masks the distribution host-side, and a chain bound then would pick a token
+            // that mask never saw
+            use_backend_sampling |= spec_device_round && common_sampler_backend_sampling(smpl.get());
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -2346,6 +2356,13 @@ private:
         // not read. Anything that changes a row is part of what a record is keyed by
         fp += "|n_max="  + std::to_string(params_base.speculative.draft.n_max);
         fp += "|n_min="  + std::to_string(params_base.speculative.draft.n_min);
+
+        // --spec-cost-depth allocates those rows for the deepest round it may choose rather than for n_max, so
+        // the blob is a different shape under the same n_max. Named only when the two differ, or every boot
+        // that has the flag off would lose the records it wrote before it had it on
+        if (params_base.speculative.rs_depth_alloc() != (uint32_t) params_base.speculative.draft.n_max) {
+            fp += "|rs_alloc=" + std::to_string(params_base.speculative.rs_depth_alloc());
+        }
 
         for (const auto & type : params_base.speculative.types) {
             fp += "|spec=" + type;
@@ -4473,6 +4490,7 @@ private:
         slot.mem.init(ctx_tgt, ctx_dft);
         slot.spec    = spec.get();
         slot.n_ctx   = n_ctx_slot();
+        slot.spec_device_round = params_base.speculative.device_round;
 
         slot.mctx                   = mctx;
         slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -10635,7 +10653,15 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    // the device picked every row already, so the verdict is a compare of ints. Rejection and a
+                    // replay both need the target's distribution, which only the host path can hand them
+                    if (slot.spec_device_round) {
+                        accepted = common_sampler_sample_and_accept_n_backend(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    }
+
+                    if (accepted.empty()) {
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    }
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);

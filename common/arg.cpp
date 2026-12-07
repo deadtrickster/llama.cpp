@@ -5068,6 +5068,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_ADAPTIVE_N_MAX"));
     add_opt(common_arg(
+        {"--spec-device-round"},
+        {"--no-spec-device-round"},
+        string_format("[spec] keep the round's verdict on the device (default: %s). The target samples every verify "
+            "row on the backend and the accept decision is read from those picks, so no vocab of logits per row "
+            "crosses to the host. A row the backend did not sample - a grammar, pre-sampling logprobs, a chain it "
+            "cannot build - is verified on the host as today",
+            params.speculative.device_round ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.device_round = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DEVICE_ROUND"));
+    add_opt(common_arg(
+        {"--spec-cost-depth"}, "N",
+        string_format("[spec] choose each round's draft depth by measured tokens per ms over 1..min(N, --spec-draft-n-max), "
+            "0 = off (default: %d). A per-round cost table is filled from the measured draft and verify time of each "
+            "round, keyed by the group's verify width and the KV depth, and each seat takes the depth with the best "
+            "expected accepted tokens per marginal ms - so concurrent streams are priced as the group they are. The "
+            "state rows are allocated for the deepest round at boot, so the depth never resizes them",
+            params.speculative.draft.cost_depth_max),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.cost_depth_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COST_DEPTH"));
+    add_opt(common_arg(
         {"--spec-draft-n-ubatch"}, "N",
         string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
