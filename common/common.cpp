@@ -2537,7 +2537,7 @@ namespace {
 // Free list of retired mappings, largest first. Bounded so a burst of large
 // states cannot leave the process holding locked memory indefinitely.
 struct state_buf_pool {
-    struct slab { uint8_t * ptr; size_t cap; };
+    struct slab { uint8_t * ptr; size_t cap; bool locked; };
     std::mutex        mtx;
     std::vector<slab> slabs;
     size_t            locked_total = 0;
@@ -2566,7 +2566,7 @@ struct state_buf_pool {
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
     // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
     // conversation keeps its 256 MiB floor so the next turn reuses its slab (the 4x DMA path)
-    uint8_t * take(size_t need, size_t & cap_out) {
+    uint8_t * take(size_t need, size_t & cap_out, bool & locked_out) {
         std::lock_guard<std::mutex> lk(mtx);
         const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
         const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
@@ -2579,21 +2579,21 @@ struct state_buf_pool {
         if (best == slabs.end()) {
             return nullptr;
         }
-        uint8_t * p = best->ptr; cap_out = best->cap;
+        uint8_t * p = best->ptr; cap_out = best->cap; locked_out = best->locked;
         pooled_total -= best->cap;
         live_total   += best->cap;
         n_live++;
         slabs.erase(best);
-        return p;                        // already populated and locked
+        return p;                        // already populated, locked only if its mlock succeeded
     }
 
-    void give(uint8_t * p, size_t cap) {
+    void give(uint8_t * p, size_t cap, bool locked) {
         std::unique_lock<std::mutex> lk(mtx);
         if (live_total >= cap) live_total -= cap; else live_total = 0;
         if (n_live > 0) n_live--;
         if (pooled_total + cap > pool_cap) {
             lk.unlock();
-            unmap(p, cap);
+            unmap(p, cap, locked);
             return;
         }
         // the count cap keeps the free list short, not small: when it is full, the smallest slab goes, and
@@ -2603,19 +2603,19 @@ struct state_buf_pool {
             auto smallest = std::min_element(slabs.begin(), slabs.end(), [](const slab & a, const slab & b) { return a.cap < b.cap; });
             if (smallest->cap >= cap) {
                 lk.unlock();
-                unmap(p, cap);
+                unmap(p, cap, locked);
                 return;
             }
             const slab out = *smallest;
             pooled_total -= out.cap;
             slabs.erase(smallest);
-            slabs.push_back({p, cap});
+            slabs.push_back({p, cap, locked});
             pooled_total += cap;
             lk.unlock();
-            unmap(out.ptr, out.cap);
+            unmap(out.ptr, out.cap, out.locked);
             return;
         }
-        slabs.push_back({p, cap});
+        slabs.push_back({p, cap, locked});
         pooled_total += cap;
     }
 
@@ -2632,33 +2632,55 @@ struct state_buf_pool {
             }
         }
         for (const auto & s : drop) {
-            unmap(s.ptr, s.cap);
+            unmap(s.ptr, s.cap, s.locked);
         }
     }
 
-    void unmap(uint8_t * p, size_t cap) {
-        munlock(p, cap);
+    void unmap(uint8_t * p, size_t cap, bool locked) {
+        if (locked) {
+            munlock(p, cap);
+        }
         munmap(p, cap);
         std::lock_guard<std::mutex> lk(mtx);
+        // only bytes an mlock actually took come back out of the cap, or the pool would give the
+        // 24 GiB away twice and pin far more than it means to
+        if (!locked) {
+            return;
+        }
         if (locked_total >= cap) locked_total -= cap; else locked_total = 0;
     }
 
-    uint8_t * fresh(size_t need) {
+    uint8_t * fresh(size_t need, bool & locked_out) {
         void * p = mmap(nullptr, need, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
         if (p == MAP_FAILED) {
             return nullptr;
         }
+        bool locked = false;
+        std::string why;
         {
             std::lock_guard<std::mutex> lk(mtx);
             live_total += need;
             n_live++;
-            if (locked_total + need <= LOCKED_CAP && mlock(p, need) == 0) {
-                locked_total += need;        // pinned: the 4x
+            if (locked_total + need > LOCKED_CAP) {
+                why = "over the locked cap";
+            } else {
+                errno = 0;
+                if (mlock(p, need) == 0) {
+                    locked_total += need;        // pinned: the 4x
+                    locked = true;
+                } else {
+                    why = std::string("mlock failed: ") + std::strerror(errno);
+                }
             }
-            // If the cap is reached or mlock is refused, the mapping is still
-            // valid and prefaulted - it just runs at ~11 GiB/s instead of ~25.
         }
+        if (!locked) {
+            // the mapping is still valid and prefaulted, so it stays usable at ~11 GiB/s - but the kernel may
+            // reclaim a page a device copy is writing into, and that is a page fault inside the host buffer
+            LOG_WRN("state buf: %zu MiB is not locked (%s); a device copy into it can fault\n",
+                    need >> 20, why.c_str());
+        }
+        locked_out = locked;
         return (uint8_t *) p;
     }
 };
@@ -2689,7 +2711,7 @@ void common_state_buf_pool_set_cap(size_t bytes) {
 }
 
 common_state_buf::payload::~payload() {
-    if (ptr) pool().give(ptr, cap);
+    if (ptr) pool().give(ptr, cap, locked);
 }
 
 void common_state_buf::detach() {
@@ -2726,19 +2748,21 @@ void common_state_buf::resize(size_t n) {
     auto p = std::make_shared<payload>();
 
     size_t cap = 0;
-    uint8_t * mem = pool().take(n, cap);
+    bool locked = false;
+    uint8_t * mem = pool().take(n, cap, locked);
     if (!mem) {
         // round big states to 64 MiB (a conversation re-saved a turn later fits its old slab), small ones to
         // 2 MiB: a checkpoint's draft/spec blobs are a few MB and mapped 64 MiB each, ~4 GB per conversation
         const size_t unit = n >= (256ull<<20) ? (64ull<<20) : (2ull<<20);
         cap = ((n + unit - 1) / unit) * unit;
-        mem = pool().fresh(cap);
-        if (!mem) { cap = n; mem = pool().fresh(cap); }
+        mem = pool().fresh(cap, locked);
+        if (!mem) { cap = n; mem = pool().fresh(cap, locked); }
         if (!mem) { throw std::runtime_error("common_state_buf: mmap failed"); }
     }
 
     p->ptr = mem;
     p->cap = cap;
+    p->locked = locked;
     buf_   = std::move(p);
     size_  = n;
 }

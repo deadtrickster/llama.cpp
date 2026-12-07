@@ -1464,6 +1464,7 @@ class common_state_buf {
     struct payload {
         uint8_t * ptr = nullptr;
         size_t    cap = 0;
+        bool      locked = false;   // mlock() accepted the mapping
         ~payload();
     };
 
@@ -1481,6 +1482,9 @@ public:
     size_t size()  const { return size_; }
     size_t capacity() const { return buf_ ? buf_->cap : 0; } // the mapping's bytes (resident: MAP_POPULATE)
     bool   empty() const { return size_ == 0; }
+    // These slabs are device-copy destinations: the driver writes into data() and a page the kernel
+    // reclaimed under that write faults inside the host buffer instead of failing the copy.
+    bool   locked() const { return buf_ && buf_->locked; }
 
     void clear() { size_ = 0; }     // keeps the mapping for reuse (a slot re-saved next turn fits its slab)
     void shrink_to_fit() {          // on an emptied buffer: give the slab back (to the pool, or unmapped past its cap)

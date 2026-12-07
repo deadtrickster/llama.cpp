@@ -3,9 +3,16 @@
 // reported 45 GB while the process held 134 GB anonymous, and the kernel OOM-killed the server at 174 GB.
 
 #include "common.h"
+#include "log.h"
 
+#include <sys/resource.h>
+
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 static int failures = 0;
@@ -146,6 +153,80 @@ int main() {
         size_t n_slabs = 0, bytes = 0;
         common_state_buf_pool_stats(n_slabs, bytes);
         CHECK(bytes == 0 && n_slabs == 0, "cap 0 still pooled %zu MiB in %zu slabs", bytes / MIB, n_slabs);
+    }
+
+    // 8. a slab the kernel would not pin must say so: data() is where a batched device-to-host state copy
+    // writes thousands of scattered sections, and a reclaimed page under that write is an SDMA page fault,
+    // not a failed copy. RLIMIT_MEMLOCK is per-process, so this section lowers and restores it.
+    {
+        struct rlimit saved;
+        CHECK(getrlimit(RLIMIT_MEMLOCK, &saved) == 0, "getrlimit(RLIMIT_MEMLOCK): %s", strerror(errno));
+
+        struct rlimit low = saved;
+        low.rlim_cur = 64 * 1024;                    // far below the 8 MiB slab mapped below
+        if (low.rlim_max != RLIM_INFINITY && low.rlim_cur > low.rlim_max) {
+            low.rlim_cur = low.rlim_max;
+        }
+        CHECK(setrlimit(RLIMIT_MEMLOCK, &low) == 0, "setrlimit(RLIMIT_MEMLOCK, %llu): %s",
+              (unsigned long long) low.rlim_cur, strerror(errno));
+
+        common_state_buf_pool_set_cap(0);            // nothing pooled: the next resize has to call fresh()
+
+        // the warning has to be observable, so fd 2 points at a temporary file for the allocation only
+        FILE * said = tmpfile();
+        CHECK(said != nullptr, "tmpfile(): %s", strerror(errno));
+        fflush(stderr);
+        const int saved_fd = dup(fileno(stderr));
+        CHECK(saved_fd >= 0, "dup(stderr): %s", strerror(errno));
+        CHECK(dup2(fileno(said), fileno(stderr)) >= 0, "dup2 onto stderr: %s", strerror(errno));
+
+        bool pinned = true;
+        {
+            common_state_buf b;
+            b.resize(8 * MIB);
+            CHECK(b.data() != nullptr, "an 8 MiB slab was not mapped at all");
+            pinned = b.locked();
+            b.data()[0] = 1;                         // the fallback still has to be a usable slab
+        }
+
+        common_log_flush(common_log_main());
+        fflush(stderr);
+        dup2(saved_fd, fileno(stderr));
+        close(saved_fd);
+
+        std::string text;
+        {
+            char chunk[4096];
+            size_t n = 0;
+            rewind(said);
+            while ((n = fread(chunk, 1, sizeof(chunk), said)) > 0) {
+                text.append(chunk, n);
+            }
+        }
+        fclose(said);
+
+        // the lock state travels with the slab: a pooled one must not come back claiming to be pinned
+        common_state_buf_pool_set_cap(8 * MIB);
+        {
+            common_state_buf pooled;
+            pooled.resize(8 * MIB);
+            pooled.clear();
+            pooled.shrink_to_fit();                  // back into the pool, still unlocked
+        }
+        {
+            common_state_buf again;
+            again.resize(8 * MIB);
+            CHECK(again.capacity() == 8 * MIB, "the 8 MiB slab was not recycled (capacity %zu MiB)", again.capacity() / MIB);
+            CHECK(!again.locked(), "a slab recycled from the pool forgot that its mlock was refused");
+        }
+        common_state_buf_pool_set_cap(0);
+
+        CHECK(setrlimit(RLIMIT_MEMLOCK, &saved) == 0, "restoring RLIMIT_MEMLOCK to %llu: %s",
+              (unsigned long long) saved.rlim_cur, strerror(errno));
+
+        CHECK(!pinned, "an 8 MiB slab mapped under a 64 KiB RLIMIT_MEMLOCK reported itself as locked");
+        CHECK(text.find("is not locked") != std::string::npos,
+              "a refused mlock said nothing about the slab: stderr held %zu bytes: %s", text.size(), text.c_str());
     }
 
     if (failures) {
