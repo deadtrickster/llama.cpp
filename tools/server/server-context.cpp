@@ -496,9 +496,38 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         }
     }
 
+    // [wear] the disk already covers this conversation, so the release writes only what is past its record, and
+    // nothing at all when the record is as long: the state a span cannot carry, the rows of the windows the record
+    // does not name, and the tail. A copy taken whole here is what an eviction writes out whole again - on darwin-0
+    // one growing conversation paid 5-8 GiB per turn for a prefix every one of those records already held
+    if (prompt_cache.covered_release && no_media && prompt_cache.groups_enabled(ctx_tgt)) {
+        const auto cover = prompt_cache.covered_by(prompt);
+
+        if (cover.covered >= (int) prompt.tokens.size()) {
+            SRV_INF(" - L2: %d tokens of this conversation are on disk already, the release writes nothing\n",
+                    (int) prompt.tokens.size());
+            return true;
+        }
+
+        // only when the seat itself is further behind than the disk is: a seat that has written past the record
+        // already has a list, and the pass above is the one that continues it
+        if (cover.covered > n_written) {
+            std::vector<cache_group_id> groups_out;
+            std::vector<cache_group_id> draft_out;
+
+            if (prompt_cache.write_through_groups(prompt, (int) prompt.tokens.size(), cover.groups,
+                        ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
+                        cover.draft_groups, &draft_out, /*rec*/ nullptr,
+                        /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
+                SRV_INF(" - L2: the release wrote only the rows past the record of %d tokens, %d token(s) on disk\n",
+                        cover.covered, (int) prompt.tokens.size() - cover.covered);
+                return true;
+            }
+        }
+    }
+
     const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
     const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-
     const size_t cur_size = cur_size_tgt + cur_size_dft;
 
     SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
@@ -2910,10 +2939,11 @@ private:
             prompt_cache->write_at_reply_end = params_base.cache_write_at_reply_end;
             // the knobs that decide what a pass writes and whether it may: a refused permit is otherwise silent
             // until a whole-state copy appears in the tier, which is a GPU run to read off a skip line
-            SRV_INF(" - L2: write permit %zu MiB, write-through %s, records %s\n",
+            SRV_INF(" - L2: write permit %zu MiB, write-through %s, records %s, covered release %s\n",
                     prompt_cache->wt_permit_bytes >> 20,
                     params_base.cache_wt_tokens == 0 ? "off" : params_base.cache_wt_tokens < 0 ? "auto" : "on",
-                    prompt_cache->record_grouped ? "grouped" : "whole");
+                    prompt_cache->record_grouped ? "grouped" : "whole",
+                    prompt_cache->covered_release ? "on" : "off");
             // [wear] the two write-policy knobs: how long a record waits, and the shortest prompt worth chunking
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
@@ -2957,6 +2987,8 @@ private:
             // [wear] and whether the reply-end record is the conversation's tip record, which is what lets the
             // release adopt it rather than write the same state again
             prompt_cache->record_at_tip        = params_base.cache_record_at_tip;
+            // [wear] and whether a release the disk already covers writes only the rows past its record
+            prompt_cache->covered_release      = params_base.cache_covered_release;
             // the dense band at the top of a record's trail is one grid span: that is the depth promise the grid
             // makes to a reader, and with the grid off the min-step is the only spacing the seat is held to
             prompt_cache->ckpt_band_tokens = params_base.checkpoint_grid > 0

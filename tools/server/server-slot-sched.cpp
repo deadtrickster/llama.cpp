@@ -2766,6 +2766,19 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
         return 0; // a write is already in flight: the result arrives in poll_writes()
     }
 
+    // [wear] the disk already holds this conversation at least this deep: the copy in RAM repeats a state a record
+    // already has, and a restore of that record resumes at least as far. An entry holds a serialized state and not a
+    // sequence, so the rows past the record cannot be read out of it here - the release that put it here is where
+    // that is possible (prompt_state_save), and this is the safety net for an entry that predates the record
+    if (covered_release) {
+        const int n_cover = covered_by(state.prompt, &state).covered;
+
+        if (n_cover >= (int) state.prompt.n_tokens()) {
+            SRV_INF(" - L2: %d tokens of this conversation are already on disk, not writing the state again\n", n_cover);
+            return 0;
+        }
+    }
+
     if (state.spilled()) {
         // already on disk (mirrored): eviction only drops the RAM copy. The file's size stands in for staged
         // bytes, so the caller sees the entry as handled
@@ -3582,6 +3595,60 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
 
         return true;
     }
+}
+
+// what the records on disk already hold of this conversation, longest first: a release that finds one writes only
+// what is past it, and nothing at all when it reaches the prompt's tip. Only a record a restore can read counts -
+// one whose file is there, whose rows the store still holds, and which was written for this same conversation
+server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_prompt & prompt,
+        const server_prompt_cache_state * exclude) const {
+    l2_cover best;
+
+    const int n = (int) prompt.tokens.size();
+
+    if (n == 0 || prompt.tokens.has_media()) {
+        return best;
+    }
+
+    for (const auto & state : states) {
+        // a resident entry has no file to be covered by, one still being written has none yet, and a peer's rows
+        // are the peer's to name - the same entries adopt_disk_copy passes by
+        if (&state == exclude || state.dropped || state.resident || state.writing || state.broken ||
+            state.from_peer || state.salvaged || !state.spilled() || state.spill_bytes == 0) {
+            continue;
+        }
+
+        if (!are_lora_equal(state.prompt.lora, prompt.lora)) {
+            continue;
+        }
+
+        // the shared prefix is what the record holds of this conversation. It is not the record's own length: a
+        // record written at a reply's end carries the reply, and the next turn's prompt re-tokenizes the same text
+        // a few tokens differently across the boundary - the rows below the shared prefix are the same rows either
+        // way, and those are the only ones a continuation may name
+        const int lcp = state.prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (lcp == 0 || lcp <= best.covered) {
+            continue;
+        }
+
+        best.covered = lcp;
+
+        // the record's list is only worth continuing from as far as the shared prefix goes: past it, the windows
+        // name the record's own continuation and not this prompt's. A state that came back from a whole-state
+        // record names no window at all, and then the walk starts at 0 through the seat's own KV
+        best.groups.clear();
+        best.draft_groups.clear();
+
+        if (group_tokens > 0 && state.draft_groups.size() == state.groups.size()) {
+            const size_t n_shared = std::min<size_t>(state.groups.size(), (size_t) lcp / (size_t) group_tokens);
+
+            best.groups.assign(state.groups.begin(), state.groups.begin() + n_shared);
+            best.draft_groups.assign(state.draft_groups.begin(), state.draft_groups.begin() + n_shared);
+        }
+    }
+
+    return best;
 }
 
 
