@@ -195,3 +195,36 @@ def test_off_writes_whole(tmp_path):
     assert len(d) >= 2, got
     assert all(x > 0.8 * d[0] for x in d[1:]), got
 
+
+CKPT_NAMED = re.compile(r"\+\s+(\d+) checkpoint state\(s\) named, (\d+) new, ([0-9.]+) MiB written")
+
+
+def test_a_write_from_ram_keeps_to_the_checkpoint_interval(tmp_path):
+    """--cache-ckpt-tokens N: a new checkpoint state is written at most every N tokens of the conversation. The
+    seat's records kept to it; a write from RAM passed -1 and carried the newest state and the missing band every
+    time, so each turn of a long conversation wrote ~3 states (375 MiB on darwin) the interval was meant to save.
+    The states the store already holds are still named, so a restore resumes as deep as the store allows"""
+    cache = str(tmp_path / "k")
+    os.makedirs(cache)
+    log = str(tmp_path / "k.log")
+    got = drive(cache, log, turns=4, cache_ckpt_tokens=512)
+
+    text = read(log)
+    recs = []
+    for line in text.splitlines():
+        m = SPILLED.search(line)
+        if m:
+            recs.append([int(m[1]), None])
+            continue
+        m = CKPT_NAMED.search(line)
+        if m and recs and recs[-1][1] is None:
+            recs[-1][1] = (int(m[1]), int(m[2]))
+
+    conv = [r for r in recs if r[0] > 100]
+    assert len(conv) >= 3, (recs, got)
+
+    # the first write opens the interval; the later ones are 12 tokens past it and write no state
+    later = [r[1] for r in conv[1:]]
+    assert all(c is not None and c[1] == 0 for c in later), f"a write from RAM inside the interval wrote states: {recs}"
+    # and still names what the store holds, so the record keeps its resume points
+    assert all(c[0] > 0 for c in later), recs

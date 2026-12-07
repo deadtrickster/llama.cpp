@@ -2705,6 +2705,25 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
     return sizes;
 }
 
+// [wear] the depth of the newest checkpoint whose state the store holds or is about to: where the interval of
+// --cache-ckpt-tokens counts from for a conversation that has no seat to remember it
+static int l2_stored_ckpt_depth(const server_prompt & prompt, cache_pack_store * store) {
+    int depth = 0;
+    for (const auto & c : prompt.checkpoints) {
+        if (c->data_tgt.empty() || c->n_tokens <= depth) {
+            continue;
+        }
+        cache_group_id id;
+        id.key.pos_lo   = (llama_pos) c->n_tokens;
+        id.key.n_window = 1;
+        cache_pack_store::hash128(c->data_tgt.data(), c->data_tgt.size(), id.hash_hi, id.hash_lo);
+        if (store->exists_or_pinned(id)) {
+            depth = (int) c->n_tokens;
+        }
+    }
+    return depth;
+}
+
 // the selected checkpoints' states, in the order the header lists their checkpoints. With a checkpoint store each
 // state is named by its depth and its hash, and only the ones the store does not hold yet are copied for the
 // writer to append: a state is written once however many records name it. Without one they go inline into the
@@ -2823,9 +2842,14 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
+    // [wear] --cache-ckpt-tokens holds here too: a long conversation's entry goes down once per turn, and the
+    // interval counts from the newest state the store already holds for it. Inside it, the stored ones are named
+    const int ckpt_gate = ckpt_tokens > 0 && packs_ckpt ? ckpt_tokens : -1;
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
-                                                  packs_ckpt.get(), -1, 0, nullptr, carry_ckpt_trail, ckpt_band_tokens,
-                                                  ckpt_interval_names);
+                                                  packs_ckpt.get(), ckpt_gate,
+                                                  ckpt_gate > 0 ? l2_stored_ckpt_depth(state.prompt, packs_ckpt.get()) : 0,
+                                                  nullptr, carry_ckpt_trail, ckpt_band_tokens,
+                                                  ckpt_interval_names || ckpt_gate > 0);
     const uint32_t version = l2_record_version(packs_ckpt != nullptr);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
