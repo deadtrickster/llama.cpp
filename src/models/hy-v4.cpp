@@ -173,7 +173,10 @@ llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & pa
                 nullptr,
                 nullptr,
                 nullptr,
-                nullptr);
+                nullptr,
+                /* name_tag   */ "",
+                /* is_indexer */ false,
+                /* vmm        */ cparams.kv_vmm);
     }
 
     // only "full" layers own an indexer, so the shared layers need no indexer cache

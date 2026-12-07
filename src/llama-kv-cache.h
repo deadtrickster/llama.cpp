@@ -121,6 +121,9 @@ public:
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
+        // [grow] one buffer per tensor, from a buffer type that can extend a reserved range in place, so a grow
+        // keeps every live row where it is (--kv-vmm). Off: today's layout, one buffer per buffer type
+                       bool   vmm = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
         const layer_filter_cb & filter_mmap = nullptr);
@@ -357,6 +360,10 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+
+    // [grow] grow the KV buffers in place instead of building a second set and copying the live rows (--kv-vmm).
+    // Only a cache whose buffers report room to grow uses it; every other cache takes the copy path, unchanged
+    bool vmm = false;
 
     // see set_kpool_dirty. mutable: its only consumer runs from set_input, holding a const cache
     mutable bool kpool_dirty = false;

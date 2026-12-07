@@ -60,6 +60,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         "",
         false,
+        /* vmm */ false,
         attn_mmap_dir,
         filter_attn_mmap
     )),

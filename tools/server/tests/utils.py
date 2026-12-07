@@ -222,6 +222,7 @@ class ServerProcess:
     server_reranking: bool | None = False
     server_metrics: bool | None = False
     kv_unified: bool | None = False
+    kv_vmm: bool | None = None        # [grow] --kv-vmm / --no-kv-vmm; None leaves the flag off entirely
     kv_unified_per_slot: int | None = None
     seq_max: int | None = None
     parallel_max: int | None = None
@@ -478,6 +479,8 @@ class ServerProcess:
             server_args.append("--metrics")
         if self.kv_unified:
             server_args.append("--kv-unified")
+        if self.kv_vmm is not None:
+            server_args.append("--kv-vmm" if self.kv_vmm else "--no-kv-vmm")
         if self.kv_unified_per_slot is not None:
             server_args.extend(["--kv-unified-per-slot", self.kv_unified_per_slot])
         if self.seq_max is not None:

@@ -471,7 +471,10 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
                 nullptr,
                 filter,
                 nullptr,
-                nullptr);
+                nullptr,
+                /* name_tag   */ "",
+                /* is_indexer */ false,
+                /* vmm        */ cparams.kv_vmm);
     }
 
     // main context: DSA cache for the trunk full-attention layers plus a window-sized SWA cache

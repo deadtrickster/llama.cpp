@@ -2309,6 +2309,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_FIT_PARAMS}));
     add_opt(common_arg(
+        {"--kv-vmm"},
+        {"--no-kv-vmm"},
+        "reserve the KV cache's address range, so growing it maps pages behind the same addresses instead of copying\n"
+        "every live row into a second set of buffers (CUDA only, off by default, needs a unified cache and -fa on)",
+        [](common_params & params, bool value) {
+            params.kv_vmm = value;
+        }
+    ).set_env("LLAMA_ARG_KV_VMM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--kv-offload-dir"}, "DIR",
         "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
         [](common_params & params, const std::string & value) {

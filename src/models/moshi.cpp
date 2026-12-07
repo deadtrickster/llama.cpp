@@ -66,7 +66,10 @@ llama_memory_i * llama_model_moshi::create_memory(const llama_memory_params & pa
             nullptr,
             nullptr,
             nullptr,
-            nullptr);
+            nullptr,
+            /* name_tag   */ "",
+            /* is_indexer */ false,
+            /* vmm        */ cparams.kv_vmm);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_moshi::build_arch_graph(const llm_graph_params & params) const {

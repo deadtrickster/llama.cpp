@@ -3327,7 +3327,10 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             nullptr,
             filter,
             nullptr,
-            nullptr);
+            nullptr,
+            /* name_tag   */ "",
+            /* is_indexer */ false,
+            /* vmm        */ cparams.kv_vmm);
 }
 
 llama_model::memory_layers llama_model::get_memory_layers_trunk() const {

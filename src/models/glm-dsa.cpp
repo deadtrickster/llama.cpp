@@ -243,7 +243,10 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
                 nullptr,
                 filter,
                 nullptr,
-                nullptr);
+                nullptr,
+                /* name_tag   */ "",
+                /* is_indexer */ false,
+                /* vmm        */ cparams.kv_vmm);
     }
 
     // Main context: DSA cache for the trunk layers only - the nextn
