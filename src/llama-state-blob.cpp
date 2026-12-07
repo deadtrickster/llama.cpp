@@ -248,6 +248,16 @@ size_t llama_state_blob_visit_span(const llama_state_blob * blob, llama_pos p0, 
     return blob->span(p0, p1, nullptr, 0, visit, ud);
 }
 
+llama_pos llama_state_blob_pos_max(const llama_state_blob * blob) {
+    llama_pos res = -1;
+    for (const auto & sec : blob->sections) {
+        for (const llama_pos p : sec.rows.pos) {
+            res = std::max(res, p);
+        }
+    }
+    return res;
+}
+
 size_t llama_state_blob_get_size_partial(const llama_state_blob * blob) {
     return blob->partial(nullptr, 0);
 }
