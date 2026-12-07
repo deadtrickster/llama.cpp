@@ -615,6 +615,84 @@ static void test_publish_read() {
     printf("ok\n");
 }
 
+// the batched lookup a grouped restore plans with: one record's whole group list, one lock, no lease taken. The
+// properties the restore leans on are that the answer is per key, that another kind is a miss (a row group and a
+// checkpoint state are the same shape and must never answer for each other), and that asking is not reading - a
+// lookup that counted a hit would make the [shm] line claim a restore that went to the disk
+static void test_holds_a_whole_list() {
+    SECTION("holds() answers a list, by kind, and leases nothing");
+
+    uint64_t h[4], l[4];
+
+    for (int i = 0; i < 4; ++i) {
+        const std::string name = std::string("rows-") + (char) ('a' + i);
+        key_of(name.c_str(), h[i], l[i]);
+    }
+
+    std::vector<uint8_t> blob(4096);
+    fill(blob, 3);
+
+    common_shared_ram::stats start;
+    region->snapshot(start);
+
+    // three of the four keys parked and the fourth left out, which is the shape of a record whose groups are part
+    // in the region and part on the disk
+    for (int i = 0; i < 3; ++i) {
+        CHECK(region->publish(h[i], l[i], COMMON_SHM_ROWS, blob.data(), blob.size()), "publish %d failed", i);
+    }
+
+    // the same bytes under the draft's kind, so the next two checks say something about kinds and not about keys
+    CHECK(region->publish(h[3], l[3], COMMON_SHM_ROWS_DFT, blob.data(), blob.size()), "draft publish failed");
+
+    common_shared_ram::stats before;
+    region->snapshot(before);
+
+    std::vector<uint8_t> have(4, 9);
+
+    const size_t got = region->holds(h, l, 4, COMMON_SHM_ROWS, have.data());
+
+    CHECK(got == 3, "holds() answered %zu of the 4 keys, 3 were parked", got);
+    CHECK(have[0] == 1 && have[1] == 1 && have[2] == 1 && have[3] == 0,
+          "the mask says %d %d %d %d: the three parked keys and the one that is not",
+          (int) have[0], (int) have[1], (int) have[2], (int) have[3]);
+
+    const size_t got_dft = region->holds(h, l, 4, COMMON_SHM_ROWS_DFT, have.data());
+
+    CHECK(got_dft == 1, "the draft kind answered %zu entries, one was published under it", got_dft);
+    CHECK(have[3] == 1 && have[0] == 0, "the draft mask says %d %d, one published and none under this kind",
+          (int) have[3], (int) have[0]);
+
+    common_shared_ram::stats after;
+    region->snapshot(after);
+
+    CHECK(after.hits == before.hits && after.misses == before.misses,
+          "a lookup counted as a read: hits %llu -> %llu, misses %llu -> %llu",
+          (unsigned long long) before.hits, (unsigned long long) after.hits,
+          (unsigned long long) before.misses, (unsigned long long) after.misses);
+    CHECK(after.leased == before.leased, "%zu entries leased after the lookups, %zu before: a lookup holds nothing",
+          after.leased, before.leased);
+
+    // an empty list and a null one are nothing rather than a crash: a record whose every window held no rows plans
+    // nothing, and a probe asks about one before it knows that
+    CHECK(region->holds(h, l, 0, COMMON_SHM_ROWS, have.data()) == 0, "an empty list answered with entries");
+    CHECK(region->holds(nullptr, nullptr, 1, COMMON_SHM_ROWS, have.data()) == 0, "a null list answered");
+
+    // take them back: the cases after this one assert on the region's byte and entry totals, and four 4 KiB
+    // publishes left here read as a budget bug in someone else's section
+    for (int i = 0; i < 4; ++i) {
+        region->remove(h[i], l[i], i < 3 ? COMMON_SHM_ROWS : COMMON_SHM_ROWS_DFT);
+    }
+
+    common_shared_ram::stats clean;
+    region->snapshot(clean);
+
+    CHECK(clean.used == start.used && clean.n_entries == start.n_entries,
+          "%zu bytes and %zu entries after the cleanup, %zu and %zu before the case",
+          clean.used, clean.n_entries, start.used, start.n_entries);
+
+    printf("ok\n");
+}
+
 static void test_replace_and_remove() {
     SECTION("a replacement replaces, a removal removes");
 
@@ -990,6 +1068,7 @@ int main(int argc, char ** argv) {
 
     test_attach_and_budget();
     test_publish_read();
+    test_holds_a_whole_list();
     test_replace_and_remove();
     test_budget_and_lru();
     test_nothing_fits();

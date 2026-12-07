@@ -3664,9 +3664,11 @@ private:
                     continue;   // nothing of this request would resume there
                 }
                 const size_t bytes = st.spilled() ? st.spill_bytes : (st.data.main.size() + st.data.drft.size());
-                // a spilled record whose sections are in the shared RAM tier is the same depth at the cost of a
-                // copy, so it is offered as its own tier rather than folded into disk
-                const bool parked = st.spilled() && !st.from_peer && server_prompt_cache::shm_has_record(st.spill_path);
+                // a spilled record whose state is in the shared RAM tier is the same depth at the cost of a copy, so
+                // it is offered as its own tier rather than folded into disk. A grouped record has no sections, so
+                // for one of those the question is about the row groups the record names - see shm_has_record
+                const bool parked = st.spilled() && !st.from_peer
+                    && server_prompt_cache::shm_has_record(st.spill_path, st.groups);
                 auto & tier_depth = parked ? shm : (st.from_peer ? peer : (st.spilled() ? disk : ram));
                 auto & tier_bytes = parked ? shm_bytes : (st.from_peer ? peer_bytes : (st.spilled() ? disk_bytes : ram_bytes));
                 if (depth > tier_depth) {
