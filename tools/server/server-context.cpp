@@ -11144,6 +11144,9 @@ private:
                     // replay both need the target's distribution, which only the host path can hand them
                     if (slot.spec_device_round) {
                         accepted = common_sampler_sample_and_accept_n_backend(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+
+                        // counted per round, not per token: the flag being on is not the same as it deciding anything
+                        metrics.add_spec_round(!accepted.empty());
                     }
 
                     if (accepted.empty()) {

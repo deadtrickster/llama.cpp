@@ -1748,6 +1748,14 @@ std::string server_task_result_metrics::to_metrics() {
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
         }, {
+            "spec_rounds_device_total",
+            "Speculative: rounds whose verdict the device's own picks decided",
+            (double) metrics.n_spec_round_device
+        }, {
+            "spec_rounds_fallback_total",
+            "Speculative: rounds that asked for the device verdict and fell back to the host chain",
+            (double) metrics.n_spec_round_fallback
+        }, {
             "prompt_cache_disk_saves_total",
             "Disk prompt cache: Number of prompts saved",
             (double) cache_disk.n_saves
