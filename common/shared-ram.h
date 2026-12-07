@@ -43,6 +43,13 @@ enum common_shm_kind {
     COMMON_SHM_TAIL      = 4,   // the rows past the last whole window
     COMMON_SHM_DRFT_TAIL = 5,   // the draft's rows past its last whole window
     COMMON_SHM_SLAB      = 6,   // a state buffer given back: no data in it, first to be evicted
+
+    // a grouped record's rows and checkpoint states, keyed by the content hash the pack store already gives them
+    // rather than by a record name. Above the manifest's ids on purpose: a group is named by what it holds and a
+    // section by which record it belongs to, and the two key spaces must never answer for each other
+    COMMON_SHM_ROWS       = 7,   // one window of the target model's rows
+    COMMON_SHM_ROWS_DFT   = 8,   // one window of the draft model's rows
+    COMMON_SHM_CKPT_STATE = 9,   // one checkpoint's state, as the checkpoint store holds it
 };
 
 // a read's hold on a published entry. A published entry is never rewritten and never freed under a live
@@ -82,6 +89,14 @@ public:
 
     // take a lease on a published entry: no copy, and the bytes cannot move or go away while it is held
     bool hold(uint64_t key_hi, uint64_t key_lo, uint32_t kind, common_shm_lease & out);
+
+    // which of these keys the region holds, in one pass under the lock and with no lease taken. A restore and a
+    // probe both ask it about every group of one record, and asking key by key would take the lock once per group,
+    // count a hit for a lookup that has copied nothing, and let another writer change the answer in the middle of
+    // the list. `have` gets one byte per key (1 = parked here) and the return is how many are held. Nothing is
+    // leased, so an entry can still be reclaimed before the caller copies it - which the caller handles by reading
+    // that one group off the disk tier, as it would any miss
+    size_t holds(const uint64_t * key_his, const uint64_t * key_los, size_t n, uint32_t kind, uint8_t * have);
 
     void drop(common_shm_lease & lease);
 

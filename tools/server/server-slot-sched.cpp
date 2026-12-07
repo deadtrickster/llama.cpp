@@ -1231,10 +1231,158 @@ static bool l2_shm_read_section(const std::string & path, uint32_t kind, uint64_
     return true;
 }
 
-bool server_prompt_cache::shm_has_record(const std::string & spill_path) {
+// [shm-tier] which of a restore's row groups the region already holds, and which the pack store still has to
+// produce, in the order the list gave them. This only asks whether the bytes are there: the hold is dropped at once
+// and the copy that replaces the read is taken when the group's turn in the install order comes. A group the region
+// does not have is not a problem - the store is asked for it, which is always the slower truth
+static void l2_plan_rows(const std::vector<cache_group_id> & groups, uint32_t kind,
+        server_prompt_cache::l2_rows_plan & plan) {
+    plan.from_shm.assign(groups.size(), 0);
+    plan.need.clear();
+
+    common_shared_ram * r = common_shared_ram::get();
+    if (!r || groups.empty()) {
+        return;
+    }
+
+    // one lock for the whole list: a long conversation's record names hundreds of groups, and a lookup that took the
+    // lock once per group would queue behind every writer on the host for the length of the plan - and let one of
+    // them change the answer in the middle of it
+    std::vector<uint64_t> his(groups.size());
+    std::vector<uint64_t> los(groups.size());
+    std::vector<uint8_t>  have(groups.size(), 0);
+
+    for (size_t i = 0; i < groups.size(); ++i) {
+        his[i] = groups[i].hash_hi;
+        los[i] = groups[i].hash_lo;
+    }
+
+    r->holds(his.data(), los.data(), groups.size(), kind, have.data());
+
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].hash_hi == 0 && groups[i].hash_lo == 0) {
+            continue;   // a window this conversation held no rows in: nothing parked, nothing to read either
+        }
+
+        if (have[i]) {
+            plan.from_shm[i] = 1;
+        } else {
+            plan.need.push_back(groups[i]);
+        }
+    }
+}
+
+// [shm-tier] a row group copied out of the region under the content hash the pack store keys it by, and verified
+// against that hash: the same check the disk read makes, because the claim here is that these are the bytes the
+// store would have produced and the only thing that can make them not-so is a publisher that was wrong about what
+// it had (XXH3 runs faster than the copy, so the check is cheaper than the memcpy it guards). What makes this path
+// worth having is that the hash is the group's own: a byte can arrive here from a process that never wrote it.
+// The lease is dropped before returning, so the caller's buffer is what has to outlive the copy.
+//
+// false with `err` set means the region's copy is not this group, which the caller says out loud and then reads
+// from the store; false with an empty err is a plain miss, which the plan already routed to the store
+template <typename V>
+static bool l2_shm_read_group(const cache_group_id & id, uint32_t kind, V & v, std::string & err) {
     common_shared_ram * r = common_shared_ram::get();
     if (!r) {
         return false;
+    }
+
+    common_shm_lease ls;
+    if (!r->hold(id.hash_hi, id.hash_lo, kind, ls)) {
+        return false;
+    }
+
+    v.resize(ls.size);
+    std::memcpy(v.data(), ls.ptr, ls.size);
+
+    r->drop(ls);
+
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    cache_pack_store::hash128(v.data(), v.size(), hi, lo);
+
+    if (hi != id.hash_hi || lo != id.hash_lo) {
+        err = "the region's copy of " + id.key.to_string() + " does not hash to the group it is parked under";
+        v.clear();
+        return false;
+    }
+
+    return true;
+}
+
+// the same into a buffer whose length is already stated - a checkpoint state, whose size the record's header
+// carries. A parked entry of any other length is not this state, and the store is asked for it instead
+static bool l2_shm_read_group_into(const cache_group_id & id, uint32_t kind, uint8_t * dst, size_t len,
+        std::string & err) {
+    common_shared_ram * r = common_shared_ram::get();
+    if (!r) {
+        return false;
+    }
+
+    common_shm_lease ls;
+    if (!r->hold(id.hash_hi, id.hash_lo, kind, ls)) {
+        return false;
+    }
+
+    if (ls.size != len) {
+        r->drop(ls);
+        return false;
+    }
+
+    std::memcpy(dst, ls.ptr, len);
+
+    r->drop(ls);
+
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    cache_pack_store::hash128(dst, len, hi, lo);
+
+    if (hi != id.hash_hi || lo != id.hash_lo) {
+        err = "the region's copy of " + id.key.to_string() + " does not hash to the state it is parked under";
+        return false;
+    }
+
+    return true;
+}
+
+bool server_prompt_cache::shm_has_record(const std::string & spill_path, const std::vector<cache_group_id> & groups) {
+    common_shared_ram * r = common_shared_ram::get();
+    if (!r) {
+        return false;
+    }
+
+    if (!groups.empty()) {
+        // a grouped record carries no sections: its state is the row groups the manifest names, and the record file
+        // that names them is read either way. So the answer for one of these is whether every group is there - a
+        // partial claim would price the whole depth and then read the packs for the rest, which is not a number a
+        // caller placing a request can act on. The draft's rows are not asked about: a draft that cannot come back
+        // costs a prefill, never the conversation. One lock for the list, because a probe does this for every entry
+        // it scores and a long record names hundreds of groups
+        std::vector<uint64_t> his;
+        std::vector<uint64_t> los;
+
+        his.reserve(groups.size());
+        los.reserve(groups.size());
+
+        for (const auto & g : groups) {
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                continue;   // a window that held no rows - nothing parked, and nothing a restore would read
+            }
+
+            his.push_back(g.hash_hi);
+            los.push_back(g.hash_lo);
+        }
+
+        if (his.empty()) {
+            return false;
+        }
+
+        std::vector<uint8_t> have(his.size(), 0);
+
+        return r->holds(his.data(), los.data(), his.size(), COMMON_SHM_ROWS, have.data()) == his.size();
     }
 
     uint64_t lo;
@@ -3395,6 +3543,16 @@ void server_prompt_cache::l2_worker() {
             // spread over, and reading them back one device at a time is what this store just stopped doing
             const size_t n_dev = packs->append_groups(batch, deduped, written, err);
 
+            // [shm-tier] every group this pass has in hand also goes into the region the other replicas read,
+            // deduped or not: a deduped group only says the disk already had it, which says nothing about whether
+            // the region does, and a record the probe offers as a shared-RAM record has to be there in full. Keyed
+            // by the group's own content hash, which is what lets a replica that never wrote it restore from it.
+            // After the store took them, so the region is never the only copy; on this thread, so a few hundred ms
+            // of copying is the writer's cost and not the request's; a refusal quiet, because the region logs it
+            // and the disk tier has the bytes whatever the region says
+            common_shared_ram * shm = common_shared_ram::get();
+            size_t              shm_bytes = 0;
+
             for (size_t i = 0; i < batch.size(); ++i) {
                 if (!written[i]) {
                     job->status = -1;
@@ -3402,14 +3560,19 @@ void server_prompt_cache::l2_worker() {
                     break;
                 }
 
+                // the draft's rows are staged in the same list: which of them a group is decides where the
+                // count goes, and which kind the region parks it under, but not the store
+                const bool is_draft = std::find_if(job->draft_groups.begin(), job->draft_groups.end(),
+                        [&](const cache_group_id & id) { return id == batch[i].id; }) != job->draft_groups.end();
+
+                if (shm && shm->publish(batch[i].id.hash_hi, batch[i].id.hash_lo,
+                            is_draft ? COMMON_SHM_ROWS_DFT : COMMON_SHM_ROWS, batch[i].data, batch[i].n)) {
+                    shm_bytes += batch[i].n;
+                }
+
                 if (deduped[i]) {
                     continue;
                 }
-
-                // the draft's rows are staged in the same list: which of them a group is decides where the
-                // count goes, not the store
-                const bool is_draft = std::find_if(job->draft_groups.begin(), job->draft_groups.end(),
-                        [&](const cache_group_id & id) { return id == batch[i].id; }) != job->draft_groups.end();
 
                 if (is_draft) {
                     job->n_draft_new++;
@@ -3420,6 +3583,11 @@ void server_prompt_cache::l2_worker() {
                 }
 
                 job->wrote.push_back(batch[i].id);
+            }
+
+            if (shm_bytes > 0) {
+                SRV_DBG(" - SHM: parked %.1f MiB of row groups for every replica on this host\n",
+                        shm_bytes / (1024.0 * 1024.0));
             }
 
             if (job->status == 0 && !batch.empty()) {
@@ -3457,6 +3625,14 @@ void server_prompt_cache::l2_worker() {
             // states of one record go to both devices at once
             const size_t n_dev = packs_ckpt->append_groups(batch, deduped, written, err);
 
+            // [shm-tier] the states go into the region as well, under the content hash the checkpoint store keys
+            // them by. At production size a named state is most of what a restore of a long conversation pulls, so
+            // this is where the tier earns its keep - and these are the largest entries it sees, which means they
+            // are also what pushes the oldest out. That is a cache doing its job when the working set is bigger than
+            // the cache, and it is why the region's size is the operator's number and not one set here
+            common_shared_ram * shm = common_shared_ram::get();
+            size_t              shm_bytes = 0;
+
             for (size_t i = 0; i < batch.size(); ++i) {
                 if (!written[i]) {
                     job->status = -1;
@@ -3464,11 +3640,21 @@ void server_prompt_cache::l2_worker() {
                     break;
                 }
 
+                if (shm && shm->publish(batch[i].id.hash_hi, batch[i].id.hash_lo, COMMON_SHM_CKPT_STATE,
+                            batch[i].data, batch[i].n)) {
+                    shm_bytes += batch[i].n;
+                }
+
                 if (!deduped[i]) {
                     job->n_ckpt_new++;
                     job->bytes_ckpt_written += batch[i].n;
                     job->wrote_ckpt.push_back(batch[i].id);
                 }
+            }
+
+            if (shm_bytes > 0) {
+                SRV_DBG(" - SHM: parked %.1f MiB of checkpoint states for every replica on this host\n",
+                        shm_bytes / (1024.0 * 1024.0));
             }
 
             if (job->status == 0 && !batch.empty()) {
@@ -4405,6 +4591,26 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
 
             auto ck = new_ckpt(m, n);
 
+            // [shm-tier] a state another replica parked under this checkpoint's own content hash: the copy replaces
+            // the read, and an entry whose length is not the header's is not this state. These are the biggest reads
+            // of a restore of a long conversation, and the ones a replica most often has to hand to another
+            std::string shm_err;
+
+            if (l2_shm_read_group_into(meta.spilled_ckpt_named[i], COMMON_SHM_CKPT_STATE,
+                        ck->data_tgt.data(), (size_t) n, shm_err)) {
+                bytes_read += n;
+                bytes_shm  += n;
+
+                insert_ckpt(std::move(ck));
+                ckpt_restored++;
+                continue;
+            }
+
+            if (!shm_err.empty()) {
+                // the region's copy is not the state it is parked under. Ask the store, and say why
+                SRV_WRN(" - L2: %s\n", shm_err.c_str());
+            }
+
             want.push_back(meta.spilled_ckpt_named[i]);
             dsts.push_back(cache_group_dst{ ck->data_tgt.data(), (size_t) n, ck->data_tgt.capacity() });
             got.push_back(std::move(ck));
@@ -4548,7 +4754,8 @@ bool server_prompt_cache::l2_record_meta::same_record(const server_prompt_cache_
     return spill_path == st.spill_path && n_tokens == (int) st.prompt.n_tokens() && groups == st.groups;
 }
 
-void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out) {
+void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out,
+        l2_rows_plan * plan) {
     if (state.groups.empty()) {
         return;
     }
@@ -4563,6 +4770,22 @@ void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cac
         return;
     }
 
+    // [shm-tier] the groups the region holds are not read at all: the stream is given only the ones the store owes,
+    // so a restore of a record a replica just wrote costs no pack read and no ring buffers either. The plan goes to
+    // install_groups() with it - the two must agree about which group came from where, and under pressure the
+    // region's answer to that question changes between two asks
+    l2_rows_plan planned;
+
+    l2_plan_rows(state.groups, COMMON_SHM_ROWS, planned);
+
+    if (plan != nullptr) {
+        *plan = planned;
+    }
+
+    if (planned.need.empty()) {
+        return;   // every group of this record is parked: there is nothing for a stream to read
+    }
+
     // how many groups are in flight at once. Four reads per device is where a stream over these drives stops
     // improving, and the ring is also what the restore holds in memory: eight groups of a production window is
     // ~60 MiB, where one buffer per group was gigabytes
@@ -4572,11 +4795,11 @@ void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cac
         ring = (size_t) std::max(1, std::atoi(env));
     }
 
-    out.begin(*rows, state.groups, ring);
+    out.begin(*rows, planned.need, ring);
 }
 
 bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
-        llama_context * ctx_dft, llama_seq_id seq_id, cache_pack_store::stream * pre) {
+        llama_context * ctx_dft, llama_seq_id seq_id, cache_pack_store::stream * pre, const l2_rows_plan * plan) {
     // whether the rows are already being read, so this call installs each group as it lands rather than reading
     // them all first: the payload of a record and its rows are two files, and neither waits on the other
     const bool streamed = pre != nullptr && pre->started();
@@ -4647,78 +4870,191 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     size_t n_dev     = 0;
     int64_t install_us = 0; // what the spans cost, for the phase line below
 
-    if (streamed) {
-        // each group is installed as its read and verify finish: by the time the record's payload is in, the ring's
-        // first groups already are, and the rest arrive while the earlier ones install. A group that cannot be read
-        // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
-        for (;;) {
-            size_t            i = 0;
-            cache_group_bytes buf;
-            std::string       why;
+    // [shm-tier] what the region holds and what the store owes. The caller hands over the plan it gave the stream,
+    // so the read and the install agree by construction; a caller that started no read gets one worked out here
+    l2_rows_plan own_plan;
 
-            if (!pre->next(i, buf, why)) {
-                if (!why.empty()) {
-                    pre->cancel();
-                    rollback(why.c_str());
-
-                    return false;
-                }
-
-                break;
-            }
-
-            const int64_t t_inst = ggml_time_us();
-            const size_t  n_inst = llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id);
-
-            install_us += ggml_time_us() - t_inst;
-
-            if (n_inst != buf.size()) {
-                pre->cancel();
-                rollback("a group of rows did not install");
-
-                return false;
-            }
-
-            n_fetched++;
-            bytes += buf.size();
+    if (plan == nullptr) {
+        if (streamed) {
+            // the stream was begun over the whole list: take every group from it, as this did before the region
+            own_plan.from_shm.assign(state.groups.size(), 0);
+        } else {
+            l2_plan_rows(state.groups, COMMON_SHM_ROWS, own_plan);
         }
 
-        n_dev = pre->n_devices();
-    } else {
-        // every group of the record in one call, for a caller that started no stream: the store looks up where each
-        // lives and reads each pack file on several threads at once, directly into these buffers
-        std::vector<cache_group_bytes> bufs;
-        std::string                    err;
+        plan = &own_plan;
+    } else if (plan->from_shm.size() != state.groups.size()) {
+        // not the list this plan was made for. With a read already in flight there is nothing to plan against - the
+        // stream was handed the groups this plan chose - so say which and let the caller prefill rather than
+        // install a mix of the two lists
+        if (streamed) {
+            rollback("the shared RAM tier plan does not match the row groups the record names");
 
-        n_dev = rows->read_many(state.groups, bufs, err);
+            return false;
+        }
+
+        l2_plan_rows(state.groups, COMMON_SHM_ROWS, own_plan);
+        plan = &own_plan;
+    }
+
+    size_t bytes_shm_rows = 0;
+
+    // one group asked of the store on its own: the fallback for a group the plan expected from the region and the
+    // region has since given back. The keeper reclaims under pressure, and this is the only way that costs one slow
+    // read instead of a prefill of the whole conversation
+    const auto read_one = [&](const cache_group_id & g, std::vector<cache_group_bytes> & out, std::string & why) {
+        std::vector<cache_group_id> one { g };
+
+        if (rows->read_many(one, out, why) == 0 || out.empty() || out[0].empty()) {
+            if (why.empty()) {
+                why = "a row group was in neither the region nor the store";
+            }
+
+            return false;
+        }
+
+        return true;
+    };
+
+    // the store's answer for the groups the region does not hold, for a caller that started no stream: the store
+    // looks up where each lives and reads each pack file on several threads at once, into these buffers
+    std::vector<cache_group_bytes> bufs;
+    std::string                    err;
+
+    if (!streamed && !plan->need.empty()) {
+        n_dev = rows->read_many(plan->need, bufs, err);
 
         if (!err.empty()) {
             rollback(err.c_str());
 
             return false;
         }
+    }
 
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            if (bufs[i].empty()) {
-                continue;
+    // one walk over the record's groups in the order it names them, taking each from the region, from the read in
+    // flight, or from the batch the store produced for the rest. The order is the record's and not the arrival
+    // order's, because a span is a position: installed out of window order, the sequence comes back with the rows in
+    // the wrong places, which is a wrong answer rather than a short one
+    size_t next = 0;   // how many of plan->need have been taken
+
+    for (size_t i = 0; i < state.groups.size(); ++i) {
+        const cache_group_id & g = state.groups[i];
+
+        if (g.hash_hi == 0 && g.hash_lo == 0) {
+            continue;   // a window this conversation held no rows in - nothing to fetch, and not a gap
+        }
+
+        std::vector<uint8_t>           from_shm;
+        cache_group_bytes              buf;
+        std::vector<cache_group_bytes> one;
+        const uint8_t *                src  = nullptr;
+        size_t                         len  = 0;
+        bool                           parked     = false;
+        bool                           from_batch = false;
+
+        if (i < plan->from_shm.size() && plan->from_shm[i]) {
+            std::string shm_err;
+
+            if (l2_shm_read_group(g, COMMON_SHM_ROWS, from_shm, shm_err)) {
+                src    = from_shm.data();
+                len    = from_shm.size();
+                parked = true;
+            } else {
+                if (!shm_err.empty()) {
+                    // the region's copy is not the group it is parked under, so the store is asked. Said out loud,
+                    // because this is the one failure a region has that a private buffer does not
+                    SRV_WRN(" - L2: %s\n", shm_err.c_str());
+                }
+
+                std::string why;
+
+                if (!read_one(g, one, why)) {
+                    if (streamed) {
+                        pre->cancel();
+                    }
+
+                    rollback(why.c_str());
+
+                    return false;
+                }
+
+                src = one[0].data();
+                len = one[0].size();
             }
+        } else if (streamed) {
+            // each group is installed as its read and verify finish: by the time the record's payload is in, the
+            // ring's first groups already are, and the rest arrive while the earlier ones install. A group that
+            // cannot be read stops the stream at its turn, so nothing past the hole is installed
+            size_t      at  = 0;
+            std::string why;
 
-            const int64_t t_inst = ggml_time_us();
-            const size_t  n_inst = llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id);
-
-            install_us += ggml_time_us() - t_inst;
-
-            if (n_inst != bufs[i].size()) {
-                rollback("a group of rows did not install");
+            if (!pre->next(at, buf, why)) {
+                pre->cancel();
+                rollback(!why.empty() ? why.c_str()
+                        : "the read in flight ended before every group of the record was installed");
 
                 return false;
             }
 
-            n_fetched++;
-            bytes += bufs[i].size();
+            if (at != next) {
+                // the stream and the plan do not cover the same groups, which is not a state worth installing out
+                // of: an empty sequence and a prefill is the honest answer
+                pre->cancel();
+                rollback("the read in flight and the shared RAM tier do not cover the same row groups");
 
-            bufs[i].release();
+                return false;
+            }
+
+            next++;
+
+            src = buf.data();
+            len = buf.size();
+        } else {
+            if (next >= bufs.size()) {
+                rollback("the store produced fewer row groups than the record names");
+
+                return false;
+            }
+
+            src        = bufs[next].data();
+            len        = bufs[next].size();
+            from_batch = true;
+            next++;
         }
+
+        if (len == 0) {
+            continue;   // no rows in this group: the walk that was here before skipped an empty buffer the same way
+        }
+
+        const int64_t t_inst = ggml_time_us();
+        const size_t  n_inst = llama_state_seq_set_data_span(ctx, src, len, seq_id);
+
+        install_us += ggml_time_us() - t_inst;
+
+        if (n_inst != len) {
+            if (streamed) {
+                pre->cancel();
+            }
+
+            rollback("a group of rows did not install");
+
+            return false;
+        }
+
+        n_fetched++;
+        bytes += len;
+
+        if (parked) {
+            bytes_shm_rows += len;
+        }
+
+        if (from_batch) {
+            bufs[next - 1].release();   // back to the store now, not at the end of the restore
+        }
+    }
+
+    if (streamed) {
+        n_dev = pre->n_devices();
     }
 
     // the rows past the last whole window, which no group names and this record carries. A span like any
@@ -4765,32 +5101,95 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
             } else {
                 bool ok = true;
 
+                // [shm-tier] the draft's rows are keyed the same way and the rule is the same: the region first, one
+                // store read for the rest, installed in window order. What a miss costs is not the same, though -
+                // the draft is refilled by speculation, so a draft that cannot come back is a warning and a re-warm,
+                // never a conversation lost
+                l2_rows_plan plan_dft;
+
+                l2_plan_rows(state.draft_groups, COMMON_SHM_ROWS_DFT, plan_dft);
+
                 std::vector<cache_group_bytes> bufs_dft;
                 std::string                    err_dft;
 
-                n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+                if (!plan_dft.need.empty()) {
+                    n_dev_draft = rows->read_many(plan_dft.need, bufs_dft, err_dft);
+                }
 
                 if (!err_dft.empty()) {
                     draft_rollback(err_dft.c_str());
                     ok = false;
                 }
 
-                for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
-                    if (bufs_dft[i].empty()) {
+                size_t j_dft           = 0;
+                size_t bytes_draft_shm = 0;
+
+                for (size_t i = 0; ok && i < state.draft_groups.size(); ++i) {
+                    const cache_group_id & g = state.draft_groups[i];
+
+                    if (g.hash_hi == 0 && g.hash_lo == 0) {
+                        continue;   // a window the draft held no rows in
+                    }
+
+                    std::vector<uint8_t>           from_shm;
+                    std::vector<cache_group_bytes> one;
+                    const uint8_t *                src        = nullptr;
+                    size_t                         len        = 0;
+                    bool                           from_batch = false;
+
+                    if (plan_dft.from_shm[i]) {
+                        std::string shm_err;
+
+                        if (l2_shm_read_group(g, COMMON_SHM_ROWS_DFT, from_shm, shm_err)) {
+                            src = from_shm.data();
+                            len = from_shm.size();
+
+                            bytes_draft_shm += len;
+                        } else {
+                            if (!shm_err.empty()) {
+                                SRV_WRN(" - L2: %s\n", shm_err.c_str());
+                            }
+
+                            std::string why;
+
+                            if (!read_one(g, one, why)) {
+                                draft_rollback(why.c_str());
+                                ok = false;
+                                break;
+                            }
+
+                            src = one[0].data();
+                            len = one[0].size();
+                        }
+                    } else {
+                        if (j_dft >= bufs_dft.size()) {
+                            draft_rollback("the store produced fewer draft row groups than the record names");
+                            ok = false;
+                            break;
+                        }
+
+                        src        = bufs_dft[j_dft].data();
+                        len        = bufs_dft[j_dft].size();
+                        from_batch = true;
+                        j_dft++;
+                    }
+
+                    if (len == 0) {
                         continue;
                     }
 
-                    if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
-                            != bufs_dft[i].size()) {
+                    if (llama_state_seq_set_data_span(ctx_dft, src, len, seq_id) != len) {
                         draft_rollback("a group of draft rows did not install");
                         ok = false;
                         break;
                     }
 
                     n_draft_fetched++;
-                    bytes_draft += bufs_dft[i].size();
+                    bytes_draft += len;
 
-                    bufs_dft[i].release();
+                    if (from_batch) {
+                        bufs_dft[j_dft - 1].release();
+                    }
                 }
 
                 if (ok && bytes_drft_tail > 0 &&
@@ -4804,6 +5203,11 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                     SRV_INF(" - L2:   + the draft came back as %zu row group%s (%.3f MiB), read from %zu device%s\n",
                             n_draft_fetched, n_draft_fetched == 1 ? "" : "s", bytes_draft / (1024.0 * 1024.0),
                             n_dev_draft, n_dev_draft == 1 ? "" : "s");
+                }
+
+                if (ok && bytes_draft_shm > 0) {
+                    SRV_INF(" - L2:   + %.3f MiB of the draft's row groups came out of the shared RAM tier, "
+                            "no pack read\n", bytes_draft_shm / (1024.0 * 1024.0));
                 }
             }
         }
@@ -4852,6 +5256,13 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
             (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
             state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
+
+    // the grouped record's half of the claim the sectioned read prints: the same restore, and not one pack read for
+    // these bytes. Its own line and its own words, because rows and sections are different reads of different files
+    if (bytes_shm_rows > 0) {
+        SRV_INF(" - L2:   + %.3f MiB of the row groups came out of the shared RAM tier, no pack read\n",
+                bytes_shm_rows / (1024.0 * 1024.0));
+    }
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
@@ -6206,6 +6617,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         std::shared_ptr<l2_fetch_job> staged;
         // a grouped entry's rows, read on another thread while this one reads the record's payload
         cache_pack_store::stream rows_read;
+        // [shm-tier] which of those rows the shared RAM tier holds, worked out once when the read is begun and handed
+        // to the install: asking the region twice would let the keeper's reclaim land in between, and a group that
+        // was a hit at the plan is one the stream was never asked to read
+        server_prompt_cache::l2_rows_plan rows_plan;
         // only an entry whose bytes are NOT in RAM: `spilled()` is "has a file", which is also true of a mirrored
         // entry - one that is in the tier and on disk. A RAM hit must stay the in-loop path it always was; sending
         // it through the mover would turn it into a disk read, a seat hand-back and a defer
@@ -6282,7 +6697,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (!it_best->resident && !staged) {
             // the rows come off the packs while the payload comes off the record: two reads of different files into
             // different buffers, and the install still happens in the record's order once both are in
-            begin_rows_read(*it_best, rows_read);
+            begin_rows_read(*it_best, rows_read, &rows_plan);
 
             const auto read = unspill(*it_best);
 
@@ -6321,7 +6736,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             // the rows are in the packs and the payload is what a span cannot carry. A group that is gone, or
             // that does not hash to what the record says, gives up the restore: the prompt is processed in full
             // and never half-restored
-            if (!install_groups(*it_best, ctx_tgt, ctx_dft, id_slot, &rows_read)) {
+            if (!install_groups(*it_best, ctx_tgt, ctx_dft, id_slot, &rows_read, &rows_plan)) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
                 // not "untouched" any more and its prompt has to go with the state - which is what a false
                 // return makes the caller do, or the seat keeps a prompt whose rows are gone
