@@ -22,7 +22,7 @@ PROMPT = FOX * 80
 OTHER = "Fish and ships and sealing wax, cabbages and kings."
 
 SPILLED = re.compile(r"L2: spilled\s+(\d+) tokens \(([0-9.]+) MiB: main ([0-9.]+), draft ([0-9.]+)")
-ROWS_NEW = re.compile(r"\+\s+(\d+) of (\d+) row groups new, ([0-9.]+) MiB written")
+ROWS_NEW = re.compile(r"\+\s+(\d+) of (\d+) (?:draft )?row groups new, ([0-9.]+) MiB written")
 WEAR = re.compile(r"\[l2-wear\] written ([0-9.]+) MiB \| kind: .*ckpt ([0-9.]+),.*trigger: per-turn ([0-9.]+), "
                   r"idle ([0-9.]+), evict ([0-9.]+), shutdown ([0-9.]+)")
 RESTORED_GROUPS = re.compile(r"L2: restored\s+(\d+) tokens as (\d+) row groups")
@@ -102,33 +102,26 @@ def drive(cache_dir: str, log: str, turns: int, **kw) -> str:
 
     text = read(log)
 
-    # the bytes each write of the conversation cost, checkpoint states apart (the store names those, and they are
-    # the same either way): the counter after its landing, less the counter before it
+    # what each write of the conversation cost, checkpoint states apart (the store names those, and they are the
+    # same either way): the record's payload, and the rows it put in the packs
     deltas = []
-    prev = 0.0
-    cur = 0.0
-    pending = False
     for line in text.splitlines():
-        m = WEAR.search(line)
-        if m:
-            cur = float(m[1]) - float(m[2])
-            if pending:
-                deltas.append(round(cur - prev, 3))
-                pending = False
-                prev = cur
-            continue
         m = SPILLED.search(line)
-        if m and int(m[1]) > 100:
-            pending = True
-        elif m is None and not pending:
-            prev = cur
+        if m:
+            deltas.append(float(m[2]) if int(m[1]) > 100 else None)
+            continue
+        m = ROWS_NEW.search(line)
+        if m and deltas and deltas[-1] is not None:
+            deltas[-1] += float(m[3])
+    deltas = [round(d, 3) for d in deltas if d is not None]
 
     wear = WEAR.findall(text)
     last = [float(x) for x in wear[-1]] if wear else [0.0] * 6
     return {
         "spills":    [(int(n), float(mib)) for n, mib, _, _ in SPILLED.findall(text)],
         "deltas":    deltas,
-        "rows_new":  [(int(a), int(b), float(c)) for a, b, c in ROWS_NEW.findall(text)],
+        "rows_new":  [(int(a), int(b), float(c)) for line in text.splitlines() if "draft row" not in line
+                      for a, b, c in ROWS_NEW.findall(line)],
         "off_seat":  round(last[3] + last[4], 3),
         "written":   last[0],
         "cached":    cached,
@@ -157,6 +150,19 @@ def test_a_conversation_written_from_ram_writes_only_its_new_rows(tmp_path):
     # a turn after the first came back deep: at least the prompt the last turn had
     for turn, (cache_n, _) in enumerate(got["cached"][1:], start=1):
         assert cache_n > 0, f"turn {turn} came back with nothing: {got}"
+
+
+def test_a_first_write_in_batches_names_the_same_rows(tmp_path):
+    """the first write of a conversation is all new rows, and the writer lands them in batches so the copy beside
+    the entry stays bounded: the record must name the same windows and the next write dedup against them"""
+    cache = str(tmp_path / "b")
+    os.makedirs(cache)
+    got = drive(cache, str(tmp_path / "b.log"), turns=3,
+                env={"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "1", "LLAMA_SERVER_L2_SPLIT_BATCH_KIB": "64"})
+    rows = got["rows_new"]
+    assert len(rows) >= 2 and rows[0][0] == rows[0][1], got
+    assert all(new <= 2 for new, _, _ in rows[1:]), got
+    assert got["deltas"][0] > 4 * max(got["deltas"][1:]), got
 
 
 def test_the_grouped_write_restores_after_a_restart(tmp_path):
@@ -188,3 +194,4 @@ def test_off_writes_whole(tmp_path):
     d = got["deltas"]
     assert len(d) >= 2, got
     assert all(x > 0.8 * d[0] for x in d[1:]), got
+

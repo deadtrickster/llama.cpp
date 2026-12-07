@@ -332,6 +332,7 @@ struct server_prompt_cache {
     // [wear] on the writer thread: split an entry's blobs into row groups, stage the ones the store lacks, and build
     // the header that names them. false: the job fails and the entry stays in RAM
     bool l2_split(l2_write_job & job);
+    void l2_append_rows(l2_write_job & job);
 
     //
     // [l2-wear] the tier's own write accounting: what the bytes are and what made them be written. Every counter
