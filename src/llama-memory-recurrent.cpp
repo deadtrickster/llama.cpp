@@ -1290,7 +1290,9 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    // a narrowed state is a copy through host memory, so the on-device path cannot carry it
+    const bool narrow = (flags & LLAMA_STATE_SEQ_FLAGS_STATE_BF16) != 0 &&
+                        (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == 0;
 
     if (io.layout_only()) {
         io.write(&rs_replay, sizeof(rs_replay));
@@ -1373,7 +1375,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, narrow);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1430,7 +1432,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, bool narrow) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1443,20 +1445,24 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
         if (r_l[il] == nullptr) continue;
 
+        // the type tag travels with the section, so a reader widens this back from the tag alone and a
+        // record written narrow still loads without the flag that wrote it
+        const ggml_type r_store = narrow && r_l[il]->type == GGML_TYPE_F32 ? GGML_TYPE_BF16 : r_l[il]->type;
+
         // Write R tensor type
-        const int32_t r_type_i = (int32_t)r_l[il]->type;
+        const int32_t r_type_i = (int32_t) r_store;
         io.write(&r_type_i, sizeof(r_type_i));
 
         // Write row size of R tensor
-        const uint64_t r_size_row = r_l[il]->nb[1];
+        const uint64_t r_size_row = llama_io_stored_size(r_l[il], r_l[il]->nb[1], r_store);
         io.write(&r_size_row, sizeof(r_size_row));
 
         // Write each logical cell row range. With pending recurrent rollback,
         // the logical current state may live in a rollback snapshot plane.
         for (const auto & range : cell_ranges) {
             const size_t range_size = range.second - range.first;
-            const size_t buf_size = range_size * r_size_row;
-            io.write_tensor(r_l[il], range.first * r_size_row, buf_size);
+            const size_t buf_size = range_size * r_l[il]->nb[1];
+            io.write_tensor_as(r_l[il], range.first * r_l[il]->nb[1], buf_size, r_store);
         }
 
         // the PLE conv history is a second recurrent row, so it has to travel with the first
@@ -1476,20 +1482,22 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
 
+            const ggml_type s_store = narrow && s_l[il]->type == GGML_TYPE_F32 ? GGML_TYPE_BF16 : s_l[il]->type;
+            const size_t    s_row_src = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+
             // Write S tensor type
-            const int32_t s_type_i = (int32_t)s_l[il]->type;
+            const int32_t s_type_i = (int32_t)s_store;
             io.write(&s_type_i, sizeof(s_type_i));
 
             // Write row size of S tensor
-            const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const uint64_t s_size_row = llama_io_stored_size(s_l[il], s_row_src, s_store);
             io.write(&s_size_row, sizeof(s_size_row));
 
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * s_size_row;
-                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                io.write_tensor_as(s_l[il], range.first * s_row_src, range_size * s_row_src, s_store);
             }
         }
     } else {
@@ -1681,27 +1689,29 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         // skip null layers
         if (r_l[il] == nullptr) continue;
 
-        // Read type of key
+        // Read type of key - a bf16 tag is a state this build wrote narrow, and its rows widen back to f32
         int32_t r_type_i_ref;
         io.read(&r_type_i_ref, sizeof(r_type_i_ref));
-        const int32_t r_type_i = (int32_t) r_l[il]->type;
-        if (r_type_i != r_type_i_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched r type (%d != %d, layer %d)\n", __func__, r_type_i, r_type_i_ref, il);
+        const ggml_type r_store = (ggml_type) r_type_i_ref;
+        const int32_t   r_type  = (int32_t) r_l[il]->type;
+        if (r_type != r_type_i_ref && r_store != GGML_TYPE_BF16) {
+            LLAMA_LOG_ERROR("%s: mismatched r type (%d != %d, layer %d)\n", __func__, r_type, r_type_i_ref, il);
             return false;
         }
 
         // Read row size of key
         uint64_t r_size_row_ref;
         io.read(&r_size_row_ref, sizeof(r_size_row_ref));
-        const size_t r_size_row = r_l[il]->nb[1];
-        if (r_size_row != r_size_row_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
+        const size_t r_size_row        = r_l[il]->nb[1];
+        const size_t r_size_row_stored = llama_io_stored_size(r_l[il], r_size_row, r_store);
+        if (r_size_row_stored != r_size_row_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row_stored, (size_t) r_size_row_ref, il);
             return false;
         }
 
         if (cell_count) {
             // Read and set the keys for the whole cell range
-            io.read_tensor(r_l[il], head * r_size_row, cell_count * r_size_row);
+            io.read_tensor_as(r_l[il], head * r_size_row, cell_count * r_size_row_stored, r_store);
         }
 
         if (p_l[il] != nullptr) {
@@ -1727,25 +1737,27 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             // Read type of value
             int32_t s_type_i_ref;
             io.read(&s_type_i_ref, sizeof(s_type_i_ref));
-            const int32_t s_type_i = (int32_t)s_l[il]->type;
+            const ggml_type s_store = (ggml_type) s_type_i_ref;
+            const int32_t   s_type  = (int32_t) s_l[il]->type;
 
-            if (s_type_i != s_type_i_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched s type (%d != %d, layer %d)\n", __func__, s_type_i, s_type_i_ref, il);
+            if (s_type != s_type_i_ref && s_store != GGML_TYPE_BF16) {
+                LLAMA_LOG_ERROR("%s: mismatched s type (%d != %d, layer %d)\n", __func__, s_type, s_type_i_ref, il);
                 return false;
             }
 
             // Read row size of value
             uint64_t s_size_row_ref;
             io.read(&s_size_row_ref, sizeof(s_size_row_ref));
-            const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-            if (s_size_row != s_size_row_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row, (size_t) s_size_row_ref, il);
+            const size_t s_size_row        = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+            const size_t s_size_row_stored = llama_io_stored_size(s_l[il], s_size_row, s_store);
+            if (s_size_row_stored != s_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched s row size (%zu != %zu, layer %d)\n", __func__, s_size_row_stored, (size_t) s_size_row_ref, il);
                 return false;
             }
 
             if (cell_count) {
                 // Read and set the values for the whole cell range
-                io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
+                io.read_tensor_as(s_l[il], head * s_size_row, cell_count * s_size_row_stored, s_store);
             }
         }
     } else {

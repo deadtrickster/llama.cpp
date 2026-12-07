@@ -1001,6 +1001,11 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// Stores the recurrent state of a hybrid model (the r and s rows, f32 in memory) as bf16, halving that
+// stream. Each of those sections carries its own type tag, so a state written this way reads back without
+// the flag - the flag only decides what a write produces.
+#define LLAMA_STATE_SEQ_FLAGS_STATE_BF16 4
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

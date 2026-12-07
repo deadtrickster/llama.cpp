@@ -4141,6 +4141,7 @@ public:
     }
 
     void write_tensor(ggml_tensor *, size_t, size_t) override {}
+    void write_tensor_as(ggml_tensor *, size_t, size_t, ggml_type) override {}
 
     size_t n_bytes() override { return size_written; }
 
@@ -4206,6 +4207,14 @@ public:
         size_written += size;
     }
 
+    void write_tensor_as(ggml_tensor * tensor, size_t /* offset */, size_t size, ggml_type type) override {
+        if (skip_tensors) {
+            return;
+        }
+
+        size_written += llama_io_stored_size(tensor, size, type);
+    }
+
     size_t n_bytes() override {
         return size_written;
     }
@@ -4236,14 +4245,31 @@ public:
         data_offsets.reserve(winfos.size());
 
         for (const auto & winfo : winfos) {
+            if (winfo.type != winfo.tensor->type) {
+                continue;
+            }
+
             tensors.push_back(winfo.tensor);
             offsets.push_back(winfo.offset);
             sizes.push_back(winfo.size);
             data_offsets.push_back(winfo.data_offset);
         }
 
-        std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        if (!tensors.empty()) {
+            std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
+            ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        }
+
+        // a narrowed row: the batched get copies raw bytes, so it cannot be the one that converts
+        for (const auto & winfo : winfos) {
+            if (winfo.type == winfo.tensor->type) {
+                continue;
+            }
+
+            narrowed.resize(winfo.size);
+            ggml_backend_tensor_get(winfo.tensor, narrowed.data(), winfo.offset, winfo.size);
+            llama_io_narrow(narrowed.data(), winfo.size, base_ptr + winfo.data_offset);
+        }
     }
 
     void write(const void * src, size_t size) override {
@@ -4262,11 +4288,24 @@ public:
         }
 
         // save the write for later during destruction
-        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, tensor->type});
 
         ptr += size;
         size_written += size;
         buf_size -= size;
+    }
+
+    void write_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        const size_t n = llama_io_stored_size(tensor, size, type);
+        if (n > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+
+        winfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, type});
+
+        ptr += n;
+        size_written += n;
+        buf_size -= n;
     }
 
     size_t n_bytes() override {
@@ -4284,8 +4323,10 @@ private:
         size_t data_offset;
         size_t size;
         size_t offset;
+        ggml_type type; // what the buffer at `offset` holds: the tensor's own type unless the rows were narrowed
     };
     std::vector<write_info> winfos;
+    std::vector<uint8_t>    narrowed;
 };
 
 class llama_io_read_host : public llama_io_read_i {
@@ -4307,13 +4348,23 @@ public:
         data_offsets.reserve(rinfos.size());
 
         for (const auto & rinfo : rinfos) {
+            if (rinfo.type != rinfo.tensor->type) {
+                // a narrowed row: the batched set copies raw bytes, so it cannot be the one that widens
+                widened.resize(llama_io_loaded_size(rinfo.tensor, rinfo.size, rinfo.type));
+                llama_io_widen(base_ptr + rinfo.data_offset, rinfo.size, widened.data());
+                ggml_backend_tensor_set(rinfo.tensor, widened.data(), rinfo.offset, widened.size());
+                continue;
+            }
+
             tensors.push_back(rinfo.tensor);
             offsets.push_back(rinfo.offset);
             sizes.push_back(rinfo.size);
             data_offsets.push_back(rinfo.data_offset);
         }
 
-        ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        if (!tensors.empty()) {
+            ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        }
     }
 
     void read(void * dst, size_t size) override {
@@ -4332,7 +4383,19 @@ public:
         }
 
         // save for later during destruction
-        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, tensor->type});
+
+        ptr += size;
+        size_read += size;
+        buf_size -= size;
+    }
+
+    void read_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+
+        rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset, type});
 
         ptr += size;
         size_read += size;
@@ -4358,8 +4421,10 @@ private:
         size_t data_offset;
         size_t size;
         size_t offset;
+        ggml_type type; // what the source holds: the tensor's own type unless the rows were narrowed
     };
     std::vector<read_info> rinfos;
+    std::vector<uint8_t>   widened;
 };
 
 class llama_io_write_file : public llama_io_write_i {
@@ -4377,6 +4442,20 @@ public:
         write(temp_buffer.data(), temp_buffer.size());
     }
 
+    void write_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (type == tensor->type) {
+            write_tensor(tensor, offset, size);
+            return;
+        }
+
+        const size_t n = llama_io_stored_size(tensor, size, type);
+        temp_buffer.resize(size);
+        narrowed.resize(n);
+        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
+        llama_io_narrow(temp_buffer.data(), size, narrowed.data());
+        write(narrowed.data(), n);
+    }
+
     size_t n_bytes() override {
         return size_written;
     }
@@ -4385,6 +4464,7 @@ private:
     llama_file * file;
     size_t size_written = 0;
     std::vector<uint8_t> temp_buffer;
+    std::vector<uint8_t> narrowed;
 };
 
 class llama_io_read_file : public llama_io_read_i {
@@ -4402,6 +4482,20 @@ public:
         ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
     }
 
+    void read_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (type == tensor->type) {
+            read_tensor(tensor, offset, size);
+            return;
+        }
+
+        const size_t n = llama_io_loaded_size(tensor, size, type);
+        temp_buffer.resize(size);
+        widened.resize(n);
+        read(temp_buffer.data(), size);
+        llama_io_widen(temp_buffer.data(), size, widened.data());
+        ggml_backend_tensor_set(tensor, widened.data(), offset, n);
+    }
+
     size_t n_bytes() override {
         return size_read;
     }
@@ -4410,6 +4504,7 @@ private:
     llama_file * file;
     size_t size_read = 0;
     std::vector<uint8_t> temp_buffer;
+    std::vector<uint8_t> widened;
 };
 
 class llama_io_write_device : public llama_io_write_i {
@@ -4523,6 +4618,11 @@ public:
     void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         // save the write for later during destruction
         winfos.push_back({tensor, ptr, size, offset});
+    }
+
+    // a narrowed row is a copy through host memory, which is exactly what this path exists to avoid
+    void write_tensor_as(ggml_tensor * /* tensor */, size_t /* offset */, size_t /* size */, ggml_type /* type */) override {
+        throw std::runtime_error("an on-device state cannot store a narrowed tensor");
     }
 
     size_t n_bytes() override {
@@ -4702,6 +4802,11 @@ public:
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
         // save for later during destruction
         rinfos.push_back({tensor, ptr, size, offset});
+    }
+
+    // a narrowed row is a copy through host memory, which is exactly what this path exists to avoid
+    void read_tensor_as(ggml_tensor * /* tensor */, size_t /* offset */, size_t /* size */, ggml_type /* type */) override {
+        throw std::runtime_error("an on-device state cannot restore a narrowed tensor");
     }
 
     void discard() override {
