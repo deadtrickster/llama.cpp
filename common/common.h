@@ -769,6 +769,13 @@ struct common_params {
     // and not a coverage cliff: the record keeps the resume points the store has, it only stops adding new ones.
     // false = a closed gate drops the whole trail, which is what it did before the flag
     bool cache_ckpt_interval_names = false;
+    // [wear] hold a superseded record's ROW groups for the longer record that replaced it. A whole-state snapshot
+    // covers those rows inside its own file but names no window list, so the record that dies was the only namer of
+    // them, the next punch takes the bytes, and the seat still writing the conversation - whose cursor names those
+    // windows - re-extracts every one of them out of its own KV: the same rows written twice. N is a count of row
+    // groups (windows); the list is held whole or not at all, because a hole anywhere in it restarts the whole
+    // list. 0 = a row group lives only while a record names it, which is what the tier did before
+    int32_t cache_wt_trail_keep = 0;
     // [wear] write the reply-end record at the conversation's tip instead of at its last whole window, and let the
     // release adopt that file instead of writing the same conversation a second time one second later. One record
     // per turn instead of two: the second one is a full state plus a trail, and it supersedes the first
