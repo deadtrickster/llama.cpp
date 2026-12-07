@@ -89,8 +89,11 @@
 #include <memory>
 #include <mutex>
 #include <cstdarg>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -1168,6 +1171,129 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// [probe] the host span a batched copy touches. A state save writes thousands of scattered sections straight
+// into one common_state_buf, so the bounding box of the section pointers is the slab the device writes into.
+static void ggml_cuda_host_window(const void * const * data, const size_t * sizes, const size_t n_tensors,
+                                  char * & lo, char * & hi, size_t & bytes) {
+    lo    = nullptr;
+    hi    = nullptr;
+    bytes = 0;
+
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        char * p = (char *) data[i];
+        if (lo == nullptr || p < lo) {
+            lo = p;
+        }
+        if (hi == nullptr || p + sizes[i] > hi) {
+            hi = p + sizes[i];
+        }
+        bytes += sizes[i];
+    }
+}
+
+// [probe] which thread issued this copy, as a small slot number. A save is one thread's work, and two slots
+// writing one window would mean a sync on one thread's stream does not drain the other's copies.
+static int ggml_cuda_thread_slot(void) {
+    static thread_local int slot = -1;
+    if (slot < 0) {
+        static std::mutex mtx;
+        static int n = 0;
+        std::lock_guard<std::mutex> lk(mtx);
+        slot = n++;
+    }
+    return slot;
+}
+
+// [probe] what /proc says about the window at the moment the stream faulted, because after the abort the
+// mapping is gone and the fault can no longer be told apart. A hole in the window is our lifetime bug (the
+// destination went away under the copy); no pin is the lock cap; both clean means the pages were there and
+// the walk still failed, which is the driver's or the card's. smaps reports Locked: per VMA, so a VMA that
+// straddles an edge of the window is counted in full.
+static void ggml_cuda_dump_host_window(const char * op, char * lo, char * hi, const size_t n_tensors,
+                                       const size_t bytes, const int device) {
+    if (lo == nullptr || hi <= lo) {
+        return;
+    }
+
+    FILE * f = fopen("/proc/self/smaps", "r");
+    if (!f) {
+        GGML_LOG_ERROR("%s: no /proc/self/smaps (errno %d); window %p..%p, %zu section(s), device %d\n",
+                       op, errno, (void *) lo, (void *) hi, n_tensors, device);
+        return;
+    }
+
+    const uintptr_t want_lo = (uintptr_t) lo;
+    const uintptr_t want_hi = (uintptr_t) hi;
+
+    uintptr_t cover_end  = want_lo;
+    size_t    covered    = 0;
+    size_t    locked_kib = 0;
+    int       n_maps     = 0;
+    uintptr_t first_gap  = 0;
+    bool      counting   = false;
+
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long s = 0, e = 0;
+        if (sscanf(line, "%llx-%llx", &s, &e) == 2) {
+            const uintptr_t vs = (uintptr_t) s, ve = (uintptr_t) e;
+            counting = ve > want_lo && vs < want_hi;
+            if (!counting) {
+                continue;
+            }
+            n_maps++;
+            const uintptr_t ol = vs > want_lo ? vs : want_lo;
+            const uintptr_t oh = ve < want_hi ? ve : want_hi;
+            if (first_gap == 0 && ol > cover_end) {
+                first_gap = cover_end;
+            }
+            covered += (size_t) (oh - ol);
+            if (oh > cover_end) {
+                cover_end = oh;
+            }
+            continue;
+        }
+        if (counting && strncmp(line, "Locked:", 7) == 0) {
+            unsigned long long kib = 0;
+            if (sscanf(line + 7, "%llu", &kib) == 1) {
+                locked_kib += (size_t) kib;
+            }
+        }
+    }
+    fclose(f);
+
+    const size_t span   = (size_t) (want_hi - want_lo);
+    const size_t locked = locked_kib * 1024;
+
+    const char * verdict;
+    if (first_gap != 0) {
+        verdict = "UNMAPPED HOLE in the window: the destination was freed under the copy";
+    } else if (covered < span) {
+        verdict = "window not fully mapped";
+    } else if (locked == 0) {
+        verdict = "fully mapped, NOT pinned: the kernel could reclaim a page under the write (lock cap, or a refused mlock)";
+    } else if (locked + locked / 2 < span) {
+        verdict = "mapped, only partly pinned";
+    } else {
+        verdict = "fully mapped and pinned: the pages were there, so the fault is the driver's or the card's";
+    }
+
+    char gap_str[32] = "none";
+    if (first_gap != 0) {
+        snprintf(gap_str, sizeof(gap_str), "%p", (void *) first_gap);
+    }
+
+    GGML_LOG_ERROR("%s: window %p..%p (%.3f MiB span, %.3f MiB copied), %zu section(s), device %d, thread %d\n",
+                   op, (void *) lo, (void *) hi, span / (1024.0 * 1024.0), bytes / (1024.0 * 1024.0),
+                   n_tensors, device, ggml_cuda_thread_slot());
+    GGML_LOG_ERROR("%s: smaps %d mapping(s), %.3f MiB covered, %.3f MiB Locked, first gap %s\n",
+                   op, n_maps, covered / (1024.0 * 1024.0), locked / (1024.0 * 1024.0), gap_str);
+    GGML_LOG_ERROR("%s: verdict: %s\n", op, verdict);
+}
+
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1190,7 +1316,20 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             cudaStreamPerThread));
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    // [probe] the final sync is where a device fault surfaces, and CUDA_CHECK would abort with the generic
+    // message and nothing about the save that died. Dump the host window first: it costs nothing on success.
+    {
+        const cudaError_t err = cudaStreamSynchronize(cudaStreamPerThread);
+        if (err != cudaSuccess) {
+            char * lo = nullptr;
+            char * hi = nullptr;
+            size_t bytes = 0;
+            ggml_cuda_host_window(data, sizes, n_tensors, lo, hi, bytes);
+            ggml_cuda_dump_host_window("set_n", lo, hi, n_tensors, bytes, ctx->device);
+            GGML_ABORT("set_n: stream faulted while draining %zu section(s) out of %p..%p: %s",
+                       n_tensors, (void *) lo, (void *) hi, cudaGetErrorString(err));
+        }
+    }
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
@@ -1198,37 +1337,29 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
-    // what a batched read was: the device it reads, how many sections, and the host window they land in. The
-    // last line before a fault names the save that died, and a dst base seen before is a slab reused while
-    // an earlier copy was still landing in it. Loud only for the big batches, which are the ones that fault.
+    char * dst_lo = nullptr;
+    char * dst_hi = nullptr;
+    size_t bytes  = 0;
+    ggml_cuda_host_window(data, sizes, n_tensors, dst_lo, dst_hi, bytes);
+
     {
         int cur = -1;
         (void) cudaGetDevice(&cur);
 
-        size_t bytes = 0;
-        char * dst_lo = n_tensors ? (char *) data[0] : nullptr;
-        char * dst_hi = dst_lo;
-
-        for (size_t i = 0; i < n_tensors; i++) {
-            bytes += sizes[i];
-            dst_lo = (char *) data[i] < dst_lo ? (char *) data[i] : dst_lo;
-            if ((char *) data[i] + sizes[i] > dst_hi) {
-                dst_hi = (char *) data[i] + sizes[i];
-            }
-        }
-
         const char * fmt = "get_n: buffer '%s' base %p size %zu, buffer device %d, current device %d, "
-                           "%zu section(s), %.3f MiB, dst %p..%p\n";
+                           "%zu section(s), %.3f MiB, dst %p..%p, thread %d\n";
         const char * bname = ggml_backend_buffer_name(buffer);
         const void * bbase = ggml_backend_buffer_get_base(buffer);
         const size_t bsize = ggml_backend_buffer_get_size(buffer);
 
         if (n_tensors >= 1024) {
             GGML_LOG_WARN(fmt, bname, bbase, bsize, ctx->device, cur, n_tensors,
-                          bytes / (1024.0 * 1024.0), (const void *) dst_lo, (const void *) dst_hi);
+                          bytes / (1024.0 * 1024.0), (const void *) dst_lo, (const void *) dst_hi,
+                          ggml_cuda_thread_slot());
         } else {
             GGML_LOG_DEBUG(fmt, bname, bbase, bsize, ctx->device, cur, n_tensors,
-                           bytes / (1024.0 * 1024.0), (const void *) dst_lo, (const void *) dst_hi);
+                           bytes / (1024.0 * 1024.0), (const void *) dst_lo, (const void *) dst_hi,
+                           ggml_cuda_thread_slot());
         }
     }
 
@@ -1249,7 +1380,18 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
             cudaStreamPerThread));
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    // [probe] same as set_tensor_n: name the save and what its destination looked like to the kernel before
+    // the abort, because the abort destroys both. Nothing is added to the success path - no extra sync, no
+    // flush - so the timing that produces the fault is untouched. Localizing a window (which copy in the
+    // batch died) needs a sync per group of copies, which does change that timing: do it deliberately.
+    {
+        const cudaError_t err = cudaStreamSynchronize(cudaStreamPerThread);
+        if (err != cudaSuccess) {
+            ggml_cuda_dump_host_window("get_n", dst_lo, dst_hi, n_tensors, bytes, ctx->device);
+            GGML_ABORT("get_n: stream faulted while draining %zu section(s) into %p..%p: %s",
+                       n_tensors, (void *) dst_lo, (void *) dst_hi, cudaGetErrorString(err));
+        }
+    }
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
