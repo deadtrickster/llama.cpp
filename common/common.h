@@ -356,6 +356,11 @@ struct common_params_speculative_draft {
 
     bool adaptive_n_max = false; // shorten a sequence's draft length from its recent acceptance, see --spec-adaptive-n-max
 
+    // Choose each round's draft depth by measured tokens per ms, over 1..min(this, n_max). 0 = off, see
+    // --spec-cost-depth. The round pays for the verify rows it adds, and at a concurrency where the group's
+    // rows cross the matvec-to-matmul cliff the deepest draft is not the cheapest per token
+    int32_t cost_depth_max = 0;
+
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
@@ -408,6 +413,11 @@ struct common_params_speculative_ngram_cache {
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
+    // Keep the round's verdict on the device: the target samples every verify row on the backend and the accept
+    // decision is read from those device samples, so no vocab of logits crosses to the host per row. A row the
+    // backend did not sample (grammar, pre-sampling logprobs, an unsupported chain) falls back to the host path.
+    bool device_round = false;
+
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 
@@ -429,6 +439,9 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // The snapshot rows a rollback needs are sized by this and are part of the state blob's shape, so they are
+    // fixed at boot: --spec-cost-depth raises n_max there rather than choosing a depth that would need rows
+    // nothing allocated
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
