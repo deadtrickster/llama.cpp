@@ -153,3 +153,6 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+# the tiny models the server suites generate locally. ea3662ec3 committed one as a symlink into a
+# session's scratch worktree, which resolves to nothing on any other checkout.
+.test-models
