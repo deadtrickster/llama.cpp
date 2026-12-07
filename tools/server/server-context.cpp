@@ -6742,8 +6742,9 @@ private:
         return key.size() > 4096 ? std::string() : key;
     }
 
-    static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
-    static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
+    static constexpr uint32_t SLOT_DRAFT_MAGIC        = 0x54464453; // "SDFT"
+    static constexpr uint32_t SLOT_DRAFT_VERSION      = 2; // v2: the half names its cell count
+    static constexpr uint32_t SLOT_DRAFT_VERSION_V1   = 1; // v1: no count, so the price comes from the target
 
     // returns false if the draft state could not be written completely
     bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
@@ -6790,8 +6791,15 @@ private:
         }
         const uint32_t magic   = SLOT_DRAFT_MAGIC;
         const uint32_t version = SLOT_DRAFT_VERSION;
-        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
-        ckpt_write(ofs, &version, sizeof(version), n_written);
+        // [draft-price] how deep this half is, counted by the memory that holds it: a reader cannot ask a blob it
+        // has not read, and the file's target half prices the draft context too shallow whenever the draft is
+        // deeper than its own conversation - which is how darwin@1 lost MTP on every restart
+        const uint64_t n_cells = ctx_dft != nullptr
+            ? (uint64_t) std::max<int64_t>(0, llama_memory_seq_n_cells(llama_get_memory(ctx_dft), slot.seq_id))
+            : 0;
+        ckpt_write(ofs, &magic,     sizeof(magic),     n_written);
+        ckpt_write(ofs, &version,   sizeof(version),   n_written);
+        ckpt_write(ofs, &n_cells,   sizeof(n_cells),   n_written);
         ckpt_write_buf(ofs, data_dft,  n_written);
         ckpt_write_buf(ofs, data_spec, n_written);
         ofs.flush();
@@ -6823,13 +6831,33 @@ private:
         }
         std::vector<uint8_t> data_dft;
         common_state_buf    data_spec;
-        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
+        uint64_t n_cells = 0;
+        if (!ckpt_read(ifs, &version, sizeof(version), n_read) ||
+                (version != SLOT_DRAFT_VERSION && version != SLOT_DRAFT_VERSION_V1) ||
+                (version == SLOT_DRAFT_VERSION && !ckpt_read(ifs, &n_cells, sizeof(n_cells), n_read)) ||
+                !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
+                !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
         if (!data_dft.empty()) {
+            // [draft-price] grow for the depth the file names before reading the blob: the [draft-restore] grow
+            // above is priced from the target's packed tokens, and a draft deeper than its own conversation is
+            // then read off the disk only to be refused, which costs the seat its MTP until it re-prefills. A
+            // version-1 file names no depth, so it keeps the price the target's tokens gave it
+            if (ctx_dft != nullptr && n_cells > 0 && (uint64_t) llama_n_ctx(ctx_dft) < n_cells + 1) {
+                const int32_t  n_dft = llama_n_ctx(ctx_dft);
+                const uint32_t n_new = pool_pad(n_cells + 1 + slots.size());
+
+                if (llama_set_n_ctx(ctx_dft, n_new)) {
+                    SRV_INF("[pool] draft context %d -> %" PRIu32 " cells for '%s' (%" PRIu64 " draft cells)\n",
+                            n_dft, n_new, filepath.c_str(), n_cells);
+                } else {
+                    SLT_WRN(slot, "the draft context is %d cells and '%s' names %" PRIu64 ": its draft state "
+                            "will not fit\n", n_dft, filepath.c_str(), n_cells);
+                }
+            }
+
             // [draft-price] test hook, as in seq_restore: every CPU model here has one geometry, so a draft half
             // that does not fit its draft context cannot be produced from outside the process any other way
             static const bool test_dft_fail = getenv("LLAMA_SERVER_DRAFT_RESTORE_TEST") != nullptr;
