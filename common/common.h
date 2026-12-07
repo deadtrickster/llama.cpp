@@ -821,6 +821,11 @@ struct common_params {
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM
     bool cache_degrade_keep_draft = true;
+    // [state-dtype] the dtype a stored state's recurrent half is kept in: false = f32, as the model computes it;
+    // true = bf16, which halves the checkpoint and partial state streams of a hybrid model (a hybrid's rows are
+    // left alone, they are already the record's smaller half). Every blob carries its own type tag, so a record
+    // written either way loads with either setting - this only decides what a write produces
+    bool cache_state_bf16 = false;
 
     // llama-connect params
     bool        server_connect      = false;

@@ -360,6 +360,12 @@ struct server_batch {
     }
 };
 
+// [state-dtype] the flags a state capture on this server carries. --cache-state-dtype decides whether a stored
+// state's recurrent half is bf16, and a capture's size must be priced with the same flags it is written with
+static llama_state_seq_flags state_flags(const common_params & params, llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE) {
+    return params.cache_state_bf16 ? base | LLAMA_STATE_SEQ_FLAGS_STATE_BF16 : base;
+}
+
 // save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save, already
 // cached, or refused (over the limit, or the tier full of entries waiting for the disk unless must_save, for a
 // caller that cannot keep it otherwise); contains() tells the first two apart. n_written: rows already in a file
@@ -465,8 +471,8 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         }
     }
 
-    const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
-    const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, seq_id, prompt_cache.state_flags());
+    const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, seq_id, prompt_cache.state_flags()) : 0;
     const size_t cur_size = cur_size_tgt + cur_size_dft;
 
     SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
@@ -475,9 +481,9 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     if (prompt_cache.ram_tier) {
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, /*refuse_when_full*/ !must_save);
         if (cur != nullptr) {
-            llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, seq_id, prompt_cache.state_flags());
             if (ctx_dft) {
-                llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, seq_id, prompt_cache.state_flags());
             }
 
             // [wear] the disk's copy is taken here too, while the rows are still addressable. An entry the RAM tier
@@ -2861,6 +2867,7 @@ private:
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
             prompt_cache->has_mtmd       = mctx != nullptr;
+            prompt_cache->state_bf16     = params_base.cache_state_bf16;
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
             // position per sequence only at a depth the entry holds a state at
             prompt_cache->state_recurrent = ctx_tgt_has_recurrent_state;
@@ -3593,14 +3600,14 @@ private:
     void seq_offload(server_sequence & s) {
         GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
 
-        const size_t sz_tgt =           llama_state_seq_get_size_ext(ctx_tgt, s.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t sz_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, s.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const size_t sz_tgt =           llama_state_seq_get_size_ext(ctx_tgt, s.seq_id, state_flags(params_base));
+        const size_t sz_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, s.seq_id, state_flags(params_base)) : 0;
 
         s.data_tgt.resize(sz_tgt);
-        llama_state_seq_get_data_ext(ctx_tgt, s.data_tgt.data(), sz_tgt, s.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        llama_state_seq_get_data_ext(ctx_tgt, s.data_tgt.data(), sz_tgt, s.seq_id, state_flags(params_base));
         if (sz_dft > 0) {
             s.data_dft.resize(sz_dft);
-            llama_state_seq_get_data_ext(ctx_dft, s.data_dft.data(), sz_dft, s.seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            llama_state_seq_get_data_ext(ctx_dft, s.data_dft.data(), sz_dft, s.seq_id, state_flags(params_base));
         }
 
         const int64_t free_dft_before = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
@@ -6788,8 +6795,8 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        cur.update_dft(ctx_dft, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.seq_id, cur.data_spec);
 
