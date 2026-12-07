@@ -3458,6 +3458,9 @@ private:
         size_t ram_bytes = 0, disk_bytes = 0, peer_bytes = 0;
         if (prompt_cache) {
             for (const auto & st : prompt_cache->states) {
+                if (st.dropped || st.broken) {
+                    continue;   // a launch clears a dropped entry and cannot install one whose rows are gone
+                }
                 if (lora_should_clear_cache(st.prompt.lora, params_base.lora_adapters)) {
                     continue;   // made under another lora config: a launch would clear it
                 }
@@ -3465,11 +3468,12 @@ private:
                 if (lcp == 0) {
                     continue;
                 }
-                // find_better()'s floor: an entry that keeps less than a quarter of itself is not a candidate
-                if (st.prompt.tokens.size() > 0 && lcp < (int) (st.prompt.tokens.size() / 4)) {
+                const int depth = prompt_cache->restorable_depth(st, lcp);
+                // find_better()'s floor and its recurrent exception, from the same function: an entry the probe
+                // rejects here while load() takes it is a miss reported for a prompt the server then serves
+                if (!l2_keep_candidate(st.prompt.tokens.size(), lcp, depth, prompt_cache->state_recurrent)) {
                     continue;
                 }
-                const int depth = prompt_cache->restorable_depth(st, lcp);
                 if (depth == 0) {
                     continue;   // nothing of this request would resume there
                 }

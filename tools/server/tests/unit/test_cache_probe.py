@@ -3,6 +3,8 @@ import re
 import threading
 import time
 
+import pytest
+
 from utils import *
 
 # POST /v1/cache/probe: what would a request find, without running it (docs/HARNESS-HINTS.md).
@@ -519,3 +521,114 @@ def test_a_transient_read_failure_installs_nothing_and_keeps_the_record():
             + _evidence(_read(log), "transient", "malformed", "restored"))
     finally:
         sp.stop()
+
+
+# ---- the compaction case ------------------------------------------------------------------------------
+
+# a recurrent model, because that is where the two answers diverge: a per-token-row model can resume anywhere in a
+# shared prefix, while a recurrent one resumes only at a state it holds - and the entry carrying a state at the end
+# of a preamble is exactly the one the quarter-keep floor would throw away
+RECURRENT_MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+
+CHAT_TEMPLATE = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}assistant:"
+
+PINNED = re.compile(r"pinned a context checkpoint at the end of the preamble \(n_tokens = (\d+)\)")
+
+SYS = "You are a careful assistant with a long and detailed set of instructions. " * 3
+SYS_OTHER = "You are a pirate, and you only ever talk about the sea. "
+FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
+USER_LONG = FOX * 12
+USER_OTHER = "A different question entirely, about a mountain path and the snow on it."
+
+
+def _mk_recurrent(log):
+    if not os.path.exists(RECURRENT_MODEL):
+        pytest.skip(f"test model not available: {RECURRENT_MODEL}")
+
+    sp = ServerProcess()
+    sp.model_file = RECURRENT_MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = 1
+    sp.n_ctx = 2048
+    # the dummy ships a 256-token training context, and the server clamps n_ctx to it: raise the model's own
+    # figure so a conversation can grow to several times its preamble, which is the case under test
+    sp.override_kv = "qwen4exp.context_length=int:2048"
+    sp.n_batch = 64
+    sp.n_ubatch = 64
+    sp.temperature = 0.0
+    sp.n_predict = 4
+    sp.cache_ram = 32
+    sp.cache_disk = 0
+    sp.cache_wt_tokens = 0
+    sp.cache_group_tokens = 0
+    sp.kv_unified = True
+    sp.jinja = True
+    sp.chat_template = CHAT_TEMPLATE
+    sp.log_path = log
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def _chat(sp, messages, n_predict=4):
+    r = sp.make_request("POST", "/v1/chat/completions",
+                        data={"messages": messages, "n_predict": n_predict, "cache_prompt": True})
+    assert r.status_code == 200, r.body
+    return r.body
+
+
+def test_a_probe_and_a_launch_agree_on_a_prompt_that_only_keeps_its_preamble():
+    """A client that folds keeps its preamble and replaces everything after it. The entry it leaves behind is far
+    longer than what the folded prompt shares with it, so the quarter-keep floor - which exists to stop a launch
+    from trashing a big prompt - rejects that entry, unless the model resumes at a state and the entry carries one
+    at the end of the preamble. find_better() makes that exception; the probe had the floor without it, so it
+    reported a miss for a prompt the launch restored, and anything routing on the probe would send the conversation
+    to a cold replica."""
+    log = server_log_path()
+    sp = _mk_recurrent(log)
+    sp.start(timeout_seconds=180)
+    try:
+        msgs = [{"role": "system", "content": SYS}, {"role": "user", "content": USER_LONG}]
+        last = None
+        for turn in ["And then?", "And after that?", "And once more?", "Go on."]:
+            last = _chat(sp, msgs)
+            msgs = msgs + [{"role": "assistant", "content": last["choices"][0]["message"]["content"]},
+                           {"role": "user", "content": turn}]
+
+        grown = last["timings"]["cache_n"] + last["timings"]["prompt_n"]
+
+        # a different preamble takes the seat: what the folded prompt can next find is the cached entry, not a
+        # live sequence, so the answer under test is the one the prompt-cache tiers give
+        _chat(sp, [{"role": "system", "content": SYS_OTHER}, {"role": "user", "content": "Sing."}])
+
+        compacted = [{"role": "system", "content": SYS}, {"role": "user", "content": USER_OTHER}]
+        probe = sp.make_request("POST", "/v1/cache/probe", data={"messages": compacted})
+        assert probe.status_code == 200, probe.body
+        served = _chat(sp, compacted)
+        text = _read(log)
+    finally:
+        sp.stop()
+
+    pinned = [int(m) for m in PINNED.findall(text)]
+    assert pinned, f"no preamble checkpoint was pinned: {[l for l in text.splitlines() if 'checkpoint' in l][-6:]}"
+    at = pinned[0]
+
+    # the precondition that makes this the compaction case and not a plain prefix hit: the entry holds more than
+    # four times what the folded prompt shares with it, so the floor - not a missing state - is what rejects it
+    assert at * 4 < grown, f"the entry is not long enough for the floor to bite: preamble {at}, entry {grown}"
+
+    got = probe.body["best"]["tokens"]
+    reused = served["timings"]["cache_n"]
+    print(f"probe {probe.body['best']} vs launch cache_n {reused}: preamble {at}, entry {grown}")
+
+    assert reused >= at - 2, (
+        f"precondition: the launch did not resume at the preamble state at {at}, it reused {reused}\n"
+        + _evidence(text, "restore refused", "restored", "checkpoint"))
+    assert got == reused, (
+        f"the probe reports {got} tokens where the launch reuses {reused} for the same prompt "
+        f"(preamble {at}, entry {grown}): {probe.body}")
