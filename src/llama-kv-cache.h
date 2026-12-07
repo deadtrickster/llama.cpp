@@ -353,6 +353,11 @@ private:
     // Only a cache whose buffers report room to grow uses it; every other cache takes the copy path, unchanged
     bool vmm = false;
 
+    // [grow] the most cells this cache was ever built for - its constructor's kv_size, raised by a resize that asks
+    // for more. It is the range every growable buffer reserves, so that a rebuild at the pool's floor leaves room
+    // for the pool to climb back to its ceiling without copying a row
+    uint32_t n_ctx_max = 0;
+
     // see set_kpool_dirty. mutable: its only consumer runs from set_input, holding a const cache
     mutable bool kpool_dirty = false;
 

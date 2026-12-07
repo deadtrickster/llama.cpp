@@ -88,6 +88,9 @@ GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
 GGML_API size_t                       ggml_backend_alloc_ctx_tensors_from_buft_size(struct ggml_context * ctx, ggml_backend_buffer_type_t buft);
 // returns NULL on failure or if all tensors in ctx are already allocated or zero-sized
 GGML_API struct ggml_backend_buffer * ggml_backend_alloc_ctx_tensors_from_buft(struct ggml_context * ctx, ggml_backend_buffer_type_t buft);
+// [grow] as above, into one buffer whose address range is reserved for `reserve` bytes: the tensors take what they
+// need now and a later grow maps pages at the end of the same range (see ggml_backend_buft_alloc_buffer_reserved)
+GGML_API struct ggml_backend_buffer * ggml_backend_alloc_ctx_tensors_from_buft_reserved(struct ggml_context * ctx, ggml_backend_buffer_type_t buft, size_t reserve);
 GGML_API struct ggml_backend_buffer * ggml_backend_alloc_ctx_tensors(struct ggml_context * ctx, ggml_backend_t backend);
 
 #ifdef  __cplusplus

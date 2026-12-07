@@ -86,6 +86,18 @@ ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_ba
     return buf;
 }
 
+ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf_reserved(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, size_t reserve, const char * name) {
+    if (no_alloc) {
+        return alloc_buf(ctx, buft, no_alloc, name);
+    }
+
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft_reserved(ctx, buft, reserve) };
+    if (!buf) {
+        throw std::runtime_error(std::string("failed to allocate buffer for ") + name);
+    }
+    return buf;
+}
+
 ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name) {
     ggml_backend_buffer_ptr buf = alloc_buf(ctx.get(), buft, no_alloc, name);
 

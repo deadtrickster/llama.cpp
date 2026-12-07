@@ -34,6 +34,10 @@ extern "C" {
         // the same device and tensor layout, a virtual range reserved so more pages can be mapped at its end.
         // NULL when this backend has no such type - the default, and what the fallback paths test for
         ggml_backend_buffer_type_t (*get_growable) (ggml_backend_buffer_type_t buft);
+        // (optional) allocate `size` bytes with an address range reserved for `reserve`: a growable type maps what
+        // it is asked for and keeps the rest for set_size. NULL - the default - allocates `size` and ignores the
+        // hint, which is what lets a caller ask for a range without knowing the type it is asking
+        ggml_backend_buffer_t (*alloc_buffer_reserved) (ggml_backend_buffer_type_t buft, size_t size, size_t reserve);
     };
 
     struct ggml_backend_buffer_type {
