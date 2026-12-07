@@ -43,7 +43,10 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                             /* optional indexer key cache; absent unless filter_idx */
     const layer_filter_cb & filter_idx  = nullptr,
-                ggml_type   type_idx    = GGML_TYPE_F16);
+                ggml_type   type_idx    = GGML_TYPE_F16,
+                            /* --kv-vmm, for the caches this memory owns: a grow of the pool reaches them through
+                               here, and a wrapper that drops the flag leaves both on the copy path silently */
+                     bool   vmm         = false);
 
     ~llama_memory_hybrid() = default;
 

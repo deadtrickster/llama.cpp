@@ -35,7 +35,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-                ggml_type   type_idx) :
+                ggml_type   type_idx,
+                     bool   vmm) :
     hparams(model.hparams),
     hparams_idx(model.hparams),
     mem_attn(new llama_kv_cache(
@@ -56,7 +57,10 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        /* is_indexer */ false,
+        vmm
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -87,7 +91,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_idx, type_idx, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", /* is_indexer */ false, vmm);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
