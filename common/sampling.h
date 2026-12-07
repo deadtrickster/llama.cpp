@@ -88,6 +88,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
+// The verdict of a speculative round from tokens the backend already sampled: one int per verify row instead of
+// a vocab of logits per row. Empty result means a row was not sampled on the device - nothing has been accepted
+// in that case, and the caller falls back to the host path.
+std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft);
+
+// Whether the chain survived the checks that rule backend sampling out (a grammar, a reasoning budget). Binding a
+// chain the device cannot run would have it pick a token the host's mask never saw, so callers ask the sampler.
+bool common_sampler_backend_sampling(const struct common_sampler * gsmpl);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
