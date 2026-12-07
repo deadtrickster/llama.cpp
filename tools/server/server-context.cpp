@@ -9468,6 +9468,83 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
+                                if (reuse.n_past == 0 && !reuse.ckpt && !input_tokens.has_media()) {
+                                    // nothing on this seat can resume at or below the divergence, but another seat
+                                    // may hold a state at a depth the new prompt shares with ITS cached prompt:
+                                    // darwin-0 task 3780 re-prefilled 25478 tokens from 0 while another seat of the
+                                    // same server held the preamble pin. checkpoints are shared and immutable, so
+                                    // the borrow is a reference and the restore below is the seat's own, unchanged
+                                    std::shared_ptr<const common_prompt_checkpoint> donor_ckpt;
+
+                                    int donor_id  = -1;
+                                    int donor_lcp = 0;
+
+                                    for (auto & other : slots) {
+                                        if (&other == &slot || other.prompt.tokens.empty() || other.prompt.tokens.has_media()) {
+                                            continue;
+                                        }
+                                        if (!are_lora_equal(other.prompt.lora, slot.lora)) {
+                                            continue;
+                                        }
+
+                                        // the donor's depth is bounded by what the request shares with the DONOR, and
+                                        // by what it shares with this seat, so keep_first(n_past) below keeps only
+                                        // tokens the request really has
+                                        const int lcp_donor = other.prompt.tokens.get_common_prefix(input_tokens);
+
+                                        for (const auto & ckpt : other.prompt.checkpoints) {
+                                            if (ckpt->empty() || ckpt->n_tokens <= 0
+                                                    || ckpt->n_tokens > n_prefix || ckpt->n_tokens > lcp_donor) {
+                                                continue;
+                                            }
+                                            // the state must cover exactly the positions this seat gives the new
+                                            // prompt's first n_tokens tokens; a shifted or windowed one does not
+                                            if (ckpt->pos_max != (llama_pos) ckpt->n_tokens - 1) {
+                                                continue;
+                                            }
+
+                                            bool shared_already = false;
+                                            for (const auto & own : slot.prompt.checkpoints) {
+                                                if (own == ckpt) {
+                                                    shared_already = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (shared_already) {
+                                                continue; // the reuse above already weighed it
+                                            }
+
+                                            if (donor_ckpt == nullptr || ckpt->n_tokens > donor_ckpt->n_tokens) {
+                                                donor_ckpt = ckpt;
+                                                donor_id   = other.id;
+                                                donor_lcp  = lcp_donor;
+                                            }
+                                        }
+                                    }
+
+                                    if (donor_ckpt != nullptr) {
+                                        // put it in the seat's own list and ask the same question again: whether a
+                                        // state can resume this request is get_reuse's predicate, not a copy of it
+                                        // written here. if it does not answer, take the reference back out
+                                        auto at = slot.prompt.checkpoints.begin();
+                                        while (at != slot.prompt.checkpoints.end() && (*at)->n_tokens < donor_ckpt->n_tokens) {
+                                            ++at;
+                                        }
+                                        slot.prompt.checkpoints.insert(at, donor_ckpt);
+
+                                        auto reuse_borrow = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+
+                                        if (reuse_borrow.ckpt == donor_ckpt && reuse_borrow.n_past > 0) {
+                                            reuse = reuse_borrow;
+
+                                            SLT_INF(slot, "borrowed context checkpoint from seat %d at n_tokens = %" PRId64 " (shared %d with the donor's prompt, %d with this seat's)\n",
+                                                    donor_id, donor_ckpt->n_tokens, donor_lcp, n_prefix);
+                                        } else {
+                                            slot.prompt.checkpoints.remove(donor_ckpt);
+                                        }
+                                    }
+                                }
+
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
