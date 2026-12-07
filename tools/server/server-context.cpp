@@ -572,6 +572,10 @@ struct server_sequence {
     common_shm_lease     shm_tgt;
     common_shm_lease     shm_dft;
 
+    // [shm-tier] the prompt cache entry the deficit ladder wrote this generation into when it let the region's lease
+    // go; 0 means its state is here, in the region or the vectors
+    uint64_t cache_uid = 0;
+
     // sampler: repetition penalties, grammar position, RNG
     common_sampler_ptr smpl;
 
@@ -3777,6 +3781,94 @@ private:
         return true;
     }
 
+    // [shm-tier] rung 2: the generation is written to a record of its own and only then does the region's lease go.
+    // Returns the bytes the host got back; 0 means nothing landed and the state is exactly where it was
+    size_t seq_shm_write_down(server_sequence & s) {
+        if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.tgt_size() == 0) {
+            return 0;
+        }
+
+        auto * cur = prompt_cache->alloc(s.prompt, s.tgt_size(), s.dft_size(), /*refuse_when_full*/ false);
+        if (cur == nullptr) {
+            return 0;   // the tier will not take it: keeping the lease beats losing the generation
+        }
+
+        std::memcpy(cur->data.main.data(), s.tgt_data(), s.tgt_size());
+        if (s.dft_size() > 0) {
+            std::memcpy(cur->data.drft.data(), s.dft_data(), s.dft_size());
+        }
+
+        const size_t held = s.tgt_size() + s.dft_size();
+
+        prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_EVICT);
+
+        // spill() is what names the entry, so the uid to find it by afterwards is the one it left
+        const uint64_t uid = cur->uid;
+
+        prompt_cache->wait_write(*cur);   // false: cur is dead, and nothing below reads it
+
+        bool landed = false;
+        for (const auto & st : prompt_cache->states) {
+            if (st.uid == uid) {
+                // spilled and not resident is a write that landed and released its buffers; anything else kept them
+                // through a failure, so the bytes are still only in the region
+                landed = st.spilled() && !st.resident;
+                break;
+            }
+        }
+
+        if (!landed) {
+            return 0;
+        }
+
+        s.cache_uid = uid;
+        s.release_shared();
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+
+        SRV_WRN("wrote task %d's %.1f MiB suspended state down to a record of its own and let the region's lease go\n",
+                s.task->id, held / 1048576.0);
+
+        return held;
+    }
+
+    // [shm-tier] the deficit the region's own ladder could not cover. What it cannot reach is state a process holds:
+    // rung 1 is the resident cache entries, which are copies of files, and rung 2 the oldest suspended generation
+    void shm_shed_deficit(size_t deficit) {
+        size_t freed = prompt_cache ? prompt_cache->shed_resident(deficit) : 0;
+
+        if (freed > 0) {
+            SRV_WRN("[shm] deficit %.1f MiB: let go of %.1f MiB of resident cache entries, whose records are on disk\n",
+                    deficit / 1048576.0, freed / 1048576.0);
+        }
+
+        while (freed < deficit) {
+            server_sequence * oldest = nullptr;
+
+            for (auto & s : seqs) {
+                if (!s.mid_flight() || !s.offloaded() || s.cache_uid != 0 || s.tgt_size() == 0) {
+                    continue;
+                }
+                if (oldest == nullptr || s.t_suspended_ms < oldest->t_suspended_ms) {
+                    oldest = &s;
+                }
+            }
+
+            if (oldest == nullptr) {
+                return;   // nothing left that the server holds: the deficit stays on the [shm] line
+            }
+
+            const size_t n = seq_shm_write_down(*oldest);
+            if (n == 0) {
+                return;   // it would not land, and a lease released over a lost state is a lost conversation
+            }
+
+            freed += n;
+        }
+    }
+
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
     void seq_offload(server_sequence & s) {
@@ -3811,11 +3903,49 @@ private:
         s.seq_id = -1;
     }
 
+    // [shm-tier] the state a deficit pass wrote down, read back into the vectors the resume installs from: the entry
+    // is the one the shed named, and what it costs is the record's own read
+    bool seq_restore_from_cache(server_sequence & s) {
+        if (prompt_cache == nullptr) {
+            return false;
+        }
+
+        for (auto & st : prompt_cache->states) {
+            if (st.uid != s.cache_uid) {
+                continue;
+            }
+
+            if (prompt_cache->unspill(st) != server_prompt_cache::L2_READ_OK) {
+                return false;   // transient: the resume pass retries and the record is still there
+            }
+
+            if (st.data.main.size() > 0) {
+                s.data_tgt.assign(st.data.main.data(), st.data.main.data() + st.data.main.size());
+            }
+            if (st.data.drft.size() > 0) {
+                s.data_dft.assign(st.data.drft.data(), st.data.drft.data() + st.data.drft.size());
+            }
+
+            return !s.data_tgt.empty();
+        }
+
+        return false;
+    }
+
     // [seq] the inverse: an offloaded generation gets its state back under `id`. state_read_meta() does
     // seq_rm(dest) before it reads, so on failure the id's cells are gone whatever else says: the record
     // stays offloaded with its bytes intact and the id is left free. (T1.4)
     bool seq_restore(server_sequence & s, llama_seq_id id) {
         GGML_ASSERT(s.offloaded() && s.mid_flight());
+
+        // a deficit pass wrote this state down and let the region's lease go: it comes back out of the entry it named,
+        // which is the record's own read and never a second sampling of anything. A miss here is the resume pass's
+        // retry, and the state it wants is still on disk
+        if (s.tgt_size() == 0 && s.cache_uid != 0 && !seq_restore_from_cache(s)) {
+            SRV_WRN("restore: task %d's state is not in the entry the deficit pass wrote it to (%llu)\n",
+                    s.task->id, (unsigned long long) s.cache_uid);
+            return false;
+        }
 
         // the state, wherever it is: a parked half is copied straight out of the region, which is one copy out of
         // the lease and no second one into a vector. The lease lasts until this restore has installed everything,
@@ -3867,6 +3997,7 @@ private:
                 from_shm ? ", read out of the shared RAM tier" : "");
 
         s.seq_id = id;
+        s.cache_uid = 0;   // the state is in the pool now, so nothing has to read that entry again
         s.release_shared();
         s.data_tgt.clear();
         s.data_tgt.shrink_to_fit();
@@ -8421,6 +8552,17 @@ private:
             // whose bytes are here (a task still waiting for its read is not a candidate)
             for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+            }
+        }
+
+        // [shm-tier] the keeper's deficit, and the part of it the region cannot cover on its own. On the loop's own
+        // cadence and not the [mem] one: the keeper measures the host once a second, and a suspended generation is
+        // only reachable while it is suspended
+        if (common_shared_ram * shm = common_shared_ram::get()) {
+            const size_t deficit = shm->pressure_deficit();
+
+            if (deficit > 0) {
+                shm_shed_deficit(deficit);
             }
         }
 
