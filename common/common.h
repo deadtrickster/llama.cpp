@@ -809,6 +809,19 @@ struct common_params {
     // [wear] a state that left its seat is split into the row groups a seat would write, deduped against the packs,
     // instead of being written whole. Off: the whole state, as before
     bool cache_spill_grouped = true;
+    // [near-superseded] how much of an older record's own tokens a longer record of the same conversation must
+    // cover for the older one to be a stale depth of it: letibot re-tokenizes the reply it re-sends, so turn N's
+    // record shares 99% of its tokens with turn N+1's and is not a prefix of it, and an exact-prefix test found
+    // 0-2 superseded records among 496 files (814 GiB) while the budget had no room for other conversations.
+    // A restore of the older record's prompt still runs, from the longer one, and re-prefills only its tail.
+    // 0 = off: only exact prefixes are superseded, which is what the tier did before this
+    int32_t cache_near_superseded_pct = 95;
+    // [near-superseded] and at least this many of the older record's tokens must be covered, so two short prompts
+    // that happen to begin alike are not one conversation. 0 = no floor
+    int32_t cache_near_superseded_min_tokens = 1024;
+    // [near-superseded] say what the rule would reap from --cache-dir and exit, without unlinking or opening
+    // anything for writing: the dry run for a box that has the files but not the disk
+    bool cache_near_superseded_report = false;
     // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
     // preamble a client re-sends with every conversation. It is the deepest state a conversation has, so a request
     // that shares only the preamble (a compaction, a new thread on the same prompt) resumes there instead of

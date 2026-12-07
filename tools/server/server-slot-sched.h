@@ -253,6 +253,27 @@ struct server_prompt_cache_state {
 // the write-through permit used when --cache-wt-permit-mib is 0: RAM/128, clamped to 128 MiB..1 GiB
 size_t server_prompt_cache_wt_permit_default();
 
+// [near-superseded] what the startup scan would make of the records already on disk, per directory. Read-only: a
+// header is read for the tokens it names and nothing is opened for writing - the tool behind
+// --cache-near-superseded-report, which is how a box measures the rule before its files can be reaped
+struct l2_near_superseded_dir {
+    std::string dir;
+    size_t files       = 0; // records scanned, and the bytes they hold
+    size_t bytes       = 0;
+    size_t exact_files = 0; // the older one's tokens are a prefix of a longer record's
+    size_t exact_bytes = 0;
+    size_t near_files  = 0; // ... or a longer record covers enough of it that its tail alone re-prefills
+    size_t near_bytes  = 0;
+    size_t reap_files  = 0; // what a reap would take: near-superseded, ours, and by one of ours
+    size_t reap_bytes  = 0;
+    size_t media_files = 0; // the text alone agreed and an image inside the shared span did not
+    size_t unreadable  = 0;
+};
+
+// per directory, in the order given: the records of one replica's two disks are classified together, so a depth on
+// one can be superseded by a record on the other
+std::vector<l2_near_superseded_dir> l2_report_near_superseded(const std::vector<std::string> & dirs, int pct, int min_tokens);
+
 // whether two names are one directory: trailing separators are not part of the name, and where both paths exist
 // they are compared as paths, so a symlink or a "." in one of them does not make two directories out of one.
 // Where neither exists the trimmed names are compared, which is all that can be said
@@ -803,6 +824,17 @@ struct server_prompt_cache {
     // [wear] how many row groups of a superseded record the successor holds for it (0 = none). See
     // server_prompt_cache_state::wt_trail
     int32_t wt_trail_keep = 0;
+
+    // [near-superseded] how much of an older record's own tokens a longer record must cover for the older one to be
+    // a stale depth of it (0 = off: exact prefixes only), and the least number of tokens that may be covered
+    int32_t near_superseded_pct        = 95;
+    int32_t near_superseded_min_tokens = 1024;
+
+    // [near-superseded] whether `lcp` tokens shared with a record of `n_older` tokens is enough. The older record's
+    // tail past the shared prefix is all a restore of its prompt has left to prefill, so the trade is its tail for
+    // its file. `lcp` must come from get_common_prefix() and not from the text alone: an image is not a token nobody
+    // compares, it is a chunk id, and two records whose screenshots differ are two conversations
+    bool near_superseded(size_t lcp, size_t n_older) const;
 
     // the dense band at the top of a record's trail: every checkpoint state within this many tokens of the newest
     // is carried, and below it the ladder doubles. One --checkpoint-grid span, because the grid is the depth

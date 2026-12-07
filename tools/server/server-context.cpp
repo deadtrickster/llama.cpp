@@ -3062,6 +3062,10 @@ private:
             prompt_cache->ckpt_interval_names  = params_base.cache_ckpt_interval_names;
             // [wear] and the same for a superseded record's row groups, which a whole-state successor names none of
             prompt_cache->wt_trail_keep        = params_base.cache_wt_trail_keep;
+            // [near-superseded] how much of an older record a longer one must cover for the older one to be a stale
+            // depth of it (0 = exact prefixes only), and the least number of tokens that may be covered
+            prompt_cache->near_superseded_pct        = params_base.cache_near_superseded_pct;
+            prompt_cache->near_superseded_min_tokens = params_base.cache_near_superseded_min_tokens;
             // [wear] and whether the reply-end record is the conversation's tip record, which is what lets the
             // release adopt it rather than write the same state again
             prompt_cache->record_at_tip        = params_base.cache_record_at_tip;
