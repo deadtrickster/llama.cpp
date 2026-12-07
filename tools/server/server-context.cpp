@@ -497,9 +497,8 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     }
 
     // [wear] the disk already covers this conversation, so the release writes only what is past its record, and
-    // nothing at all when the record is as long: the state a span cannot carry, the rows of the windows the record
-    // does not name, and the tail. A copy taken whole here is what an eviction writes out whole again - on darwin-0
-    // one growing conversation paid 5-8 GiB per turn for a prefix every one of those records already held
+    // nothing when the record is as long. A copy taken whole here is what an eviction writes out whole again - one
+    // growing conversation on darwin-0 paid 5-8 GiB a turn for a prefix its own records already held
     if (prompt_cache.covered_release && no_media && prompt_cache.groups_enabled(ctx_tgt)) {
         const auto cover = prompt_cache.covered_by(prompt);
 
@@ -539,6 +538,14 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
             llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
             if (ctx_dft) {
                 llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            }
+
+            // [wear] the disk's copy is taken here too, while the rows are still addressable. An entry the RAM tier
+            // takes is a serialized state and nothing else: what leaves it later, at the idle clock or at an
+            // eviction, can only be written whole, and that is the write that cost a conversation its state on
+            // every turn. Writing it from the seat now costs the rows the packs do not hold, once
+            if (prompt_cache.covered_release && prompt_cache.groups_enabled(ctx_tgt) && !prompt_cache.disk_dir.empty()) {
+                write_from_seat();
             }
 
             return true;

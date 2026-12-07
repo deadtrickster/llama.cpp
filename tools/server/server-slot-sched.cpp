@@ -2767,9 +2767,8 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     }
 
     // [wear] the disk already holds this conversation at least this deep: the copy in RAM repeats a state a record
-    // already has, and a restore of that record resumes at least as far. An entry holds a serialized state and not a
-    // sequence, so the rows past the record cannot be read out of it here - the release that put it here is where
-    // that is possible (prompt_state_save), and this is the safety net for an entry that predates the record
+    // has, and a restore of that record resumes as far. An entry holds a serialized state, not a sequence, so the
+    // rows past it cannot be read out here - the release writes those, and this is the net for an older entry
     if (covered_release) {
         const int n_cover = covered_by(state.prompt, &state).covered;
 
@@ -3622,10 +3621,9 @@ server_prompt_cache::l2_cover server_prompt_cache::covered_by(const server_promp
             continue;
         }
 
-        // the shared prefix is what the record holds of this conversation. It is not the record's own length: a
-        // record written at a reply's end carries the reply, and the next turn's prompt re-tokenizes the same text
-        // a few tokens differently across the boundary - the rows below the shared prefix are the same rows either
-        // way, and those are the only ones a continuation may name
+        // the shared prefix is what the record holds of this conversation, not the record's own length: a record
+        // written at a reply's end carries the reply, and the next prompt re-tokenizes that text a few tokens
+        // differently across the boundary. Below the shared prefix the rows are the same either way
         const int lcp = state.prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (lcp == 0 || lcp <= best.covered) {
