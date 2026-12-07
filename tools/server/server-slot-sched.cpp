@@ -3594,6 +3594,11 @@ void server_prompt_cache::poll_writes() {
     // writes whose entry went while they were running. their files go after the batch: the file is named by its
     // tokens, so the entry that replaced this one may be landing in this very batch, behind the orphan
     std::vector<std::string> orphans;
+    // and the groups a vanished job wrote with it: nobody names them and none will, and a group the store has never
+    // been told is lived is not punchable - reclaim() passes it by, so its bytes stay charged to the disk budget
+    // until a restart walks the journals and calls them dead by itself
+    std::vector<cache_group_id> dead_rows;
+    std::vector<cache_group_id> dead_ckpt;
 
     for (auto & job : done) {
         if (job->groups_only) {
@@ -3619,6 +3624,8 @@ void server_prompt_cache::poll_writes() {
             // the entry went while its write was in flight (loaded into a slot and superseded, dropped): the file
             // has no index entry any more
             orphans.push_back(job->path);
+            dead_rows.insert(dead_rows.end(), job->wrote.begin(), job->wrote.end());
+            dead_ckpt.insert(dead_ckpt.end(), job->wrote_ckpt.begin(), job->wrote_ckpt.end());
             continue;
         }
         auto & state = *it;
@@ -3759,6 +3766,17 @@ void server_prompt_cache::poll_writes() {
                 packs_ckpt->orphan(job->wrote_ckpt);
             }
         }
+    }
+
+    // the writes whose entry went, whatever their result: their pins were given back above, so from here their own
+    // groups sit at zero references - and a group the store has never been told is lived is not punchable, because
+    // reclaim() passes it by. Without this a write that landed after its entry went left its bytes charged to the
+    // disk budget and unreclaimable until a restart walked the journals and called them dead by itself
+    if (packs && !dead_rows.empty()) {
+        packs->orphan(dead_rows);
+    }
+    if (packs_ckpt && !dead_ckpt.empty()) {
+        packs_ckpt->orphan(dead_ckpt);
     }
 
     // an entry an erase() met a caller inside of is dropped here, at the end of the pass that wanted it gone: the
@@ -5792,6 +5810,18 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            if (it->writing && !it->spilled()) {
+                // the write is still running and there is no file yet: this entry is the only thing that will ever
+                // name the one on its way, and the row groups its writer thread appends are named by nothing else.
+                // Erasing it here makes the write an orphan the moment it lands - the file is unlinked, the groups
+                // sit at zero references - so the copy was wear nothing asked for. Every other picker of a victim
+                // (lru_find_inactive_first, trim_disk, release_superseded) passes a writing entry by; this loop is
+                // the one that did not. It goes on the next pass, when its file exists and the branch below keeps it
+                SRV_TRC(" - keeping the entry of %d tokens with its write still in flight\n", len);
+                ++it;
+                continue;
+            }
+
             if (it->spilled()) {
                 // not gone for good yet: the longer snapshot that supersedes it reaches disk at the next
                 // mirror or eviction, and until then this file is the only copy a crash leaves. it stays as
