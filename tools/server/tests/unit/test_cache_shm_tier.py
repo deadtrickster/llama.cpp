@@ -1,6 +1,7 @@
 import os
 import re
 import threading
+import time
 
 import pytest
 from utils import *
@@ -20,6 +21,7 @@ REGION_MIB = 256
 N_REPLY = 8
 
 PROMPT = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 6
+PROMPT2 = "In a small village by the sea an old fisherman mended his nets every morning before dawn. " * 6
 
 # the line the read path prints when the region answered: the same restore, with the file never read for these bytes
 SHM_RESTORE = re.compile(r"L2:\s+\+ ([\d.]+) MiB of it came out of the shared RAM tier")
@@ -299,9 +301,22 @@ SUSPEND_REGION_MIB = 64
 
 PARKED = "parked in the shared RAM tier under a lease"
 RESUME_PARKED = re.compile(r"restored task \d+ under sequence \d+ \([^)]*read out of the shared RAM tier")
+# rung 1 and rung 2 of the deficit ladder: what the server gave back when the region could not cover it
+SHED_ENTRIES = re.compile(r"\[shm\] deficit [\d.]+ MiB: let go of ([\d.]+) MiB of resident cache entries")
+WROTE_DOWN = re.compile(r"wrote task \d+'s ([\d.]+) MiB suspended state down to a record of its own")
 
 
-def suspend_server(cache_dir: str, log: str, region: str | None) -> ServerProcess:
+def host_total_mib() -> int:
+    """a floor the box never has: MemAvailable is always below MemTotal, so the deficit is on from the first keeper
+    pass and does not depend on what else this machine is doing"""
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    raise AssertionError("no MemTotal in /proc/meminfo")
+
+
+def suspend_server(cache_dir: str, log: str, region: str | None, deficit: bool = False) -> ServerProcess:
     sp = ServerPreset.tinyllama2()
     sp.n_slots = 2
     sp.n_ctx = 2048
@@ -320,9 +335,23 @@ def suspend_server(cache_dir: str, log: str, region: str | None) -> ServerProces
         sp.cache_ram_shared = region
         sp.cache_ram_shared_mib = SUSPEND_REGION_MIB
         # the tier also sheds to the host's MemAvailable floor, and this test is not about that
-        sp.cache_ram_host_floor_mib = 0
+        sp.cache_ram_host_floor_mib = host_total_mib() if deficit else 0
+        if deficit:
+            # a resident entry keeps its RAM only when its write was a mirror: the periodic one is what gives the
+            # ladder an entry that is both resident and already on disk, which is the one rung 1 may drop
+            sp.cache_spill_seconds = 1
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
+
+
+def deficit_server(cache_dir: str, log: str, region: str) -> ServerProcess:
+    """two seats on one pinned pool and a host floor the box never has: the tier is over its budget from the keeper's
+    first reading, and two conversations that do not fit together force one of them into the RAM tier"""
+    sp = suspend_server(cache_dir, log, region, deficit=True)
+    sp.n_ctx = 1024               # the room the two conversations below must not have between them
+    sp.no_cache_idle_slots = True # else the launch-time save of the idle slot masks the purge path
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": "1000"}
     return sp
 
 
@@ -356,10 +385,14 @@ def two_generations(sp: ServerProcess) -> dict:
     return res
 
 
-def run_suspended(cache_dir: str, log: str, region: str | None) -> dict:
-    sp = suspend_server(cache_dir, log, region)
+def run_suspended(cache_dir: str, log: str, region: str | None, deficit: bool = False, wait_pressure: bool = False) -> dict:
+    sp = suspend_server(cache_dir, log, region, deficit=deficit)
     sp.start(timeout_seconds=180)
     try:
+        if wait_pressure:
+            # the keeper reads the host once a second, and until it has, the deficit the ladder answers is zero: a
+            # run that suspends someone before that proves nothing about the ladder
+            wait_for_line(log, r"pressure: MemAvailable", what="the keeper's first pressure reading")
         res = two_generations(sp)
     finally:
         sp.stop()
@@ -423,6 +456,165 @@ def test_a_suspended_generation_parks_its_state_in_the_region(tmp_path):
         # and the bytes really are the region's: nothing else counts a parked generation's state
         assert os.path.getsize(path) == SUSPEND_REGION_MIB << 20, \
             f"{path} is {os.path.getsize(path)} bytes, not the {SUSPEND_REGION_MIB} MiB asked for"
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The deficit ladder: what the region cannot shed, and the server must.
+#
+# A region that is over its host budget sheds what it indexes - empty slabs, then published entries by LRU. It
+# cannot reach state a process holds, and that is where the memory actually is: a resident cache entry, a
+# suspended generation's copy. So the keeper reports how far short it fell and the server answers, in the
+# operator's order - first the entries whose record is already on disk (a copy of a file), then the oldest
+# suspended generation, written to a record of its own before its lease goes, so nothing is lost or re-sampled.
+#
+# The deficit here is a floor the box never has (MemTotal as the MemAvailable the tier sheds to), so it does not
+# depend on what else this machine is doing and does not stop until the ladder has given everything it can.
+# ---------------------------------------------------------------------------------------------------------------
+
+def wait_for_line(path: str, pattern: str, timeout_s: float = 60.0, what: str = "line"):
+    """the first match of a log line that may only appear once the keeper has read the host"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        text = read_log(path)
+        m = re.search(pattern, text)
+        if m:
+            return m
+        time.sleep(0.2)
+    raise AssertionError(f"no {what} within {timeout_s} s:\n" + "\n".join(log_lines(read_log(path), "[shm]", "L2:")[-20:]))
+
+
+def turn(sp: ServerProcess, prompt: str, slot: int, n_predict: int = 8) -> dict:
+    r = sp.make_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": slot, "n_predict": n_predict, "temperature": 0.0, "top_k": 1,
+        "seed": 42, "ignore_eos": True, "cache_prompt": True}, timeout=300)
+    assert r.status_code == 200, f"slot {slot}: {r.status_code} {r.body}"
+    return r.body
+
+
+def test_a_resident_entry_gives_its_ram_back_under_a_deficit(tmp_path):
+    """Rung 1. The host budget is short and the region has nothing left to evict. A conversation that lost its seat
+    lives in the RAM tier as a resident entry; once its record is on disk it is a copy of a file, so the ladder drops
+    its buffers - and the conversation still comes back, out of the record."""
+    region = region_name("rung1")
+    path = region_path(region)
+    if os.path.exists(path):
+        os.unlink(path)
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "srv.log")
+
+    try:
+        sp = deficit_server(cache_dir, log, region)
+        sp.start(timeout_seconds=180)
+        try:
+            # the keeper reads the host once a second, and until it has, the deficit the ladder answers is zero
+            wait_for_line(log, r"pressure: MemAvailable", what="the keeper's first pressure reading")
+
+            # A finishes on its seat and its cells stay there. B wants a prompt that does not fit beside it, so the
+            # server purges A into the RAM tier - a resident entry, which the periodic mirror then writes through
+            # without giving the RAM back
+            a_prompt = prompt_of(sp, 300)
+            turn(sp, a_prompt, 0)
+
+            b_prompt = prompt_of(sp, 800)
+            turn(sp, b_prompt, 1)
+
+            wait_for_line(log, r"purging (slot|sequence) \d+ with \d+ tokens \(saved to the prompt cache",
+                          what="purge into the RAM tier")
+
+            # the loop calls update_slots() only when there is something to do, and both the periodic mirror and the
+            # ladder live on it: a two-token request every 100 ms is what keeps the server working while the deficit
+            # is answered. A's entry is the oldest, so it is the first one rung 1 takes
+            shed = None
+            for _ in range(300):
+                turn(sp, "Hello.", 1, n_predict=2)
+                shed = SHED_ENTRIES.search(read_log(log))
+                if shed:
+                    break
+                time.sleep(0.05)
+
+            assert shed and float(shed.group(1)) > 0, \
+                "the deficit never reached the RAM tier:\n" + \
+                "\n".join(log_lines(read_log(log), "[shm]", "[mem]", "purge")[-10:])
+
+            # the conversation is not lost: whatever the ladder dropped was a copy, so its record serves the turn
+            restored = turn(sp, a_prompt, 0)
+            assert restored["timings"]["cache_n"] > 0, \
+                f"the entry the ladder dropped was the only copy ({restored['timings']}):\n" + \
+                "\n".join(log_lines(read_log(log), "L2:", "restored")[-15:])
+        finally:
+            sp.stop()
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def test_a_suspended_generation_goes_to_disk_before_its_lease_does(tmp_path):
+    """Rung 2. The same wall as the parking case, with the host budget short: the parked generation is written to a
+    record of its own, its lease goes, and the resume reads the record back. The completion is the control's - a
+    generation under pressure is neither lost nor sampled a second time."""
+    ctrl_dir = str(tmp_path / "ctrl")
+    os.makedirs(ctrl_dir)
+    ctrl = run_suspended(ctrl_dir, str(tmp_path / "ctrl.log"), None)
+
+    region = region_name("rung2")
+    path = region_path(region)
+    if os.path.exists(path):
+        os.unlink(path)
+
+    cache_dir = str(tmp_path / "cache")
+    log = str(tmp_path / "srv.log")
+
+    try:
+        run = {}
+        for i in range(3):
+            d = cache_dir if i == 0 else "%s-%d" % (cache_dir, i)
+            os.makedirs(d)
+            path_i = log if i == 0 else "%s.%d" % (log, i)
+            sp = suspend_server(d, path_i, region, deficit=True)
+            sp.start(timeout_seconds=180)
+            try:
+                # the deficit is measured once a second, and a generation suspended before the first reading is one
+                # the ladder never had a deficit to answer with
+                wait_for_line(path_i, r"pressure: MemAvailable", what="the keeper's first pressure reading")
+                res = two_generations(sp)
+            finally:
+                sp.stop()
+
+            for name in ("A", "B"):
+                r = res.get(name)
+                assert r is not None and r.status_code == 200, f"{name}: {r}"
+            run = {"text": read_log(path_i),
+                   "a": res["A"].body.get("content", ""), "a_n": res["A"].body["timings"]["predicted_n"]}
+
+            if WROTE_DOWN.search(run["text"]):
+                break
+
+        # the generation was parked first and written down after: a rung 2 that fired without a rung 1 would be
+        # answering a deficit it never measured
+        assert PARKED in run["text"], \
+            "nothing was parked, so the ladder had nothing of the suspended kind to answer:\n" + \
+            "\n".join(log_lines(run["text"], "offloaded", "pool", "shm")[-20:])
+
+        wrote = WROTE_DOWN.search(run["text"])
+        assert wrote and float(wrote.group(1)) > 0, \
+            "the deficit never reached the suspended generation:\n" + \
+            "\n".join(log_lines(run["text"], "[shm]", "offloaded", "wrote")[-20:])
+
+        # the state came back from the record, not from a lease it no longer holds
+        assert re.search(r"restored task \d+ under sequence \d+", run["text"]), \
+            "the generation was written down and never resumed:\n" + \
+            "\n".join(log_lines(run["text"], "restore", "resum")[-20:])
+        assert not RESUME_PARKED.search(run["text"].split(WROTE_DOWN.pattern)[-1]), \
+            "the resume read a lease the ladder had already let go of"
+
+        assert run["a_n"] == SUSPEND_GEN, f"A came back short: {run['a_n']} of {SUSPEND_GEN}"
+        assert run["a"] == ctrl["a"], \
+            "the state that went through a record did not come back as it went in: A's completion differs"
     finally:
         if os.path.exists(path):
             os.unlink(path)
