@@ -631,6 +631,43 @@ struct server_sequence {
 };
 
 
+// [divergence] a window of a cached or an incoming prompt as text, escaped so one line stays one line, and
+// cut to that line's byte budget by dropping the far end of the window, never the tokens at the seam
+static std::string div_tokens_text(const llama_context * ctx, const server_tokens & toks, int lo, int hi, bool keep_end) {
+    lo = std::max(lo, 0);
+    hi = std::min(hi, (int) toks.size());
+
+    std::string esc;
+    for (int i = lo; i < hi; i++) {
+        const llama_token t = toks[i];
+        const std::string raw = t == LLAMA_TOKEN_NULL ? std::string() : common_token_to_piece(ctx, t);
+        for (unsigned char c : raw) {
+            if      (c == '\n') esc += "\\n";
+            else if (c == '\r') esc += "\\r";
+            else if (c == '\t') esc += "\\t";
+            else if (c == '\\') esc += "\\\\";
+            else if (c == '\'') esc += "\\'"; // the window's own delimiter, so a reader can find its end
+            else if (c < 0x20)  esc += string_format("\\x%02x", (int) c);
+            else                esc += (char) c;
+        }
+    }
+
+    const size_t cap = 96; // ~600 bytes is the whole line's budget
+    if (esc.size() > cap) {
+        esc = keep_end ? "..." + esc.substr(esc.size() - cap) : esc.substr(0, cap) + "...";
+    }
+    return esc;
+}
+
+static std::string div_token_ids(const server_tokens & toks, int lo, int n) {
+    std::string out;
+    for (int i = lo; i < lo + n && i < (int) toks.size(); i++) {
+        out += string_format("%s%d", out.empty() ? "" : " ", (int) toks[i]);
+    }
+    return out;
+}
+
+
 struct server_slot {
     int id;
 
@@ -913,6 +950,39 @@ struct server_slot {
         // shorter one belonged to the conversation that just left
         spec_adapt_level = 0;
         spec_adapt_cap   = 0;
+    }
+
+    // [divergence] why a returning turn kept less of its cached prompt than it had cached: the client
+    // re-renders the conversation each turn, and one token of drift inside the previous reply costs every
+    // token after it. One line on the miss, at the seam where the two sequences part.
+    void log_diverge(const server_tokens & incoming, int lcp) const {
+        const int n_cached = (int) prompt.tokens.size();
+        // 0 shared is a different conversation, not a conversation that drifted, and a full reuse lost nothing
+        if (lcp <= 0 || lcp >= n_cached) {
+            return;
+        }
+
+        // the reply starts where the previous task's prompt ended; a state that came off the disk carries no
+        // such boundary, and then the line says how the conversation reached the seat instead of guessing it
+        const int n_reply = task_prev != nullptr ? (int) task_prev->n_tokens() : -1;
+
+        std::string where;
+        if (n_reply > 0 && n_reply < n_cached) {
+            where = lcp < n_reply
+                ? string_format("starts at %d, lcp %d before it", n_reply, n_reply - lcp)
+                : string_format("starts at %d, lcp %d inside it", n_reply, lcp - n_reply);
+        } else {
+            where = string_format("unknown (this seat came %s)", admit.empty() ? "in place" : admit.c_str());
+        }
+
+        SLT_INF(*this, "prompt diverges from the cached one at %d of %d tokens: the reply %s | cached before '%s' after '%s' | new before '%s' after '%s' | ids cached %s | new %s\n",
+                lcp, n_cached, where.c_str(),
+                div_tokens_text(ctx_tgt, prompt.tokens, lcp - 24, lcp, true).c_str(),
+                div_tokens_text(ctx_tgt, prompt.tokens, lcp, lcp + 24, false).c_str(),
+                div_tokens_text(ctx_tgt, incoming,     lcp - 24, lcp, true).c_str(),
+                div_tokens_text(ctx_tgt, incoming,     lcp, lcp + 24, false).c_str(),
+                div_token_ids(prompt.tokens, lcp, 8).c_str(),
+                div_token_ids(incoming, lcp, 8).c_str());
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -9017,6 +9087,10 @@ private:
                             if ((slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) || slot.prefill_resumed) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                // [divergence] the raw prefix, before the caps below turn a policy decision into
+                                // a shorter one, and before the reuse loop rewrites the cached tokens in place
+                                slot.log_diverge(input_tokens, n_past);
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
