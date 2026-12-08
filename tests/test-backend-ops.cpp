@@ -6953,6 +6953,59 @@ struct test_gdn_prologue : public test_case {
     }
 };
 
+// the GDN gate of a speculative verify step: add(alpha, ssm_dt) -> softplus -> mul(ssm_a), and beta's
+// sigmoid -> mul(gate), where the second operand is one row broadcast over the token axis. At n_t == 1
+// the shapes coincide and the incumbent same-shape fusion covers it; this case exists for n_t 2..5,
+// where GGML_CUDA_GDN_FUSE=1 must give the same result as the three unfused launches.
+struct test_gdn_gate_row : public test_case {
+    const ggml_type type;
+    const int64_t n_head; // Hv, the head axis the row spans
+    const int64_t n_t;    // tokens per step, i.e. the verify width
+    const int64_t n_seqs;
+    const bool    with_add; // {ADD,UNARY(SOFTPLUS),MUL} vs {UNARY(SIGMOID),MUL}
+    const bool    gate_side; // the mul's row as src[1] (as built) or src[0]
+
+    ggml_tensor * out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_GATE_ROW";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n_head, n_t, n_seqs, with_add) + "," + VAR_TO_STR(gate_side);
+    }
+
+    test_gdn_gate_row(ggml_type type = GGML_TYPE_F32, int64_t n_head = 16, int64_t n_t = 4, int64_t n_seqs = 1,
+            bool with_add = true, bool gate_side = true)
+        : type(type), n_head(n_head), n_t(n_t), n_seqs(n_seqs), with_add(with_add), gate_side(gate_side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, type, n_head, n_t, 1, n_seqs);
+        ggml_tensor * r = ggml_new_tensor_1d(ctx, type, n_head);
+        ggml_tensor * g = ggml_new_tensor_1d(ctx, type, n_head);
+        ggml_set_name(x, "alpha");
+        ggml_set_name(r, "ssm_dt");
+        ggml_set_name(g, "ssm_a");
+
+        ggml_tensor * gl = nullptr;
+        if (with_add) {
+            gl = ggml_softplus(ctx, ggml_add(ctx, x, r));
+        } else {
+            gl = ggml_sigmoid(ctx, x);
+        }
+        ggml_set_name(gl, "gate_mul_in");
+
+        out = gate_side ? ggml_mul(ctx, gl, g) : ggml_mul(ctx, g, gl);
+        ggml_set_name(out, "gate");
+        return out;
+    }
+
+    // only the last node is compared: with the fusion on, the skipped nodes are never written
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -17720,6 +17773,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // the GDN gate with a row over the token axis, at the verify widths a speculative step decodes
+    for (int64_t n_t = 1; n_t <= 5; ++n_t) {
+        for (int64_t n_head : { 2, 16, 48 }) {
+            test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, n_head, n_t, 1, true,  true));
+            test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, n_head, n_t, 1, false, true));
+        }
+        test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 1, true, false));
+        test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 2, true, true));
+    }
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
