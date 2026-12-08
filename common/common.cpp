@@ -2556,7 +2556,9 @@ namespace {
 // Free list of retired mappings, largest first. Bounded so a burst of large
 // states cannot leave the process holding locked memory indefinitely.
 struct state_buf_pool {
-    struct slab { uint8_t * ptr; size_t cap; };
+    // t_ms is when the slab entered the free list: taking one out of the pool and giving it back is the only
+    // touch it gets, so an idle age is how long it has sat there unused
+    struct slab { uint8_t * ptr; size_t cap; int64_t t_ms; };
     std::mutex        mtx;
     std::vector<slab> slabs;
     size_t            locked_total = 0;
@@ -2608,6 +2610,7 @@ struct state_buf_pool {
 
     void give(uint8_t * p, size_t cap) {
         std::unique_lock<std::mutex> lk(mtx);
+        const int64_t now = ggml_time_ms();
         if (live_total >= cap) live_total -= cap; else live_total = 0;
         if (n_live > 0) n_live--;
         if (pooled_total + cap > pool_cap) {
@@ -2628,14 +2631,55 @@ struct state_buf_pool {
             const slab out = *smallest;
             pooled_total -= out.cap;
             slabs.erase(smallest);
-            slabs.push_back({p, cap});
+            slabs.push_back({p, cap, now});
             pooled_total += cap;
             lk.unlock();
             unmap(out.ptr, out.cap);
             return;
         }
-        slabs.push_back({p, cap});
+        slabs.push_back({p, cap, now});
         pooled_total += cap;
+    }
+
+    // hand pooled slabs back to the OS: the byte cap first, smallest first so the deep conversation's warm slab
+    // is the last to go (the same rule the count cap uses), then any slab that has sat here for idle_ms. A cap of
+    // 0 leaves pool_cap as it is - 0 means "off", not "keep nothing"
+    common_state_buf_trim trim(size_t cap_bytes, int64_t idle_ms) {
+        common_state_buf_trim out;
+        std::vector<slab> drop;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (cap_bytes > 0) {
+                pool_cap = cap_bytes;   // give() honours it from now on: the flag is the cap, not only the trim
+            }
+            out.pooled_before = pooled_total;
+            const int64_t now = ggml_time_ms();
+            if (idle_ms > 0) {
+                for (auto it = slabs.begin(); it != slabs.end();) {
+                    if (now - it->t_ms >= idle_ms) {
+                        drop.push_back(*it);
+                        pooled_total -= it->cap;
+                        it = slabs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            while (!slabs.empty() && pooled_total > pool_cap) {
+                auto smallest = std::min_element(slabs.begin(), slabs.end(),
+                    [](const slab & a, const slab & b) { return a.cap < b.cap; });
+                drop.push_back(*smallest);
+                pooled_total -= smallest->cap;
+                slabs.erase(smallest);
+            }
+            out.pooled_after = pooled_total;
+        }
+        for (const auto & s : drop) {
+            unmap(s.ptr, s.cap);
+            out.bytes_released += s.cap;
+        }
+        out.n_slabs_released = drop.size();
+        return out;
     }
 
     // drop free slabs until the pool is under `cap` (set_cap, and a cap of 0 empties it)
@@ -2705,6 +2749,10 @@ void common_state_buf_live_stats(size_t & n_live, size_t & bytes) {
 
 void common_state_buf_pool_set_cap(size_t bytes) {
     pool().trim_to(bytes);
+}
+
+common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_ms) {
+    return pool().trim(cap_bytes, idle_ms);
 }
 
 common_state_buf::payload::~payload() {

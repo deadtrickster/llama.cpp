@@ -835,6 +835,12 @@ struct common_params {
     // record's smaller half
     common_cache_state_dtype cache_state_dtype = COMMON_CACHE_STATE_DTYPE_F32;
 
+    // [state-buf-pool] freed state-buffer slabs stay mapped and mlocked for reuse, so a box under memory pressure
+    // sees RSS that no tier owns (measured on darwin@0: 14.8 GiB pooled against 21.4 GiB in use). 0 = off, which
+    // is what the pool did before these flags
+    int32_t state_buf_pool_max_mib = 0;  // pooled bytes above N MiB are unmapped back to the OS
+    int32_t state_buf_pool_idle_s  = 0;  // a slab untouched for N seconds is unmapped whatever the cap
+
     // llama-connect params
     bool        server_connect      = false;
     std::string server_connect_code = "";
@@ -1565,6 +1571,16 @@ void common_state_buf_pool_stats(size_t & n_slabs, size_t & bytes);
 // slabs currently owned by live buffers: their count and the bytes they map (what RSS sees for them)
 void common_state_buf_live_stats(size_t & n_live, size_t & bytes);
 void common_state_buf_pool_set_cap(size_t bytes);
+// what one trim pass gave back, and the pooled figure on either side of it
+struct common_state_buf_trim {
+    size_t bytes_released   = 0;
+    size_t n_slabs_released = 0;
+    size_t pooled_before    = 0;
+    size_t pooled_after     = 0;
+};
+// release pooled slabs the operator bounded: the byte cap first, then any slab untouched for idle_ms. 0 on
+// either turns that rule off. Call it from a periodic path, never from take()/give()
+common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_ms);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;
