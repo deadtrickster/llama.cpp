@@ -2333,7 +2333,6 @@ struct test_gdn_gate_row : public test_case {
     const int64_t n_t;    // tokens per step, i.e. the verify width
     const int64_t n_seqs;
     const bool    with_add; // {ADD,UNARY(SOFTPLUS),MUL} vs {UNARY(SIGMOID),MUL}
-    const bool    gate_side; // the mul's row as src[1] (as built) or src[0]
 
     ggml_tensor * out = nullptr;
 
@@ -2343,12 +2342,12 @@ struct test_gdn_gate_row : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, n_head, n_t, n_seqs, with_add) + "," + VAR_TO_STR(gate_side);
+        return VARS_TO_STR5(type, n_head, n_t, n_seqs, with_add);
     }
 
     test_gdn_gate_row(ggml_type type = GGML_TYPE_F32, int64_t n_head = 16, int64_t n_t = 4, int64_t n_seqs = 1,
-            bool with_add = true, bool gate_side = true)
-        : type(type), n_head(n_head), n_t(n_t), n_seqs(n_seqs), with_add(with_add), gate_side(gate_side) {}
+            bool with_add = true)
+        : type(type), n_head(n_head), n_t(n_t), n_seqs(n_seqs), with_add(with_add) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_4d(ctx, type, n_head, n_t, 1, n_seqs);
@@ -2366,7 +2365,8 @@ struct test_gdn_gate_row : public test_case {
         }
         ggml_set_name(gl, "gate_mul_in");
 
-        out = gate_side ? ggml_mul(ctx, gl, g) : ggml_mul(ctx, g, gl);
+        // the row is the second operand: ggml_mul wants src1 repeatable from src0
+        out = ggml_mul(ctx, gl, g);
         ggml_set_name(out, "gate");
         return out;
     }
@@ -5569,11 +5569,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // the GDN gate with a row over the token axis, at the verify widths a speculative step decodes
     for (int64_t n_t = 1; n_t <= 5; ++n_t) {
         for (int64_t n_head : { 2, 16, 48 }) {
-            test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, n_head, n_t, 1, true,  true));
-            test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, n_head, n_t, 1, false, true));
+            test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, n_head, n_t, 1, true));
+            test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, n_head, n_t, 1, false));
         }
-        test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 1, true, false));
-        test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 2, true, true));
+        test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 2, true));
     }
 
     // the top-k mask selection feeding flash attention, whose sparse index list may come from the selection
