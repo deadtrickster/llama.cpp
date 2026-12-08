@@ -469,12 +469,16 @@ def test_srf_pass_bound_zero_ages_nothing_even_with_a_wall_bound(tmp_path):
 
 def test_srf_pass_bound_gates_the_deep_prompt_by_pass_count(tmp_path):
     # the bound has to actually count: behind the same drain, a prompt let through after 1 passed-over pass
-    # is answered a large part of the drain earlier than one let through only after 6. On a build with no pass
-    # flag both arms are the same 1 ms oldest-first collapse and the two waits are equal
+    # is served in the first part of the drain, while one let through only after 6 is held back until it is
+    # nearly over. Both arms are measured against their OWN drain (the ratio of the two waits is capped by
+    # the drain's end, so comparing them directly leaves no margin). On a build with no pass flag both arms
+    # are the same 1 ms oldest-first collapse and the deep prompt is served at the very start
     loose = _run_arrivals(str(tmp_path / "srf-gate1.log"), order="srf", max_wait_ms=1, max_wait_passes=1)
     tight = _run_arrivals(str(tmp_path / "srf-gate6.log"), order="srf", max_wait_ms=1, max_wait_passes=6)
-    assert loose["deep_first_ms"] < 0.5 * tight["deep_first_ms"], \
-        f"the pass bound did not gate the deep prompt by pass count: bound 1 {loose}, bound 6 {tight}"
+    assert loose["deep_first_ms"] < 0.7 * loose["last_short_first_ms"], \
+        f"bound 1 did not let the deep prompt in early in the drain: {loose}"
+    assert tight["deep_first_ms"] > 0.7 * tight["last_short_first_ms"], \
+        f"bound 6 did not hold the deep prompt back until the drain was nearly over: {tight}"
 
 
 def test_both_orders_answer_the_same_tokens(tmp_path):
