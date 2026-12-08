@@ -2163,6 +2163,7 @@ private:
     // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
+    int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
@@ -8560,6 +8561,37 @@ private:
                 if (t_last_cache_spill_ms == 0 || now - t_last_cache_spill_ms >= interval_ms) {
                     t_last_cache_spill_ms = now;
                     prompt_cache->mirror_resident();
+                }
+            }
+        }
+
+        // [state-buf-pool] hand freed slabs back to the OS, on this pass and not on the save path: an unmap is a
+        // syscall over possibly gigabytes, and a save must not pay for it. off unless a flag asks, and then once a
+        // second, because --state-buf-pool-idle-seconds is counted in seconds
+        if (params_base.state_buf_pool_max_mib > 0 || params_base.state_buf_pool_idle_s > 0) {
+            static const int64_t pool_trim_ms = [] {
+                if (const char * v = std::getenv("LLAMA_SERVER_POOL_TRIM_MS")) {
+                    const int64_t n = std::strtoll(v, nullptr, 10);
+                    if (n > 0) {
+                        return n;
+                    }
+                }
+                return (int64_t) 1000;
+            }();
+
+            const int64_t now = ggml_time_ms();
+            if (t_last_pool_trim_ms == 0 || now - t_last_pool_trim_ms >= pool_trim_ms) {
+                t_last_pool_trim_ms = now;
+                const common_state_buf_trim t = common_state_buf_pool_trim(
+                    (size_t) params_base.state_buf_pool_max_mib << 20,
+                    (int64_t) params_base.state_buf_pool_idle_s * 1000);
+                if (t.bytes_released > 0) {
+                    const double M = 1024.0 * 1024.0;
+                    SRV_INF("[mem] pool trim: released %.1f MiB in %zu slab(s) | pooled %.1f -> %.1f MiB "
+                            "(cap %d MiB, idle %d s)\n",
+                            t.bytes_released / M, t.n_slabs_released,
+                            t.pooled_before / M, t.pooled_after / M,
+                            params_base.state_buf_pool_max_mib, params_base.state_buf_pool_idle_s);
                 }
             }
         }

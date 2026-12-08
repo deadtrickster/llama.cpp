@@ -2415,6 +2415,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--state-buf-pool-max-mib"}, "N",
+        string_format("[state-buf-pool] freed state-buffer slabs, kept mapped and mlocked for reuse, above N MiB are "
+            "unmapped back to the OS on the server's periodic pass. 0 = off, the pool keeps up to "
+            "LLAMA_STATE_BUF_POOL_MIB (default: %d)", params.state_buf_pool_max_mib),
+        [](common_params & params, int value) {
+            params.state_buf_pool_max_mib = value;
+        }
+    ).set_env("LLAMA_ARG_STATE_BUF_POOL_MAX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--state-buf-pool-idle-seconds"}, "N",
+        string_format("[state-buf-pool] a freed state-buffer slab that no save has reused for N seconds is unmapped "
+            "back to the OS, whatever the byte cap. 0 = off (default: %d)", params.state_buf_pool_idle_s),
+        [](common_params & params, int value) {
+            params.state_buf_pool_idle_s = value;
+        }
+    ).set_env("LLAMA_ARG_STATE_BUF_POOL_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
