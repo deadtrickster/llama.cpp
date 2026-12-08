@@ -98,7 +98,9 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.n_ubatch = N_BATCH
     sp.temperature = 0.0
     sp.seed = 42
-    sp.n_predict = 4
+    # the server's own -n is a ceiling on every request (be967b240), so a fixture that sets it below the length a
+    # case compares measures the ceiling and not the restore: it has to be at least what the requests ask for
+    sp.n_predict = PROBE_N
     sp.cache_ram = 64
     sp.slot_save_path = cache_dir
     sp.cache_disk = -1
@@ -643,8 +645,12 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     prefill of the same prompt under the same seed."""
     cache = cache_dir_of(tmp_path, "concurrent")
     log_w = str(tmp_path / "concurrent-write.log")
+    # 64 tokens: the record plus the probe plus the generation has to fit in one seat (n_ctx / --parallel). The
+    # server's own --n-predict is a ceiling on every request (be967b240), so the fixture has to ask for the ceiling
+    # the reference gets, or this case measures the ceiling instead of the restore
+    gen_n = 64
     kw = dict(n_slots=3, n_ctx=3 * CTX, override_kv="qwen4exp.context_length=int:8192",
-              cache_ram=2, cache_disk=6, cache_spill_checkpoint_mib=2)
+              cache_ram=2, cache_disk=6, cache_spill_checkpoint_mib=2, n_predict=gen_n)
 
     server = make_server(cache, log_w, **kw)
     server.start()
@@ -663,9 +669,6 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     server = make_server(cache, log_r, **kw)
     server.start()
     out = {}
-    # 64 tokens: the record plus the probe plus the generation has to fit in one seat (n_ctx / --parallel), and a
-    # restored seat that stops short of what it was asked for is itself a failure, so the length is checked below
-    gen_n = 64
 
     def gen_long():
         out["a"] = greedy(server, probe_a, n_predict=gen_n, id_slot=0)
