@@ -5706,6 +5706,12 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
         } else {
             const size_t size = state.data.drft.size();
 
+            // [draft-reinstall] empty the draft's sequence before installing, as the target's install does above:
+            // the partial state and the spans only ADD, so a draft still holding this conversation's rows - a
+            // diverged reuse, a re-install of the same sequence - would keep both copies and price the next
+            // resume at two cells per position
+            llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+
             // PARTIAL_ONLY for the draft as for the target: the rows in its own sections are the rest
             if (llama_state_seq_set_data_ext(ctx_dft, reinterpret_cast<const uint8_t *>(state.data.drft.data()),
                     size, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
