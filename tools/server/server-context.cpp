@@ -3826,18 +3826,36 @@ private:
             llama_state_seq_get_data_ext(ctx_dft, s.data_dft.data(), sz_dft, s.seq_id, state_flags(params_base));
         }
 
+        const int64_t free_tgt_before = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
         const int64_t free_dft_before = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
 
         seq_mem.seq_rm(s.seq_id, -1, -1);
 
         // [draft-price] what the draft half cost in cells, from the memory that held it, while it is still known:
         // the resume cannot ask a state that is sitting in RAM how many cells it will want
+        const int64_t free_tgt_after = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
         const int64_t free_dft_after = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+        const size_t  n_cells_tgt    = free_tgt_after > free_tgt_before
+                ? (size_t) (free_tgt_after - free_tgt_before) : 0;
         s.n_cells_dft = free_dft_before >= 0 && free_dft_after > free_dft_before
                 ? (size_t) (free_dft_after - free_dft_before) : 0;
 
-        SRV_INF("offloaded sequence %d mid-flight (task %d, %d tokens in, %.1f MiB target + %.1f MiB draft state, %zu draft cells)\n",
-                s.seq_id, s.task->id, s.n_decoded_at_suspend, sz_tgt / 1048576.0, sz_dft / 1048576.0, s.n_cells_dft);
+        // [draft-reinstall] the draft holds one row per position plus the speculative window; a count beyond
+        // that is rows stacked at the same positions (the darwin 2x states: 280132 cells for 141887 tokens),
+        // and a state that carries them can never be installed again. Save no draft half instead of pricing a
+        // resume that will meet --pool-resume-draft-drop anyway - dropping is lossless but for proposals
+        const size_t draft_slack = (size_t) std::max(0, params_base.speculative.draft.n_max) + 16;
+        if (s.n_cells_dft > n_cells_tgt + draft_slack) {
+            SRV_WRN("[pool] offloaded sequence %d: the draft half names %zu cells for %zu target cells - more "
+                    "than one row per position and its speculative window - not saving it, the resume will come "
+                    "back without the draft\n",
+                    s.seq_id, s.n_cells_dft, n_cells_tgt);
+            s.data_dft.clear();
+            s.n_cells_dft = 0;
+        }
+
+        SRV_INF("offloaded sequence %d mid-flight (task %d, %zu tokens in, %.1f MiB target + %.1f MiB draft state, %zu draft cells)\n",
+                s.seq_id, s.task->id, seq_prompt(s).tokens.size(), sz_tgt / 1048576.0, s.data_dft.size() / 1048576.0, s.n_cells_dft);
 
         s.seq_id = -1;
     }
