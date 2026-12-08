@@ -575,3 +575,90 @@ def test_a_peer_record_the_peer_unlinks_is_forgotten_at_the_next_refresh(tmp_pat
              + "\n".join([l for l in text.splitlines() if "peer refresh" in l][-4:]))
     finally:
         server.stop()
+
+
+LONG_FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. " * 65
+LONG_MORE = "Far up the valley the old stone bridge carried travellers over the cold water. " * 20
+LONG_TAIL = " At first light the market opened."
+
+
+def test_a_deeper_superseding_record_is_installed_under_the_unified_pool(tmp_path):
+    """Production runs the unified pool, and its cells are priced before the load for the entry find() picks. The
+    record that superseded the dead view is always deeper, so the retry has to be judged by the cells free right
+    now - not by the depth the dead one would have needed."""
+    peer = str(tmp_path / "peer")
+    mine = str(tmp_path / "mine")
+    os.makedirs(peer)
+    os.makedirs(mine)
+
+    def make_moe(cache_dir: str, log: str, **knobs) -> ServerProcess:
+        sp = ServerPreset.stories15m_moe()
+        sp.n_ctx = 2048
+        sp.n_slots = 1
+        sp.n_predict = 0
+        sp.temperature = 0.0
+        sp.cache_ram = 16
+        sp.cache_disk = 1024
+        sp.cache_wt_tokens = WT_TOKENS
+        sp.cache_group_tokens = GROUP_TOKENS
+        sp.slot_save_path = cache_dir
+        sp.log_path = log
+        sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+        for name, value in knobs.items():
+            setattr(sp, name, value)
+        return sp
+
+    tk = make_moe(peer, str(tmp_path / "tk.log"))
+    tk.start()
+    try:
+        ids1 = tokenize_ids(tk, LONG_FOX, True)
+        ids_extra = tokenize_ids(tk, LONG_MORE, False)
+        ids_tail = tokenize_ids(tk, LONG_TAIL, False)
+    finally:
+        tk.stop()
+    shutil.rmtree(peer)
+    os.makedirs(peer)
+
+    assert len(ids1) > 1000, f"precondition: the first record covers only {len(ids1)} tokens"
+    assert len(ids_extra) > 200, f"precondition: the deeper record adds only {len(ids_extra)} tokens"
+    assert len(ids1) + len(ids_extra) + len(ids_tail) + 8 < 2048, "precondition: the request fits the context"
+
+    # pass 1: R1 = ids1 with no reply, so the record ends exactly at the tip
+    sp = make_moe(peer, str(tmp_path / "p1.log"))
+    sp.start()
+    try:
+        complete_ids(sp, ids1, 0)
+        wait_for_packs(peer)
+    finally:
+        sp.stop()
+    r1 = glob.glob(os.path.join(peer, "l2p-*.spill"))
+    assert len(r1) == 1, f"precondition: pass 1 left these records: {r1}"
+
+    # the reader indexes R1 now, under the unified pool of a production deploy
+    server = make_moe(mine, str(tmp_path / "mine.log"), kv_unified=True,
+                      cache_disk_peer=[peer], cache_peer_refresh_ms=600000)
+    server.start()
+    try:
+        sp = make_moe(peer, str(tmp_path / "p2.log"))
+        sp.start()
+        try:
+            complete_ids(sp, ids1 + ids_extra, 0)
+            wait_for_packs(peer)
+        finally:
+            sp.stop()
+
+        records = glob.glob(os.path.join(peer, "l2p-*.spill"))
+        assert r1[0] not in records, f"precondition: the peer kept R1, nothing superseded it: {sorted(records)}"
+        assert any(record_tokens(p) >= len(ids1) + len(ids_extra) for p in records), \
+            f"precondition: no record covers the deeper tip: {sorted(records)}"
+
+        body = complete_ids(server, ids1 + ids_extra + ids_tail, 4)
+        cache_n = body["timings"]["cache_n"]
+        text = open(str(tmp_path / "mine.log")).read()
+        assert cache_n > len(ids1), \
+            (f"the deeper record was not installed under the unified pool: cache_n {cache_n} of "
+             f"{len(ids1) + len(ids_extra) + len(ids_tail)} tokens, while the first record covers {len(ids1)} "
+             f"and the deeper one {len(ids1) + len(ids_extra)}\n"
+             + "\n".join([l for l in text.splitlines() if "L2:" in l or "[pool]" in l][-10:]))
+    finally:
+        server.stop()
