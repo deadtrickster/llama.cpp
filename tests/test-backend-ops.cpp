@@ -13725,9 +13725,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             // a five-cell list, at the head size where the sparse path is taken
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 8192, 1, 64, 4, 1));
             // the darwin decode shape from the card-1 trace: DK/DV 256, 4*64+3 = 259 cells, at the
-            // pool depth the model runs at and one and three queries (conc 1 and conc 3)
-            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115207, 4, 2048, 64, 3));
-            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115207, 4, 2048, 64, 3));
+            // pool depth the model runs at and one and three queries (conc 1 and conc 3). The width is
+            // the padded pool: the sparse gather is only considered when K's columns are a multiple of
+            // FATTN_KQ_STRIDE, and darwin's 115207-token cache sits inside a 115200-wide padded pool.
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115200, 4, 2048, 64, 3));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115200, 4, 2048, 64, 3));
         }
         // cells without scores (DSA)
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));

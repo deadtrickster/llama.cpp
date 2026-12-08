@@ -409,3 +409,36 @@ transfers; the absolute microseconds do not. No card-1 window is on offer, so th
 the existing card-1 trace, the A/B is measured on card 2 at darwin's shapes, and the end-to-end number
 comes from the deploy-time A/B on darwin@1 (flag off vs flag on), which the operator runs.
 
+### What the split scan recovered, and why it is less than the round-trip is worth
+
+`e0ca81da4` splits each row's columns across blocks instead of scanning all of them from one block, and
+produces the same list: the per-chunk counts are prefixed to give a block's write offset, which is the
+value `row_count` held at that point in the original loop. `GGML_CUDA_SPARSE_SCAN_DEBUG=1` compares the
+two element by element and reports `IDENTICAL` at n_kv 8192 (n_kv_max 259 and 5, one and three queries)
+and 16384 (n_kv_max 391, with a base mask that hides cells of its own), for 2, 4, 16 and 64 chunks — and at
+the padded pool width n_kv 115200 (n_kv_max 259, one and three queries) for 15 chunks of 8192 columns and
+**57 chunks of 2048**, which is the granularity darwin's depth would run at.
+
+Measured on card 2 with nsys, aggregated over those cases (4 launches per arm; the chunk count is capped
+by the width, 4 at 8192 and 8 at 16384, however large the request):
+
+| arm | kernel | avg |
+|---|---|---|
+| off | `flash_attn_mask_to_sparse_indices<1,false>` | 3880 ns |
+| 16 chunks | `..._emit_chunks` + `..._count_chunks` | 1880 + 1464 = 3344 ns |
+| 64 chunks | `..._emit_chunks` + `..._count_chunks` | 1896 + 1480 = 3376 ns |
+
+**About -14%, not -80%.** Reading the mask twice costs back most of what the extra blocks buy at these
+widths; the spread does collapse (stddev 1088 ns to 55 ns). Scaled onto the card-1 row above - 111.98 us
+per launch, 11.7 launches per step - that is **roughly -0.18 ms per decode step of the 1.3154 ms the scan
+costs**, not the 0.5-1 ms SUSHI-SPEED attributed to removing the round-trip. The headroom at darwin's
+width is real (57 chunks of 2048 columns instead of one block) and unproven: the chunk cap is what makes
+8192 a poor proxy for 115207, and no measurement here shows the two-pass cost amortising.
+
+One reason a card-2 measurement at the full depth is hard to get, worth recording because it is not a
+performance fact: the sparse gather is only considered when `K->ne[1] % FATTN_KQ_STRIDE == 0`
+(`FATTN_KQ_STRIDE` is 256, and `can_use_vector_kernel` in `fattn.cu` gates the whole branch, which also
+needs `gqa_ratio > 4` and the `shall_use_sparse` conditions at `fattn.cu:506-509`). 115207 is 7 past a
+multiple of 256, so a K that wide never reaches the sparse path on any card; darwin's cache sits in a
+padded pool, and the test cases use the padded width 115200 for that reason.
+
