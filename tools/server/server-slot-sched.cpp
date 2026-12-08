@@ -6859,7 +6859,7 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, size_t cells_admitted) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, size_t cells_avail, size_t n_seqs) {
     // a peer supersedes records while we run: the deeper one lands and the older file it replaces is unlinked
     // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
     // let the record that superseded it, or the next best entry, answer. Own records keep the
@@ -6867,10 +6867,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     for (int attempt = 0; attempt < 3; ++attempt) {
         bool peer_dead = false;
 
-        // only a retry is capped by what the pool admitted: the entry the caller priced decides the first
+        // only a retry is capped by the cells free right now: the entry the caller priced decides the first
         // attempt exactly as it did before
         const bool untouched = load_once(prompt, tokens_new, lora_new, ctx_tgt, ctx_dft, id_slot, not_ready, fetch_key, &peer_dead,
-                                         attempt == 0 ? 0 : cells_admitted);
+                                         attempt == 0 ? 0 : cells_avail, n_seqs);
 
         if (!peer_dead) {
             return untouched;
@@ -6882,7 +6882,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
-bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_admitted) {
+bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_avail, size_t n_seqs) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -6896,12 +6896,12 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
     const auto it_best = states.erase(it_found, it_found);
 
     if (it_best != states.end()) {
-        // the caller admitted pool cells for the entry it priced, and a retry after a forced refresh can pick a
-        // deeper one (the record that superseded it is deeper by definition): installing it would write past
-        // what the pool reserved, so the deeper entry is kept for a turn that prices it and this one prefills
-        if (cells_admitted > 0 && it_best->prompt.tokens.size() > cells_admitted) {
-            SRV_INF(" - L2: restore refused: the entry holds %zu tokens and the pool admitted %zu - the entry is kept and the prompt is processed in full\n",
-                    it_best->prompt.tokens.size(), cells_admitted);
+        // a retry can pick the deeper record that superseded the dead view; it installs only if the cells free
+        // right now hold it by the room check's own formula (entry + 1 + one per sequence), else it is kept for
+        // a turn that prices it and this one prefills
+        if (cells_avail > 0 && it_best->prompt.tokens.size() + 1 + n_seqs > cells_avail) {
+            SRV_INF(" - L2: restore refused: the entry needs %zu cells and %zu are free - the entry is kept and the prompt is processed in full\n",
+                    it_best->prompt.tokens.size() + 1 + n_seqs, cells_avail);
             return true;
         }
 
