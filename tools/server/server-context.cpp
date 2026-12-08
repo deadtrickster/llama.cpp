@@ -1193,6 +1193,10 @@ struct server_slot {
     // and a prompt that never had one has been waiting since it arrived - that is the wait shortest-first ages on.
     int64_t t_prompt_start_ms = 0;
 
+    // [srf] the n_prefill_passes at which this prompt started waiting for a chunk, or last got one: ageing counts
+    // the capped passes it was passed over, which a long pass does not exhaust. -1 = not seen yet
+    int64_t p_prompt_wait_base = -1;
+
     // [divergence-checkpoint] token count at which the current prompt diverged from the cached one
     // while no checkpoint sat at or below it; the re-prefill breaks a batch there and pins a
     // checkpoint, so the next prompt sharing that prefix restores instead of re-prefilling.
@@ -1242,6 +1246,7 @@ struct server_slot {
         n_gen_floor   = 0;
         t_last_chunk_ms = 0;
         t_prompt_start_ms = 0;
+        p_prompt_wait_base = -1;
 
         n_predict_max = -1;
 
@@ -2230,6 +2235,10 @@ private:
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    // [srf] how many capped prefill passes have been served since the server started: --prefill-max-wait-passes
+    // ages a waiting prompt against it
+    int64_t n_prefill_passes = 0;
 
     // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
@@ -3316,6 +3325,10 @@ private:
         // nothing while srf is set: say which rule is in force instead of letting the flags argue silently
         if (params_base.prefill_order_policy == 1 && params_base.prefill_fair) {
             SRV_WRN("%s", "--prefill-order srf picks the holder; --prefill-fair is ignored while it is set\n");
+        }
+        // the pass bound is srf's ageing bound only: with the rotation in force nothing counts passes
+        if (params_base.prefill_order_policy != 1 && params_base.prefill_max_wait_passes >= 0) {
+            SRV_WRN("%s", "--prefill-max-wait-passes has no effect without --prefill-order srf\n");
         }
 
         if (params_base.cache_idle_slots) {
@@ -9988,17 +10001,16 @@ private:
         // one. Without it the first slot in slot order spends the whole budget and the prompts behind it get only the
         // slack it leaves (darwin-1, task 12915: 2696 tokens got 6 of 46 passes beside an 88k prefill, 149 t/s against
         // 1400 alone). A prompt the pool refused admission this tick cannot be the holder - it is waiting for cells.
-        // [srf] --prefill-order srf picks the holder by what it still has to do instead of by how long it has waited:
-        // fewest tokens left wins, so a short prompt arriving behind a deep one is answered in its own passes. Aging
-        // bounds what that starves: a key falls with the time gone without a chunk and reaches 0 at
-        // --prefill-max-wait-ms, where that prompt goes next whatever its length (sushi's pickPrefill ages in units of
-        // work, sched_policy.zig:794; a first token is bounded by wall time, not by a count of tokens).
+        // [srf] --prefill-order srf gives a capped pass to the prompt with the fewest tokens left, so a short prompt
+        // arriving behind a deep one is answered in its own passes. A prompt's key falls to 0 once it has waited out
+        // its bound (--prefill-max-wait-passes, or --prefill-max-wait-ms), so none is starved past it; passes rule.
         server_slot * prefill_holder = nullptr;
         const bool    order_srf      = params_base.prefill_order_policy == 1;
         if ((params_base.prefill_fair || order_srf) && params_base.prefill_chunk > 0 && admit_prefill) {
-            const int64_t now_ms   = ggml_time_ms();
-            const int64_t max_wait = params_base.prefill_max_wait_ms;
-            int64_t       best_key = 0;
+            const int64_t now_ms     = ggml_time_ms();
+            const int64_t max_wait   = params_base.prefill_max_wait_ms;
+            const int64_t max_passes = params_base.prefill_max_wait_passes;
+            int64_t       best_key   = 0;
             for (auto & slot : slots) {
                 if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
                         (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
@@ -10014,10 +10026,19 @@ private:
                     if (slot.t_prompt_start_ms == 0) {
                         slot.t_prompt_start_ms = now_ms;
                     }
-                    const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
-                                                                           : slot.t_prompt_start_ms);
-                    key = max_wait <= 0 ? remaining
-                        : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                    if (max_passes >= 0) {
+                        if (slot.p_prompt_wait_base < 0) {
+                            slot.p_prompt_wait_base = n_prefill_passes;
+                        }
+                        const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
+                        key = max_passes == 0 ? remaining
+                            : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
+                    } else {
+                        const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
+                                                                               : slot.t_prompt_start_ms);
+                        key = max_wait <= 0 ? remaining
+                            : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                    }
                 }
                 if (prefill_holder == nullptr || key < best_key ||
                         (key == best_key && order_srf && slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)) {
@@ -10884,6 +10905,10 @@ private:
                         // cannot be split is not what the budget is protecting the generating slots from
                         prefill_budget -= n_chunk;
                         slot.t_last_chunk_ms = ggml_time_ms();
+                        // one pass served: it counts against every other waiting prompt and restarts this one's
+                        // ageing, so the pass bound holds whatever the length of a pass
+                        ++n_prefill_passes;
+                        slot.p_prompt_wait_base = n_prefill_passes;
                         holder_served |= (&slot == prefill_holder);
                     }
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
