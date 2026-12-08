@@ -393,11 +393,19 @@ softplus + sigmoid + the two norms, plus their launch overhead at ~1.5 us each),
 -0.33 to -0.45 ms SUSHI-SPEED reports for the same fusion. The `k_bin_bcast<op_add/op_mul>` rows
 (0.39 ms/step) are shared with other nodes and are not attributable to GDN from this trace.
 
-### Why these numbers come from card 1
+### Why these numbers come from card 1, and what card 2 can and cannot tell you
 
-Step 0 asked for a fresh trace on card 2. Card 2 is a 16 GiB RTX 4080 SUPER and darwin's GPU census is
-about 73 GB (67.95 GB NVFP4 experts + 5.17 GB Q8_0 R3), so nothing on card 2 can run it: `darwin@1`
-holds 95.3 GB on card 1 and `darwin@0` 93.0 GB on card 0. What card 2 *can* do is run the individual
-kernels at the exact shapes, because the two buckets above are shape-determined and need a few MB, not
-95 GB - and card 2 is the same GPU class as card 1, so a kernel-level A/B there transfers.
+Step 0 asked for a fresh trace on card 2. The box is not symmetric: cards 0 and 1 are RTX PRO 6000
+Blackwell (cc 12.0, 97249 MiB each) and card 2 is a GeForce RTX 4080 SUPER (cc 8.9, 15945 MiB). darwin's
+GPU census is about 73 GB (67.95 GB NVFP4 experts + 5.17 GB Q8_0 R3), so card 2 cannot run it at all -
+`darwin@1` holds 95.3 GB of card 1 and `darwin@0` 93.0 GB of card 0.
+
+Card 2 is therefore *not* the same class as card 1: different architecture, different memory bandwidth,
+and the sparse-attention decision itself is `cc`-dependent. What card 2 is good for is correctness
+(`test-backend-ops`) and a relative A/B of a kernel whose cost is latency rather than bandwidth - which
+the mask scan is: 230 KB in 112 us is 2.1 GB/s from one block on a card that can stream an order of
+magnitude more, and it is one block per query on 76 SMs. The share of the step the round-trip occupies
+transfers; the absolute microseconds do not. No card-1 window is on offer, so the absolutes are read off
+the existing card-1 trace, the A/B is measured on card 2 at darwin's shapes, and the end-to-end number
+comes from the deploy-time A/B on darwin@1 (flag off vs flag on), which the operator runs.
 
