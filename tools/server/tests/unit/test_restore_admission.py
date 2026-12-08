@@ -303,13 +303,18 @@ def test_a_restore_takes_the_cells_its_own_prefill_would_take(tmp_path):
     cache_dir = str(tmp_path)
     sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=None)
     sp.slot_save_path = cache_dir
+    sp.pool_restore_evict = True   # the missing rung: drive the batch path's routine for the restore
     sp.start()
     try:
         n_a, timings = _scenario_vs_batch_ladder(sp)
         text = _log(sp.log_path)
-        assert "it will be prefilled" in text and "restore refused" in text, (
-            "the restore was never refused beside the holder: the park gap never opened, nothing is "
+        assert "it will be prefilled" in text, (
+            "the restore ladder never gave up beside the holder: the park gap never opened, nothing is "
             "proven - the scenario missed its instant")
+        assert "parking the largest prefill with a copy" in text, (
+            "the routine never parked the mid-prefill holder: the cells came from somewhere else")
+        assert "restore refused" not in text, (
+            "the restore was refused and prefilled despite the rung")
         assert timings.get("cache_n", 0) >= 0.8 * n_a, (
             f"the seat prefilled from 0 while its own prefill could take (and did take) the cells: "
             f"cache_n={timings.get('cache_n')} prompt_n={timings.get('prompt_n')} "
