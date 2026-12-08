@@ -371,7 +371,8 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     }
 }
 
-void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_pressure) {
+void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_pressure,
+                              std::function<bool()> periodic_wake) {
     time_last_task = ggml_time_ms();
 
     // spawn the worker thread used by yield_to_queue()
@@ -469,6 +470,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
                 });
                 if (res) {
                     break; // new task arrived or terminate
+                }
+                if (periodic_wake && periodic_wake()) {
+                    // nothing to do, but the main loop has work of its own that must not wait for a task: go
+                    // round the outer loop so update_slots() runs. the idle timer is shifted by the pass below,
+                    // so this costs the sleep feature nothing
+                    break;
                 }
                 // otherwise, loop again to check sleeping condition
             }
