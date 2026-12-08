@@ -125,6 +125,10 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // set by the server when it binds the device chain for a lazy --spec-device-round: a backend pick may be
+    // taken while a grammar or a budget sits in this sampler, as long as nothing masks at that moment
+    bool backend_masks_lazy = false;
+
     void reset() {
         prev.clear();
 
@@ -466,7 +470,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     delete gsmpl;
 }
 
-static bool grammar_should_apply(struct common_sampler * gsmpl) {
+static bool grammar_should_apply(const struct common_sampler * gsmpl) {
     if (!gsmpl->grmr) {
         return false;
     }
@@ -479,6 +483,21 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
     }
     return true;
+}
+
+// The masks the host chain applies and the device chain does not carry. A lazy gbnf grammar that has not seen
+// its trigger applies nothing (llama_grammar_apply_impl returns at awaiting_trigger), and a reasoning budget
+// masks only while FORCING - WAITING_UTF8 lets the host chain through too. An llguidance grammar exposes no
+// trigger state and counts as masking.
+static bool common_sampler_masks_now(const struct common_sampler * gsmpl) {
+    if (gsmpl->grmr && grammar_should_apply(gsmpl)
+            && !llama_sampler_grammar_awaiting_trigger(gsmpl->grmr)) {
+        return true;
+    }
+    if (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) {
+        return true;
+    }
+    return false;
 }
 
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
@@ -533,6 +552,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .backend_masks_lazy = */ gsmpl->backend_masks_lazy,
     };
 }
 
@@ -555,6 +575,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+
+    // the checkpoint outlives the round that took it: a sampler bound for lazy rounds must still read as one
+    // after a restore, or the assert in common_sampler_sample fires on the next pick
+    dst->backend_masks_lazy = src->backend_masks_lazy;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -629,22 +653,27 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
-        id = llama_get_sampled_token_ith(ctx, idx);
+        const llama_token picked = llama_get_sampled_token_ith(ctx, idx);
 
-        if (id != LLAMA_TOKEN_NULL) {
-            LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+        if (picked != LLAMA_TOKEN_NULL) {
+            if (gsmpl->grmr || gsmpl->rbudget) {
+                // a pick beside a grammar or a budget is the bug it always was, unless this sampler is running
+                // lazy device rounds - and even then only while nothing masks: with a mask on the host chain
+                // below answers instead of the pick
+                GGML_ASSERT(gsmpl->backend_masks_lazy);
+            } else {
+                LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, picked);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
-
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
+                id = picked;
+                for (size_t i = 0; i < cur_p.size; ++i) {
+                    if (cur_p.data[i].id == id) {
+                        cur_p.selected = i;
+                        break;
+                    }
                 }
-            }
 
-            return id;
+                return id;
+            }
         }
     }
 
@@ -733,14 +762,29 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // at 150k tokens that is a copy plus a full pass through the host chain for every row, every round. The read of
 // all rows comes before any accept, so a row the device did not sample leaves the sampler untouched and the
 // caller's host fallback starts from the state it expects.
-std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft) {
+std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool lazy_masks, enum common_sampler_backend_fallback * fallback) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     llama_synchronize(ctx);
 
+    if (fallback) {
+        *fallback = COMMON_SAMPLER_BACKEND_FALLBACK_NONE;
+    }
+
     // a grammar or a reasoning budget masks the distribution on the host, and the device chain has not seen
-    // either, so its picks are not the ones the host chain would have made
-    if (gsmpl->grmr || gsmpl->rbudget) {
+    // either, so its picks are not the ones the host chain would have made. Under lazy_masks only a mask that is
+    // on right now declines the round - a lazy grammar still awaiting its trigger masks nothing
+    const auto veto = lazy_masks
+        ? common_sampler_backend_veto(gsmpl)
+        : (gsmpl->grmr != nullptr ? COMMON_SAMPLER_BACKEND_FALLBACK_GRAMMAR
+                : gsmpl->rbudget != nullptr ? COMMON_SAMPLER_BACKEND_FALLBACK_BUDGET
+                : COMMON_SAMPLER_BACKEND_FALLBACK_NONE);
+
+    if (veto != COMMON_SAMPLER_BACKEND_FALLBACK_NONE) {
+        if (fallback) {
+            *fallback = veto;
+        }
+
         return {};
     }
 
@@ -750,6 +794,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
         ids[i] = llama_get_sampled_token_ith(ctx, idxs[i]);
 
         if (ids[i] == LLAMA_TOKEN_NULL) {
+            if (fallback) {
+                *fallback = COMMON_SAMPLER_BACKEND_FALLBACK_NO_ROWS;
+            }
+
             return {};
         }
     }
@@ -765,8 +813,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
 
         result.push_back(ids[i]);
 
-        // same rule as common_sampler_sample_and_accept_n: draft tokens past an EOG are not output
-        if (draft[i] != ids[i] || (llama_vocab_is_eog(vocab, ids[i]) && i + 1 < draft.size())) {
+        // same rule as common_sampler_sample_and_accept_n: draft tokens past an EOG are not output; and under
+        // lazy_masks, a row whose acceptance turns a mask on ends the round - the device picks past it were
+        // made without the mask the host chain now applies, so the token stays the round's last
+        if (draft[i] != ids[i] || (llama_vocab_is_eog(vocab, ids[i]) && i + 1 < draft.size())
+                || (lazy_masks && common_sampler_masks_now(gsmpl))) {
             break;
         }
     }
@@ -780,12 +831,44 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
     return result;
 }
 
-bool common_sampler_backend_sampling(const struct common_sampler * gsmpl) {
+bool common_sampler_backend_sampling(const struct common_sampler * gsmpl, bool lazy_masks) {
     // not the request's flag: a round asks for the device whether the request did or not. What rules the backend
     // out is a grammar or a reasoning budget, which mask the distribution on the host, so a device pick would
-    // not be the pick this chain makes. Anything else the chain cannot run is caught by the row coming back
-    // LLAMA_TOKEN_NULL, and the round falls back
-    return gsmpl != nullptr && gsmpl->grmr == nullptr && gsmpl->rbudget == nullptr;
+    // not be the pick this chain makes. Under lazy_masks only a mask that is on right now counts. Anything else
+    // the chain cannot run is caught by the row coming back LLAMA_TOKEN_NULL, and the round falls back
+    if (!gsmpl) {
+        return false;
+    }
+
+    if (lazy_masks) {
+        return !common_sampler_masks_now(gsmpl);
+    }
+
+    return gsmpl->grmr == nullptr && gsmpl->rbudget == nullptr;
+}
+
+enum common_sampler_backend_fallback common_sampler_backend_veto(const struct common_sampler * gsmpl) {
+    if (!gsmpl) {
+        return COMMON_SAMPLER_BACKEND_FALLBACK_NONE;
+    }
+
+    // grammar first: a request with both reports the mask that would bite the picks of the chain's own apply
+    if (gsmpl->grmr && grammar_should_apply(gsmpl)
+            && !llama_sampler_grammar_awaiting_trigger(gsmpl->grmr)) {
+        return COMMON_SAMPLER_BACKEND_FALLBACK_GRAMMAR;
+    }
+
+    if (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) {
+        return COMMON_SAMPLER_BACKEND_FALLBACK_BUDGET;
+    }
+
+    return COMMON_SAMPLER_BACKEND_FALLBACK_NONE;
+}
+
+void common_sampler_set_backend_masks_lazy(struct common_sampler * gsmpl, bool value) {
+    if (gsmpl) {
+        gsmpl->backend_masks_lazy = value;
+    }
 }
 
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
