@@ -460,8 +460,19 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
                         ctx_tgt, ctx_dft, seq_id, groups_out, /*tail*/ true, 0, -1,
                         cover.draft_groups, &draft_out, /*rec*/ nullptr,
                         /*trigger*/ L2_WEAR_EVICT, ckpt_tokens, recorded_ckpt) > 0) {
-                SRV_INF(" - L2: the release wrote only the rows past the record of %d tokens, %d token(s) on disk\n",
-                        cover.covered, (int) prompt.tokens.size() - cover.covered);
+                // a cover that names no window came from a whole-state record: its prefix is not in the packs, so
+                // this pass took every window from the seat and the record it lands stands on its own. Say which
+                // one ran - "only the rows past the record" reads as a record holding a tail and nothing else.
+                if (cover.groups.empty()) {
+                    SRV_INF(" - L2: the release wrote every row of %d tokens, past the record of %d tokens "
+                            "which holds them as one state\n",
+                            (int) prompt.tokens.size(), cover.covered);
+                }
+                else {
+                    SRV_INF(" - L2: the release wrote only the rows past the record of %d tokens, "
+                            "%d token(s) on disk\n",
+                            cover.covered, (int) prompt.tokens.size() - cover.covered);
+                }
                 return true;
             }
         }

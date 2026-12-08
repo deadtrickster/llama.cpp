@@ -4237,6 +4237,20 @@ void server_prompt_cache::poll_writes() {
             }
         }
 
+        // held is not the same as enough: the check above asks whether the store has what the record names, and a
+        // record that names too few windows passes it. Its rows are the windows it names plus the tail it carries,
+        // so a short list is a record that stops short of its own length - and the erase below takes the older
+        // record of the same conversation, which is the only copy of what this one left out
+        if (!it->broken && group_tokens > 0 && !it->groups.empty()) {
+            const size_t need = it->prompt.tokens.size() / (size_t) group_tokens;
+
+            if (it->groups.size() < need) {
+                SRV_WRN(" - L2: %s names %zu of the %zu row group(s) its %d tokens need - it supersedes nothing\n",
+                        it->spill_path.c_str(), it->groups.size(), need, (int) it->prompt.tokens.size());
+                it->broken = true;
+            }
+        }
+
         if (!it->broken) {
             release_superseded(*it);
         }
