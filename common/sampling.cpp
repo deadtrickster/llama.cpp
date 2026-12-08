@@ -658,22 +658,25 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         if (picked != LLAMA_TOKEN_NULL) {
             if (gsmpl->grmr || gsmpl->rbudget) {
                 // a pick beside a grammar or a budget is the bug it always was, unless this sampler is running
-                // lazy device rounds - and even then only while nothing masks: with a mask on the host chain
-                // below answers instead of the pick
+                // lazy device rounds. The chain bound to the backend hands the host its candidate list and not
+                // the vocab of logits (set_logits takes those), so the host chain below cannot answer for a
+                // masked round even in principle: the round declines and the chain is unbound before the decode
+                // that would need the mask, which is why a pick can never exist beside a mask that is on
                 GGML_ASSERT(gsmpl->backend_masks_lazy);
-            } else {
-                LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, picked);
-
-                id = picked;
-                for (size_t i = 0; i < cur_p.size; ++i) {
-                    if (cur_p.data[i].id == id) {
-                        cur_p.selected = i;
-                        break;
-                    }
-                }
-
-                return id;
+                GGML_ASSERT(!common_sampler_masks_now(gsmpl));
             }
+
+            LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, picked);
+
+            id = picked;
+            for (size_t i = 0; i < cur_p.size; ++i) {
+                if (cur_p.data[i].id == id) {
+                    cur_p.selected = i;
+                    break;
+                }
+            }
+
+            return id;
         }
     }
 

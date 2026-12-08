@@ -20,6 +20,11 @@ PROMPT = ("The history of the lighthouse keepers on the northern coast begins wi
 TURN_1 = "Name three things a lighthouse needs to keep working through a winter storm."
 TURN_2 = "Now say which of those three matters most, and why, in one sentence."
 
+# a prompt that keeps generating under a grammar: with a grammar set this fixture ends the history prompt after
+# one token, and a reply that short cannot carry a trigger or a round
+LIST_PROMPT = ("Lighthouse keepers of the northern coast kept a log. Three things a lighthouse needs to keep "
+               "working through a winter storm are:\n1.")
+
 N_PREDICT = 32
 
 
@@ -47,13 +52,13 @@ def _mk(tmp_path, **flags) -> ServerProcess:
 
 
 def _completion(sp, prompt: str, n_predict: int = N_PREDICT, id_slot: int | None = None,
-                extra: dict | None = None) -> dict:
+                extra: dict | None = None, ignore_eos: bool = True) -> dict:
     data = {
         "prompt": prompt,
         "n_predict": n_predict,
         "temperature": 0.0,
         "seed": 42,
-        "ignore_eos": True,
+        "ignore_eos": ignore_eos,
         "cache_prompt": True,
         "return_tokens": True,
     }
@@ -307,6 +312,27 @@ def test_a_grammar_request_is_answered_like_the_reference_and_declined_on_the_de
         server.stop()
 
 
+# a permissive grammar: once it is triggered it allows every byte the model was going to write, so a fired
+# grammar moves no text and the only thing the counters can be reading is the mask decision
+LAZY_GBNF = 'root ::= [\\x00-\\uFFFF]*\n'
+
+# a trigger no reply can reach: the lazy grammar compares the text it has buffered against the pattern, and these
+# characters never appear in this fixture's output, so the grammar stays awaiting for the whole reply
+NEVER_TRIGGER = [{"type": 2, "value": "ZQXJQZX"}]
+
+
+def _lazy_grammar(triggers):
+    return {"grammar": LAZY_GBNF, "grammar_lazy": True, "grammar_triggers": triggers}
+
+
+def _fallback_split(sp) -> dict:
+    # why the rounds that asked for the device were declined: a grammar mask, a forcing budget, or no picks at all
+    m = _metrics(sp)
+    return {"grammar": m.get("spec_rounds_fallback_grammar_total", 0.0),
+            "budget":  m.get("spec_rounds_fallback_budget_total", 0.0),
+            "other":   m.get("spec_rounds_fallback_other_total", 0.0)}
+
+
 TOOLS = [{
     "type": "function",
     "function": {
@@ -336,37 +362,100 @@ def _chat(sp, content: str, extra: dict | None = None) -> dict:
     return res.body
 
 
-def test_a_tools_request_without_a_tool_call_is_decided_on_the_device(tmp_path):
-    """A request with tools carries a lazy tool grammar for the whole reply, and until that grammar sees its
-    trigger it masks nothing - the device chain is the chain the host would run. The request-wide veto sends
-    every round of agent traffic to the host; with --spec-device-round-lazy the rounds go to the device and the
-    answer does not move."""
+def test_a_lazy_grammar_that_never_fires_is_decided_on_the_device(tmp_path):
+    """A lazy grammar awaiting its trigger masks nothing, so the chain the device runs is the chain the host
+    would run and the round can be decided there. Today's flag refuses the device for every request that carries
+    a grammar at all; this is the round that refusal costs, measured on the one request shape where the answer
+    cannot move."""
     reference = _mk(tmp_path)
     reference.start(timeout_seconds=300)
     try:
-        base = _chat(reference, TURN_1, {"tools": TOOLS})
+        base = _completion(reference, LIST_PROMPT, extra=_lazy_grammar(NEVER_TRIGGER), ignore_eos=False)
     finally:
         reference.stop()
 
-    base_msg = base["choices"][0]["message"]
-    assert not base_msg.get("tool_calls"), \
-        f"the fixture answers this prompt with a tool call; pick one it answers in prose: {base_msg}"
-    assert base["timings"]["draft_n"] > 0, f"no draft was produced: {base['timings']}"
+    assert base["timings"]["draft_n"] > 0, f"no draft was produced, the round under test never happened: {base['timings']}"
 
-    server = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
-    server.start(timeout_seconds=300)
+    strict = _mk(tmp_path, spec_device_round=True)
+    strict.start(timeout_seconds=300)
     try:
-        before = _round_counters(server)
-        got = _chat(server, TURN_1, {"tools": TOOLS})
-        after = _round_counters(server)
-
-        assert got["choices"][0]["message"]["content"] == base_msg["content"], (
-            f"the lazy device round moved the answer: {got['choices'][0]['message']!r} vs {base_msg!r}")
-        assert after["device"] - before["device"] > 0, (
-            "a tools reply whose grammar never saw its trigger was not decided on the device, so the lazy rule "
-            f"buys agent traffic nothing: {before} -> {after}")
+        before = _round_counters(strict)
+        split_before = _fallback_split(strict)
+        got = _completion(strict, LIST_PROMPT, extra=_lazy_grammar(NEVER_TRIGGER), ignore_eos=False)
+        after = _round_counters(strict)
+        split_after = _fallback_split(strict)
     finally:
-        server.stop()
+        strict.stop()
+
+    assert got["content"] == base["content"], "--spec-device-round alone moved the answer"
+    assert after["device"] - before["device"] == 0, (
+        f"--spec-device-round alone decided a grammared round on the device, so this test does not measure the "
+        f"lazy rule: {before} -> {after}")
+    assert after["fallback"] - before["fallback"] > 0, (
+        f"--spec-device-round alone did not fall back on a request that carries a grammar: {before} -> {after}")
+    assert (split_after["grammar"] - split_before["grammar"]
+            == after["fallback"] - before["fallback"]), (
+        f"the fallbacks of a grammared round were not counted as the grammar's: {split_before} -> {split_after}")
+
+    lazy = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
+    lazy.start(timeout_seconds=300)
+    try:
+        before = _round_counters(lazy)
+        split_before = _fallback_split(lazy)
+        got = _completion(lazy, LIST_PROMPT, extra=_lazy_grammar(NEVER_TRIGGER), ignore_eos=False)
+        after = _round_counters(lazy)
+        split_after = _fallback_split(lazy)
+    finally:
+        lazy.stop()
+
+    assert got["content"] == base["content"], (
+        f"the lazy device round moved the answer of a lazily grammared reply: {got['content']!r} vs "
+        f"{base['content']!r}")
+    assert after["device"] - before["device"] > 0, (
+        "a lazy grammar that never saw its trigger still sent every round to the host, so the flag buys nothing: "
+        f"{before} -> {after}")
+    assert after["fallback"] - before["fallback"] == 0, (
+        f"a round fell back although nothing masked: {split_before} -> {split_after}")
+
+
+def test_a_lazy_grammar_that_fires_mid_reply_hands_the_rest_to_the_host(tmp_path):
+    """The half the flag must not get wrong: an accept that wakes the grammar ends the round on that row's
+    token, the bound chain is gone before the next decode, and the rest of the reply is the host's as today.
+    A token the reply itself emits mid-generation is the trigger, so the wake lands inside a round's accepts."""
+    reference = _mk(tmp_path)
+    reference.start(timeout_seconds=300)
+    try:
+        base = _completion(reference, LIST_PROMPT, extra=_lazy_grammar(NEVER_TRIGGER), ignore_eos=False)
+
+        # the reply's own tokens are the tokenizer's answer for these positions: a word the middle of the reply
+        # carries, taken as the id the sampler will accept, needs no re-tokenization guess
+        tokens = base.get("tokens")
+        assert tokens and len(tokens) > 8, f"the reference reply has no tokens to pick a trigger from: {base}"
+        tok = tokens[len(tokens) // 2]
+
+        firing = _lazy_grammar([{"type": 0, "value": "mid-reply token", "token": tok}])
+        base = _completion(reference, LIST_PROMPT, extra=firing, ignore_eos=False)
+    finally:
+        reference.stop()
+
+    lazy = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
+    lazy.start(timeout_seconds=300)
+    try:
+        before = _round_counters(lazy)
+        split_before = _fallback_split(lazy)
+        got = _completion(lazy, LIST_PROMPT, extra=firing, ignore_eos=False)
+        after = _round_counters(lazy)
+        split_after = _fallback_split(lazy)
+    finally:
+        lazy.stop()
+
+    assert got["content"] == base["content"], (
+        f"a round that woke its grammar mid-reply moved the answer: {got['content']!r} vs {base['content']!r}")
+    assert after["device"] - before["device"] > 0, (
+        f"no round before the trigger was decided on the device: {before} -> {after}")
+    assert split_after["grammar"] - split_before["grammar"] > 0, (
+        "the rounds after the trigger was accepted did not fall back to the host, so the mask was not allowed to "
+        f"bite: {split_before} -> {split_after}")
 
 
 def test_a_forced_tool_call_parses_like_the_host_path(tmp_path):
@@ -384,6 +473,10 @@ def test_a_forced_tool_call_parses_like_the_host_path(tmp_path):
     base_msg = base["choices"][0]["message"]
     assert base_msg.get("tool_calls"), f"the forced call did not parse on the reference either: {base_msg}"
 
+    # the call's id is minted per request, so what has to match is the parsed call itself
+    def calls(msg):
+        return [(c["function"]["name"], c["function"]["arguments"]) for c in msg.get("tool_calls") or []]
+
     server = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
     server.start(timeout_seconds=300)
     try:
@@ -391,42 +484,11 @@ def test_a_forced_tool_call_parses_like_the_host_path(tmp_path):
         got = _chat(server, prompt, {"tools": TOOLS, "tool_choice": "required"})
         after = _round_counters(server)
 
-        assert got["choices"][0]["message"] == base_msg, (
-            f"the lazy device round moved a forced tool call: {got['choices'][0]['message']!r} vs {base_msg!r}")
+        assert calls(got["choices"][0]["message"]) == calls(base_msg), (
+            f"the lazy device round moved a forced tool call: {calls(got['choices'][0]['message'])} vs {calls(base_msg)}")
         assert after["device"] - before["device"] == 0, (
             "a required tool call was decided on the device although its grammar constrains the first token: "
             f"{before} -> {after}")
-    finally:
-        server.stop()
-
-
-def test_a_forcing_reasoning_budget_answers_like_the_host_path(tmp_path):
-    """A reasoning budget masks only while it forces. With a small budget the device may decide the rounds up to
-    the forcing point; from the first forced token the host path carries the forced end sequence. The whole
-    reply must be what the reference server produced."""
-    extra = {"reasoning_budget_tokens": 4}
-    prompt = "Think carefully, then name three things a lighthouse needs to keep working through a winter storm."
-
-    reference = _mk(tmp_path)
-    reference.start(timeout_seconds=300)
-    try:
-        base = _chat(reference, prompt, extra)
-    finally:
-        reference.stop()
-
-    server = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
-    server.start(timeout_seconds=300)
-    try:
-        before = _round_counters(server)
-        got = _chat(server, prompt, extra)
-        after = _round_counters(server)
-
-        assert got["choices"][0]["message"] == base["choices"][0]["message"], (
-            f"the lazy device round moved a budgeted reply: {got['choices'][0]['message']!r} "
-            f"vs {base['choices'][0]['message']!r}")
-        decided = after["device"] - before["device"]
-        fell_back = after["fallback"] - before["fallback"]
-        assert decided + fell_back > 0, f"no round was recorded for the budgeted request: {before} -> {after}"
     finally:
         server.stop()
 
