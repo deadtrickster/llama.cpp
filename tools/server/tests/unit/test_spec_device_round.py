@@ -307,6 +307,130 @@ def test_a_grammar_request_is_answered_like_the_reference_and_declined_on_the_de
         server.stop()
 
 
+TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "the city name"}},
+            "required": ["city"],
+        },
+    },
+}]
+
+
+def _chat(sp, content: str, extra: dict | None = None) -> dict:
+    data = {
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "seed": 42,
+    }
+    if extra:
+        data.update(extra)
+
+    res = sp.make_request("POST", "/v1/chat/completions", data=data, timeout=600)
+    assert res.status_code == 200, res.body
+    return res.body
+
+
+def test_a_tools_request_without_a_tool_call_is_decided_on_the_device(tmp_path):
+    """A request with tools carries a lazy tool grammar for the whole reply, and until that grammar sees its
+    trigger it masks nothing - the device chain is the chain the host would run. The request-wide veto sends
+    every round of agent traffic to the host; with --spec-device-round-lazy the rounds go to the device and the
+    answer does not move."""
+    reference = _mk(tmp_path)
+    reference.start(timeout_seconds=300)
+    try:
+        base = _chat(reference, TURN_1, {"tools": TOOLS})
+    finally:
+        reference.stop()
+
+    base_msg = base["choices"][0]["message"]
+    assert not base_msg.get("tool_calls"), \
+        f"the fixture answers this prompt with a tool call; pick one it answers in prose: {base_msg}"
+    assert base["timings"]["draft_n"] > 0, f"no draft was produced: {base['timings']}"
+
+    server = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
+    server.start(timeout_seconds=300)
+    try:
+        before = _round_counters(server)
+        got = _chat(server, TURN_1, {"tools": TOOLS})
+        after = _round_counters(server)
+
+        assert got["choices"][0]["message"]["content"] == base_msg["content"], (
+            f"the lazy device round moved the answer: {got['choices'][0]['message']!r} vs {base_msg!r}")
+        assert after["device"] - before["device"] > 0, (
+            "a tools reply whose grammar never saw its trigger was not decided on the device, so the lazy rule "
+            f"buys agent traffic nothing: {before} -> {after}")
+    finally:
+        server.stop()
+
+
+def test_a_forced_tool_call_parses_like_the_host_path(tmp_path):
+    """tool_choice=required constrains the reply from the first token - the grammar is not awaiting a trigger -
+    so the lazy rule must keep the veto for it, and the parsed call must be the host path's answer."""
+    prompt = "What is the weather in Paris right now? Use the weather tool."
+
+    reference = _mk(tmp_path)
+    reference.start(timeout_seconds=300)
+    try:
+        base = _chat(reference, prompt, {"tools": TOOLS, "tool_choice": "required"})
+    finally:
+        reference.stop()
+
+    base_msg = base["choices"][0]["message"]
+    assert base_msg.get("tool_calls"), f"the forced call did not parse on the reference either: {base_msg}"
+
+    server = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
+    server.start(timeout_seconds=300)
+    try:
+        before = _round_counters(server)
+        got = _chat(server, prompt, {"tools": TOOLS, "tool_choice": "required"})
+        after = _round_counters(server)
+
+        assert got["choices"][0]["message"] == base_msg, (
+            f"the lazy device round moved a forced tool call: {got['choices'][0]['message']!r} vs {base_msg!r}")
+        assert after["device"] - before["device"] == 0, (
+            "a required tool call was decided on the device although its grammar constrains the first token: "
+            f"{before} -> {after}")
+    finally:
+        server.stop()
+
+
+def test_a_forcing_reasoning_budget_answers_like_the_host_path(tmp_path):
+    """A reasoning budget masks only while it forces. With a small budget the device may decide the rounds up to
+    the forcing point; from the first forced token the host path carries the forced end sequence. The whole
+    reply must be what the reference server produced."""
+    extra = {"reasoning_budget_tokens": 4}
+    prompt = "Think carefully, then name three things a lighthouse needs to keep working through a winter storm."
+
+    reference = _mk(tmp_path)
+    reference.start(timeout_seconds=300)
+    try:
+        base = _chat(reference, prompt, extra)
+    finally:
+        reference.stop()
+
+    server = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
+    server.start(timeout_seconds=300)
+    try:
+        before = _round_counters(server)
+        got = _chat(server, prompt, extra)
+        after = _round_counters(server)
+
+        assert got["choices"][0]["message"] == base["choices"][0]["message"], (
+            f"the lazy device round moved a budgeted reply: {got['choices'][0]['message']!r} "
+            f"vs {base['choices'][0]['message']!r}")
+        decided = after["device"] - before["device"]
+        fell_back = after["fallback"] - before["fallback"]
+        assert decided + fell_back > 0, f"no round was recorded for the budgeted request: {before} -> {after}"
+    finally:
+        server.stop()
+
+
 def test_darwins_chain_is_decided_on_the_device_and_never_falls_back(tmp_path):
     """The production sampler set (darwin@1: temp 1.0, top_p 0.95, top_k 20, min_p 0, adaptive depth) has no
     grammar and no reasoning budget, so every round of it should be decided by the device's own picks. This is the
