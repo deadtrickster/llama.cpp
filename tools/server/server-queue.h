@@ -131,8 +131,13 @@ public:
      * `ram_pressure` (optional) is consulted on top of the idle timer: the server
      * only sleeps when it returns true, so an idle-but-not-pressured cache keeps
      * the model and its resident conversations loaded instead of draining them.
+     *
+     * `periodic_wake` (optional) is consulted when the wait times out with no task in
+     * flight: returning true ends the wait, so the main loop runs one more pass. The
+     * idle timer is shifted, not reset, by each pass, so this does not postpone sleep.
      */
-    void start_loop(int64_t idle_sleep_ms = -1, std::function<bool()> ram_pressure = nullptr);
+    void start_loop(int64_t idle_sleep_ms = -1, std::function<bool()> ram_pressure = nullptr,
+                    std::function<bool()> periodic_wake = nullptr);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)

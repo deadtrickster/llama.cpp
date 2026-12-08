@@ -11429,7 +11429,19 @@ void server_context::start_loop() {
     if (params.sleep_on_ram_pressure) {
         ram_pressure = [impl = impl.get()]() { return impl->prompt_cache ? impl->prompt_cache->under_ram_pressure() : false; };
     }
-    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure);
+    // [state-buf-pool] a quiet server is exactly when the pool is at its fullest and nobody is asking for its
+    // bytes, and the queue's wait does not run update_slots(): with an idle age asked for and something still
+    // pooled, the wait's timeout ends the wait instead of only re-checking the sleep condition. No idle flag, or
+    // an empty pool, and nothing changes for anyone
+    std::function<bool()> pool_wake;
+    if (params.state_buf_pool_idle_s > 0) {
+        pool_wake = []() {
+            size_t n_pooled = 0, pooled = 0;
+            common_state_buf_pool_stats(n_pooled, pooled);
+            return pooled > 0;
+        };
+    }
+    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, pool_wake);
 }
 
 void server_context::begin_shutdown() {
