@@ -317,6 +317,7 @@ class ServerProcess:
     pool_admit: str | None = None     # [pool-admit] --pool-admit wait|quantum
     pool_turn_tokens: int | None = None  # [pool-admit] --pool-turn-tokens
     pool_grow_refuse_ms: int | None = None  # [pool] --pool-grow-refuse-ms
+    pool_restore_wait_ms: int | None = None  # [pool-restore-wait] --pool-restore-wait-ms
     state_buf_pool_max_mib: int | None = None      # [state-buf-pool] pooled bytes above N go back to the OS
     state_buf_pool_idle_seconds: int | None = None  # [state-buf-pool] a slab no save reused for N s goes back
     env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
@@ -710,6 +711,8 @@ class ServerProcess:
             server_args.extend(["--pool-turn-tokens", self.pool_turn_tokens])
         if self.pool_grow_refuse_ms is not None:
             server_args.extend(["--pool-grow-refuse-ms", self.pool_grow_refuse_ms])
+        if self.pool_restore_wait_ms is not None:
+            server_args.extend(["--pool-restore-wait-ms", self.pool_restore_wait_ms])
         if self.state_buf_pool_max_mib is not None:
             server_args.extend(["--state-buf-pool-max-mib", self.state_buf_pool_max_mib])
         if self.state_buf_pool_idle_seconds is not None:

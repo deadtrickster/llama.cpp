@@ -5328,7 +5328,7 @@ private:
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
     // attempted as before
-    bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new) {
+    bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -5357,6 +5357,42 @@ private:
         };
 
         if (!pool_room_for(slot, need_more, n_tokens, "a cached conversation coming back")) {
+            // [pool-restore-wait] the prefill this refusal replaces gets the same cells through the batch ladder,
+            // and waits for them there. Asked for, the restore waits too: the launch is deferred and retried
+            // when the bound passes - bounded by the prefill it replaces, since reading the record beats
+            // computing the tokens again, so a longer wait is pointless - and capped by --pool-restore-wait-ms.
+            // *wait_deadline_ms carries the task's own bound across retries: non-zero on return means "defer
+            // and retry by then", zero means prefill now and the refusal below says so
+            const int64_t cap_ms = params_base.pool_restore_wait_ms;
+            if (cap_ms > 0 && wait_deadline_ms != nullptr) {
+                const int64_t now_ms = ggml_time_ms();
+                if (*wait_deadline_ms == 0) {
+                    const double tps = metrics.prompt.time > 0
+                        ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                        : 0.0;
+                    const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
+                    const int64_t bound_ms = std::min(est_ms, cap_ms);
+                    if (bound_ms > 0) {
+                        *wait_deadline_ms = now_ms + bound_ms;
+                        if (tps > 0.0) {
+                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
+                                    n_tokens, entry_bytes / (1024.0 * 1024.0),
+                                    (long long) bound_ms, tps, n_tokens / tps);
+                        } else {
+                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB; deferring the launch for up to %lld ms with no prefill rate measured yet\n",
+                                    n_tokens, entry_bytes / (1024.0 * 1024.0), (long long) bound_ms);
+                        }
+                        SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT__\n");
+                        return false;
+                    }
+                } else if (now_ms < *wait_deadline_ms) {
+                    SRV_DBG("[pool] restore still waiting for pool cells, %lld ms left\n",
+                            (long long) (*wait_deadline_ms - now_ms));
+                    return false;
+                } else {
+                    *wait_deadline_ms = 0; // the bound passed: prefill, and let the refusal below say so
+                }
+            }
             // the two ways these rows come back, in the units each is measured in: read the file, or compute
             // the tokens again. the refusal is only reviewable if both numbers are in the log
             const double tps = metrics.prompt.time > 0
@@ -5774,7 +5810,7 @@ private:
     // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
-    bool launch_prompt_cache(server_slot & slot, const server_task & task, const slot_cache_io & io, uint64_t * fetch_key) {
+    bool launch_prompt_cache(server_slot & slot, server_task & task, const slot_cache_io & io, uint64_t * fetch_key) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -5823,7 +5859,18 @@ private:
             // the cells are decided before any byte is read: a restore that cannot have them costs the
             // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
             // of being read and then refused by the KV cache
-            bool load_now = do_load && pool_room_for_restore(slot, task.tokens);
+            bool load_now = do_load;
+            if (load_now) {
+                int64_t restore_wait_ms = task.restore_wait_deadline_ms;
+                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms);
+                task.restore_wait_deadline_ms = restore_wait_ms;
+                if (!load_now && restore_wait_ms != 0) {
+                    // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
+                    // as it does for a record still being read on the mover thread. The launch is retried when
+                    // the bound passes, and restores or prefills then depending on whether the room came
+                    return false;
+                }
+            }
 
             const auto lora = get_task_lora(task);
 
@@ -8324,6 +8371,12 @@ private:
             for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
+        }
+
+        // [pool-restore-wait] a launch waiting for pool cells must reach its fallback prefill when the bound
+        // passes even if no seat freed and no read landed since it last asked: the expiry is the event
+        if (queue_tasks.restore_wait_expired(ggml_time_ms())) {
+            queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
         }
 
 #ifdef DEBUG_TIMINGS
@@ -11335,7 +11388,17 @@ void server_context::start_loop() {
             return pooled > 0;
         };
     }
-    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, pool_wake);
+    // [pool-restore-wait] a deferred launch whose wait for pool cells has passed its bound must run its
+    // prefill fallback on a quiet server too: the queue's wait does not run update_slots(), so the bound
+    // ending has to end the wait
+    std::function<bool()> restore_wait_wake = [impl = impl.get()]() {
+        return impl->queue_tasks.restore_wait_expired(ggml_time_ms());
+    };
+    std::function<bool()> periodic_wake = restore_wait_wake;
+    if (pool_wake) {
+        periodic_wake = [pool_wake, restore_wait_wake]() { return pool_wake() || restore_wait_wake(); };
+    }
+    impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, periodic_wake);
 }
 
 void server_context::begin_shutdown() {

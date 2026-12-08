@@ -85,6 +85,12 @@ void server_queue::defer(server_task && task) {
     if (task.defer_seq < 0) {
         task.defer_seq = get_next_id_for_defer();
     }
+    // [pool-restore-wait] remember the earliest bound among launches waiting for pool cells, so the loop's
+    // 1 s wake can ask whether one has expired without walking the list
+    if (task.restore_wait_deadline_ms != 0
+            && (restore_wait_earliest_ms == 0 || task.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
+        restore_wait_earliest_ms = task.restore_wait_deadline_ms;
+    }
     queue_tasks_deferred.push_back(std::move(task));
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -126,6 +132,12 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
             const int64_t now   = ggml_time_ms();
             bool          ranking = false;
             const auto ready = [&](const server_task & t) {
+                // [pool-restore-wait] a launch waiting for pool cells is ready when its bound passes and
+                // not before: its retry is asked for by the expiry check, and treating it as ready while
+                // it waits would make every unrelated pop cycle it through a defer and a re-defer
+                if (t.restore_wait_deadline_ms != 0) {
+                    return now >= t.restore_wait_deadline_ms;
+                }
                 return t.fetch_key == 0 || !fetch_ready || fetch_ready(t.fetch_key);
             };
 
@@ -192,6 +204,7 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
                 queue_tasks_deferred.size());
         queue_tasks.emplace_front(std::move(*pick));
         queue_tasks_deferred.erase(pick);
+        recompute_restore_wait_locked();
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -471,11 +484,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
                 if (res) {
                     break; // new task arrived or terminate
                 }
-                if (periodic_wake && periodic_wake()) {
-                    // nothing to do, but the main loop has work of its own that must not wait for a task: go
-                    // round the outer loop so update_slots() runs. the idle timer is shifted by the pass below,
-                    // so this costs the sleep feature nothing
-                    break;
+                if (periodic_wake) {
+                    // called without the queue's lock: it asks the server, and the server asks the queue back
+                    lock.unlock();
+                    const bool wake = periodic_wake();
+                    lock.lock();
+                    if (wake) {
+                        // nothing to do, but the main loop has work of its own that must not wait for a task:
+                        // go round the outer loop so update_slots() runs. the idle timer is shifted by the
+                        // pass below, so this costs the sleep feature nothing
+                        break;
+                    }
                 }
                 // otherwise, loop again to check sleeping condition
             }
@@ -500,6 +519,8 @@ void server_queue::cleanup_pending_task(int id_target) {
     queue_tasks_unhandled.erase(
         std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
         queue_tasks_unhandled.end());
+    // [pool-restore-wait] a cancelled launch must not keep the loop waking for its bound
+    recompute_restore_wait_locked();
 }
 
 //

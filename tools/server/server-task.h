@@ -224,6 +224,11 @@ struct server_task {
     // queue until that read is done, so the task that was popped is the task whose bytes arrived
     uint64_t fetch_key    = 0;
 
+    // [pool-restore-wait] absolute ms until which a launch refused pool cells waits for them (0 = not waiting).
+    // The queue retries it when the bound passes: restore if the pool has room by then, prefill if it has not
+    // (see --pool-restore-wait-ms)
+    int64_t restore_wait_deadline_ms = 0;
+
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
     // harness that opted in (docs/HARNESS-HINTS.md); an absent hint, or one this server does not know,
