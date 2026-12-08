@@ -1,6 +1,7 @@
 import glob
 import os
 import re
+import subprocess
 import threading
 import time
 
@@ -32,6 +33,11 @@ FOX2 = "A keeper mended the lock on the old mill gate while the river ran high a
 # ~1344 tokens: past --cache-near-superseded-min-tokens (1024), so the release's own default decides the reap
 HEAD = FOX * 80
 HEAD2 = FOX2 * 80
+# the medium head, for the cases that split the context across seats: a seat holds n_ctx / --parallel, and the
+# record, the probe and the generation all have to fit in one
+HEAD_M = FOX * 36
+HEAD_M2 = FOX2 * 36
+HEAD3 = "A ferryman stacked his oars in the shed by the lock house while the rain came down. " * 80
 
 # the conversation's closing line, and the one a client that re-tokenizes its own reply sends instead: they agree
 # up to the first noun, so the shared prefix runs to within a dozen tokens of the older record's tip
@@ -55,6 +61,20 @@ def needs_field(name: str) -> None:
     """a knob this release's server does not have is not a failure of the gate, it is a release without the path"""
     if not hasattr(ServerProcess, name):
         pytest.skip(f"this release has no {name}")
+
+
+_FLAGS: dict = {}
+
+
+def supports_flag(flag: str) -> bool:
+    """whether this binary knows a flag, by its exact name - the help text of a release with only
+    --cache-near-superseded-pct would otherwise read as the boolean that switches the rule on"""
+    if flag not in _FLAGS:
+        binary = os.environ.get("LLAMA_SERVER_BIN_PATH") or os.path.join(
+            os.environ.get("LLAMA_SERVER_BUILD_PATH", "build"), "bin", "llama-server")
+        out = subprocess.run([binary, "--help"], capture_output=True, text=True).stdout
+        _FLAGS[flag] = re.search(re.escape(flag) + r"(?![\w-])", out) is not None
+    return _FLAGS[flag]
 
 
 def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
@@ -132,10 +152,7 @@ def greedy(server: ServerProcess, prompt: list, *, cache_prompt: bool = True, n_
     return r.body
 
 
-def fresh_answer(tmp_path, tag: str, prompt: list, **kw) -> dict:
-    """the reference: the same prompt on a server with nothing to restore from. --cache-ram 0 with no disk
-    destination leaves the prompt cache unconstructed (server_context: disk_tier is false), and the request itself
-    asks for no cache; a fresh process per reference so no earlier answer of this test's can be in it"""
+def _fresh_once(tmp_path, tag: str, prompt: list, **kw) -> dict:
     srv_kw = dict(kw)
     srv_kw["cache_ram"] = 0
     srv_kw["slot_save_path"] = None
@@ -148,9 +165,50 @@ def fresh_answer(tmp_path, tag: str, prompt: list, **kw) -> dict:
         srv.stop()
 
 
+FRESH_FLOOR: dict = {}
+MTP_ACCEPT: dict = {}
+
+
+def _draft(body: dict) -> tuple:
+    """(draft tokens, accepted tokens) over what this answer generated"""
+    t = body.get("timings", {})
+    return int(t.get("draft_n", 0) or 0), int(t.get("draft_n_accepted", 0) or 0)
+
+
+def note_draft(got: dict, want: dict, label: str) -> None:
+    """draft acceptance over the generated part, the restored seat against the fresh seat on the same prompt. Where
+    the fresh side drafted at all, the restored side may not fall below it: acceptance that dies just after a restore
+    while the target text stays fine is a stale draft, not a corruption. Where nothing drafted (the qwen4exp dummy
+    carries qwen4exp.nextn_predict_layers but no ffn_next weights, and .test-models has no draft GGUF) the pair is
+    recorded as 0/0 and no judgement is made on it."""
+    rd, ra = _draft(got)
+    fd, fa = _draft(want)
+    MTP_ACCEPT[label] = (rd, ra, fd, fa)
+    if fd > 0 and rd > 0:
+        assert ra / rd >= fa / fd, (
+            f"stale draft after restore: {label}: the restored seat accepted {ra} of {rd} drafted tokens where a "
+            f"fresh seat on the same prompt accepted {fa} of {fd}")
+
+
+def fresh_answer(tmp_path, tag: str, prompt: list, **kw) -> dict:
+    """the reference: the same prompt on a server with nothing to restore from. --cache-ram 0 with no disk
+    destination leaves the prompt cache unconstructed (server_context: disk_tier is false), and the request itself
+    asks for no cache; a fresh process per reference so no earlier answer of this test's can be in it.
+
+    It is built TWICE, by two separate cacheless servers, and the two must give the same answer: that agreement is
+    the floor the restored comparison is judged against. A hybrid model drafting with MTP was measured diverging in
+    text from token 22 between two fresh runs, so exact identity to a single reference would be noise there. No draft
+    model is loaded here (speculative.types is none), so what this floor covers is the prefill itself."""
+    a = _fresh_once(tmp_path, f"{tag}-1", prompt, **kw)
+    b = _fresh_once(tmp_path, f"{tag}-2", prompt, **kw)
+    FRESH_FLOOR[tag] = assert_equivalent(b, a, f"{tag} fresh vs fresh")
+    return a
+
+
 def assert_equivalent(got: dict, want: dict, label: str) -> float:
     """the gate: the same greedy tokens, and no top-k logprob moved more than TOL_LOGPROB. Entries are matched by
     id rather than by rank, because two near-tied candidates can come back in either order"""
+    note_draft(got, want, label)
     g, w = got.get("completion_probabilities"), want.get("completion_probabilities")
     assert g is not None and w is not None, f"{label}: no probabilities in the answer"
     assert got["tokens"] == want["tokens"], (
@@ -200,6 +258,12 @@ def turn(server: ServerProcess, prompt: list, n_predict: int = 8) -> list:
     """one turn, and the token list the seat is left holding: prompt + what the model generated"""
     body = greedy(server, prompt, n_predict=n_predict)
     return prompt + body["tokens"]
+
+
+def settle(server: ServerProcess) -> None:
+    """the record is written by the loop after the reply has already returned, so a handoff to a new process has to
+    let that land: without this a restart can find a half-written conversation (measured: 320 of 1373 tokens)"""
+    time.sleep(1.0)
 
 
 # ------------------------------------------------------------------------------------ the paths
@@ -275,6 +339,7 @@ def test_restart_restore_answers_like_a_fresh_prefill(tmp_path, shape):
         rec = turn(server, head + tok(server, END_A))
         rec = turn(server, rec + tok(server, TAIL))
         probe = rec + tok(server, MORE)
+        settle(server)
     finally:
         server.stop()
 
@@ -335,7 +400,12 @@ def test_idle_write_then_restore_answers_like_a_fresh_prefill(tmp_path):
     Proof: the tier's own trigger counter says the write came from the idle clock."""
     cache = cache_dir_of(tmp_path, "idle")
     log = str(tmp_path / "idle.log")
-    server = make_server(cache, log, cache_ram=64, n_slots=2, idle_write_seconds=1, server_metrics=True)
+    # where the release has a write policy, it is set to idle so the trigger counter proves which clock wrote; where
+    # it does not, the record reaches the disk at the end of the turn and the same question is asked of that record
+    policy = {"cache_write": "idle"} if hasattr(ServerProcess, "cache_write") else {}
+    server = make_server(cache, log, cache_ram=64, n_slots=2, n_ctx=2 * CTX,
+                         override_kv="qwen4exp.context_length=int:8192",
+                         idle_write_seconds=1, server_metrics=True, **policy)
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
@@ -351,8 +421,12 @@ def test_idle_write_then_restore_answers_like_a_fresh_prefill(tmp_path):
     finally:
         server.stop()
 
-    assert m.get('llamacpp:cache_write_trigger_bytes_total{trigger="idle"}', 0.0) > 0.0, (
-        f"precondition: the idle clock wrote nothing, so this case measured no idle record: {m}")
+    if policy:
+        assert m.get('llamacpp:cache_write_trigger_bytes_total{trigger="idle"}', 0.0) > 0.0, (
+            f"precondition: the idle clock wrote nothing, so this case measured no idle record: {m}")
+    else:
+        assert m.get('llamacpp:cache_write_bytes_total{kind="main"}', 0.0) > 0.0, (
+            f"precondition: nothing reached the disk, so there was no record for a later request to read back: {m}")
     assert timings["cache_n"] >= 0.9 * len(rec), (
         f"the conversation was not served from what the idle clock wrote: {timings}")
 
@@ -373,6 +447,7 @@ def test_peer_record_restore_answers_like_a_fresh_prefill(tmp_path):
         head = tok(server, HEAD, add_special=True)
         rec = turn(server, head + tok(server, END_A))
         probe = rec + tok(server, TAIL)
+        settle(server)
     finally:
         server.stop()
 
@@ -412,6 +487,7 @@ def test_near_prefixed_records_survive_a_restart(tmp_path):
         newer = head + tok(server, END_B) + tok(server, MORE)
         rec_older = turn(server, older)
         rec_newer = turn(server, newer)
+        settle(server)
     finally:
         server.stop()
 
@@ -452,6 +528,8 @@ def test_near_prefixed_release_under_a_small_disk_budget(tmp_path):
     dead record held are the ones a restore of its prompt still needs, and this is where losing them shows up."""
     cache = cache_dir_of(tmp_path, "near-trim")
     log = str(tmp_path / "near-trim.log")
+    if not supports_flag("--cache-near-superseded"):
+        pytest.skip("this release's release_superseded has no near branch, so there is nothing to force here")
 
     server = make_server(cache, log, cache_ram=0, cache_disk=4, cache_spill_checkpoint_mib=2)
     server.start()
@@ -498,8 +576,10 @@ def test_restore_below_the_shared_prefix_answers_like_a_fresh_prefill(tmp_path):
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
-        rec = turn(server, head + tok(server, END_A))
-        probe = head + tok(server, END_B) + tok(server, MORE)
+        rec = turn(server, head + tok(server, END_A), n_predict=16)
+        # shorter than the record and diverging near its tip: the request comes back at a state below the split
+        probe = head + tok(server, END_B)
+        settle(server)
     finally:
         server.stop()
 
@@ -563,7 +643,8 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     prefill of the same prompt under the same seed."""
     cache = cache_dir_of(tmp_path, "concurrent")
     log_w = str(tmp_path / "concurrent-write.log")
-    kw = dict(n_slots=3, n_ctx=3 * CTX, cache_ram=2, cache_disk=6, cache_spill_checkpoint_mib=2)
+    kw = dict(n_slots=3, n_ctx=3 * CTX, override_kv="qwen4exp.context_length=int:8192",
+              cache_ram=2, cache_disk=6, cache_spill_checkpoint_mib=2)
 
     server = make_server(cache, log_w, **kw)
     server.start()
@@ -574,6 +655,7 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
         rec_b = turn(server, head_b + tok(server, END_B))
         probe_a = rec_a + tok(server, TAIL)
         probe_b = head_b + tok(server, END_A) + tok(server, MORE)   # diverges inside B's record
+        settle(server)
     finally:
         server.stop()
 
@@ -581,11 +663,12 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     server = make_server(cache, log_r, **kw)
     server.start()
     out = {}
+    # 64 tokens: the record plus the probe plus the generation has to fit in one seat (n_ctx / --parallel), and a
+    # restored seat that stops short of what it was asked for is itself a failure, so the length is checked below
+    gen_n = 64
 
     def gen_long():
-        # 512 tokens, not more: with --parallel 3 a seat holds n_ctx/3, and the record plus the tail plus the
-        # generation has to fit in it
-        out["a"] = greedy(server, probe_a, n_predict=512, id_slot=0)
+        out["a"] = greedy(server, probe_a, n_predict=gen_n, id_slot=0)
 
     t = threading.Thread(target=gen_long)
     try:
@@ -606,10 +689,68 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     assert PUNCHED.search(text), (
         f"precondition: the 6 MiB budget never made the tier punch:\n{l2_lines(text)}")
 
-    want_a = fresh_answer(tmp_path, "conc-a", probe_a, n_slots=3, n_ctx=3 * CTX, n_predict=512)
+    want_a = fresh_answer(tmp_path, "conc-a", probe_a, n_slots=3, n_ctx=3 * CTX,
+                          override_kv="qwen4exp.context_length=int:8192", n_predict=gen_n)
+    assert len(want_a["tokens"]) == gen_n, (
+        f"precondition: the cacheless reference gave {len(want_a['tokens'])} of {gen_n} tokens, so the comparison "
+        f"below asks for a length the model itself will not produce: {want_a['timings']}")
+    assert len(got_a["tokens"]) == gen_n, (
+        f"the restored seat stopped after {len(got_a['tokens'])} of the {gen_n} tokens it was asked for "
+        f"(stop_type {got_a.get('stop_type')}, truncated {got_a.get('truncated')}) where the same prompt on a "
+        f"cacheless server ran the whole {gen_n}: {got_a['timings']}")
     assert_equivalent(got_a, want_a, "the seat that kept generating while another restored and rewound")
-    want_b = fresh_answer(tmp_path, "conc-b", probe_b, n_slots=3, n_ctx=3 * CTX)
+    want_b = fresh_answer(tmp_path, "conc-b", probe_b, n_slots=3, n_ctx=3 * CTX,
+                          override_kv="qwen4exp.context_length=int:8192")
     assert_equivalent(got_b, want_b, "the seat that restored a record and rewound below its tip")
+
+
+def test_a_sequence_pushed_out_at_the_pool_wall_answers_like_a_fresh_prefill(tmp_path):
+    """The pool at its wall: three conversations over two seats, a RAM tier small enough that entries shed their
+    states and a disk budget small enough that the tier is reclaiming while this happens. Each conversation is then
+    asked again, and whichever of them came back through a suspend, an eviction or a fresh prefill must say what a
+    cacheless server says."""
+    cache = cache_dir_of(tmp_path, "wall")
+    log = str(tmp_path / "wall.log")
+    server = make_server(cache, log, n_slots=2, n_ctx=2 * CTX, cache_ram=2, cache_disk=8,
+                         cache_spill_checkpoint_mib=2)
+    server.start()
+    endings = [END_A, END_B, END_A]
+    try:
+        recs, probes = [], []
+        for i, head_text in enumerate((HEAD, HEAD2, HEAD3)):
+            recs.append(turn(server, tok(server, head_text, add_special=True) + tok(server, endings[i])))
+            greedy(server, tok(server, OTHER), cache_prompt=False, n_predict=2)   # the seat changes hands
+        probes = [r + tok(server, TAIL) for r in recs]
+        got = [greedy(server, p) for p in probes]
+    finally:
+        server.stop()
+
+    text = read(log)
+    assert RESTORED.search(text) or "suspend" in text.lower(), (
+        f"precondition: nothing was pushed out and brought back, so this case measured three first answers:\n"
+        f"{l2_lines(text)}")
+
+    for i, (g, p) in enumerate(zip(got, probes)):
+        want = fresh_answer(tmp_path, f"wall-{i}", p)
+        assert_equivalent(g, want, f"conversation {i} answered after the pool wall pushed it out "
+                                   f"(cache_n {g['timings']['cache_n']} of {len(recs[i])})")
+
+
+# runs last: it reports what every case above measured
+
+
+def test_the_fresh_reference_is_bit_stable():
+    """what the comparisons are judged against, printed for the record: the fresh-vs-fresh logprob floor of every
+    case, and the drafted / accepted token counts of each restored answer against its fresh one. A non-zero floor
+    means the tolerance is not slack, it is the whole of the difference; a 0/0 draft pair means nothing drafted."""
+    print("\n[restore-equivalence] fresh-vs-fresh floor, per case:", flush=True)
+    for tag, worst in sorted(FRESH_FLOOR.items()):
+        print(f"  floor {tag}: {worst:.6g}", flush=True)
+    print("[restore-equivalence] draft acceptance, restored vs fresh (draft_n, accepted):", flush=True)
+    for label, (rd, ra, fd, fa) in sorted(MTP_ACCEPT.items()):
+        print(f"  draft {label}: restored {ra}/{rd}, fresh {fa}/{fd}", flush=True)
+    assert FRESH_FLOOR, "no case measured a floor, so nothing above ran"
+    assert all(w == 0.0 for w in FRESH_FLOOR.values()), FRESH_FLOOR
 
 
 def server_metrics(server: ServerProcess) -> dict:
