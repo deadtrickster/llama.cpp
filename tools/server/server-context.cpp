@@ -1494,6 +1494,20 @@ struct server_slot {
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
+        // self-test hook: LLAMA_SERVER_UNBIND_TEST=N[:seat] drops this seat's backend sampler N generated
+        // tokens into the reply. A request that stops backend sampling mid-flight is a state transition with
+        // no test of its own, and the lazy rounds depend on it (tests/unit/test_backend_unbind.py)
+        if (const char * e = getenv("LLAMA_SERVER_UNBIND_TEST")) {
+            static const int at   = atoi(e);
+            const char * colon = strchr(e, ':');
+            const int    seat  = colon != nullptr ? atoi(colon + 1) : -1;
+
+            if (at > 0 && (int) stats.n_gen == at && (seat < 0 || seat == id) && seq_id >= 0) {
+                SLT_INF(*this, "unbind-test: dropping the backend sampler after %d tokens\n", at);
+                llama_set_sampler(ctx_tgt, seq_id, nullptr);
+            }
+        }
+
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
