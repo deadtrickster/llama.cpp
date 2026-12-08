@@ -550,8 +550,10 @@ def test_a_peer_record_the_peer_unlinks_is_forgotten_at_the_next_refresh(tmp_pat
     try:
         assert complete(server, PROMPT)["timings"]["cache_n"] > 0, "precondition: nothing was restored from the peer"
 
-        # the peer reaps the record under its own budget: from here the view points at nothing
-        os.remove(records[0])
+        # the peer reaps its records under its own budget: from here every view of them points at nothing
+        # (one record alone is not enough: a short one the indexer never kept could be any element of the glob)
+        for path in records:
+            os.remove(path)
 
         # an unrelated prompt misses, so the next refresh walks the directory without the file in it
         complete(server, PROMPT_OTHER + " Deck 3 sat above the waterline. " * 3, n_predict=2)
