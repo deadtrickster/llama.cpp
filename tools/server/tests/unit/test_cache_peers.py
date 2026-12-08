@@ -555,6 +555,10 @@ def test_a_peer_record_the_peer_unlinks_is_forgotten_at_the_next_refresh(tmp_pat
         for path in records:
             os.remove(path)
 
+        # the re-list is rate-limited to --cache-peer-refresh-ms and the startup listing just happened: the miss
+        # below is answered by the refresh only past that window
+        time.sleep(0.5)
+
         # an unrelated prompt misses, so the next refresh walks the directory without the file in it
         complete(server, PROMPT_OTHER + " Deck 3 sat above the waterline. " * 3, n_predict=2)
 
