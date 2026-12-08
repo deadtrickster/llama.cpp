@@ -40,7 +40,7 @@ from dataclasses import dataclass
 import pytest
 import requests
 
-from utils import ServerProcess, wait_seeded
+from utils import *  # ServerProcess and the port/log helpers, as the other pool tests do
 
 GPU = os.environ.get("ZERO_ACCEPT_GPU", "2")
 
@@ -66,26 +66,35 @@ def _conv(n_words, tag):
 
 
 def _mk(tmp, ceiling, kv_vmm, gpu=True):
-    return ServerProcess(
-        model=IDX_MODEL,
-        port=None,
-        n_slots=3,
-        temp=0.0,
-        n_predict=0,
-        cache_ram=0,                    # nothing behind the seats: only the pool
-        no_log_prefix=True,
-        override_kv=["qwen4exp.context_length=int:%d" % ceiling],
-        kv_unified=True,
-        kv_unified_per_slot=ceiling // 2,   # like prod: a conversation may hold half the pool
-        fa="on",
-        ngl=99 if gpu else 0,
-        pool_min_ctx=512,
-        kv_vmm=kv_vmm,
-        no_offload=False,
-        seed=42,
-        log_path=str(tmp / "server.log"),
-        env={"CUDA_VISIBLE_DEVICES": GPU} if gpu else {"CUDA_VISIBLE_DEVICES": ""},
-    )
+    if not os.path.exists(IDX_MODEL):
+        pytest.skip(f"test model not available: {IDX_MODEL}")
+    sp = ServerProcess()
+    sp.model_file = IDX_MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_slots = 3
+    sp.n_ctx = ceiling
+    # the dummy is trained at 256 tokens and the server caps a seat at that
+    sp.override_kv = "qwen4exp.context_length=int:%d" % ceiling
+    sp.jinja = False
+    sp.n_batch = 256
+    sp.n_ubatch = 256
+    sp.n_gpu_layer = 99 if gpu else 0
+    sp.kv_unified = True
+    sp.kv_unified_per_slot = ceiling // 2   # like prod: a conversation may hold half the pool
+    sp.fa = "on"
+    sp.pool_min_ctx = 512               # the elastic floor: every step up is a grow with rows in it
+    sp.temperature = 0.0
+    sp.n_predict = 0
+    sp.seed = 42
+    sp.spec_type = "none"
+    sp.cache_ram = 0                    # nothing behind the seats: only the pool
+    sp.kv_vmm = kv_vmm
+    sp.log_path = str(tmp / "server.log")
+    sp.env = {"CUDA_VISIBLE_DEVICES": GPU} if gpu else {"CUDA_VISIBLE_DEVICES": ""}
+    return sp
 
 
 PART_RE = re.compile(
@@ -156,11 +165,15 @@ class Stream:
     started: threading.Event = None
 
 
-def _gen(base, conv, slot, out, n_predict, fire_at=None):
+def _gen(sp, conv, slot, out, n_predict, fire_at=None):
+    # Streamed, so the test can tell that this seat is really generating - a non-streaming
+    # request only answers when it is over, and "is it decoding yet" is the whole test.
     body = {"prompt": conv, "n_predict": n_predict, "temperature": 0.0, "seed": 42,
-            "cache_prompt": False, "stream": True, "id_slot": slot}
-    s = requests.post(base + "/completion", json=body, timeout=900, stream=True)
-    s.raise_for_status()
+            "ignore_eos": True, "cache_prompt": False, "stream": True, "id_slot": slot}
+    s = requests.post(sp.make_url("/completion"), json=body, timeout=900, stream=True)
+    if s.status_code != 200:
+        out.stop = "http %d" % s.status_code
+        return
     buf = []
     for line in s.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data: "):
@@ -182,9 +195,7 @@ def _gen(base, conv, slot, out, n_predict, fire_at=None):
 
 def _run(ceiling, kv_vmm, tmp):
     sp = _mk(tmp, ceiling, kv_vmm)
-    sp.start()
-    base = f"http://127.0.0.1:{sp.port}"
-    wait_seeded(sp)
+    sp.start()                      # start() claims a port and waits for it to answer
 
     a, b, c = Stream(started=threading.Event()), Stream(started=threading.Event()), \
         Stream(started=threading.Event())
@@ -193,21 +204,21 @@ def _run(ceiling, kv_vmm, tmp):
     try:
         for conv, slot, out in ((_conv(PROMPT_N, "A"), 0, a), (_conv(PROMPT_N, "B"), 1, b),
                                 (_conv(PROMPT_N, "C"), 2, c)):
-            t = threading.Thread(target=_gen, args=(base, conv, slot, out, N_DEC, FIRE_AT))
+            t = threading.Thread(target=_gen, args=(sp, conv, slot, out, N_DEC, FIRE_AT))
             t.start()
             th.append(t)
-        for out in (a, b, c):
+        for k, out in (("A", a), ("B", b), ("C", c)):
             assert out.started.wait(300), \
-                "a seat never started generating" + _why(
-                    sp.log_path, r"load_model: server is listening", r"\[pool\]")
+                f"seat {k} never started generating" + _why(
+                    sp.log_path, r"server is listening", r"\[pool\]")
         # All three decoding, ~1200 tokens in: admit a long conversation, exactly as a
         # grouped restore does. Nothing is evicted for it (prod's `admit: ... restore-grouped`
         # line has no eviction next to it) - the ceiling is what it runs into afterwards.
-        _gen(base, _conv(D_PROMPT_N, "D"), None, d, D_DEC)
+        _gen(sp, _conv(D_PROMPT_N, "D"), None, d, D_DEC)
         # Pull the offloaded one back with a short conversation, then another, so the freed
         # id is handed out twice - the resume-onto-a-reused-id path, more than once.
-        _gen(base, "Reply with OK.", 0, e, 64)
-        _gen(base, "Reply with OK too.", 0, f2, 64)
+        _gen(sp, "Reply with OK.", 0, e, 64)
+        _gen(sp, "Reply with OK too.", 0, f2, 64)
         for t in th:
             t.join(600)
         assert not any(t.is_alive() for t in th), \
