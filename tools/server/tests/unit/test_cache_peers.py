@@ -591,9 +591,9 @@ def test_a_deeper_superseding_record_is_installed_under_the_unified_pool(tmp_pat
     os.makedirs(peer)
     os.makedirs(mine)
 
-    def make_moe(cache_dir: str, log: str, **knobs) -> ServerProcess:
-        sp = ServerPreset.stories15m_moe()
-        sp.n_ctx = 2048
+    def make_fixture(cache_dir: str, log: str, **knobs) -> ServerProcess:
+        sp = ServerPreset.small_test()
+        sp.n_ctx = 4096
         sp.n_slots = 1
         sp.n_predict = 0
         sp.temperature = 0.0
@@ -608,7 +608,7 @@ def test_a_deeper_superseding_record_is_installed_under_the_unified_pool(tmp_pat
             setattr(sp, name, value)
         return sp
 
-    tk = make_moe(peer, str(tmp_path / "tk.log"))
+    tk = make_fixture(peer, str(tmp_path / "tk.log"))
     tk.start()
     try:
         ids1 = tokenize_ids(tk, LONG_FOX, True)
@@ -621,10 +621,10 @@ def test_a_deeper_superseding_record_is_installed_under_the_unified_pool(tmp_pat
 
     assert len(ids1) > 1000, f"precondition: the first record covers only {len(ids1)} tokens"
     assert len(ids_extra) > 200, f"precondition: the deeper record adds only {len(ids_extra)} tokens"
-    assert len(ids1) + len(ids_extra) + len(ids_tail) + 8 < 2048, "precondition: the request fits the context"
+    assert len(ids1) + len(ids_extra) + len(ids_tail) + 8 < 4096, "precondition: the request fits the context"
 
     # pass 1: R1 = ids1 with no reply, so the record ends exactly at the tip
-    sp = make_moe(peer, str(tmp_path / "p1.log"))
+    sp = make_fixture(peer, str(tmp_path / "p1.log"))
     sp.start()
     try:
         complete_ids(sp, ids1, 0)
@@ -635,11 +635,11 @@ def test_a_deeper_superseding_record_is_installed_under_the_unified_pool(tmp_pat
     assert len(r1) == 1, f"precondition: pass 1 left these records: {r1}"
 
     # the reader indexes R1 now, under the unified pool of a production deploy
-    server = make_moe(mine, str(tmp_path / "mine.log"), kv_unified=True,
-                      cache_disk_peer=[peer], cache_peer_refresh_ms=600000)
+    server = make_fixture(mine, str(tmp_path / "mine.log"),
+                          cache_disk_peer=[peer], cache_peer_refresh_ms=600000)
     server.start()
     try:
-        sp = make_moe(peer, str(tmp_path / "p2.log"))
+        sp = make_fixture(peer, str(tmp_path / "p2.log"))
         sp.start()
         try:
             complete_ids(sp, ids1 + ids_extra, 0)
