@@ -46,13 +46,15 @@ GPU = os.environ.get("ZERO_ACCEPT_GPU", "2")
 
 IDX_MODEL = "/build/tmp/sched/wt/.test-models/qwen4exp-moe.gguf"
 PROMPT_N = 2000          # prompt cells per decoding seat
-N_DEC = 6000             # what each of them generates
+N_DEC = 11000            # what each of them generates: 2000 + 11000 = 13000 cells, which is
+                         # more than the 12288 a seat may hold under --kv-unified-per-slot,
+                         # so a seat is offloaded mid-flight exactly as production's were
 D_PROMPT_N = 10000       # the conversation that arrives while they decode
 D_DEC = 200
 FIRE_AT = 1200           # tokens a seat must have generated before D is admitted
-CEIL_PRESSURE = 24576    # held after D lands ~ 3*(2000+1200)+10200 = 19800, and the seats
-                         # still want 6000 each -> the ceiling is reached and holds
-CEIL_CONTROL = 3 * (PROMPT_N + N_DEC) + D_PROMPT_N + D_DEC + 4096
+CEIL_PRESSURE = 24576    # -c: per-slot slice 12288 < the 13000 a seat grows to -> churn
+CEIL_CONTROL = 28672     # -c: per-slot slice 14336 > 13000, and the pool holds every seat, so
+                         # nothing is ever suspended - this is what the seats must produce
 
 
 def _words(n):
@@ -194,6 +196,7 @@ def _gen(sp, conv, slot, out, n_predict, fire_at=None):
 
 
 def _run(ceiling, kv_vmm, tmp):
+    os.makedirs(tmp, exist_ok=True)      # the harness opens the log path, it does not make it
     sp = _mk(tmp, ceiling, kv_vmm)
     sp.start()                      # start() claims a port and waits for it to answer
 
@@ -239,7 +242,8 @@ def test_a_resume_onto_a_reused_id_leaves_the_other_seats_alone(tmp_path):
     # Control: the ceiling holds everything, so nothing is ever suspended. This is what the
     # seats must produce; it also proves the test asks for a shape the server can serve.
     ref = _run(CEIL_CONTROL, True, tmp_path / "control")
-    assert ref["n"] == (N_DEC, N_DEC, N_DEC), f"control seats came up short: {ref['n']}"
+    # the last SSE event carries both content and stop, so a full generation counts one over
+    assert min(ref["n"]) >= N_DEC, f"control seats came up short: {ref['n']}"
 
     for kv_vmm in (True, False):
         got = _run(CEIL_PRESSURE, kv_vmm, tmp_path / ("press-vmm" if kv_vmm else "press-copy"))
@@ -256,7 +260,7 @@ def test_a_resume_onto_a_reused_id_leaves_the_other_seats_alone(tmp_path):
                     if held > 0 and any(k.get("path") == "vmm" for k in p.values())]
             assert grew, "the pool never grew on the VMM path with rows held" + _why(
                 got["log"], r"\[pool\] \d+ -> \d+ cells \(.*held")
-        assert got["n"] == (N_DEC, N_DEC, N_DEC), \
+        assert min(got["n"]) >= N_DEC, \
             f"kv-vmm={kv_vmm}: seats came up short ({got['n']}, stop {got['stop']})" + _why(
                 got["log"], r"offloaded sequence \d+ mid-flight",
                 r"resumed at \d+ generated tokens", r"giving up the seat")
