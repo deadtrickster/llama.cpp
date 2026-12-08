@@ -884,6 +884,12 @@ struct server_slot {
     // [--spec-device-round] this seat reads its round's verdict from the device's own picks. Config, not state:
     // every seat has it, and a round that cannot (a grammar, pre-sampling logprobs, rejection) falls back
     bool        spec_device_round = false;
+
+    // [--spec-device-round-lazy] the round was bound under the lazy rule: the chain is offloaded although the
+    // sampler carries a lazy grammar or a budget. spec_round_bound tracks that binding, because the mask can
+    // turn on mid-request and the bound chain must be gone before the decode that would need it
+    bool        spec_device_round_lazy = false;
+    bool        spec_round_bound = false;
     std::string admit;                 // how this conversation reached the seat, for the heal line
     bool        draft_poison_pending  = false; // self-test hook: punch the installed draft's rows once
     int32_t     last_spans_task        = -1;    // the last task whose message spans this seat reported
@@ -1297,6 +1303,8 @@ struct server_slot {
             llama_set_sampler(ctx_tgt, seq_id, nullptr);
         }
 
+        spec_round_bound = false;
+
         // clear alora start
         alora_invocation_start = -1;
 
@@ -1315,8 +1323,13 @@ struct server_slot {
     // Bind the backend sampler for `t`, or unbind it. reset() nulls the binding,
     // so both a fresh launch and resume() have to redo it - a resumed slot that
     // skipped this silently fell back to CPU sampling under --backend-sampling.
-    void sampler_bind(const server_task & t) const {
+    void sampler_bind(const server_task & t) {
         llama_sampler * backend = nullptr;
+
+        // a bind is a fresh verdict on the masks: the lazy flag travels with the binding it belongs to, and
+        // nothing written before this point survives it
+        spec_round_bound = false;
+        common_sampler_set_backend_masks_lazy(smpl.get(), false);
 
         if (t.need_sampling() && smpl) {
             const bool need_pre_sample_logits = t.params.sampling.n_probs > 0 && !t.params.post_sampling_probs;
@@ -1326,8 +1339,8 @@ struct server_slot {
             // the round asks for device sampling even when the request did not: a speculative round costs a
             // vocab of logits per verify row on the host. The sampler's own veto still wins - a grammar or a
             // reasoning budget masks the distribution host-side, and a chain bound then would pick a token
-            // that mask never saw
-            use_backend_sampling |= spec_device_round && common_sampler_backend_sampling(smpl.get());
+            // that mask never saw. Under the lazy rule only a mask that is on right now vetoes
+            use_backend_sampling |= spec_device_round && common_sampler_backend_sampling(smpl.get(), spec_device_round_lazy);
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -1337,6 +1350,12 @@ struct server_slot {
 
             if (use_backend_sampling) {
                 backend = common_sampler_get(smpl.get());
+
+                // the round's binding, not the request's own flag: only then does a grammar or a budget sit
+                // in this sampler beside the picks, and common_sampler_sample has to read the state as one
+                // that knows why (it answers with the host chain whenever a mask is on)
+                spec_round_bound = spec_device_round_lazy && !t.params.sampling.backend_sampling;
+                common_sampler_set_backend_masks_lazy(smpl.get(), spec_round_bound);
             }
         }
 
@@ -1506,6 +1525,14 @@ struct server_slot {
                 SLT_INF(*this, "unbind-test: dropping the backend sampler after %d tokens\n", at);
                 llama_set_sampler(ctx_tgt, seq_id, nullptr);
             }
+        }
+
+        // a lazy round's binding outlives its masks: an accept can wake the grammar or start the budget
+        // forcing, and the bound chain picks without the mask the host chain now applies. Unbind before the
+        // decode that batch feeds - the host path runs as today for the rest of the request
+        if (spec_round_bound && !common_sampler_backend_sampling(smpl.get(), true)) {
+            llama_set_sampler(ctx_tgt, seq_id, nullptr);
+            spec_round_bound = false;
         }
 
         bool add_ok = true;
@@ -4982,6 +5009,7 @@ private:
         slot.spec    = spec.get();
         slot.n_ctx   = n_ctx_slot();
         slot.spec_device_round = params_base.speculative.device_round;
+        slot.spec_device_round_lazy = params_base.speculative.device_round_lazy;
 
         slot.mctx                   = mctx;
         slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -11876,10 +11904,12 @@ private:
                     // the device picked every row already, so the verdict is a compare of ints. Rejection and a
                     // replay both need the target's distribution, which only the host path can hand them
                     if (slot.spec_device_round) {
-                        accepted = common_sampler_sample_and_accept_n_backend(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                        enum common_sampler_backend_fallback fb = COMMON_SAMPLER_BACKEND_FALLBACK_NONE;
+
+                        accepted = common_sampler_sample_and_accept_n_backend(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_device_round_lazy, &fb);
 
                         // counted per round, not per token: the flag being on is not the same as it deciding anything
-                        metrics.add_spec_round(!accepted.empty());
+                        metrics.add_spec_round(!accepted.empty(), (int) fb);
                     }
 
                     if (accepted.empty()) {

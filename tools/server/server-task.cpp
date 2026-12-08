@@ -1756,6 +1756,18 @@ std::string server_task_result_metrics::to_metrics() {
             "Speculative: rounds that asked for the device verdict and fell back to the host chain",
             (double) metrics.n_spec_round_fallback
         }, {
+            "spec_rounds_fallback_grammar_total",
+            "Speculative: fallback rounds declined by a grammar mask (trigger seen, or its state cannot be read)",
+            (double) metrics.n_spec_round_fb_grammar
+        }, {
+            "spec_rounds_fallback_budget_total",
+            "Speculative: fallback rounds declined by a reasoning budget that is forcing",
+            (double) metrics.n_spec_round_fb_budget
+        }, {
+            "spec_rounds_fallback_other_total",
+            "Speculative: fallback rounds with no device picks to read (pre-sampling probs, an unbound chain)",
+            (double) metrics.n_spec_round_fb_other
+        }, {
             "prompt_cache_disk_saves_total",
             "Disk prompt cache: Number of prompts saved",
             (double) cache_disk.n_saves

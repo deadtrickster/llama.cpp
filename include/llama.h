@@ -1662,6 +1662,12 @@ extern "C" {
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
 
+    /// Whether a grammar sampler still masks nothing because it has not seen its lazy trigger: true for a lazy
+    /// gbnf grammar awaiting its trigger (and for one that carries no grammar), false once the trigger fired.
+    /// An llguidance sampler exposes no trigger state and always answers false, so a caller that must not be
+    /// fooled by a lazy grammar keeps its veto for it.
+    LLAMA_API bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
