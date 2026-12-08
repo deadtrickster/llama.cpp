@@ -360,10 +360,10 @@ struct server_batch {
     }
 };
 
-// [state-dtype] the flags a state capture on this server carries. --cache-state-dtype decides whether a stored
-// state's recurrent half is bf16, and a capture's size must be priced with the same flags it is written with
+// [state-dtype] the flags a state capture on this server carries. --cache-state-dtype decides what a stored state's
+// recurrent half is kept as, and a capture's size must be priced with the same flags it is written with
 static llama_state_seq_flags state_flags(const common_params & params, llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE) {
-    return params.cache_state_bf16 ? base | LLAMA_STATE_SEQ_FLAGS_STATE_BF16 : base;
+    return server_state_flags(params.cache_state_dtype, base);
 }
 
 // save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save, already
@@ -2867,7 +2867,7 @@ private:
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
             prompt_cache->has_mtmd       = mctx != nullptr;
-            prompt_cache->state_bf16     = params_base.cache_state_bf16;
+            prompt_cache->state_dtype    = params_base.cache_state_dtype;
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
             // position per sequence only at a depth the entry holds a state at
             prompt_cache->state_recurrent = ctx_tgt_has_recurrent_state;

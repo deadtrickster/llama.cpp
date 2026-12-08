@@ -2,9 +2,10 @@
 
 A hybrid model's recurrent state is f32 in memory and it is most of what its records write (production darwin-0:
 checkpoint states 39% + per-record partial states 32% of the disk tier's bytes, rows 26%). bf16 halves exactly that
-stream; the attention rows are left alone. Every state blob names its own dtype per section, so a record written
-either way restores under either setting - the flag only decides what a write produces - and a record whose state is
-narrow carries a version of its own (v10) so an older build leaves it alone instead of failing the restore.
+stream and f8_e4m3 quarters it (one absmax float scale in front of each row); the attention rows are left alone.
+Every state blob names its own dtype per section, so a record written in any of them restores under any setting -
+the flag only decides what a write produces - and a record whose state is narrow carries a version of its own (v10
+for bf16, v11 for f8) so an older build leaves it alone instead of failing the restore.
 """
 
 import glob
@@ -31,8 +32,9 @@ INSTALLED = re.compile(r"plus ([0-9.]+) MiB of non-row state")
 # the checkpoint states a record carries, one size each: "record depths:[n=19, 177212 B] [n=21, 177212 B]"
 CKPT_SIZES = re.compile(r"\[n=(\d+), (\d+) B\]")
 
-RECORD_VERSION_STATE16 = 10
 RECORD_VERSION_F32      = 9
+RECORD_VERSION_STATE16  = 10
+RECORD_VERSION_F8       = 11
 
 
 def make_server(cache_dir: str, log: str, dtype: str | None) -> ServerProcess:
@@ -131,9 +133,10 @@ def state_of(log_text: str) -> tuple[int, float, float]:
 
 
 def test_the_record_says_which_dtype_its_state_carries(tmp_path):
-    """v9 holds an f32 state, v10 a bf16 one: an older build meets the version and leaves the file alone rather
-    than failing a restore half way through it"""
-    for dtype, want in (("f32", RECORD_VERSION_F32), ("bf16", RECORD_VERSION_STATE16)):
+    """v9 holds an f32 state, v10 a bf16 one and v11 an f8 one: an older build meets the version and leaves the file
+    alone rather than failing a restore half way through it"""
+    for dtype, want in (("f32", RECORD_VERSION_F32), ("bf16", RECORD_VERSION_STATE16),
+                        ("f8", RECORD_VERSION_F8)):
         cache_dir = str(tmp_path / f"cache-{dtype}")
         os.makedirs(cache_dir)
         log = str(tmp_path / f"{dtype}.log")
@@ -230,3 +233,87 @@ def test_a_bf16_record_still_restores_under_f32(tmp_path):
     assert RESTORED.search(text), "a bf16 record did not restore under --cache-state-dtype f32:\n" + \
         "\n".join(line for line in text.splitlines() if "L2:" in line)[-2000:]
     assert content == wrote, "the conversation came back as different tokens"
+
+
+def test_an_f8_state_quarters_the_stream_and_comes_back(tmp_path):
+    """the same conversation written f32 and f8: each row of the recurrent half is one absmax scale and one byte per
+    element, so the state sections come out at about a quarter - and the widened state restores the conversation"""
+    out = {}
+
+    for dtype in ("f32", "f8"):
+        cache_dir = str(tmp_path / f"cache-{dtype}")
+        os.makedirs(cache_dir)
+        wlog = str(tmp_path / f"{dtype}-write.log")
+
+        write_conversation(cache_dir, wlog, dtype)
+        files = wait_for_records(cache_dir)
+        assert files, f"the {dtype} session wrote no record:\n{read_log(wlog)[-2000:]}"
+
+        tokens, total_mib, main_mib = state_of(read_log(wlog))
+
+        rlog = str(tmp_path / f"{dtype}-read.log")
+        restored_content, rtext = restore_conversation(cache_dir, rlog, dtype)
+
+        assert RESTORED.search(rtext), (f"a {dtype} record did not restore:\n"
+                                        + "\n".join(line for line in rtext.splitlines() if "L2:" in line)[-2000:])
+
+        sizes = [int(n) for _, n in CKPT_SIZES.findall(rtext)]
+        assert sizes, "the restore named no checkpoint state sizes"
+
+        out[dtype] = {
+            "tokens":     tokens,
+            "main_mib":   main_mib,
+            "file_bytes": sum(os.path.getsize(p) for p in files),
+            "ckpt_bytes": max(sizes),
+            "content":    restored_content,
+            "processed":  int(RESTORED.search(rtext).group(1)),
+        }
+
+    f32, f8 = out["f32"], out["f8"]
+
+    assert f32["tokens"] == f8["tokens"], f"the two sessions wrote different conversations: {out}"
+    assert f8["processed"] == f32["processed"], f"the f8 restore covered a different depth: {out}"
+
+    # a quarter of the r, s and PLE rows plus the scale byte of each row and the framing, which does not narrow
+    assert f8["main_mib"] < f32["main_mib"] * 0.45, f"the f8 main section did not quarter: {out}"
+    assert f8["ckpt_bytes"] < f32["ckpt_bytes"] * 0.45, f"the f8 checkpoint state did not quarter: {out}"
+
+
+def test_an_f32_record_still_restores_under_f8(tmp_path):
+    """a record whose sections are tagged f32 is read as f32 whatever this build would have written: the flag is a
+    write-time choice, so turning it on does not cost the records already on disk"""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    wrote = write_conversation(cache_dir, str(tmp_path / "write.log"), "f32")
+    files = wait_for_records(cache_dir)
+    assert files, "the f32 session wrote no record"
+    assert record_version(files[0]) == RECORD_VERSION_F32
+
+    content, text = restore_conversation(cache_dir, str(tmp_path / "read.log"), "f8")
+
+    assert RESTORED.search(text), "an f32 record did not restore under --cache-state-dtype f8:\n" + \
+        "\n".join(line for line in text.splitlines() if "L2:" in line)[-2000:]
+    assert content == wrote, "an f32 state read under the f8 flag answered differently"
+
+
+def test_an_f8_record_restores_under_either_flag(tmp_path):
+    """the read side takes the dtype from the section's tag, so an f8 record installs the same widened floats under
+    either flag. That is the equality this can assert exactly: the quantization error is the same in both readers,
+    so the two lifetimes have to agree token for token even where the f32 one need not"""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    write_conversation(cache_dir, str(tmp_path / "write.log"), "f8")
+    files = wait_for_records(cache_dir)
+    assert files, "the f8 session wrote no record"
+    assert record_version(files[0]) == RECORD_VERSION_F8
+
+    under_f8, text_f8 = restore_conversation(cache_dir, str(tmp_path / "read-f8.log"), "f8")
+    under_f32, text_f32 = restore_conversation(cache_dir, str(tmp_path / "read-f32.log"), "f32")
+
+    for label, text in (("f8", text_f8), ("f32", text_f32)):
+        assert RESTORED.search(text), f"an f8 record did not restore under {label}:\n" + \
+            "\n".join(line for line in text.splitlines() if "L2:" in line)[-2000:]
+
+    assert under_f8 == under_f32, "an f8 record read under the two flags gave different answers"

@@ -4036,7 +4036,7 @@ public:
 
             narrowed.resize(winfo.size);
             ggml_backend_tensor_get(winfo.tensor, narrowed.data(), winfo.offset, winfo.size);
-            llama_io_narrow(narrowed.data(), winfo.size, base_ptr + winfo.data_offset);
+            llama_io_narrow(winfo.tensor, winfo.type, narrowed.data(), winfo.size, base_ptr + winfo.data_offset);
         }
     }
 
@@ -4119,7 +4119,7 @@ public:
             if (rinfo.type != rinfo.tensor->type) {
                 // a narrowed row: the batched set copies raw bytes, so it cannot be the one that widens
                 widened.resize(llama_io_loaded_size(rinfo.tensor, rinfo.size, rinfo.type));
-                llama_io_widen(base_ptr + rinfo.data_offset, rinfo.size, widened.data());
+                llama_io_widen(rinfo.tensor, rinfo.type, base_ptr + rinfo.data_offset, rinfo.size, widened.data());
                 ggml_backend_tensor_set(rinfo.tensor, widened.data(), rinfo.offset, widened.size());
                 continue;
             }
@@ -4220,7 +4220,7 @@ public:
         temp_buffer.resize(size);
         narrowed.resize(n);
         ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        llama_io_narrow(temp_buffer.data(), size, narrowed.data());
+        llama_io_narrow(tensor, type, temp_buffer.data(), size, narrowed.data());
         write(narrowed.data(), n);
     }
 
@@ -4260,7 +4260,7 @@ public:
         temp_buffer.resize(size);
         widened.resize(n);
         read(temp_buffer.data(), size);
-        llama_io_widen(temp_buffer.data(), size, widened.data());
+        llama_io_widen(tensor, type, temp_buffer.data(), size, widened.data());
         ggml_backend_tensor_set(tensor, widened.data(), offset, n);
     }
 
