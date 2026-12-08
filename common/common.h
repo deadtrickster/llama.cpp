@@ -414,6 +414,11 @@ struct common_params_speculative {
     // backend did not sample (grammar, pre-sampling logprobs, an unsupported chain) falls back to the host path.
     bool device_round = false;
 
+    // Decide rounds for requests that carry a lazy grammar or a reasoning budget: while the grammar has not seen
+    // its trigger and the budget is not forcing, nothing masks and the device can still decide the round. The
+    // round stops at the row whose acceptance turns a mask on, and the host path runs as today from there.
+    bool device_round_lazy = false;
+
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 

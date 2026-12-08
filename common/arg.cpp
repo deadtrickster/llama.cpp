@@ -5256,6 +5256,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DEVICE_ROUND"));
     add_opt(common_arg(
+        {"--spec-device-round-lazy"},
+        {"--no-spec-device-round-lazy"},
+        string_format("[spec] let --spec-device-round decide rounds for requests carrying a lazy grammar or a "
+            "reasoning budget (default: %s). While the grammar has not seen its trigger and the budget is not "
+            "forcing, nothing masks and the device still decides; the round stops at the row whose acceptance "
+            "turns a mask on and the host path runs as today from there. A non-lazy grammar (forced tool call, "
+            "response_format) and an llguidance grammar stay on the host",
+            params.speculative.device_round_lazy ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.device_round_lazy = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DEVICE_ROUND_LAZY"));
+    add_opt(common_arg(
         {"--spec-cost-depth"}, "N",
         string_format("[spec] choose each round's draft depth by measured tokens per ms over 1..min(N, --spec-draft-n-max), "
             "0 = off (default: %d). A per-round cost table is filled from the measured draft and verify time of each "

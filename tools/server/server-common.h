@@ -657,6 +657,12 @@ struct server_metrics {
     uint64_t n_spec_round_device   = 0;
     uint64_t n_spec_round_fallback = 0;
 
+    // the fallback split by why the device declined, so an agent workload can tell a mask that fired mid-reply
+    // from a round that never had picks at all (see common_sampler_backend_fallback)
+    uint64_t n_spec_round_fb_grammar = 0;
+    uint64_t n_spec_round_fb_budget  = 0;
+    uint64_t n_spec_round_fb_other   = 0;
+
     // live counters, moved after every successful decode of the main batch: the totals above are only settled
     // when a request finishes, so a long prefill would read as one jump instead of as work in progress
     uint64_t batch_prompt_tokens = 0; // prompt tokens decoded
@@ -670,11 +676,18 @@ struct server_metrics {
         batch_decode_us     += t_us;
     }
 
-    void add_spec_round(bool decided_on_device) {
+    void add_spec_round(bool decided_on_device, int fallback_reason = 0) {
         if (decided_on_device) {
             n_spec_round_device++;
         } else {
             n_spec_round_fallback++;
+
+            // 1 = grammar masks, 2 = budget forcing, 3 (or anything else) = no device rows
+            switch (fallback_reason) {
+                case 1:  n_spec_round_fb_grammar++; break;
+                case 2:  n_spec_round_fb_budget++;  break;
+                default: n_spec_round_fb_other++;   break;
+            }
         }
     }
 
