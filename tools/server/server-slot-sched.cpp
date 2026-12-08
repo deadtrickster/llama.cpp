@@ -6266,7 +6266,7 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     return true;
 }
 
-bool server_prompt_cache::refresh_peers() {
+bool server_prompt_cache::refresh_peers(bool force) {
     // a peer writes while this replica runs, and the record it wrote is the conversation a failover needs: one listing at startup left production reprefilling 130k tokens the peer had on disk
     if (peer_refresh_ms <= 0 || disk_dir.empty()) {
         return false;
@@ -6280,8 +6280,9 @@ bool server_prompt_cache::refresh_peers() {
 
     const int64_t now = ggml_time_us();
 
-    // the rate limit is what keeps a burst of misses from stat-ing every peer file per request
-    if (peer_listed_us > 0 && now - peer_listed_us < (int64_t) peer_refresh_ms * 1000) {
+    // the rate limit is what keeps a burst of misses from stat-ing every peer file per request; a read that
+    // found the file it was sent for gone is not a burst, its answer is in the listing
+    if (!force && peer_listed_us > 0 && now - peer_listed_us < (int64_t) peer_refresh_ms * 1000) {
         return false;
     }
 
@@ -6298,6 +6299,11 @@ bool server_prompt_cache::refresh_peers() {
 
     std::map<std::string, uint64_t> pack_sizes;
     std::set<std::string>           indexed;
+
+    // what this listing can see, per directory it completed: a view of a file the peer reaped under a deeper
+    // record keeps winning the match, and every request that takes it pays a read that cannot land
+    std::set<std::string> peer_present;
+    std::set<std::string> listed_dirs;
 
     for (const auto & state : states) {
         if (state.from_peer) {
@@ -6339,6 +6345,8 @@ bool server_prompt_cache::refresh_peers() {
                 continue;
             }
 
+            peer_present.insert(entry.path().string());
+
             if (indexed.count(entry.path().string()) != 0) {
                 continue;
             }
@@ -6362,6 +6370,32 @@ bool server_prompt_cache::refresh_peers() {
             c.mtime = (int64_t) mtime.time_since_epoch().count();
             found.push_back(std::move(c));
         }
+
+        if (!ec) {
+            listed_dirs.insert(std::filesystem::path(dir).lexically_normal().string());
+        }
+    }
+
+    // a directory this listing walked completely and did not hold the file in: the peer unlinked it, and the
+    // view of it is worth nothing here. Directories the listing could not walk are left alone, with their views
+    size_t n_gone = 0;
+
+    for (auto it = states.begin(); it != states.end();) {
+        if (!it->from_peer) {
+            ++it;
+            continue;
+        }
+
+        const std::string dir_of = std::filesystem::path(it->spill_path).parent_path().lexically_normal().string();
+
+        if (listed_dirs.count(dir_of) == 0 || peer_present.count(it->spill_path) != 0) {
+            ++it;
+            continue;
+        }
+
+        SRV_INF(" - L2: peer refresh: %s is gone - dropping the view of it\n", it->spill_path.c_str());
+        it = erase(it);
+        n_gone++;
     }
 
     // the packs first: a record indexed below names groups, and the store has to be able to read them
@@ -6392,13 +6426,13 @@ bool server_prompt_cache::refresh_peers() {
         }
     }
 
-    if (n_new > 0 || packs_changed) {
-        SRV_INF(" - L2: peer refresh: %zu new record%s indexed (%.3f MiB), %zu unreadable, %zu group%s read back from the packs, in %.1f ms\n",
-                n_new, n_new == 1 ? "" : "s", n_bytes / (1024.0 * 1024.0), n_unreadable,
+    if (n_new > 0 || packs_changed || n_gone > 0) {
+        SRV_INF(" - L2: peer refresh: %zu new record%s indexed (%.3f MiB), %zu unreadable, %zu vanished, %zu group%s read back from the packs, in %.1f ms\n",
+                n_new, n_new == 1 ? "" : "s", n_bytes / (1024.0 * 1024.0), n_unreadable, n_gone,
                 n_groups, n_groups == 1 ? "" : "s", (ggml_time_us() - now) / 1000.0);
     }
 
-    return n_new > 0;
+    return n_new > 0 || n_gone > 0;
 }
 
 void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new) {
@@ -6826,6 +6860,26 @@ static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key) {
+    // a peer supersedes records while we run: the deeper one lands and the older file it replaces is unlinked
+    // under it. A view of that file must not cost the whole prompt - drop it, re-list past the rate limit, and
+    // let the record that superseded it, or the next best entry, answer. Own records keep the
+    // discard-and-prefill behaviour
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        bool peer_dead = false;
+
+        const bool untouched = load_once(prompt, tokens_new, lora_new, ctx_tgt, ctx_dft, id_slot, not_ready, fetch_key, &peer_dead);
+
+        if (!peer_dead) {
+            return untouched;
+        }
+
+        refresh_peers(true);
+    }
+
+    return true;
+}
+
+bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead) {
     int lcp_best = 0;
 
     loaded_groups.clear();
@@ -6892,6 +6946,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 drop_fetch(staged);
                 if (staged->corrupt) {
                     SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
+                    if (peer_dead != nullptr && it_best->from_peer) {
+                        std::error_code ec_gone;
+                        *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
+                    }
                     erase(it_best);
                 } else {
                     // a transient failure (allocation, io, a cancel, a stop) keeps the record: this turn prefills
@@ -6940,6 +6998,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
             if (read == L2_READ_CORRUPT) {
                 SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
+                if (peer_dead != nullptr && it_best->from_peer) {
+                    std::error_code ec_gone;
+                    *peer_dead = !std::filesystem::exists(it_best->spill_path, ec_gone);
+                }
                 erase(it_best);
                 return true; // nothing restored
             }
