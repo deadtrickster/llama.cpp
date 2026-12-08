@@ -804,9 +804,10 @@ struct server_prompt_cache {
     // the nearest depth a record names; it is gated on --cache-shed-unwritten-ckpt and stays off by default
     bool shed_unwritten_ckpt();
 
-    // [budget] the cheapest rung of all: the RAM of an entry whose record already holds it is a copy of a file, so
-    // it goes before anything is degraded or written. Oldest first; false when no entry is both mirrored and resident
-    bool shed_recorded();
+    // [budget] the cheapest rung of all: the RAM of the entries whose record already holds them is a copy of a
+    // file, so it goes before anything is degraded or written. Oldest first, up to `want` bytes and one at least;
+    // returns the bytes freed, so a ceiling can spend it against its own deficit
+    size_t shed_recorded(size_t want);
 
     // make room in the RAM tier for `need` more bytes, by the rungs in the order they cost: the RAM of an entry a
     // record already holds (a read at the next restore, no fidelity, no write), then a rung of fidelity off a
