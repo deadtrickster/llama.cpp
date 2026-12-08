@@ -92,6 +92,8 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.cache_spill_checkpoint_mib = 8
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    # the rule ships off; these cases are about what it does when a release turns it on
+    sp.cache_near_superseded = 95
     for k, v in kw.items():
         setattr(sp, k, v)
     return sp
@@ -119,6 +121,8 @@ def make_media_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.idle_write_seconds = 1
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    # the rule ships off; these cases are about what it does when a release turns it on
+    sp.cache_near_superseded = 95
     for k, v in kw.items():
         setattr(sp, k, v)
     return sp

@@ -817,7 +817,7 @@ struct common_params {
     // 0-2 superseded records among 496 files (814 GiB) while the budget had no room for other conversations.
     // A restore of the older record's prompt still runs, from the longer one, and re-prefills only its tail.
     // 0 = off: only exact prefixes are superseded, which is what the tier did before this
-    int32_t cache_near_superseded_pct = 95;
+    int32_t cache_near_superseded_pct = 0;
     // [near-superseded] and at least this many of the older record's tokens must be covered, so two short prompts
     // that happen to begin alike are not one conversation. 0 = no floor
     int32_t cache_near_superseded_min_tokens = 1024;
