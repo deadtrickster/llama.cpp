@@ -527,6 +527,9 @@ struct common_params {
     int32_t pool_admit_policy     = 0;     // [pool-admit] 0 = the newcomer waits, 1 = the runner is suspended for it
     int32_t pool_turn_tokens      = 0;     // [pool-admit] tokens a resumed generation may run before it can be taken again (0 = off)
     int32_t pool_grow_refuse_ms   = 250;   // [pool] how long a refused grow is remembered (0 = re-price it every tick)
+    // [pool-restore-evict] a restore refused by the launch ladder keeps driving the batch path's own routine
+    // (pool_make_room) for itself until the record fits or nothing can move. see --pool-restore-evict
+    bool    pool_restore_evict    = false;
     // [pool-restore-wait] a restore refused for cells defers its launch and retries instead of prefilling from 0,
     // bounded by the prefill it replaces and capped by this (0 = off). see --pool-restore-wait-ms
     int32_t pool_restore_wait_ms  = 0;

@@ -3346,6 +3346,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_GROW_REFUSE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-restore-evict"},
+            "[pool-restore-evict] a state restore the launch ladder refuses keeps driving the batch path's\n"
+            "own room-making routine (evict, offload, park, suspend - the rungs the prompt's prefill chunks\n"
+            "ride) until the record fits or nothing can move: a restore never loses to the prefill of the\n"
+            "same request. The bounded wait applies after it, as the last rung. (default: disabled)",
+            [](common_params & params) {
+                params.pool_restore_evict = true;
+            }
+        ).set_env("LLAMA_ARG_POOL_RESTORE_EVICT").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-restore-wait-ms"}, "N",
             string_format(
                 "[pool-restore-wait] a state restore the pool refuses for cells defers its launch and waits\n"
