@@ -446,3 +446,126 @@ def test_a_ladder_degrade_does_not_unlink_a_peers_record(tmp_path):
     assert peer_files(peer) == before, \
         (f"a ladder degrade unlinked a peer's record: {sorted(peer_files(peer))} against {sorted(before)}\n" +
          "\n".join([l for l in text.splitlines() if "degraded" in l or "not removing" in l][-4:]))
+
+
+EXTRA = " The river wind turned over three smooth stones and the boats creaked. "
+OWL = " Then the owl woke twice and sang."
+
+
+def tokenize_ids(server: ServerProcess, text: str, add_bos: bool) -> list[int]:
+    """the supersede chain is built from token ids: this dummy tokenizer re-tokenizes a concatenated string
+    differently from the concatenation of its parts, and an exact-prefix supersede is about the ids"""
+    for _ in range(20):
+        res = server.make_request("POST", "/tokenize", data={
+            "content": text, "add_special": add_bos, "parse_special": True})
+        if res.status_code == 200 and res.body.get("tokens"):
+            return res.body["tokens"]
+        time.sleep(0.5)
+    pytest.fail(f"/tokenize never answered: {res.status_code} {res.body}")
+
+
+def complete_ids(server: ServerProcess, ids: list[int], n_predict: int) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": ids, "n_predict": n_predict, "cache_prompt": True})
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body
+
+
+def record_tokens(path: str) -> int:
+    """the token count a record's name carries: the tip it was written at"""
+    return int(os.path.basename(path).split("-")[3])
+
+
+def test_a_superseded_peer_record_does_not_cost_the_prompt(tmp_path):
+    """A peer supersedes a conversation while this replica holds the older record indexed: the deeper one lands
+    and the file we point at is unlinked under it. Taking that dead view failed the read, discarded the entry
+    and prefilled the whole prompt, although the peer's deeper record covers nearly all of it."""
+    peer = str(tmp_path / "peer")
+    os.makedirs(peer)
+
+    tk = make_server(peer, str(tmp_path / "tk.log"))
+    tk.start()
+    try:
+        ids1 = tokenize_ids(tk, PROMPT, True)
+        ids_extra = tokenize_ids(tk, EXTRA, False)
+        ids_owl = tokenize_ids(tk, OWL, False)
+    finally:
+        tk.stop()
+    # the tokenizer pass never completed, but a startup snapshot could still land: start the chain clean
+    shutil.rmtree(peer)
+    os.makedirs(peer)
+
+    # pass 1: R1 = ids1 with no reply, so the record ends exactly at the tip
+    sp = make_server(peer, str(tmp_path / "p1.log"))
+    sp.start()
+    try:
+        complete_ids(sp, ids1, 0)
+        wait_for_packs(peer)
+    finally:
+        sp.stop()
+    r1 = glob.glob(os.path.join(peer, "l2p-*.spill"))
+    assert len(r1) == 1, f"precondition: pass 1 left these records: {r1}"
+
+    # the reader indexes R1 now and re-lists far outside this test - that is the stale view
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_peer_refresh_ms=600000)
+    server.start()
+    try:
+        # pass 2: the deeper record of the same conversation, again ending at the tip
+        sp = make_server(peer, str(tmp_path / "p2.log"))
+        sp.start()
+        try:
+            complete_ids(sp, ids1 + ids_extra, 0)
+            wait_for_packs(peer)
+        finally:
+            sp.stop()
+
+        records = glob.glob(os.path.join(peer, "l2p-*.spill"))
+        assert r1[0] not in records, \
+            f"precondition: the peer kept R1, nothing superseded it: {sorted(records)}"
+        assert any(record_tokens(p) >= len(ids1) + len(ids_extra) for p in records), \
+            f"precondition: no record covers the deeper tip: {sorted(records)}"
+
+        # a request past the dead record's tip: the peer's deeper record covers all but the tail of it
+        body = complete_ids(server, ids1 + ids_extra + ids_owl, 4)
+        cache_n = body["timings"]["cache_n"]
+        text = open(str(tmp_path / "mine.log")).read()
+        assert cache_n > 0, \
+            (f"the dead peer view cost the whole prompt: cache_n {cache_n} of "
+             f"{len(ids1) + len(ids_extra) + len(ids_owl)} tokens, while the peer's deeper record is on disk\n"
+             + "\n".join([l for l in text.splitlines() if "L2:" in l][-8:]))
+    finally:
+        server.stop()
+
+
+def test_a_peer_record_the_peer_unlinks_is_forgotten_at_the_next_refresh(tmp_path):
+    """The refresh indexed records it had not seen and never dropped the ones whose file the peer unlinked: a
+    dead view stayed in the index, kept winning the match, and every request that took it paid a failed read."""
+    peer = str(tmp_path / "peer")
+    write_a_conversation(peer, str(tmp_path / "peer.log"))
+    records = glob.glob(os.path.join(peer, "l2p-*.spill"))
+    assert records, "precondition: the peer wrote no record"
+
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_peer_refresh_ms=200)
+    server.start()
+    try:
+        assert complete(server, PROMPT)["timings"]["cache_n"] > 0, "precondition: nothing was restored from the peer"
+
+        # the peer reaps the record under its own budget: from here the view points at nothing
+        os.remove(records[0])
+
+        # an unrelated prompt misses, so the next refresh walks the directory without the file in it
+        complete(server, PROMPT_OTHER + " Deck 3 sat above the waterline. " * 3, n_predict=2)
+
+        text = ""
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            text = open(str(tmp_path / "mine.log")).read()
+            if "dropping the view" in text:
+                break
+            time.sleep(0.2)
+
+        assert "dropping the view" in text, \
+            ("a peer record the peer unlinked stayed indexed: the refresh only ever adds\n"
+             + "\n".join([l for l in text.splitlines() if "peer refresh" in l][-4:]))
+    finally:
+        server.stop()
