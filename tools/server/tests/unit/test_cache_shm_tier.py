@@ -61,6 +61,12 @@ def make_server(cache_dir: str, log: str, region: str | None, shape: str = "whol
     # needs is the one written when the reply ends, in `whole` shape - one file whose sections the manifest names
     sp.cache_write_at_reply_end = "on"
     sp.cache_record_shape = shape
+    # rel-31+ turns the reply-end record into a tail-only record when an older record already covers the prefix,
+    # and release_superseded then drops that older record - which leaves a record only its covered predecessor
+    # could restore (reproduced with no region at all, so it is the base's covered release, tested in its own
+    # suite). These tests are about what the region costs and returns, so the disk control is measured against
+    # self-contained records.
+    sp.cache_covered_release = False
     if region is not None:
         sp.cache_ram_shared = region
         sp.cache_ram_shared_mib = REGION_MIB
@@ -351,6 +357,10 @@ def deficit_server(cache_dir: str, log: str, region: str) -> ServerProcess:
     sp = suspend_server(cache_dir, log, region, deficit=True)
     sp.n_ctx = 1024               # the room the two conversations below must not have between them
     sp.no_cache_idle_slots = True # else the launch-time save of the idle slot masks the purge path
+    # from rel-31 on, a purge that does not hold its tip writes its record itself, and a file-backed entry gives
+    # rung 1 nothing to drop. Hold-tip keeps the purged state a resident entry, and the mirror above is what puts
+    # its record on disk: the resident-and-on-disk pair is exactly what rung 1 may give back.
+    sp.cache_hold_tip = True
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": "1000"}
     return sp
 
@@ -615,6 +625,170 @@ def test_a_suspended_generation_goes_to_disk_before_its_lease_does(tmp_path):
         assert run["a_n"] == SUSPEND_GEN, f"A came back short: {run['a_n']} of {SUSPEND_GEN}"
         assert run["a"] == ctrl["a"], \
             "the state that went through a record did not come back as it went in: A's completion differs"
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def test_a_writer_killed_mid_publish_costs_the_disk_nothing(tmp_path):
+    """Crash safety at server level, where the seqlock is only half the story: the record must already be on its
+    name before the region sees it, so a process killed by the publish fault hook leaves a complete file and
+    nothing readable in the region. The next replica restores that file and answers exactly as one with no region
+    at all - the crash costs speed and nothing else."""
+    region = region_name("killed")
+    path = region_path(region)
+    if os.path.exists(path):
+        os.unlink(path)
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    try:
+        # A dies inside its first publish, which is the record's MAIN section - and a publish only starts after
+        # the rename onto the record's name, so the file is complete when the process is not
+        log_a = str(tmp_path / "a.log")
+        sp = make_server(cache_dir, log_a, region)
+        sp.env = {**sp.env, "LLAMA_SERVER_SHM_FAULT": "publish", "LLAMA_SERVER_SHM_FAULT_MIB": "0"}
+        sp.start()
+        try:
+            complete_turn(sp, PROMPT)
+            # a health round-trip before the signal: one run caught a SIGTERM landing inside the reply's tail
+            # never reaching the handler (no "cleaning up" line, no spill, for the whole wait). The settle puts
+            # the loop back at accept - the state a real shutdown lands in - and the fault is deterministic there.
+            try:
+                sp.make_request("GET", "/health")
+            except Exception:
+                pass
+        finally:
+            # write-through off and a tier that fits keep the reply-end save resident, so the record - and its
+            # publish - leave with the shutdown spill: terminate the server and let the fault catch that publish.
+            # The exit code is the claim here, and ServerProcess.stop() discards it, so the wait is done directly.
+            sp.process.terminate()
+            try:
+                rc = sp.process.wait(30)
+            except Exception:
+                rc = None
+        assert rc == 70, f"the faulted writer exited {rc}, expected 70 (the fault hook's _exit)\n" + \
+            "\n".join(log_lines(read_log(log_a), "L2:", "SHM", "[shm]")[-15:])
+
+        files = spill_files(cache_dir)
+        assert files, \
+            "the killed writer took its record with it: the rename is supposed to precede the publish, not follow it\n" + \
+            "\n".join(log_lines(read_log(log_a), "L2:", "SHM", "[shm]")[-15:])
+        conversation = spill_token_ids(max(files, key=lambda p: os.path.getsize(p)))
+
+        # B on the same region: the torn publish is invisible (no shm-restore line), the disk tier answers, and
+        # the region itself is still usable - B's own next record publishes over the reaped run without trouble
+        b_log = str(tmp_path / "b.log")
+        b = make_server(cache_dir, b_log, region)
+        b.start()
+        try:
+            timings_b, answer_b = complete_turn(b, conversation)
+            timings_b2, _ = complete_turn(b, PROMPT2)
+        finally:
+            b.stop()
+
+        text_b = read_log(b_log)
+        assert timings_b["cache_n"] > 0, \
+            "the record the killed writer left did not restore:\n" + "\n".join(log_lines(text_b, "L2:", "restored")[-15:])
+        assert not SHM_RESTORE.search(text_b), \
+            "a half-published entry answered as if it were one:\n" + "\n".join(log_lines(text_b, "[shm]", "L2:")[-15:])
+        assert timings_b2["cache_n"] == 0 and timings_b2["prompt_n"] > 0, \
+            f"a second conversation did not serve on the region the crash touched: {timings_b2}"
+
+        # control: no region at all, same disk tier - the crash may cost a restore's speed, never its answer
+        c_log = str(tmp_path / "c.log")
+        c = make_server(cache_dir, c_log, None)
+        c.start()
+        try:
+            timings_c, answer_c = complete_turn(c, conversation)
+        finally:
+            c.stop()
+
+        assert timings_c["cache_n"] > 0, "the control restore found nothing either"
+        assert answer_b == answer_c, \
+            f"the killed writer changed what the tier returns: {answer_b!r} vs {answer_c!r}"
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def test_a_foreign_model_on_one_region_sees_none_of_its_entries(tmp_path):
+    """The geometry key is in the shared index because the named key is the record's own name, and that name
+    carries the model key. A second, different model pointed at the same region and the same cache dir must find
+    nothing parked for it, restore nothing, and answer exactly as it would with an empty region - a foreign
+    entry has no key it can be asked under."""
+    region = region_name("foreign")
+    path = region_path(region)
+    if os.path.exists(path):
+        os.unlink(path)
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+
+    try:
+        a_log = str(tmp_path / "a.log")
+        a = make_server(cache_dir, a_log, region)
+        a.start()
+        try:
+            complete_turn(a, PROMPT)
+        finally:
+            a.stop()
+
+        assert spill_files(cache_dir), "the owner parked nothing for the foreign model to be tempted by"
+
+        def foreign(log: str, with_region: bool):
+            # a different architecture over the same region and cache dir: nothing of A's is keyed for it
+            sp = ServerPreset.stories15m_moe()
+            sp.n_gpu_layer = 0
+            sp.n_slots = 1
+            sp.temperature = 0.0
+            sp.cache_ram = RAM_MIB
+            sp.slot_save_path = cache_dir
+            sp.cache_disk = 256
+            sp.cache_write_at_reply_end = "on"
+            sp.cache_record_shape = "whole"
+            if with_region:
+                sp.cache_ram_shared = region
+                sp.cache_ram_shared_mib = REGION_MIB
+                sp.cache_ram_host_floor_mib = 0
+            sp.log_path = log
+            sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": "2000"}
+            return sp
+
+        b_log = str(tmp_path / "b.log")
+        b = foreign(b_log, True)
+        b.start()
+        try:
+            probe = b.make_request("POST", "/v1/cache/probe", data={"prompt": PROMPT})
+            timings_b, answer_b = complete_turn(b, PROMPT)
+        finally:
+            b.stop()
+
+        text_b = read_log(b_log)
+        assert SHM_ATTACHED.search(text_b), \
+            "the foreign server never attached the region, so this proves nothing:\n" + \
+            "\n".join(log_lines(text_b, "[shm]", "SHM"))
+        if probe.status_code == 200:
+            assert tier_tokens(probe.body, "shm") == 0, \
+                f"a foreign model was offered another model's entries: {probe.body}"
+        assert timings_b["cache_n"] == 0, \
+            "the foreign model restored a record whose geometry key is not its own:\n" + \
+            "\n".join(log_lines(text_b, "L2:", "restored")[-15:])
+        assert not SHM_RESTORE.search(text_b), \
+            "a restore claimed shared-RAM bytes for a model that parked none:\n" + \
+            "\n".join(log_lines(text_b, "[shm]", "L2:")[-15:])
+
+        c_log = str(tmp_path / "c.log")
+        c = foreign(c_log, False)
+        c.start()
+        try:
+            _, answer_c = complete_turn(c, PROMPT)
+        finally:
+            c.stop()
+
+        assert answer_b == answer_c, \
+            f"a region of foreign entries changed the answer: {answer_b!r} vs {answer_c!r}"
     finally:
         if os.path.exists(path):
             os.unlink(path)
