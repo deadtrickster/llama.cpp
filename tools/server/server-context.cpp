@@ -975,8 +975,8 @@ struct server_slot {
 
     // [mover] `not_ready`: the record is being read on the mover thread and the caller must hand the seat back and
     // defer the task. False is a completed attempt - restored, or a miss that prefills
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, size_t cells_admitted, bool * not_ready, uint64_t * fetch_key) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, cells_admitted);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, size_t cells_avail, size_t n_seqs, bool * not_ready, uint64_t * fetch_key) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, cells_avail, n_seqs);
         if (res) {
             // [draft-heal] a new admission starts a clean window, and the heal line reports how the conversation
             // reached the seat: lying in it, from a whole-state record, or from row groups
@@ -5475,7 +5475,7 @@ private:
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
     // attempted as before
-    bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms, size_t * admitted = nullptr) {
+    bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -5497,11 +5497,6 @@ private:
             const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
             if (cur == nullptr) {
                 return 0;
-            }
-            // what the room is being made for: eviction can change the pick, and the entry priced last is the one
-            // the restore will install
-            if (admitted != nullptr) {
-                *admitted = cur->prompt.tokens.size();
             }
             const size_t need = cur->prompt.tokens.size() + 1 + slots.size();
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
@@ -6121,11 +6116,17 @@ private:
             // comparison in the log and nothing else, and its entry stays on disk for the next turn instead
             // of being read and then refused by the KV cache
             bool load_now = do_load;
-            size_t admitted_cells = 0;
+            size_t cells_avail = 0;
             if (load_now) {
                 int64_t restore_wait_ms = task.restore_wait_deadline_ms;
-                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &admitted_cells);
+                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms);
                 task.restore_wait_deadline_ms = restore_wait_ms;
+                if (load_now && params_base.kv_unified) {
+                    // [pool] what a retry may install into: the cells free right now plus this seat's own bound cells,
+                    // which the install frees before it writes. The room check priced the entry find() picks; the record
+                    // that superseded it is deeper, and the retry is allowed whatever the room actually holds
+                    cells_avail = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
+                }
                 if (!load_now && restore_wait_ms != 0) {
                     // [pool-restore-wait] the pool is short: the caller gives the seat back and defers the task,
                     // as it does for a record still being read on the mover thread. The launch is retried when
@@ -6138,7 +6139,7 @@ private:
 
             bool not_ready = false;
 
-            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, admitted_cells, &not_ready, fetch_key)) {
+            if (load_now && !slot.prompt_load(*prompt_cache, task.tokens, lora, cells_avail, slots.size(), &not_ready, fetch_key)) {
                 slot.prompt_clear();
 
                 // with a unified KV cache, the restore can fail because idle sequences still hold the cells
@@ -6148,7 +6149,7 @@ private:
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle sequences\n");
 
-                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, admitted_cells, &not_ready, fetch_key)) {
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, cells_avail, slots.size(), &not_ready, fetch_key)) {
                         slot.prompt_clear();
                     }
                 }
