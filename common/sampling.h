@@ -91,11 +91,32 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // The verdict of a speculative round from tokens the backend already sampled: one int per verify row instead of
 // a vocab of logits per row. Empty result means a row was not sampled on the device - nothing has been accepted
 // in that case, and the caller falls back to the host path.
-std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft);
+// lazy_masks: a lazy grammar still awaiting its trigger and a budget that is not forcing mask nothing, so their
+// presence does not decline the round. The round then stops at the first row whose acceptance wakes the grammar
+// or moves the budget to forcing - that row's token is the round's last. fallback reports why the device
+// declined (NONE when it decided the round).
+enum common_sampler_backend_fallback {
+    COMMON_SAMPLER_BACKEND_FALLBACK_NONE    = 0,
+    COMMON_SAMPLER_BACKEND_FALLBACK_GRAMMAR = 1, // a grammar masks now (trigger seen, or its state cannot be read)
+    COMMON_SAMPLER_BACKEND_FALLBACK_BUDGET  = 2, // the reasoning budget is forcing
+    COMMON_SAMPLER_BACKEND_FALLBACK_NO_ROWS = 3, // a verify row the device did not sample (probs, unbound chain)
+};
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool lazy_masks = false, enum common_sampler_backend_fallback * fallback = nullptr);
 
 // Whether the chain survived the checks that rule backend sampling out (a grammar, a reasoning budget). Binding a
 // chain the device cannot run would have it pick a token the host's mask never saw, so callers ask the sampler.
-bool common_sampler_backend_sampling(const struct common_sampler * gsmpl);
+// lazy_masks allows the masks that are currently off: a lazy gbnf grammar awaiting its trigger, a budget not
+// forcing.
+bool common_sampler_backend_sampling(const struct common_sampler * gsmpl, bool lazy_masks = false);
+
+// Why the lazy rule declines the device right now, or NONE. Reports nothing when no mask exists at all.
+enum common_sampler_backend_fallback common_sampler_backend_veto(const struct common_sampler * gsmpl);
+
+// Allow common_sampler_sample to take a backend pick while a grammar or a budget sits in this sampler, as long
+// as nothing masks at that moment - the state --spec-device-round-lazy binds the chain in. Off, a pick beside
+// such a mask is the bug it always was.
+void common_sampler_set_backend_masks_lazy(struct common_sampler * gsmpl, bool value);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
