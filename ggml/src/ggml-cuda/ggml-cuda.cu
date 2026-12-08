@@ -3467,29 +3467,52 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_cuda_graph::node_properties prop = {};
-        memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        const ggml_tensor *                  node   = cgraph->nodes[i];
+        const ggml_cuda_graph::node_properties & stored = graph->node_props[i];
 
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (cgraph->nodes[i]->src[j]) {
-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
-                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+        // compare the stored properties against the live ones first: on a step that replays, every node
+        // matches, and building a full candidate first wrote ~1 KB of stack per node for nothing
+        bool changed = memcmp(&stored.node, node, sizeof(stored.node)) != 0;
+
+        for (int j = 0; j < GGML_MAX_SRC && !changed; ++j) {
+            if (node->src[j]) {
+                changed = stored.node_src_data_ptrs[j] != node->src[j]->data
+                    || memcmp(stored.node_src_ne[j], node->src[j]->ne, sizeof(node->src[j]->ne)) != 0
+                    || memcmp(stored.node_src_nb[j], node->src[j]->nb, sizeof(node->src[j]->nb)) != 0;
+            } else {
+                static const int64_t zeros[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+
+                changed = stored.node_src_data_ptrs[j] != nullptr
+                    || memcmp(stored.node_src_ne[j], zeros, sizeof(zeros)) != 0
+                    || memcmp(stored.node_src_nb[j], zeros, sizeof(zeros)) != 0;
             }
         }
 
-        if (memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            const auto & o = graph->node_props[i];
-            const char * what = memcmp(&o.node, &prop.node, sizeof(prop.node)) != 0 ? "node" :
-                memcmp(o.node_src_data_ptrs, prop.node_src_data_ptrs, sizeof(prop.node_src_data_ptrs)) != 0 ? "src data" :
-                memcmp(o.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ? "src ne" : "src nb";
-            GGML_LOG_DEBUG("CUDA graph key %llx: node %d/%d %s '%s' changed (%s; data %p->%p, ne0 %lld->%lld, src0 %p->%p)\n",
-                    (unsigned long long) graph_key, i, cgraph->n_nodes, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name, what,
-                    o.node.data, prop.node.data, (long long) o.node.ne[0], (long long) prop.node.ne[0],
-                    o.node_src_data_ptrs[0], prop.node_src_data_ptrs[0]);
-            graph->node_props[i] = prop;
-            res = true;
+        if (!changed) {
+            continue;
         }
+
+        ggml_cuda_graph::node_properties prop = {};
+        memcpy(&prop.node, node, sizeof(ggml_tensor));
+
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j]) {
+                prop.node_src_data_ptrs[j] = node->src[j]->data;
+                memcpy(prop.node_src_ne[j], node->src[j]->ne, sizeof(prop.node_src_ne[j]));
+                memcpy(prop.node_src_nb[j], node->src[j]->nb, sizeof(prop.node_src_nb[j]));
+            }
+        }
+
+        const auto & o = stored;
+        const char * what = memcmp(&o.node, &prop.node, sizeof(prop.node)) != 0 ? "node" :
+            memcmp(o.node_src_data_ptrs, prop.node_src_data_ptrs, sizeof(prop.node_src_data_ptrs)) != 0 ? "src data" :
+            memcmp(o.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ? "src ne" : "src nb";
+        GGML_LOG_DEBUG("CUDA graph key %llx: node %d/%d %s '%s' changed (%s; data %p->%p, ne0 %lld->%lld, src0 %p->%p)\n",
+                (unsigned long long) graph_key, i, cgraph->n_nodes, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name, what,
+                o.node.data, prop.node.data, (long long) o.node.ne[0], (long long) prop.node.ne[0],
+                o.node_src_data_ptrs[0], prop.node_src_data_ptrs[0]);
+        graph->node_props[i] = prop;
+        res = true;
     }
 
     return res;
@@ -3863,11 +3886,32 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
-        // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
-        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
-        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+        // a graph is reused only if the last compute for this uid was checked and compatible
+        const bool graph_reused = cgraph->uid != 0 && cgraph->uid == graph->uid && graph->compat_ok;
+
+        bool properties_changed = false;
+        bool props_checked      = graph_reused;  // a reused graph has nothing to re-read
+        bool graph_compatible;
+
+        if (graph_reused) {
+            graph_compatible = true;
+        } else if (graph->compat_ok) {
+            // The last compute for this key was checked and compatible, and the property scan reads the
+            // same node fields the check inspects: if no node moved, the verdict still holds. This is the
+            // steady-decode case, so the per-node check runs once per shape instead of once per step.
+            properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            props_checked      = true;
+            graph_compatible   = !properties_changed || ggml_cuda_graph_check_compability(cgraph);
+            graph->compat_ok   = graph_compatible;
+        } else {
+            graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+            graph->compat_ok = graph_compatible;
+        }
+
         if (graph_compatible) {
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            if (!props_checked) {
+                properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            }
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
