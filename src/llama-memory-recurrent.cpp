@@ -1290,9 +1290,16 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    // a narrowed state is a copy through host memory, so the on-device path cannot carry it
-    const bool narrow = (flags & LLAMA_STATE_SEQ_FLAGS_STATE_BF16) != 0 &&
-                        (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == 0;
+    // a narrowed state is a copy through host memory, so the on-device path cannot carry it. The flag names the
+    // dtype a write produces; f8 wins over bf16 if a caller ever sets both, being the narrower ask
+    ggml_type store = GGML_TYPE_F32;
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == 0) {
+        if (flags & LLAMA_STATE_SEQ_FLAGS_STATE_F8) {
+            store = GGML_TYPE_F8_E4M3;
+        } else if (flags & LLAMA_STATE_SEQ_FLAGS_STATE_BF16) {
+            store = GGML_TYPE_BF16;
+        }
+    }
 
     if (io.layout_only()) {
         io.write(&rs_replay, sizeof(rs_replay));
@@ -1375,7 +1382,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data, narrow);
+    state_write_data(io, cell_ranges_data, store);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1432,7 +1439,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, bool narrow) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, ggml_type store) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1447,7 +1454,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
         // the type tag travels with the section, so a reader widens this back from the tag alone and a
         // record written narrow still loads without the flag that wrote it
-        const ggml_type r_store = narrow && r_l[il]->type == GGML_TYPE_F32 ? GGML_TYPE_BF16 : r_l[il]->type;
+        const ggml_type r_store = store != GGML_TYPE_F32 && r_l[il]->type == GGML_TYPE_F32 ? store : r_l[il]->type;
 
         // Write R tensor type
         const int32_t r_type_i = (int32_t) r_store;
@@ -1485,7 +1492,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
 
-            const ggml_type s_store = narrow && s_l[il]->type == GGML_TYPE_F32 ? GGML_TYPE_BF16 : s_l[il]->type;
+            const ggml_type s_store = store != GGML_TYPE_F32 && s_l[il]->type == GGML_TYPE_F32 ? store : s_l[il]->type;
             const size_t    s_row_src = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
 
             // Write S tensor type
@@ -1692,12 +1699,12 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         // skip null layers
         if (r_l[il] == nullptr) continue;
 
-        // Read type of key - a bf16 tag is a state this build wrote narrow, and its rows widen back to f32
+        // Read type of key - a bf16 or f8 tag is a state this build wrote narrow, and its rows widen back to f32
         int32_t r_type_i_ref;
         io.read(&r_type_i_ref, sizeof(r_type_i_ref));
         const ggml_type r_store = (ggml_type) r_type_i_ref;
         const int32_t   r_type  = (int32_t) r_l[il]->type;
-        if (r_type != r_type_i_ref && r_store != GGML_TYPE_BF16) {
+        if (!llama_io_type_widenable(r_l[il], r_store)) {
             LLAMA_LOG_ERROR("%s: mismatched r type (%d != %d, layer %d)\n", __func__, r_type, r_type_i_ref, il);
             return false;
         }
@@ -1745,7 +1752,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             const ggml_type s_store = (ggml_type) s_type_i_ref;
             const int32_t   s_type  = (int32_t) s_l[il]->type;
 
-            if (s_type != s_type_i_ref && s_store != GGML_TYPE_BF16) {
+            if (!llama_io_type_widenable(s_l[il], s_store)) {
                 LLAMA_LOG_ERROR("%s: mismatched s type (%d != %d, layer %d)\n", __func__, s_type, s_type_i_ref, il);
                 return false;
             }

@@ -488,6 +488,16 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+// the dtype a stored state's recurrent half is kept in. A hybrid's r, s and PLE rows are f32 in memory; bf16 halves
+// that stream, f8_e4m3 quarters it (one absmax scale per row, in front of that row's bytes). A state blob names the
+// dtype of every section, so a record written in any of these loads with any setting - this only decides what a
+// write produces
+enum common_cache_state_dtype {
+    COMMON_CACHE_STATE_DTYPE_F32  = 0,
+    COMMON_CACHE_STATE_DTYPE_BF16 = 1,
+    COMMON_CACHE_STATE_DTYPE_F8   = 2,
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -842,11 +852,9 @@ struct common_params {
     // a copy of anything the server can rebuild from the tokens that follow it, so an entry that gives it up writes a
     // record that cannot restore a seat able to speculate. Off restores the old rung, for a box that must have the RAM
     bool cache_degrade_keep_draft = true;
-    // [state-dtype] the dtype a stored state's recurrent half is kept in: false = f32, as the model computes it;
-    // true = bf16, which halves the checkpoint and partial state streams of a hybrid model (a hybrid's rows are
-    // left alone, they are already the record's smaller half). Every blob carries its own type tag, so a record
-    // written either way loads with either setting - this only decides what a write produces
-    bool cache_state_bf16 = false;
+    // [state-dtype] see common_cache_state_dtype above. The attention rows are left alone - they are already the
+    // record's smaller half
+    common_cache_state_dtype cache_state_dtype = COMMON_CACHE_STATE_DTYPE_F32;
 
     // llama-connect params
     bool        server_connect      = false;

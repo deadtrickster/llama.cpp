@@ -2025,18 +2025,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_WRITE_AT_REPLY_END").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-state-dtype"}, "{f32,bf16}",
+        {"--cache-state-dtype"}, "{f32,bf16,f8}",
         "[state-dtype] the dtype a stored state's recurrent half is kept in. `f32` is what the model computes; "
         "`bf16` halves the checkpoint and partial state streams of a hybrid model, which are most of what the disk "
-        "tier writes. The attention rows are untouched - they are already the smaller half - and every state blob "
-        "carries its own type tag, so a record written either way restores with either setting (default: f32)",
+        "tier writes, and `f8` quarters them (e4m3 with one absmax scale per row, at about 6% error per value). The "
+        "attention rows are untouched - they are already the smaller half - and every state blob carries its own "
+        "type tag, so a record written any of these restores with any setting (default: f32)",
         [](common_params & params, const std::string & value) {
             if (value == "f32") {
-                params.cache_state_bf16 = false;
+                params.cache_state_dtype = COMMON_CACHE_STATE_DTYPE_F32;
             } else if (value == "bf16") {
-                params.cache_state_bf16 = true;
+                params.cache_state_dtype = COMMON_CACHE_STATE_DTYPE_BF16;
+            } else if (value == "f8") {
+                params.cache_state_dtype = COMMON_CACHE_STATE_DTYPE_F8;
             } else {
-                throw std::invalid_argument("cache-state-dtype must be 'f32' or 'bf16'");
+                throw std::invalid_argument("cache-state-dtype must be 'f32', 'bf16' or 'f8'");
             }
         }
     ).set_env("LLAMA_ARG_CACHE_STATE_DTYPE").set_examples({LLAMA_EXAMPLE_SERVER}));

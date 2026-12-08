@@ -172,8 +172,9 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    // `narrow` stores the r and s rows as bf16 - they are f32 in memory, and this is half the stream
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, bool narrow) const;
+    // `store` is the dtype the r, s and PLE rows are written in - f32 leaves them alone, bf16 halves that stream,
+    // f8_e4m3 quarters it. A reader takes the dtype from each section's own tag
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, ggml_type store) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);

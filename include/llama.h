@@ -1006,6 +1006,10 @@ extern "C" {
 // the flag - the flag only decides what a write produces.
 #define LLAMA_STATE_SEQ_FLAGS_STATE_BF16 4
 
+// The same rows as f8_e4m3 with a per-row absmax scale in front of each row: a quarter of the f32 bytes, at
+// about 6% relative error per value against bf16's 0.4%. Like bf16, the section's type tag says what it holds.
+#define LLAMA_STATE_SEQ_FLAGS_STATE_F8 8
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
