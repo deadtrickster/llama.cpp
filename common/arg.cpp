@@ -3346,6 +3346,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_GROW_REFUSE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-restore-wait-ms"}, "N",
+            string_format(
+                "[pool-restore-wait] a state restore the pool refuses for cells defers its launch and waits\n"
+                "instead of prefilling the whole prompt from 0. It restores if the pool has room when the wait\n"
+                "ends, and prefills otherwise. The wait is bounded by the prefill it replaces; this caps it.\n"
+                "(default: %d, 0 = off)", params.pool_restore_wait_ms
+            ),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-restore-wait-ms\n");
+                }
+                params.pool_restore_wait_ms = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_RESTORE_WAIT_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-static"},
             "[pool] pin the KV cell count to -c for the life of the server (default: the pool grows for tokens and shrinks for sequence ids under --kv-unified)",
             [](common_params & params) {

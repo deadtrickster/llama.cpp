@@ -81,6 +81,28 @@ public:
         return false;
     }
 
+    // [pool-restore-wait] has a deferred launch that waits for pool cells passed its bound? The loop asks on
+    // its 1 s wake and once per update pass, so an expired wait runs its prefill fallback without waiting
+    // for a seat to free. The earliest bound is kept as a member so the ask is O(1)
+    bool restore_wait_expired(int64_t now_ms) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return restore_wait_earliest_ms != 0 && now_ms >= restore_wait_earliest_ms;
+    }
+
+  private:
+    int64_t restore_wait_earliest_ms = 0;   // guarded by mutex_tasks; 0 = nothing waiting
+    void recompute_restore_wait_locked() {
+        restore_wait_earliest_ms = 0;
+        for (const auto & t : queue_tasks_deferred) {
+            if (t.restore_wait_deadline_ms != 0
+                    && (restore_wait_earliest_ms == 0 || t.restore_wait_deadline_ms < restore_wait_earliest_ms)) {
+                restore_wait_earliest_ms = t.restore_wait_deadline_ms;
+            }
+        }
+    }
+
+  public:
+
     // Get the next id for creating a new task
     int get_new_id();
 
