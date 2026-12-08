@@ -3960,6 +3960,22 @@ private:
         return st;
     }
 
+    // LLAMA_SERVER_POOL_MAX_CELLS caps the pool's cell count: a grow whose target is over the cap is refused
+    // exactly as a device refusal is, so the caller's ladder runs and the standard "stays at N cells" line
+    // fires. 0/unset is inert. Test scaffolding only
+    // (tools/server/tests/unit/test_vmm_resume_evicted.py), never set in production.
+    static uint32_t pool_max_cells() {
+        static const uint32_t n_max = []() {
+            const char * e = std::getenv("LLAMA_SERVER_POOL_MAX_CELLS");
+            if (e == nullptr) {
+                return 0u;
+            }
+            const long v = strtol(e, nullptr, 10);
+            return v > 0 ? (uint32_t) v : 0u;
+        }();
+        return n_max;
+    }
+
     // bytes one cell costs on `buft`, from what one padding step would add; 0 when the cells live elsewhere
     size_t pool_cell_bytes(ggml_backend_buffer_type_t buft) const {
         pool_cost_t step;
@@ -4280,12 +4296,20 @@ private:
         static const bool crumb_test = std::getenv("LLAMA_SERVER_POOL_CRUMB_TEST") != nullptr;
 
         std::string last_str;
+        const uint32_t n_max = pool_max_cells();
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i < targets.size(); ++i) {
                 const uint32_t n_new = targets[i];
                 const bool   smallest_step = i + 1 == targets.size();
                 if (crumb_test && !smallest_step) {
                     SRV_DBG("[pool] %u -> %u cells skipped: only the smallest step is in the test's way\n", n_cur, n_new);
+                    continue;
+                }
+                // [pool] SELF-TEST: over the ceiling is a refusal, not a clamp - the caller's ladder runs
+                // exactly as it does when the device says no
+                if (n_max > 0 && n_new > n_max) {
+                    SRV_DBG("[pool] %u -> %u cells does not fit: over the ceiling of %u cells (LLAMA_SERVER_POOL_MAX_CELLS)\n", n_cur, n_new, n_max);
+                    last_str = string_format("%u -> %u cells asked past the ceiling of %u cells", n_cur, n_new, n_max);
                     continue;
                 }
                 pool_cost_t need;
