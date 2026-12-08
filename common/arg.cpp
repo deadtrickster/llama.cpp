@@ -2371,6 +2371,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CARRY_CKPT_TRAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-shed-unwritten-ckpt"},
+        {"--no-cache-shed-unwritten-ckpt"},
+        string_format("[budget] let --cache-ram give back a checkpoint state no record carries, from an entry whose "
+            "record is already on disk, rather than refuse the next conversation (default: %s). The conversation still "
+            "restores, at its tip or at the nearest depth a record names; a client that diverges below the remaining "
+            "depths re-prefills from there, which is the trade this flag buys",
+            params.cache_shed_unwritten_ckpt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_shed_unwritten_ckpt = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_SHED_UNWRITTEN_CKPT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-pin-preamble"},
         {"--no-cache-pin-preamble"},
         string_format("[preamble] take a context checkpoint at the first user turn's start and pin it, so it survives "
