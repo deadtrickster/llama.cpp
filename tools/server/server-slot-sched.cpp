@@ -144,6 +144,10 @@ static const uint32_t L2_SPILL_VERSION_DRAFT = 9;
 // is half the bytes its type tag is named for in f32. The header and the manifest are laid out as at v9, and a
 // v10 record reads without the flag: the narrowed sections carry the dtype they were written in
 static const uint32_t L2_SPILL_VERSION_STATE16 = 10;
+// v11: the same sections hold the rows as f8_e4m3 with one absmax float scale in front of each row (--cache-state-
+// dtype f8), a quarter of their f32 bytes. As at v10 the header and manifest are laid out as at v9, and the reader
+// takes the dtype from each section's own tag
+static const uint32_t L2_SPILL_VERSION_STATEF8 = 11;
 
 // which section a manifest entry names, in the order the writer lays them down
 enum l2_section_id : uint32_t {
@@ -170,7 +174,7 @@ static const uint32_t L2_TRAILER_MAGIC  = 0x4C325452; // "L2TR", the fixed 12 by
 // store is open, v7 otherwise. 6 and 7 are test hooks: they write a record the previous layout's way, so the read
 // path for an older record can be tested at all. A checked-in fixture cannot do it - the model key carries the
 // model file's size and mtime - and a version below 6 would drop the tip's rows, a change in kind
-static uint32_t l2_record_version(bool named, bool state16) {
+static uint32_t l2_record_version(bool named, common_cache_state_dtype dtype) {
     static const uint32_t pin = []() {
         const char * e = std::getenv("LLAMA_SERVER_L2_RECORD_VERSION");
         return e != nullptr ? (uint32_t) std::atoi(e) : 0;
@@ -180,17 +184,29 @@ static uint32_t l2_record_version(bool named, bool state16) {
         return pin;
     }
 
-    // a narrowed state is a layout an older build must not read: its reader meets a bf16 section and refuses the
-    // whole restore. The version says so, and the rule for a version this build does not know is to leave the file
-    if (state16) {
+    // a narrowed state is a layout an older build must not read: its reader meets a section tagged with a dtype it
+    // cannot widen and refuses the whole restore. The version says so, and the rule for a version this build does
+    // not know is to leave the file
+    if (dtype == COMMON_CACHE_STATE_DTYPE_F8) {
+        return L2_SPILL_VERSION_STATEF8;
+    }
+    if (dtype == COMMON_CACHE_STATE_DTYPE_BF16) {
         return L2_SPILL_VERSION_STATE16;
     }
 
     return named ? L2_SPILL_VERSION_DRAFT : L2_SPILL_VERSION_SECTIONS;
 }
 
+llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype, llama_state_seq_flags base) {
+    switch (dtype) {
+        case COMMON_CACHE_STATE_DTYPE_F8:   return base | LLAMA_STATE_SEQ_FLAGS_STATE_F8;
+        case COMMON_CACHE_STATE_DTYPE_BF16: return base | LLAMA_STATE_SEQ_FLAGS_STATE_BF16;
+        default:                            return base;
+    }
+}
+
 llama_state_seq_flags server_prompt_cache::state_flags(llama_state_seq_flags base) const {
-    return state_bf16 ? base | LLAMA_STATE_SEQ_FLAGS_STATE_BF16 : base;
+    return server_state_flags(state_dtype, base);
 }
 
 // append-only writer for the fixed-size header section, built in memory so its length is known first
@@ -632,10 +648,10 @@ static bool l2_read_header(std::ifstream & f, const std::string & path, bool has
         return false;
     }
 
-    if (version < 2 || version > L2_SPILL_VERSION_STATE16) {
+    if (version < 2 || version > L2_SPILL_VERSION_STATEF8) {
         // not ours to interpret and not ours to delete
         SRV_WRN(" - L2: %s has format version %u, expected 2..%u - ignoring the file\n",
-                path.c_str(), version, L2_SPILL_VERSION_STATE16);
+                path.c_str(), version, L2_SPILL_VERSION_STATEF8);
         return false;
     }
 
@@ -2318,7 +2334,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
                                                   ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
-    const uint32_t version = l2_record_version(packs_ckpt != nullptr, state_bf16);
+    const uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
                                               version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
@@ -2462,7 +2478,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     auto job = std::make_shared<l2_write_job>();
     job->path    = record_dir() + "/" + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
-    job->version = l2_record_version(packs_ckpt != nullptr, state_bf16);
+    job->version = l2_record_version(packs_ckpt != nullptr, state_dtype);
 
     job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
                                               job->version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
@@ -2715,7 +2731,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     if (!tail && wt_stage_cap > 0 && n_groups > (int) groups.size()) {
         const llama_pos p0 = (llama_pos) groups.size() * group_tokens;
         size_t per_window = llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
-        if (ctx_dft != nullptr && l2_record_version(packs_ckpt != nullptr, state_bf16) >= L2_SPILL_VERSION_DRAFT &&
+        if (ctx_dft != nullptr && l2_record_version(packs_ckpt != nullptr, state_dtype) >= L2_SPILL_VERSION_DRAFT &&
                 llama_state_seq_span_supported(ctx_dft) && !llama_state_seq_partial_has_rows(ctx_dft)) {
             per_window += llama_state_seq_get_size_span(ctx_dft, seq_id, p0, p0 + group_tokens);
         }
@@ -2750,7 +2766,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     // the envelope: v9 when the checkpoint store is open, else a test hook's older layout. Decided before the
     // sizes, because the draft's rows are groups only in a record that can name them
-    uint32_t version = l2_record_version(packs_ckpt != nullptr, state_bf16);
+    uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
 
     // the state a span does not carry: the recurrent half of a hybrid's sequence state, and 8 bytes of framing
     // for a pure attention model. the rows themselves are the groups. The draft context's rows are groups too when
