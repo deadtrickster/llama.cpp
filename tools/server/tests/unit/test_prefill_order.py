@@ -10,8 +10,10 @@ from utils import *
 # --prefill-order picks which waiting prompt spends a capped prefill pass (the pass --prefill-chunk cuts).
 # 'rotate' (default) is today's rule: with --prefill-fair the prompt that has gone longest without a chunk,
 # without it the first slot in slot order. 'srf' gives the pass to the prompt with the fewest tokens left, so a
-# short prompt arriving behind a deep one is answered in its own passes; --prefill-max-wait-ms bounds the
-# starvation that causes, by ageing a prompt with the time it has gone without a chunk.
+# short prompt arriving behind a deep one is answered in its own passes; the starvation that causes is bounded
+# by ageing a prompt with how long it has gone without a chunk - --prefill-max-wait-ms in wall time, or
+# --prefill-max-wait-passes in capped passes, which rules when both are set because a pass can outlast any ms
+# bound and the wall ageing then collapses to oldest-first (see the four tests about that at the bound).
 #
 # Two claims, tested apart. The ORDER changes: the first-token tests. The CONTENT does not: the equivalence tests
 # run the same concurrent requests under both orders and compare tokens and logprobs. Who goes first may change;
@@ -80,6 +82,7 @@ def _mk(log_path: str, **kw) -> ServerProcess:
     sp.prefill_fair = kw.get("fair")
     sp.prefill_order = kw.get("order")
     sp.prefill_max_wait_ms = kw.get("max_wait_ms")
+    sp.prefill_max_wait_passes = kw.get("max_wait_passes")
     sp.n_threads = kw.get("n_threads")
     if kw.get("spec_type"):
         sp.spec_type = kw["spec_type"]
@@ -130,6 +133,31 @@ def _ord(order: str | None) -> str | None:
     return order if _order_supported() else None
 
 
+_PASSES_SUPPORT: list | None = None
+
+
+def _passes_supported() -> bool:
+    """whether the binary knows --prefill-max-wait-passes. The pass-bound tests assert this and fail loudly
+    without it; everything else in the file never sets the flag and is unaffected"""
+    global _PASSES_SUPPORT
+    if _PASSES_SUPPORT is None:
+        sp = _mk("/dev/null", n_slots=1, n_ctx=1024, decode_per_prefill=0)
+        sp.prefill_order = "srf"
+        sp.prefill_max_wait_passes = 4
+        try:
+            sp.start()
+            _wait_ready(sp, timeout_s=60)
+            _PASSES_SUPPORT = [True]
+        except Exception:
+            _PASSES_SUPPORT = [False]
+        finally:
+            try:
+                sp.stop()
+            except Exception:
+                pass
+    return _PASSES_SUPPORT[0]
+
+
 def _prompt_of(sp: ServerProcess, sentence: str, n_tokens: int) -> str:
     r = sp.make_request("POST", "/tokenize", data={"content": sentence})
     assert r.status_code == 200
@@ -174,9 +202,13 @@ def _complete(sp: ServerProcess, prompt: str, n_predict: int, id_slot: int) -> d
     return r.body
 
 
-def _run_two_prompts(log_path: str, *, order: str | None, fair: bool | None = None) -> dict:
+def _run_two_prompts(log_path: str, *, order: str | None, fair: bool | None = None,
+                     max_wait_ms: int | None = None, max_wait_passes: int | None = None) -> dict:
     """one decoder generating, a deep prefill on seat 1, a short newcomer on seat 2, both on one clock"""
-    sp = _mk(log_path, order=_ord(order), fair=fair, n_slots=3)
+    passes = max_wait_passes if _passes_supported() else None   # dropped on a binary that has no such flag,
+    # so the pass-bound tests fail there on the wall-bound collapse itself, with real timings
+    sp = _mk(log_path, order=_ord(order), fair=fair, max_wait_ms=max_wait_ms,
+             max_wait_passes=passes, n_slots=3)
     sp.start()
     try:
         _wait_ready(sp)
@@ -203,10 +235,12 @@ def _run_two_prompts(log_path: str, *, order: str | None, fair: bool | None = No
         sp.stop()
 
 
-def _run_arrivals(log_path: str, *, order: str, max_wait_ms: int, fair: bool | None = None) -> dict:
+def _run_arrivals(log_path: str, *, order: str, max_wait_ms: int, fair: bool | None = None,
+                  max_wait_passes: int | None = None) -> dict:
     """a deep prefill behind a drain of one-pass arrivals: what shortest-first does to it, bound or not"""
     bound = max_wait_ms if _order_supported() else None   # a binary with no --prefill-order has no bound either
-    sp = _mk(log_path, order=_ord(order), max_wait_ms=bound, fair=fair, n_slots=5)
+    passes = max_wait_passes if _passes_supported() else None
+    sp = _mk(log_path, order=_ord(order), max_wait_ms=bound, max_wait_passes=passes, fair=fair, n_slots=5)
     sp.start()
     try:
         _wait_ready(sp)
@@ -392,6 +426,55 @@ def test_srf_aging_serves_the_deep_prompt_within_the_max_wait(tmp_path):
     starved = _run_arrivals(str(tmp_path / "srf-unbound2.log"), order="srf", max_wait_ms=0)
     assert r["deep_first_ms"] < 0.6 * starved["deep_first_ms"], \
         f"the bound did not change the deep prompt's wait: bounded {r}, unbound {starved}"
+
+
+# The four tests below are the darwin failure: on a loaded box a capped prefill pass runs longer than any
+# wall-time bound (--prefill-max-wait-ms 2000 against a multi-second pass), so after one pass every waiting
+# prompt is past the bound, every aged key is 0, and the tie-break makes srf serve oldest-first. The bound
+# has to count capped passes, which is --prefill-max-wait-passes; the ms flag stays accepted and loses when
+# both are set. A 1 ms bound stands in for that regime on this box: every prompt is past it after one pass.
+
+
+def test_srf_wall_bound_collapses_when_a_pass_outlasts_it(tmp_path):
+    assert _order_supported(), "this binary has no --prefill-order: the ordering it tests cannot be asked of it"
+    r = _run_two_prompts(str(tmp_path / "srf-ms1.log"), order="srf", max_wait_ms=1)
+    # the collapse itself: every prompt is aged out after a single pass, all keys sit at 0, and the tie-break
+    # (arrival order) decides - so srf runs oldest-first and the newcomer waits behind the deep prompt, the
+    # opposite of what shortest-first promises. Green on every build: this is the bug being fixed, not a
+    # behaviour the fix changes - the ms bound alone still ages by wall time
+    assert r["deep_first_ms"] < r["newcomer_first_ms"], \
+        f"a 1 ms wall bound did not collapse srf to oldest-first on this box: {r}"
+
+
+def test_srf_pass_bound_keeps_the_newcomer_ahead_of_a_slow_pass(tmp_path):
+    # the same collapsed shape with the bound re-expressed in passes: the pass count rules, so the newcomer
+    # (three passes of work) is answered in its own passes while the deep prompt waits - and it is answered
+    # before the deep prompt is passed over eight times, which is what the bound promises it will not. On a
+    # build with no pass flag the helper drops it, and this assertion fails on the oldest-first collapse
+    r = _run_two_prompts(str(tmp_path / "srf-passes.log"), order="srf", max_wait_ms=1, max_wait_passes=8)
+    assert r["newcomer_first_ms"] < r["deep_first_ms"], \
+        (f"--prefill-max-wait-passes 8 did not rule with --prefill-max-wait-ms 1 set (on a build without the "
+         f"flag this is the wall-bound collapse: the newcomer waits behind the deep prompt): {r}")
+
+
+def test_srf_pass_bound_zero_ages_nothing_even_with_a_wall_bound(tmp_path):
+    # 0 means no bound in passes, and passes rule: the 1 ms wall bound is superseded, so this is unbound
+    # shortest-first and the deep prompt waits out the whole drain of arrivals. On a build with no pass flag
+    # the helper drops it, the 1 ms collapses to oldest-first, and the deep prompt is served inside the drain
+    r = _run_arrivals(str(tmp_path / "srf-passes0.log"), order="srf", max_wait_ms=1, max_wait_passes=0)
+    assert r["deep_first_ms"] > r["last_short_first_ms"], \
+        f"--prefill-max-wait-passes 0 did not supersede --prefill-max-wait-ms 1: the deep prompt was served " \
+        f"inside the drain: {r}"
+
+
+def test_srf_pass_bound_gates_the_deep_prompt_by_pass_count(tmp_path):
+    # the bound has to actually count: behind the same drain, a prompt let through after 1 passed-over pass
+    # is answered a large part of the drain earlier than one let through only after 6. On a build with no pass
+    # flag both arms are the same 1 ms oldest-first collapse and the two waits are equal
+    loose = _run_arrivals(str(tmp_path / "srf-gate1.log"), order="srf", max_wait_ms=1, max_wait_passes=1)
+    tight = _run_arrivals(str(tmp_path / "srf-gate6.log"), order="srf", max_wait_ms=1, max_wait_passes=6)
+    assert loose["deep_first_ms"] < 0.5 * tight["deep_first_ms"], \
+        f"the pass bound did not gate the deep prompt by pass count: bound 1 {loose}, bound 6 {tight}"
 
 
 def test_both_orders_answer_the_same_tokens(tmp_path):
