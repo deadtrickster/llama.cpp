@@ -2465,6 +2465,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_SHED_UNWRITTEN_CKPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--host-ram-budget-mib"}, "N",
+        string_format("[host-ram] a ceiling in MiB on everything the server maps for state: the prompt cache, "
+            "the slot and registry checkpoints, the suspended generations' copies, and the freed slabs still mapped "
+            "(live + pooled + staging, the figures the [mem] line prints). Over it the cache gives back what a "
+            "record already holds, and the oldest suspended generation is written down and dropped. "
+            "0 = off (default: %d)",
+            params.host_ram_budget_mib),
+        [](common_params & params, int value) {
+            params.host_ram_budget_mib = value;
+        }
+    ).set_env("LLAMA_ARG_HOST_RAM_BUDGET_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-pin-preamble"},
         {"--no-cache-pin-preamble"},
         string_format("[preamble] take a context checkpoint at the first user turn's start and pin it, so it survives "

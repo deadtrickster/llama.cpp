@@ -812,6 +812,10 @@ struct common_params {
     // landed. The conversation still restores, at its tip or at the nearest depth a record names; a divergence below
     // the remaining depths then re-prefills. Off: the tier refuses the next entry instead of dropping a resume point
     bool cache_shed_unwritten_ckpt = false;
+    // [host-ram] a ceiling on everything the state-buffer pool maps - the RAM tier, the slot and registry
+    // checkpoints, the suspended generations' copies and the freed slabs still mapped - measured so that the number
+    // is live + pooled + staging, the same figure [mem] prints. 0 = off, which is exactly today's behaviour
+    int32_t host_ram_budget_mib = 0;
     // [wear] keep a superseded record's checkpoint states for the longer record that replaced it, up to N depths,
     // newest first. A dead record is the only namer of the states it named, so they become punchable, and the
     // conversation's next record writes the same state again to name that depth (measured: 148 of 311 states written

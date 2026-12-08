@@ -637,6 +637,10 @@ struct server_sequence {
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
 
+    // [host-ram] the prompt cache entry the budget wrote this generation into when it gave the vectors back;
+    // 0 means its state is here in the vectors
+    uint64_t cache_uid = 0;
+
     // sampler: repetition penalties, grammar position, RNG
     common_sampler_ptr smpl;
 
@@ -2231,6 +2235,8 @@ private:
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
+    int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
+    int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
@@ -3865,11 +3871,164 @@ private:
         s.seq_id = -1;
     }
 
+    // [host-ram] rung 2: a suspended generation's copy is the largest class with no ceiling of its own, and it is
+    // state this process can write down. The entry it lands in is the tier's own, so the resume reads it back like
+    // any record; a write that does not land leaves the vectors alone, because keeping the state beats losing it
+    size_t seq_write_down(server_sequence & s) {
+        if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.data_tgt.empty()) {
+            return 0;
+        }
+
+        auto * cur = prompt_cache->alloc(s.prompt, s.data_tgt.size(), s.data_dft.size(), /*refuse_when_full*/ false);
+        if (cur == nullptr) {
+            return 0;   // the tier will not take it at this moment
+        }
+
+        std::memcpy(cur->data.main.data(), s.data_tgt.data(), s.data_tgt.size());
+        if (!s.data_dft.empty()) {
+            std::memcpy(cur->data.drft.data(), s.data_dft.data(), s.data_dft.size());
+        }
+
+        const size_t held = s.data_tgt.size() + s.data_dft.size();
+
+        prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_EVICT);
+
+        // spill() is what names the entry, so the uid to find it by afterwards is the one it left
+        const uint64_t uid = cur->uid;
+
+        prompt_cache->wait_write(*cur);   // cur is dead after the release, and nothing below reads it
+
+        bool landed = false;
+        for (const auto & st : prompt_cache->states) {
+            if (st.uid == uid) {
+                // spilled and not resident is a write that landed and released its buffers
+                landed = st.spilled() && !st.resident;
+                break;
+            }
+        }
+
+        if (!landed) {
+            return 0;
+        }
+
+        s.cache_uid = uid;
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+
+        SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the bytes back\n",
+                s.task->id, held / 1048576.0);
+
+        return held;
+    }
+
+    // [host-ram] the state a budget pass wrote down, read back into the vectors the resume installs from: the entry
+    // is the one the shed named, and what it costs is the record's own read
+    bool seq_restore_from_cache(server_sequence & s) {
+        if (prompt_cache == nullptr) {
+            return false;
+        }
+
+        for (auto & st : prompt_cache->states) {
+            if (st.uid != s.cache_uid) {
+                continue;
+            }
+
+            if (prompt_cache->unspill(st) != server_prompt_cache::L2_READ_OK) {
+                return false;   // transient: the resume pass retries and the record is still there
+            }
+
+            if (st.data.main.size() > 0) {
+                s.data_tgt.assign(st.data.main.data(), st.data.main.data() + st.data.main.size());
+            }
+            if (st.data.drft.size() > 0) {
+                s.data_dft.assign(st.data.drft.data(), st.data.drft.data() + st.data.drft.size());
+            }
+
+            return !s.data_tgt.empty();
+        }
+
+        return false;
+    }
+
+    // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
+    // process maps for state, which is the same figure the [mem] line prints, so the number the operator tunes is
+    // the number the ladder acts on. Two rungs: what a record already holds, then the oldest suspended generation
+    void host_budget_pass() {
+        if (params_base.host_ram_budget_mib <= 0) {
+            return;
+        }
+
+        const size_t budget = (size_t) params_base.host_ram_budget_mib << 20;
+
+        size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0;
+        common_state_buf_live_stats(n_live, live);
+        common_state_buf_pool_stats(n_pooled, pooled);
+        const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
+        const size_t mapped  = live + pooled + staging;
+
+        // a single spike must not shed a gigabyte: the overshoot has to survive two passes
+        if (mapped <= budget) {
+            n_host_ram_over = 0;
+            return;
+        }
+        if (++n_host_ram_over < 2) {
+            return;
+        }
+
+        size_t deficit = mapped - budget;
+
+        SRV_WRN("[host-ram] mapped %.1f MiB of a %d MiB budget (live %.1f, pooled %.1f, staging %.1f): answering %.1f MiB\n",
+                mapped / 1048576.0, params_base.host_ram_budget_mib, live / 1048576.0, pooled / 1048576.0,
+                staging / 1048576.0, deficit / 1048576.0);
+
+        // rung 1: the RAM of cache entries whose own records already hold them - a read, no fidelity, no write
+        if (prompt_cache != nullptr) {
+            const size_t freed = prompt_cache->shed_recorded(deficit);
+            deficit = freed >= deficit ? 0 : deficit - freed;
+        }
+
+        // rung 2: the oldest suspended generation, written down to a record of its own and only then dropped
+        while (deficit > 0) {
+            server_sequence * oldest = nullptr;
+
+            for (auto & s : seqs) {
+                if (!s.mid_flight() || !s.offloaded() || s.cache_uid != 0 || s.data_tgt.empty()) {
+                    continue;
+                }
+                if (oldest == nullptr || s.t_suspended_ms < oldest->t_suspended_ms) {
+                    oldest = &s;
+                }
+            }
+
+            if (oldest == nullptr) {
+                return;   // nothing left this process can write down: the rest waits for the next pass
+            }
+
+            const size_t n = seq_write_down(*oldest);
+            if (n == 0) {
+                return;   // it would not land, and dropping a state nobody wrote loses the conversation
+            }
+
+            deficit = n >= deficit ? 0 : deficit - n;
+        }
+    }
+
     // [seq] the inverse: an offloaded generation gets its state back under `id`. state_read_meta() does
     // seq_rm(dest) before it reads, so on failure the id's cells are gone whatever else says: the record
     // stays offloaded with its bytes intact and the id is left free. (T1.4)
     bool seq_restore(server_sequence & s, llama_seq_id id) {
         GGML_ASSERT(s.offloaded() && s.mid_flight());
+
+        // a budget pass wrote this state down and gave its bytes back: it comes back out of the entry it named,
+        // which is the record's own read and never a second sampling of anything. A miss is the resume pass's
+        // retry, and the state it wants is still on disk
+        if (s.data_tgt.empty() && s.cache_uid != 0 && !seq_restore_from_cache(s)) {
+            SRV_WRN("restore: task %d's state is not in the entry the host budget wrote it to (%llu)\n",
+                    s.task->id, (unsigned long long) s.cache_uid);
+            return false;
+        }
 
         if (llama_state_seq_set_data_ext(ctx_tgt, s.data_tgt.data(), s.data_tgt.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
             SRV_ERR("restore: failed to restore target KV state (%zu bytes) for task %d\n", s.data_tgt.size(), s.task->id);
@@ -3911,6 +4070,7 @@ private:
                 s.task->id, id, s.data_tgt.size() / 1048576.0, s.data_dft.size() / 1048576.0);
 
         s.seq_id = id;
+        s.cache_uid = 0;   // the state is in the pool now, so nothing has to read that entry again
         s.data_tgt.clear();
         s.data_tgt.shrink_to_fit();
         s.data_dft.clear();
@@ -8943,6 +9103,26 @@ private:
             }
         }
 
+        // [host-ram] and the process's own ceiling, on this pass: the pool's figures are what it is measured from,
+        // and a suspended generation is only reachable while the server is running this loop. Off unless asked
+        if (params_base.host_ram_budget_mib > 0) {
+            static const int64_t host_budget_ms = [] {
+                if (const char * v = std::getenv("LLAMA_SERVER_HOST_BUDGET_MS")) {
+                    const int64_t n = std::strtoll(v, nullptr, 10);
+                    if (n > 0) {
+                        return n;
+                    }
+                }
+                return (int64_t) 1000;
+            }();
+
+            const int64_t now = ggml_time_ms();
+            if (t_last_host_budget_ms == 0 || now - t_last_host_budget_ms >= host_budget_ms) {
+                t_last_host_budget_ms = now;
+                host_budget_pass();
+            }
+        }
+
         // [mem] once a minute: where the process's memory is. Measured 2026-09-19: the server was OOM-killed
         // at 163 GB while the prompt cache reported 36.2 GB used / 36.7 GB mapped - ~100 GB had no owner in any
         // log line. RSS is split into the state-buffer slabs in use (the cache's, the slots' checkpoints, the
@@ -11948,9 +12128,23 @@ void server_context::start_loop() {
     std::function<bool()> restore_wait_wake = [impl = impl.get()]() {
         return impl->queue_tasks.restore_wait_expired(ggml_time_ms());
     };
+    // [host-ram] a ceiling on what the pool maps is measured over the pool and not the cache, so the wake cannot
+    // be tied to a task either: a quiet server is where the bytes sit and nothing is asking for them
+    std::function<bool()> host_budget_wake;
+    if (params.host_ram_budget_mib > 0) {
+        host_budget_wake = [budget = (size_t) params.host_ram_budget_mib << 20]() {
+            size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0;
+            common_state_buf_live_stats(n_live, live);
+            common_state_buf_pool_stats(n_pooled, pooled);
+            return live + pooled > budget;
+        };
+    }
     std::function<bool()> periodic_wake = restore_wait_wake;
     if (pool_wake) {
         periodic_wake = [pool_wake, restore_wait_wake]() { return pool_wake() || restore_wait_wake(); };
+    }
+    if (host_budget_wake) {
+        periodic_wake = [host_budget_wake, periodic_wake]() { return host_budget_wake() || periodic_wake(); };
     }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, periodic_wake);
 }
