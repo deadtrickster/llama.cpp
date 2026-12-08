@@ -9,7 +9,7 @@ bin=${LLAMA_SERVER_BIN_PATH:?set LLAMA_SERVER_BIN_PATH to the llama-server under
 port_base=${LLAMA_SERVER_TEST_PORT_BASE:-11500}
 cpus=${RESTORE_EQ_CPUS:-24-31}
 py=${RESTORE_EQ_PYTHON:-/build/tmp/cachetier/venv/bin/python}
-basetemp=${RESTORE_EQ_BASETEMP:-/tmp/gate-restore-equivalence}
+basetemp=${RESTORE_EQ_BASETEMP:-/build/tmp/gate-restore-equivalence}
 
 out=$(
     cd "$here" && env \

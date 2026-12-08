@@ -113,6 +113,10 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.cache_spill_checkpoint_mib = 8
     sp.log_path = log
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    # the same cases under a flag set a release ships with, e.g. RESTORE_EQ_KNOBS="cache_hold_tip=true"
+    for item in filter(None, os.environ.get("RESTORE_EQ_KNOBS", "").split(",")):
+        k, v = item.split("=", 1)
+        kw.setdefault(k, {"true": True, "false": False}.get(v, v))
     for k, v in kw.items():
         if not hasattr(sp, k):
             raise KeyError(f"no such server knob: {k}")
