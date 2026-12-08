@@ -1,0 +1,135 @@
+"""
+Tests for the bound on the pooled state-buffer slabs.
+
+A read from the disk tier takes a slab from the pool, and a slab handed back stays
+mapped for the next one: that reuse is what keeps a resumed prompt off a fresh mmap,
+and by default nothing bounds it. `--state-buf-pool-idle-seconds` and
+`--state-buf-pool-max-mib` bound it, and with neither set the behaviour is what it was.
+
+The evidence is the server's own `[mem]` accounting (`pooled`) and the line the trim
+pass logs. `[mem]` is once a minute in production, so these runs shorten that cadence.
+"""
+import os
+import re
+import time
+
+from utils import *
+
+MEM = re.compile(r"MiB: rss (\d+), live (\d+), cache (\d+), pooled (\d+)")
+TRIM = re.compile(
+    r"pool trim: released ([0-9.]+) MiB in (\d+) slab\(s\)"
+    r" \| pooled ([0-9.]+) -> ([0-9.]+) MiB \(cap (-?\d+) MiB, idle (-?\d+) s\)")
+
+IDLE_S = 3        # short enough for a test, long enough to outlive one read
+CAP_MIB = 1       # under the ~2 MiB a read takes, so any kept slab is over budget
+SLACK_S = 8       # how long the pool is watched once the work stops
+MEM_LOG_MS = "200"    # the [mem] cadence, once a minute in production
+POOL_MIB = "4096"     # the env cap, pinned well above a slab so only the flags bite
+
+
+def trim_server(cache_dir: str, log: str, *, idle_seconds = None, max_mib = None) -> ServerProcess:
+    """A RAM tier too small for the workload over a disk tier: every read goes through
+    a pooled slab, which is what the two knobs bound."""
+    sp = ServerPreset.tinyllama2()
+    sp.n_ctx = 8192
+    sp.kv_unified = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.n_slots = 1
+    sp.n_batch = 256
+    sp.n_ubatch = 256
+    sp.temperature = 0.0
+    sp.cache_ram = 8
+    sp.cache_disk = 512
+    sp.cache_wt_tokens = 0
+    sp.cache_group_tokens = 0
+    sp.cache_write_at_reply_end = "off"
+    sp.slot_save_path = cache_dir
+    sp.state_buf_pool_idle_seconds = idle_seconds
+    sp.state_buf_pool_max_mib = max_mib
+    sp.log_path = log
+    sp.env = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS,
+        "LLAMA_STATE_BUF_POOL_MIB": POOL_MIB,
+    }
+    return sp
+
+
+def conversation(i: int) -> str:
+    # Three prompt sizes a third apart, so the pool holds slabs of different sizes and
+    # the rule that drops the smallest first has something to choose between.
+    words = " ".join(f"story{i}_{w}" for w in range(60 * (1 + i % 3)))
+    return f"{words}\nOnce upon a time, there was a little girl named Lily. "
+
+
+def run_conversations(server: ServerProcess, n: int) -> None:
+    for i in range(n):
+        res = server.make_request("POST", "/completion",
+                                  data = {"prompt": conversation(i), "n_predict": 16, "cache_prompt": True})
+        assert res.status_code == 200, f"conversation {i} failed: {res.body}"
+
+
+def keep_busy(server: ServerProcess, seconds: float) -> None:
+    """The server attends to the pool only while it has work to attend to, so the idle
+    age is measured on a server kept answering cheap requests.
+
+    Always the same prompt: a distinct one would be a new conversation, and the tier
+    work it caused would leave the pool genuinely busy, with no slab ever reaching the
+    idle age. `/health` does not serve here - it is not work the server attends to."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        server.make_request("POST", "/completion", data = {"prompt": "ping", "n_predict": 1})
+        time.sleep(0.2)
+
+
+def pooled_and_trims(log: str):
+    """The `pooled` column of every `[mem]` line, and every line the trim pass logged."""
+    with open(log, errors = "replace") as f:
+        text = f.read()
+    return [int(m[3]) for m in MEM.findall(text)], TRIM.findall(text)
+
+
+def tier_run(tmp_path, log_name, **flags):
+    """The workload every arm shares, and what the server said about the pool after it."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / log_name)
+    server = trim_server(cache_dir, log, **flags)
+    server.start(timeout_seconds = 120)
+    try:
+        run_conversations(server, 24)
+        keep_busy(server, IDLE_S + SLACK_S)
+        pooled, trims = pooled_and_trims(log)
+    finally:
+        server.stop()
+    assert len(pooled) >= 4, f"the [mem] line never printed during the run: {pooled}"
+    return pooled, trims
+
+
+def test_a_pooled_slab_goes_back_once_it_has_been_idle(tmp_path):
+    """Past the idle age the pool hands the slab to the OS: the trim pass says so, and
+    `pooled` falls to nothing and stays there while the server keeps answering."""
+    pooled, trims = tier_run(tmp_path, "idle.log", idle_seconds = IDLE_S)
+
+    assert max(pooled) >= 2, f"nothing was ever pooled, so the idle age proved nothing: {pooled}"
+    assert trims, f"the idle age passed and no trim pass logged anything: {pooled}"
+    assert all(int(t[5]) == IDLE_S for t in trims), f"a trim ran with the wrong idle age: {trims}"
+    assert max(pooled[-5:]) == 0, f"the pool still holds a slab past the idle age: {pooled}"
+
+
+def test_the_pool_keeps_nothing_above_the_cap(tmp_path):
+    """A byte cap below what one read takes leaves `pooled` at nothing for the whole
+    run. The cap bites where a slab is handed back, so no trim line is expected."""
+    pooled, _ = tier_run(tmp_path, "cap.log", max_mib = CAP_MIB)
+
+    assert max(pooled) <= CAP_MIB, f"the pool kept more than the cap allows: {pooled}"
+
+
+def test_with_neither_flag_the_pool_keeps_the_slab(tmp_path):
+    """The default is what it was: after the same workload a slab stays pooled, ready
+    for the next read. This is the control the two tests above are measured against."""
+    pooled, trims = tier_run(tmp_path, "off.log")
+
+    assert not trims, f"a trim ran with no bound set: {trims}"
+    assert max(pooled[-5:]) >= 2, f"the pool gave a slab back with nothing asking it to: {pooled}"
