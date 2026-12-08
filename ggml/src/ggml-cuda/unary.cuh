@@ -93,6 +93,13 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// UNARY -> MUL where the second operand is one row broadcast over the token axis
+void ggml_cuda_op_unary_mul_bcast(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
+
+// ADD -> UNARY -> MUL with such a row on both the add and the mul (the GDN gate of a verify step)
+void ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * unary_node,
+        ggml_tensor * mul_node);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 // fused GGML_OP_SCALE + GGML_UNARY_OP_{SILU,SIGMOID} [+ GGML_OP_SCALE]: dst = op(x*s0 + b0) [* s1 + b1]
