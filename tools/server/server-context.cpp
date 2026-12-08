@@ -5486,6 +5486,26 @@ private:
         };
 
         if (!pool_room_for(slot, need_more, n_tokens, "a cached conversation coming back")) {
+            // [pool-restore-evict] the same routine the prefill of this very request rides: its chunks go in
+            // through pool_admit -> pool_make_room, which - when the grow fails and eviction runs out - parks a
+            // prefill and suspends the largest running generation as its last resort. Asked for, the restore
+            // drives that routine for itself until the record fits or nothing can move, so a restore never
+            // loses to the prefill it replaces: the cells the refusal protected were taken a moment later
+            // anyway, by the same rungs, with the record dropped in between. The wait below stays the last
+            // rung. Off by default (--pool-restore-evict): this is the ladder, not the fallback, and a deploy
+            // opts into a restore that can move a running generation for its cells.
+            if (params_base.pool_restore_evict) {
+                size_t n_more;
+                while ((n_more = need_more()) > 0 &&
+                       pool_make_room(n_more, &slot, "a cached conversation coming back", &slot)) {
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_EVICT__\n");
+                }
+                if (need_more() == 0) {
+                    SRV_WRN("[pool] restore took the cells its own prefill would have taken: %zu tokens, "
+                            "reading %.3f MiB\n", n_tokens, entry_bytes / (1024.0 * 1024.0));
+                    return true;
+                }
+            }
             // [pool-restore-wait] the prefill this refusal replaces gets the same cells through the batch ladder,
             // and waits for them there. Asked for, the restore waits too: the launch is deferred and retried
             // when the bound passes - bounded by the prefill it replaces, since reading the record beats
