@@ -1961,34 +1961,46 @@ bool server_prompt_cache::shed_unwritten_ckpt() {
 }
 
 // [budget] the cheap rung: an entry whose record already landed is a copy of a file, so its RAM goes before
-// anything is degraded or written. Oldest first, one per pass, so the re-weigh decides whether it was enough
-bool server_prompt_cache::shed_recorded() {
-    auto best = states.end();
+// anything is degraded or written. Oldest first, up to `want` bytes and one entry at least; what it returns is
+// what the host got back, which the deficit ladder spends against its own number
+size_t server_prompt_cache::shed_recorded(size_t want) {
+    std::vector<server_prompt_cache_state *> picked;
 
-    for (auto it = states.begin(); it != states.end(); ++it) {
+    for (auto & state : states) {
         // a partial entry's `main` is the state a span does not carry and its record names no sections: dropping
         // those buffers would leave an entry with nothing to read back
-        if (!it->resident || !it->spilled() || it->writing || it->loading || it->dropped || it->main_is_partial) {
+        if (!state.resident || !state.spilled() || state.writing || state.loading || state.dropped || state.main_is_partial) {
             continue;
         }
-        if (best == states.end() || it->t_last_used < best->t_last_used) {
-            best = it;
+        picked.push_back(&state);
+    }
+
+    std::sort(picked.begin(), picked.end(), [](const server_prompt_cache_state * a, const server_prompt_cache_state * b) {
+        return a->t_last_used < b->t_last_used;
+    });
+
+    size_t freed = 0;
+
+    for (auto * state : picked) {
+        if (freed >= want) {
+            break;
+        }
+
+        const size_t own = state->data.main.capacity() + state->data.drft.capacity() + state->data.tail.capacity();
+
+        state->data     = {};
+        state->resident = false;
+
+        // what RSS sees, not what the entry uses: the slab behind a 1 MiB state can be 4, and it goes back with it
+        if (own > 0) {
+            freed += own;
+
+            SRV_INF(" - cache ladder: let go of the %.3f MiB a %d-token entry's record already holds (%s), oldest first\n",
+                    own / (1024.0 * 1024.0), (int) state->prompt.n_tokens(), state->spill_path.c_str());
         }
     }
 
-    if (best == states.end()) {
-        return false;
-    }
-
-    const size_t freed = best->data.main.capacity() + best->data.drft.capacity() + best->data.tail.capacity();
-
-    best->data     = {};
-    best->resident = false;
-
-    SRV_INF(" - cache ladder: let go of the %.3f MiB a %d-token entry's record already holds (%s), oldest first\n",
-            freed / (1024.0 * 1024.0), (int) best->prompt.n_tokens(), best->spill_path.c_str());
-
-    return true;
+    return freed;
 }
 
 // the rungs in the order they cost a cache hit: the RAM of an entry a record already holds (a read, no fidelity,
@@ -2012,7 +2024,7 @@ bool server_prompt_cache::make_room(size_t need) {
            size_mapped() + need > limit_size + std::min(pending_release_bytes(), wait_cap)) {
         // first the RAM of an entry whose record already holds it: that copy costs a read at the next restore and
         // nothing else, where degrading costs fidelity and spilling costs a write
-        if (shed_recorded()) {
+        if (shed_recorded(1) > 0) {
             freed = true;
             continue;
         }
