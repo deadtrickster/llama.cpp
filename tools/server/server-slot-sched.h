@@ -845,6 +845,9 @@ struct server_prompt_cache {
     // is empty of the trail a peer brought, so the next hop has no state below the divergence to resume from
     bool carry_ckpt_trail = false;
 
+    // [budget] whether the ceiling may take a resume point no record gives back (--cache-shed-unwritten-ckpt)
+    bool shed_unwritten = false;
+
     // [wear] how many of a superseded record's checkpoint states the successor holds for it (0 = none). See
     // server_prompt_cache_state::ckpt_trail
     int32_t ckpt_trail_keep = 0;
@@ -883,17 +886,27 @@ struct server_prompt_cache {
     // shed one rung from the least degraded, then least recently used, entry. false when nothing can shed
     bool degrade_one();
 
-    // Give back the checkpoint states one spent entry keeps in RAM, least recently used first, in two rungs. First
-    // the ones its own record carries: the file (or the checkpoint store it names) has those bytes, so the copy only
-    // buys a re-read and the restore reads it back. Then, when no record has any left to give, the resume points no
-    // record carries - the conversation still restores, at its tip - and false once even those are gone: the caller's
-    // signal that the tier is at its floor. This is the rung the picker above cannot reach: it returns RESIDENT
-    // entries, and the entries that hold the checkpoints (a snapshot's, an adopted file's) are on disk alone
+    // Give back the checkpoint states one spent entry keeps in RAM, least recently used first: the ones its own
+    // record carries, because the file (or the checkpoint store it names) has those bytes, so the copy only buys a
+    // re-read and the restore reads it back. false once no entry has one left to give. This is the rung the picker
+    // above cannot reach: it returns RESIDENT entries, and the entries that hold the checkpoints (a snapshot's, an
+    // adopted file's) are on disk alone
     bool shed_checkpoints();
 
-    // make room in the RAM tier for `need` more bytes, by the rungs in the order they cost: shed a rung of
-    // fidelity off a resident entry, move the LRU resident entry to disk, and only when nothing resident is left
-    // give the checkpoint copies back. false = nothing was freed: the caller is over the limit with no way down
+    // [budget] the rung past it, and the only one that costs a resume point: the checkpoint states no record can
+    // give back, from an entry whose record is already on disk. The conversation still restores, at its tip or at
+    // the nearest depth a record names; it is gated on --cache-shed-unwritten-ckpt and stays off by default
+    bool shed_unwritten_ckpt();
+
+    // [budget] the cheapest rung of all: the RAM of an entry whose record already holds it is a copy of a file, so
+    // it goes before anything is degraded or written. Oldest first; false when no entry is both mirrored and resident
+    bool shed_recorded();
+
+    // make room in the RAM tier for `need` more bytes, by the rungs in the order they cost: the RAM of an entry a
+    // record already holds (a read at the next restore, no fidelity, no write), then a rung of fidelity off a
+    // resident entry, then the LRU resident entry to disk, then the checkpoint copies a spent entry's record already
+    // has, and last - with --cache-shed-unwritten-ckpt - the resume points no record carries. false = nothing was
+    // freed: the caller is over the limit with no way down
     bool make_room(size_t need);
 
     // `state` is on disk now: the disk-only index entries that are earlier snapshots of the same conversation

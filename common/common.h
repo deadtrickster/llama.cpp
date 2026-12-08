@@ -808,6 +808,10 @@ struct common_params {
     // only the newest state, and a client that rewrites the tail of its last turn then diverges below every state
     // the record left. Each state is written once, then deduped; off restores the bytes-first-record wear rule
     bool cache_carry_ckpt_trail = true;
+    // [budget] whether --cache-ram may take a resume point no record gives back, from an entry whose record already
+    // landed. The conversation still restores, at its tip or at the nearest depth a record names; a divergence below
+    // the remaining depths then re-prefills. Off: the tier refuses the next entry instead of dropping a resume point
+    bool cache_shed_unwritten_ckpt = false;
     // [wear] keep a superseded record's checkpoint states for the longer record that replaced it, up to N depths,
     // newest first. A dead record is the only namer of the states it named, so they become punchable, and the
     // conversation's next record writes the same state again to name that depth (measured: 148 of 311 states written

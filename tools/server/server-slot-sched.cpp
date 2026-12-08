@@ -2488,10 +2488,94 @@ bool server_prompt_cache::shed_checkpoints() {
     return true;
 }
 
-// the rungs in the order they cost a cache hit: fidelity off a resident entry, then the LRU resident entry to disk,
-// and only when nothing resident is left the checkpoint copies a spent entry's record already holds. Each of them is
-// checked against the limit as it goes, because a spill frees nothing until its file lands and the pending queue has
-// a bound: past it there is no room left to make
+// [budget] the rung past it: the checkpoint states no record can give back, taken from an entry whose record is
+// already on disk. The conversation still restores, at its tip or at the nearest depth a record names; a client that
+// diverges below what is left re-prefills from there. That is a latency cost the operator chooses, not a default
+bool server_prompt_cache::shed_unwritten_ckpt() {
+    if (!shed_unwritten) {
+        return false;
+    }
+
+    auto best = states.end();
+    size_t best_n = 0;
+    size_t best_bytes = 0;
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        // only an entry whose record has landed: before that its checkpoints are the state itself
+        if (!it->spilled() || it->writing || it->loading || it->dropped) {
+            continue;
+        }
+
+        size_t n = 0;
+        size_t bytes = 0;
+        for (const auto & c : it->prompt.checkpoints) {
+            if (l2_ckpt_is_carried(*it, c->n_tokens)) {
+                continue;
+            }
+            n++;
+            bytes += c->data_tgt.capacity() + c->data_dft.capacity() + c->data_spec.capacity();
+        }
+
+        if (n == 0) {
+            continue;
+        }
+        if (best == states.end() || it->t_last_used < best->t_last_used) {
+            best       = it;
+            best_n     = n;
+            best_bytes = bytes;
+        }
+    }
+
+    if (best == states.end()) {
+        return false;
+    }
+
+    SRV_WRN(" - cache ladder: dropping %zu checkpoint state(s) (%.3f MiB) of the %d-token entry on disk that no record carries; a resume below them now re-prefills\n",
+            best_n, best_bytes / (1024.0 * 1024.0), (int) best->prompt.n_tokens());
+
+    l2_drop_carried_ckpts(best->prompt, [&](size_t, const std::shared_ptr<const common_prompt_checkpoint> & c) {
+        return !l2_ckpt_is_carried(*best, c->n_tokens);
+    });
+
+    return true;
+}
+
+// [budget] the cheap rung: an entry whose record already landed is a copy of a file, so its RAM goes before
+// anything is degraded or written. Oldest first, one per pass, so the re-weigh decides whether it was enough
+bool server_prompt_cache::shed_recorded() {
+    auto best = states.end();
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        // a partial entry's `main` is the state a span does not carry and its record names no sections: dropping
+        // those buffers would leave an entry with nothing to read back
+        if (!it->resident || !it->spilled() || it->writing || it->loading || it->dropped || it->main_is_partial) {
+            continue;
+        }
+        if (best == states.end() || it->t_last_used < best->t_last_used) {
+            best = it;
+        }
+    }
+
+    if (best == states.end()) {
+        return false;
+    }
+
+    const size_t freed = best->data.main.capacity() + best->data.drft.capacity() + best->data.tail.capacity();
+
+    best->data     = {};
+    best->resident = false;
+
+    SRV_INF(" - cache ladder: let go of the %.3f MiB a %d-token entry's record already holds (%s), oldest first\n",
+            freed / (1024.0 * 1024.0), (int) best->prompt.n_tokens(), best->spill_path.c_str());
+
+    return true;
+}
+
+// the rungs in the order they cost a cache hit: the RAM of an entry a record already holds (a read, no fidelity,
+// no write), then fidelity off a resident entry, then the LRU resident entry to disk, then the checkpoint copies a
+// spent entry's record already holds, and last the resume points no record carries (--cache-shed-unwritten-ckpt).
+// Each of them is checked against the limit as it goes, because a spill frees nothing until its file lands and the
+// pending queue has a bound: past it there is no room left to make
 bool server_prompt_cache::make_room(size_t need) {
     if (limit_size == 0 && ram_tier) {
         return false; // --cache-ram -1: no limit to serve
@@ -2506,6 +2590,13 @@ bool server_prompt_cache::make_room(size_t need) {
 
     while (!states.empty() &&
            size_mapped() + need > limit_size + std::min(pending_release_bytes(), wait_cap)) {
+        // first the RAM of an entry whose record already holds it: that copy costs a read at the next restore and
+        // nothing else, where degrading costs fidelity and spilling costs a write
+        if (shed_recorded()) {
+            freed = true;
+            continue;
+        }
+
         auto it = lru_find_inactive_first(states, active_seconds);
 
         if (it != states.end()) {
@@ -2528,6 +2619,13 @@ bool server_prompt_cache::make_room(size_t need) {
         // nothing resident is left to free: what the tier is still counting is checkpoint bytes a record already
         // holds, so give one entry's back and re-weigh rather than report a limit nothing can move
         if (shed_checkpoints()) {
+            freed = true;
+            continue;
+        }
+
+        // and the last thing it can give: a resume point no record carries. Off by default, because the next
+        // divergence below the remaining depths re-prefills where a read would otherwise have resumed
+        if (shed_unwritten_ckpt()) {
             freed = true;
             continue;
         }

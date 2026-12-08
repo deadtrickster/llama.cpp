@@ -3147,6 +3147,9 @@ private:
             // [cache-trail] and whether a record carries the states this store lacks too, which is what keeps a
             // conversation's resume points through a replica hop or a disk round trip
             prompt_cache->carry_ckpt_trail = params_base.cache_carry_ckpt_trail;
+            // [budget] and whether the ceiling may take a resume point no record gives back rather than refuse the
+            // next conversation: a read at the next restore costs less than an entry nothing can be admitted into
+            prompt_cache->shed_unwritten       = params_base.cache_shed_unwritten_ckpt;
             // [wear] and how many of a superseded record's states the successor holds for it, so the next record
             // names those depths instead of writing them again, and whether a closed --cache-ckpt-tokens gate keeps
             // naming the states the store already holds (naming one writes nothing)

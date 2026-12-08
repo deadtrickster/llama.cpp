@@ -102,7 +102,7 @@ def test_the_tier_makes_room_from_what_the_disk_already_holds(tmp_path):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "budget.log")
-    server = budget_server(cache_dir, log, cache_ram = CACHE_RAM)
+    server = budget_server(cache_dir, log, cache_ram = CACHE_RAM, cache_shed_unwritten_ckpt = True)
     server.start(timeout_seconds = 120)
 
     try:
@@ -123,6 +123,7 @@ def test_the_tier_makes_room_from_what_the_disk_already_holds(tmp_path):
     one_entry = max(rises, default = 1)
     worst = max(l[2] for l in lines)
     split = max(((l[5], l[6]) for l in lines), key = lambda s: s[0] + s[1])
+    shed = shed_unwritten(log)
 
     assert worst <= CACHE_RAM + one_entry, (
         f"the tier mapped {worst} MiB under a {CACHE_RAM} MiB budget (one entry added at most {one_entry} MiB, "
@@ -135,6 +136,12 @@ def test_the_tier_makes_room_from_what_the_disk_already_holds(tmp_path):
         f"the tier refused {len(full)} of {N_CONV + 1} conversations while holding copies of files: "
         f"{full[:4]} (budget {CACHE_RAM} MiB, peak checkpoint bytes {max(l[6] for l in lines)} MiB)")
 
+    # the rung that made the room named what it took: a shed nobody can read is a latency regression nobody can
+    # explain, and the depths it dropped are the ones no record could give back
+    assert shed, (
+        f"the tier made room without saying which resume points it dropped, and the record carries only some of "
+        f"them: {[l for l in lines][-3:]}")
+
 
 def test_a_shed_resident_entry_still_comes_back_from_its_record(tmp_path):
     """What the budget is allowed to cost: the entry's RAM, never the conversation. After the tier has taken
@@ -143,7 +150,7 @@ def test_a_shed_resident_entry_still_comes_back_from_its_record(tmp_path):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "readback.log")
-    server = budget_server(cache_dir, log, cache_ram = CACHE_RAM)
+    server = budget_server(cache_dir, log, cache_ram = CACHE_RAM, cache_shed_unwritten_ckpt = True)
     server.start(timeout_seconds = 120)
 
     try:
@@ -160,3 +167,38 @@ def test_a_shed_resident_entry_still_comes_back_from_its_record(tmp_path):
     assert cached > 0, (
         f"the conversation came back with cache_n {cached}: the budget took bytes the read-back path cannot "
         f"replace. [mem] peak: {max((l[2] for l in lines), default = -1)} MiB")
+
+
+def test_with_the_flag_off_the_tier_keeps_its_resume_points_and_refuses(tmp_path):
+    """The default path does not move. Without --cache-shed-unwritten-ckpt a checkpoint state no record carries
+    stays where it is, so the tier keeps the resume point and refuses the conversation that would follow - the
+    behaviour the base binary has, kept deliberately: a resume point is a promise and only the operator trades it."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "flag-off.log")
+    server = budget_server(cache_dir, log, cache_ram = CACHE_RAM, cache_shed_unwritten_ckpt = False)
+    server.start(timeout_seconds = 120)
+
+    try:
+        for i in range(N_CONV):
+            send(server, conversation(i, PASSES))
+        send(server, conversation(999, PASSES), 8)
+        lines = readings(log)
+        full = refused(log)
+        shed = shed_unwritten(log)
+    finally:
+        server.stop()
+
+    assert len(lines) >= 4, f"the [mem] line never printed during the run: {lines}"
+
+    assert full, (
+        "the tier admitted every conversation with the flag off: either it shed a resume point it was told to "
+        f"keep, or the workload stopped filling it. [mem]: {lines[-3:]}")
+
+    assert not shed, f"a resume point was dropped with the flag off: {shed}"
+
+    # and the ceiling still holds on this path: the flag changes what the tier will spend, not what it counts
+    rises = [b[2] - a[2] for a, b in zip(lines, lines[1:]) if b[2] > a[2]]
+    one_entry = max(rises, default = 1)
+    assert max(l[2] for l in lines) <= CACHE_RAM + one_entry, (
+        f"the tier mapped {max(l[2] for l in lines)} MiB under a {CACHE_RAM} MiB budget with the flag off")
