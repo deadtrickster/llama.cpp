@@ -29,6 +29,24 @@
 #include <initializer_list>
 #include <unordered_map>
 
+// GGML_CUDA_GDN_FUSE=1 enables the GDN gate fusions below: a softplus/sigmoid row gate multiplied over
+// the token axis of a speculative verify step. Unset is the incumbent graph, and its launches, exactly.
+static bool ggml_cuda_gdn_fuse() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_GDN_FUSE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// a row that broadcasts over the token axis of node: ne[0] is the head axis, ne[1..3] are 1. nb[0] is
+// checked too, because the fused kernel reads the row linearly inside a row.
+static bool ggml_cuda_gdn_row(const ggml_tensor * b, const ggml_tensor * node) {
+    return b != nullptr && b->type == GGML_TYPE_F32 && b->nb[0] == ggml_type_size(b->type) &&
+        ggml_is_contiguous_1(b) && b->ne[0] == node->ne[0] &&
+        (ggml_are_same_shape(b, node) || (b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1));
+}
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -1391,11 +1409,47 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (other->type != unary->type) {
             return false;
         }
-        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary)) {
+        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0])) {
+            return false;
+        }
+        // a row over the token axis is the GDN gate at a verify step, where the shapes differ in ne[1]
+        if (!ggml_are_same_shape(other, unary) &&
+            !(ggml_cuda_gdn_fuse() && ggml_cuda_gdn_row(other, unary) &&
+              unary->src[0]->nb[0] == ggml_type_size(unary->src[0]->type))) {
             return false;
         }
 
         return true;
+    }
+
+    // add -> unary -> mul carrying a row on both the add and the mul: the GDN gate of a verify step,
+    // add(alpha, ssm_dt) then softplus then mul(ssm_a), which is three launches unfused
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_MUL
+     && unary_ops.size() == 1 && ggml_cuda_gdn_fuse()
+     && (unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS || unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID)) {
+        const ggml_tensor * add   = cgraph->nodes[node_idx];
+        const ggml_tensor * unary = cgraph->nodes[node_idx+1];
+        const ggml_tensor * mul   = cgraph->nodes[node_idx+2];
+
+        if (ggml_get_unary_op(unary) != unary_ops.begin()[0] || unary->src[0] != add) {
+            return false;
+        }
+        if (unary->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (unary->type != mul->type || !ggml_is_contiguous(mul)) {
+            return false;
+        }
+        if (mul->src[0] != unary && mul->src[1] != unary) {
+            return false;
+        }
+
+        const ggml_tensor * bias = ggml_are_same_shape(add->src[0], add) ? add->src[1] : add->src[0];
+        const ggml_tensor * gate = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
+
+        return ggml_cuda_gdn_row(bias, add) && ggml_cuda_gdn_row(gate, mul) &&
+            ggml_is_contiguous_1(unary->src[0]) && unary->src[0]->nb[0] == ggml_type_size(unary->src[0]->type) &&
+            bias->nb[0] == ggml_type_size(bias->type) && gate->nb[0] == ggml_type_size(gate->type);
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
@@ -2953,6 +3007,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS }) ||
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_add_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {

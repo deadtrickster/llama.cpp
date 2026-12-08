@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
+#include "binbcast.cuh"   // the debug comparator reruns the incumbent add
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -817,7 +818,175 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
+/* the GDN gate at a speculative verify step: [ADD ->] UNARY -> MUL where the second operand of the
+   add and of the mul is a single row broadcast over the token axis, which the same-shape kernel
+   above cannot express. The arithmetic and its order are the incumbents' (`k_bin_bcast` add, the
+   unary op, then the multiply), so the fused result is bit-identical to the unfused graph. */
+
+template <float (*op)(float)>
+static __global__ void unary_add_mul_kernel(const float * x, const float * b, const float * g, float * dst,
+        const int64_t k, const int64_t n, const int64_t sx, const int64_t sb, const int64_t sg) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    // n is the head axis, so a row over the token axis has stride 0 in b and g
+    const int64_t r  = i / n;
+    const int64_t i0 = i - r*n;
+
+    float v = x[r*sx + i0];
+    if (b != nullptr) {
+        v = v + b[r*sb + i0];
+    }
+
+    ggml_cuda_pdl_sync();
+    dst[i] = op(v) * g[r*sg + i0];
+}
+
+// the reference of GGML_CUDA_GDN_FUSE_DEBUG: unary_node holds the incumbent op's own output, so only
+// the multiply is recomputed here and the two results are compared bit for bit
+static __global__ void unary_add_mul_compare_kernel(const float * unary, const float * g, const float * fused,
+        const int64_t k, const int64_t n, const int64_t sg, int * bad) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t r  = i / n;
+    const int64_t i0 = i - r*n;
+
+    if (unary[i] * g[r*sg + i0] != fused[i]) {
+        atomicAdd(&bad[0], 1);
+        atomicMin(&bad[1], (int) i);
+    }
+}
+
+static bool ggml_cuda_gdn_fuse_debug() {
+    static const bool on = getenv("GGML_CUDA_GDN_FUSE_DEBUG") != nullptr;
+    return on;
+}
+
+template <float (*op)(float)>
+static void ggml_cuda_op_unary_add_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * add_node,
+        ggml_tensor * unary_node, ggml_tensor * mul_node, const char * name) {
+    // add_node may be null: then the chain is UNARY -> MUL only
+    const bool has_add = add_node != nullptr;
+
+    const ggml_tensor * x_src = has_add ? add_node->src[0] : unary_node->src[0];
+    const ggml_tensor * b_src = has_add ? add_node->src[1] : nullptr;
+    if (has_add && ggml_are_same_shape(add_node->src[1], add_node)) {
+        // either side of the add may be the data operand, the other one is the row
+        x_src = add_node->src[1];
+        b_src = add_node->src[0];
+    }
+    const ggml_tensor * g_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(x_src != nullptr && g_src != nullptr);
+    GGML_ASSERT(x_src->type == GGML_TYPE_F32 && g_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(b_src == nullptr || b_src->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(x_src) && x_src->nb[0] == ggml_type_size(x_src->type));
+    GGML_ASSERT(b_src == nullptr || (ggml_is_contiguous_1(b_src) && b_src->nb[0] == ggml_type_size(b_src->type)));
+    GGML_ASSERT(ggml_is_contiguous_1(g_src) && g_src->nb[0] == ggml_type_size(g_src->type));
+    GGML_ASSERT(ggml_is_contiguous(mul_node));
+    GGML_ASSERT(ggml_are_same_shape(unary_node, mul_node));
+
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t k  = ggml_nelements(mul_node);
+    const int64_t nc = mul_node->ne[0];
+    const int64_t sx = x_src->nb[1] / sizeof(float);
+    // a row over the token axis has ne[1] == 1, and its stride must not index the row twice
+    const int64_t sb = (b_src != nullptr && b_src->ne[1] != 1) ? (int64_t) (b_src->nb[1] / sizeof(float)) : 0;
+    const int64_t sg = g_src->ne[1] != 1 ? (int64_t) (g_src->nb[1] / sizeof(float)) : 0;
+
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(unary_add_mul_kernel<op>, launch_params,
+            (const float *) x_src->data, b_src ? (const float *) b_src->data : nullptr,
+            (const float *) g_src->data, (float *) mul_node->data, k, nc, sx, sb, sg);
+
+    if (ggml_cuda_gdn_fuse_debug()) {
+        // run the incumbents into their own nodes, then compare: the buffers of a skipped node are
+        // still allocated, so the reference can be built and dropped without touching the result
+        if (has_add) {
+            ggml_cuda_op_add(ctx, add_node);
+        }
+        ggml_cuda_op_unary<op>(ctx, unary_node);
+
+        static int * dbg = nullptr;
+        if (dbg == nullptr) {
+            cudaMalloc((void **) &dbg, 2*sizeof(int));
+        }
+        cudaMemsetAsync(dbg, 0, sizeof(int), stream);          // bad[0] = count
+        cudaMemsetAsync(dbg + 1, 0x7f, sizeof(int), stream);   // bad[1] = first index, a large int
+
+        ggml_cuda_kernel_launch(unary_add_mul_compare_kernel, launch_params,
+                (const float *) unary_node->data, (const float *) g_src->data, (const float *) mul_node->data,
+                k, nc, sg, dbg);
+
+        int h[2] = {0, 0};
+        cudaMemcpyAsync(h, dbg, sizeof(h), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+
+        static int n_calls = 0;
+        n_calls++;
+        if (h[0] != 0 || n_calls <= 8 || n_calls % 256 == 0) {
+            GGML_LOG_INFO("gdn-fuse: %s%s %s k=%lld nc=%lld sg=%lld :: %s\n",
+                    has_add ? "add+" : "", "unary+mul", name, (long long) k, (long long) nc, (long long) sg,
+                    h[0] == 0 ? "IDENTICAL" : "DIFFERENT");
+            if (h[0] != 0) {
+                GGML_LOG_ERROR("gdn-fuse: %s the fused path differs from the incumbents at %d element(s), first %d\n",
+                        name, h[0], h[1]);
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_unary_mul_bcast(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_op_unary_add_mul_impl<op_silu>(ctx, nullptr, unary_node, mul_node, "silu");
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_op_unary_add_mul_impl<op_sigmoid>(ctx, nullptr, unary_node, mul_node, "sigmoid");
+            break;
+        case GGML_UNARY_OP_SOFTPLUS:
+            ggml_cuda_op_unary_add_mul_impl<op_softplus>(ctx, nullptr, unary_node, mul_node, "softplus");
+            break;
+        default:
+            GGML_ABORT("unsupported unary op for the fused unary+mul broadcast");
+    }
+}
+
+void ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node,
+        ggml_tensor * unary_node, ggml_tensor * mul_node) {
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_op_unary_add_mul_impl<op_silu>(ctx, add_node, unary_node, mul_node, "silu");
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_op_unary_add_mul_impl<op_sigmoid>(ctx, add_node, unary_node, mul_node, "sigmoid");
+            break;
+        case GGML_UNARY_OP_SOFTPLUS:
+            ggml_cuda_op_unary_add_mul_impl<op_softplus>(ctx, add_node, unary_node, mul_node, "softplus");
+            break;
+        default:
+            GGML_ABORT("unsupported unary op for the fused add+unary+mul");
+    }
+}
+
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+    // a row over the token axis is the speculative-decode gate at n_t > 1
+    const ggml_tensor * other = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+    if (!ggml_are_same_shape(other, unary_node)) {
+        ggml_cuda_op_unary_mul_bcast(ctx, unary_node, mul_node);
+        return;
+    }
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
             ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
