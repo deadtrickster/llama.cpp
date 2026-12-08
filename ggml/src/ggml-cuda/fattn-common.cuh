@@ -547,6 +547,15 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+// 1 means the scan runs as it always has, one block per index list; more means the columns of each
+// row are split across that many blocks, which produces the same list. The caller must reserve
+// n_lists*(n_chunks - 1) ints past the counts for the per-chunk counts.
+int ggml_cuda_sparse_scan_chunks(const ggml_tensor * mask, const int32_t ncols1, const int32_t n_queries);
+
+void ggml_cuda_flash_attn_ext_compact_mask_chunked(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t * chunk_counts,
+        int32_t n_queries, int32_t ncols1, int32_t n_kv_max, int32_t n_chunks, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -818,8 +827,16 @@ void launch_fattn(
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        // the split scan needs the per-chunk counts alongside the per-list counts
+        const int32_t n_chunks = ggml_cuda_sparse_scan_chunks(mask, ncols1, Q->ne[1]);
+
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists*(1 + (n_chunks - 1)));
+        int32_t * counts = KV_max.ptr + size_t(n_kv_max)*n_lists;
+        if (n_chunks > 1) {
+            ggml_cuda_flash_attn_ext_compact_mask_chunked(mask, KV_max.ptr, counts, counts + n_lists, Q->ne[1], ncols1, n_kv_max, n_chunks, main_stream);
+        } else {
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding

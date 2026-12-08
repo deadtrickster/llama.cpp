@@ -4441,6 +4441,127 @@ struct test_slice_mean : public test_case {
     }
 };
 
+// Flash attention over a top-k selection. The CUDA sparse path can take its index list either from a
+// scan of the dense mask rows or from the selection's own lists, and both have to match the reference.
+struct test_flash_attn_ext_top_k : public test_case {
+    const int64_t hsk;
+    const int64_t hsv;
+    const int64_t nh;       // query heads
+    const int64_t nh_kv;    // kv heads
+    const int64_t nb;       // queries
+    const int64_t n_kv;
+    const int64_t n_blk;    // cells a pick expands to
+    const int64_t n_pick;   // picks the scores cover
+    const int64_t n_top;    // picks per query
+    const int64_t n_extra;  // cells every query also sees
+    const bool    mask_inf; // the base mask hides some cells of its own
+
+    std::string vars() override {
+        return VARS_TO_STR11(hsk, hsv, nh, nh_kv, nb, n_kv, n_blk, n_pick, n_top, n_extra, mask_inf);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT_TOP_K";
+    }
+
+    test_flash_attn_ext_top_k(int64_t hsk = 256, int64_t hsv = 256, int64_t nh = 8, int64_t nh_kv = 1,
+            int64_t nb = 1, int64_t n_kv = 8192, int64_t n_blk = 4, int64_t n_pick = 2048,
+            int64_t n_top = 64, int64_t n_extra = 3, bool mask_inf = false)
+        : hsk(hsk), hsv(hsv), nh(nh), nh_kv(nh_kv), nb(nb), n_kv(n_kv), n_blk(n_blk), n_pick(n_pick),
+          n_top(n_top), n_extra(n_extra), mask_inf(mask_inf) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // the model builds the base row as a fill of zeros, and that is what lets the CUDA ids path
+        // stand on its own; the mask_inf case keeps a plain input row, which only the dense scan can use
+        ggml_tensor * keep = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n_kv);
+        ggml_set_name(keep, "keep");
+        if (!mask_inf) {
+            keep = ggml_fill(ctx, keep, 0.0f);
+        }
+
+        ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nb, 1, 1);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * score = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_pick, nb, 1, 1);
+        ggml_set_name(score, "score");
+
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+        ggml_set_name(blocks, "blocks");
+
+        ggml_tensor * extra = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_extra, nb, 1, 1);
+        ggml_set_name(extra, "extra");
+
+        ggml_tensor * sel = ggml_top_k_mask(ctx, keep, top_k, score, blocks, extra);
+        ggml_set_name(sel, "sel");
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, 1);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsk, n_kv, nh_kv, 1);
+        ggml_set_name(k, "k");
+
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsv, n_kv, nh_kv, 1);
+        ggml_set_name(v, "v");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/sqrtf((float) hsk), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(out, int32_t(n_blk*n_top + n_extra));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5A95);
+
+        // picks and cells fall out of range and repeat, and a -inf score marks a pick the row cannot see
+        auto init_cells = [&](ggml_tensor * t, int64_t n) {
+            std::vector<int32_t> data(ggml_nelements(t));
+            for (auto & d : data) {
+                const uint32_t r = gen() % 16;
+                d = r == 0 ? (int32_t) n : r == 1 ? -1 : int32_t(gen() % n);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        };
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "keep") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(0.0f));
+                if (mask_inf) {
+                    for (auto & d : data) {
+                        d = gen() % 8 == 0 ? ggml_fp32_to_fp16(-INFINITY) : ggml_fp32_to_fp16(0.0f);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                init_cells(t, n_pick);
+            } else if (strcmp(t->name, "blocks") == 0 || strcmp(t->name, "extra") == 0) {
+                init_cells(t, n_kv);
+            } else if (strcmp(t->name, "score") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                for (auto & d : data) {
+                    d = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        // the CUDA sparse path already sits on the default boundary at 8k-16k depth with the ids flag
+        // off, so this case states its own bound rather than inherit one it cannot hold
+        return 5e-7;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t) + size_t(n_kv)*nh_kv*(hsk + hsv)*2 + size_t(nb)*nh*hsk*4
+            + size_t(nb)*(n_top + n_extra)*sizeof(int32_t) + size_t(n_pick)*(n_blk*sizeof(int32_t) + sizeof(float));
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -5392,6 +5513,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    // the top-k mask selection feeding flash attention, whose sparse index list may come from the selection
+    test_cases.emplace_back(new test_flash_attn_ext_top_k());
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 16384, 4, 4096, 96, 7, true));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(128, 128, 4, 2, 1, 8192, 8, 1024, 32, 0));
+    // a five-cell list, at the head size where the sparse path is taken
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 8192, 1, 64, 4, 1));
+    // the darwin decode shape from the card-1 trace: DK/DV 256, 4*64+3 = 259 cells, at the
+    // pool depth the model runs at and one and three queries (conc 1 and conc 3)
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115207, 4, 2048, 64, 3));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115207, 4, 2048, 64, 3));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
