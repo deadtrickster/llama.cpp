@@ -477,6 +477,11 @@ def test_peer_record_restore_answers_like_a_fresh_prefill(tmp_path):
     assert_equivalent(got, want, "peer record restore")
 
 
+def near_on() -> dict:
+    """the near rule ships off: these cases turn it on where the release has it, to test what it does"""
+    return {"cache_near_superseded": 95} if supports_flag("--cache-near-superseded") else {}
+
+
 def test_near_prefixed_records_survive_a_restart(tmp_path):
     """(b) The shape every letibot turn leaves: the client re-tokenizes the reply it re-sends, so turn N's record and
     turn N+1's share 95% of the older one's tokens and neither is a prefix of the other. The release's own default
@@ -485,7 +490,7 @@ def test_near_prefixed_records_survive_a_restart(tmp_path):
     cache = cache_dir_of(tmp_path, "near-restart")
     log_w = str(tmp_path / "near-restart-write.log")
 
-    server = make_server(cache, log_w)
+    server = make_server(cache, log_w, **near_on())
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
@@ -506,7 +511,7 @@ def test_near_prefixed_records_survive_a_restart(tmp_path):
     assert len(rec_older) >= 1024, f"precondition: {len(rec_older)} tokens is under the near rule's floor"
 
     log_r = str(tmp_path / "near-restart-read.log")
-    server = make_server(cache, log_r)
+    server = make_server(cache, log_r, **near_on())
     server.start()
     try:
         got_older = greedy(server, rec_older)
@@ -537,7 +542,7 @@ def test_near_prefixed_release_under_a_small_disk_budget(tmp_path):
     if not supports_flag("--cache-near-superseded"):
         pytest.skip("this release's release_superseded has no near branch, so there is nothing to force here")
 
-    server = make_server(cache, log, cache_ram=0, cache_disk=4, cache_spill_checkpoint_mib=2)
+    server = make_server(cache, log, **near_on(), cache_ram=0, cache_disk=4, cache_spill_checkpoint_mib=2)
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
