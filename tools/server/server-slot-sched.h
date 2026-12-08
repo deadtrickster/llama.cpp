@@ -725,8 +725,11 @@ struct server_prompt_cache {
     // how often a prefix lookup that misses may re-list the peers' directories, in ms (--cache-peer-refresh-ms). 0 = the peers are listed once, at startup
     int32_t peer_refresh_ms = 0;
 
-    // re-list the peers' directories: index the records written since the last listing, and read back the groups the peer added to its packs. True when the index changed, so the caller looks again instead of prefilling
-    bool refresh_peers();
+    // re-list the peers' directories: index the records written since the last listing, drop the views whose file
+    // the peer has reaped, and read back the groups the peer added to its packs. True when the index changed, so
+    // the caller looks again instead of prefilling. `force` runs past the rate limit: a read that found its
+    // peer's file gone is the one moment the next listing is guaranteed to say something new
+    bool refresh_peers(bool force = false);
     // the miss test and the rate limit, then refresh_peers(). The caller runs this before it prices a restore, or the price is for an entry the peers have already replaced
     void refresh_peers_for(const server_tokens & tokens_new);
     // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
@@ -1088,8 +1091,13 @@ struct server_prompt_cache {
     // the cells (state_read_meta finds them all or fails, and then the conversation is prefilled)
     const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
-    // restore the result of find_better into the slot `id_slot`
+    // restore the result of find_better into the slot `id_slot`. A from_peer entry whose file the peer reaped
+    // under a deeper record is dropped and the match retried after a forced listing, a few times at most
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr);
+
+    // one pick-and-read attempt. `peer_dead`: the winning entry was a peer's view and its file is gone, so the
+    // caller may re-list and try the match again
+    bool load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead);
 
     void update();
 
