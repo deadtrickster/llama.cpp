@@ -1092,12 +1092,13 @@ struct server_prompt_cache {
     const server_prompt_cache_state * find(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`. A from_peer entry whose file the peer reaped
-    // under a deeper record is dropped and the match retried after a forced listing, a few times at most
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr);
+    // under a deeper record is dropped and the match retried after a forced listing, a few times at most.
+    // `cells_admitted`: what a unified pool reserved for the pick it priced - a retry installs nothing deeper
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready = nullptr, uint64_t * fetch_key = nullptr, size_t cells_admitted = 0);
 
     // one pick-and-read attempt. `peer_dead`: the winning entry was a peer's view and its file is gone, so the
     // caller may re-list and try the match again
-    bool load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead);
+    bool load_once(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, bool * peer_dead, size_t cells_admitted);
 
     void update();
 
