@@ -1853,7 +1853,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "--prefill-fair the prompt that has gone longest without a chunk, without it the first slot in slot order.\n"
             "'srf' gives the pass to the prompt with the fewest tokens left, so a short prompt arriving behind a deep one\n"
             "is answered in its own passes and the deep one waits (sushi's pickPrefill, sched_policy.zig:794).\n"
-            "--prefill-max-wait-ms bounds what that can starve. (default: %s)",
+            "--prefill-max-wait-passes (or --prefill-max-wait-ms) bounds what that can starve. (default: %s)",
             params.prefill_order_policy == 0 ? "rotate" : "srf"
         ),
         [](common_params & params, const std::string & value) {
@@ -1872,7 +1872,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "[srf] how long a prompt may go without a chunk before it goes next whatever its length (default: %d ms,\n"
             "0 = no bound). Shortest-first starves the deep prompt by design - every arrival is shorter than what is left\n"
             "of it - so a prompt's priority rises with the time it has waited and reaches the front at this bound: no\n"
-            "prompt waits longer than this for a pass", params.prefill_max_wait_ms),
+            "prompt waits longer than this for a pass. This bound is in wall time; --prefill-max-wait-passes bounds\n"
+            "the same starvation in capped passes and rules over this one when both are set", params.prefill_max_wait_ms),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("--prefill-max-wait-ms must be >= 0");
@@ -1880,6 +1881,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_max_wait_ms = value;
         }
     ).set_env("LLAMA_ARG_PREFILL_MAX_WAIT_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-max-wait-passes"}, "N",
+        string_format(
+            "[srf] how many capped prefill passes a prompt may be passed over before it goes next whatever its length\n"
+            "(default: %s, 0 = no bound). The bound is counted in passes, and it rules over --prefill-max-wait-ms\n"
+            "when both are set; without this flag the ms bound rules as before",
+            params.prefill_max_wait_passes >= 0
+                ? string_format("%d passes", params.prefill_max_wait_passes).c_str()
+                : "unset, --prefill-max-wait-ms rules"),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-max-wait-passes must be >= 0");
+            }
+            params.prefill_max_wait_passes = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_MAX_WAIT_PASSES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--decode-share-ms"}, "N",
         string_format(
