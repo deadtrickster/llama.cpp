@@ -271,6 +271,11 @@ bool l2_same_directory(const std::string & a, const std::string & b);
 // predicate because the loader and POST /v1/cache/probe must not disagree about the same entry
 bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_recurrent);
 
+// the state capture flags a --cache-state-dtype value asks for. A read needs none of it - every blob names its own
+// dtype - but the size a write prices has to be priced with the flags it is written with, so both sides come here
+llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
+        llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0) {
         // --cache-ram 0 with a disk directory is the disk tier on its own, where no entry may hold RAM: 0 and -1
@@ -332,9 +337,9 @@ struct server_prompt_cache {
     // that really carries one. find_better() ranks on l2_restorable_depth() for that reason.
     bool state_recurrent = false;
 
-    // [state-dtype] a stored state's recurrent half is bf16 rather than f32, which halves that stream. It travels
+    // [state-dtype] the dtype a stored state's recurrent half is kept in, and the flags that say so. It travels
     // in every state blob this cache takes and installs: a RAM entry, a checkpoint, a record, a yielded sequence
-    bool state_bf16 = false;
+    common_cache_state_dtype state_dtype = COMMON_CACHE_STATE_DTYPE_F32;
 
     // the flags a state capture or install carries. A read needs nothing from it - every blob names its own
     // dtype - but the size a write prices must be the size it produces, so the two always travel together
