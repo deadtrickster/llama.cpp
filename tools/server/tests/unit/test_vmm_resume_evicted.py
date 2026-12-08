@@ -1,221 +1,262 @@
+#!/usr/bin/env python3
+"""A resume onto a just-evicted id must not disturb the seats that are decoding (rel-36).
+
+    CACHE_TIER_MODEL=/build/tmp/sched/wt/.test-models/qwen4exp-moe.gguf \
+    LLAMA_SERVER_BIN_PATH=/build/tmp/zero-accept/wrap/llama-server \
+    ZERO_ACCEPT_GPU=2 pytest -q -s unit/test_vmm_resume_evicted.py
+
+Production (darwin @0, rel-36, 2026-07-09 11:52) put three seats back to decoding at the
+same time and one of them never came out of it:
+
+    seq_evict: evicting sequence 3 [id-bound]: 194477 tokens ... pool: 4 ids of 4 ... (resuming a suspended generation)
+    seq_restore: restored task 113908 under sequence 3 (6428.5 MiB target + 10.8 MiB draft state)
+    seat_acquire: id 4 | task 113908 | resumed at 4096 generated tokens after 74066 ms suspended (sequence 3)
+
+- and from then on, every window on the THIRD seat that kept decoding read
+`draft acceptance 0.000`. The pool was at the wall, the sequence ceiling was at 4, and a
+suspended conversation was being restored under an id the eviction had just freed, while
+other conversations were decoding and the pool was growing under them.
+
+So: several seats decoding, one big conversation admitted, the pool pinned at its ceiling
+so that a mid-flight generation is offloaded, and that generation brought back under a
+reused id. What has to hold - and what production broke - is that the seats that never
+stopped decoding keep producing the tokens they would have produced with no churn at all.
+
+The run is parametrized on `--kv-vmm` because rel-36's own log separates the two shapes:
+the seat that collapsed sat next to 78 `path=vmm` grows since cold start, and the same
+trigger fired twice on a `--no-kv-vmm` run with no low windows (`eb8b1c8c7`, "a grow keeps
+a slot per stream for a tensor a layer does not have", is the family). Both arms therefore
+run on the GPU: on the copy path a grow that keeps rows it should not has to write them,
+and with VMM it keeps them silently.
+"""
+
+import json
 import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 
 import pytest
-from utils import *
+import requests
 
-# [seq][vmm] A suspended generation comes back onto an id the pool had just taken from another conversation, while
-# two OTHER seats are still decoding. Production (~/logs/darwin-1.log, rel-36, lifetime from line 1259000):
-#
-#   111.52.644 seq_evict: evicting sequence 3 [id-bound]: 194477 tokens ... (resuming a suspended generation)
-#   111.52.714 W purging slot 5 with 194477 tokens (saved to the prompt cache, ...)
-#   111.54.687 seq_restore: restored task 113908 under sequence 3 (6428.5 MiB target + 10.8 MiB draft state)
-#   111.55.058 seat_acquire: id 4 | task 113908 | resumed at 4096 generated tokens ... (sequence 3)
-#   111.56.791 W slot id 2 | task 120204 | draft acceptance 0.000 over the last 64 drafted tokens ... never recovered
-#
-# The seat that breaks is neither of those: a THIRD seat, still decoding, loses its state. @0 (same trigger twice,
-# NO --kv-vmm) had no low window; @1 runs --kv-vmm and grew in place 78 times since cold start. The discriminator
-# is therefore the in-place grow: the resumed sequence's cells, and the QSA indexer's K-only rows, come back into a
-# pool whose tensors were remapped underneath it.
-#
-# The fixture is the production arch in miniature: qwen4exp = recurrent + attention + k-pool indexer
-# (llama_memory_hybrid_idx), whose two caches a resize reports as attn[...] kidx[...]. It carries no MTP head
-# (nextn_predict_layers = 0 in every dummy on this box), so draft acceptance cannot be measured here; what can, and
-# is the invariant the collapse breaks, is that a seat's greedy continuation depends on its OWN sequence only. Any
-# write into cells another sequence reads changes the tokens.
+from utils import ServerProcess, wait_seeded
 
-IDX_MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+GPU = os.environ.get("ZERO_ACCEPT_GPU", "2")
 
-POOL_CEIL  = 8192      # -c: the pool ceiling in cells. Three conversations do not fit in it, two do
-POOL_FLOOR = 512       # the elastic floor: the pool starts here, so every step up is a grow with rows in it
-PROMPT_N   = 2500      # tokens per conversation
-N_LONG     = 1200      # the watched decoders
-N_SHORT    = 80        # the conversation that finishes and becomes an evictable resident
-
-FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
-
-OFFLOADED = re.compile(r"offloaded sequence (\d+) mid-flight")
-RESUMED   = re.compile(r"resumed at (\d+) generated tokens after \d+ ms suspended \(sequence (\d+)\)")
-PURGED    = re.compile(r"purging (?:slot|sequence) (\d+) with (\d+) tokens")
-POOL_RE   = re.compile(r"\[pool\] (\d+) -> (\d+) cells \((\d+) held")
-PATH_RE   = re.compile(r"(attn|kidx)\[([^\]]*)\]")
+IDX_MODEL = "/build/tmp/sched/wt/.test-models/qwen4exp-moe.gguf"
+PROMPT_N = 2000          # prompt cells per decoding seat
+N_DEC = 6000             # what each of them generates
+D_PROMPT_N = 10000       # the conversation that arrives while they decode
+D_DEC = 200
+FIRE_AT = 1200           # tokens a seat must have generated before D is admitted
+CEIL_PRESSURE = 24576    # held after D lands ~ 3*(2000+1200)+10200 = 19800, and the seats
+                         # still want 6000 each -> the ceiling is reached and holds
+CEIL_CONTROL = 3 * (PROMPT_N + N_DEC) + D_PROMPT_N + D_DEC + 4096
 
 
-def _mk(log_path: str, vmm: bool, ceiling: int, gpu: bool) -> ServerProcess:
-    sp = ServerProcess()
-    sp.model_file = IDX_MODEL
-    sp.model_hf_repo = None
-    sp.model_hf_file = None
-    sp.model_alias = "qwen4exp"
-    sp.offline = True
-    sp.jinja = False
-    sp.n_slots = 3
-    sp.n_ctx = ceiling
-    sp.override_kv = f"qwen4exp.context_length=int:{ceiling}"
-    sp.n_batch = 256
-    sp.n_ubatch = 256
-    sp.n_gpu_layer = 99 if gpu else 0
-    sp.kv_unified = True
-    sp.kv_unified_per_slot = ceiling // 2      # one pool, a slice per seat, as production runs it
-    sp.fa = "on"                               # V not transposed: the layout a grow can extend in place
-    sp.pool_min_ctx = POOL_FLOOR
-    sp.kv_vmm = vmm
-    sp.temperature = 0.0
-    sp.seed = 42
-    sp.n_predict = 0                           # each request carries its own cap
-    sp.cache_ram = 0                           # no RAM tier: cells move back and forth freely
-    sp.spec_type = "none"
-    sp.log_path = log_path
-    sp.env = {
-        "LLAMA_ARG_THREADS": "4",
-        "LLAMA_ARG_THREADS_BATCH": "4",
-        "CUDA_VISIBLE_DEVICES": os.environ.get("ZERO_ACCEPT_GPU", "2") if gpu else "",
-    }
-    return sp
+def _words(n):
+    # A distinct prefix per conversation: a seat reading another's rows shows up as a
+    # divergence at a known index, not as identical filler.
+    return " ".join("w%05d" % i for i in range(n))
 
 
-def _log(path: str) -> str:
-    with open(path, errors="replace") as f:
-        return f.read()
+def _conv(n_words, tag):
+    return " ".join("%s:%05d" % (tag, i) for i in range(n_words))
 
 
-def _wait_for(path: str, pattern: str, timeout_s: float) -> bool:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        if re.search(pattern, _log(path)):
-            return True
-        time.sleep(0.05)
-    return False
+def _mk(tmp, ceiling, kv_vmm, gpu=True):
+    return ServerProcess(
+        model=IDX_MODEL,
+        port=None,
+        n_slots=3,
+        temp=0.0,
+        n_predict=0,
+        cache_ram=0,                    # nothing behind the seats: only the pool
+        no_log_prefix=True,
+        override_kv=["qwen4exp.context_length=int:%d" % ceiling],
+        kv_unified=True,
+        kv_unified_per_slot=ceiling // 2,   # like prod: a conversation may hold half the pool
+        fa="on",
+        ngl=99 if gpu else 0,
+        pool_min_ctx=512,
+        kv_vmm=kv_vmm,
+        no_offload=False,
+        seed=42,
+        log_path=str(tmp / "server.log"),
+        env={"CUDA_VISIBLE_DEVICES": GPU} if gpu else {"CUDA_VISIBLE_DEVICES": ""},
+    )
 
 
-def _prompt(sp: ServerProcess) -> str:
-    r = sp.make_request("POST", "/tokenize", data={"content": FOX})
-    assert r.status_code == 200
-    per = len(r.body["tokens"])
-    assert per > 0
-    return FOX * (PROMPT_N // per + 1)
+PART_RE = re.compile(
+    r"\[pool\] (\d+) -> (\d+) cells \((\d+) held.*?attn\[[^\]]*?\][^\n]*?kidx\[[^\]]*?\]")
 
 
-def _why(path: str) -> str:
-    keys = ("[pool]", "seq_evict", "purging", "offloaded sequence", "restored task", "resumed at",
-            "seat_acquire", "ceiling", "kv-vmm", "no room", "suspend")
-    keep = [ln.rstrip() for ln in _log(path).splitlines() if any(k in ln for k in keys)]
-    return "\n  " + "\n  ".join(keep[-24:])
-
-
-def _talk(sp: ServerProcess, id_slot: int, prompt: str, n_predict: int, out: dict, key: str,
-          tag: str = "") -> None:
-    try:
-        r = sp.make_request("POST", "/completion", data={
-            "prompt": prompt, "id_slot": id_slot, "n_predict": n_predict,
-            "temperature": 0.0, "ignore_eos": True, "cache_prompt": True}, timeout=1800)
-        assert r.status_code == 200, f"{key}: {r.body}"
-        out[key] = r.body["content"]
-    except Exception as e:            # a died server is a failure, not a skip
-        out.setdefault("err", e)
-        print(f"[{tag}] {key} failed: {e!r}")
-
-
-def _run(sp: ServerProcess, prompts: dict, tag: str) -> dict:
-    """A and B decode; C finishes early and becomes an evictable resident; D arrives while a generation is
-    suspended, so the suspended one's resume has to take an id - and two seats are still decoding under it."""
+def _parts(line):
+    m = PART_RE.search(line)
+    if not m:
+        return None
     out = {}
+    for part in re.findall(r"(attn|kidx)\[([^\]]*)\]", line):
+        kv = dict(re.findall(r"(\w+)=([^\s\]]+)", part[1]))
+        out[part[0]] = kv
+    return int(m.group(2)), int(m.group(3)), out
 
-    ta = threading.Thread(target=_talk, args=(sp, 0, prompts["A"], N_LONG, out, "A", tag))
-    ta.start()
-    assert _wait_for(sp.log_path, r"\bid\s+0\s\|\s+task \d+ \| n_gen", 300), f"{tag}: A never generated{_why(sp.log_path)}"
 
-    tb = threading.Thread(target=_talk, args=(sp, 1, prompts["B"], N_LONG, out, "B", tag))
-    tb.start()
-    assert _wait_for(sp.log_path, r"\bid\s+1\s\|\s+task \d+ \| n_gen", 300), f"{tag}: B never generated{_why(sp.log_path)}"
-
-    tc = threading.Thread(target=_talk, args=(sp, 2, prompts["C"], N_SHORT, out, "C", tag))
-    tc.start()
-
-    # the wall: A + B + C are past the ceiling, so the ladder gives one of them back
-    assert _wait_for(sp.log_path, OFFLOADED.pattern, 600), f"{tag}: the pool never suspended anyone{_why(sp.log_path)}"
-
-    # D arrives: it wants the seat and the id the suspension gave up
-    td = threading.Thread(target=_talk, args=(sp, 0, prompts["D"], N_SHORT, out, "D", tag))
-    td.start()
-
-    for t in (ta, tb, tc, td):
-        t.join(timeout=1800)
-        assert not t.is_alive(), f"{tag}: a conversation never finished{_why(sp.log_path)}"
-
-    assert "err" not in out, f"{tag}: a request failed: {out.get('err')!r}"
+def _idx_resizes(path):
+    """(to_cells, held, {'attn': {...}, 'kidx': {...}}) for every pool resize logged."""
+    out = []
+    try:
+        with open(path, "r", errors="ignore") as f:
+            for line in f:
+                p = _parts(line)
+                if p:
+                    out.append(p)
+    except OSError:
+        pass
     return out
 
 
-@pytest.mark.parametrize("vmm", [True, False])
-def test_a_resume_onto_a_reused_id_leaves_the_other_seats_alone(tmp_path, vmm):
-    if not os.path.exists(IDX_MODEL):
-        pytest.skip(f"test model not available: {IDX_MODEL}")
+def _wait_for(path, pattern, timeout):
+    rx = re.compile(pattern)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with open(path, "r", errors="ignore") as f:
+                if rx.search(f.read()):
+                    return True
+        except OSError:
+            pass
+        time.sleep(0.2)
+    return False
 
-    prompts = {}
-    probe = _mk(str(tmp_path / "probe.log"), vmm=False, ceiling=POOL_CEIL, gpu=False)
-    probe.start(timeout_seconds=300)
+
+def _why(path, *patterns):
+    """The lines that say what the server actually did, in place of an assert with no evidence."""
+    out = []
     try:
-        prompts["A"] = _prompt(probe) + " Alpha."
-        prompts["B"] = _prompt(probe) + " Bravo."
-        prompts["C"] = _prompt(probe) + " Charlie."
-        prompts["D"] = _prompt(probe) + " Delta."
-    finally:
-        probe.stop()
+        with open(path, "r", errors="ignore") as f:
+            lines = f.readlines()
+    except OSError:
+        return "\n  (no server log)"
+    for pat in patterns:
+        rx = re.compile(pat)
+        hit = [l.strip()[:240] for l in lines if rx.search(l)]
+        out.append("  %s -> %d line(s)%s" % (pat, len(hit),
+                                             ("\n    " + "\n    ".join(hit[-4:])) if hit else ""))
+    return "\n" + "\n".join(out)
 
-    # control: the same four conversations on a pool that fits them all, so nothing is suspended
-    ctl_log = str(tmp_path / "control.log")
-    ctl = _mk(ctl_log, vmm=vmm, ceiling=3 * PROMPT_N + 8 * N_LONG, gpu=vmm)
-    ctl.start(timeout_seconds=300)
+
+@dataclass
+class Stream:
+    """One generation, watched as it arrives, so the test knows the seat is really decoding."""
+    text: str = ""
+    n_tok: int = 0
+    stop: str = ""
+    started: threading.Event = None
+
+
+def _gen(base, conv, slot, out, n_predict, fire_at=None):
+    body = {"prompt": conv, "n_predict": n_predict, "temperature": 0.0, "seed": 42,
+            "cache_prompt": False, "stream": True, "id_slot": slot}
+    s = requests.post(base + "/completion", json=body, timeout=900, stream=True)
+    s.raise_for_status()
+    buf = []
+    for line in s.iter_lines(decode_unicode=True):
+        if not line or not line.startswith("data: "):
+            continue
+        try:
+            d = json.loads(line[6:])
+        except ValueError:
+            continue
+        if "content" in d:
+            buf.append(d.get("content") or "")
+            out.n_tok += 1
+            if fire_at and out.n_tok == fire_at and out.started is not None:
+                out.started.set()
+        if d.get("stop"):
+            out.stop = d.get("stop_type") or "stop"
+            break
+    out.text = "".join(buf)
+
+
+def _run(ceiling, kv_vmm, tmp):
+    sp = _mk(tmp, ceiling, kv_vmm)
+    sp.start()
+    base = f"http://127.0.0.1:{sp.port}"
+    wait_seeded(sp)
+
+    a, b, c = Stream(started=threading.Event()), Stream(started=threading.Event()), \
+        Stream(started=threading.Event())
+    d, e, f2 = Stream(), Stream(), Stream()
+    th = []
     try:
-        base = _run(ctl, prompts, "control")
-        ctl_text = _log(ctl_log)
-        assert not OFFLOADED.search(ctl_text), f"the control suspended someone: {_why(ctl_log)}"
+        for conv, slot, out in ((_conv(PROMPT_N, "A"), 0, a), (_conv(PROMPT_N, "B"), 1, b),
+                                (_conv(PROMPT_N, "C"), 2, c)):
+            t = threading.Thread(target=_gen, args=(base, conv, slot, out, N_DEC, FIRE_AT))
+            t.start()
+            th.append(t)
+        for out in (a, b, c):
+            assert out.started.wait(300), \
+                "a seat never started generating" + _why(
+                    sp.log_path, r"load_model: server is listening", r"\[pool\]")
+        # All three decoding, ~1200 tokens in: admit a long conversation, exactly as a
+        # grouped restore does. Nothing is evicted for it (prod's `admit: ... restore-grouped`
+        # line has no eviction next to it) - the ceiling is what it runs into afterwards.
+        _gen(base, _conv(D_PROMPT_N, "D"), None, d, D_DEC)
+        # Pull the offloaded one back with a short conversation, then another, so the freed
+        # id is handed out twice - the resume-onto-a-reused-id path, more than once.
+        _gen(base, "Reply with OK.", 0, e, 64)
+        _gen(base, "Reply with OK too.", 0, f2, 64)
+        for t in th:
+            t.join(600)
+        assert not any(t.is_alive() for t in th), \
+            "a seat's generation never ended (production's seat never resumed)" + _why(
+                sp.log_path, r"offloaded sequence \d+ mid-flight",
+                r"resumed at \d+ generated tokens", r"giving up the seat")
+        return {
+            "A": a.text, "B": b.text, "C": c.text,
+            "n": (a.n_tok, b.n_tok, c.n_tok),
+            "stop": (a.stop, b.stop, c.stop),
+            "log": sp.log_path,
+        }
     finally:
-        ctl.stop()
+        sp.stop()
 
-    # pressure: the same four conversations on a pool three of them do not fit
-    pre_log = str(tmp_path / f"pressure-{'vmm' if vmm else 'copy'}.log")
-    pre = _mk(pre_log, vmm=vmm, ceiling=POOL_CEIL, gpu=vmm)
-    pre.start(timeout_seconds=300)
-    try:
-        got = _run(pre, prompts, "pressure")
-        text = _log(pre_log)
-    finally:
-        pre.stop()
 
-    # PRECONDITIONS: a generation was copied out and came back, an id was taken from another conversation, and
-    # the pool grew with rows in it (the vmm arm must show the in-place path, or it proved nothing about vmm)
-    off = OFFLOADED.findall(text)
-    res = RESUMED.findall(text)
-    assert off, f"nothing was suspended{_why(pre_log)}"
-    assert res, f"nothing was resumed after a suspension{_why(pre_log)}"
+def test_a_resume_onto_a_reused_id_leaves_the_other_seats_alone(tmp_path):
+    # Control: the ceiling holds everything, so nothing is ever suspended. This is what the
+    # seats must produce; it also proves the test asks for a shape the server can serve.
+    ref = _run(CEIL_CONTROL, True, tmp_path / "control")
+    assert ref["n"] == (N_DEC, N_DEC, N_DEC), f"control seats came up short: {ref['n']}"
 
-    if vmm:
-        m = re.search(r"kv-vmm unavailable[^\n]*", text)
-        if m:
-            pytest.skip(m.group(0).strip())
-        grows = []
-        for ln in text.splitlines():
-            mp = POOL_RE.search(ln)
-            if not mp or int(mp.group(2)) <= int(mp.group(1)) or int(mp.group(3)) == 0:
-                continue
-            parts = {n: dict(re.findall(r"(\w+)=([^\s\]]+)", b)) for n, b in PATH_RE.findall(ln)}
-            grows.append((int(mp.group(1)), int(mp.group(2)), int(mp.group(3)), parts))
-        assert grows, f"the pool never grew with rows in it, so no grow happened under a live cache{_why(pre_log)}"
-        assert any(
-            p.get("path") == "vmm" for g in grows for part in g[3].values() for p in [dict(part)]), (
-            f"no grow took the in-place path, so this arm did not exercise --kv-vmm at all: "
-            f"{[(g[0], g[1], g[2], {k: v.get('path') for k, v in g[3].items()}) for g in grows]}{_why(pre_log)}")
-
-    for k in "ABCD":
-        assert got[k] == base[k], (
-            f"seat {k} answered differently under pool pressure (suspensions {off}, resumes {res}, "
-            f"purges {PURGED.findall(text)}):\n"
-            f"  control : {base[k][:160]!r}\n"
-            f"  pressure: {got[k][:160]!r}\n"
-            f"  first difference at {next(i for i in range(min(len(base[k]), len(got[k])) + 1) if base[k][:i + 1] != got[k][:i + 1])}"
-            f"{_why(pre_log)}")
+    for kv_vmm in (True, False):
+        got = _run(CEIL_PRESSURE, kv_vmm, tmp_path / ("press-vmm" if kv_vmm else "press-copy"))
+        susp = _wait_for(got["log"], r"offloaded sequence \d+ mid-flight", 10)
+        res = _wait_for(got["log"], r"resumed at \d+ generated tokens after \d+ ms suspended", 10)
+        assert susp and res, \
+            f"kv-vmm={kv_vmm}: no suspension/resume happened (ceiling too big)" + _why(
+                got["log"], r"offloaded sequence \d+ mid-flight",
+                r"resumed at \d+ generated tokens", r"\[pool\] \d+ -> \d+ cells")
+        if kv_vmm:
+            # And the pool grew under the held rows, on the VMM path, while rows were live -
+            # the state rel-36's collapse was logged in.
+            grew = [(to_, held, p) for to_, held, p in _idx_resizes(got["log"])
+                    if held > 0 and any(k.get("path") == "vmm" for k in p.values())]
+            assert grew, "the pool never grew on the VMM path with rows held" + _why(
+                got["log"], r"\[pool\] \d+ -> \d+ cells \(.*held")
+        assert got["n"] == (N_DEC, N_DEC, N_DEC), \
+            f"kv-vmm={kv_vmm}: seats came up short ({got['n']}, stop {got['stop']})" + _why(
+                got["log"], r"offloaded sequence \d+ mid-flight",
+                r"resumed at \d+ generated tokens", r"giving up the seat")
+        for k in ("A", "B", "C"):
+            if got[k] != ref[k]:
+                i = next((j for j in range(min(len(got[k]), len(ref[k])))
+                         if got[k][j] != ref[k][j]), min(len(got[k]), len(ref[k])))
+                pytest.fail(
+                    f"kv-vmm={kv_vmm}: seat {k} differs from the no-pressure run at char {i}\n"
+                    f"  pressure: {got[k][max(0, i - 40):i + 60]!r}\n"
+                    f"  control : {ref[k][max(0, i - 40):i + 60]!r}\n" +
+                    _why(got["log"], r"offloaded sequence \d+ mid-flight",
+                         r"resumed at \d+ generated tokens", r"purging slot \d+"))
+        assert got["A"] and got["B"] and got["C"], f"kv-vmm={kv_vmm}: a seat produced nothing"
