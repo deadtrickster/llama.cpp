@@ -1,5 +1,4 @@
 import os
-import tempfile
 import threading
 import time
 
@@ -33,13 +32,21 @@ SENT_B = (
     "pressure valves and logged every reading into the maintenance "
     "ledger beside the control desk near the loading bay doors. "
 )
+SENT_C = (
+    "The lighthouse keeper climbed the spiral stairs each dusk and "
+    "polished the great lens until its beam swept clear across the "
+    "black water, and the ships found their way home along the coast. "
+)
 
 POOL_R   = 3072          # -c: the seat cap is the model's train ctx (2048) anyway
 SELFTEST = "1.0:0"       # the fake device caps the pool at 1536 cells for this model (measured)
 N_A      = 1270          # prompt tokens of conversation A; A + reply + suffix must exceed the free cells
 N_B      = 450           # the blocker's prompt: big enough that its arrival evicts A
+N_P      = 1100          # the mid-prefill holder: bigger than the free cells A's return finds
+P_REPLY  = 32            # short: the holder ends well inside the scenario
 A_REPLY  = 16
-B_REPLY  = 32            # short: the blocker ends well inside A's wait bound (~50 ms at the measured t/s)
+B_REPLY  = 96            # the blocker's generation window must stay visibly open longer than the watcher's
+                         # poll latency; the cells still come free well inside A's wait bound (~50 ms/tok)
 
 
 def _mk(log_path: str, restore_wait_ms: int | None) -> ServerProcess:
@@ -92,20 +99,62 @@ def _gen(sp: ServerProcess, prompt: str, n_predict: int) -> dict:
     return r.body
 
 
-def _wait_until_b_arrives(sp: ServerProcess) -> None:
-    # A's second turn must arrive while B holds its cells and is still running: that is the production
-    # instant, where the launch ladder cannot touch the blocker and the restore is refused. Matching on
-    # the prompt length, not on a decoded token: the refusal holds for B's whole turn, prefill included
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        r = sp.make_request("GET", "/slots", timeout=10)
-        if r.status_code == 200:
-            slots = r.body["slots"] if isinstance(r.body, dict) else r.body
-            for slot in slots:
-                if slot.get("is_processing") and slot.get("n_prompt_tokens", 0) >= N_B - 30:
+def _watch(sp: ServerProcess, match, describe: str):
+    """A watcher thread started BEFORE the request it watches: a generation's window (its prefill passes,
+    its few decoded tokens) can be shorter than a poll loop's first sample, and a poll that starts after
+    the request can simply miss the instant the scenario is about. Records the last slot state seen, so a
+    timeout says what the pool looked like."""
+    caught = threading.Event()
+    state: dict = {}
+
+    def loop():
+        deadline = time.time() + 30
+        while time.time() < deadline and not caught.is_set():
+            try:
+                r = sp.make_request("GET", "/slots", timeout=10)
+            except Exception:
+                time.sleep(0.002)
+                continue
+            if r.status_code == 200:
+                slots = r.body["slots"] if isinstance(r.body, dict) else r.body
+                state["seen"] = [(s.get("id"), s.get("is_processing"), s.get("n_prompt_tokens"),
+                                  s.get("n_prompt_tokens_processed"),
+                                  (s.get("next_token") or [{}])[0].get("n_decoded")) for s in slots]
+                if any(match(s) for s in slots):
+                    caught.set()
                     return
-        time.sleep(0.002)
-    raise AssertionError("the blocker never arrived")
+            time.sleep(0.002)
+        if not caught.is_set():
+            state["missed"] = describe
+
+    t = threading.Thread(target=loop)
+    t.start()
+    return t, caught, state
+
+
+def _b_is_generating(slot: dict) -> bool:
+    # the blocker holds its cells and is GENERATING: that is the production instant, where the launch
+    # ladder cannot touch it and the restore is refused. The prompt is fully in and at least one token
+    # is out ("n_decoded" counts them live); "n_prompt_tokens" alone is the task total from the moment
+    # B attaches and says nothing about progress, and "n_prompt_tokens_processed" lags a chunk and
+    # never commits its last one mid-turn. Catching B before its prefill is over lands the refusal on
+    # the reachability gate instead of the suspend rung, and the wall line this scenario asserts prints
+    # only once the suspend rung is reached
+    if not slot.get("is_processing"):
+        return False
+    next_token = slot.get("next_token") or [{}]
+    return (slot.get("n_prompt_tokens", 0) >= N_B - 30
+            and next_token[0].get("n_decoded", 0) >= 1)
+
+
+def _p_is_mid_prefill(slot: dict) -> bool:
+    # the holder caught between its chunks: a few hundred tokens of its prompt in the KV, its prefill
+    # far from over (the remaining ~600 tokens are several passes, A's request is one) - so A's ladder
+    # meets it in PROCESSING_PROMPT: the state the batch path parks and the restore ladder cannot
+    # reach. (Catching it late - prefill over, decoding - is the wait-policy shape the other cases
+    # drive, not this one.)
+    done = slot.get("n_prompt_tokens_processed", 0)
+    return bool(slot.get("is_processing")) and 350 <= done <= 550
 
 
 def _scenario(sp: ServerProcess) -> tuple:
@@ -123,9 +172,14 @@ def _scenario(sp: ServerProcess) -> tuple:
     def b_turn():
         res["b"] = _gen(sp, prompt_b, B_REPLY)
 
+    tw, caught, state = _watch(sp, _b_is_generating, "the blocker never arrived")
     tb = threading.Thread(target=b_turn)
     tb.start()
-    _wait_until_b_arrives(sp)
+    if not caught.wait(30):
+        tw.join()
+        raise AssertionError(
+            f"{state.get('missed', 'the blocker never arrived')}, "
+            f"last slots (id, proc, prompt, processed, decoded): {state.get('seen')}")
 
     r2 = _gen(sp, prompt_a + reply_a + " And what happened next? ", 8)
     tb.join()
@@ -142,57 +196,123 @@ def _assert_wall(sp: ServerProcess) -> None:
         "the blocker was not protected by --pool-admit wait: the refusal is not the production one"
 
 
-def test_a_restore_refused_at_the_pool_wall_without_the_flag_is_prefilled():
+def test_a_restore_refused_at_the_pool_wall_without_the_flag_is_prefilled(tmp_path):
     # today's behaviour, and the flag-off behaviour: the refusal stands and the prompt is computed
-    with tempfile.TemporaryDirectory() as cache_dir:
-        sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=None)
-        sp.slot_save_path = cache_dir
-        sp.start()
-        try:
-            n_a, timings = _scenario(sp)
-            _assert_wall(sp)
-            text = _log(sp.log_path)
-            assert "restore refused" in text, "the refusal line never printed"
-            assert timings.get("cache_n", 0) < 0.25 * n_a, (
-                f"expected a full prefill without the flag, cache_n={timings.get('cache_n')} of {n_a}")
-        finally:
-            sp.stop()
+    cache_dir = str(tmp_path)
+    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=None)
+    sp.slot_save_path = cache_dir
+    sp.start()
+    try:
+        n_a, timings = _scenario(sp)
+        _assert_wall(sp)
+        text = _log(sp.log_path)
+        assert "restore refused" in text, "the refusal line never printed"
+        assert timings.get("cache_n", 0) < 0.25 * n_a, (
+            f"expected a full prefill without the flag, cache_n={timings.get('cache_n')} of {n_a}")
+    finally:
+        sp.stop()
 
 
-def test_a_restore_refused_at_the_pool_wall_restores_when_the_cells_come_free():
+def test_a_restore_refused_at_the_pool_wall_restores_when_the_cells_come_free(tmp_path):
     # the bug and the fix: the launch waits for the cells the prefill would have taken anyway, and the
     # conversation comes back from its record instead of being computed from 0
-    with tempfile.TemporaryDirectory() as cache_dir:
-        sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=30000)
-        sp.slot_save_path = cache_dir
-        sp.start()
-        try:
-            n_a, timings = _scenario(sp)
-            _assert_wall(sp)
-            assert "__TEST_TAG_POOL_RESTORE_WAIT__" in _log(sp.log_path), \
-                "the refused restore never waited for the cells"
-            assert timings.get("cache_n", 0) >= 0.8 * n_a, (
-                f"the seat prefilled from 0 instead of restoring: cache_n={timings.get('cache_n')} "
-                f"of a {n_a}-token conversation, prompt_n={timings.get('prompt_n')}")
-        finally:
-            sp.stop()
+    cache_dir = str(tmp_path)
+    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=30000)
+    sp.slot_save_path = cache_dir
+    sp.start()
+    try:
+        n_a, timings = _scenario(sp)
+        _assert_wall(sp)
+        assert "__TEST_TAG_POOL_RESTORE_WAIT__" in _log(sp.log_path), \
+            "the refused restore never waited for the cells"
+        assert timings.get("cache_n", 0) >= 0.8 * n_a, (
+            f"the seat prefilled from 0 instead of restoring: cache_n={timings.get('cache_n')} "
+            f"of a {n_a}-token conversation, prompt_n={timings.get('prompt_n')}")
+    finally:
+        sp.stop()
 
 
-def test_a_restore_wait_that_never_gets_its_cells_falls_back_to_the_prefill():
+def test_a_restore_wait_that_never_gets_its_cells_falls_back_to_the_prefill(tmp_path):
     # the bound: a wait longer than the prefill it replaces is pointless. The bound (1 ms) passes while
     # the blocker still holds the cells, the retry still finds the pool short, and the prompt is
     # prefilled exactly as it was without the flag
-    with tempfile.TemporaryDirectory() as cache_dir:
-        sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=1)
-        sp.slot_save_path = cache_dir
-        sp.start()
-        try:
-            n_a, timings = _scenario(sp)
-            _assert_wall(sp)
-            text = _log(sp.log_path)
-            assert "__TEST_TAG_POOL_RESTORE_WAIT__" in text, "the restore never entered its wait"
-            assert "restore refused" in text, "the bound passed but the refusal line never printed"
-            assert timings.get("cache_n", 0) < 0.25 * n_a, (
-                f"expected a prefill after the bound, cache_n={timings.get('cache_n')} of {n_a}")
-        finally:
-            sp.stop()
+    cache_dir = str(tmp_path)
+    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=1)
+    sp.slot_save_path = cache_dir
+    sp.start()
+    try:
+        n_a, timings = _scenario(sp)
+        _assert_wall(sp)
+        text = _log(sp.log_path)
+        assert "__TEST_TAG_POOL_RESTORE_WAIT__" in text, "the restore never entered its wait"
+        assert "restore refused" in text, "the bound passed but the refusal line never printed"
+        assert timings.get("cache_n", 0) < 0.25 * n_a, (
+            f"expected a prefill after the bound, cache_n={timings.get('cache_n')} of {n_a}")
+    finally:
+        sp.stop()
+
+
+# [pool-restore-evict] The wait is not the ladder. The rule this case drives: if the prefill fallback of
+# the SAME request could get N cells through the batch ladder (pool_admit -> pool_make_room), the restore
+# must get them too - a restore never loses to the prefill it replaces. The ladders differ in exactly one
+# rung: the batch path PARKS the largest prefill in progress ("parking the largest prefill with a copy")
+# - and it does that even under --pool-admit wait, which protects a GENERATING runner from suspension,
+# not a prefill from parking. The restore ladder has evict (finished residents), offload (yielded ones)
+# and a policy-gated suspend, but no park: beside a holder caught mid-prefill, the wait policy refuses it
+# the suspend ("no running generation is suspended under --pool-admit wait") and no rung can park - the
+# restore is refused and the prompt prefilled, while the very same prompt's chunks a moment later go over
+# that parked copy.
+#
+# The shape: A is served and stays resident (its record lands on disk when P's arrival evicts it). P, a
+# 1100-token prompt, arrives and is caught between its chunks - it holds most of the pool, mid-prefill.
+# A's turn comes back: refused, prefilled. With the rung, the restore parks P exactly as the batch path
+# would, reads the record whole, and P resumes when A's turn ends.
+
+def _scenario_vs_batch_ladder(sp: ServerProcess) -> tuple:
+    prompt_a = _prompt_of(sp, SENT_A, N_A)
+    r1 = _gen(sp, prompt_a, A_REPLY)
+    n_a = r1["tokens_evaluated"] + r1["tokens_predicted"]
+    reply_a = r1["content"]
+
+    # P evicts A on the way in (rung 1, A's record goes to disk) and is then caught mid-prefill
+    prompt_p = _prompt_of(sp, SENT_B, N_P)
+    res: dict = {}
+
+    def p_turn():
+        res["p"] = _gen(sp, prompt_p, P_REPLY)
+
+    tw, caught, state = _watch(sp, _p_is_mid_prefill, "the holder was never caught mid-prefill")
+    tp = threading.Thread(target=p_turn)
+    tp.start()
+    if not caught.wait(30):
+        tw.join()
+        raise AssertionError(
+            f"{state.get('missed', 'the holder was never caught mid-prefill')}, "
+            f"last slots (id, proc, prompt, processed, decoded): {state.get('seen')}")
+
+    r2 = _gen(sp, prompt_a + reply_a + " And what happened next? ", 8)
+    tp.join(timeout=180)
+    assert res["p"].get("tokens_predicted", 0) > 0, "P never finished: the pool never gave its cells back"
+    return n_a, r2["timings"]
+
+
+def test_a_restore_takes_the_cells_its_own_prefill_would_take(tmp_path):
+    # the rule: the restore must not lose to the prefill of the same request. A comes back from its
+    # record (cache_n ~ the record, prompt_n ~ the new tail), not computed from 0. The log lives under
+    # pytest's basetemp, not a tmpdir the test deletes: the refusal lines are the evidence
+    cache_dir = str(tmp_path)
+    sp = _mk(os.path.join(cache_dir, "server.log"), restore_wait_ms=None)
+    sp.slot_save_path = cache_dir
+    sp.start()
+    try:
+        n_a, timings = _scenario_vs_batch_ladder(sp)
+        text = _log(sp.log_path)
+        assert "it will be prefilled" in text and "restore refused" in text, (
+            "the restore was never refused beside the holder: the park gap never opened, nothing is "
+            "proven - the scenario missed its instant")
+        assert timings.get("cache_n", 0) >= 0.8 * n_a, (
+            f"the seat prefilled from 0 while its own prefill could take (and did take) the cells: "
+            f"cache_n={timings.get('cache_n')} prompt_n={timings.get('prompt_n')} "
+            f"of a {n_a}-token conversation")
+    finally:
+        sp.stop()
