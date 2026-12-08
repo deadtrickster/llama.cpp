@@ -1282,9 +1282,6 @@ static void l2_plan_rows(const std::vector<cache_group_id> & groups, uint32_t ki
     plan.need.clear();
 
     common_shared_ram * r = common_shared_ram::get();
-    if (!r || groups.empty()) {
-        return;
-    }
 
     // one lock for the whole list: a long conversation's record names hundreds of groups, and a lookup that took the
     // lock once per group would queue behind every writer on the host for the length of the plan - and let one of
@@ -1293,12 +1290,17 @@ static void l2_plan_rows(const std::vector<cache_group_id> & groups, uint32_t ki
     std::vector<uint64_t> los(groups.size());
     std::vector<uint8_t>  have(groups.size(), 0);
 
-    for (size_t i = 0; i < groups.size(); ++i) {
-        his[i] = groups[i].hash_hi;
-        los[i] = groups[i].hash_lo;
-    }
+    // no region is not "nothing to read": it means the store owes every group, and `need` is the list the record
+    // names. An early return left `need` empty here, the stream saw nothing to begin and the batch saw nothing to
+    // ask for, and every grouped restore was refused - which is what a flag-off server used to do no such thing
+    if (r && !groups.empty()) {
+        for (size_t i = 0; i < groups.size(); ++i) {
+            his[i] = groups[i].hash_hi;
+            los[i] = groups[i].hash_lo;
+        }
 
-    r->holds(his.data(), los.data(), groups.size(), kind, have.data());
+        r->holds(his.data(), los.data(), groups.size(), kind, have.data());
+    }
 
     for (size_t i = 0; i < groups.size(); ++i) {
         if (groups[i].hash_hi == 0 && groups[i].hash_lo == 0) {
