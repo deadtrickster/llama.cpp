@@ -5944,6 +5944,32 @@ size_t server_prompt_cache::mapped() const {
     return res;
 }
 
+size_t server_prompt_cache::bytes_to_restore(const server_prompt_cache_state & st) {
+    if (!st.spilled()) {
+        return st.size(); // the RAM tier: those buffers are what the restore reads
+    }
+
+    size_t bytes = st.spill_bytes;
+
+    // a grouped record's rows live in the packs, not in its file; a store that cannot name them prices them
+    // as nothing
+    cache_pack_store * rows = st.from_peer ? peer_store(false) : packs.get();
+
+    if (rows != nullptr) {
+        for (const auto * list : { &st.groups, &st.draft_groups }) {
+            std::vector<cache_pack_store::located_group> loc;
+            std::string                                  err;
+            if (rows->locate(*list, loc, err)) {
+                for (const auto & g : loc) {
+                    bytes += g.size;
+                }
+            }
+        }
+    }
+
+    return bytes;
+}
+
 size_t server_prompt_cache::size_mapped() const {
     size_t res = 0;
 

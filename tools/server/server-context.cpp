@@ -4278,9 +4278,13 @@ private:
         return res;
     }
 
-    // does `need` fit on every device next to `reserve` and the headroom? `str` says what was asked, per device
+    // does `need` fit on every device next to `reserve` and the headroom? `str` says what was asked; the
+    // headroom is named, or a refusal reads as arithmetic that fits
     bool pool_fits(const pool_cost_t & need, const pool_cost_t & reserve, std::string & str) const {
         const size_t headroom = (size_t) params_base.seq_max_headroom_mib * 1024 * 1024;
+        const std::string headroom_str = headroom > 0
+            ? string_format(" + %.1f MiB --seq-max-headroom", headroom / 1048576.0)
+            : std::string();
 
         pool_cost_t all = need;
         for (const auto & [buft, bytes] : reserve) {
@@ -4294,12 +4298,13 @@ private:
             size_t free = 0;
             if (!pool_buft_free(buft, free)) {
                 // no device to ask (the CPU buffer type reports none): attempt and see, as the resize does
-                str += string_format("%s%s %.1f MiB + %.1f MiB reserve (no device to ask)", str.empty() ? "" : ", ",
-                        ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0);
+                str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (no device to ask)", str.empty() ? "" : ", ",
+                        ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, headroom_str.c_str());
                 continue;
             }
-            str += string_format("%s%s %.1f MiB + %.1f MiB reserve (%.1f MiB free)", str.empty() ? "" : ", ",
-                    ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, free / 1048576.0);
+            str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (%.1f MiB free)", str.empty() ? "" : ", ",
+                    ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, headroom_str.c_str(),
+                    free / 1048576.0);
             if (bytes + res + headroom > free) {
                 fits = false;
             }
@@ -4472,10 +4477,24 @@ private:
         }
 
         SRV_INF("[pool] stays at %u cells: %zu more do not fit (%s): %s\n", n_cur, n_more, why, last_str.c_str());
+
+        // [pool] the crumb rule is a reason only when the crumb itself would have fitted: at a wall that
+        // refuses more than a crumb it was never in play, and saying it hid the real refusal
         if (min_grow > n_more && n_holders >= 2) {
-            SRV_INF("[pool] stays at %u cells: a crumb under --pool-min-grow %zu with %zu sequences holding cells is not worth a resize\n",
-                    n_cur, min_grow, n_holders);
-            SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_REFUSED__\n");
+            const uint32_t  n_crumb = pool_pad(n_cur + n_more);
+            pool_cost_t     crumb_need;
+            bool            crumb_fits = false;
+            if (pool_grow_cost(n_crumb, crumb_need)) {
+                const pool_cost_t crumb_res = urgent ? pool_cost_t{}
+                    : pool_reserve(seq_ids_free(), n_crumb > held ? n_crumb - held : 0, n_crumb);
+                std::string       crumb_str;
+                crumb_fits = pool_fits(crumb_need, crumb_res, crumb_str);
+            }
+            if (crumb_fits) {
+                SRV_INF("[pool] stays at %u cells: a crumb under --pool-min-grow %zu with %zu sequences holding cells is not worth a resize\n",
+                        n_cur, min_grow, n_holders);
+                SRV_DBG("%s", "__TEST_TAG_POOL_CRUMB_REFUSED__\n");
+            }
         }
         return refuse();
     }
@@ -5512,6 +5531,16 @@ private:
             // anyway, by the same rungs, with the record dropped in between. The wait below stays the last
             // rung. Off by default (--pool-restore-evict): this is the ladder, not the fallback, and a deploy
             // opts into a restore that can move a running generation for its cells.
+            // honest read size, re-found now: the ladder evicts entries. spill_bytes alone misses a grouped
+            // record's rows and is 0 for a RAM-tier entry
+            const auto read_now = [&]() -> size_t {
+                const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+                return cur != nullptr ? prompt_cache->bytes_to_restore(*cur) : entry_bytes;
+            };
+            const auto read_src = [&]() -> const char * {
+                const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+                return cur != nullptr && !cur->spilled() ? "from the RAM tier" : "from the disk tier";
+            };
             if (params_base.pool_restore_evict) {
                 size_t n_more;
                 while ((n_more = need_more()) > 0 &&
@@ -5520,7 +5549,7 @@ private:
                 }
                 if (need_more() == 0) {
                     SRV_WRN("[pool] restore took the cells its own prefill would have taken: %zu tokens, "
-                            "reading %.3f MiB\n", n_tokens, entry_bytes / (1024.0 * 1024.0));
+                            "reading %.3f MiB %s\n", n_tokens, read_now() / (1024.0 * 1024.0), read_src());
                     return true;
                 }
             }
@@ -5542,12 +5571,12 @@ private:
                     if (bound_ms > 0) {
                         *wait_deadline_ms = now_ms + bound_ms;
                         if (tps > 0.0) {
-                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
-                                    n_tokens, entry_bytes / (1024.0 * 1024.0),
+                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
+                                    n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
                                     (long long) bound_ms, tps, n_tokens / tps);
                         } else {
-                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB; deferring the launch for up to %lld ms with no prefill rate measured yet\n",
-                                    n_tokens, entry_bytes / (1024.0 * 1024.0), (long long) bound_ms);
+                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms with no prefill rate measured yet\n",
+                                    n_tokens, read_now() / (1024.0 * 1024.0), read_src(), (long long) bound_ms);
                         }
                         SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT__\n");
                         return false;
@@ -5560,18 +5589,33 @@ private:
                     *wait_deadline_ms = 0; // the bound passed: prefill, and let the refusal below say so
                 }
             }
-            // the two ways these rows come back, in the units each is measured in: read the file, or compute
-            // the tokens again. the refusal is only reviewable if both numbers are in the log
+            // the two ways these rows come back, in the units each is measured in - but the refusal is a room
+            // verdict first: how short, at what wall, with what rungs left
             const double tps = metrics.prompt.time > 0
                 ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                 : 0.0;
 
+            const size_t n_short = need_more();
+            std::string  rungs   = "grow refused";
+            if (params_base.seq_max_headroom_mib > 0) {
+                rungs += string_format(" (%d MiB --seq-max-headroom held back)", params_base.seq_max_headroom_mib);
+            }
+            rungs += ", nothing left to evict";
+            if (params_base.pool_admit_policy == 0) {
+                rungs += ", runners kept by --pool-admit wait";
+            }
+            if (!params_base.pool_restore_evict) {
+                rungs += ", --pool-restore-evict off";
+            }
+
             if (tps > 0.0) {
-                SRV_WRN("[pool] restore refused: reading %.3f MiB vs prefilling %zu tokens at %.1f t/s (~%.1f s); the entry is kept on disk\n",
-                        entry_bytes / (1024.0 * 1024.0), n_tokens, tps, n_tokens / tps);
+                SRV_WRN("[pool] restore refused: %zu cells short of the pool's wall (%u cells, %zu held, %zu free); ladder: %s; reading %.3f MiB %s vs prefilling %zu tokens at %.1f t/s (~%.1f s); the entry is kept\n",
+                        n_short, pool_size(), pool_cells_held(), pool_cells_free(), rungs.c_str(),
+                        read_now() / (1024.0 * 1024.0), read_src(), n_tokens, tps, n_tokens / tps);
             } else {
-                SRV_WRN("[pool] restore refused: reading %.3f MiB vs prefilling %zu tokens with no rate measured yet; the entry is kept on disk\n",
-                        entry_bytes / (1024.0 * 1024.0), n_tokens);
+                SRV_WRN("[pool] restore refused: %zu cells short of the pool's wall (%u cells, %zu held, %zu free); ladder: %s; reading %.3f MiB %s vs prefilling %zu tokens with no rate measured yet; the entry is kept\n",
+                        n_short, pool_size(), pool_cells_held(), pool_cells_free(), rungs.c_str(),
+                        read_now() / (1024.0 * 1024.0), read_src(), n_tokens);
             }
             return false;
         }

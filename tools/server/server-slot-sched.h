@@ -810,6 +810,10 @@ struct server_prompt_cache {
     // the longest prefix of `prompt` a record on disk holds, ignoring `exclude` (the entry asking about itself)
     l2_cover covered_by(const server_prompt & prompt, const server_prompt_cache_state * exclude = nullptr) const;
 
+    // what restoring this entry would read: its payload plus the row groups it names (sizes from the pack
+    // index, nothing is read). spill_bytes is 0 for a RAM-tier entry and misses grouped rows
+    size_t bytes_to_restore(const server_prompt_cache_state & st);
+
     // [probe] the depth a request whose common prefix with this entry is `lcp` would actually resume from:
     // the entry's tip when the request reaches it, else the deepest checkpoint the entry carries (a
     // recurrent state cannot be rewound to an arbitrary position). The same function the loader ranks by,
