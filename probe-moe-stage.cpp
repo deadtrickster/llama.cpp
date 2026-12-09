@@ -1,15 +1,11 @@
-// Do the LDS staging windows hold the same bytes as before the batched copy, for every type and
-// shape? Host side only: no device, no ROCm, no model.
+// Do the LDS staging windows hold the same bytes as before the batched copy, and does the weight
+// staging read exactly its own k-step, for every type and shape? Host side only: no device, no ROCm.
 //
-// This reimplements the activation window of ggml/src/ggml-cuda/moe-f16.cu - moe_stage_act as it
-// was (8 B per lane, a rolled loop over BN/16 passes of KS/32 slices) and as it is (16 B per lane,
-// BN/RPP passes with the whole k-step in flight) - and checks the three things a rewrite of a
-// staging loop can get wrong:
-//   that the value each LDS cell of the window receives is the same in both mappings,
-//   that every cell of the window is written exactly once and none outside it,
-//   that no read leaves its row, and that every 16 B access is 16 B aligned.
-// It also walks the per-type weight regions moe_stage_weights reads, for the KS this tree compiles
-// with, which pins the offsets and alignments those comments claim.
+// This reimplements both staging mappings of ggml/src/ggml-cuda/moe-f16.cu:
+//   moe_stage_act as it was (8 B per lane, a rolled loop over BN/16 passes of KS/32 slices) and as it
+//     is (16 B per lane, BN/RPP passes with the whole k-step in flight), and
+//   the regions moe_stage_weights reads per type, which must be the region exactly - not a byte more,
+//     not a byte less, and aligned to the width of each access it uses.
 //
 //   g++ -O2 -std=c++17 -I ggml/include -I ggml/src probe-moe-stage.cpp -o /tmp/probe-moe-stage
 //   /tmp/probe-moe-stage
@@ -31,7 +27,7 @@ static constexpr int ROWS = 128;
 static constexpr int NTHR = 256;
 static constexpr int ACL  = 8;            // halves per lane of the batched copy
 static constexpr int OCL  = 4;            // halves per lane of the copy it replaces
-static constexpr int KS_TREE = 128;       // MOE_F16_KS in this tree
+static constexpr int KS_TREE = 64;        // MOE_F16_KS in this tree
 
 static int n_fail = 0;
 
@@ -153,8 +149,6 @@ static void check_act(int KS, int BN) {
         CHECK(nkw == 16,  "the new copy is 16 B per lane");
         CHECK(ns <= KS,   "KS=%d BN=%d: a read ends at half %d of a %d-half step", KS, BN, ns, KS);
         CHECK(os <= KS,   "KS=%d BN=%d: the old read ends at half %d", KS, BN, os);
-        // The read is 16 B aligned off a row start that is 16 B aligned: sx1 = k is a multiple of
-        // KS halves and k0 a multiple of KS, so only col0*2 has to be.
         CHECK((KS * 2) % 16 == 0, "KS=%d: a slab row stride is not 16 B aligned", KS);
         for (int k : { 640, 2560 }) {
             CHECK(k % KS == 0, "k=%d is not a multiple of KS=%d", k, KS);
@@ -164,31 +158,44 @@ static void check_act(int KS, int BN) {
     }
 }
 
-// One region moe_stage_weights reads: offset within the row, length, and the access width.
-struct Region { long off, len; int align; const char * what; };
+// One region moe_stage_weights reads, as the source writes it: offset within the row, length, and
+// the width of the access. `exact` marks the regions whose length is the k-step's own size, so a
+// byte count that differs from the type layout is a bug and not padding.
+struct Region { long off, len; int width; bool exact; const char * what; };
 
 static std::vector<Region> weight_regions(int T, int k0, int KS) {
     const int NBLK = KS / 32;                    // 32-value sub-blocks per k-step
     std::vector<Region> r;
-    if (T == 0) {                                // q8_0: a 34 B block, so uint2 and not uint4
+    if (T == 0) {                                // q8_0: NBLK x 34 B, read as dwords
         const long p = (long) (k0 >> 5) * (long) sizeof(block_q8_0);
-        r.push_back({p, ((34L * NBLK + 7) / 8) * 8, 8, "((34*NBLK+7)/8) x uint2"});
-    } else if (T == 1) {                         // q5_1: 24 B blocks, 96 B per k-step at KS=128
+        r.push_back({p, ((34L * NBLK + 3) / 4) * 4, 4, true, "(34*NBLK+3)/4 dwords"});
+    } else if (T == 1) {                         // q5_1: NBLK x 24 B, read whole as uint4
         const long p = (long) (k0 >> 5) * (long) sizeof(block_q5_1);
-        r.push_back({p, (long) NBLK * 24, 16, "6 x uint4 at KS=128"});
+        r.push_back({p, (3L * NBLK / 2) * 16, 16, true, "3*NBLK/2 uint4"});
     } else {                                     // q4_K, q5_K
         const long blk = k0 >> 8;
         const long s0  = (k0 >> 5) & 7;
         const long base = blk * (T == 2 ? (long) sizeof(block_q4_K) : (long) sizeof(block_q5_K));
         const long qs = T == 2 ? (long) offsetof(block_q4_K, qs) : (long) offsetof(block_q5_K, qs);
-        r.push_back({base, 16, 16, "dm + scales, uint4"});
-        r.push_back({base + qs + 32 * (s0 >> 1), (long) NBLK * 16, 16, "NBLK x uint4 of qs"});
-        if (T == 3) {
-            r.push_back({base + (long) offsetof(block_q5_K, qh), (long) (NBLK / 2) * 16, 16,
-                         "NBLK/2 x uint4 of qh"});
-        }
+        r.push_back({base, 16, 16, false, "dm + scales, uint4"});
+        r.push_back({base + qs + 32 * (s0 >> 1), (long) NBLK * 16, 16, true, "NBLK x uint4 of qs"});
+        // qh carries one bit per sub-block in each byte, so every k-step reads all 32 B of it.
+        if (T == 3) r.push_back({base + (long) offsetof(block_q5_K, qh), 32, 16, true, "2 x uint4 of qh"});
     }
     return r;
+}
+
+// What a k-step must read of one row, from the type layout alone, for the exact regions to match.
+// For a K-quant that is not KS/256 of a super-block: a step reads the qs bytes of the sub-blocks it
+// covers (4 bits per value, so KS/2 bytes) plus, for q5_K, all 32 B of qh, whose bytes each carry a
+// bit for every sub-block of the super-block. The 16 B dm+scales load is not counted here because it
+// re-reads a header several steps share - it is marked inexact above for that reason.
+static long step_bytes(int T, int KS) {
+    const long nblk = KS / 32;
+    if (T == 0) return nblk * (long) sizeof(block_q8_0);
+    if (T == 1) return nblk * (long) sizeof(block_q5_1);
+    if (T == 2) return nblk * 16;          // 8 nibbles per 16 B
+    return nblk * 16 + 32;                 // qs of this step, then all of qh
 }
 
 static long row_size(int T, long k) {
@@ -204,23 +211,43 @@ static void check_weights(int T, long k, int KS) {
     // The launcher refuses a K-quant whose row is not a whole number of super-blocks (its nb[1]
     // guard), so a k that is not a multiple of 256 never reaches the staging.
     if (T >= 2 && k % QK_K != 0) {
-        printf("weights T=%d k=%-4ld: unreachable, k is not a whole number of super-blocks\n", T, k);
+        printf("weights T=%d k=%-4ld KS=%d: unreachable, k is not a whole number of super-blocks\n", T, k, KS);
+        return;
+    }
+    if (KS % 64 != 0) {
+        printf("weights T=%d k=%-4ld KS=%d: not readable, KS must be a multiple of 64\n", T, k, KS);
         return;
     }
     const long rs = row_size(T, k);
-    long per_step = 0;
+    long total = 0;
     for (int k0 = 0; k0 < k; k0 += KS) {
-        for (const Region & g : weight_regions(T, k0, KS)) {
+        std::vector<Region> reg = weight_regions(T, k0, KS);
+        long exact = 0;
+        for (size_t i = 0; i < reg.size(); ++i) {
+            const Region & g = reg[i];
             CHECK(g.off >= 0 && g.off + g.len <= rs,
                   "T=%d k0=%d: %s ends at %ld of a %ld B row", T, k0, g.what, g.off + g.len, rs);
-            CHECK(g.off % g.align == 0,
-                  "T=%d k0=%d: %s starts at %ld, not %d B aligned", T, k0, g.what, g.off, g.align);
-            per_step += g.len;
+            CHECK(g.off % g.width == 0,
+                  "T=%d k0=%d: %s starts at %ld, not %d B aligned", T, k0, g.what, g.off, g.width);
+            // Region sizes here are all multiples of the width, so the access never straddles.
+            CHECK(g.len % g.width == 0,
+                  "T=%d k0=%d: %s is %ld B, not a whole number of %d B accesses", T, k0, g.what, g.len, g.width);
+            if (g.exact) exact += g.len;
+            for (size_t j = i + 1; j < reg.size(); ++j) {
+                const Region & h = reg[j];
+                CHECK(g.off + g.len <= h.off || h.off + h.len <= g.off,
+                      "T=%d k0=%d: %s and %s overlap", T, k0, g.what, h.what);
+            }
         }
+        // The parts whose length is the k-step's own must add up to exactly one k-step of the type:
+        // that is what makes a shorter read as wrong as a longer one.
+        CHECK(exact == step_bytes(T, KS),
+              "T=%d k0=%d: exact regions carry %ld B of a %d-value step, layout says %ld",
+              T, k0, exact, KS, step_bytes(T, KS));
+        total += exact;
     }
-    printf("weights T=%d k=%-4ld KS=%d: row %5ld B, %3ld k-steps, %ld B per k-step per row as %s\n",
-           T, k, KS, rs, k / KS, per_step / (k / KS),
-           T == 0 ? "8 B per lane (a 34 B block cannot be 16 B aligned)" : "16 B per lane");
+    printf("weights T=%d k=%-4ld KS=%d: row %5ld B, %3ld k-steps, %ld B of values per step "
+           "(widest access %d B)\n", T, k, KS, rs, k / KS, total / (k / KS), T == 0 ? 4 : 16);
 }
 
 int main() {
@@ -236,10 +263,16 @@ int main() {
             check_act(KS, BN);
         }
     }
-    for (int T = 0; T < 4; ++T) {
-        for (long k : { 2560L, 640L }) {
-            check_weights(T, k, KS_TREE);
+    for (int KS : { 128, 64 }) {
+        for (int T = 0; T < 4; ++T) {
+            for (long k : { 2560L, 640L }) {
+                check_weights(T, k, KS);
+            }
         }
+    }
+    // The tree's own KS has to agree with the constant this probe was built for.
+    for (int T = 0; T < 4; ++T) {
+        check_weights(T, 2560, KS_TREE);
     }
 
     printf(n_fail == 0 ? "PASS\n" : "%d FAILURES\n", n_fail);

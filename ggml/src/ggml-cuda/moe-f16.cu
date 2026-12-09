@@ -53,7 +53,12 @@ bool ggml_cuda_strata_moe_enabled() {
 #if defined(GGML_USE_HIP)
 
 #define MOE_F16_ROWS 128        // weight rows per block
-#define MOE_F16_KS  128      // 32 and 64 also verified; 128 is the width the read-size curve wants
+#define MOE_F16_KS  64          // k values per step. 128 -> 64 measured 4-13% faster on its own
+                             // (q4_K n=2048 9,756 -> 8,835, n=4096 16,673 -> 15,035 us; q8_0 the same
+                             // direction), and at BN=80 the block is 33,920 B either way, so it is not
+                             // an occupancy effect - a narrower step puts less through the LDS per
+                             // barrier and pipelines better. It also leaves room for a second weight
+                             // slab (see db below), which KS=128 did not.
 // Both slabs are [row][k] with k contiguous - the weight slab's rows are m, the activation slab's
 // rows are n. The stride is a multiple of 16 so every 16-half run is 32 B aligned, and KS + 16 puts
 // consecutive rows 8 or 24 four-byte banks apart, which is the spread a 32 B per lane read wants.
@@ -74,6 +79,7 @@ struct moe_f16_args {
     int64_t sx1;            // elements per src1 row, in half
     int64_t x_max;          // largest valid dim-1 index of src1
     int     nkb;            // k / MOE_F16_KS
+    int     db;             // 2 weight slabs, next k-step's weights staged before the mma (see below)
 };
 
 // The mma and the fragment loads need the RDNA WMMA builtins.
@@ -105,27 +111,29 @@ static __device__ __forceinline__ uint8_t moe_rb(const uint32_t * r, int i) {
 // differ ~3x in ALU work per value - take the same time to within 1%.
 //
 // The alignments stated below are not incidental, they fix what a "region" is. Each holds because k0
-// is a multiple of MOE_F16_KS = 128 and the row stride is ggml_row_size (144 B per 256 values for
-// q4_K, 176 for q5_K, 24 per 32 for q5_1, 34 per 32 for q8_0), which the caller checked equals
-// src0->nb[1], and because the tensor base is at least 16 B aligned.
+// is a multiple of MOE_F16_KS and the row stride is ggml_row_size (144 B per 256 values for q4_K, 176
+// for q5_K, 24 per 32 for q5_1, 34 per 32 for q8_0), which the caller checked equals src0->nb[1], and
+// because the tensor base is at least 16 B aligned.
 template <int T>
 static __device__ __forceinline__ void moe_stage_weights(
         half * sm, const char * wk, int64_t sw1, int k0, int tid) {
     half * srow = sm + tid * MOE_F16_LSTR;            // one weight row, k contiguous
     constexpr int NBLK = MOE_F16_KS / 32;             // 32-value sub-blocks per k-step
+    // q8_0 and q5_1 read their step in whole dwords and whole uint4, which covers their 34 B and 24 B
+    // blocks exactly only when NBLK is even - the region is a multiple of 4 at KS=64 and up.
+    static_assert(NBLK % 2 == 0, "the q8_0 and q5_1 reads need MOE_F16_KS to be a multiple of 64");
 
     if (T == 0) {                                                       // q8_0
-        // 4 blocks x 34 B = 136 B. k0/32 is a multiple of 4 so the region starts at 136*n: 8 B
-        // aligned, never 16 (a 34 B block cannot be), hence uint2 rather than uint4.
+        // NBLK blocks x 34 B, read as dwords: 68 B at KS=64 and 136 at KS=128 are both a whole number
+        // of dwords and neither is a whole number of uint2, and the region starts at 34*NBLK*n which
+        // is only 4 B aligned (34 is even, so it is never 2). The wider read it replaces covered the
+        // region with ceil to 8 B - 72 B for 68 - which over-reads the next block's d, and at the
+        // last k-step of the last row of the last expert that is past the tensor.
         const char * p = wk + tid * sw1 + (int64_t) (k0 >> 5) * (int64_t) sizeof(block_q8_0);
         uint32_t rv[34];
 #pragma unroll
-        for (int i = 0; i < 17; ++i) {
-            // Unpacked through a value, not through *(uint2 *) rv: taking the address of the local
-            // array to store into it is what keeps a register-promoted array from being promoted.
-            const uint2 v = *(const uint2 *) (p + 8 * i);
-            rv[2 * i + 0] = v.x;
-            rv[2 * i + 1] = v.y;
+        for (int i = 0; i < (34 * NBLK + 3) / 4; ++i) {
+            rv[i] = *(const uint32_t *) (p + 4 * i);
         }
 #pragma unroll
         for (int blk = 0; blk < NBLK; ++blk) {
@@ -141,14 +149,16 @@ static __device__ __forceinline__ void moe_stage_weights(
             }
         }
     } else if (T == 1) {                                                // q5_1
-        // 4 blocks x 24 B = 96 B at 96*n, which is 16 B aligned (24 B blocks, k0/32 a multiple of 4).
+        // NBLK blocks x 24 B = 48 B at KS=64 and 96 at KS=128, read whole as uint4 (3 or 6 of them):
+        // both region sizes are a multiple of 16 and so is every row stride, and a fixed 6 read double
+        // the region at KS=64 - 48 B of padding past the row on the last step.
         // The layout in this tree is { dm 0, qh 4, qs 8 } - the high bit comes before the nibbles.
         const char * p = wk + tid * sw1 + (int64_t) (k0 >> 5) * (int64_t) sizeof(block_q5_1);
         constexpr int QHOFF = (int) offsetof(block_q5_1, qh);
         constexpr int QSOFF = (int) offsetof(block_q5_1, qs);
         uint32_t rv[24];
 #pragma unroll
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 3 * NBLK / 2; ++i) {
             const uint4 v = *(const uint4 *) (p + 16 * i);
             rv[4 * i + 0] = v.x;
             rv[4 * i + 1] = v.y;
@@ -190,14 +200,14 @@ static __device__ __forceinline__ void moe_stage_weights(
         constexpr int QHOFF = (int) offsetof(block_q5_K, qh);
         const int   qbase   = QSOFF + 32 * (s0 >> 1);
         uint32_t sv[4];                                        // dm + scales
-        uint32_t qv[16];                                       // the 64 B of qs for these sub-blocks
+        uint32_t qv[4 * NBLK];                                 // the qs these NBLK sub-blocks need
         uint32_t qhv[8];                                       // q5_K only, read only when T == 3
         {
             const uint4 v = *(const uint4 *) wb;
             sv[0] = v.x; sv[1] = v.y; sv[2] = v.z; sv[3] = v.w;
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < NBLK; ++i) {                       // 16 B of nibbles per sub-block
             const uint4 v = *(const uint4 *) (wb + qbase + 16 * i);
             qv[4 * i + 0] = v.x; qv[4 * i + 1] = v.y; qv[4 * i + 2] = v.z; qv[4 * i + 3] = v.w;
         }
@@ -254,10 +264,11 @@ static __device__ __forceinline__ void moe_stage_weights(
 // 16 B per lane, and every load of the step issued before any of them is waited for. This loop used
 // to copy 8 B at a time with a loop bound it could not resolve (`row0 + p*16 < ncols`), so LLVM kept
 // it rolled and each iteration was global_load_b64 -> s_waitcnt vmcnt(0) -> ds_store_b64: one DRAM
-// round trip per 8 B per lane, 40 of the kernel's 43 vmcnt(0) waits. Nothing else can run at that
-// barrier (one block per CU), so the step cost 20 latencies rather than one. The count is now
-// MOE_F16_KS/8 lanes covering a row (a warp reads two whole 256 B rows) and the whole step in
-// flight in registers; the column bound stays, on the store.
+// round trip per 8 B per lane, and 6 of the kernel's 10 vmcnt(0) waits at BN=16 rising to 30 of its
+// 34 at BN=80. Nothing else can run at that barrier (one block per CU), so a step cost BN/16 *
+// KS/32 latencies rather than one. The count is now KS/8 lanes covering a row (at KS=64 a warp reads
+// four whole 128 B rows) and the whole step in flight in registers; the column bound stays, on the
+// store.
 //
 // ncols bounds it, and that is the larger win of the two. The tile spec's seam tiles hold whatever
 // columns an expert actually has: at 640 tokens with 512 experts that is ~12 of BN=80, and staging
@@ -312,15 +323,19 @@ static __device__ __forceinline__ void moe_stage_act(
 // One k-step is KS values of each row, in one call for both operands: the region each reads is
 // chosen to be exactly one k-step wide, so there is no stepping left inside the step and nothing
 // outside it depends on the order the two groups issue their loads in - only the barriers do.
+//
+// The act slab is a parameter, not derived from sm. Deriving it as sm + ROWS*LSTR is what made the
+// first double-buffered build fail test-backend-ops (1/2 backends): with two weight slabs that address
+// is the second weight slab, so the k=0 activations were staged on top of weights and the act slab was
+// never written at all - a green build, a wrong answer, and only the correctness run caught it.
 template <int T, int BN>
 static __device__ __forceinline__ void moe_stage_step(
-        half * sm, const moe_f16_args & args, const char * wk, const int32_t * ids_src1,
+        half * sm, half * sa, const moe_f16_args & args, const char * wk, const int32_t * ids_src1,
         int k0, int ncols, int tid) {
     if (tid < MOE_F16_ROWS) {
         moe_stage_weights<T>(sm, wk, args.sw1, k0, tid);
     } else {
-        moe_stage_act<BN>(sm + MOE_F16_ROWS * MOE_F16_LSTR, args.src1, ids_src1, args.sx1,
-                          k0, ncols, tid);
+        moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1, k0, ncols, tid);
     }
 }
 
@@ -377,9 +392,11 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
     }
 
     extern __shared__ char smem_raw[];
-    half * sm = (half *) smem_raw;                  // weights [ROWS][LSTR], then acts [BN][XSTR]
+    // With db the weights get two slabs and the act slab moves after both.
+    const int nws = args.db ? 2 : 1;
+    half * sm = (half *) smem_raw;                  // weights [nws][ROWS][LSTR], then acts [BN][XSTR]
     int32_t * ids_src1 = (int32_t *) (smem_raw
-            + (MOE_F16_ROWS * MOE_F16_LSTR + BN * MOE_F16_XSTR) * sizeof(half));
+            + (nws * MOE_F16_ROWS * MOE_F16_LSTR + BN * MOE_F16_XSTR) * sizeof(half));
     int32_t * ids_dst  = ids_src1 + BN;
 
     const int tid  = threadIdx.x;
@@ -409,12 +426,26 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
         for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
     }
 
-    moe_stage_step<T, BN>(sm, args, wk, ids_src1, 0, ncols, tid);
+    half * const sa1 = sm + nws * MOE_F16_ROWS * MOE_F16_LSTR;   // the single act slab
+
+    moe_stage_step<T, BN>(sm, sa1, args, wk, ids_src1, 0, ncols, tid);
     __syncthreads();
 
     for (int kb = 0; kb < args.nkb; ++kb) {
-        half * sw = sm;
-        half * sa = sm + MOE_F16_ROWS * MOE_F16_LSTR;
+        half * sw = sm + (args.db ? (kb & 1) : 0) * MOE_F16_ROWS * MOE_F16_LSTR;
+        half * sa = sa1;
+
+        // Double buffer, weights only. The next k-step's weight copy is issued BEFORE the mma that
+        // consumes the current one, so the DRAM round trip is in flight while the matrix units run:
+        // the staging threads (tid < ROWS) also do mma work, so whether the loads actually overlap
+        // depends on LLVM hoisting them above it and keeping them in registers. The activation slab
+        // stays single-buffered - two weight slabs plus two act slabs is 67,200 B at BN=80 and does
+        // not fit the 64 KB LDS - so the act copy keeps its barrier. The slab written here is the one
+        // read at kb-1, and a barrier has passed since then, so this needs no extra synchronisation.
+        if (args.db && kb + 1 < args.nkb && tid < MOE_F16_ROWS) {
+            moe_stage_weights<T>(sm + ((kb + 1) & 1) * MOE_F16_ROWS * MOE_F16_LSTR,
+                                 wk, args.sw1, (kb + 1) * MOE_F16_KS, tid);
+        }
 
 #pragma unroll
         for (int kt = 0; kt < MOE_F16_KS / 16; ++kt) {
@@ -429,10 +460,12 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
         }
         __syncthreads();
 
-        // No room to double buffer at KS=128 (60544 B of the 64 KB LDS). Overlap is not what the
-        // read-size curve asked for: the load is the long pole either way.
         if (kb + 1 < args.nkb) {
-            moe_stage_step<T, BN>(sm, args, wk, ids_src1, (kb + 1) * MOE_F16_KS, ncols, tid);
+            if (!args.db) {
+                moe_stage_step<T, BN>(sm, sa1, args, wk, ids_src1, (kb + 1) * MOE_F16_KS, ncols, tid);
+            } else if (tid >= MOE_F16_ROWS) {
+                moe_stage_act<BN>(sa1, args.src1, ids_src1, args.sx1, (kb + 1) * MOE_F16_KS, ncols, tid);
+            }
             __syncthreads();
         }
     }
@@ -467,10 +500,17 @@ template <int T, int BN>
 static void moe_f16_launch(
         ggml_backend_cuda_context & ctx, moe_f16_args args, int64_t nrow_groups, int ntj,
         cudaStream_t stream) {
-    const size_t smem = (MOE_F16_ROWS * MOE_F16_LSTR + BN * MOE_F16_XSTR) * sizeof(half)
+    // db costs one more weight slab: 20,480 B at KS=64 (54,400 B total at BN=80, which fits) and
+    // 40,960 B at KS=128 (which does not), so it is requested, not assumed.
+    if (args.db && ((2 * MOE_F16_ROWS * MOE_F16_LSTR + BN * MOE_F16_XSTR) * sizeof(half)
+                    + 2 * BN * sizeof(int32_t)) > 64 * 1024) {
+        args.db = 0;
+    }
+    const size_t smem = ((args.db ? 2 : 1) * MOE_F16_ROWS * MOE_F16_LSTR + BN * MOE_F16_XSTR) * sizeof(half)
                       + 2 * BN * sizeof(int32_t);
 
-    static_assert(smem <= 64 * 1024, "too much shared memory");
+    // No static_assert here any more: smem depends on args.db at run time. The guard above is what
+    // keeps it inside 64 KB, and a launch that asked for too much still fails loudly at CUDA_CHECK.
 
     void * kernel = (void *) moe_f16_kernel<T, BN>;
     if (smem > 32 * 1024) {
@@ -483,10 +523,24 @@ static void moe_f16_launch(
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int T>
+static void moe_f16_dispatch_bn(
+        int bn, ggml_backend_cuda_context & ctx, moe_f16_args & args, int64_t nrow_groups, int ntj,
+        cudaStream_t stream) {
+    switch (bn) {
+        case 16:  moe_f16_launch<T, 16 >(ctx, args, nrow_groups, ntj, stream); break;
+        case 32:  moe_f16_launch<T, 32 >(ctx, args, nrow_groups, ntj, stream); break;
+        case 48:  moe_f16_launch<T, 48 >(ctx, args, nrow_groups, ntj, stream); break;
+        case 64:  moe_f16_launch<T, 64 >(ctx, args, nrow_groups, ntj, stream); break;
+        default:  moe_f16_launch<T, 80 >(ctx, args, nrow_groups, ntj, stream); break;
+    }
+}
+
 bool ggml_cuda_mul_mat_id_f16(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     const bool moe_dbg = getenv("GGML_HIP_STRATA_MOE_LOG") != nullptr;
+
 #define MOE_BAIL(why) do {                                                          \
         if (moe_dbg) {                                                              \
             GGML_LOG_WARN("strata-moe skip %s | src0 t=%d m=%lld k=%lld ne=%lld"   \
@@ -558,12 +612,21 @@ bool ggml_cuda_mul_mat_id_f16(
     if (src1->nb[1] == 0) MOE_BAIL("src1 is a broadcast view (nb[1] == 0)");
     if (n_expert_used < 1 || n_tokens < 1) MOE_BAIL("n_expert_used < 1 || n_tokens < 1");
 
-    // BN must be wide enough to pay for itself: a tile of BN tokens does BN columns of mma work
-    // whether or not the expert has that many rows.
-    // BN=80 for every type: exact at 4096 tokens (80 rows per expert, one tile) and exact at 8192
-    // (two tiles of 80, no ragged tail), and the widest BN that still leaves the LDS room for
-    // KS=128. Column-tile waste is not the thing to optimise, ct_max settled that.
-    const int BN = 80;
+    // BN follows the tile rather than being a constant. Two costs trade off and both are per shape:
+    // a tile does BN columns of mma and stages BN activation columns whatever the expert holds, while
+    // tiles per expert = ceil(rows_per_expert / BN) and every extra tile re-reads that expert's whole
+    // weight slab. Measured on the same build: at 4096 tokens (80 rows/expert) BN=64 is WORSE than
+    // BN=80 (15,571 vs 15,035 us) because it doubles the weight read, while at 640 tokens (12.5
+    // rows/expert) BN=64 is 13% BETTER (6,547 vs 7,592) because one tile either way and the smaller
+    // slab lets two blocks land per CU. So BN is the mean rows per expert rounded up to a 16-wide mma
+    // tile; the tail is Poisson, so the busiest experts spill into a second tile and that is cheaper
+    // than paying for padding on every tile. Capped at 80 by the LDS: the block is
+    // (ROWS + BN) * (KS + 16) halves + 2*BN ints.
+    const int r_e = (int) ((ne_get_rows + ne - 1) / ne);
+    int bn = ((r_e + 15) / 16) * 16;
+    if (bn < 16) bn = 16;
+    if (bn > 80) bn = 80;
+    const int BN = bn;
     const int ntj = (int) ((ne_get_rows + BN - 1) / BN + ne);
 
     // Both id arrays are read for all BN slots of a tile from col_low, which runs past ne_get_rows
@@ -600,6 +663,7 @@ bool ggml_cuda_mul_mat_id_f16(
     args.sw2       = src0->nb[2];
     args.sd1       = dst->nb[1] / sizeof(float);
     args.nkb       = (int) (k / MOE_F16_KS);
+    args.db        = getenv("GGML_HIP_STRATA_MOE_DB") != nullptr;   // EXPERIMENT, see moe_f16_kernel
 
     // The activation operand as f16, in a scratch, so the kernel reads half the bytes it would out
     // of DRAM (see moe_f16_stage_src1 for the arithmetic and why it costs no accuracy).
@@ -613,10 +677,10 @@ bool ggml_cuda_mul_mat_id_f16(
     args.x_max     = x_rows - 1;
 
     switch (type) {
-        case 0: moe_f16_launch<0, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        case 1: moe_f16_launch<1, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        case 2: moe_f16_launch<2, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        default: moe_f16_launch<3, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 0: moe_f16_dispatch_bn<0>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 1: moe_f16_dispatch_bn<1>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 2: moe_f16_dispatch_bn<2>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        default: moe_f16_dispatch_bn<3>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
     }
 
     return true;
