@@ -2108,6 +2108,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+    // darwin POCKET-Darwin-180B's expert GEMMs (512 experts, top-10, n_embd 2560, expert n_ff 640):
+    // gate/up on Q4_K / Q5_K with a broadcast src1, down on Q5_1 / Q8_0 with one src1 row per slot.
+    // Opt-in (GGML_TEST_MOE_DARWIN=1): the CPU reference at n=8192 is minutes of work and 470 MB of
+    // expert weights, which has no place in the default suite.
+    if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
+        for (const int64_t n_tok : {2048, 8192}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640,  n_tok, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 512, 10, true,  640,  n_tok, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
+        }
+    }
+
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

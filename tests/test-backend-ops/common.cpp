@@ -1339,6 +1339,9 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         }
 
         double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+        if (getenv("GGML_TEST_OPS_PRINT_ERR") != nullptr) {
+            printf("[%s] NMSE = %.9f (allowed %.9f) ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+        }
         if (err > ud->tc->max_err(ud->backend1)) {
             printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
             //for (int i = 0; i < (int) f1.size(); i++) {
