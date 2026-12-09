@@ -2,6 +2,9 @@ from utils import *
 
 import pytest
 
+import glob
+import json
+import os
 import threading
 
 # --spec-device-round takes the round's verdict off the host: the target's own picks are read back as ints instead
@@ -585,4 +588,100 @@ def test_a_budget_that_forces_and_ends_gives_the_round_back(tmp_path):
         f"{split_before} -> {split_after}")
     assert after["device"] - before["device"] > 0, (
         "the round never came back after the forcing ended: the tail of the reply was decided on the host: "
+        f"{before} -> {after}")
+
+
+# the canary's traffic in miniature: three real opencode conversations, cut before an assistant turn, replayed with
+# their tool-call history and a tools array - so every request carries a tool grammar, which is the arm the two
+# flags exist for and the one no test in this file covered (the rest send raw prompts, and a raw prompt carries no
+# grammar to decline a round over)
+AGENT_FIXTURE = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "agent_conversations.json"))
+
+# ~95M Qwen3.5 with an MTP head: the preset the rest of this file runs, cached by the suite
+SMALL_TEST_REPO = "models--ggml-org-dev--small-test"
+
+AGENT_N_PREDICT = 96
+
+
+def _small_test_model() -> str | None:
+    """the suite's cached copy of the preset, or None. With --offline an uncached --hf-repo is a server that dies
+    at load, which reads as a regression when it is the box."""
+    cache = os.environ.get("LLAMA_CACHE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "tmp")
+    hits = sorted(glob.glob(os.path.join(cache, SMALL_TEST_REPO, "snapshots", "*", "*.gguf")))
+    return hits[0] if hits else None
+
+
+def _agent_ask(sp, fixture: dict, conversation: list) -> dict:
+    data = {
+        "messages": [{"role": "system", "content": fixture["system"]}] + conversation,
+        "tools": fixture["tools"],
+        "tool_choice": "auto",
+        "max_tokens": AGENT_N_PREDICT,
+        "temperature": 0.0,
+        "seed": 42,
+        "cache_prompt": False,
+    }
+    res = sp.make_request("POST", "/v1/chat/completions", data=data, timeout=600)
+    assert res.status_code == 200, res.body
+    msg = res.body["choices"][0]["message"]
+    return {
+        "content": msg.get("content") or "",
+        "calls": [(c["function"]["name"], c["function"]["arguments"]) for c in msg.get("tool_calls") or []],
+        "timings": res.body["timings"],
+    }
+
+
+def test_a_tools_request_answers_the_same_with_the_verdict_on_the_device(tmp_path):
+    """A tools request under --tool-grammar-lazy, greedy, one seat: the reply is the same whether the verdict came
+    from the device's picks or from the host's chain.
+
+    Both arms carry the lazy grammar, so the only difference between them is who samples. A strict grammar in the
+    reference would mask from token 1 where the arm under test masks from its trigger, and a different reply would
+    then be a question about the grammar rather than about the round.
+    """
+    model = _small_test_model()
+    if model is None:
+        pytest.skip(f"{SMALL_TEST_REPO} is not in the test cache; run the suite once without "
+                    "LLAMA_TESTS_SKIP_LOAD_ALL")
+    if not os.path.exists(AGENT_FIXTURE):
+        pytest.skip(f"fixture missing: {AGENT_FIXTURE}")
+
+    with open(AGENT_FIXTURE) as f:
+        fixture = json.load(f)
+
+    def mk(**flags) -> ServerProcess:
+        sp = _mk(tmp_path, **flags)
+        sp.model_file = model
+        sp.model_hf_repo = None
+        return sp
+
+    reference = mk(tool_grammar_lazy=True)
+    reference.start(timeout_seconds=300)
+    try:
+        base = [_agent_ask(reference, fixture, c) for c in fixture["conversations"]]
+    finally:
+        reference.stop()
+
+    device = mk(tool_grammar_lazy=True, spec_device_round=True, spec_device_round_lazy=True)
+    device.start(timeout_seconds=300)
+    try:
+        before = _round_counters(device)
+        got = [_agent_ask(device, fixture, c) for c in fixture["conversations"]]
+        after = _round_counters(device)
+    finally:
+        device.stop()
+
+    for i, (want, have) in enumerate(zip(base, got)):
+        assert have["calls"] == want["calls"], (
+            f"conversation {i}: the tool calls moved with the verdict on the device: {have['calls']} vs {want['calls']}")
+        assert have["content"] == want["content"], (
+            f"conversation {i}: the text moved with the verdict on the device: {have['content']!r} vs {want['content']!r}")
+
+    drafted = sum(x["timings"]["draft_n"] for x in got)
+    assert drafted > 0, f"no round of a tools request drafted, so none of this exercised the verdict: {got}"
+    decided = after["device"] - before["device"]
+    assert decided > 0, (
+        "every round of a tools request went to the host, so equality here says nothing about the device path: "
         f"{before} -> {after}")
