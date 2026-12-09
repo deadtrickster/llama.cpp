@@ -4,6 +4,10 @@
 //   g++ -O1 -std=c++17 -I ggml/include probe-int.cpp -L build-hip/lib -lggml -o /tmp/probe-int
 //   LD_LIBRARY_PATH=/opt/rocm/core-7.14/lib /tmp/probe-int /tmp/ref.bin
 //   GGML_HIP_STRATA_MOE=1 ... /tmp/probe-int /tmp/mine.bin
+//
+// args: outfile k m n_experts n_tokens n_expert_used type
+//   type: 0 = q8_0, 1 = q5_1, 2 = q4_K (default), 3 = q5_K. test-backend-ops only ever dispatches
+//   the q4_K and q5_K shapes, so 0 and 1 are how the other two dequant paths get checked.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -27,6 +31,10 @@ int main(int argc, char ** argv) {
     const int64_t ne = argc > 4 ? atoll(argv[4]) : 8;
     const int64_t nt = argc > 5 ? atoll(argv[5]) : 5;
     const int64_t nu = argc > 6 ? atoll(argv[6]) : 1;
+    const ggml_type atype = argc > 7 && atoi(argv[7]) == 0 ? GGML_TYPE_Q8_0
+                        : argc > 7 && atoi(argv[7]) == 1 ? GGML_TYPE_Q5_1
+                        : argc > 7 && atoi(argv[7]) == 3 ? GGML_TYPE_Q5_K
+                                                          : GGML_TYPE_Q4_K;
 
     ggml_backend_t dev = ggml_backend_cuda_init(0);
     if (!dev) { fprintf(stderr, "no cuda backend\n"); return 1; }
@@ -35,7 +43,7 @@ int main(int argc, char ** argv) {
     ggml_init_params ip{ggml_tensor_overhead()*8 + ggml_graph_overhead(), nullptr, true};
     ggml_context * ctx = ggml_init(ip);
 
-    ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, k, m, ne);
+    ggml_tensor * a   = ggml_new_tensor_3d(ctx, atype, k, m, ne);
     ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  k, 1,  nt);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,  nu, nt);
     ggml_tensor * dst = ggml_mul_mat_id(ctx, a, b, ids);
@@ -58,9 +66,9 @@ int main(int argc, char ** argv) {
     // quantise each expert matrix into a's host buffer
     std::vector<char> hbuf(ggml_nbytes(a) + ggml_nbytes(b) + ggml_nbytes(ids));
     char * abase = hbuf.data();
-    std::vector<char> qb(ggml_row_size(GGML_TYPE_Q4_K, k));
+    std::vector<char> qb(ggml_row_size(atype, k));
     for (int64_t e = 0; e < ne; ++e) {
-        ggml_quantize_chunk(GGML_TYPE_Q4_K, &wf[(size_t) e * m * k],
+        ggml_quantize_chunk(atype, &wf[(size_t) e * m * k],
                             abase + (size_t) e * m * qb.size(), 0, m, k, nullptr);
     }
     char * bbase = abase + ggml_nbytes(a);
