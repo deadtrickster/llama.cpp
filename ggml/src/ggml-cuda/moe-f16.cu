@@ -62,7 +62,7 @@ bool ggml_cuda_strata_moe_enabled() {
 // T: 0 = q8_0, 1 = q5_1, 2 = q4_K, 3 = q5_K.
 struct moe_f16_args {
     const char * src0;
-    const float * src1;
+    const half * src1;          // always f16: see moe_f16_stage_src1
     float *       dst;
     const int32_t * ids_src1;
     const int32_t * ids_dst;
@@ -70,7 +70,7 @@ struct moe_f16_args {
     int64_t sw1;            // bytes per src0 row
     int64_t sw2;            // bytes per src0 expert
     int64_t sd1;            // elements per dst row
-    int64_t sx1;            // elements per src1 row (src1->nb[1] / sizeof(float))
+    int64_t sx1;            // elements per src1 row, in half
     int64_t x_max;          // largest valid dim-1 index of src1
     int     nkb;            // k / MOE_F16_KS
 };
@@ -158,24 +158,23 @@ static __device__ __forceinline__ void moe_stage_weights(
 }
 
 // One k-step of activations: BN rows x MOE_F16_KS values, staged by the threads tid >= ROWS.
-// Each thread takes one float4 per pass, so a warp reads four whole 128 B lines.
+// 8 bytes per lane, and a copy: src1 arrives as f16 (moe_f16_stage_src1), so there is no conversion
+// on the staging path at all, and a warp reads four whole 64 B sectors.
 template <int BN>
 static __device__ __forceinline__ void moe_stage_act(
-        half * sa, const float * x, const int32_t * ids_src1, int64_t sx1,
+        half * sa, const half * x, const int32_t * ids_src1, int64_t sx1,
         int k0, int krel, int tid) {
     const int idx  = tid - MOE_F16_ROWS;
     const int row0 = idx >> 3, col0 = (idx & 7) << 2;
 #pragma unroll
     for (int p = 0; p < BN / 16; ++p) {
         const int row = row0 + p * 16;                       // output column (n) this pass stages
-        const float4 xf = *(const float4 *) (x + (int64_t) ids_src1[row] * sx1 + k0 + col0);
         // [n][k]: one row of this slab is one output column's window of k, read contiguously by the
         // B operand (one 16-half run per lane, the lane index selecting the row - probe-wmap6.cu).
         // krel, not k0, addresses the slab: it holds one k-step and is reused every step, so the
         // absolute k would walk past the end of it on every step after the first.
-        half * dst = sa + row * MOE_F16_XSTR + krel + col0;
-        *(half2 *) (dst + 0) = __halves2half2(__float2half_rn(xf.x), __float2half_rn(xf.y));
-        *(half2 *) (dst + 2) = __halves2half2(__float2half_rn(xf.z), __float2half_rn(xf.w));
+        const half * src = x + (int64_t) ids_src1[row] * sx1 + k0 + col0;
+        *(uint2 *) (sa + row * MOE_F16_XSTR + krel + col0) = *(const uint2 *) src;
     }
 }
 
@@ -201,6 +200,46 @@ static __device__ __forceinline__ void moe_stage_step(
 }
 
 #endif // AMD_WMMA_AVAILABLE
+
+// The activation operand as f16, in a scratch, before the mma kernel runs.
+//
+// src1 is f32 and the kernel reads every activation row once per row group (m / MOE_F16_ROWS of
+// them): at m=640, k=2560 and 4096 tokens that is 5 x 419 MB, most of the kernel's traffic and the
+// whole reason it is slower than MMQ, which pre-quantises src1 to q8_1 and reads a quarter of those
+// bytes. Halving them costs one pass over src1 and nothing in accuracy: the values are rounded to
+// f16 when they are staged today, so this only moves the same rounding earlier. At 405 KB a tile's
+// activation slab also fits the working set of the row groups that share it (one block per CU at
+// 60 KB of LDS, so about 8 tiles resident against 4 MB of L2) where 819 KB does not.
+//
+// The scratch keeps src1's row space: row r of the scratch is row r of src1, contiguous, so the ids
+// the tile helper produced address it unchanged apart from the element size.
+static __global__ void moe_f16_stage_src1_kernel(
+        const float * __restrict__ x, int64_t sx1, half * __restrict__ y, int64_t k, int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t per_row = k >> 3;
+    const int64_t row = i / per_row;
+    if (row >= n_rows) {
+        return;
+    }
+    const int64_t j = (i - row * per_row) << 3;
+    const float * src = x + row * sx1 + j;
+    const float4  a = *(const float4 *) src;
+    const float4  b = *(const float4 *) (src + 4);
+    half h[8];
+    h[0] = __float2half_rn(a.x); h[1] = __float2half_rn(a.y);
+    h[2] = __float2half_rn(a.z); h[3] = __float2half_rn(a.w);
+    h[4] = __float2half_rn(b.x); h[5] = __float2half_rn(b.y);
+    h[6] = __float2half_rn(b.z); h[7] = __float2half_rn(b.w);
+    *(uint4 *) (y + row * k + j) = *(const uint4 *) h;
+}
+
+static void moe_f16_stage_src1(
+        const float * x, int64_t sx1, half * y, int64_t k, int64_t n_rows, cudaStream_t stream) {
+    const int64_t n_thread = n_rows * (k >> 3);
+    const int     n_block  = (int) ((n_thread + 255) / 256);
+    moe_f16_stage_src1_kernel<<<n_block, 256, 0, stream>>>(x, sx1, y, k, n_rows);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 template <int T, int BN>
 static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) {
@@ -374,6 +413,8 @@ bool ggml_cuda_mul_mat_id_f16(
     if (src0->nb[2] != src0->ne[1] * src0->nb[1]) MOE_BAIL("src0 experts not contiguous");
     if (src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1) MOE_BAIL("src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1");
     if (src1->nb[1] % (int64_t) sizeof(float) != 0) MOE_BAIL("src1->nb[1] % (int64_t) sizeof(float) != 0");
+    // The f16 conversion reads and writes 16 B at a time, per row of src1.
+    if (src1->nb[1] % 16 != 0) MOE_BAIL("src1 row stride not 16 B aligned");
     if (src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0) MOE_BAIL("src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0");
 
     const int64_t n_expert_used = ids->ne[0];
@@ -409,20 +450,23 @@ bool ggml_cuda_mul_mat_id_f16(
 
     cudaStream_t stream = ctx.stream();
 
+    // Rows of src1 the helper can address: it * sis1 + iex. (sis1 is src1's token stride in rows, and
+    // equals nchannels_y for a contiguous src1.)
+    const int64_t sis1   = src1->nb[2] / src1->nb[1];
+    const int64_t x_rows = (n_tokens - 1) * sis1 + nchannels_y;
+
     {
-        const int si1  = (int) (ids->nb[1] / ggml_element_size(ids));
-        const int sis1 = (int) (src1->nb[2] / src1->nb[1]);
+        const int si1 = (int) (ids->nb[1] / ggml_element_size(ids));
 
         ggml_cuda_launch_mm_ids_helper(
             (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             (int) ne, (int) n_tokens, (int) n_expert_used, (int) nchannels_y,
-            BN, si1, sis1, /*write_inverse =*/ false, stream);
+            BN, si1, (int) sis1, /*write_inverse =*/ false, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
     moe_f16_args args;
     args.src0      = (const char *) src0->data;
-    args.src1      = (const float *) src1->data;
     args.dst       = (float *) dst->data;
     args.ids_src1  = ids_src1.get();
     args.ids_dst   = ids_dst.get();
@@ -430,11 +474,18 @@ bool ggml_cuda_mul_mat_id_f16(
     args.sw1       = src0->nb[1];
     args.sw2       = src0->nb[2];
     args.sd1       = dst->nb[1] / sizeof(float);
-    args.sx1       = src1->nb[1] / sizeof(float);
-    // The helper only ever emits it * sis1 + iex, so this is the exact upper bound; anything larger
-    // in the padded tail is junk and gets clamped to row 0 in the kernel.
-    args.x_max     = (n_tokens - 1) * (src1->nb[2] / src1->nb[1]) + (nchannels_y - 1);
     args.nkb       = (int) (k / MOE_F16_KS);
+
+    // The activation operand as f16, in a scratch, so the kernel reads half the bytes it would out
+    // of DRAM (see moe_f16_stage_src1 for the arithmetic and why it costs no accuracy).
+    ggml_cuda_pool_alloc<half> src1_h(ctx.pool(), (size_t) x_rows * k);
+    moe_f16_stage_src1((const float *) src1->data, src1->nb[1] / (int64_t) sizeof(float),
+                       src1_h.get(), k, x_rows, stream);
+    args.src1      = src1_h.get();
+    args.sx1       = k;
+    // Anything larger than x_max in the padded tail of the id arrays is junk and gets clamped to row
+    // 0 in the kernel.
+    args.x_max     = x_rows - 1;
 
     switch (type) {
         case 0: moe_f16_launch<0, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
