@@ -4058,7 +4058,10 @@ uint64_t server_prompt_cache::fetch_key(const server_prompt_cache_state & st) {
         h ^= g.hash_hi;
         h *= 0x100000001b3ull;
     }
-    return h;
+    // [restore-slice] the top bit names a sliced install (install_key_bit), and a raw hash lands there for about
+    // one record path in two: the launch then holds the seat for an install that does not exist, and the read's
+    // task is never launched again. The bit belongs to the install keys; 63 hash bits still tell records apart.
+    return h & ~install_key_bit;
 }
 
 std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::find_fetch(const server_prompt_cache_state & st) const {

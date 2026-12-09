@@ -1034,7 +1034,8 @@ struct server_prompt_cache {
     // asked for the restore is deferred with the job's key exactly as a record still being read is, and every
     // other seat decodes between the slices. A budget of 0 keeps today's single call, from this same machine.
     //
-    // the top bit of a task's key marks it as a sliced install rather than a staged read
+    // the top bit of a task's key marks it as a sliced install rather than a staged read; fetch_key() masks it
+    // off its hashes so the two key spaces cannot overlap
     static constexpr uint64_t install_key_bit = 1ull << 63;
 
     // start a sliced install of the entry `it` into `seq_id`, taking over the row read already in flight. The
