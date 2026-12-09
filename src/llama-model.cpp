@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-pread.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -2059,7 +2060,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+    // lazy read without mmap: qwen4exp's PLE gather reads its rows from the file with pread, so a
+    // --load-mode none boot never maps the GGUF (its page cache competes with the GTT for RAM on
+    // Strix Halo). only qwen4exp replaces the get_rows node, so the other lazy archs keep the mapping
+    ml.lazy.pread_mode = !ml.use_mmap && !ml.no_alloc && ml.lazy.any()
+        && llama_pread_rows::SUPPORTED && arch == LLM_ARCH_QWEN4EXP;
+    if (ml.lazy.pread_mode) {
+        LLAMA_LOG_INFO("%s: lazy tensors will be served by pread, the model file will not be mapped\n", __func__);
+    }
+
+    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd) && !ml.lazy.pread_mode) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
         can_prefetch.insert(per_layer_tok_embd);
@@ -2130,8 +2140,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
-        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
-        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing,
+        // and in pread mode the lazy tensors hold no bytes until a batch gathers them
+        const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc && !ml.lazy.pread_mode;
 
         if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
@@ -2156,7 +2167,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         } else {
             ggml_backend_buffer_t buf;
-            if (ml.no_alloc) {
+            if (ml.no_alloc || (ctx_key.lazy && ml.lazy.pread_mode)) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
@@ -2168,7 +2179,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
             // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
-            if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
+            // (a pread-lazy context has a dummy buffer and no bytes to lock)
+            if (use_mlock && !ml.no_alloc && !(ctx_key.lazy && ml.lazy.pread_mode) && ggml_backend_buffer_is_host(buf)) {
                 std::vector<ggml_backend_buffer_t> lock_bufs;
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
@@ -2255,6 +2267,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    if (ml.lazy.pread_mode && per_layer_tok_embd) {
+        // the table is neither resident nor mapped: its rows come from the split that holds it, per batch
+        const auto & w = ml.require_weight(per_layer_tok_embd->name);
+        const std::string & fname = ml.files.at(w.idx)->fname();
+        if (fname.empty() || fname.front() == '(') {
+            throw std::runtime_error("lazy pread reads need a model file on disk, not a FILE *");
+        }
+
+        ple_pread = std::make_unique<llama_pread_rows>();
+        if (!ple_pread->set_weight(fname, w.offs, ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]),
+                        per_layer_tok_embd->ne[1])) {
+            throw std::runtime_error(format("failed to open '%s' for lazy PLE reads", fname.c_str()));
+        }
+    }
+
     load_tensors_hadamard();
 
     // --mlock skips lazy tensors at load time because faulting them in is what lazy avoids. but a lazy row
@@ -2262,7 +2289,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // faults per step on a 54 GB n-gram table, 1.2-2.6 ms of a 19 ms step), and the page cache will not keep
     // the table on its own: the just-uploaded GPU weights sit ahead of it in the LRU. so pin the lazy ranges
     // in the background, chunk by chunk, while the model already serves
-    if (use_mlock && use_mmap_buffer && ml.lazy.any()) {
+    if (use_mlock && use_mmap_buffer && ml.lazy.any() && !ml.lazy.pread_mode) {
         auto ranges = ml.lazy.all();
         auto * impl = pimpl.get();
         size_t total = 0;

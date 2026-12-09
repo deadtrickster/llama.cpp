@@ -67,7 +67,7 @@ struct llama_model_loader {
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
-    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
+    static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; mmap or pread
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
 
     int n_kv      = 0;
@@ -88,6 +88,10 @@ struct llama_model_loader {
     struct lazy_read {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+
+        // set by llama_model::load_tensors before init_mappings: the lazy tensors are served by
+        // pread (llama_pread_rows) instead of a mapping, so the file is never mapped
+        bool pread_mode = false;
 
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
