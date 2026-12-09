@@ -996,10 +996,6 @@ struct server_prompt_cache {
     // alternative is throwing the whole cache away
     void spill_all();
 
-    // [shm-tier] give the host back what this tier can without writing: an entry whose record is already on disk is
-    // a copy of it, so its buffers go and the cost is a read at the next restore. Oldest first; returns the bytes
-    size_t shed_resident(size_t want);
-
     // write every resident entry through to disk, unconditionally: the periodic --cache-spill-seconds safety
     // net against power loss. activity orders eviction, not the mirror
     void mirror_resident();
