@@ -876,9 +876,10 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
         return best;
     }
 
-    // pass 2: the LRU resident entry, active or not
+    // pass 2: the LRU resident entry, active or not. An entry a restore is installing is not a candidate: spilling
+    // it clears the buffers the install is still reading groups out of ([restore-slice])
     for (auto it = states.begin(); it != states.end(); ++it) {
-        if (!it->resident || it->writing) {
+        if (!it->resident || it->writing || it->loading) {
             continue;
         }
         if (best == states.end() || it->t_last_used < best->t_last_used) {
@@ -3542,6 +3543,11 @@ bool server_prompt_cache::fetch_ready(uint64_t key) const {
     if (key == 0) {
         return true;
     }
+    if ((key & install_key_bit) != 0) {
+        // [restore-slice] an install, not a staged read: the task waits until the sequence it asked for is filled
+        // (or the install ended some other way)
+        return install_ready(key);
+    }
     std::unique_lock<std::mutex> lk(const_cast<std::mutex &>(mover_mtx));
     for (const auto & job : mover_live) {
         if (job->key == key) {
@@ -5050,7 +5056,12 @@ bool server_prompt_cache::l2_record_meta::same_record(const server_prompt_cache_
 }
 
 void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out) {
-    if (state.groups.empty()) {
+    begin_group_read(state, state.groups, out);
+}
+
+void server_prompt_cache::begin_group_read(const server_prompt_cache_state & state,
+        const std::vector<cache_group_id> & ids, cache_pack_store::stream & out) {
+    if (ids.empty()) {
         return;
     }
 
@@ -5073,302 +5084,475 @@ void server_prompt_cache::begin_rows_read(server_prompt_cache_state & state, cac
         ring = (size_t) std::max(1, std::atoi(env));
     }
 
-    out.begin(*rows, state.groups, ring);
+    out.begin(*rows, ids, ring);
 }
 
-bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llama_context * ctx,
-        llama_context * ctx_dft, llama_seq_id seq_id, cache_pack_store::stream * pre) {
-    // whether the rows are already being read, so this call installs each group as it lands rather than reading
-    // them all first: the payload of a record and its rows are two files, and neither waits on the other
-    const bool streamed = pre != nullptr && pre->started();
+// [restore-slice] a test hook, to make an install slow enough to see against a generating seat: a delay on every
+// group the install puts into the sequence, in both shapes. It costs the loop the same time either way, so what a
+// test measures is whether the loop got to decode in between, not how fast the disk is
+static int64_t l2_install_test_delay_us() {
+    static const int64_t us = []() {
+        const char * val = std::getenv("LLAMA_SERVER_TEST_INSTALL_DELAY_US");
+        return val != nullptr ? (int64_t) std::max(0, std::atoi(val)) : (int64_t) 0;
+    }();
 
-    if (ctx == nullptr || seq_id < 0) {
-        return false;
-    }
+    return us;
+}
 
-    cache_pack_store * rows = packs.get();
+// how far a grouped install has got. The order is the whole design, and slicing does not change it: the record's
+// non-row state is a PARTIAL_ONLY read, which empties the sequence before it fills it, so it goes first; a span
+// read never empties anything, so the row groups follow it in window order and the record's tail after them. The
+// draft is a sequence of its own in another context, and losing it costs speculation, not the conversation
+enum l2_install_stage {
+    L2_INSTALL_PARTIAL,
+    L2_INSTALL_ROWS,
+    L2_INSTALL_TAIL,
+    L2_INSTALL_DRAFT,
+    L2_INSTALL_CHECK,
+    L2_INSTALL_DONE,
+    L2_INSTALL_FAILED,
+};
 
-    if (state.from_peer) {
-        rows = peer_store(false);
-    }
+// [restore-slice] one grouped install, so that it can stop between two groups and be picked up by the next pass of
+// the loop. For as long as a live job lives, the entry it reads is held (`loading`, which is what unspill() already
+// uses for the same reason) and the seat it is filling is marked: a half-installed sequence is in no batch, is
+// never saved to the cache and is never evicted
+struct server_prompt_cache::l2_install_job {
+    uint64_t      key     = 0;   // 0 = not a live job: install_groups() runs one of these on the stack
+    llama_seq_id  seq_id  = -1;
+    llama_context * ctx     = nullptr;
+    llama_context * ctx_dft = nullptr;
 
-    if (rows == nullptr) {
-        return false;
-    }
+    std::list<server_prompt_cache_state>::iterator it;   // the record, held by it->loading when key != 0
 
-    const int64_t t_start = ggml_time_us();
+    cache_pack_store * store = nullptr;   // where its groups are: this replica's packs, or the peer's
 
-    llama_memory_t mem = llama_get_memory(ctx);
+    // the reads ahead of the install, so a slice never waits on a read nobody had started: the target's rows (the
+    // caller started them, or nobody did) and, for a sliced install, the draft's own - opened at once, because the
+    // draft's part is the last thing a slice reaches and a read begun there would put a whole disk wait at the end
+    cache_pack_store::stream *                    rows     = nullptr;
+    std::unique_ptr<cache_pack_store::stream>     rows_own;
+    std::unique_ptr<cache_pack_store::stream>     rows_dft;
+    bool                                          streamed = false;
 
-    llama_memory_seq_rm(mem, seq_id, -1, -1);
+    l2_install_stage stage = L2_INSTALL_PARTIAL;
+    size_t next             = 0;   // the next group of it->groups to install
+    size_t next_dft         = 0;
+    bool   draft_partial_done = false;
+    bool   draft_tail_done    = false;
+    bool   no_draft           = false;   // the record left the draft with nothing to install
+    bool   draft_ok           = true;    // a draft failure is the speculation's, not the seat's
+
+    // the shape that starts no stream reads every group in one call, and a budget cut can land between two installs
+    // made from that one read
+    std::vector<cache_group_bytes> bufs;
+    bool                           bufs_read = false;
+    std::vector<cache_group_bytes> bufs_dft;
+    bool                           bufs_dft_read = false;
+
+    size_t  n_fetched = 0, n_skipped = 0, bytes = 0, n_dev = 0;
+    size_t  n_draft_fetched = 0, bytes_draft = 0, n_dev_draft = 0;
+    int64_t install_us  = 0;   // what the spans cost: the phase line's `installed`
+    int64_t t_begin_us  = 0;   // when the install started
+    size_t  slices      = 0;   // [restore-slice] passes of the loop it took
+    int     lcp_best    = 0;   // what the record covered of the request, for the test tag
+};
+
+// one step of a grouped install: install until the deadline and return with the job open, or run to the end when
+// there is no deadline - which is what install_groups() always did, from this same machine. True once the job has
+// reached an end. A budget is only ever checked between groups: a slice is at least one group
+bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * deadline_us) {
+    const auto out_of_budget = [&]() {
+        return deadline_us != nullptr && ggml_time_us() >= *deadline_us;
+    };
+
+    llama_memory_t mem = llama_get_memory(job.ctx);
 
     const auto rollback = [&](const std::string & why) {
         // nothing half-installed is left behind: a sequence that comes back from a record is either that
         // conversation or empty, and the caller prefills on false
-        llama_memory_seq_rm(mem, seq_id, -1, -1);
+        llama_memory_seq_rm(mem, job.seq_id, -1, -1);
+
         // [draft-state] and the draft goes with it. The seat prefills this conversation again from scratch, so a
         // draft KV left holding the conversation that had the seat before sits at positions this prompt does not
         // have: every speculative batch is rejected and the task runs at acceptance 0, which then sticks to the
         // seat for every task after it (measured in production: 93 tasks over 30 minutes). An empty draft sequence
         // tracks the target again from the next batch, so dropping it costs a re-warm and nothing else
-        if (ctx_dft != nullptr) {
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-            SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
+        if (job.ctx_dft != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+            SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) job.seq_id);
         }
+
         SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
-                (int) state.prompt.n_tokens(), state.groups.size(), why.c_str());
+                (int) job.it->prompt.n_tokens(), job.it->groups.size(), why.c_str());
+
+        job.stage = L2_INSTALL_FAILED;
     };
 
     // the state a span does not carry. for a pure attention model this is a handful of framing bytes and the
     // read is a no-op inside the cache; for a hybrid it is the recurrent state, which has no position to be a
     // group of
-    if (!state.data.main.empty()) {
-        const size_t size = state.data.main.size();
-        const size_t n    = llama_state_seq_set_data_ext(ctx,
-                reinterpret_cast<const uint8_t *>(state.data.main.data()), size, seq_id,
-                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        if (n != size) {
-            rollback("the non-row state did not install");
-            return false;
+    if (job.stage == L2_INSTALL_PARTIAL) {
+        llama_memory_seq_rm(mem, job.seq_id, -1, -1);
+
+        if (!job.it->data.main.empty()) {
+            const size_t size = job.it->data.main.size();
+            const size_t n    = llama_state_seq_set_data_ext(job.ctx,
+                    reinterpret_cast<const uint8_t *>(job.it->data.main.data()), size, job.seq_id,
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (n != size) {
+                rollback("the non-row state did not install");
+                return true;
+            }
         }
+
+        for (const auto & g : job.it->groups) {
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                // a window this conversation held no rows in - the list says "nothing here", and there is nothing
+                // to fetch. it is not a gap: the positions are covered, they are just empty
+                job.n_skipped++;
+            }
+        }
+
+        job.stage = L2_INSTALL_ROWS;
     }
 
-    size_t n_skipped = 0;
-
-    for (const auto & g : state.groups) {
-        if (g.hash_hi == 0 && g.hash_lo == 0) {
-            // a window this conversation held no rows in - the list says "nothing here", and there is nothing
-            // to fetch. it is not a gap: the positions are covered, they are just empty
-            n_skipped++;
-        }
-    }
-
-    size_t n_fetched = 0;
-    size_t bytes     = 0;
-    size_t n_dev     = 0;
-    int64_t install_us = 0; // what the spans cost, for the phase line below
-
-    if (streamed) {
-        // each group is installed as its read and verify finish: by the time the record's payload is in, the ring's
-        // first groups already are, and the rest arrive while the earlier ones install. A group that cannot be read
-        // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
-        for (;;) {
+    while (job.stage == L2_INSTALL_ROWS) {
+        if (job.streamed) {
+            // each group is installed as its read and verify finish: by the time the record's payload is in, the ring's
+            // first groups already are, and the rest arrive while the earlier ones install. A group that cannot be read
+            // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
             size_t            i = 0;
             cache_group_bytes buf;
             std::string       why;
 
-            if (!pre->next(i, buf, why)) {
+            if (!job.rows->next(i, buf, why)) {
                 if (!why.empty()) {
-                    pre->cancel();
+                    job.rows->cancel();
                     rollback(why.c_str());
 
-                    return false;
+                    return true;
                 }
 
+                job.n_dev = job.rows->n_devices();
+                job.stage = L2_INSTALL_TAIL;
                 break;
             }
 
             const int64_t t_inst = ggml_time_us();
-            const size_t  n_inst = llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id);
+            const size_t  n_inst = llama_state_seq_set_data_span(job.ctx, buf.data(), buf.size(), job.seq_id);
 
-            install_us += ggml_time_us() - t_inst;
+            job.install_us += ggml_time_us() - t_inst;
 
             if (n_inst != buf.size()) {
-                pre->cancel();
+                job.rows->cancel();
                 rollback("a group of rows did not install");
 
-                return false;
+                return true;
             }
 
-            n_fetched++;
-            bytes += buf.size();
+            job.n_fetched++;
+            job.bytes += buf.size();
+            job.next   = i + 1;
+
+            if (const int64_t delay = l2_install_test_delay_us()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay));
+            }
+        } else {
+            // every group of the record in one call, for a caller that started no stream: the store looks up where each
+            // lives and reads each pack file on several threads at once, directly into these buffers
+            if (!job.bufs_read) {
+                std::string err;
+
+                job.n_dev = job.store->read_many(job.it->groups, job.bufs, err);
+
+                if (!err.empty()) {
+                    rollback(err.c_str());
+
+                    return true;
+                }
+
+                job.bufs_read = true;
+            }
+
+            while (job.next < job.bufs.size()) {
+                if (!job.bufs[job.next].empty()) {
+                    const cache_group_bytes & buf = job.bufs[job.next];
+
+                    const int64_t t_inst = ggml_time_us();
+                    const size_t  n_inst = llama_state_seq_set_data_span(job.ctx, buf.data(), buf.size(), job.seq_id);
+
+                    job.install_us += ggml_time_us() - t_inst;
+
+                    if (n_inst != buf.size()) {
+                        rollback("a group of rows did not install");
+
+                        return true;
+                    }
+
+                    job.n_fetched++;
+                    job.bytes += buf.size();
+
+                    job.bufs[job.next].release();
+
+                    if (const int64_t delay = l2_install_test_delay_us()) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                    }
+                }
+
+                job.next++;
+
+                if (out_of_budget()) {
+                    return false;
+                }
+            }
+
+            job.stage = L2_INSTALL_TAIL;
+            break;
         }
 
-        n_dev = pre->n_devices();
-    } else {
-        // every group of the record in one call, for a caller that started no stream: the store looks up where each
-        // lives and reads each pack file on several threads at once, directly into these buffers
-        std::vector<cache_group_bytes> bufs;
-        std::string                    err;
-
-        n_dev = rows->read_many(state.groups, bufs, err);
-
-        if (!err.empty()) {
-            rollback(err.c_str());
-
+        if (out_of_budget()) {
             return false;
-        }
-
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            if (bufs[i].empty()) {
-                continue;
-            }
-
-            const int64_t t_inst = ggml_time_us();
-            const size_t  n_inst = llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id);
-
-            install_us += ggml_time_us() - t_inst;
-
-            if (n_inst != bufs[i].size()) {
-                rollback("a group of rows did not install");
-
-                return false;
-            }
-
-            n_fetched++;
-            bytes += bufs[i].size();
-
-            bufs[i].release();
         }
     }
 
     // the rows past the last whole window, which no group names and this record carries. A span like any
     // other, installed after the groups because it covers the positions after theirs
-    const size_t bytes_tail = state.data.tail.size();
+    if (job.stage == L2_INSTALL_TAIL) {
+        const size_t bytes_tail = job.it->data.tail.size();
 
-    if (bytes_tail > 0) {
-        if (llama_state_seq_set_data_span(ctx, reinterpret_cast<const uint8_t *>(state.data.tail.data()),
-                                          bytes_tail, seq_id) != bytes_tail) {
-            rollback("the tail rows did not install");
-            return false;
+        if (bytes_tail > 0) {
+            if (llama_state_seq_set_data_span(job.ctx, reinterpret_cast<const uint8_t *>(job.it->data.tail.data()),
+                                              bytes_tail, job.seq_id) != bytes_tail) {
+                rollback("the tail rows did not install");
+                return true;
+            }
         }
+
+        job.stage = L2_INSTALL_DRAFT;
     }
 
     // the draft's rows are its own sequence in its own context, and their own list. A failure here costs the
     // speculation a prefill, not the conversation: the target's state is in and stays
-    size_t n_draft_fetched = 0;
-    size_t bytes_draft     = 0;
-    size_t n_dev_draft     = 0;
-    const size_t bytes_drft_tail = state.drft_tail.size();
+    const size_t bytes_drft_tail = job.it->drft_tail.size();
 
-    if (!state.draft_groups.empty() || !state.data.drft.empty() || bytes_drft_tail > 0) {
-        llama_memory_t mem_dft = ctx_dft != nullptr ? llama_get_memory(ctx_dft) : nullptr;
+    if (job.stage == L2_INSTALL_DRAFT) {
+        if (!job.draft_ok) {
+            // a draft that failed earlier in this install has already been rolled back. The target's state is in and
+            // stays, and the seat drafts nothing over the hole the rollback left
+            job.stage = L2_INSTALL_CHECK;
+        } else if (!job.it->draft_groups.empty() || !job.it->data.drft.empty() || bytes_drft_tail > 0) {
+            llama_memory_t mem_dft = job.ctx_dft != nullptr ? llama_get_memory(job.ctx_dft) : nullptr;
 
-        const auto draft_rollback = [&](const std::string & why) {
-            if (mem_dft != nullptr) {
-                llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
-            }
-            SRV_WRN(" - L2: cannot restore the draft of %d tokens from %zu row groups: %s - it will be prefilled again\n",
-                    (int) state.prompt.n_tokens(), state.draft_groups.size(), why.c_str());
-        };
-
-        if (ctx_dft == nullptr) {
-            draft_rollback("this server has no draft context");
-        } else if (state.data.drft.empty()) {
-            draft_rollback("the record carries no draft state to install the rows on");
-        } else {
-            const size_t size = state.data.drft.size();
-
-            // [draft-reinstall] empty the draft's sequence before installing, as the target's install does above:
-            // the partial state and the spans only ADD, so a draft still holding this conversation's rows - a
-            // diverged reuse, a re-install of the same sequence - would keep both copies and price the next
-            // resume at two cells per position
-            llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
-
-            // PARTIAL_ONLY for the draft as for the target: the rows in its own sections are the rest
-            if (llama_state_seq_set_data_ext(ctx_dft, reinterpret_cast<const uint8_t *>(state.data.drft.data()),
-                    size, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
-                draft_rollback("the non-row draft state did not install");
-            } else {
-                bool ok = true;
-
-                std::vector<cache_group_bytes> bufs_dft;
-                std::string                    err_dft;
-
-                n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
-
-                if (!err_dft.empty()) {
-                    draft_rollback(err_dft.c_str());
-                    ok = false;
+            const auto draft_rollback = [&](const std::string & why) {
+                if (mem_dft != nullptr) {
+                    llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
                 }
+                SRV_WRN(" - L2: cannot restore the draft of %d tokens from %zu row groups: %s - it will be prefilled again\n",
+                        (int) job.it->prompt.n_tokens(), job.it->draft_groups.size(), why.c_str());
+                job.draft_ok = false;
+            };
 
-                for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
-                    if (bufs_dft[i].empty()) {
-                        continue;
-                    }
+            if (job.ctx_dft == nullptr) {
+                draft_rollback("this server has no draft context");
+            } else if (job.it->data.drft.empty()) {
+                draft_rollback("the record carries no draft state to install the rows on");
+            } else if (!job.draft_partial_done) {
+                const size_t size = job.it->data.drft.size();
 
-                    if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
-                            != bufs_dft[i].size()) {
-                        draft_rollback("a group of draft rows did not install");
-                        ok = false;
+                // [draft-reinstall] empty the draft's sequence before installing, as the target's install does above:
+                // the partial state and the spans only ADD, so a draft still holding this conversation's rows - a
+                // diverged reuse, a re-install of the same sequence - would keep both copies and price the next
+                // resume at two cells per position
+                llama_memory_seq_rm(mem_dft, job.seq_id, -1, -1);
+
+                // PARTIAL_ONLY for the draft as for the target: the rows in its own sections are the rest
+                if (llama_state_seq_set_data_ext(job.ctx_dft,
+                        reinterpret_cast<const uint8_t *>(job.it->data.drft.data()),
+                        size, job.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+                    draft_rollback("the non-row draft state did not install");
+                } else {
+                    job.draft_partial_done = true;
+                }
+            }
+
+            // the draft's rows, sliced the same way as the target's: from a stream when the install has one (its read
+            // began with the target's, so the ring is already full by the time a slice gets here), in one read when
+            // it has none
+            while (job.draft_ok && job.next_dft < job.it->draft_groups.size()) {
+                if (job.rows_dft != nullptr && job.rows_dft->started()) {
+                    size_t            i = 0;
+                    cache_group_bytes buf;
+                    std::string       why;
+
+                    if (!job.rows_dft->next(i, buf, why)) {
+                        if (!why.empty()) {
+                            job.rows_dft->cancel();
+                            draft_rollback(why.c_str());
+                            break;
+                        }
+
+                        job.n_dev_draft = job.rows_dft->n_devices();
+                        job.next_dft    = job.it->draft_groups.size();
                         break;
                     }
 
-                    n_draft_fetched++;
-                    bytes_draft += bufs_dft[i].size();
+                    if (llama_state_seq_set_data_span(job.ctx_dft, buf.data(), buf.size(), job.seq_id) != buf.size()) {
+                        job.rows_dft->cancel();
+                        draft_rollback("a group of draft rows did not install");
+                        break;
+                    }
 
-                    bufs_dft[i].release();
+                    job.n_draft_fetched++;
+                    job.bytes_draft += buf.size();
+                    job.next_dft     = i + 1;
+
+                    if (const int64_t delay = l2_install_test_delay_us()) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                    }
+                } else {
+                    if (!job.bufs_dft_read) {
+                        std::string err_dft;
+
+                        job.n_dev_draft = job.store->read_many(job.it->draft_groups, job.bufs_dft, err_dft);
+
+                        if (!err_dft.empty()) {
+                            draft_rollback(err_dft.c_str());
+                            break;
+                        }
+
+                        job.bufs_dft_read = true;
+                    }
+
+                    if (job.next_dft < job.bufs_dft.size() && !job.bufs_dft[job.next_dft].empty()) {
+                        const cache_group_bytes & buf = job.bufs_dft[job.next_dft];
+
+                        if (llama_state_seq_set_data_span(job.ctx_dft, buf.data(), buf.size(), job.seq_id)
+                                != buf.size()) {
+                            draft_rollback("a group of draft rows did not install");
+                            break;
+                        }
+
+                        job.n_draft_fetched++;
+                        job.bytes_draft += buf.size();
+
+                        job.bufs_dft[job.next_dft].release();
+
+                        if (const int64_t delay = l2_install_test_delay_us()) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                        }
+                    }
+
+                    job.next_dft++;
                 }
 
-                if (ok && bytes_drft_tail > 0 &&
-                    llama_state_seq_set_data_span(ctx_dft, reinterpret_cast<const uint8_t *>(state.drft_tail.data()),
-                            bytes_drft_tail, seq_id) != bytes_drft_tail) {
+                if (out_of_budget()) {
+                    return false;
+                }
+            }
+
+            if (job.draft_ok && !job.draft_tail_done && bytes_drft_tail > 0) {
+                if (llama_state_seq_set_data_span(job.ctx_dft,
+                        reinterpret_cast<const uint8_t *>(job.it->drft_tail.data()),
+                        bytes_drft_tail, job.seq_id) != bytes_drft_tail) {
                     draft_rollback("the draft tail rows did not install");
-                    ok = false;
+                } else {
+                    job.draft_tail_done = true;
                 }
+            }
 
-                if (ok && n_draft_fetched > 0) {
+            if (job.draft_ok) {
+                if (job.n_draft_fetched > 0) {
                     SRV_INF(" - L2:   + the draft came back as %zu row group%s (%.3f MiB), read from %zu device%s\n",
-                            n_draft_fetched, n_draft_fetched == 1 ? "" : "s", bytes_draft / (1024.0 * 1024.0),
-                            n_dev_draft, n_dev_draft == 1 ? "" : "s");
+                            job.n_draft_fetched, job.n_draft_fetched == 1 ? "" : "s",
+                            job.bytes_draft / (1024.0 * 1024.0), job.n_dev_draft,
+                            job.n_dev_draft == 1 ? "" : "s");
+                }
+
+                job.stage = L2_INSTALL_CHECK;
+            } else {
+                job.stage = L2_INSTALL_CHECK;
+            }
+        } else if (job.ctx_dft != nullptr) {
+            // [draft-state] the record carries no draft material, so nothing above touched the draft: the seat's draft
+            // KV may still hold the conversation that had the seat before, while the target has just been installed
+            // from the record. Those cells sit at positions this conversation does not have, so every speculative batch
+            // is rejected. Drop them, and draft nothing over the hole they leave until a prefill fills it
+            llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+            SRV_INF(" - L2: the record carries no draft state: dropped the seat's draft KV for sequence %d\n",
+                    (int) job.seq_id);
+            job.no_draft = true;
+            job.stage    = L2_INSTALL_CHECK;
+        } else {
+            job.stage = L2_INSTALL_CHECK;
+        }
+    }
+
+    if (job.stage == L2_INSTALL_CHECK) {
+        // a window named with no hash is one whose span held no rows when the record was written. For a cache of
+        // per-token rows that is a hole where the conversation was, and the answer built over it is wrong rather than
+        // short, so a record that names one cannot install. A sliding-window model's rows are never grouped (grouping
+        // is refused for it) and a recurrent state resumes from a checkpoint, so neither reaches this check
+        if (!state_recurrent) {
+            size_t n_empty = 0;
+
+            for (const auto & g : job.it->groups) {
+                if (g.hash_hi == 0 && g.hash_lo == 0) {
+                    n_empty++;
                 }
             }
-        }
-    } else if (ctx_dft != nullptr) {
-        // [draft-state] the record carries no draft material, so nothing above touched the draft: the seat's draft
-        // KV may still hold the conversation that had the seat before, while the target has just been installed
-        // from the record. Those cells sit at positions this conversation does not have, so every speculative batch
-        // is rejected. Drop them, and draft nothing over the hole they leave until a prefill fills it
-        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-        SRV_INF(" - L2: the record carries no draft state: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
-        loaded_no_draft = true;
-    }
 
-    // a window named with no hash is one whose span held no rows when the record was written. For a cache of
-    // per-token rows that is a hole where the conversation was, and the answer built over it is wrong rather than
-    // short, so a record that names one cannot install. A sliding-window model's rows are never grouped (grouping
-    // is refused for it) and a recurrent state resumes from a checkpoint, so neither reaches this check
-    if (!state_recurrent) {
-        size_t n_empty = 0;
-
-        for (const auto & g : state.groups) {
-            if (g.hash_hi == 0 && g.hash_lo == 0) {
-                n_empty++;
+            if (n_empty > 0) {
+                rollback("the record names windows whose rows are not in the cache");
+                return true;
             }
         }
 
-        if (n_empty > 0) {
-            rollback("the record names windows whose rows are not in the cache");
-            return false;
-        }
+        job.stage = L2_INSTALL_DONE;
+
+        install_report(job);
     }
 
-    // the entry's data.main is the partial, and was marked so when unspill() read it: nothing may write it out
-    // as a whole state again
-    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+    return job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED;
+}
+
+// what a finished install says about itself. The entry's data.main is the partial, and was marked so when unspill()
+// read it: nothing may write it out as a whole state again
+void server_prompt_cache::install_report(l2_install_job & job) {
+    const double  t_ms      = (ggml_time_us() - job.t_begin_us) / 1000.0;
+    const size_t  bytes_tail = job.it->data.tail.size();
 
     char src[96];
 
-    if (n_fetched > 0) {
-        snprintf(src, sizeof(src), ", read from %zu device%s%s", n_dev, n_dev == 1 ? "" : "s",
-                 streamed ? " while the record's payload was" : "");
+    if (job.n_fetched > 0) {
+        snprintf(src, sizeof(src), ", read from %zu device%s%s", job.n_dev, job.n_dev == 1 ? "" : "s",
+                 job.streamed ? " while the record's payload was" : "");
     } else {
         src[0] = '\0';
     }
 
     SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
-            (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
-            state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
+            (int) job.it->prompt.n_tokens(), job.n_fetched, job.n_fetched == 1 ? "" : "s",
+            job.bytes / (1024.0 * 1024.0), job.it->data.main.size() / (1024.0 * 1024.0), src, t_ms);
 
     // the restore by phase, so a production log says where the time went without sampling the block device. The
     // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
     // the read took while the read overlapped the install
-    if (n_fetched > 0) {
+    if (job.n_fetched > 0) {
         SRV_INF(" - L2:   + phases: rows read %.0f ms (disk %.0f, verify %.0f), installed %.0f ms, "
                 "record %.0f ms, total %.0f ms\n",
-                streamed ? pre->wall_us() / 1000.0 : t_ms, pre != nullptr ? pre->disk_us() / 1000.0 : 0.0,
-                pre != nullptr ? pre->verify_us() / 1000.0 : 0.0, install_us / 1000.0,
-                (double) state.read_ms, (double) state.read_ms + t_ms);
+                job.streamed ? job.rows->wall_us() / 1000.0 : t_ms,
+                job.rows != nullptr ? job.rows->disk_us() / 1000.0 : 0.0,
+                job.rows != nullptr ? job.rows->verify_us() / 1000.0 : 0.0, job.install_us / 1000.0,
+                (double) job.it->read_ms, (double) job.it->read_ms + t_ms);
+    }
+
+    // [restore-slice] the same install spread over passes of the loop: the `total` above is then the window the
+    // install lived in rather than the time it held the loop, and this says how much of each it was
+    if (job.slices > 1) {
+        SRV_INF(" - L2:   + installed in %zu slices of the loop: %.0f ms of install work inside %.0f ms, the other "
+                "seats decoding between them\n",
+                job.slices, job.install_us / 1000.0, t_ms);
     }
 
     if (bytes_tail > 0) {
@@ -5376,14 +5560,366 @@ bool server_prompt_cache::install_groups(server_prompt_cache_state & state, llam
                 bytes_tail / (1024.0 * 1024.0));
     }
 
-    if (n_skipped > 0) {
-        SRV_INF(" - L2:   %zu of those windows held no rows of this conversation\n", n_skipped);
+    if (job.n_skipped > 0) {
+        SRV_INF(" - L2:   %zu of those windows held no rows of this conversation\n", job.n_skipped);
     }
 
     // [l2-wear] the record's rows and its partial went into a sequence: it has been read
-    state.read_by_restore = true;
+    job.it->read_by_restore = true;
+}
 
+// [restore-slice] end a job that will never be claimed: its sequence goes back to empty - exactly as a failed
+// install empties it, so nothing half-installed is left in the KV - and the entry it was holding is released
+void server_prompt_cache::install_end(l2_install_job & job, bool rollback) {
+    if (rollback && job.ctx != nullptr) {
+        llama_memory_seq_rm(llama_get_memory(job.ctx), job.seq_id, -1, -1);
+
+        if (job.ctx_dft != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(job.ctx_dft), job.seq_id, -1, -1);
+        }
+    }
+
+    job.it->loading = false;
+}
+
+// the seat's group cursor continues where this record's list ends, and the token cursor is set to match it: the two
+// describe one written point, and a snapshot naming windows the loaded state does not have would write rows it does
+// not own. Whole windows only, so the cursor is the list's length in tokens
+void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_state>::iterator it) {
+    loaded_groups       = it->groups;
+    loaded_draft_groups = it->draft_groups;
+    loaded_state        = true; // the seat's own state is replaced from here on, cursor included
+
+    // [l2-wear] the record's bytes are in a sequence, so they bought a restore. Set on every install path - the
+    // entry's own read, a staged one and the grouped one - so the figure never depends on which ran
+    it->read_by_restore = true;
+
+    // a record read from a peer's directory names that peer's groups: installed here, but never carried into a
+    // record of ours
+    if (it->from_peer) {
+        loaded_from_peer    = true;
+        loaded_groups.clear();
+        loaded_draft_groups.clear();
+    }
+}
+
+// the entry has put its state into a sequence: it keeps standing as the index of the file its bytes came from, or
+// it leaves with them
+void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_state>::iterator it,
+        server_prompt & prompt) {
+    if (it->spilled()) {
+        // the state moved into the slot; the file keeps standing for the conversation until a longer
+        // snapshot of it is on disk. the entry stays as an index of that file: tokens for the prefix
+        // match, no RAM
+        server_prompt stub;
+        stub.tokens = it->prompt.tokens.clone();
+
+        prompt = std::move(it->prompt);
+
+        it->prompt      = std::move(stub);
+        it->data        = {};
+        it->resident    = false;
+        it->t_last_used = ggml_time_us();
+    } else {
+        prompt = std::move(it->prompt);
+
+        erase(it);
+    }
+}
+
+void server_prompt_cache::commit_installed_entry(std::list<server_prompt_cache_state>::iterator it,
+        server_prompt & prompt) {
+    install_seat_cursor(it);
+    install_commit_entry(it, prompt);
+}
+
+bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::iterator it, llama_context * ctx,
+        llama_context * ctx_dft, llama_seq_id seq_id, cache_pack_store::stream * pre) {
+    if (ctx == nullptr || seq_id < 0) {
+        return false;
+    }
+
+    cache_pack_store * rows = packs.get();
+
+    if (it->from_peer) {
+        rows = peer_store(false);
+    }
+
+    if (rows == nullptr) {
+        return false;
+    }
+
+    // [restore-slice] a job with no key, no seat and no deadline: the install runs to its end here, from the same
+    // machine a sliced one runs one group at a time from
+    l2_install_job job;
+
+    job.it         = it;
+    job.ctx        = ctx;
+    job.ctx_dft    = ctx_dft;
+    job.seq_id     = seq_id;
+    job.store      = rows;
+    job.rows       = pre;
+    job.streamed   = pre != nullptr && pre->started();
+    job.t_begin_us = ggml_time_us();
+
+    install_step(job, nullptr);
+
+    if (job.no_draft) {
+        loaded_no_draft = true;
+    }
+
+    return job.stage == L2_INSTALL_DONE;
+}
+
+uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>::iterator it,
+        llama_context * ctx, llama_context * ctx_dft, llama_seq_id seq_id, int lcp_best,
+        std::unique_ptr<cache_pack_store::stream> rows) {
+    cache_pack_store * store = it->from_peer ? peer_store(false) : packs.get();
+
+    if (ctx == nullptr || seq_id < 0 || store == nullptr) {
+        return 0;
+    }
+
+    auto job = std::make_unique<l2_install_job>();
+
+    job->key        = install_key_bit | ++install_seq;
+    job->it         = it;
+    job->ctx        = ctx;
+    job->ctx_dft    = ctx_dft;
+    job->seq_id     = seq_id;
+    job->lcp_best   = lcp_best;
+    job->t_begin_us = ggml_time_us();
+    job->rows_own   = std::move(rows);
+    job->rows       = job->rows_own.get();
+    job->streamed   = job->rows != nullptr && job->rows->started();
+    job->store      = store;
+
+    // the draft's rows start being read now rather than at the slice that reaches them, so the last part of the
+    // install is not one blocking read of a whole draft. Its failure costs speculation, never the conversation, and
+    // the read costs nothing while the target's rows are still going in
+    if (!it->draft_groups.empty()) {
+        auto s = std::make_unique<cache_pack_store::stream>();
+
+        begin_group_read(*it, it->draft_groups, *s);
+
+        job->rows_dft = std::move(s);
+    }
+
+    // for as long as the job lives the entry may not leave the list, be spilled or shed its draft half: `loading` is
+    // the hold the cache already uses for exactly this, and an erase() that finds it marks the entry dropped
+    it->loading = true;
+
+    const uint64_t key = job->key;
+
+    install_live.push_back(std::move(job));
+
+    return key;
+}
+
+bool server_prompt_cache::install_job(uint64_t key, llama_seq_id * seq_id) const {
+    if ((key & install_key_bit) == 0) {
+        return false;
+    }
+
+    for (const auto & job : install_live) {
+        if (job->key == key) {
+            if (seq_id != nullptr) {
+                *seq_id = job->seq_id;
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// an install this key names has reached its end, so the task waiting for it may be handed a seat and claim it. The
+// job outlives its end until that claim, and the stage is the only thing that says which side of it the job is on
+bool server_prompt_cache::install_ready(uint64_t key) const {
+    for (const auto & job : install_live) {
+        if (job->key == key) {
+            return job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED;
+        }
+    }
+
+    // no such install: it was ended (a teardown, a seat lost, a cancel) and will not come back
     return true;
+}
+
+void server_prompt_cache::install_slices(int64_t budget_us,
+        const std::function<bool(llama_seq_id)> & seat_ok,
+        const std::function<void(llama_seq_id)> & forget) {
+    if (install_live.empty()) {
+        return;
+    }
+
+    const int64_t deadline = ggml_time_us() + std::max<int64_t>(budget_us, 0);
+
+    for (size_t i = 0; i < install_live.size();) {
+        l2_install_job & job = *install_live[i];
+
+        if (!seat_ok(job.seq_id)) {
+            // [restore-slice] the sequence this install was filling is no longer its seat's, so nothing may be
+            // installed into it. The server rolls the sequence back only while it is still the one this job
+            // started: an id that has changed hands would lose somebody else's conversation
+            SRV_WRN(" - L2: the restore of %zu tokens is stopped: sequence %d is no longer the seat's\n",
+                    job.it->prompt.n_tokens(), (int) job.seq_id);
+
+            forget(job.seq_id);
+
+            // the server emptied the sequence; the hold on the record is this job's to release, and it must go
+            // whatever happened to the seat - an entry left `loading` is one no picker may take, spill or degrade
+            // ever again
+            install_end(job, /*rollback*/ false);
+
+            install_live.erase(install_live.begin() + i);
+            continue;
+        }
+
+        if (task_waiting && !task_waiting(job.key)) {
+            // the task that asked for this restore is gone - cancelled, or handed another seat. Its sequence goes
+            // back to empty, the record still stands for the conversation, and the next request restores it again
+            SRV_INF(" - L2: the restore of %zu tokens is dropped: no task is waiting for it any more\n",
+                    job.it->prompt.n_tokens());
+
+            install_end(job, true);
+
+            install_live.erase(install_live.begin() + i);
+            continue;
+        }
+
+        if (job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED) {
+            // finished, waiting to be claimed by the task that asked for it
+            i++;
+            continue;
+        }
+
+        if (ggml_time_us() >= deadline) {
+            // this pass spent its budget on the installs before it. The loop decodes and comes back
+            i++;
+            continue;
+        }
+
+        install_step(job, &deadline);
+        job.slices++;
+
+        if (job.stage == L2_INSTALL_DONE || job.stage == L2_INSTALL_FAILED) {
+            install_done++;
+        }
+
+        i++;
+    }
+}
+
+void server_prompt_cache::install_give_up(uint64_t key) {
+    for (size_t i = 0; i < install_live.size(); ++i) {
+        if (install_live[i]->key != key) {
+            continue;
+        }
+
+        // the seat this install was filling is no longer the task's, so what went into it is not a conversation
+        // anybody is waiting for: it goes back to empty and the task prefills
+        install_end(*install_live[i], /*rollback*/ true);
+
+        install_live.erase(install_live.begin() + i);
+
+        return;
+    }
+}
+
+int server_prompt_cache::install_claim(uint64_t key, server_prompt & prompt, llama_context * ctx_dft) {
+    for (size_t i = 0; i < install_live.size(); ++i) {
+        if (install_live[i]->key != key) {
+            continue;
+        }
+
+        l2_install_job & job = *install_live[i];
+
+        // the queue hands the task back only once its install ended; a pop that beat it (its seat came free, a
+        // deadline passed) installs what the slices left, on the loop's own budget, and asks to wait again
+        if (job.stage != L2_INSTALL_DONE && job.stage != L2_INSTALL_FAILED) {
+            const int64_t deadline = ggml_time_us() + std::max<int64_t>(install_slice_us, 0);
+
+            install_step(job, install_slice_us > 0 ? &deadline : nullptr);
+            job.slices++;
+
+            if (job.stage != L2_INSTALL_DONE && job.stage != L2_INSTALL_FAILED) {
+                return 0;
+            }
+
+            // an install this claim finished is the claimer's own wait ending, so it needs no wake - and
+            // install_done is not touched, because it counts the installs the loop ended, not this one
+        }
+
+        if (job.stage == L2_INSTALL_FAILED) {
+            install_end(job, false);   // the machine rolled the sequence back when it failed
+
+            install_live.erase(install_live.begin() + i);
+
+            return -1;
+        }
+
+        // what committing does to the entry has to be read before committing does it
+        const size_t n_tokens     = job.it->prompt.n_tokens();
+        const bool   draft_hollow = job.it->data.drft.empty() && job.it->draft_groups.empty()
+                                    && job.it->drft_tail.empty();
+
+        if (job.no_draft) {
+            loaded_no_draft = true;
+        }
+
+        // the hold goes first: committing may erase the entry, and a flag inside it cannot be cleared afterwards
+        job.it->loading = false;
+
+        commit_installed_entry(job.it, prompt);
+
+        install_live.erase(install_live.begin() + i);
+
+        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
+        if (ctx_dft != nullptr && (size_t) job.lcp_best == n_tokens && draft_hollow) {
+            // a draft task whose whole prompt is in the cache and whose record carries no draft state at all: this
+            // is the shape that ran at acceptance 0 for the life of the seat, and the tag is what the test asserts
+            // on, so the check does not depend on the drafting thresholds
+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+        }
+
+        return 1;
+    }
+
+    // no such install: it was ended (a teardown, a seat lost) and will not come back
+    return -1;
+}
+
+size_t server_prompt_cache::poll_installs() {
+    const size_t n = install_done;
+
+    install_done = 0;
+
+    return n;
+}
+
+void server_prompt_cache::install_abort_all() {
+    if (install_live.empty()) {
+        return;
+    }
+
+    SRV_INF(" - L2: ending %zu install%s in flight\n", install_live.size(), install_live.size() == 1 ? "" : "s");
+
+    for (auto & job : install_live) {
+        if (job->stage != L2_INSTALL_DONE && job->stage != L2_INSTALL_FAILED) {
+            // a half-installed sequence must not outlive the install that was filling it, and nothing may be
+            // installed into a context that is about to go away
+            llama_memory_seq_rm(llama_get_memory(job->ctx), job->seq_id, -1, -1);
+
+            if (job->ctx_dft != nullptr) {
+                llama_memory_seq_rm(llama_get_memory(job->ctx_dft), job->seq_id, -1, -1);
+            }
+        }
+
+        job->it->loading = false;
+    }
+
+    install_live.clear();
 }
 
 // remove LEGACY "l2-<pid>-<seq>.spill" scratch files left behind by processes that are no longer
@@ -6660,6 +7196,17 @@ bool server_prompt_cache::unlink_own(const std::string & path, const char * why)
 // spill files deliberately survive a clean shutdown: they are named after the model and the prompt, so
 // the next server on this disk_dir can find and reuse them. entries dropped during normal operation
 // still unlink their file where they are dropped, see erase()
+server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir,
+        int64_t limit_disk_mib) {
+    // --cache-ram 0 with a disk directory is the disk tier on its own, where no entry may hold RAM: 0 and -1
+    // (no limit) can no longer both mean limit_size = 0
+    this->ram_tier     = limit_size_mib != 0;
+    this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : (size_t) limit_size_mib);
+    this->limit_tokens = limit_tokens;
+    this->disk_dir     = std::move(disk_dir);
+    this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : (size_t) limit_disk_mib);
+}
+
 server_prompt_cache::~server_prompt_cache() {
     // let the writes in flight land, then stop the writer
     if (l2_thread.joinable()) {
@@ -6929,6 +7476,14 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
+        // [restore-slice] a record a seat is installing right now is not a candidate for a second seat. Its hold ends
+        // when that install commits, and committing a resident record moves its prompt into the seat and frees the
+        // entry - an install started here would go on reading one that no longer exists. In the one-call shape the
+        // two installs could never overlap, so this is the same outcome it had: the second request prefills
+        if (it->loading) {
+            continue;
+        }
+
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
 
         if (lcp_cur > lcp_closest) {
@@ -7090,6 +7645,22 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
     loaded_from_peer = false;
     loaded_no_draft = false;
 
+    // [restore-slice] this task's restore is already installed (or still installing) on the seat it was given: the
+    // cache, the pool and the peer records were consulted when it started, and nothing here consults them again.
+    // The caller skipped the seat search for it, and the seat's own state was saved before the install began
+    if (fetch_key != nullptr && (*fetch_key & install_key_bit) != 0) {
+        const int res = install_claim(*fetch_key, prompt, ctx_dft);
+
+        if (res == 0) {
+            // still filling: the seat is the install's, and the task waits on it another pass
+            *not_ready = true;
+            return true;
+        }
+
+        // -1 = rolled back: the sequence holds nothing of this prompt, so the seat's prompt has to go with it
+        return res > 0;
+    }
+
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
     // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
@@ -7122,8 +7693,9 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         // WAIT, and the caller hands the seat back and defers the task - the loop never waits on the disk. A
         // grouped record still reads here for now (its rows come from the pack store inside install_groups)
         std::shared_ptr<l2_fetch_job> staged;
-        // a grouped entry's rows, read on another thread while this one reads the record's payload
-        cache_pack_store::stream rows_read;
+        // a grouped entry's rows, read on another thread while this one reads the record's payload. Owned, because
+        // a sliced install outlives this call and the stream is not movable
+        auto rows_read = std::make_unique<cache_pack_store::stream>();
         // only an entry whose bytes are NOT in RAM: `spilled()` is "has a file", which is also true of a mirrored
         // entry - one that is in the tier and on disk. A RAM hit must stay the in-loop path it always was; sending
         // it through the mover would turn it into a disk read, a seat hand-back and a defer
@@ -7204,7 +7776,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         if (!it_best->resident && !staged) {
             // the rows come off the packs while the payload comes off the record: two reads of different files into
             // different buffers, and the install still happens in the record's order once both are in
-            begin_rows_read(*it_best, rows_read);
+            begin_rows_read(*it_best, *rows_read);
 
             const auto read = unspill(*it_best);
 
@@ -7247,7 +7819,30 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             // the rows are in the packs and the payload is what a span cannot carry. A group that is gone, or
             // that does not hash to what the record says, gives up the restore: the prompt is processed in full
             // and never half-restored
-            if (!install_groups(*it_best, ctx_tgt, ctx_dft, id_slot, &rows_read)) {
+            if (install_slice_us > 0) {
+                // [restore-slice] hand the install to the loop: the seat keeps the sequence it is filling, this task
+                // waits on the job's key exactly as it waits on a record still being read, and every other seat
+                // decodes between the slices. claim() installs the first slice here and answers whether it got any
+                // further - a restore short enough to finish in one slice never leaves this call
+                const uint64_t key = install_begin(it_best, ctx_tgt, ctx_dft, id_slot, lcp_best,
+                                                   std::move(rows_read));
+
+                if (key != 0) {
+                    const int res = install_claim(key, prompt, ctx_dft);
+
+                    if (res == 0) {
+                        *not_ready = true;
+                        if (fetch_key) {
+                            *fetch_key = key;
+                        }
+                        return true;
+                    }
+
+                    return res > 0;
+                }
+            }
+
+            if (!install_groups(it_best, ctx_tgt, ctx_dft, id_slot, rows_read.get())) {
                 // false, not true: the sequence was emptied before the first group was fetched, so the seat is
                 // not "untouched" any more and its prompt has to go with the state - which is what a false
                 // return makes the caller do, or the seat keeps a prompt whose rows are gone
@@ -7274,24 +7869,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             }
         }
 
-        // the seat's group cursor continues where this record's list ends, and the token cursor is set to match
-        // it: the two describe one written point, and a snapshot naming windows the loaded state does not have
-        // would write rows it does not own. Whole windows only, so the cursor is the list's length in tokens
-        loaded_groups = it_best->groups;
-        loaded_draft_groups = it_best->draft_groups;
-        loaded_state  = true; // the seat's own state is replaced from here on, cursor included
-
-        // [l2-wear] the record's bytes are in a sequence, so they bought a restore. Set on every install path -
-        // the entry's own read, a staged one and the grouped one - so the figure never depends on which ran
-        it_best->read_by_restore = true;
-
-        // a record read from a peer's directory names that peer's groups: installed here, but never carried into
-        // a record of ours
-        if (it_best->from_peer) {
-            loaded_from_peer = true;
-            loaded_groups.clear();
-            loaded_draft_groups.clear();
-        }
+        install_seat_cursor(it_best);
 
         // a grouped record names the draft's rows as groups of their own, and install_groups() has already put
         // them and the draft's non-row half into the draft context - as a PARTIAL, which is what they are. A
@@ -7350,24 +7928,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        if (it_best->spilled()) {
-            // the state moved into the slot; the file keeps standing for the conversation until a longer
-            // snapshot of it is on disk. the entry stays as an index of that file: tokens for the prefix
-            // match, no RAM
-            server_prompt stub;
-            stub.tokens = it_best->prompt.tokens.clone();
-
-            prompt = std::move(it_best->prompt);
-
-            it_best->prompt      = std::move(stub);
-            it_best->data        = {};
-            it_best->resident    = false;
-            it_best->t_last_used = ggml_time_us();
-        } else {
-            prompt = std::move(it_best->prompt);
-
-            erase(it_best);
-        }
+        install_commit_entry(it_best, prompt);
 
         // [mover] the staged bytes are installed: the job has done its work and its buffers can go. The file
         // stays, as it does after a live read
