@@ -1508,8 +1508,10 @@ struct server_slot {
         // (the batch's pending ones were cut off by slot_drop_pending), a state the prompt loop resumes from
         // exactly as it continues a cached prefix
         // (SLOT_STATE_DONE_PROMPT is a prefill whose last chunk is in the batch: once that is cut off it is
-        // a prefill again)
-        const bool in_prefill = state == SLOT_STATE_PROCESSING_PROMPT || state == SLOT_STATE_DONE_PROMPT;
+        // a prefill again) [park] STARTED is a prefill too: a resumed one must come back through the prompt
+        // loop, not the generation one
+        const bool in_prefill = state == SLOT_STATE_PROCESSING_PROMPT || state == SLOT_STATE_DONE_PROMPT ||
+                                state == SLOT_STATE_STARTED;
 
         if (is_processing() && ((state != SLOT_STATE_GENERATING && !in_prefill) || !task)) {
             return false;
@@ -5139,6 +5141,13 @@ private:
     // 33k-token resident was purged for a 115k restore that could not fit, and rebuilt later at 136 s)
     size_t pool_cells_reclaimable(const server_slot & keep) const {
         size_t n = pool_cells_free() + (keep.bound() ? (size_t) keep.prompt.n_tokens() : 0);
+        // [park] a prefill in progress can be parked, so its cells are reachable. Asked of the SLOTS: a
+        // seated conversation's task and prompt live in the slot, not in its sequence
+        for (const auto & slot : slots) {
+            if (pool_parkable(slot, &keep, &keep)) {
+                n += slot.prompt.n_tokens();
+            }
+        }
         for (const auto & s : seqs) {
             if (s.seq_id < 0 || s.offloaded() || s.slot == &keep) {
                 continue;
@@ -5262,6 +5271,26 @@ private:
         return true;
     }
 
+    // [park] a prefill that may be parked: its prompt is in the KV (a fresh launch holds none, and parking it
+    // would free nothing) and its state is one the prompt loop sits in. Never the asker under --pool-admit
+    // wait: its own cells are what it is asking for
+    bool pool_parkable(const server_slot & slot, const server_slot * keep, const server_slot * asker) const {
+        if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() || slot.prompt.n_tokens() <= 0) {
+            return false;
+        }
+        if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT &&
+            slot.state != SLOT_STATE_STARTED) {
+            return false;
+        }
+        if (slot.task->is_parent() || slot.task->is_child()) {
+            return false;
+        }
+        if (params_base.pool_admit_policy == 0 && &slot == asker) {
+            return false;
+        }
+        return true;
+    }
+
     // [scheduler] make `n_more` cells free for `keep` before a batch is built: grow, then move the cheapest
     // thing that holds cells - a yielded resident (a copy nobody is computing on), a finished resident (to the
     // prompt cache), a running generation (a copy), a prefill (parked). The victim's pending tokens leave the
@@ -5315,13 +5344,7 @@ private:
         bool          parking = false;
         if (!victim && !no_park) {
             for (auto & slot : slots) {
-                // under `wait` never park the asker itself: its own cells are what it is asking for, so the copy
-                // out and back would free nothing and be paid again on every pass
-                if (&slot == keep || (wait_policy && &slot == asker) || !slot.is_processing() || !slot.task || !slot.bound() ||
-                    (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT)) {
-                    continue;
-                }
-                if (slot.task->is_parent() || slot.task->is_child()) {
+                if (!pool_parkable(slot, keep, asker)) {
                     continue;
                 }
                 if (!victim || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
@@ -5337,8 +5360,12 @@ private:
             return false;
         }
 
-        server_slot & slot = *victim;
+        return pool_move_victim(*victim, parking, n_more, why);
+    }
 
+    // [park] the one tail that moves a computing slot's cells out with a copy, shared by both ladders so a
+    // restore frees exactly what the same request's prefill would
+    bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why) {
         // its tokens in the batch built so far were never decoded: cut the prompt back to the KV
         int32_t n_pending = 0;
         for (int32_t i = 0; i < batch.size(); i++) {
@@ -5385,6 +5412,28 @@ private:
 
         SRV_DBG("%s", parking ? "__TEST_TAG_POOL_PARK_PREFILL__\n" : "__TEST_TAG_POOL_SUSPEND__\n");
         return true;
+    }
+
+    // [park] the restore ladder's rung: the largest prefill in progress gives its cells up with a copy, as the
+    // batch ladder's last resort does for the same request. Never deferred: freed now, or the next rung decides
+    bool pool_park_prefill_for_room(size_t n_more, const server_slot * keep, const server_slot * asker, const char * why) {
+        static const bool no_park = std::getenv("LLAMA_SERVER_POOL_NO_PARK") != nullptr;
+        if (no_park) {
+            return false;
+        }
+        server_slot * victim = nullptr;
+        for (auto & slot : slots) {
+            if (!pool_parkable(slot, keep, asker)) {
+                continue;
+            }
+            if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &slot;
+            }
+        }
+        if (victim == nullptr) {
+            return false;
+        }
+        return pool_move_victim(*victim, /*parking*/ true, n_more, why);
     }
 
     // [scheduler] may `slot` put `n_need` more tokens in the batch this tick? Every token in the batch needs a
@@ -5472,6 +5521,15 @@ private:
         while (n_more > 0 && pool_offload_waiting()) {
             SRV_WRN("[pool] %s: offloaded a waiting resident generation for it (%zu more cells were needed)\n", why, n_more);
             SRV_DBG("%s", "__TEST_TAG_POOL_OFFLOAD_WAITING_FOR_ROOM__\n");
+            n_more = need_more();
+            if (n_more == 0) {
+                return true;
+            }
+        }
+
+        // rung 2b [park]: a prefill in progress gives its cells up with a copy. Immediate - the cells are
+        // freed now, or nothing is touched and the policy-gated suspend decides
+        while (n_more > 0 && pool_park_prefill_for_room(n_more, &slot, &slot, why)) {
             n_more = need_more();
             if (n_more == 0) {
                 return true;
@@ -9796,8 +9854,9 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
-                        // [park] a resumed prefill's clock started before it was parked
-                        if (!slot.prefill_resumed) {
+                        // [park] a resumed prefill's clock started before it was parked, unless it was parked
+                        // before its first batch ran: then nothing started it (update_prompt_last asserts)
+                        if (!slot.prefill_resumed || slot.stats.t_start == 0) {
                             slot.stats.update_prompt_start();
                         }
 
