@@ -2691,6 +2691,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // expert's weights are streamed once or twice instead of once per MMQ tile.
         if (GGML_CUDA_CC_IS_RDNA3_5(cc) && !scale_fold && ggml_cuda_strata_moe_enabled()
                 && ggml_cuda_mul_mat_id_f16(ctx, src0, src1, ids, dst)) {
+            if (getenv("GGML_HIP_STRATA_MOE_LOG")) {
+                GGML_LOG_WARN("strata-moe f16 TOOK type=%d m=%lld k=%lld ntok=%lld ne=%lld\n",
+                              (int) src0->type, (long long) src0->ne[1], (long long) src0->ne[0],
+                              (long long) ids->ne[1], (long long) src0->ne[2]);
+            }
             return false;
         }
 
