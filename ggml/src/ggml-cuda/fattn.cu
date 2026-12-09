@@ -959,6 +959,23 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+#ifdef GGML_USE_HIP
+// GGML_HIP_SPARSE_FA=1 lets RDNA gather the selected K/V rows in the sparse MMA kernel instead of
+// attending the full f16 mask; 2 forces the gather at any depth the kernel accepts, to time both arms.
+static int ggml_cuda_hip_sparse_fa_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_HIP_SPARSE_FA");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+static bool ggml_cuda_hip_sparse_fa(const int cc) {
+    return ggml_cuda_hip_sparse_fa_mode() != 0 && amd_wmma_available(cc) &&
+        (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
+}
+#endif // GGML_USE_HIP
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -984,10 +1001,23 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+    int64_t depth_min = std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+#ifdef GGML_USE_HIP
+    // WMMA compiles the gather only as the wide (8, 8) tile at head dim 256, the kernel drops narrower tiles
+    const bool hip_sparse = ggml_cuda_hip_sparse_fa(cc) && ncols1 == 8 && ncols2 == 8 &&
+        Q->ne[0] == 256 && V->ne[0] == 256;
+    if (hip_sparse && ggml_cuda_hip_sparse_fa_mode() != 2) {
+        // the (8, 8) list can hold ncols1*n_kv_max rows, the same bound the NVIDIA wide gather uses
+        depth_min = std::max(depth_min, 2*n_gather);
+    }
+#else
+    const bool hip_sparse = false;
+#endif // GGML_USE_HIP
+
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || hip_sparse) &&
+        dst->src[5] == nullptr && mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        K->ne[1] >= depth_min;
 #endif // !defined(GGML_USE_MUSA)
 }
 
@@ -1005,6 +1035,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
             return;
         }
     }
+#ifdef GGML_USE_HIP
+    if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2)) {
+        // the NVIDIA dispatch above never launches the wide sparse variant; on RDNA it is the only sparse kernel the
+        // WMMA device code compiles, so GGML_HIP_SPARSE_FA has to launch it here
+        if (Q->ne[1] > 32/ncols2 && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 64/ncols2, ncols2)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
 #endif // !defined(GGML_USE_MUSA)
 
     if constexpr (ncols2 <= 8) {
@@ -1066,6 +1106,15 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
+
+#ifdef GGML_USE_HIP
+    // GGML_HIP_SPARSE_FA: the sparse gather is only compiled as the (8, 8) tile at DK=256, override the
+    // waste-minimizing pick below (which lands on ncols2=4 for gqa 12) when the gather will be used.
+    if (ggml_cuda_hip_sparse_fa(cc) && Q->ne[0] == 256 && gqa_ratio > 8 &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
+        return 8;
+    }
+#endif // GGML_USE_HIP
 
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
 
