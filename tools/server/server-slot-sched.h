@@ -828,6 +828,27 @@ struct server_prompt_cache {
     // deferred task's read at the moment it is deferred, so reads run in parallel instead of one per seat handover
     const server_prompt_cache_state * best_for(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora) const;
 
+    // [probe] what a launch would do with a prompt, priced from an empty seat: the entry it takes, or the
+    // closest one it refused, and the depth a restore resumes from. A ratio of matched tokens to prompt
+    // tokens cannot tell a restore from a coincidence (a template preamble matches another template
+    // preamble), so the probe answers with these numbers rather than with the raw prefix
+    struct l2_choice {
+        bool  taken         = false;  // an entry passed the launcher's rules
+        int   entry_tokens  = 0;      // size of the entry the numbers are for
+        int   lcp           = 0;      // tokens the request and that entry share from the front
+        int   reuse         = 0;      // depth a restore resumes from; 0 unless taken
+        float f_keep        = 0.0f;   // lcp / entry_tokens: how much of the entry survives
+        float f_sim         = 0.0f;   // lcp / request tokens: how much of the request is covered
+        bool  would_restore = false;  // taken, and a load would install the state at `reuse`
+    };
+
+    // price a request against the cache without running it: find_better with the same empty seat best_for
+    // uses, plus the one refusal load() adds on top of the ranking (a recurrent state written at an entry's
+    // tip has no position for a request that does not go past it). ctx_tgt may be null, which prices a
+    // non-recurrent model
+    l2_choice probe_choice(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora,
+                           llama_context * ctx_tgt) const;
+
     // a spilled state comes back in units of this many MiB, and `restore_yield` runs each unit with the task
     // queue drained around it, so a multi-gigabyte read does not hold the server thread for its whole length.
     // unit 0 = read it in one go; no callback = run the unit inline
@@ -1103,7 +1124,8 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    // `out`, when given, is filled with the choice this ranking made (or the closest entry it refused) - see l2_choice
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, l2_choice * out = nullptr) const;
 
     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
