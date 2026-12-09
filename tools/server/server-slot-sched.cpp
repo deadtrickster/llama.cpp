@@ -6891,7 +6891,7 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
     return f_keep >= 0.25f || (state_recurrent && restorable > 0);
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, l2_choice * out) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
@@ -6993,6 +6993,24 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         }
     }
 
+    if (out != nullptr) {
+        if (it_best != states.cend()) {
+            out->taken        = true;
+            out->entry_tokens = (int) it_best->prompt.tokens.size();
+            out->lcp          = lcp;
+            out->reuse        = l2_restorable_depth(*it_best, lcp, state_recurrent);
+            out->f_keep       = f_keep_best;
+            out->f_sim        = f_sim_best;
+        } else if (lcp_closest > 0) {
+            // the closest entry and the numbers that refused it: the same pair the log line above carries,
+            // so "nothing was picked" arrives with its reason instead of a bare zero
+            out->entry_tokens = (int) n_closest;
+            out->lcp          = lcp_closest;
+            out->f_keep       = n_closest > 0 ? float(lcp_closest) / n_closest : 0.0f;
+            out->f_sim        = float(lcp_closest) / tokens_new.size();
+        }
+    }
+
     return it_best;
 }
 
@@ -7016,6 +7034,29 @@ const server_prompt_cache_state * server_prompt_cache::find(const server_prompt 
 static bool l2_state_is_recurrent(llama_context * ctx_tgt) {
     const llama_model * model = ctx_tgt ? llama_get_model(ctx_tgt) : nullptr;
     return model != nullptr && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
+}
+
+server_prompt_cache::l2_choice server_prompt_cache::probe_choice(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora, llama_context * ctx_tgt) const {
+    // an empty seat, which is what a request that has not landed yet is: the same find_better a launch
+    // ranks with, keep floor and all, so the probe cannot price a depth the launcher would refuse
+    l2_choice out;
+    server_prompt empty;
+    int           lcp = 0;
+
+    const auto it = find_better(empty, tokens, lora, lcp, &out);
+
+    if (it != states.cend()) {
+        // the one refusal load() adds on top of the ranking: a recurrent state written at an entry's tip
+        // has no position for a request that stops short of it. Mirror it here, or a probe would promise
+        // a restore that the loader then declines (see the refusal's own line in load_once)
+        const bool tip_only = it->spilled() && it->prompt.checkpoints.empty() && it->spilled_checkpoints.empty()
+                && tokens.size() <= it->prompt.tokens.size()
+                && l2_state_is_recurrent(ctx_tgt);
+
+        out.would_restore = !tip_only && out.reuse > 0;
+    }
+
+    return out;
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool * not_ready, uint64_t * fetch_key, size_t cells_avail, size_t n_seqs) {

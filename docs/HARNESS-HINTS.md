@@ -84,6 +84,12 @@ this server cannot parse is a 400, never a crash.
 {
   "prompt_tokens": 31240,
   "best":   {"tier": "disk", "tokens": 30720, "est_restore_ms": 1.9},
+  "best_lcp_tokens": 30720,
+  "best_entry_tokens": 30812,
+  "f_keep": 0.997,
+  "f_sim": 0.983,
+  "would_restore": true,
+  "reuse_tokens": 30720,
   "per_tier": [
     {"tier": "vram", "tokens": 0},
     {"tier": "ram",  "tokens": 30720},
@@ -105,6 +111,19 @@ this server cannot parse is a 400, never a crash.
 - `est_restore_ms` is arithmetic on the chosen entry's size at the measured rates of this box (a host copy
   for `ram`, ~8 GB/s of NVMe for `disk`, 0 for `vram`), for ranking one candidate against another. It is
   not a promise.
+- the depth fields answer the launch question, not the warmth question: they come from `find_better()`
+  over an empty seat, the same ranking a request lands with, plus the one refusal `load()` adds on top
+  (a recurrent state at an entry's tip has no position for a request that stops short of it).
+  `best_lcp_tokens` and `best_entry_tokens` name the entry the launcher picked, or the closest one it
+  refused; `f_keep` is `lcp / entry_tokens` (how much of the entry survives) and `f_sim` is
+  `lcp / prompt_tokens` (how much of the request is covered). `would_restore` says whether a launch with
+  this prompt would install a state at all, and `reuse_tokens` is the depth it would resume from (0 when
+  it would not).
+- read `would_restore` and `reuse_tokens`, not the ratio `best.tokens / prompt_tokens`. The ratio cannot
+  tell a restore from a coincidence: a measured 158/208 (76%) read as "warm" was a template preamble
+  matching a small entry, and the request behind it prefilled 212k tokens with `cache_n: 0`. The same
+  prompt priced by the depth fields answers `would_restore: false` - the entry is below the launcher's
+  keep floor and no restore happens.
 
 **Guarantees**: the probe
 
@@ -115,8 +134,9 @@ this server cannot parse is a 400, never a crash.
   batch, so a probe can delay a batch by the length of the lookup and nothing more;
 - **does not wake a sleeping server.** While it sleeps the model is unloaded and the disk index is not in
   memory, so the answer says what is true there instead of loading the model to answer a question:
-  `{"asleep": true, "best": {"tier": "disk", "tokens": 0}, ...}`, every tier 0. Read that as "this
-  replica would have to read from disk, and its depth is unknown until it wakes".
+  `{"asleep": true, "best": {"tier": "disk", "tokens": 0}, ...}`, every tier 0, `would_restore: false`,
+  `reuse_tokens: 0`. Read that as "this replica would have to read from disk, and its depth is unknown
+  until it wakes".
 
 ## 3. The router (`llama-router`, port 8083)
 
