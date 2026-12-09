@@ -6247,44 +6247,6 @@ void server_prompt_cache::trim_disk() {
     }
 }
 
-// [shm-tier] the region can evict what it indexes, but a resident cache entry is state this process holds and only
-// this process can give it back. An entry whose record already landed is a copy of a file, so this costs a read at
-// the next restore and no wear at all - which is why it is the first rung and the reason the tier below exists
-size_t server_prompt_cache::shed_resident(size_t want) {
-    std::vector<server_prompt_cache_state *> picked;
-
-    for (auto & state : states) {
-        // a partial entry's `main` is the state a span does not carry and its record carries no sections: dropping
-        // those buffers would leave an entry with nothing to read back
-        if (!state.resident || !state.spilled() || state.writing || state.loading || state.dropped
-                || state.main_is_partial) {
-            continue;
-        }
-        picked.push_back(&state);
-    }
-
-    std::sort(picked.begin(), picked.end(), [](const server_prompt_cache_state * a, const server_prompt_cache_state * b) {
-        return a->t_last_used < b->t_last_used;
-    });
-
-    size_t freed = 0;
-
-    for (auto * state : picked) {
-        if (freed >= want) {
-            break;
-        }
-
-        // what RSS sees, not what the entry uses: the slab behind a 1 MiB state can be 4, and it goes back with it
-        freed += state->mapped();
-
-        state->data = {};
-        state->prompt.checkpoints.clear();
-        state->resident = false;
-    }
-
-    return freed;
-}
-
 void server_prompt_cache::spill_all() {
     if (disk_dir.empty()) {
         return;

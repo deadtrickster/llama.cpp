@@ -595,8 +595,9 @@ struct server_sequence {
     common_shm_lease     shm_tgt;
     common_shm_lease     shm_dft;
 
-    // [host-ram] the prompt cache entry the budget wrote this generation into when it gave the vectors back;
-    // 0 means its state is here in the vectors
+    // [deficit] the prompt cache entry a ladder pass (the --host-ram-budget-mib ceiling or the region keeper)
+    // wrote this generation into when it gave the bytes back; 0 means its state is here, in the vectors or the
+    // region
     uint64_t cache_uid = 0;
 
     // sampler: repetition penalties, grammar position, RNG
@@ -3832,94 +3833,6 @@ private:
         return true;
     }
 
-    // [shm-tier] rung 2: the generation is written to a record of its own and only then does the region's lease go.
-    // Returns the bytes the host got back; 0 means nothing landed and the state is exactly where it was
-    size_t seq_shm_write_down(server_sequence & s) {
-        if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.tgt_size() == 0) {
-            return 0;
-        }
-
-        auto * cur = prompt_cache->alloc(s.prompt, s.tgt_size(), s.dft_size(), /*refuse_when_full*/ false);
-        if (cur == nullptr) {
-            return 0;   // the tier will not take it: keeping the lease beats losing the generation
-        }
-
-        std::memcpy(cur->data.main.data(), s.tgt_data(), s.tgt_size());
-        if (s.dft_size() > 0) {
-            std::memcpy(cur->data.drft.data(), s.dft_data(), s.dft_size());
-        }
-
-        const size_t held = s.tgt_size() + s.dft_size();
-
-        prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_EVICT);
-
-        // spill() is what names the entry, so the uid to find it by afterwards is the one it left
-        const uint64_t uid = cur->uid;
-
-        prompt_cache->wait_write(*cur);   // false: cur is dead, and nothing below reads it
-
-        bool landed = false;
-        for (const auto & st : prompt_cache->states) {
-            if (st.uid == uid) {
-                // spilled and not resident is a write that landed and released its buffers; anything else kept them
-                // through a failure, so the bytes are still only in the region
-                landed = st.spilled() && !st.resident;
-                break;
-            }
-        }
-
-        if (!landed) {
-            return 0;
-        }
-
-        s.cache_uid = uid;
-        s.release_shared();
-        s.data_tgt.clear();
-        s.data_tgt.shrink_to_fit();
-        s.data_dft.clear();
-        s.data_dft.shrink_to_fit();
-
-        SRV_WRN("wrote task %d's %.1f MiB suspended state down to a record of its own and let the region's lease go\n",
-                s.task->id, held / 1048576.0);
-
-        return held;
-    }
-
-    // [shm-tier] the deficit the region's own ladder could not cover. What it cannot reach is state a process holds:
-    // rung 1 is the resident cache entries, which are copies of files, and rung 2 the oldest suspended generation
-    void shm_shed_deficit(size_t deficit) {
-        size_t freed = prompt_cache ? prompt_cache->shed_resident(deficit) : 0;
-
-        if (freed > 0) {
-            SRV_WRN("[shm] deficit %.1f MiB: let go of %.1f MiB of resident cache entries, whose records are on disk\n",
-                    deficit / 1048576.0, freed / 1048576.0);
-        }
-
-        while (freed < deficit) {
-            server_sequence * oldest = nullptr;
-
-            for (auto & s : seqs) {
-                if (!s.mid_flight() || !s.offloaded() || s.cache_uid != 0 || s.tgt_size() == 0) {
-                    continue;
-                }
-                if (oldest == nullptr || s.t_suspended_ms < oldest->t_suspended_ms) {
-                    oldest = &s;
-                }
-            }
-
-            if (oldest == nullptr) {
-                return;   // nothing left that the server holds: the deficit stays on the [shm] line
-            }
-
-            const size_t n = seq_shm_write_down(*oldest);
-            if (n == 0) {
-                return;   // it would not land, and a lease released over a lost state is a lost conversation
-            }
-
-            freed += n;
-        }
-    }
-
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
     void seq_offload(server_sequence & s) {
@@ -3974,25 +3887,27 @@ private:
         s.seq_id = -1;
     }
 
-    // [host-ram] rung 2: a suspended generation's copy is the largest class with no ceiling of its own, and it is
-    // state this process can write down. The entry it lands in is the tier's own, so the resume reads it back like
-    // any record; a write that does not land leaves the vectors alone, because keeping the state beats losing it
+    // [deficit] rung 2: a suspended generation's copy is the largest class with no ceiling of its own, and it is
+    // state this process can write down - out of the vectors or out of a region lease. The entry it lands in is
+    // the tier's own, so the resume reads it back like any record; a write that does not land leaves the lease
+    // and the vectors alone, because keeping the state beats losing it
     size_t seq_write_down(server_sequence & s) {
-        if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.data_tgt.empty()) {
+        if (prompt_cache == nullptr || prompt_cache->disk_dir.empty() || s.tgt_size() == 0) {
             return 0;
         }
 
-        auto * cur = prompt_cache->alloc(s.prompt, s.data_tgt.size(), s.data_dft.size(), /*refuse_when_full*/ false);
+        auto * cur = prompt_cache->alloc(s.prompt, s.tgt_size(), s.dft_size(), /*refuse_when_full*/ false);
         if (cur == nullptr) {
             return 0;   // the tier will not take it at this moment
         }
 
-        std::memcpy(cur->data.main.data(), s.data_tgt.data(), s.data_tgt.size());
-        if (!s.data_dft.empty()) {
-            std::memcpy(cur->data.drft.data(), s.data_dft.data(), s.data_dft.size());
+        std::memcpy(cur->data.main.data(), s.tgt_data(), s.tgt_size());
+        if (s.dft_size() > 0) {
+            std::memcpy(cur->data.drft.data(), s.dft_data(), s.dft_size());
         }
 
-        const size_t held = s.data_tgt.size() + s.data_dft.size();
+        const size_t held   = s.tgt_size() + s.dft_size();
+        const bool   parked = s.parked();
 
         prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_EVICT);
 
@@ -4015,18 +3930,20 @@ private:
         }
 
         s.cache_uid = uid;
+        s.release_shared();
         s.data_tgt.clear();
         s.data_tgt.shrink_to_fit();
         s.data_dft.clear();
         s.data_dft.shrink_to_fit();
 
-        SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the bytes back\n",
-                s.task->id, held / 1048576.0);
+        SRV_WRN("[host-ram] wrote task %d's %.1f MiB suspended state down to a record of its own and gave the "
+                "bytes back%s\n",
+                s.task->id, held / 1048576.0, parked ? ", letting the region's lease go" : "");
 
         return held;
     }
 
-    // [host-ram] the state a budget pass wrote down, read back into the vectors the resume installs from: the entry
+    // [deficit] the state a ladder pass wrote down, read back into the vectors the resume installs from: the entry
     // is the one the shed named, and what it costs is the record's own read
     bool seq_restore_from_cache(server_sequence & s) {
         if (prompt_cache == nullptr) {
@@ -4055,9 +3972,50 @@ private:
         return false;
     }
 
+    // [deficit] one ladder, one entry: a deficit in bytes from either trigger - the region keeper's
+    // pressure_deficit() or the --host-ram-budget-mib ceiling - answered cheapest-first. What the region sheds on
+    // its own (empty slabs, published entries by LRU) is not here; these two rungs are state a process holds:
+    // rung 1 the RAM of cache entries whose own records already hold them (a read at the next restore, no write,
+    // no fidelity), rung 2 the oldest suspended generation written down. Returns the bytes given back, which may
+    // overshoot the deficit
+    size_t shed_deficit(size_t deficit, const char * trigger) {
+        size_t freed = prompt_cache ? prompt_cache->shed_recorded(deficit) : 0;
+
+        if (freed > 0) {
+            SRV_WRN("[%s] deficit %.1f MiB: let go of %.1f MiB of resident cache entries, whose records are on disk\n",
+                    trigger, deficit / 1048576.0, freed / 1048576.0);
+        }
+
+        while (freed < deficit) {
+            server_sequence * oldest = nullptr;
+
+            for (auto & s : seqs) {
+                if (!s.mid_flight() || !s.offloaded() || s.cache_uid != 0 || s.tgt_size() == 0) {
+                    continue;
+                }
+                if (oldest == nullptr || s.t_suspended_ms < oldest->t_suspended_ms) {
+                    oldest = &s;
+                }
+            }
+
+            if (oldest == nullptr) {
+                break;   // nothing left that the server holds: the rest of the number waits for the next pass
+            }
+
+            const size_t n = seq_write_down(*oldest);
+            if (n == 0) {
+                break;   // it would not land, and a lease or vector dropped over a lost state is a lost conversation
+            }
+
+            freed += n;
+        }
+
+        return freed;
+    }
+
     // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
     // process maps for state, which is the same figure the [mem] line prints, so the number the operator tunes is
-    // the number the ladder acts on. Two rungs: what a record already holds, then the oldest suspended generation
+    // the number the ladder acts on. The rungs are shed_deficit's
     void host_budget_pass() {
         if (params_base.host_ram_budget_mib <= 0) {
             return;
@@ -4080,50 +4038,19 @@ private:
             return;
         }
 
-        size_t deficit = mapped - budget;
-        size_t want    = deficit;
-
-        // rung 1: the RAM of cache entries whose own records already hold them - a read, no fidelity, no write
-        if (prompt_cache != nullptr) {
-            const size_t freed = prompt_cache->shed_recorded(deficit);
-            deficit = freed >= deficit ? 0 : deficit - freed;
-        }
-
-        // rung 2: the oldest suspended generation, written down to a record of its own and only then dropped
-        while (deficit > 0) {
-            server_sequence * oldest = nullptr;
-
-            for (auto & s : seqs) {
-                if (!s.mid_flight() || !s.offloaded() || s.cache_uid != 0 || s.data_tgt.empty()) {
-                    continue;
-                }
-                if (oldest == nullptr || s.t_suspended_ms < oldest->t_suspended_ms) {
-                    oldest = &s;
-                }
-            }
-
-            if (oldest == nullptr) {
-                break;   // nothing left this process can write down: the rest waits for the next pass
-            }
-
-            const size_t n = seq_write_down(*oldest);
-            if (n == 0) {
-                break;   // it would not land, and dropping a state nobody wrote loses the conversation
-            }
-
-            deficit = n >= deficit ? 0 : deficit - n;
-        }
+        const size_t deficit   = mapped - budget;
+        const size_t freed     = shed_deficit(deficit, "host-ram");
+        const size_t gave_back = freed >= deficit ? deficit : freed;
 
         // one line per pass that gives something back; a stall where the rungs are spent says so once, not
         // every pass - the bytes that are left belong to seats and checkpoints, which this ladder cannot take
-        const size_t gave_back = want - deficit;
         if (gave_back > 0) {
             n_host_ram_stalled = false;
         }
         if (gave_back > 0 || !n_host_ram_stalled) {
             SRV_WRN("[host-ram] mapped %.1f MiB of a %d MiB budget (live %.1f, pooled %.1f, staging %.1f): answering %.1f MiB\n",
                     mapped / 1048576.0, params_base.host_ram_budget_mib, live / 1048576.0, pooled / 1048576.0,
-                    staging / 1048576.0, want / 1048576.0);
+                    staging / 1048576.0, deficit / 1048576.0);
             n_host_ram_stalled = gave_back == 0;
         }
     }
@@ -9004,14 +8931,14 @@ private:
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
         }
 
-        // [shm-tier] the keeper's deficit, and the part of it the region cannot cover on its own. On the loop's own
+        // [deficit] the keeper's deficit, and the part of it the region cannot cover on its own. On the loop's own
         // cadence and not the [mem] one: the keeper measures the host once a second, and a suspended generation is
         // only reachable while it is suspended
         if (common_shared_ram * shm = common_shared_ram::get()) {
             const size_t deficit = shm->pressure_deficit();
 
             if (deficit > 0) {
-                shm_shed_deficit(deficit);
+                shed_deficit(deficit, "shm");
             }
         }
 
