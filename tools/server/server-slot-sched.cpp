@@ -3005,6 +3005,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // one written point: when the target's list was dropped, the record that named the draft's windows for it went
     // too, so the draft's rows come out of its context again beside the target's
     draft_out  = list_restarted ? std::vector<cache_group_id>() : draft_in;
+    // window for window with the target's list: draft ids past it name rows of a cut, or another conversation
+    if (draft_out.size() > groups_out.size()) {
+        draft_out.resize(groups_out.size());
+    }
 
     // one window's worth of rows out of one context, named by the window and the bytes: the id is pushed to
     // `list`, and the payload staged unless the store already holds it. 0 = the window held no rows

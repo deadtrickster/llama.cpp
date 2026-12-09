@@ -986,13 +986,8 @@ struct server_slot {
             // a load that installed nothing leaves the KV where it was, so the written point may only survive as
             // far as this request still agrees with that KV: past the shared prefix the rows the cursor names
             // belong to a conversation this prompt never had
-            if (!prompt_cache.loaded_state && prompt.tokens.get_common_prefix(tokens) < wt_n_tokens) {
-                wt_n_tokens = 0;
-                wt_groups.clear();
-                wt_draft_groups.clear();
-                wt_n_whole = 0;
-                wt_pending_tokens = 0;
-                wt_pending_due_ms = 0;
+            if (!prompt_cache.loaded_state) {
+                wt_cut((int) prompt.tokens.get_common_prefix(tokens), prompt_cache.group_tokens);
             }
 
             prompt_cache.loaded_groups.clear();
@@ -1003,6 +998,31 @@ struct server_slot {
         }
 
         return res;
+    }
+
+    // the seat keeps only its rows below p0: every cursor and list naming a window past it names another
+    // conversation's rows, and the next record built on them would restore that session's K/V into this one
+    void wt_cut(int p0, int group_tokens) {
+        p0 = std::max(p0, 0);
+        const size_t n_groups = group_tokens > 0 ? (size_t) (p0 / group_tokens) : 0;
+        if (wt_groups.size() > n_groups) {
+            wt_groups.resize(n_groups);
+        }
+        if (wt_draft_groups.size() > n_groups) {
+            wt_draft_groups.resize(n_groups);
+        }
+        wt_n_tokens = std::min(wt_n_tokens, group_tokens > 0 ? (int) n_groups * group_tokens : p0);
+        wt_n_whole  = std::min(wt_n_whole, (int) n_groups);
+        if (wt_n_recorded > p0) {
+            wt_n_recorded = wt_n_tokens;
+        }
+        if (wt_pending_tokens > p0) {
+            wt_pending_tokens = 0;
+            wt_pending_due_ms = 0;
+        }
+        if (wt_ckpt_depth > p0) {
+            wt_ckpt_depth = 0;
+        }
     }
 
     void prompt_clear() {
@@ -1857,6 +1877,8 @@ struct server_slot {
         mem.seq_cp(seq_id, other.seq_id, -1, -1);
 
         other.prompt = prompt.clone();
+        // the copy's written point is not this seat's: its records name nothing yet
+        other.wt_cut(0, 0);
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1870,6 +1892,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.wt_cut(0, 0);
         other.init_sampler();
     }
 };
@@ -5121,6 +5144,7 @@ private:
 
         try {
             slot.prompt.tokens.keep_first(n_kv);
+            slot.wt_cut(n_kv, prompt_cache ? prompt_cache->group_tokens : 0);
         } catch (const std::exception & e) {
             SLT_WRN(slot, "cannot cut the prompt back to %d tokens: %s\n", n_kv, e.what());
             return false;
@@ -6363,6 +6387,7 @@ private:
             const int n_kv = slot.prompt.n_tokens() - n_pending;
             try {
                 slot.prompt.tokens.keep_first(n_kv);
+                slot.wt_cut(n_kv, prompt_cache->group_tokens);
                 slot.prompt.checkpoints.remove_if([&](const auto & ckpt) {
                     return ckpt->n_tokens > n_kv;
                 });
@@ -8440,6 +8465,7 @@ private:
             SLT_TRC(slot, "write-through cursor %d tokens does not match %zu group(s), forgetting the group list\n",
                     slot.wt_n_tokens, slot.wt_groups.size());
             slot.wt_groups.clear();
+            slot.wt_draft_groups.clear();
         }
 
         // [wear] --cache-record-at-tip: the forced record of a finished reply covers the conversation's tip, tail
@@ -8663,6 +8689,7 @@ private:
         }
         if (groups.size() != (size_t) written / (size_t) gt) {
             groups.clear(); // the two cursors describe one written point; a list that drifted off it names other rows
+            (s.slot != nullptr ? s.slot->wt_draft_groups : s.wt_draft_groups).clear();
         }
 
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s.seq_id);
@@ -9498,9 +9525,7 @@ private:
 
                 // the rows moved: a file written before the shift describes positions that no longer exist, so
                 // nothing of this conversation is on disk any more - the cursor and the group list go with it
-                slot.wt_n_tokens = 0;
-                slot.wt_groups.clear();
-                slot.wt_n_whole = 0;
+                slot.wt_cut(0, 0);
 
                 slot.truncated = true;
             }
@@ -10058,6 +10083,10 @@ private:
                                 // past it. everything the reuse loop below moves came from past this point.
                                 const int n_past_div = n_past;
 
+                                // the seat may hold another conversation's state (a restore, a reuse by
+                                // similarity): its written point is valid only up to where the two agree
+                                slot.wt_cut(n_past_div, prompt_cache ? prompt_cache->group_tokens : 0);
+
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
                                 if (can_cache_reuse && n_cache_reuse > 0) {
                                     GGML_ASSERT(!slot.prompt.tokens.has_media());
@@ -10141,6 +10170,7 @@ private:
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
                                 n_past = 0;
+                                slot.wt_cut(0, 0);
                             }
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
@@ -11524,6 +11554,7 @@ private:
                         slot.mem.seq_rm(slot.seq_id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        slot.wt_cut((int) ckpt.n_tokens, prompt_cache ? prompt_cache->group_tokens : 0);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
@@ -11652,6 +11683,7 @@ private:
 
             // add accepted tokens to the prompt
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            slot.wt_cut(slot.prompt.n_tokens(), prompt_cache ? prompt_cache->group_tokens : 0);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token
