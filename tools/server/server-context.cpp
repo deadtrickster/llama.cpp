@@ -1226,6 +1226,32 @@ struct server_slot {
         rt.reset();
     }
 
+    // The same decision sampler_bind() makes at launch, for a decode inside the task: the round's own verdict,
+    // nothing masking right now, and the request did not ask for the backend itself (that binding is not ours)
+    bool spec_round_bound_wanted(const server_task & t) const {
+        if (!spec_device_round_lazy || !smpl || !t.need_sampling()) {
+            return false;
+        }
+        if (t.params.sampling.backend_sampling) {
+            return false;
+        }
+        if (t.type == SERVER_TASK_TYPE_TTS) {
+            return false;
+        }
+        if (t.params.sampling.n_probs > 0 && !t.params.post_sampling_probs) {
+            return false;
+        }
+        return common_sampler_backend_sampling(smpl.get(), true);
+    }
+
+    // bind the chain the round asked for, not the request: the verdict is the device's while no mask is on. The
+    // launch path below sets the same state; this is the mid-task half, used when a mask that paused the round ends
+    void round_bind() {
+        spec_round_bound = true;
+        common_sampler_set_backend_masks_lazy(smpl.get(), true);
+        llama_set_sampler(ctx_tgt, seq_id, common_sampler_get(smpl.get()));
+    }
+
     // Bind the backend sampler for `t`, or unbind it. reset() nulls the binding,
     // so both a fresh launch and resume() have to redo it - a resumed slot that
     // skipped this silently fell back to CPU sampling under --backend-sampling.
@@ -1431,6 +1457,10 @@ struct server_slot {
         if (spec_round_bound && !common_sampler_backend_sampling(smpl.get(), true)) {
             llama_set_sampler(ctx_tgt, seq_id, nullptr);
             spec_round_bound = false;
+        } else if (!spec_round_bound && task && spec_round_bound_wanted(*task)) {
+            // and the round comes back: a mask that ends (a budget done forcing, a grammar finished with its
+            // segment) leaves nothing masking, so the next decode's verdict is the device's again
+            round_bind();
         }
 
         bool add_ok = true;
