@@ -24,24 +24,59 @@ template <int n> struct mm_ids_pow2 { static constexpr int value = 2*mm_ids_pow2
 template <>      struct mm_ids_pow2<1> { static constexpr int value = 1; };
 template <>      struct mm_ids_pow2<0> { static constexpr int value = 1; };
 
-template <bool increment_nex_prev, bool write_to_store>
+// Load ids[it*si1 + iex] or INT_MAX for lanes past the tokens / past n_expert_used.
+// The address is clamped so the load is always in bounds and the guard needs no divergent
+// branch: on RDNA the guarded ternary lowers to exec-mask save/restore plus a full
+// s_waitcnt after each load, which serializes the scan loop at L2 latency per iteration.
+static __device__ __forceinline__ int mm_ids_load_id(
+        const int32_t * __restrict__ ids, const int si1, const int n_tokens, const int n_expert_used,
+        const int it, const int iex) {
+    const int it_c  = it  < n_tokens      ? it  : n_tokens      - 1;
+    const int iex_c = iex < n_expert_used ? iex : n_expert_used - 1;
+    const int v = ids[it_c*si1 + iex_c];
+    return (it == it_c && iex == iex_c) ? v : INT_MAX;
+}
+
+// One pass of the ids scan against n_exp experts.
+// The ids scan is the whole cost of this kernel - the match handling per expert is a ballot and a
+// shared-memory write - so in the templated path one warp scans the token stream once for n_exp
+// experts: the loads, the guards and the loop control are then paid once per n_exp experts.
+//
+// Each block still knows the slice offset of every expert it owns without talking to the other
+// blocks: slots owned by experts below expert_base (nex_less_base) are in front of all of them,
+// and the experts between expert_base and expert_base+k are exactly the warp's own experts below
+// k, so the offset of expert k is nex_less_base plus the sum of the own-match counts of experts
+// 0..k-1. Both counters need no ballot: they are per-lane compares, reduced once after the scan.
+template <bool increment_nex_prev, bool write_to_store, int n_exp>
 static __device__ __forceinline__ void check_experts(
-        mm_ids_helper_store * store, int & nex_prev, int & it_compact,
-        const int expert, const int it, const int iex, const int expert_found) {
+        mm_ids_helper_store * store, const int store_stride,
+        int & nex_less_base, int * own, int * it_compact,
+        const int expert_base, const int n_experts, const int it, const int iex, const int expert_found) {
     if (increment_nex_prev) {
-        nex_prev += expert_found < expert;
+        nex_less_base += expert_found < expert_base;
+        if constexpr (n_exp > 1) {
+#pragma unroll
+            for (int k = 0; k < n_exp; ++k) {
+                own[k] += expert_found == expert_base + k;
+            }
+        }
     }
 
     if (write_to_store) {
-        const ggml_cuda_thread_mask_t iex_used = ggml_cuda_ballot(expert_found == expert);
         const ggml_cuda_thread_mask_t mask = (ggml_cuda_thread_mask_t(1) << threadIdx.x) - 1;
-        const int it_compact_offset = ggml_cuda_popc(iex_used & mask);
+#pragma unroll
+        for (int k = 0; k < n_exp; ++k) {
+            if (n_exp == 1 || expert_base + k < n_experts) {
+                const ggml_cuda_thread_mask_t iex_used = ggml_cuda_ballot(expert_found == expert_base + k);
+                const int it_compact_offset = ggml_cuda_popc(iex_used & mask);
 
-        if (expert_found == expert) {
-            store[it_compact + it_compact_offset] = mm_ids_helper_store(it, iex);
+                if (expert_found == expert_base + k) {
+                    store[k * store_stride + it_compact[k] + it_compact_offset] = mm_ids_helper_store(it, iex);
+                }
+
+                it_compact[k] += ggml_cuda_popc(iex_used);
+            }
         }
-
-        it_compact += ggml_cuda_popc(iex_used);
     }
 }
 
@@ -73,82 +108,94 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 // ids_dst describes the same mapping but for the dst tensor.
 // The first (n_tokens*n_expert_used + J - 1) / tile_width elements of tile_spec contain the specication for
 //   matrix multiplication tiles at token positions which are exactly divided by tile_width.
-// Additionally the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
-template <int n_expert_used_template>
+// Additionally, the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
+template <int n_expert_used_template, int n_exp>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
-        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
+        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
         const int si1, const int sis1, const bool write_inverse, const int ne_store) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(n_exp >= 1, "need at least one expert per warp");
+    static_assert(n_exp == 1 || n_expert_used_template != 0, "only the templated path scans several experts per warp");
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
-    const int expert = blockIdx.x; // The expert this CUDA block handles.
+    // The experts this CUDA block handles: expert_base .. min(expert_base + n_exp, n_experts) - 1.
+    // n_exp == 1 reproduces the original one-block-per-expert layout.
+    const int expert_base = blockIdx.x * n_exp;
 
     extern __shared__ char data_mm_ids_helper[];
     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
 
-    int nex_prev   = 0; // Number of columns for experts with a lower index.
-    int n_dumped   = 0; // Number of data values that have been dumped to output buffers.
-    int it_compact = 0; // Running index for the compact slice of this expert.
+    int  nex_prev[n_exp];       // Slice offset of each expert (= columns owned by experts with a lower index).
+    int  own[n_exp];            // Slots owned by each expert of this warp (templated path only).
+    int  n_dumped[n_exp];       // Number of data values that have been dumped to output buffers.
+    int  it_compact[n_exp];     // Running index for the compact slice of each expert.
+#pragma unroll
+    for (int k = 0; k < n_exp; ++k) {
+        nex_prev[k]   = 0;
+        own[k]        = 0;
+        n_dumped[k]   = 0;
+        it_compact[k] = 0;
+    }
 
-    // Step 1:   Iterate over n_tokens, increment nex_prev to determine the output indices, fill up store.
-    // Step 1.5: If the store does not have enough space to hold all values, iterate over the rest of the tokens just to increment nex_prev.
-    // Step 2:   Dump the stored values using nex_prev to get the correct output indices.
+    // Step 1:   Iterate over n_tokens, count the slots that precede each slice, fill up the stores.
+    // Step 1.5: If a store does not have enough space to hold all values, iterate over the rest of the tokens just to count.
+    // Step 2:   Dump the stored values using the slice offsets to get the correct output indices.
     // Step 3:   If we were not able to process all values, resume at the index up to which we were able to dump the output and re-do.
 
     if constexpr (n_expert_used_template == 0) {
-        // Generic implementation:
+        // Generic implementation: one expert per block, one store, `ne_store` entries.
         int it = 0;
-        for (; it < n_tokens && it_compact + max(warp_size, n_expert_used) <= ne_store; ++it) {
+        for (; it < n_tokens && it_compact[0] + max(warp_size, n_expert_used) <= ne_store; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_load_id(ids, si1, n_tokens, n_expert_used, it, iex);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
-                check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                check_experts<increment_nex_prev, write_to_store, 1>
+                    (store, ne_store, nex_prev[0], own, it_compact, expert_base, n_experts, it, iex, expert_found);
             }
         }
         int it_dumped = it;
         for (; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_load_id(ids, si1, n_tokens, n_expert_used, it, iex);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
-                check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                check_experts<increment_nex_prev, write_to_store, 1>
+                    (store, ne_store, nex_prev[0], own, it_compact, expert_base, n_experts, it, iex, expert_found);
             }
         }
 
-        nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+        nex_prev[0] = warp_reduce_sum<warp_size>(nex_prev[0]);
         ggml_cuda_syncwarp();
-        dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
-        it_compact = 0;
+        dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev[0], n_dumped[0], it_compact[0]);
+        it_compact[0] = 0;
 
-        for (int it = it_dumped; it < n_tokens; ++it) {
+        for (it = it_dumped; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_load_id(ids, si1, n_tokens, n_expert_used, it, iex);
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
-                check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
-                if (it_compact + max(warp_size, n_expert_used) >= ne_store) {
+                check_experts<increment_nex_prev, write_to_store, 1>
+                    (store, ne_store, nex_prev[0], own, it_compact, expert_base, n_experts, it, iex, expert_found);
+                if (it_compact[0] + warp_size >= ne_store) {
                     ggml_cuda_syncwarp();
-                    dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
-                    it_compact = 0;
+                    dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev[0], n_dumped[0], it_compact[0]);
+                    it_compact[0] = 0;
                 }
             }
         }
-        if (it_compact > 0) {
+        if (it_compact[0] > 0) {
             ggml_cuda_syncwarp();
-            dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
+            dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev[0], n_dumped[0], it_compact[0]);
         }
     } else {
         // Implementation optimized for specific numbers of experts used:
@@ -157,18 +204,28 @@ static __global__ void mm_ids_helper(
         static_assert(neu_padded <= warp_size && warp_size % neu_padded == 0, "bad n_expert_used");
         const int iex = threadIdx.x % neu_padded; // The index at which the expert is used, if any.
 
+        // All stores must have room for one worst-case loop iteration (n_unroll full warp steps).
+        auto have_store_room = [&]() {
+#pragma unroll
+            for (int k = 0; k < n_exp; ++k) {
+                if (it_compact[k] + n_unroll * warp_size > ne_store) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         int it0 = 0;
-        for (; it0 < n_tokens && it_compact + n_unroll*warp_size <= ne_store; it0 += n_unroll*warp_size/neu_padded) {
+        for (; it0 < n_tokens && have_store_room(); it0 += n_unroll*warp_size/neu_padded) {
 #pragma unroll
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
-                const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_load_id(ids, si1, n_tokens, n_expert_used, it, iex);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
-                check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                check_experts<increment_nex_prev, write_to_store, n_exp>
+                    (store, ne_store, nex_prev[0], own, it_compact, expert_base, n_experts, it, iex, expert_found);
             }
         }
         int it0_dumped = it0;
@@ -176,42 +233,64 @@ static __global__ void mm_ids_helper(
 #pragma unroll
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
-                const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_load_id(ids, si1, n_tokens, n_expert_used, it, iex);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
-                check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
+                check_experts<increment_nex_prev, write_to_store, n_exp>
+                    (store, ne_store, nex_prev[0], own, it_compact, expert_base, n_experts, it, iex, expert_found);
             }
         }
 
-        nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+        nex_prev[0] = warp_reduce_sum<warp_size>(nex_prev[0]);
+        if constexpr (n_exp > 1) {
+            // Slice offset of expert k = slots below expert_base + slots owned by the warp's own experts below k.
+#pragma unroll
+            for (int k = 0; k < n_exp; ++k) {
+                own[k] = warp_reduce_sum<warp_size>(own[k]);
+            }
+#pragma unroll
+            for (int k = 1; k < n_exp; ++k) {
+                nex_prev[k] = nex_prev[k - 1] + own[k - 1];
+            }
+        }
         ggml_cuda_syncwarp();
-        dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
-        it_compact = 0;
+
+        // Dump the stored values of every expert this warp owns.
+#pragma unroll
+        for (int k = 0; k < n_exp; ++k) {
+            if (expert_base + k < n_experts) {
+                dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store + k * ne_store, nex_prev[k], n_dumped[k], it_compact[k]);
+                it_compact[k] = 0;
+            }
+        }
 
         for (it0 = it0_dumped; it0 < n_tokens; it0 += n_unroll*warp_size/neu_padded) {
 #pragma unroll
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
-                const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_load_id(ids, si1, n_tokens, n_expert_used, it, iex);
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
-                check_experts<increment_nex_prev, write_to_store>
-                    (store, nex_prev, it_compact, expert, it, iex, expert_found);
-                if (it_compact + warp_size >= ne_store) {
+                check_experts<increment_nex_prev, write_to_store, n_exp>
+                    (store, ne_store, nex_prev[0], own, it_compact, expert_base, n_experts, it, iex, expert_found);
+            }
+#pragma unroll
+            for (int k = 0; k < n_exp; ++k) {
+                if (expert_base + k < n_experts && it_compact[k] + warp_size >= ne_store) {
                     ggml_cuda_syncwarp();
-                    dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
-                    it_compact = 0;
+                    dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store + k * ne_store, nex_prev[k], n_dumped[k], it_compact[k]);
+                    it_compact[k] = 0;
                 }
             }
         }
-        if (it_compact > 0) {
-            ggml_cuda_syncwarp();
-            dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store, nex_prev, n_dumped, it_compact);
+#pragma unroll
+        for (int k = 0; k < n_exp; ++k) {
+            if (expert_base + k < n_experts && it_compact[k] > 0) {
+                ggml_cuda_syncwarp();
+                dump_store(ids_src1, ids_dst, n_expert_used, nchannels_y, sis1, write_inverse, store + k * ne_store, nex_prev[k], n_dumped[k], it_compact[k]);
+            }
         }
     }
 
@@ -219,24 +298,38 @@ static __global__ void mm_ids_helper(
         return;
     }
 
-    int col_low  = nex_prev;
-    int col_high = nex_prev + min(int(tile_width.z), n_dumped);
+    const int seam = fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width);
 
-    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
-    while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
-            = {expert, col_low, col_high, /*padding =*/ 0};
+#pragma unroll
+    for (int k = 0; k < n_exp; ++k) {
+        if (n_exp == 1 || expert_base + k < n_experts) {
+            const int expert = expert_base + k;
 
-        col_low  = col_high;
-        col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
+            int col_low  = nex_prev[k];
+            int col_high = nex_prev[k] + min(int(tile_width.z), n_dumped[k]);
+
+            // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
+            while (col_high > fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z) {
+                tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width)]
+                    = {expert, col_low, col_high, /*padding =*/ 0};
+
+                col_low  = col_high;
+                col_high = min(col_high + int(tile_width.z), nex_prev[k] + n_dumped[k]);
+            }
+
+            // Finally, at most one extra tile_spec between the seams per expert.
+            tile_spec[seam + expert]
+                = {expert, col_low, col_high, /*padding =*/ 0};
+        }
     }
-
-    // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
-        = {expert, col_low, col_high, /*padding =*/ 0};
 }
 
-template <int n_expert_used_template>
+// Number of experts one warp scans in one pass over the ids tensor in the templated path.
+// Small token counts do not amortize the per-expert ballot chain over the saved loads, and one
+// warp per expert keeps more memory requests in flight, so only long prompts go multi-expert.
+static constexpr int mm_ids_multi_expert_min_tokens = 1024;
+
+template <int n_expert_used_template, int n_exp>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
@@ -248,23 +341,39 @@ static void launch_mm_ids_helper(
     const int id = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_helper<n_expert_used_template>, smpbo);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, n_exp>), smpbo); // parens: the template-arg comma would split the macro
 
     const uint3 tile_width_fd = init_fastdiv_values(tile_width);
 
-    const dim3 num_blocks(n_experts, 1, 1);
+    const dim3 num_blocks(n_exp == 1 ? n_experts : (n_experts + n_exp - 1) / n_exp, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
-    // Sizing the store from n_tokens asks for 32 KB at 8192 tokens, which drops these one-warp
-    // blocks to 1..3 per CU and makes the scan latency-bound. A fixed cap keeps occupancy flat;
-    // experts with more matches than one store fill drain through the kernel's dump/re-loop pass.
-    constexpr size_t n_store_max = 1024;
+    // Sizing the store from n_tokens asks for 4 KB per expert at 8192 tokens, and with several experts
+    // per warp sharing one block that drops the block count to 1..2 per CU and the scan latency stops
+    // being hidden. A fixed cap per expert keeps occupancy flat; experts with more matches than one
+    // store region fills drain through the kernel's dump/re-loop pass.
+    constexpr size_t n_store_max = n_exp == 1 ? 1024 : 512;
     const size_t ne_store_core = std::min(n_store_max, (size_t) n_tokens);
-    const size_t nbytes_shared = (ne_store_core + ne_shared_pad) * sizeof(mm_ids_helper_store);
+    const size_t nbytes_shared = n_exp * (ne_store_core + ne_shared_pad) * sizeof(mm_ids_helper_store);
     GGML_ASSERT(nbytes_shared <= smpbo);
-    const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store);
+    const int ne_store = (int) (ne_store_core + ne_shared_pad); // entries per store region
+    mm_ids_helper<n_expert_used_template, n_exp><<<num_blocks, block_size, nbytes_shared, stream>>>
+        (ids, ids_src1, ids_dst, tile_spec, n_experts, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store);
+}
+
+template <int n_expert_used_template>
+static void dispatch_mm_ids_helper(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+    if (n_tokens >= mm_ids_multi_expert_min_tokens) {
+        launch_mm_ids_helper<n_expert_used_template, 4>(ids, ids_src1, ids_dst, tile_spec,
+            n_experts, n_tokens, n_expert_used_var, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+    } else {
+        launch_mm_ids_helper<n_expert_used_template, 1>(ids, ids_src1, ids_dst, tile_spec,
+            n_experts, n_tokens, n_expert_used_var, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+    }
 }
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -274,35 +383,35 @@ void ggml_cuda_launch_mm_ids_helper(
         const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
     switch (n_expert_used) {
         case  2:
-            launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         case  4:
-            launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         case  6:
-            launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         case  8:
-            launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         case 10:
-            launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         case 16:
-            launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         case 32:
-            launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec,
+            dispatch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
         default:
-            launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, tile_spec,
+            launch_mm_ids_helper< 0, 1>(ids, ids_src1, ids_dst, tile_spec,
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
     }
