@@ -358,11 +358,14 @@ bool ggml_cuda_mul_mat_id_f16(
 
     if (m % MOE_F16_ROWS != 0) MOE_BAIL("m % MOE_F16_ROWS != 0");
     if (k % MOE_F16_KS != 0) MOE_BAIL("k % MOE_F16_KS != 0");
-    // No k % 256 guard for the K-quant types, even though their staging reads a whole super-block:
-    // ggml_row_size rounds a row up to whole super-blocks (ceil(k/256)*144 for Q4_K), so the block
-    // containing the last k-step is inside the row, and each staged window is exactly one 32-value
-    // sub-block because k is a multiple of KS and KS of 32. This is what lets the Darwin-shape down
-    // projection (k=640) in, which is half of a MoE layer's matmuls.
+    // No k % 256 guard for the K-quant types, even though their staging reads a whole super-block.
+    // The row-stride guard below is what makes that safe: ggml_row_size rounds a row up to whole
+    // super-blocks (ceil(k/256)*144 for Q4_K), so a tensor whose nb[1] equals it cannot have its
+    // last super-block run past the row. Note that a q4_K tensor with k % 256 != 0 built by
+    // ggml_new_tensor is not representable at all - ggml.c:1876 computes nb[1] as
+    // type_size*(ne[0]/blck) with integer division, which for k=640 gives 288 against a real row
+    // size of 432 - so it is rejected here, and the Darwin-shape down projection (n_ff=640) runs
+    // through this path only for the types whose block size divides 640 (q8_0, q5_1).
     // For a quantised tensor ggml sets nb[0] = ggml_type_size, which is the bytes per *block* (144
     // for Q4_K), not per row - the row stride is nb[1]. Checking nb[0] against the row size here
     // looked like a contiguity guard and was instead a k == blck_size guard: it passed for the
