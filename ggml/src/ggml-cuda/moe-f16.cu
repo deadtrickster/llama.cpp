@@ -299,6 +299,23 @@ static void moe_f16_launch(
 bool ggml_cuda_mul_mat_id_f16(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    const bool moe_dbg = getenv("GGML_HIP_STRATA_MOE_LOG") != nullptr;
+#define MOE_BAIL(why) do {                                                          \
+        if (moe_dbg) {                                                              \
+            GGML_LOG_WARN("strata-moe skip %s | src0 t=%d m=%lld k=%lld ne=%lld"   \
+                          " | src1=[%lld,%lld,%lld,%lld] | dst=[%lld,%lld,%lld,%lld]" \
+                          " | ids=[%lld,%lld]\n",                                   \
+                (why), (int) src0->type, (long long) src0->ne[1],                   \
+                (long long) src0->ne[0], (long long) src0->ne[2],                   \
+                (long long) src1->ne[0], (long long) src1->ne[1],                   \
+                (long long) src1->ne[2], (long long) src1->ne[3],                   \
+                (long long) dst->ne[0], (long long) dst->ne[1],                     \
+                (long long) dst->ne[2], (long long) dst->ne[3],                     \
+                (long long) ids->ne[0], (long long) ids->ne[1]);                    \
+        }                                                                           \
+        return false;                                                               \
+    } while (0)
+
     int type;
     switch (src0->type) {
         case GGML_TYPE_Q8_0: type = 0; break;
@@ -308,30 +325,30 @@ bool ggml_cuda_mul_mat_id_f16(
         default: return false;
     }
 
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
-    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != (int64_t) sizeof(int32_t)) return false;
-    if (dst->nb[0] != (int64_t) sizeof(float)) return false;
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) MOE_BAIL("src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32");
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != (int64_t) sizeof(int32_t)) MOE_BAIL("ids->type != GGML_TYPE_I32 || ids->nb[0] != (int64_t) sizeof(int32_t)");
+    if (dst->nb[0] != (int64_t) sizeof(float)) MOE_BAIL("dst->nb[0] != (int64_t) sizeof(float)");
 
     const int64_t k  = src0->ne[0];
     const int64_t m  = src0->ne[1];
     const int64_t ne = src0->ne[2];                     // experts
 
-    if (m % MOE_F16_ROWS != 0) return false;
-    if (k % MOE_F16_KS != 0) return false;
-    if (type >= 2 && k % 256 != 0) return false;
-    if (src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)) return false;
-    if (src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1) return false;
-    if (src1->nb[1] % (int64_t) sizeof(float) != 0) return false;
-    if (src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0) return false;
+    if (m % MOE_F16_ROWS != 0) MOE_BAIL("m % MOE_F16_ROWS != 0");
+    if (k % MOE_F16_KS != 0) MOE_BAIL("k % MOE_F16_KS != 0");
+    if (type >= 2 && k % 256 != 0) MOE_BAIL("type >= 2 && k % 256 != 0");
+    if (src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)) MOE_BAIL("src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)");
+    if (src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1) MOE_BAIL("src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1");
+    if (src1->nb[1] % (int64_t) sizeof(float) != 0) MOE_BAIL("src1->nb[1] % (int64_t) sizeof(float) != 0");
+    if (src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0) MOE_BAIL("src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0");
 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t n_tokens      = ids->ne[1];
     const int64_t ne_get_rows   = n_tokens * n_expert_used;
     const int64_t nchannels_y   = src1->ne[1];
 
-    if (dst->ne[1] != ne_get_rows || dst->ne[0] != m || src1->ne[0] != k) return false;
-    if (src1->ne[2] != n_tokens) return false;
-    if (n_expert_used < 1 || n_tokens < 1) return false;
+    if (dst->ne[1] != ne_get_rows || dst->ne[0] != m || src1->ne[0] != k) MOE_BAIL("dst->ne[1] != ne_get_rows || dst->ne[0] != m || src1->ne[0] != k");
+    if (src1->ne[2] != n_tokens) MOE_BAIL("src1->ne[2] != n_tokens");
+    if (n_expert_used < 1 || n_tokens < 1) MOE_BAIL("n_expert_used < 1 || n_tokens < 1");
 
     // BN must be wide enough to pay for itself: a tile of BN tokens does BN columns of mma work
     // whether or not the expert has that many rows.
