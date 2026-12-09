@@ -310,6 +310,7 @@ class ServerProcess:
     cache_peer_refresh_ms: int | None = None  # how often a miss re-lists the peers' dirs (0 = once, at startup)
     cache_dirs: list[str] | None = None      # [cache-pool] this replica's own dirs, one per device
     cache_restore_unit_mib: int | None = None
+    restore_install_slice_ms: int | None = None  # [restore-slice] a grouped restore installed in slices between decodes
     cache_stage_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
     cache_carry_ckpt_trail: bool | None = None  # [cache-trail] carry the checkpoint states the local store lacks
@@ -709,6 +710,8 @@ class ServerProcess:
             server_args.extend(["--cache-stage-mib", self.cache_stage_mib])
         if self.cache_restore_unit_mib is not None:
             server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
+        if self.restore_install_slice_ms is not None:
+            server_args.extend(["--restore-install-slice-ms", self.restore_install_slice_ms])
         if self.cache_spill_checkpoint_mib is not None:
             server_args.extend(["--cache-spill-checkpoint-mib", self.cache_spill_checkpoint_mib])
         if self.cache_carry_ckpt_trail is not None:
