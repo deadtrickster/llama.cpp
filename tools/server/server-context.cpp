@@ -3829,6 +3829,22 @@ private:
         json out;
         out["prompt_tokens"] = (int) tokens.size();
         out["best"] = {{ "tier", best_tier }, { "tokens", best }, { "est_restore_ms", best_ms }};
+
+        // what a launch would actually do with this prompt, from an empty seat: per_tier answers "what is
+        // warm somewhere", this answers "would this request reuse anything". A ratio of best to prompt_tokens
+        // cannot tell a restore from a preamble matching a preamble, which is how a 158/208 "Warm" read
+        // ended in a 212k-token prefill
+        const auto choice = prompt_cache
+            ? prompt_cache->probe_choice(tokens, params_base.lora_adapters, ctx_tgt)
+            : server_prompt_cache::l2_choice{};
+
+        out["best_lcp_tokens"]   = choice.lcp;
+        out["best_entry_tokens"] = choice.entry_tokens;
+        out["f_keep"]            = choice.f_keep;
+        out["f_sim"]             = choice.f_sim;
+        out["would_restore"]     = choice.would_restore;
+        out["reuse_tokens"]      = choice.reuse;
+
         out["per_tier"] = per_tier;
         return out;
     }
@@ -14252,6 +14268,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
         out["prompt_tokens"] = 0;   // no vocab while asleep: the prompt cannot be counted
         out["asleep"]        = true;
         out["best"]          = { { "tier", "disk" }, { "tokens", 0 }, { "est_restore_ms", 0.0 } };
+        out["best_lcp_tokens"] = 0;
+        out["best_entry_tokens"] = 0;
+        out["f_keep"]        = 0.0f;
+        out["f_sim"]         = 0.0f;
+        out["would_restore"] = false;
+        out["reuse_tokens"]  = 0;
         out["per_tier"]      = json::array({
             { { "tier", "vram" }, { "tokens", 0 } },
             { { "tier", "ram" },  { "tokens", 0 } },
@@ -14355,6 +14377,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
         out["prompt_tokens"] = (int) ids.size();
         out["asleep"]        = true;
         out["best"]          = { { "tier", "disk" }, { "tokens", 0 }, { "est_restore_ms", 0.0 } };
+        out["best_lcp_tokens"] = 0;
+        out["best_entry_tokens"] = 0;
+        out["f_keep"]        = 0.0f;
+        out["f_sim"]         = 0.0f;
+        out["would_restore"] = false;
+        out["reuse_tokens"]  = 0;
         out["per_tier"]      = json::array({
             { { "tier", "vram" }, { "tokens", 0 } },
             { { "tier", "ram" },  { "tokens", 0 } },
