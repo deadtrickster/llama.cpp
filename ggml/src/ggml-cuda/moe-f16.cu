@@ -111,7 +111,7 @@ static __device__ __forceinline__ void moe_stage_weights(
         float d, mn;
         const uint8_t * qs;
         const uint8_t * qh = nullptr;
-        const int bit = 2 * (s >> 1) + (s & 1);
+        const int bit = s;                     // qh[j] holds one bit per value of every sub-block
 
         if (T == 2) {
             const block_q4_K * b = (const block_q4_K *) (wk + tid * sw1) + blk;
@@ -129,7 +129,7 @@ static __device__ __forceinline__ void moe_stage_weights(
             d  = dall * sc;
             mn = dmin * m;
             qs = b->qs + 32 * (s >> 1);
-            qh = b->qh + 32 * (s >> 1);
+            qh = b->qh;                        // 32 bytes per super-block, indexed by j, not by s
         }
 
         const int hi = s & 1;
@@ -238,11 +238,13 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
 #pragma unroll
         for (int kt = 0; kt < MOE_F16_KS / 16; ++kt) {
             const int k16 = kt * 16;
-            const half * ap = sw + (r0 + (lane >> 4)) * MOE_F16_LSTR + k16;
+            // row = lane % 16 for both operands, and the two half-waves carry the two halves of
+            // the accumulator columns - see tile<16,16,half2>::get_i/get_j in mma.cuh.
+            const half * ap = sw + (r0 + (lane & 15)) * MOE_F16_LSTR + k16;
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 const half * bp = sw + MOE_F16_ROWS * MOE_F16_LSTR
-                                        + (ct * 16 + (lane >> 4)) * MOE_F16_LSTR + k16;
+                                        + (ct * 16 + (lane & 15)) * MOE_F16_LSTR + k16;
                 moe_wmma_f16(ap, bp, acc[ct]);
             }
         }
@@ -260,15 +262,19 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
     // acc[l][i] = D[2*i + (l>>4)][l & 15]: each column is a different dst row, so the store is a
     // scatter by construction. blockIdx.x varies fastest, so the row groups of one tile write
     // adjacent parts of the same dst rows and the L2 merges them.
-    const int orow = lane >> 4, ocol = lane & 15;
+    // acc[ct][l] is D[row = lane % 16][col = ct*16 + 2*l + lane/16] - the w32 layout, which is the
+    // transpose of the wmma-16x16 layout a CUDA reader would expect. probe-wmap.cu in this tree
+    // measures it; the all-ones check in probe-moe.cu cannot see a permutation.
+    const int orow = lane & 15, ohalf = lane >> 4;
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
-        const int col = ct * 16 + ocol;
-        if (col < ncols) {
-            float * out = args.dst + (int64_t) ids_dst[col] * args.sd1
-                                + (int64_t) blockIdx.x * MOE_F16_ROWS + r0 + orow;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) out[2 * i] = acc[ct][i];
+        for (int l = 0; l < 8; ++l) {
+            const int col = ct * 16 + 2 * l + ohalf;
+            if (col < ncols) {
+                args.dst[(int64_t) ids_dst[col] * args.sd1
+                         + (int64_t) blockIdx.x * MOE_F16_ROWS + r0 + orow] = acc[ct][l];
+            }
         }
     }
 #else
