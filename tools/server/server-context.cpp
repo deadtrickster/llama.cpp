@@ -2165,6 +2165,7 @@ private:
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
+    bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
@@ -3850,10 +3851,7 @@ private:
         }
 
         size_t deficit = mapped - budget;
-
-        SRV_WRN("[host-ram] mapped %.1f MiB of a %d MiB budget (live %.1f, pooled %.1f, staging %.1f): answering %.1f MiB\n",
-                mapped / 1048576.0, params_base.host_ram_budget_mib, live / 1048576.0, pooled / 1048576.0,
-                staging / 1048576.0, deficit / 1048576.0);
+        size_t want    = deficit;
 
         // rung 1: the RAM of cache entries whose own records already hold them - a read, no fidelity, no write
         if (prompt_cache != nullptr) {
@@ -3875,15 +3873,28 @@ private:
             }
 
             if (oldest == nullptr) {
-                return;   // nothing left this process can write down: the rest waits for the next pass
+                break;   // nothing left this process can write down: the rest waits for the next pass
             }
 
             const size_t n = seq_write_down(*oldest);
             if (n == 0) {
-                return;   // it would not land, and dropping a state nobody wrote loses the conversation
+                break;   // it would not land, and dropping a state nobody wrote loses the conversation
             }
 
             deficit = n >= deficit ? 0 : deficit - n;
+        }
+
+        // one line per pass that gives something back; a stall where the rungs are spent says so once, not
+        // every pass - the bytes that are left belong to seats and checkpoints, which this ladder cannot take
+        const size_t gave_back = want - deficit;
+        if (gave_back > 0) {
+            n_host_ram_stalled = false;
+        }
+        if (gave_back > 0 || !n_host_ram_stalled) {
+            SRV_WRN("[host-ram] mapped %.1f MiB of a %d MiB budget (live %.1f, pooled %.1f, staging %.1f): answering %.1f MiB\n",
+                    mapped / 1048576.0, params_base.host_ram_budget_mib, live / 1048576.0, pooled / 1048576.0,
+                    staging / 1048576.0, want / 1048576.0);
+            n_host_ram_stalled = gave_back == 0;
         }
     }
 
