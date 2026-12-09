@@ -3869,7 +3869,7 @@ private:
     // spilled to this replica's disk, a record in a peer's directory - with the depth each would actually
     // resume from and what that costs. Read-only by construction: every call here is const on the cache and
     // reads sequences and nothing else. See docs/HARNESS-HINTS.md
-    json cache_probe(const server_tokens & tokens) {
+    json cache_probe(const server_tokens & tokens, bool media) {
         // measured on this box: a host-to-device copy of a whole state, and one stream of buffered NVMe
         constexpr double copy_bps = 25e9;
         constexpr double disk_bps = 8e9;
@@ -3956,6 +3956,7 @@ private:
 
         json out;
         out["prompt_tokens"] = (int) tokens.size();
+        out["media"] = media;
         out["best"] = {{ "tier", best_tier }, { "tokens", best }, { "est_restore_ms", best_ms }};
 
         // what a launch would actually do with this prompt, from an empty seat: per_tier answers "what is
@@ -8332,7 +8333,7 @@ private:
                     try {
                         auto res = std::make_unique<server_task_result_cache_probe>();
                         res->id   = task.id;
-                        res->data = cache_probe(task.tokens);
+                        res->data = cache_probe(task.tokens, task.cache_probe_media);
                         queue_results.send(std::move(res));
                     } catch (const std::exception & e) {
                         auto err = std::make_unique<server_task_result_error>();
@@ -14673,6 +14674,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
         json out;
         out["prompt_tokens"] = 0;   // no vocab while asleep: the prompt cannot be counted
         out["asleep"]        = true;
+        out["media"]         = false;  // no body was parsed to know otherwise
         out["best"]          = { { "tier", "disk" }, { "tokens", 0 }, { "est_restore_ms", 0.0 } };
         out["best_lcp_tokens"] = 0;
         out["best_entry_tokens"] = 0;
@@ -14698,6 +14700,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
     json body = json::parse(req.body);
 
     llama_tokens ids;
+    // a body with media tokenizes into its own server_tokens, not into the plain id list: the list cannot
+    // carry the media map, and asking it for a chunk throws
+    server_tokens probe_tokens;
+    bool probe_media = false;
     if (body.contains("tokens")) {
         // a harness that tokenizes its own prompts (letibot sends ids on /completion) sends them here
         if (!body.at("tokens").is_array()) {
@@ -14759,20 +14765,30 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
         json parsed = oaicompat_chat_params_parse(ctx_server.vocab, body, meta->chat_params, files, session);
         const json prompt = parsed.at("prompt");
 
-        // a prompt with media in it is not a question a probe can answer: where the image lands depends on its
-        // own preprocessing, so a token count would be a guess. Refused, not approximated
         if (!files.empty()) {
-            res->error(format_error_response("a probe cannot measure a prompt that carries media", ERROR_TYPE_INVALID_REQUEST));
-            return res;
+            // a body with media is measured the way the request path measures it. With a projector loaded,
+            // mtmd's own tokenizer gives each image its real span - counting only: placeholder bitmaps do
+            // not decode pixels and nothing is encoded here, the embeddings are a decode-time cost. Without
+            // a projector the request path cannot run this body either; the probe then counts each media
+            // part as the single placeholder token tokenize_mixed leaves, and says so with media:true
+            probe_media = true;
+            if (ctx_server.mctx != nullptr) {
+                // the prompt holds the per-request media marker, so it has to go through the session
+                // path the request uses, not process_mtmd_prompt's fixed marker
+                probe_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files,
+                                                    params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true);
+            } else {
+                probe_tokens = server_tokens(tokenize_mixed(ctx_server.vocab, prompt, true, true), false);
+            }
+        } else {
+            // and a body with no media is tokenized as text even when the server has a projector loaded:
+            // asking process_mtmd_prompt() for the ids of a prompt with no media aborts the server
+            // (server_tokens::get_tokens asserts !has_mtmd). Same tokenizer, same flags, no media map
+            ids = tokenize_mixed(ctx_server.vocab, prompt, true, true);
         }
-
-        // and it is tokenized as text even when the server has a projector loaded: process_mtmd_prompt() returns
-        // tokens carrying a media map, and a probe has no media to put in it - asking it for the ids aborts the
-        // server (server_tokens::get_tokens asserts !has_mtmd). Same tokenizer, same flags, no media map
-        ids = tokenize_mixed(ctx_server.vocab, prompt, true, true);
     }
 
-    if (ids.empty()) {
+    if (!probe_media && ids.empty()) {
         res->error(format_error_response("the probe needs a non-empty prompt or token list", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
@@ -14780,8 +14796,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
     // and if it fell asleep while the prompt was being tokenized, the same answer applies
     if (queue_tasks.is_sleeping()) {
         json out;
-        out["prompt_tokens"] = (int) ids.size();
+        out["prompt_tokens"] = probe_media ? (int) probe_tokens.size() : (int) ids.size();
         out["asleep"]        = true;
+        out["media"]         = probe_media;
         out["best"]          = { { "tier", "disk" }, { "tokens", 0 }, { "est_restore_ms", 0.0 } };
         out["best_lcp_tokens"] = 0;
         out["best_entry_tokens"] = 0;
@@ -14800,23 +14817,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
     }
 
     // every id has to be a token of this vocabulary: a -1 or an id past the end is the caller's bug, and it has
-    // to be a 400 rather than something a lookup downstream trips over
-    const int32_t n_vocab = llama_vocab_n_tokens(ctx_server.vocab);
-    for (const auto & id : ids) {
-        if (id < 0 || id >= n_vocab) {
-            res->error(format_error_response(
-                    string_format("token id %d is not a token of this model (vocabulary size %d)", (int) id, n_vocab),
-                    ERROR_TYPE_INVALID_REQUEST));
-            return res;
+    // to be a 400 rather than something a lookup downstream trips over. An mtmd token stream is not checked:
+    // its image spans are LLAMA_TOKEN_NULL by design, and its text tokens came from this model's tokenizer
+    if (!probe_media) {
+        const int32_t n_vocab = llama_vocab_n_tokens(ctx_server.vocab);
+        for (const auto & id : ids) {
+            if (id < 0 || id >= n_vocab) {
+                res->error(format_error_response(
+                        string_format("token id %d is not a token of this model (vocabulary size %d)", (int) id, n_vocab),
+                        ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
         }
     }
 
     {
         server_task task(SERVER_TASK_TYPE_CACHE_PROBE);
         task.id = res->rd.get_new_id();
-        // has_mtmd is false on purpose: this is a plain token list, and a map with no entries throws the first
-        // time anything asks it for a chunk
-        task.tokens = server_tokens(ids, false);
+        // a media body's tokens carry the media map with the real image spans; a plain list stays plain:
+        // a map with no entries throws the first time anything asks it for a chunk
+        task.tokens = probe_media ? std::move(probe_tokens) : server_tokens(ids, false);
+        task.cache_probe_media = probe_media;
         res->rd.post_task(std::move(task), true); // high priority: a lookup, not work
     }
 

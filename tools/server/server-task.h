@@ -196,6 +196,11 @@ struct server_task {
     // named the tokens itself is not asking for a tokenizer's opinion of them
     bool prompt_ids = false;
 
+    // used by SERVER_TASK_TYPE_CACHE_PROBE: the posted body carried media. The answer's media flag comes from
+    // the handler that saw the body, not from the token list: the no-projector fallback counts media parts as
+    // placeholders and carries no media map to read it back from
+    bool cache_probe_media = false;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;
