@@ -2561,6 +2561,11 @@ static void copy_tensor_async_rows(
 }
 
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    // debug builds compare every device pick with the argmax of its own row, which needs the rows on the host
+    if (getenv("LLAMA_DBG_SAMPLER") != nullptr) {
+        return true;
+    }
+
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
@@ -2610,6 +2615,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
+
+    // LLAMA_DBG_SAMPLER: per-row device pick against the argmax of the same row (see the print in the ubatch loop)
+    static const bool dbg_sampler = getenv("LLAMA_DBG_SAMPLER") != nullptr;
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -2968,6 +2976,52 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+
+        // LLAMA_DBG_SAMPLER: one line per output row - which sequence it belongs to, whether that sequence has a
+        // backend sampler, the device pick, the argmax of the row's own logits, and both logit values
+        if (dbg_sampler) {
+            ggml_backend_sched_synchronize(sched.get());
+
+            uint32_t r = 0;
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (!ubatch.output[i]) {
+                    continue;
+                }
+
+                const llama_seq_id seq_id = ubatch.seq_id[i][0];
+                const bool bound = sampling.samplers.find(seq_id) != sampling.samplers.end();
+                const size_t row = (size_t) n_outputs_prev + r;
+                const llama_token smp = sampling.sampled.has_data() ? sampling.sampled.data[row] : LLAMA_TOKEN_NULL;
+
+                llama_token amax = -1;
+                float lmax = 0.0f;
+                float lsmp = 0.0f;
+                if (logits.has_data()) {
+                    const float * lg = logits.data + row*n_vocab;
+                    amax = 0;
+                    lmax = lg[0];
+                    for (int64_t t = 1; t < n_vocab; ++t) {
+                        if (lg[t] > lmax) {
+                            lmax = lg[t];
+                            amax = (llama_token) t;
+                        }
+                    }
+                    if (smp >= 0 && smp < n_vocab) {
+                        lsmp = lg[smp];
+                    }
+                }
+
+                LLAMA_LOG_ERROR("DBG batch n_tok=%u n_out=%u n_seq=%u perseq=%u bound_seqs=%zu | row=%zu tok_i=%u "
+                        "seq=%d bound=%d pos=%d | sampled=%d argmax=%d eog=%d lmax=%.4f lsmp=%.4f%s%s%s\n",
+                        ubatch.n_tokens, n_outputs, ubatch.n_seqs, cparams.n_outputs_max_per_seq,
+                        sampling.samplers.size(), row, i, (int) seq_id, (int) bound, (int) ubatch.pos[i],
+                        (int) smp, (int) amax, (int) llama_vocab_is_eog(vocab, smp), lmax, lsmp,
+                        bound && smp == LLAMA_TOKEN_NULL ? " NO-PICK" : "",
+                        amax >= 0 && smp != amax ? " NOT-ARGMAX" : "",
+                        bound && lsmp + 1e-3f < lmax ? " LOWER-THAN-MAX" : "");
+                ++r;
+            }
+        }
     } while (mctx->next());
 
     if (layer_inp_dev && ev_layer_inp_written) {
