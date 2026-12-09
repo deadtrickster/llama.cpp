@@ -7890,6 +7890,30 @@ struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID where every token routes to the same n_used experts. Each of those experts receives
+// all n tokens, more than the CUDA ids helper's LDS store can hold, so its overflow dump/re-loop
+// pass runs; the other experts receive zero rows.
+struct test_mul_mat_id_skew : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",skew=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) { continue; }
+                std::vector<int32_t> data(t->ne[0], 0);
+                for (int64_t i = 0; i < t->ne[0] && i < n_used; i++) {
+                    data[i] = (int32_t) i;
+                }
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -15782,6 +15806,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  1, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  4, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,      GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
+    // all tokens on the same experts: each of those gets 33000 rows, past the ids helper's LDS
+    // store on CUDA and on HIP, so the overflow dump/re-loop pass and the zero-row experts are
+    // checked for the templated (n_used=8) and the generic (n_used=12) helper paths
+    test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 8, false, 64, 33000, 256));
+    test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 12, true,  64,  2048, 256));
+    test_cases.emplace_back(new test_mul_mat_id_skew(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 12, false, 64, 33000, 256));
 
     // BF16 result (ggml_set_compute_type): MMVF for BF16 weights (also a transposed vector), MMF, MMVQ, few-row MMQ, MMQ (stream-k fixup, batched and with a partial row tile; native FP4), few-row MMQ for NVFP4 and F8_E4M3 (weight scale in the kernel)
     test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, GGML_TYPE_BF16,  GGML_TYPE_BF16, 256,  3, 4096));
@@ -18286,6 +18316,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
             }
         }
+    }
+
+    // darwin's MoE shapes: 512 experts, top-10, gate/up with a broadcast src1 (m=640, k=2560)
+    // and down (m=2560, k=640). The ids helper sorting the token slots by expert scales with the
+    // token count, so the perf run needs prefill-sized n. q4_K for gate/up; down's k=640 is not a
+    // multiple of the q4_K block (256), so like a real model it uses q8_0.
+    for (const int64_t n_tok : {512, 2048, 4096, 8192}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640, n_tok, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
     }
 
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
