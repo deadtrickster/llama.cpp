@@ -53,7 +53,8 @@ bool ggml_cuda_strata_moe_enabled() {
 #if defined(GGML_USE_HIP)
 
 #define MOE_F16_ROWS 128        // weight rows per block
-#define MOE_F16_KS  128      // 32 and 64 also verified; 128 is the width the read-size curve wants
+#define MOE_F16_KS  64      // EXPERIMENT (occupancy): with BN=64 the block is 31,232 B of LDS, so
+                             // two 256-thread blocks land per CU instead of one. Revert after measuring.
 // Both slabs are [row][k] with k contiguous - the weight slab's rows are m, the activation slab's
 // rows are n. The stride is a multiple of 16 so every 16-half run is 32 B aligned, and KS + 16 puts
 // consecutive rows 8 or 24 four-byte banks apart, which is the spread a 32 B per lane read wants.
@@ -115,12 +116,14 @@ static __device__ __forceinline__ void moe_stage_weights(
     constexpr int NBLK = MOE_F16_KS / 32;             // 32-value sub-blocks per k-step
 
     if (T == 0) {                                                       // q8_0
-        // 4 blocks x 34 B = 136 B. k0/32 is a multiple of 4 so the region starts at 136*n: 8 B
-        // aligned, never 16 (a 34 B block cannot be), hence uint2 rather than uint4.
+        // NBLK blocks x 34 B. NBLK is 4 at KS=128 (136 B, exactly 17 uint2) and 2 at KS=64 (68 B,
+        // which is not a whole number of uint2: the loop reads 72 B and the last 4 B, the start of the
+        // next block's d, land unused in rv). The region starts at 34*NBLK*n, which is 8 B aligned -
+        // never 16, a 34 B block cannot be - hence uint2 rather than uint4.
         const char * p = wk + tid * sw1 + (int64_t) (k0 >> 5) * (int64_t) sizeof(block_q8_0);
         uint32_t rv[34];
 #pragma unroll
-        for (int i = 0; i < 17; ++i) {
+        for (int i = 0; i < (34 * NBLK + 7) / 8; ++i) {
             // Unpacked through a value, not through *(uint2 *) rv: taking the address of the local
             // array to store into it is what keeps a register-promoted array from being promoted.
             const uint2 v = *(const uint2 *) (p + 8 * i);
@@ -190,14 +193,14 @@ static __device__ __forceinline__ void moe_stage_weights(
         constexpr int QHOFF = (int) offsetof(block_q5_K, qh);
         const int   qbase   = QSOFF + 32 * (s0 >> 1);
         uint32_t sv[4];                                        // dm + scales
-        uint32_t qv[16];                                       // the 64 B of qs for these sub-blocks
+        uint32_t qv[4 * NBLK];                                 // the qs these NBLK sub-blocks need
         uint32_t qhv[8];                                       // q5_K only, read only when T == 3
         {
             const uint4 v = *(const uint4 *) wb;
             sv[0] = v.x; sv[1] = v.y; sv[2] = v.z; sv[3] = v.w;
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < NBLK; ++i) {                       // 16 B of nibbles per sub-block
             const uint4 v = *(const uint4 *) (wb + qbase + 16 * i);
             qv[4 * i + 0] = v.x; qv[4 * i + 1] = v.y; qv[4 * i + 2] = v.z; qv[4 * i + 3] = v.w;
         }
@@ -457,10 +460,24 @@ static void moe_f16_launch(
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int T>
+static void moe_f16_dispatch_bn(
+        int bn, ggml_backend_cuda_context & ctx, moe_f16_args & args, int64_t nrow_groups, int ntj,
+        cudaStream_t stream) {
+    switch (bn) {
+        case 16:  moe_f16_launch<T, 16 >(ctx, args, nrow_groups, ntj, stream); break;
+        case 32:  moe_f16_launch<T, 32 >(ctx, args, nrow_groups, ntj, stream); break;
+        case 48:  moe_f16_launch<T, 48 >(ctx, args, nrow_groups, ntj, stream); break;
+        case 64:  moe_f16_launch<T, 64 >(ctx, args, nrow_groups, ntj, stream); break;
+        default:  moe_f16_launch<T, 80 >(ctx, args, nrow_groups, ntj, stream); break;
+    }
+}
+
 bool ggml_cuda_mul_mat_id_f16(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     const bool moe_dbg = getenv("GGML_HIP_STRATA_MOE_LOG") != nullptr;
+
 #define MOE_BAIL(why) do {                                                          \
         if (moe_dbg) {                                                              \
             GGML_LOG_WARN("strata-moe skip %s | src0 t=%d m=%lld k=%lld ne=%lld"   \
@@ -532,12 +549,21 @@ bool ggml_cuda_mul_mat_id_f16(
     if (src1->nb[1] == 0) MOE_BAIL("src1 is a broadcast view (nb[1] == 0)");
     if (n_expert_used < 1 || n_tokens < 1) MOE_BAIL("n_expert_used < 1 || n_tokens < 1");
 
-    // BN must be wide enough to pay for itself: a tile of BN tokens does BN columns of mma work
-    // whether or not the expert has that many rows.
-    // BN=80 for every type: exact at 4096 tokens (80 rows per expert, one tile) and exact at 8192
-    // (two tiles of 80, no ragged tail), and the widest BN that still leaves the LDS room for
-    // KS=128. Column-tile waste is not the thing to optimise, ct_max settled that.
-    const int BN = 80;
+    // BN follows the tile rather than being a constant. Two costs trade off and both are per shape:
+    // a tile does BN columns of mma and stages BN activation columns whatever the expert holds, while
+    // tiles per expert = ceil(rows_per_expert / BN) and every extra tile re-reads that expert's whole
+    // weight slab. Measured on the same build: at 4096 tokens (80 rows/expert) BN=64 is WORSE than
+    // BN=80 (15,571 vs 15,035 us) because it doubles the weight read, while at 640 tokens (12.5
+    // rows/expert) BN=64 is 13% BETTER (6,547 vs 7,592) because one tile either way and the smaller
+    // slab lets two blocks land per CU. So BN is the mean rows per expert rounded up to a 16-wide mma
+    // tile; the tail is Poisson, so the busiest experts spill into a second tile and that is cheaper
+    // than paying for padding on every tile. Capped at 80 by the LDS: the block is
+    // (ROWS + BN) * (KS + 16) halves + 2*BN ints.
+    const int r_e = (int) ((ne_get_rows + ne - 1) / ne);
+    int bn = ((r_e + 15) / 16) * 16;
+    if (bn < 16) bn = 16;
+    if (bn > 80) bn = 80;
+    const int BN = bn;
     const int ntj = (int) ((ne_get_rows + BN - 1) / BN + ne);
 
     // Both id arrays are read for all BN slots of a tile from col_low, which runs past ne_get_rows
@@ -587,10 +613,10 @@ bool ggml_cuda_mul_mat_id_f16(
     args.x_max     = x_rows - 1;
 
     switch (type) {
-        case 0: moe_f16_launch<0, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        case 1: moe_f16_launch<1, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        case 2: moe_f16_launch<2, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        default: moe_f16_launch<3, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 0: moe_f16_dispatch_bn<0>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 1: moe_f16_dispatch_bn<1>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 2: moe_f16_dispatch_bn<2>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        default: moe_f16_dispatch_bn<3>(BN, ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
     }
 
     return true;
