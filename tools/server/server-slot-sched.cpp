@@ -2014,7 +2014,8 @@ bool server_prompt_cache::make_room(size_t need) {
     }
 
     // with the RAM tier off, limit_size is 0 and the loop below evicts until nothing is mapped at all
-    bool freed = false;
+    bool freed  = false;
+    bool waited = false; // the in-flight write is waited for at most once per call
 
     // and there it waits for nothing: the pending queue's cap is a share of a RAM budget that is zero here, so
     // consulting it would read as "the writer holds all it can be handed" against an empty queue
@@ -2027,6 +2028,24 @@ bool server_prompt_cache::make_room(size_t need) {
         if (shed_recorded(1) > 0) {
             freed = true;
             continue;
+        }
+
+        // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait,
+        // and it turns that entry into shed_recorded's candidate; refusing while the writer is one file away
+        // is what made the tier report itself full against bytes it was already saving
+        if (!waited) {
+            server_prompt_cache_state * inflight = nullptr;
+            for (auto & st : states) {
+                if (st.resident && st.writing &&
+                        (inflight == nullptr || st.t_last_used < inflight->t_last_used)) {
+                    inflight = &st;
+                }
+            }
+            if (inflight != nullptr) {
+                waited = true;
+                wait_write(*inflight); // the entry may not survive the poll: nothing below reads it back
+                continue;
+            }
         }
 
         auto it = lru_find_inactive_first(states, active_seconds);
