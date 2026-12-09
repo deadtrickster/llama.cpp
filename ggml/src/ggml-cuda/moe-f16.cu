@@ -52,7 +52,7 @@ bool ggml_cuda_strata_moe_enabled() {
 #if defined(GGML_USE_HIP)
 
 #define MOE_F16_ROWS 128        // weight rows per block
-#define MOE_F16_KS  32       // BISECT: was 128
+#define MOE_F16_KS  128      // 32 and 64 also verified; 128 is the width the read-size curve wants
 // Both slabs are [row][k] with k contiguous - the weight slab's rows are m, the activation slab's
 // rows are n. The stride is a multiple of 16 so every 16-half run is 32 B aligned, and KS + 16 puts
 // consecutive rows 8 or 24 four-byte banks apart, which is the spread a 32 B per lane read wants.
