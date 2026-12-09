@@ -1,8 +1,16 @@
-// Numeric check of the MoE inner loop with the w32 fragment layout the kernel now uses, against a
-// CPU reference. All-ones inputs cannot see a permutation, so this uses distinct random values.
-// One block: 128 weight rows (m), 80 columns (n), k=256, q8_0 weights with d=1 so values are exact.
+// Numeric check of the MoE inner loop against a CPU reference, with the fragment layout that
+// probe-wmap6.cu measures on gfx1151:
 //
-//   hipcc -O2 --offload-arch=gfx1151 -o /tmp/probenum probe-num.cu && LD_LIBRARY_PATH=/opt/rocm/core-7.14/lib /tmp/probenum
+//   acc[l] of lane t  ==  sum_k A_mem[2*l + (t >> 4)][k] * B_mem[t & 15][k]
+//
+// i.e. BOTH operands are stored with k contiguous (A = weights [m][k], B = activations [n][k], one
+// 16-half run per lane, lane t supplying row t & 15), and the accumulator's row index is
+// 2*l + (lane >> 4) while its column index is lane & 15. All-ones inputs cannot see a permutation,
+// so mode 0 uses distinct random values and is the one that matters.
+//
+// One block: 128 weight rows (m), 80 columns (n), q8_0 weights with d = 1 so values are exact.
+//
+//   hipcc -O2 -DKS=32 --offload-arch=gfx1151 -o /tmp/pn probe-num.cu && LD_LIBRARY_PATH=/opt/rocm/core-7.14/lib /tmp/pn 256 0
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdio>
@@ -19,8 +27,10 @@ using v8f = __attribute__((ext_vector_type(8)))  float;
 #ifndef KS
 #define KS 32
 #endif
-#define LSTR (KS + 8)          // weight slab row stride: [m][k]
-#define ASTR (BN + 2)          // act slab row stride:     [k][n]
+// Both slabs are [row][k] with k contiguous. Stride KS + 16 keeps every 16-half run 32 B aligned
+// and puts consecutive rows 8 or 24 four-byte banks apart, which is what a 32 B per lane read wants.
+#define LSTR (KS + 16)         // weight slab stride, rows = m
+#define XSTR (KS + 16)         // act slab stride, rows = n
 #define CT   (BN / 16)
 
 static __device__ __forceinline__ void wmma_f16(const void * a, const void * b, float * acc) {
@@ -33,16 +43,16 @@ static __device__ __forceinline__ void wmma_f16(const void * a, const void * b, 
 struct args_t {
     const int8_t * w;         // [m][k] quantised magnitudes, d = 1
     const float  * x;         // [n][k]
-    float        * d;         // [m][n] output, written row-major here for the check
+    float        * d;         // [m][n] output
     float        * dump_w;    // staging check: [ROWS][LSTR]
-    float        * dump_a;    // staging check: [KS][ASTR]
+    float        * dump_a;    // staging check: [BN][XSTR]
     int nkb;
 };
 
 __global__ void __launch_bounds__(256) kern(args_t a) {
     extern __shared__ char smem[];
     half * sw = (half *) smem;                       // [ROWS][LSTR]
-    half * sa = sw + ROWS * LSTR;                    // [KS][ASTR]
+    half * sa = sw + ROWS * LSTR;                    // [BN][XSTR]
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int r0  = warp * (ROWS / 8);
@@ -55,14 +65,14 @@ __global__ void __launch_bounds__(256) kern(args_t a) {
 
     for (int kb = 0; kb < a.nkb; ++kb) {
         const int k0 = kb * KS;
-        // weights: one thread per row, KS values, into [m][k]
         if (tid < ROWS) {
+            // one weight row, KS values, contiguous
             const int8_t * wr = a.w + (size_t) tid * (a.nkb * KS) + k0;
             half * dr = sw + tid * LSTR;
 #pragma unroll
             for (int i = 0; i < KS; ++i) dr[i] = __float2half_rn((float) wr[i]);
         } else {
-            // acts: BN columns x KS values, into [k][n]
+            // one activation row (output column), KS values, contiguous
             const int idx = tid - ROWS;
             const int n0  = idx >> 3;                        // 8 threads per n, 4 k each
 #pragma unroll
@@ -72,19 +82,16 @@ __global__ void __launch_bounds__(256) kern(args_t a) {
                 for (int p = 0; p < CT; ++p) {
                     const int n = n0 + p * 16;
                     const float4 xf = *(const float4 *) (a.x + (size_t) n * (a.nkb * KS) + k0 + kc);
-                    half * dp = sa + kc * ASTR + n;
-                    *dp                = __float2half_rn(xf.x);
-                    *(dp + ASTR)       = __float2half_rn(xf.y);
-                    *(dp + 2 * ASTR)   = __float2half_rn(xf.z);
-                    *(dp + 3 * ASTR)   = __float2half_rn(xf.w);
+                    half * dp = sa + n * XSTR + kc;
+                    *(half2 *) (dp + 0) = __halves2half2(__float2half_rn(xf.x), __float2half_rn(xf.y));
+                    *(half2 *) (dp + 2) = __halves2half2(__float2half_rn(xf.z), __float2half_rn(xf.w));
                 }
             }
         }
         __syncthreads();
 #ifdef DUMP
-        // stage-and-dump: write both slabs out so the CPU can check the staging on its own.
         for (int i = tid; i < ROWS * LSTR; i += 256) a.dump_w[i] = __half2float(sw[i]);
-        for (int i = tid; i < KS * ASTR; i += 256) a.dump_a[i] = __half2float(sa[i]);
+        for (int i = tid; i < BN * XSTR; i += 256) a.dump_a[i] = __half2float(sa[i]);
         if (kb == 0) return;
 #endif
 
@@ -94,20 +101,22 @@ __global__ void __launch_bounds__(256) kern(args_t a) {
             const half * ap = sw + (r0 + (lane & 15)) * LSTR + k16;
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
-                const half * bp = sa + (k16 + (lane & 15)) * ASTR + ct * 16;
+                const half * bp = sa + (ct * 16 + (lane & 15)) * XSTR + k16;
                 wmma_f16(ap, bp, acc[ct]);
             }
         }
         __syncthreads();
     }
 
-    const int orow = lane & 15, ohalf = lane >> 4;
+    // acc[l] of lane t is D[m = r0 + 2*l + (lane >> 4)][n = ct*16 + (lane & 15)] - probe-wmap6.cu.
+    const int on = lane & 15, omh = lane >> 4;
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct)
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-            const int col = ct * 16 + 2 * l + ohalf;
-            a.d[(r0 + orow) * BN + col] = acc[ct][l];
+            const int m = r0 + 2 * l + omh;
+            const int n = ct * 16 + on;
+            a.d[m * BN + n] = acc[ct][l];
         }
 }
 
@@ -119,13 +128,13 @@ int main(int argc, char ** argv) {
     auto rnd = [&]() { s = s * 1103515245u + 12345u; return (int) ((s >> 16) % 201) - 100; };
     const int mode = argc > 2 ? atoi(argv[2]) : 0;
     if (mode == 1) {
-        // identity weights, x[n][k] = k + n/16: D[m][n] = x[n][m], so a wrong k or n mapping shows
+        // identity weights, x[n][k] = k/8 + n/16: D[m][n] = x[n][m]. Both terms and their sum are
+        // exact in f16 at these magnitudes, so any error at all is a mapping error.
         for (int m = 0; m < ROWS; ++m)
             for (int k = 0; k < K; ++k) w[(size_t) m * K + k] = (m == k) ? 1 : 0;
         for (int n = 0; n < BN; ++n)
-            for (int k = 0; k < K; ++k) x[(size_t) n * K + k] = k + n / 16.0f;
+            for (int k = 0; k < K; ++k) x[(size_t) n * K + k] = k / 8.0f + n / 16.0f;
     } else if (mode == 2) {
-        // only k == 20 is nonzero: nothing should come back unless the kt=1 tile reads it
         for (int m = 0; m < ROWS; ++m)
             for (int k = 0; k < K; ++k) w[(size_t) m * K + k] = (k == 20) ? 1 : 0;
         for (int n = 0; n < BN; ++n)
@@ -138,6 +147,11 @@ int main(int argc, char ** argv) {
             for (int k = 0; k < K; ++k) w[(size_t) m * K + k] = (k % 32 == 4) ? 1 : 0;
         for (int n = 0; n < BN; ++n)
             for (int k = 0; k < K; ++k) x[(size_t) n * K + k] = (k % 32 == 4) ? 1.0f : 0.0f;
+    } else if (mode == 5) {
+        // x depends on n only: D[m][n] = (sum_k w[m][k]) * xn, so a wrong m mapping shows at once
+        for (auto & v : w) v = (int8_t) rnd();
+        for (int n = 0; n < BN; ++n)
+            for (int k = 0; k < K; ++k) x[(size_t) n * K + k] = (float) (n + 1);
     } else {
         for (auto & v : w) v = (int8_t) rnd();
         for (auto & v : x) v = rnd() / 8.0f;
@@ -160,10 +174,10 @@ int main(int argc, char ** argv) {
     float *dvw = nullptr, *dva = nullptr;
 #ifdef DUMP
     hipMalloc(&dvw, ROWS * LSTR * sizeof(float));
-    hipMalloc(&dva, KS  * ASTR * sizeof(float));
+    hipMalloc(&dva, BN  * XSTR * sizeof(float));
 #endif
     args_t a{dw, dx, dd, dvw, dva, nkb};
-    const size_t smem = (ROWS * LSTR + KS * ASTR) * sizeof(half);
+    const size_t smem = (ROWS * LSTR + BN * XSTR) * sizeof(half);
     hipFuncSetAttribute((const void *) kern, hipFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     kern<<<1, 256, smem>>>(a);
     const hipError_t err = hipDeviceSynchronize();
@@ -171,39 +185,23 @@ int main(int argc, char ** argv) {
     hipMemcpy(out.data(), dd, out.size() * sizeof(float), hipMemcpyDeviceToHost);
 
 #ifdef DUMP
-    std::vector<float> hw(ROWS * LSTR), ha(KS * ASTR);
+    std::vector<float> hw(ROWS * LSTR), ha(BN * XSTR);
     hipMemcpy(hw.data(), dvw, hw.size() * sizeof(float), hipMemcpyDeviceToHost);
     hipMemcpy(ha.data(), dva, ha.size() * sizeof(float), hipMemcpyDeviceToHost);
     int sbad = 0;
     for (int m = 0; m < ROWS; ++m) for (int k = 0; k < KS; ++k)
         if (hw[m * LSTR + k] != (float) w[(size_t) m * K + k]) ++sbad;
-    for (int k = 0; k < KS; ++k) for (int n = 0; n < BN; ++n)
-        if (ha[k * ASTR + n] != x[(size_t) n * K + k]) ++sbad;
+    for (int n = 0; n < BN; ++n) for (int k = 0; k < KS; ++k)
+        if (ha[n * XSTR + k] != x[(size_t) n * K + k]) ++sbad;
     printf("KS=%d staging check: %d slab entries wrong\n", KS, sbad);
     return 0;
 #endif
-    double worst = 0; int wm = 0, wn = 0, nbad = 0;
+    double worst = 0; int nbad = 0;
     for (int m = 0; m < ROWS; ++m) for (int n = 0; n < BN; ++n) {
         const double e = fabs(ref[(size_t) m * BN + n] - out[(size_t) m * BN + n]);
-        if (e > 1e-2) { ++nbad; if (!wm) { wm = m; wn = n; } }
-        if (e > worst) { worst = e; }
+        if (e > 1e-2) ++nbad;
+        if (e > worst) worst = e;
     }
-    printf("KS=%d  max abs err %.4f   bad %d / %d\n", KS, worst, nbad, ROWS * BN);
-    if (mode >= 2) {
-        printf("good m rows: ");
-        for (int m = 0; m < ROWS; ++m) {
-            int ok = 1;
-            for (int n = 0; n < BN; ++n) if (fabs(ref[(size_t)m*BN+n] - out[(size_t)m*BN+n]) > 1e-2) ok = 0;
-            if (ok) printf("%d ", m);
-        }
-        printf("\nrow m=0 values n=0..7: ");
-        for (int n = 0; n < 8; ++n) printf("%.1f ", out[0 * BN + n]);
-        printf("\nrow m=1 values n=0..7: ");
-        for (int n = 0; n < 8; ++n) printf("%.1f ", out[1 * BN + n]);
-        printf("\n");
-    }
-    if (nbad) printf("first bad at m=%d n=%d: ref %.3f got %.3f\n", wm, wn,
-                     ref[(size_t) wm * BN + wn], out[(size_t) wm * BN + wn]);
-    else printf("kernel inner loop matches CPU\n");
-    return 0;
+    printf("KS=%d mode=%d  max abs err %.4f   bad %d / %d\n", KS, mode, worst, nbad, ROWS * BN);
+    return nbad != 0;
 }
