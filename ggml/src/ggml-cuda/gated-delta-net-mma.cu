@@ -7,6 +7,7 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstdlib>
 #include <mutex>
 
 namespace ggml_cuda_gated_delta_net_mma {
@@ -463,6 +464,21 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
         if (a.n_tokens < 2048) {
+            return gdn_path::ar;
+        }
+        return init<T, 16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
+    }
+    // RDNA4 has the wmma tiles this kernel needs, but no gfx12 measurement of the chunked schedule
+    // against the per-token one, so it stays opt-in: GGML_HIP_GDN_MMA_RDNA4=1 turns it on and
+    // GGML_HIP_GDN_MMA_RDNA4_MIN says the prompt length worth launching it at (default 512).
+    if (GGML_CUDA_CC_IS_RDNA4(info.cc)) {
+        static const char * const flag     = getenv("GGML_HIP_GDN_MMA_RDNA4");
+        static const bool         enabled  = flag != nullptr && atoi(flag) == 1;
+        static const int          min_tokens = [] {
+            const char * env = getenv("GGML_HIP_GDN_MMA_RDNA4_MIN");
+            return env != nullptr ? atoi(env) : 512;
+        }();
+        if (!enabled || a.n_tokens < min_tokens) {
             return gdn_path::ar;
         }
         return init<T, 16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
