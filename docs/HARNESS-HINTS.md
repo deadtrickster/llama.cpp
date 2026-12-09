@@ -68,21 +68,30 @@ The chat body is the one that has to be exact: it is what letibot sends, with th
 `chat_template_kwargs` entry, and production runs with `--mmproj` loaded. Two consequences, both measured
 against a running projector:
 
-- A prompt that carries media is **refused with a 400**, not measured: where an image lands depends on its
-  own preprocessing, so a token count would be a guess.
+- A body that carries media is **measured, not refused**: with a projector loaded, the probe runs
+  `process_mtmd_prompt()` in placeholder mode - the image is decoded to its dimensions, the span it reserves
+  is the real one, no pixels are kept and nothing is encoded. That is the same count
+  `/v1/chat/completions/input_tokens` gives and the same one the request reports in `usage.prompt_tokens`.
+  Without a projector the probe falls back to `tokenize_mixed()`, exactly as `handle_count_tokens` does.
+  The answer carries `"media": true`. A depth match stops at the image: the probe's placeholder carries no
+  image hash, and reuse through a media chunk needs the image itself to match (`get_common_prefix` compares
+  chunk ids), so the probe never claims depth through a picture it has not looked at.
 - A chat body with no media is tokenized as text even on a server with a projector loaded.
   `process_mtmd_prompt()` returns tokens carrying a media map, and a probe has no media to put in it -
   asking it for the ids aborts the server (`server_tokens::get_tokens` asserts `!has_mtmd`). Same
   tokenizer, same flags, no map.
 
-Every token id is checked against the vocabulary, and both the handler and the queue task catch: a probe
-this server cannot parse is a 400, never a crash.
+Every token id of a plain (non-media) probe is checked against the vocabulary, and both the handler and the
+queue task catch: a probe this server cannot parse is a 400, never a crash. A media token stream is not
+checked - its image spans are `LLAMA_TOKEN_NULL` by design, and its text tokens came from this model's own
+tokenizer.
 
 **Response**:
 
 ```json
 {
   "prompt_tokens": 31240,
+  "media": false,
   "best":   {"tier": "disk", "tokens": 30720, "est_restore_ms": 1.9},
   "best_lcp_tokens": 30720,
   "best_entry_tokens": 30812,
