@@ -201,6 +201,10 @@ struct server_prompt_cache_state {
     // the restore's log line prices its phases, and the record's own read is one of them
     int64_t read_ms = 0;
 
+    // [pool-restore-wait] a launch of this conversation already spent its wait for pool cells: the budget is
+    // the conversation's, so a resend cannot arm another wait instead of prefilling
+    mutable bool restore_wait_spent = false;
+
     static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
     bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX && !main_is_partial; }

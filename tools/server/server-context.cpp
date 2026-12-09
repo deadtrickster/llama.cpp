@@ -5419,11 +5419,16 @@ private:
         return false;
     }
 
+    // [pool-restore-wait] the flag's hard ceiling: a wait the client will not stay for only defers the
+    // fallback prefill, and every resend of it is a fresh chance to defer it again
+    static constexpr int64_t pool_restore_wait_max_ms = 15000;
+
     // [pool-restore] a cached conversation coming back into `slot` for a prompt `tokens_new`: room for the entry
     // find() would pick. A static pool (--pool-static) skips the grow rung on its own and still evicts and
     // suspends for it; without --kv-unified the server does not know who holds what, and the restore is
     // attempted as before
-    bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms) {
+    bool pool_room_for_restore(server_slot & slot, const server_tokens & tokens_new, int64_t * wait_deadline_ms,
+                               int64_t * wait_started_ms) {
         if (!params_base.kv_unified || !prompt_cache) {
             return true;
         }
@@ -5436,6 +5441,33 @@ private:
         const size_t n_tokens = cand->prompt.tokens.size();
         // taken now: the ladder below evicts entries and the one it prices can be one of them
         const size_t entry_bytes = cand->spill_bytes;
+
+        // honest read size and source, re-found whenever asked: the ladder evicts entries. spill_bytes alone
+        // misses a grouped record's rows and is 0 for a RAM-tier entry
+        const auto read_now = [&]() -> size_t {
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+            return cur != nullptr ? prompt_cache->bytes_to_restore(*cur) : entry_bytes;
+        };
+        const auto read_src = [&]() -> const char * {
+            const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+            return cur != nullptr && !cur->spilled() ? "from the RAM tier" : "from the disk tier";
+        };
+
+        // [pool-restore-wait] a restore that lands after its wait says so, as its timeout does below: the
+        // two lines are how rescued restores are counted against timed-out ones
+        const auto wait_landed = [&]() {
+            if (wait_deadline_ms != nullptr && *wait_deadline_ms != 0) {
+                const int64_t waited = wait_started_ms != nullptr && *wait_started_ms != 0
+                    ? ggml_time_ms() - *wait_started_ms : 0;
+                SRV_WRN("[pool] restore after waiting %lld ms: %zu tokens, reading %.3f MiB %s\n",
+                        (long long) waited, n_tokens, read_now() / (1024.0 * 1024.0), read_src());
+                SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT_LANDED__\n");
+                *wait_deadline_ms = 0;
+                if (wait_started_ms != nullptr) {
+                    *wait_started_ms = 0;
+                }
+            }
+        };
 
         // a restore costs what a prefill of the same tokens costs: one cell per position, plus the next token of
         // every sequence. A recurrent model's non-row state is one row per sequence, not one per position, so the
@@ -5460,16 +5492,6 @@ private:
             // anyway, by the same rungs, with the record dropped in between. The wait below stays the last
             // rung. Off by default (--pool-restore-evict): this is the ladder, not the fallback, and a deploy
             // opts into a restore that can move a running generation for its cells.
-            // honest read size, re-found now: the ladder evicts entries. spill_bytes alone misses a grouped
-            // record's rows and is 0 for a RAM-tier entry
-            const auto read_now = [&]() -> size_t {
-                const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
-                return cur != nullptr ? prompt_cache->bytes_to_restore(*cur) : entry_bytes;
-            };
-            const auto read_src = [&]() -> const char * {
-                const server_prompt_cache_state * cur = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
-                return cur != nullptr && !cur->spilled() ? "from the RAM tier" : "from the disk tier";
-            };
             if (params_base.pool_restore_evict) {
                 size_t n_more;
                 while ((n_more = need_more()) > 0 &&
@@ -5479,43 +5501,69 @@ private:
                 if (need_more() == 0) {
                     SRV_WRN("[pool] restore took the cells its own prefill would have taken: %zu tokens, "
                             "reading %.3f MiB %s\n", n_tokens, read_now() / (1024.0 * 1024.0), read_src());
+                    wait_landed();
                     return true;
                 }
             }
             // [pool-restore-wait] the prefill this refusal replaces gets the same cells through the batch ladder,
             // and waits for them there. Asked for, the restore waits too: the launch is deferred and retried
             // when the bound passes - bounded by the prefill it replaces, since reading the record beats
-            // computing the tokens again, so a longer wait is pointless - and capped by --pool-restore-wait-ms.
-            // *wait_deadline_ms carries the task's own bound across retries: non-zero on return means "defer
-            // and retry by then", zero means prefill now and the refusal below says so
-            const int64_t cap_ms = params_base.pool_restore_wait_ms;
+            // computing the tokens again, so a longer wait is pointless - capped by --pool-restore-wait-ms
+            // and by pool_restore_wait_max_ms. Non-zero on return means "defer and retry by then"; zero means
+            // prefill now
+            const int64_t cap_ms = std::min<int64_t>(params_base.pool_restore_wait_ms, pool_restore_wait_max_ms);
             if (cap_ms > 0 && wait_deadline_ms != nullptr) {
                 const int64_t now_ms = ggml_time_ms();
                 if (*wait_deadline_ms == 0) {
-                    const double tps = metrics.prompt.time > 0
-                        ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
-                        : 0.0;
-                    const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
-                    const int64_t bound_ms = std::min(est_ms, cap_ms);
-                    if (bound_ms > 0) {
-                        *wait_deadline_ms = now_ms + bound_ms;
-                        if (tps > 0.0) {
-                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
-                                    n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
-                                    (long long) bound_ms, tps, n_tokens / tps);
-                        } else {
-                            SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms with no prefill rate measured yet\n",
-                                    n_tokens, read_now() / (1024.0 * 1024.0), read_src(), (long long) bound_ms);
+                    // [pool-restore-wait] the budget belongs to the CONVERSATION, not the task: a resend is a
+                    // new task, and a per-task budget would arm a fresh wait every time, so the prefill the
+                    // wait exists for would never run
+                    const server_prompt_cache_state * live = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
+                    if (live != nullptr && live->restore_wait_spent) {
+                        SRV_WRN("[pool] restore wait budget already spent for this conversation: prefilling now (%zu tokens, reading %.3f MiB %s)\n",
+                                n_tokens, read_now() / (1024.0 * 1024.0), read_src());
+                        SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_NO_WAIT__\n");
+                    } else {
+                        const double tps = metrics.prompt.time > 0
+                            ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
+                            : 0.0;
+                        const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
+                        const int64_t bound_ms = std::min(est_ms, cap_ms);
+                        if (bound_ms > 0) {
+                            if (live != nullptr) {
+                                live->restore_wait_spent = true;
+                            }
+                            *wait_deadline_ms = now_ms + bound_ms;
+                            if (wait_started_ms != nullptr) {
+                                *wait_started_ms = now_ms;
+                            }
+                            if (tps > 0.0) {
+                                SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms instead of prefilling at %.1f t/s (~%.1f s)\n",
+                                        n_tokens, read_now() / (1024.0 * 1024.0), read_src(),
+                                        (long long) bound_ms, tps, n_tokens / tps);
+                            } else {
+                                SRV_WRN("[pool] restore waiting for pool cells: %zu tokens, reading %.3f MiB %s; deferring the launch for up to %lld ms with no prefill rate measured yet\n",
+                                        n_tokens, read_now() / (1024.0 * 1024.0), read_src(), (long long) bound_ms);
+                            }
+                            SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT__\n");
+                            return false;
                         }
-                        SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT__\n");
-                        return false;
                     }
                 } else if (now_ms < *wait_deadline_ms) {
                     SRV_DBG("[pool] restore still waiting for pool cells, %lld ms left\n",
                             (long long) (*wait_deadline_ms - now_ms));
                     return false;
                 } else {
-                    *wait_deadline_ms = 0; // the bound passed: prefill, and let the refusal below say so
+                    // the bound passed: the wait is over and the prefill starts now
+                    const int64_t waited = wait_started_ms != nullptr && *wait_started_ms != 0
+                        ? now_ms - *wait_started_ms : 0;
+                    SRV_WRN("[pool] restore wait timed out after %lld ms: prefilling %zu tokens now\n",
+                            (long long) waited, n_tokens);
+                    SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__\n");
+                    *wait_deadline_ms = 0;
+                    if (wait_started_ms != nullptr) {
+                        *wait_started_ms = 0;
+                    }
                 }
             }
             // the two ways these rows come back, in the units each is measured in - but the refusal is a room
@@ -5549,6 +5597,7 @@ private:
             return false;
         }
 
+        wait_landed();
         return true;
     }
 
@@ -6002,9 +6051,11 @@ private:
             bool load_now = do_load;
             size_t cells_avail = 0;
             if (load_now) {
-                int64_t restore_wait_ms = task.restore_wait_deadline_ms;
-                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms);
+                int64_t restore_wait_ms         = task.restore_wait_deadline_ms;
+                int64_t restore_wait_started_ms = task.restore_wait_started_ms;
+                load_now = pool_room_for_restore(slot, task.tokens, &restore_wait_ms, &restore_wait_started_ms);
                 task.restore_wait_deadline_ms = restore_wait_ms;
+                task.restore_wait_started_ms  = restore_wait_started_ms;
                 if (load_now && params_base.kv_unified) {
                     // [pool] what a retry may install into: the cells free right now plus this seat's own bound cells,
                     // which the install frees before it writes. The room check priced the entry find() picks; the record
