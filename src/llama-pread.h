@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ggml.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,13 +17,15 @@ struct llama_pread_rows {
 
     ~llama_pread_rows();
 
-    // the table's bytes are the rows [base_offs, base_offs + n_rows*row_bytes) of `path`.
-    // opens the buffered fd and, best-effort, one with O_DIRECT. false when the file cannot be opened.
-    bool set_weight(const std::string & path, size_t base_offs, size_t row_bytes, int64_t n_rows);
+    // the table's rows are the n_rows spans of ggml_row_size(type, ne0) bytes starting at base_offs
+    // in `path`. opens the buffered fd and, best-effort, one with O_DIRECT. false when the file cannot be opened.
+    bool set_weight(const std::string & path, enum ggml_type type, int64_t ne0, size_t base_offs, int64_t n_rows);
 
-    // n table rows into dst (n * row_bytes bytes): row i of dst is table row ids[i].
-    // aborts on an I/O error: a row that cannot be read cannot be served any other way either.
-    void gather(const int32_t * ids, size_t n, void * dst);
+    // n table rows into dst as floats (n * ne0): row i of dst is table row ids[i], dequantized with the
+    // same type_traits.to_float the CPU get_rows kernel uses, so a pread gather is bit-identical to
+    // ggml_get_rows on a resident table. aborts on an I/O error: a row that cannot be read cannot be
+    // served any other way either.
+    void gather_f32(const int32_t * ids, size_t n, float * dst);
 
 private:
     int    fd        = -1; // buffered
@@ -29,6 +33,8 @@ private:
     size_t align     = 0;  // O_DIRECT alignment
     size_t file_size = 0;
 
+    enum ggml_type type = GGML_TYPE_F32;
+    int64_t ne0       = 0;
     size_t  base_offs = 0;
     size_t  row_bytes = 0;
     int64_t n_rows    = 0;

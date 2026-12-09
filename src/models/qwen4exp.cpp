@@ -1694,7 +1694,7 @@ public:
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens] (resident and mmap-lazy tables)
-    ggml_tensor * emb  = nullptr;   // table type [ple_head_dim, ple_n_heads * n_tokens] (pread-lazy table)
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens] (pread-lazy; get_rows returns F32 too)
 
     const llama_model & model;
 
@@ -1704,7 +1704,7 @@ public:
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
     std::vector<int32_t>     idx;   // the n-gram rows this ubatch needs
-    std::vector<uint8_t>     host;  // gathered row bytes, handed to the graph in one copy
+    std::vector<float>       host;    // gathered rows dequantized to F32, handed to the graph in one copy
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1781,15 +1781,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     if (model.ple_pread) {
-        // the table is neither resident nor mapped: read the rows this ubatch needs from the file,
-        // in the order the graph expects them, and hand them over as one input copy
+        // the table is neither resident nor mapped: read the rows this ubatch needs from the file and
+        // hand them over dequantized, exactly the F32 values ggml_get_rows would have produced
         const ggml_tensor * ple = model.per_layer_tok_embd;
-        const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
 
-        host.resize(idx.size() * row_bytes);
-        model.ple_pread->gather(idx.data(), idx.size(), host.data());
+        host.resize(idx.size() * ple->ne[0]);
+        model.ple_pread->gather_f32(idx.data(), idx.size(), host.data());
 
-        ggml_backend_tensor_set(emb, host.data(), 0, host.size());
+        ggml_backend_tensor_set(emb, host.data(), 0, host.size()*sizeof(float));
     } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
@@ -1853,7 +1852,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ggml_tensor * emb;
     if (model.ple_pread) {
         // the gathered rows are the graph input: the table itself holds no bytes and stays out of the graph
-        emb = ggml_new_tensor_2d(ctx0, model.per_layer_tok_embd->type, hparams.ple_head_dim, n_heads * n_tokens);
+        emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
         ggml_set_input(emb);
         ple_inp->emb = emb;
     } else {
