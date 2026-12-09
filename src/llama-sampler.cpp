@@ -550,8 +550,8 @@ struct llama_sampler_backend {
     }
 
     void init(bool support) {
-        GGML_ASSERT(this->is_init == false);
-
+        // a chain can be bound again after it was unbound (see llama_sampler_backend_uninit), so this is not the
+        // one-shot it used to be: the probe result is recomputed and simply replaces the old one
         this->is_init = true;
         this->support = support;
     }
@@ -1011,6 +1011,24 @@ int32_t llama_sampler_chain_n(const struct llama_sampler * chain) {
     const auto * p = (const llama_sampler_chain *) chain->ctx;
 
     return p->samplers.size();
+}
+
+// The chain keeps the backend setup as state, and llama_sampler_chain_apply() skips every member the backend
+// runs while that state is on. A chain that a context no longer has bound must sample on the host through the
+// whole chain again, or the samplers the backend used to run are silently skipped and cur_p->selected is left
+// unset - measured as a garbage token id (and a std::out_of_range in token_to_piece) after a mid-reply unbind.
+void llama_sampler_backend_uninit(struct llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
+        return;
+    }
+
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+
+    chain->is_init = false;
+
+    for (auto & s : chain->samplers) {
+        s.is_backend = false;
+    }
 }
 
 //
