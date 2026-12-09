@@ -416,6 +416,7 @@ struct server_chat_params {
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
+    bool tool_grammar_lazy = false;   // hand a tool grammar to the sampler lazily (--tool-grammar-lazy)
     std::string json_schema;
     bool prompt_hints = true;
 };

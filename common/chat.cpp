@@ -1626,6 +1626,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.add_bos               = tmpls->add_bos;
     params.add_eos               = tmpls->add_eos;
     params.specials              = tmpls->specials;
+    params.tool_grammar_lazy     = inputs.tool_grammar_lazy;
 
     params.continue_final_message = inputs.continue_final_message;
     if (params.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
