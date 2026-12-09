@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-pread.h"
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
@@ -1634,10 +1635,13 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+
+        const int64_t want = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return rows ? rows->ne[0] == want : emb->ne[1] == want;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens] (resident and mmap-lazy tables)
+    ggml_tensor * emb  = nullptr;   // table type [ple_head_dim, ple_n_heads * n_tokens] (pread-lazy table)
 
     const llama_model & model;
 
@@ -1646,6 +1650,8 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx;   // the n-gram rows this ubatch needs
+    std::vector<uint8_t>     host;  // gathered row bytes, handed to the graph in one copy
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1669,7 +1675,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx.resize(n_heads * n_tokens);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // the preceding tokens would be ambiguous, see get_prev_tokens()
@@ -1721,16 +1727,26 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
+    if (model.ple_pread) {
+        // the table is neither resident nor mapped: read the rows this ubatch needs from the file,
+        // in the order the graph expects them, and hand them over as one input copy
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+
+        host.resize(idx.size() * row_bytes);
+        model.ple_pread->gather(idx.data(), idx.size(), host.data());
+
+        ggml_backend_tensor_set(emb, host.data(), 0, host.size());
+    } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
-    }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+        ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    }
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1781,13 +1797,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * emb;
+    if (model.ple_pread) {
+        // the gathered rows are the graph input: the table itself holds no bytes and stays out of the graph
+        emb = ggml_new_tensor_2d(ctx0, model.per_layer_tok_embd->type, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(emb);
+        ple_inp->emb = emb;
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+
+        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, ple_inp->rows);
+    }
     res->add_input(std::move(ple_inp));
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

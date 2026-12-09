@@ -1592,7 +1592,8 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
+    // (pread mode is the exception: it serves the lazy rows from the file directly, so no mapping is made)
+    if (use_mmap || (lazy.any() && !lazy.pread_mode)) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1880,6 +1881,12 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (lazy.pread_mode && lazy.has(cur)) {
+            // no mapping and no resident buffer: the rows are read from the file per batch
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

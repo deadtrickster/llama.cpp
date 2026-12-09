@@ -17,6 +17,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+struct llama_pread_rows;
 struct llama_model;
 
 // available models
@@ -1014,6 +1015,10 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // set when the PLE table is lazy and the file is not mapped: the graph gathers its rows from
+    // the GGUF through this instead of ggml_get_rows, and the tensor itself stays a dummy
+    std::unique_ptr<llama_pread_rows> ple_pread;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
