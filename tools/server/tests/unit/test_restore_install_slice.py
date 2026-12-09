@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import socket
 import threading
 import time
 
@@ -20,12 +21,12 @@ from utils import *
 MODEL = os.environ.get("RESTORE_EQ_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
 
-CTX = 2048
+CTX = 4096
 N_BATCH = 64
-# two seats of 4096, so the record, the seat that restores it and the seat that generates all fit
+# two seats in one 8192-cell pool, so the record, the seat that restores it and the seat that generates all fit
 OVERRIDE_KV = "qwen4exp.context_length=int:8192"
 
-GROUP_TOKENS = 32          # a ~1200-token conversation is ~37 row groups: 37 slices, not one call
+GROUP_TOKENS = 32          # a ~1170-token conversation is ~36 row groups: 36 slices, not one call
 INSTALL_DELAY_US = 8000    # LLAMA_SERVER_TEST_INSTALL_DELAY_US: 8 ms spent on every group, in both shapes and in
                            # both states of the flag. It puts the machine's own speed out of the measurement: what
                            # the test asks is whether the loop got to decode BETWEEN two groups, not how fast a
@@ -33,9 +34,12 @@ INSTALL_DELAY_US = 8000    # LLAMA_SERVER_TEST_INSTALL_DELAY_US: 8 ms spent on e
 SLICE_MS = int(os.environ.get("RESTORE_SLICE_MS", "5"))   # --restore-install-slice-ms
 MAX_GAP_MS = 60            # the longest a seat that is generating may wait for a token while another installs.
                            # One slice plus one decode step, with room for a loaded box - against the whole install
-                           # (37 groups x 8 ms = ~300 ms) when it is a single call
+                           # (36 groups x 8 ms = ~300 ms) when it is a single call
 
-GEN_N = 120                # tokens the generating seat produces across the restore
+# tokens the generating seat produces. This model runs at a fraction of a millisecond a token, so the answer has to
+# be long enough to still be decoding while the install runs; the restore is issued on the answer's FIRST token, not
+# on a timer, so this only bounds how long the measurement can last
+GEN_N = 3000
 
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 # ~1170 tokens of it: ~36 whole windows at --cache-group-tokens 32
@@ -75,7 +79,7 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.n_ubatch = N_BATCH
     sp.temperature = 0.0
     sp.seed = 42
-    sp.n_predict = GEN_N   # the server's own -n is a ceiling on every request
+    sp.n_predict = GEN_N + 64   # the server's own -n is a ceiling on every request
     sp.cache_ram = 64
     sp.cache_disk = -1     # [l2-persist] records survive the restart below
     sp.slot_save_path = cache_dir
@@ -131,24 +135,56 @@ def greedy(server: ServerProcess, prompt: list, *, n_predict: int = 8, id_slot: 
 
 
 def stream(server: ServerProcess, prompt: list, n_predict: int, out: dict, tag: str, timeout=600) -> None:
-    """one streamed completion, with the arrival instant of every token: a stall is measured where a client feels it"""
-    url = f"http://{server.server_host}:{server.server_port}/completion"
+    """one streamed completion, stamped at the instant each token's bytes ARRIVE ON THE SOCKET.
+
+    Not `requests.iter_lines()`: that hands the caller whole buffers of the response as Python finishes parsing
+    them, and this model samples ~4500 tokens a second, which is about what this interpreter can parse. Every stamp
+    it produced was therefore the client's own rate (a smooth 0.2 ms) while the server could have been silent for a
+    third of a second, the socket's buffer covering the pause - measured here: a 302 ms install left no trace in
+    them at all. A raw socket empties as fast as the server fills it, so a `recv` that blocks IS the server not
+    producing a token, and the gap between two reads is the gap a client sees. `identity` is asked for because a
+    compressed stream would hand over scores of tokens in one burst for the same reason"""
     body = {"prompt": prompt, "n_predict": n_predict, "temperature": 0.0, "top_k": 1, "seed": 42,
             "cache_prompt": True, "stream": True, "ignore_eos": True}
-    r = requests.post(url, json=body, stream=True, timeout=timeout)
-    assert r.status_code == 200, (tag, r.status_code)
-    stamps, text, timings = [], "", {}
-    for raw in r.iter_lines():
-        if not raw or not raw.startswith(b"data: "):
+    data = json.dumps(body).encode()
+    host, port = server.server_host, server.server_port
+    req = (f"POST /completion HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
+           f"Accept-Encoding: identity\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data
+
+    rec = {"stamps": [], "text": "", "timings": {}, "done": False}
+    out[tag] = rec
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock.sendall(req)
+        buf   = b""
+        carry = b""    # the last five bytes, so a `data: ` split across two reads is counted once
+        while True:
+            block = sock.recv(65536)
+            if not block:
+                break
+            buf += block
+            c = (carry + block).count(b"data: ")
+            if c:
+                rec["stamps"].extend([time.time()] * c)   # every token that arrived with this read, at its instant
+            carry = (carry + block)[-5:]
+    finally:
+        sock.close()
+
+    # the last data line carries the answer's own figures
+    for line in buf.split(b"\n"):
+        if not line.startswith(b"data: "):
             continue
-        d = json.loads(raw[6:])
+        try:
+            d = json.loads(line[6:])
+        except ValueError:
+            continue
         if d.get("content"):
-            stamps.append(time.time())
-            text += d["content"]
+            rec["text"] += d["content"]
         if d.get("timings"):
-            timings = d["timings"]
-    out[tag] = {"stamps": stamps, "text": text, "timings": timings}
-    assert stamps, (tag, "the stream ended without a token")
+            rec["timings"] = d["timings"]
+    rec["done"] = True
+    assert rec["stamps"], (tag, "the stream ended without a token")
 
 
 def stats_of(stamps: list) -> dict:
@@ -159,6 +195,19 @@ def stats_of(stamps: list) -> dict:
         "p99":  gaps[max(0, int(0.99 * (len(gaps) - 1)))] if gaps else 0.0,
         "max":  gaps[-1] if gaps else 0.0,
     }
+
+
+def timeline(stamps: list, t0: float, until: float, step: float = 0.1) -> list:
+    """tokens received per `step` of wall time from `t0` to `until`. A client that reads faster than the model samples
+    can have a socket's worth of tokens in hand, which smears one long stall over its buffer; a count over a window
+    cannot be faked that way, and it is what the production figure (tg_3s/tg after a restore) measures"""
+    n = max(1, int((until - t0) / step) + 1)
+    bins = [0] * n
+    for t in stamps:
+        i = int((t - t0) / step)
+        if 0 <= i < n:
+            bins[i] += 1
+    return bins
 
 
 def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
@@ -201,14 +250,21 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
         t = threading.Thread(target=gen_long)
         t.start()
 
-        # the generating seat is mid-answer when the restore starts, so the two overlap
-        time.sleep(0.2)
+        # the restore starts while the generating seat is mid-answer: on its first token, not on a timer, so the two
+        # overlap however fast this model is
+        deadline = time.time() + 60
+        while not out.get("gen", {}).get("stamps") and time.time() < deadline:
+            time.sleep(0.002)
+        assert out.get("gen", {}).get("stamps"), "the generating seat never produced a token"
+        n_before = len(out["gen"]["stamps"])
+
         t_restore = time.time()
         got = greedy(server, probe, n_predict=8, id_slot=1)
         restore_s = time.time() - t_restore
+        n_at_restore = len(out["gen"]["stamps"])
 
         t.join(timeout=300)
-        assert "gen" in out, "the generation on the generating seat never returned"
+        assert "gen" in out and out["gen"]["done"], "the generation on the generating seat never returned"
     finally:
         server.stop()
 
@@ -218,6 +274,8 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
     print(f"\n[restore-slice {SLICE_MS} ms] restore took {restore_s:.3f} s; the generating seat: "
           f"{gaps['n']} tokens, gap p50 {gaps['p50'] * 1000:.1f} ms, p99 {gaps['p99'] * 1000:.1f} ms, "
           f"max {gaps['max'] * 1000:.1f} ms")
+    print(f"[restore-slice {SLICE_MS} ms] tokens received per 100 ms, from 0.1 s before the restore to 0.2 s after it: "
+          f"{timeline(got_gen['stamps'], t_restore - 0.1, t_restore + restore_s + 0.2)}")
 
     m = RESTORED.search(text)
     assert m, f"precondition: nothing was restored from the record:\n{l2_lines(text)}"
@@ -233,6 +291,9 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
     assert len(got_gen["stamps"]) >= GEN_N // 2, (
         f"precondition: the generating seat produced {len(got_gen['stamps'])} tokens, so the restore did not overlap "
         f"more than a token or two of it: {got_gen['timings']}")
+    assert n_at_restore - n_before >= 2, (
+        f"precondition: the generating seat had produced {n_before} of {n_at_restore} tokens when the restore was "
+        f"issued, so there was nothing for it to have overlapped with")
     assert gaps["max"] <= MAX_GAP_MS / 1000.0, (
         f"the seat that was generating waited {gaps['max'] * 1000:.0f} ms for a token while another seat installed "
         f"{m.group(1)} tokens as {m.group(2)} row groups (budget {MAX_GAP_MS} ms, slice {SLICE_MS} ms, "
