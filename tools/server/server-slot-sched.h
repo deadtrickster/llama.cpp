@@ -207,7 +207,11 @@ struct server_prompt_cache_state {
 
     static constexpr int DEGRADE_MAX = 1; // one rung: the draft state. see degrade_level above
 
-    bool can_degrade() const { return resident && !writing && degrade_level < DEGRADE_MAX && !main_is_partial; }
+    // `loading` is the hold a restore takes on the entry while it installs its bytes into a sequence: shedding the
+    // draft half mid-install would leave the install reading a buffer that has been emptied under it
+    bool can_degrade() const {
+        return resident && !writing && !loading && degrade_level < DEGRADE_MAX && !main_is_partial;
+    }
 
     bool spilled()  const { return !spill_path.empty(); }
     bool mirrored() const { return spilled() && resident; }
@@ -281,15 +285,9 @@ llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0) {
-        // --cache-ram 0 with a disk directory is the disk tier on its own, where no entry may hold RAM: 0 and -1
-        // (no limit) can no longer both mean limit_size = 0
-        this->ram_tier     = limit_size_mib != 0;
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : (size_t) limit_size_mib);
-        this->limit_tokens = limit_tokens;
-        this->disk_dir     = std::move(disk_dir);
-        this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : (size_t) limit_disk_mib);
-    }
+    // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
+    // server-slot-sched.cpp, and an inline body here would need its deleter
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, std::string disk_dir = "", int64_t limit_disk_mib = 0);
 
     ~server_prompt_cache();
 
@@ -474,6 +472,12 @@ struct server_prompt_cache {
     int64_t                                     stage_ttl_ms    = 2000;
     std::atomic<size_t>                         stage_bytes_peak{0};
     int64_t                                     t_last_prune_ms = 0;
+    // [restore-slice] the grouped installs running across loop passes, the next key, and how many have ended but
+    // not been polled. A job holds its entry (`loading`) and its seat for as long as it is here
+    struct l2_install_job;
+    std::vector<std::unique_ptr<l2_install_job>> install_live;
+    uint64_t                                    install_seq  = 0;
+    size_t                                      install_done = 0;
     void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
     void prune_fetches();                                            // drop reads nobody can install (server thread)
     // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept
@@ -915,12 +919,92 @@ struct server_prompt_cache {
     // the stream itself: install_groups() drains it in the record's order
     void begin_rows_read(server_prompt_cache_state & state, cache_pack_store::stream & out);
 
+    // the same read for any list of a record's groups - the draft's rows are their own list in the same store
+    void begin_group_read(const server_prompt_cache_state & state, const std::vector<cache_group_id> & ids,
+            cache_pack_store::stream & out);
+
     // put a grouped entry's state into a sequence: the record's partial first, then its groups in window order.
     // The sequence is emptied first - neither a partial nor a span clears what is there, and a whole-state
     // restore gets that from state_read(). False on a missing or mis-hashing group, after a rollback to empty.
     // `pre` is a read already in flight: drained here, each group installed as its read finished
-    bool install_groups(server_prompt_cache_state & state, llama_context * ctx, llama_context * ctx_dft,
+    bool install_groups(std::list<server_prompt_cache_state>::iterator it, llama_context * ctx, llama_context * ctx_dft,
             llama_seq_id seq_id, cache_pack_store::stream * pre = nullptr);
+
+    //
+    // [restore-slice] a grouped install that runs across loop passes.
+    //
+    // install_groups() is one call, and at production depth it is the whole stall: the phase line's `installed` is
+    // p50 ~500 ms, `total` p99 ~6.5 s, and no other seat decodes while it runs. With a slice budget the same
+    // install machine runs one slice per pass of update_slots(): the seat being filled keeps its sequence (a
+    // half-installed sequence is in no batch, is never saved to the cache and is never evicted), the task that
+    // asked for the restore is deferred with the job's key exactly as a record still being read is, and every
+    // other seat decodes between the slices. A budget of 0 keeps today's single call, from this same machine.
+    //
+    // the top bit of a task's key marks it as a sliced install rather than a staged read
+    static constexpr uint64_t install_key_bit = 1ull << 63;
+
+    // start a sliced install of the entry `it` into `seq_id`, taking over the row read already in flight. The
+    // entry is held (`loading`) for as long as the job lives. The sequence is the whole identity of the job: the
+    // seat it belongs to is whatever sequence holds it, which the server answers (see install_slices)
+    uint64_t install_begin(std::list<server_prompt_cache_state>::iterator it, llama_context * ctx,
+            llama_context * ctx_dft, llama_seq_id seq_id, int lcp_best,
+            std::unique_ptr<cache_pack_store::stream> rows);
+
+    // one pass over the installs in flight: install up to `budget_us` of work in total, and end any job whose seat
+    // is gone or whose task no longer exists (a cancel). `seat_ok` answers whether that sequence is still the seat's,
+    // and `forget` rolls it back for the server, which owns the seats and can tell whether the id still names the
+    // sequence the job started
+    void install_slices(int64_t budget_us, const std::function<bool(llama_seq_id)> & seat_ok,
+            const std::function<void(llama_seq_id)> & forget);
+
+    bool install_in_flight() const {
+        return !install_live.empty();
+    }
+
+    // an install whose seat went away: undo what was written into it and forget the job, so the task that was
+    // waiting for it prefills from the top instead of going on filling a sequence that is no longer its own
+    void install_give_up(uint64_t key);
+
+    // whether this key is a sliced install, and which sequence it is filling
+    bool install_job(uint64_t key, llama_seq_id * seq_id = nullptr) const;
+
+    // whether an install this key names has reached its end (a task may be handed a seat and claim it)
+    bool install_ready(uint64_t key) const;
+
+    // finish the install this key names, for the task that asked for it: install whatever the slices left, and hand
+    // the seat the record. 1 = installed (prompt and the loaded_* cursors are set), 0 = still installing, -1 = the
+    // sequence was rolled back or the install is gone, and the caller prefills
+    int install_claim(uint64_t key, server_prompt & prompt, llama_context * ctx_dft);
+
+    // how many installs reached an end since the last call: each may have a deferred task waiting on it
+    size_t poll_installs();
+
+    // end every install (a model teardown, a shutdown): nothing may be installed after this, and nothing
+    // half-installed is left in a sequence
+    void install_abort_all();
+
+    // the slice budget in microseconds (0 = install in one call)
+    int64_t install_slice_us = 0;
+
+    // one step of a grouped install: run to the end with no deadline (what install_groups() always did), or install
+    // until the deadline and return with the job open. True once the job has reached an end
+    bool install_step(l2_install_job & job, const int64_t * deadline_us);
+
+    // what a finished install logs, once, whoever finished it
+    void install_report(l2_install_job & job);
+
+    // [restore-slice] end a job that will never be claimed: its sequence goes back to empty and the entry it was
+    // holding is released
+    void install_end(l2_install_job & job, bool rollback);
+
+    // a restore went into a sequence: the seat takes the record's group list as its write cursor, and the entry
+    // keeps standing for the file its bytes came from, or leaves with them. Both the one-call install and a
+    // claimed slice end this way, so neither can drift from the other
+    void commit_installed_entry(std::list<server_prompt_cache_state>::iterator it, server_prompt & prompt);
+
+    // the two halves of that, because the whole-state path has the draft's install between them
+    void install_seat_cursor(std::list<server_prompt_cache_state>::iterator it);
+    void install_commit_entry(std::list<server_prompt_cache_state>::iterator it, server_prompt & prompt);
 
     // punch the row groups no record names any more. Driven by the disk budget (trim_disk), not by every drop:
     // a punch costs a syscall per group and the moment it matters is when the tier is full. Nothing before
