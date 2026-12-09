@@ -233,6 +233,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
     // [probe] read-only warmth check, see docs/HARNESS-HINTS.md
     ctx_http.post("/v1/cache/probe",            ex_wrapper(routes.post_cache_probe));
+    // [session-release] a conversation leaves the KV and the prompt cache keeps it. Not registered at all with
+    // the flag off, so an unarmed server answers this path exactly as it answers any unknown one
+    if (routes.session_release_enabled()) {
+        ctx_http.post("/session/release",       ex_wrapper(routes.post_session_release));
+    }
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();

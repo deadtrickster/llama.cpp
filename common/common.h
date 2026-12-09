@@ -938,6 +938,7 @@ struct common_params {
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+    bool session_release  = false; // [session-release] POST /session/release frees a session's cells and keeps its record; see --session-release
 
     // enable built-in tools
     std::vector<std::string> server_tools;

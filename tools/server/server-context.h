@@ -136,6 +136,7 @@ struct server_routes {
     server_http_context::handler_t post_chat_completions_tok;
     server_http_context::handler_t post_control;
     server_http_context::handler_t post_cache_probe;
+    server_http_context::handler_t post_session_release;
     server_http_context::handler_t post_responses_oai;
     server_http_context::handler_t post_responses_tok_oai;
     server_http_context::handler_t post_transcriptions_oai;
@@ -158,6 +159,12 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
+    // [session-release] whether POST /session/release is offered at all. With the flag off the route is not
+    // registered, so a call to it answers exactly as any unknown path does
+    bool session_release_enabled() const {
+        return params.session_release;
+    }
+
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,
@@ -176,6 +183,9 @@ private:
 
     // [probe] POST /v1/cache/probe - a read-only warmth check, see docs/HARNESS-HINTS.md
     std::unique_ptr<server_res_generator> handle_cache_probe(const server_http_req & req);
+
+    // [session-release] POST /session/release - a conversation leaves the KV, the prompt cache keeps it
+    std::unique_ptr<server_res_generator> handle_session_release(const server_http_req & req);
 
     // using unique_ptr to allow late initialization of const
     std::unique_ptr<const server_context_meta> meta;

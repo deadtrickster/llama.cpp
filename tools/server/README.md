@@ -238,6 +238,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
+| `--session-release` | enable POST `/session/release`, which frees a session's KV cells and keeps its prompt in the cache (default: disabled)<br/>(env: LLAMA_ARG_SESSION_RELEASE) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--media-allow-private-urls` | allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses)<br/>(env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS) |
@@ -1329,6 +1330,46 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
     "n_erased": 1745
 }
 ```
+
+### POST `/session/release`: Free a session's KV, keep its prompt
+
+Served only with `--session-release`. Without the flag the route is not registered at all, so the path answers
+exactly as any unknown one does and no request carries a session id.
+
+The caller says a conversation is done for now but may come back: its sequence leaves the KV pool and the prompt
+cache keeps what it holds, so the next turn restores from the cache instead of re-prefilling. The conversation is
+named by the id its own requests carried - the body's `prompt_cache_key`, or else the `X-Session-Id` header.
+
+**Request format**
+
+```json
+{
+    "x_session": "sess-42",
+    "keep": "disk"
+}
+```
+
+`keep` must be `"disk"` - the only kind of release, since the point is that the prompt stays reachable. Dropping
+it is what `POST /slots/{id_slot}?action=erase` is for.
+
+**Response format**
+
+```json
+{
+    "released": 1,
+    "cells_freed": 1745,
+    "kept": "disk"
+}
+```
+
+`released` counts the sequences of that id that left the pool, `cells_freed` the KV cells the pool got back. An
+id the server holds no sequence for answers `404` - that includes the second release of an id, once its
+sequences are gone; nothing moves either way, and the record on disk stays. A sequence of that id that is still
+generating, or parked mid-generation with its cells held, is refused with `409` rather than queued: a release
+that fired into the session's own next turn would free a live conversation, so the caller retries once the
+generation has ended. A sleeping server answers `released: 0` without waking. On a server that has the prompt
+cache disabled altogether (`--cache-ram 0` with no disk tier), a release moves nothing and says so, because
+freeing the cells there would drop the conversation this endpoint exists to keep.
 
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 
