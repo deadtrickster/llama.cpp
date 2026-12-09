@@ -201,11 +201,26 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     });
 
     if (include_grammar) {
-        // The grammar scans for the triggers itself, so the sampler runs it from the first token
-        data.grammar_lazy = false;
+        // A lazy sampler masks only after a trigger, so prose before a call is free while the call itself is
+        // constrained from its own start; a forced call and a response_format keep the strict sampler from token 1
+        const bool lazy_tools = inputs.tool_grammar_lazy && !has_response_format &&
+                                inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
+        data.grammar_lazy = lazy_tools;
         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
         });
+
+        if (lazy_tools) {
+            // The starts the strict scan uses, spelled as sampler triggers: the tool-call tag, and for Qwen3-Coder
+            // the full per-tool opener (never bare <function, which occurs in normal content)
+            data.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<tool_call>" } };
+            if (is_qwen3_coder) {
+                foreach_function(inputs.tools, [&](size_t /*tool_index*/, const json & tool) {
+                    data.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_WORD,
+                                                      "<function=" + tool.at("function").at("name").get<std::string>() + ">" });
+                });
+            }
+        }
     }
 
     return data;

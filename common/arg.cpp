@@ -4862,6 +4862,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
+        {"--tool-grammar-lazy"},
+        {"--no-tool-grammar-lazy"},
+        string_format(
+            "hand the Qwen3-Coder tool grammar to the sampler lazily: it waits for a tool-call start - the "
+            "tool-call tag, or one of the tools' own <function=name> openers - before it masks anything, so prose "
+            "before a call is sampled like an ungrammared reply and --spec-device-round can decide its rounds "
+            "(default: %s)\n"
+            "a forced call (tool_choice=required) and a response_format stay strict from the first token",
+            params.tool_grammar_lazy ? "enabled" : "disabled"
+        ),
+        [](common_params & params, bool value) {
+            params.tool_grammar_lazy = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_GRAMMAR_LAZY"));
+    add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
         [](common_params & params, const std::string & value) {

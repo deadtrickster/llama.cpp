@@ -257,6 +257,7 @@ class ServerProcess:
     spec_adaptive_n_max: bool = False
     spec_device_round: bool = False  # --spec-device-round: the round's verdict from the device's own picks
     spec_device_round_lazy: bool = False  # --spec-device-round-lazy: lazy masks decide rounds until they mask
+    tool_grammar_lazy: bool = False  # --tool-grammar-lazy: the tool grammar masks only once a tool call starts
     spec_cost_depth: int | None = None  # --spec-cost-depth N: pick the draft depth by measured tokens per ms
     spec_draft_n_ubatch: int | None = None
     spec_draft_n_gpu_layer: int | None = None
@@ -590,6 +591,8 @@ class ServerProcess:
             server_args.append("--spec-device-round")
         if self.spec_device_round_lazy:
             server_args.append("--spec-device-round-lazy")
+        if self.tool_grammar_lazy:
+            server_args.append("--tool-grammar-lazy")
         if self.spec_cost_depth:
             server_args.extend(["--spec-cost-depth", self.spec_cost_depth])
         if self.spec_draft_n_ubatch:
