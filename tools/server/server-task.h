@@ -665,6 +665,10 @@ struct server_task_result_metrics : server_task_result {
     uint32_t pool_size = 0;
     uint32_t pool_cells_held = 0;
 
+    // [priority] prompt tokens not yet prefilled, split by the class the request asked for
+    int64_t prefill_queued_interactive = 0;
+    int64_t prefill_queued_batch       = 0;
+
     server_metrics metrics;
 
     virtual json to_json() override;

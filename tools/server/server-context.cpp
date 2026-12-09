@@ -107,9 +107,13 @@ static void read_hint(const json & body, server_task & task) {
 // body field "priority". Absent or unrecognized is interactive, so only an explicit demotion ever loses
 // a pass and a misspelled word is served as if nothing was said. Only --prefill-priority reads it
 static void read_priority(const std::map<std::string, std::string> & headers, const json & body, server_task & task) {
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return s;
+    };
     std::string v;
     for (const auto & h : headers) {
-        if (str_to_lower(h.first) == "x-llama-priority") {
+        if (lower(h.first) == "x-llama-priority") {
             v = h.second;
             break;
         }
@@ -117,7 +121,7 @@ static void read_priority(const std::map<std::string, std::string> & headers, co
     if (v.empty() && body.contains("priority") && body.at("priority").is_string()) {
         v = body.at("priority").get<std::string>();
     }
-    if (str_to_lower(v) == "batch") {
+    if (lower(v) == "batch") {
         task.priority = 1;
     }
 }
@@ -2127,6 +2131,11 @@ public:
     // scrape during a long prefill otherwise waits for the loop: measured 1.5 s on /slots, which is one batch
     std::atomic<uint32_t> pool_size_pub{0};
     std::atomic<uint32_t> pool_cells_held_pub{0};
+
+    // [priority] the same tally the metrics task answers with, published so a scrape during a long
+    // prefill sees the queue the batch is starving instead of zero
+    std::atomic<int64_t> prefill_queued_inter_pub{0};
+    std::atomic<int64_t> prefill_queued_batch_pub{0};
 
     // [fast-read] the rest of what those two endpoints carry, as of the last iteration. Copied under live_mtx, and
     // read by an HTTP thread that could not reach the loop within its deadline
@@ -7522,21 +7531,13 @@ private:
             case SERVER_TASK_TYPE_METRICS:
                 {
                     int n_processing_slots = 0;
-                    // [priority] prompt tokens still to prefill, by the class each request asked for
-                    int64_t prefill_queued[2] = {0, 0};
-
                     for (server_slot & slot : slots) {
                         if (slot.is_processing()) {
                             n_processing_slots++;
                         }
-                        if (slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                                (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
-                            const int64_t left = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
-                            if (left > 0) {
-                                prefill_queued[slot.task->priority ? 1 : 0] += left;
-                            }
-                        }
                     }
+                    int64_t prefill_queued[2];
+                    prefill_queued_by_class(prefill_queued);
                     SRV_DBG("n_processing_slots = %d\n", n_processing_slots);
 
                     auto res = std::make_unique<server_task_result_metrics>();
@@ -8364,12 +8365,31 @@ private:
         return true;
     }
 
+    // [priority] prompt tokens still to prefill, by the class each request asked for: the figure a
+    // router prices a turn against. Used by the metrics task and by publish_live, so both agree
+    void prefill_queued_by_class(int64_t out[2]) const {
+        out[0] = out[1] = 0;
+        for (const server_slot & slot : slots) {
+            if (slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
+                const int64_t left = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
+                if (left > 0) {
+                    out[slot.task->priority ? 1 : 0] += left;
+                }
+            }
+        }
+    }
+
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
     void publish_live() {
         pool_size_pub.store(pool_size());
         pool_cells_held_pub.store((uint32_t) pool_cells_held());
+        int64_t prefill_queued[2];
+        prefill_queued_by_class(prefill_queued);
+        prefill_queued_inter_pub.store(prefill_queued[0]);
+        prefill_queued_batch_pub.store(prefill_queued[1]);
 
         if (!params_base.endpoint_metrics && !params_base.endpoint_slots) {
             return;
@@ -12104,6 +12124,8 @@ void server_routes::init_routes() {
             server_task_result_metrics tmp;
             tmp.pool_size       = ctx_server.pool_size_pub.load();
             tmp.pool_cells_held = ctx_server.pool_cells_held_pub.load();
+            tmp.prefill_queued_interactive = ctx_server.prefill_queued_inter_pub.load();
+            tmp.prefill_queued_batch       = ctx_server.prefill_queued_batch_pub.load();
             {
                 std::lock_guard<std::mutex> lock(ctx_server.live_mtx);
                 tmp.metrics            = ctx_server.live_metrics;
