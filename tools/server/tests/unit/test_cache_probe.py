@@ -232,13 +232,15 @@ PNG_1PX = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAF
            "BJRU5ErkJggg==")
 
 
-def test_a_probe_on_a_multimodal_server_answers_a_chat_body_and_refuses_media():
+def test_a_probe_on_a_multimodal_server_measures_a_chat_body_with_media():
     """The shape letibot sends is /v1/chat/completions with messages and the effort as a chat-template
     kwarg, and production has a projector loaded. The probe has to tokenize that as text: asking
     process_mtmd_prompt() for the ids of a prompt with no media aborts the server
-    (server_tokens::get_tokens asserts !has_mtmd), and a token list built with has_mtmd=true throws the
-    first time anything asks it for a chunk. A body that does carry an image is refused with a 400, and a
-    token id that is not in the vocabulary is too - a probe is never a reason to take the process down."""
+    (server_tokens::get_tokens asserts !has_mtmd). A body that carries an image is measured too - the
+    11:24Z production probe was exactly this body and got a 400, leaving letibot no measurement of the
+    prompt it was about to send. The probe's prompt_tokens must equal the request's, image span and all,
+    and the answer says media:true. A token id that is not in the vocabulary is still a 400 - a probe is
+    never a reason to take the process down."""
     log = server_log_path()
     sp = ServerPreset.tinygemma3()
     sp.n_ctx = 1024
@@ -259,16 +261,23 @@ def test_a_probe_on_a_multimodal_server_answers_a_chat_body_and_refuses_media():
         })
         assert r.status_code == 200, r.body
         assert r.body["prompt_tokens"] > 0, r.body
+        assert r.body["media"] is False, r.body
         print(f"probe chat body on an mmproj server: {r.body['prompt_tokens']} tokens, best {r.body['best']}")
 
-        # a body that carries an image: refused, not measured
-        r = sp.make_request("POST", "/v1/cache/probe", data={
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "what is this"},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_1PX}"}},
-            ]}],
-        })
-        assert r.status_code == 400, (r.status_code, r.body)
+        # a body that carries an image: measured, at the count the real request gets
+        media_body = {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_1PX}"}},
+        ]}]}
+        r = sp.make_request("POST", "/v1/cache/probe", data=media_body)
+        assert r.status_code == 200, (r.status_code, r.body)
+        assert r.body["media"] is True, r.body
+
+        served = sp.make_request("POST", "/v1/chat/completions", data={**media_body, "max_tokens": 1})
+        assert served.status_code == 200, served.body
+        n_req = served.body["usage"]["prompt_tokens"]
+        print(f"probe media body: {r.body['prompt_tokens']} tokens vs request {n_req}")
+        assert r.body["prompt_tokens"] == n_req, (r.body, n_req)
 
         # a token id this model does not have
         r = sp.make_request("POST", "/v1/cache/probe", data={"tokens": [1, 2, -1]})
