@@ -157,17 +157,27 @@ static __device__ __forceinline__ void moe_stage_weights(
     }
 }
 
-// One k-step of activations: BN rows x MOE_F16_KS values, staged by the threads tid >= ROWS.
-// 8 bytes per lane, and a copy: src1 arrives as f16 (moe_f16_stage_src1), so there is no conversion
-// on the staging path at all, and a warp reads four whole 64 B sectors.
+// One k-step of activations: the tile's valid columns x MOE_F16_KS values, staged by the threads
+// tid >= ROWS. 8 bytes per lane, and a copy: src1 arrives as f16 (moe_f16_stage_src1), so there is no
+// conversion on the staging path at all, and a warp reads four whole 64 B sectors.
+//
+// ncols bounds it, and that is the larger win of the two. The tile spec's seam tiles hold whatever
+// columns an expert actually has: at 640 tokens with 512 experts that is ~12 of BN=80, and staging
+// the padding in full measured 13.6 ms against MMQ's 4.0 ms for 6.7x fewer activation rows to read -
+// only possible if the padding was being fetched. Columns past ncols are dropped at the store, and
+// the mma over them costs nothing measurable (the kernel runs ~2.7 TF of the 90 available, and
+// bounding the mma columns alone measured 1.3x *worse*: it adds a per-column branch and saves no
+// bytes), so the bound goes on the staging only.
 template <int BN>
 static __device__ __forceinline__ void moe_stage_act(
         half * sa, const half * x, const int32_t * ids_src1, int64_t sx1,
-        int k0, int krel, int tid) {
+        int k0, int krel, int ncols, int tid) {
     const int idx  = tid - MOE_F16_ROWS;
     const int row0 = idx >> 3, col0 = (idx & 7) << 2;
+    // row0 selects the 16-column group this thread works on, so the bound is per thread; row0 takes
+    // only 4 distinct values within a warp, so at most one warp per group is partly divergent.
 #pragma unroll
-    for (int p = 0; p < BN / 16; ++p) {
+    for (int p = 0; p < BN / 16 && row0 + p * 16 < ncols; ++p) {
         const int row = row0 + p * 16;                       // output column (n) this pass stages
         // [n][k]: one row of this slab is one output column's window of k, read contiguously by the
         // B operand (one 16-half run per lane, the lane index selecting the row - probe-wmap6.cu).
@@ -186,7 +196,7 @@ static __device__ __forceinline__ void moe_stage_act(
 template <int T, int BN>
 static __device__ __forceinline__ void moe_stage_step(
         half * sm, const moe_f16_args & args, const char * wk, const int32_t * ids_src1,
-        int k0, int tid) {
+        int k0, int ncols, int tid) {
     half * sa = sm + MOE_F16_ROWS * MOE_F16_LSTR;
 #pragma unroll
     for (int sub = 0; sub < MOE_F16_KS / 32; ++sub) {
@@ -194,7 +204,7 @@ static __device__ __forceinline__ void moe_stage_step(
             moe_stage_weights<T>(sm + sub * 32, wk, args.sw1, k0 + sub * 32, tid);
         } else {
             moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1,
-                              k0 + sub * 32, sub * 32, tid);
+                              k0 + sub * 32, sub * 32, ncols, tid);
         }
     }
 }
@@ -284,7 +294,7 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
         for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
     }
 
-    moe_stage_step<T, BN>(sm, args, wk, ids_src1, 0, tid);
+    moe_stage_step<T, BN>(sm, args, wk, ids_src1, 0, ncols, tid);
     __syncthreads();
 
     for (int kb = 0; kb < args.nkb; ++kb) {
@@ -307,7 +317,7 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
         // No room to double buffer at KS=128 (60544 B of the 64 KB LDS). Overlap is not what the
         // read-size curve asked for: the load is the long pole either way.
         if (kb + 1 < args.nkb) {
-            moe_stage_step<T, BN>(sm, args, wk, ids_src1, (kb + 1) * MOE_F16_KS, tid);
+            moe_stage_step<T, BN>(sm, args, wk, ids_src1, (kb + 1) * MOE_F16_KS, ncols, tid);
             __syncthreads();
         }
     }
