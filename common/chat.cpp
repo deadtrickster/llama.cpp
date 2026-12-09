@@ -1923,7 +1923,10 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     const common_peg_arena & parser = src_parser.empty() ? content_only : src_parser;
 
     if (src_parser.empty()) {
-        LOG_DBG("No parser definition detected, assuming pure content parser.");
+        // the logger writes what it is given and adds nothing, so a record without its own newline glues the
+        // next one - from whatever thread writes it - onto this line. Log consumers anchor on the record's
+        // start, so a swallowed record is a hole in the log: this one lands in the middle of every decode
+        LOG_DBG("No parser definition detected, assuming pure content parser.\n");
     }
 
     common_chat_input effective_input = input;
