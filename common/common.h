@@ -912,6 +912,7 @@ struct common_params {
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
+    bool tool_grammar_lazy = false; // hand the tool grammar to the sampler lazily: it masks only once a tool call starts
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
     bool sleep_on_ram_pressure = false; // the idle sleep is also gated on the prompt cache being near --cache-ram
 
