@@ -45,7 +45,7 @@ bool ggml_cuda_strata_moe_enabled() {
 #if defined(GGML_USE_HIP)
 
 #define MOE_F16_ROWS 128        // weight rows per block
-#define MOE_F16_KS  128      // values per k-step: 72-136 B per weight row, see the read-size curve
+#define MOE_F16_KS  32       // BISECT: was 128
 #define MOE_F16_LSTR (MOE_F16_KS + 8)   // LDS row stride in halves, padded off the 32-half line
 
 // T: 0 = q8_0, 1 = q5_1, 2 = q4_K, 3 = q5_K.
