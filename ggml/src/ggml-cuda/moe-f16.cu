@@ -248,8 +248,16 @@ static __device__ __forceinline__ void moe_stage_weights(
 }
 
 // One k-step of activations: the tile's valid columns x MOE_F16_KS values, staged by the threads
-// tid >= ROWS. 8 bytes per lane, and a copy: src1 arrives as f16 (moe_f16_stage_src1), so there is no
-// conversion on the staging path at all, and a warp reads four whole 64 B sectors.
+// tid >= ROWS. A copy: src1 arrives as f16 (moe_f16_stage_src1), so there is no conversion on the
+// staging path at all.
+//
+// 16 B per lane, and every load of the step issued before any of them is waited for. This loop used
+// to copy 8 B at a time with a loop bound it could not resolve (`row0 + p*16 < ncols`), so LLVM kept
+// it rolled and each iteration was global_load_b64 -> s_waitcnt vmcnt(0) -> ds_store_b64: one DRAM
+// round trip per 8 B per lane, 40 of the kernel's 43 vmcnt(0) waits. Nothing else can run at that
+// barrier (one block per CU), so the step cost 20 latencies rather than one. The count is now
+// MOE_F16_KS/8 lanes covering a row (a warp reads two whole 256 B rows) and the whole step in
+// flight in registers; the column bound stays, on the store.
 //
 // ncols bounds it, and that is the larger win of the two. The tile spec's seam tiles hold whatever
 // columns an expert actually has: at 640 tokens with 512 experts that is ~12 of BN=80, and staging
@@ -258,31 +266,52 @@ static __device__ __forceinline__ void moe_stage_weights(
 // the mma over them costs nothing measurable (the kernel runs ~2.7 TF of the 90 available, and
 // bounding the mma columns alone measured 1.3x *worse*: it adds a per-column branch and saves no
 // bytes), so the bound goes on the staging only.
+//
+// The geometry comes from MOE_F16_KS rather than from the copy width: TPR lanes cover one row of the
+// slab, so a pass stages NTHR/TPR rows and each thread keeps the same column range in every pass,
+// RPP rows apart. Both divisions are exact for every BN the dispatcher can pick.
 template <int BN>
 static __device__ __forceinline__ void moe_stage_act(
         half * sa, const half * x, const int32_t * ids_src1, int64_t sx1,
-        int k0, int krel, int ncols, int tid) {
+        int k0, int ncols, int tid) {
+    constexpr int ACL  = 8;                        // halves per lane per load, i.e. 16 B
+    constexpr int TPR  = MOE_F16_KS / ACL;         // lanes that cover one row of the slab
+    constexpr int NTHR = 256 - MOE_F16_ROWS;       // threads the block gives the activations
+    constexpr int RPP  = NTHR / TPR;               // slab rows one pass stages
+    constexpr int PASS = BN / RPP;                 // passes over the slab
+    static_assert(MOE_F16_KS % ACL == 0 && NTHR % TPR == 0, "a pass does not tile a slab row");
+    static_assert(BN % RPP == 0, "the passes do not tile the slab");
+
     const int idx  = tid - MOE_F16_ROWS;
-    const int row0 = idx >> 3, col0 = (idx & 7) << 2;
-    // row0 selects the 16-column group this thread works on, so the bound is per thread; row0 takes
-    // only 4 distinct values within a warp, so at most one warp per group is partly divergent.
+    const int row0 = idx / TPR, col0 = (idx % TPR) * ACL;
+    // [n][k]: one row of this slab is one output column's window of k, read contiguously by the
+    // B operand (one 16-half run per lane, the lane index selecting the row - probe-wmap6.cu).
+    // The slab holds one k-step and is reused every step, so col0 and not k0 addresses it.
+    //
+    // Every load of the step is issued before the first store, and each reads a row the id array has
+    // already clamped to a real one (it is filled for all BN slots and junk entries are row 0), so a
+    // dead column still reads inside src1. Row i*RPP of the step is a different src1 row, not the
+    // one sx1 away, because the ids permute them.
+    //
+    // A dead column stages into xstr-ACL, the 16-half tail of its own row that the mma never reads
+    // (it stops at KS), so the store's destination is a select on the offset and not a branch. The
+    // branch is what had LLVM sink each load down next to its own store, one round trip at a time.
+    uint4 rv[PASS];
 #pragma unroll
-    for (int p = 0; p < BN / 16 && row0 + p * 16 < ncols; ++p) {
-        const int row = row0 + p * 16;                       // output column (n) this pass stages
-        // [n][k]: one row of this slab is one output column's window of k, read contiguously by the
-        // B operand (one 16-half run per lane, the lane index selecting the row - probe-wmap6.cu).
-        // krel, not k0, addresses the slab: it holds one k-step and is reused every step, so the
-        // absolute k would walk past the end of it on every step after the first.
-        const half * src = x + (int64_t) ids_src1[row] * sx1 + k0 + col0;
-        *(uint2 *) (sa + row * MOE_F16_XSTR + krel + col0) = *(const uint2 *) src;
+    for (int i = 0; i < PASS; ++i) {
+        rv[i] = *(const uint4 *) (x + (int64_t) ids_src1[row0 + i * RPP] * sx1 + k0 + col0);
+    }
+#pragma unroll
+    for (int i = 0; i < PASS; ++i) {
+        const int row = row0 + i * RPP;
+        *(uint4 *) (sa + row * MOE_F16_XSTR + (row < ncols ? col0 : MOE_F16_XSTR - ACL)) = rv[i];
     }
 }
 
 
-// One k-step is KS values of each row. The weights now do that in one call, because the region they
-// read is chosen to be exactly one k-step wide; the activations keep stepping in 32-value slices,
-// which is the width their 8-bytes-per-lane copy is built around. The two groups are no longer in
-// lockstep inside the step, but nothing outside it depends on that - only the barriers do.
+// One k-step is KS values of each row, in one call for both operands: the region each reads is
+// chosen to be exactly one k-step wide, so there is no stepping left inside the step and nothing
+// outside it depends on the order the two groups issue their loads in - only the barriers do.
 template <int T, int BN>
 static __device__ __forceinline__ void moe_stage_step(
         half * sm, const moe_f16_args & args, const char * wk, const int32_t * ids_src1,
@@ -290,11 +319,8 @@ static __device__ __forceinline__ void moe_stage_step(
     if (tid < MOE_F16_ROWS) {
         moe_stage_weights<T>(sm, wk, args.sw1, k0, tid);
     } else {
-        half * sa = sm + MOE_F16_ROWS * MOE_F16_LSTR;
-#pragma unroll
-        for (int sub = 0; sub < MOE_F16_KS / 32; ++sub) {
-            moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1, k0 + sub * 32, sub * 32, ncols, tid);
-        }
+        moe_stage_act<BN>(sm + MOE_F16_ROWS * MOE_F16_LSTR, args.src1, ids_src1, args.sx1,
+                          k0, ncols, tid);
     }
 }
 
