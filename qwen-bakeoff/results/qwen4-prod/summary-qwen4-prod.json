@@ -1,0 +1,64 @@
+{
+ "tag": "qwen4-prod",
+ "quality": {
+  "n": 20,
+  "correct": 20,
+  "finished": 20,
+  "accuracy": 1.0
+ },
+ "agent": {
+  "n": 18,
+  "ok": 18,
+  "finished": 18,
+  "accuracy": 1.0,
+  "mean_turns": 2.61,
+  "mean_tool_calls": 2.61
+ },
+ "reasoning_tokens": {
+  "quality_mean": 292.9,
+  "quality_p90": 663,
+  "agent_mean": 19.11
+ },
+ "wall_s": {
+  "quality_mean": 6.48,
+  "quality_p90": 12.07,
+  "quality_total": 129.6,
+  "agent_mean": 3.24,
+  "agent_p90": 4.2,
+  "agent_total": 58.4
+ },
+ "never_finished": {
+  "quality": 0,
+  "agent": 0
+ },
+ "throughput": {
+  "8k_x1": {
+   "prefill_tps": 3590.04,
+   "decode_tps": 96.98,
+   "prefill_tps_aggregate": null,
+   "wall_s": 4.01
+  },
+  "8k_x3": {
+   "prefill_tps": 1775.15,
+   "decode_tps": 34.56,
+   "prefill_tps_aggregate": 4195.88,
+   "wall_s": 13.02
+  },
+  "32k_x1": {
+   "prefill_tps": 3371.67,
+   "decode_tps": 89.88,
+   "prefill_tps_aggregate": null,
+   "wall_s": 12.36
+  },
+  "32k_x3": {
+   "prefill_tps": 1499.35,
+   "decode_tps": 14.89,
+   "prefill_tps_aggregate": 3547.56,
+   "wall_s": 46.43
+  }
+ },
+ "quality_per_minute": {
+  "agent_tasks_ok_per_min": 18.49,
+  "quality_pct_per_min": 46.3
+ }
+}

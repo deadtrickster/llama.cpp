@@ -36,7 +36,20 @@ except Exception as e:
 
 
 def norm(s):
-    return re.sub(r"[\s,]+", "", (s or "")).lower()
+    s = s or ""
+    # LaTeX is the usual way a correct fraction gets written: \frac{5}{14}, \dfrac{5}{14}
+    s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"\1/\2", s)
+    return re.sub(r"[\s,]+|\\[()\[\]]", "", s).lower()
+
+
+NUM_WORDS = {0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+             7: "seven", 8: "eight", 9: "nine", 10: "ten", 21: "twenty-one", 30: "thirty"}
+
+
+def has_num(text, n):
+    """A correct answer may spell the number out ('Five minutes')."""
+    t = (text or "").lower()
+    return re.search(r"\b%d\b" % n, t) is not None or re.search(r"\b%s\b" % NUM_WORDS.get(n, "\0"), t) is not None
 
 
 def pick_code(text, lang):
@@ -68,9 +81,32 @@ PY_TYPES = ("ns", "collections", "itertools", "math", "re", "TypeVar", "Optional
             "Dict", "Tuple", "Any", "Counter", "deque")
 
 
-def python_check(code, tests_src):
-    ok, out = py_run(code, tests_src)
+def python_check(code, tests_src, timeout=30):
+    ok, out = py_run(code, tests_src, timeout=timeout)
     return ok, {"detail": out.strip()[:300]}
+
+
+def python_blocks(text):
+    """Every python fenced block in order - a good answer often quotes the broken code first.
+    An answer with no fence at all is graded as one block (some models return raw code)."""
+    blocks = re.findall(r"```([A-Za-z0-9_+-]*)\n?(.*?)```", text or "", re.S)
+    out = [b for t, b in blocks if t.lower() in ("python", "py")]
+    if out:
+        return out
+    if blocks:
+        return [b for t, b in blocks]
+    return [text or ""]
+
+
+def py_pass_any(text, tests_src, timeout=30):
+    """True if ANY python block in the answer passes; the fix need not be the first block."""
+    last = {}
+    for code in python_blocks(text):
+        ok, det = python_check(code, tests_src, timeout=timeout)
+        if ok:
+            return True, det
+        last = det
+    return False, last or {"note": "no python code in the answer"}
 
 
 # ------------------------------------------------------------------ checks
@@ -80,12 +116,12 @@ def c_48271(text):
 
 
 def c_train(text):
-    return re.search(r"\b3\b", text or "") is not None and "hour" in (text or "").lower(), {}
+    return has_num(text, 3) and "hour" in (text or "").lower(), {}
 
 
 def c_roots(text):
     t = (text or "").lower()
-    return bool(re.search(r"(x\s*=\s*1\b|=\s*1\s*,|1\s*,\s*3)", t) and re.search(r"\b3\b", t)), {}
+    return bool(re.search(r"(x\s*=\s*1\b|=\s*1\s*,|1\s*,\s*3)", t) and has_num(t, 3)), {}
 
 
 def c_17fact(text):
@@ -109,7 +145,7 @@ def c_pow5(text):
 
 
 def c_two_sum(text):
-    return python_check(pick_code(text, "python"), """
+    return py_pass_any(text, """
         f = ns['two_sum']
         for nums, tgt, want in [([2,7,11,15],9,{0,1}), ([3,2,4],6,{1,2}), ([3,3],6,{0,1}), ([1,5,1,5],10,{1,3})]:
             got = f(list(nums), tgt)
@@ -157,7 +193,7 @@ def c_bash_logs(text):
 
 
 def c_ipv4(text):
-    return python_check(pick_code(text, "python"), """
+    return py_pass_any(text, """
         cands = [k for k, v in ns.items() if callable(v) and not k.startswith('_') and k not in
                  ('TypeVar','Optional','List','Dict','Tuple','Any','Counter','deque')]
         out.append(('has function', bool(cands)))
@@ -184,7 +220,7 @@ def c_fib(text):
     t = (text or "").lower()
     diag = any(k in t for k in ("exponential", "o(2^", "recursion tree", "recompute", "overlapping",
                                 "memo", "cache", "same subproblem"))
-    ok, det = python_check(pick_code(text, "python"), """
+    ok, det = py_pass_any(text, """
         cands = [k for k, v in ns.items() if callable(v) and not k.startswith('_') and k not in
                  ('TypeVar','Optional','List','Dict','Tuple','Any','Counter','deque')]
         out.append(('has function', bool(cands)))
@@ -192,7 +228,7 @@ def c_fib(text):
             f = ns[cands[-1]]
             out.append(('f(10)=55', f(10) == 55))
             out.append(('f(200) fast', f(200) is not None))
-        """)
+        """, timeout=8)
     return (ok and diag), {"code_ok": ok, "diagnosis": diag, "detail": det.get("detail")}
 
 
@@ -203,25 +239,28 @@ def c_sql(text):
 
 
 def c_minstack(text):
-    return python_check(pick_code(text, "python"), """
+    return py_pass_any(text, """
         cls = [k for k, v in ns.items() if isinstance(v, type) and not k.startswith('_')]
         out.append(('found class', bool(cls)))
         if cls:
             C = ns[cls[-1]]
             s = C()
+            def qmin(st):
+                for name in ('getMin', 'get_min', 'min', 'minimum', 'getMinimum', 'peek_min'):
+                    if hasattr(st, name):
+                        return getattr(st, name)()
+                raise AttributeError('no minimum method')
             for v, want in [(5,5),(2,2),(7,2),(1,1)]:
                 s.push(v)
-                got = s.getMin() if hasattr(s, 'getMin') else s.min()
-                out.append(('min after push %d' % v, got == want))
+                out.append(('min after push %d' % v, qmin(s) == want))
             s.pop()
-            got = s.getMin() if hasattr(s, 'getMin') else s.min()
-            out.append(('min after pop', got == 2))
+            out.append(('min after pop', qmin(s) == 2))
             s.pop(); s.pop(); s.pop()
         """)
 
 
 def c_apples(text):
-    return re.search(r"\b9\b", text or "") is not None, {}
+    return has_num(text, 9), {}
 
 
 def c_bloops(text):
@@ -231,12 +270,12 @@ def c_bloops(text):
 
 def c_river(text):
     t = (text or "").lower()
-    return ("goat" in t and "cabbage" in t and re.search(r"\b7\b", t) is not None), {}
+    return ("goat" in t and "cabbage" in t and has_num(t, 7)), {}
 
 
 def c_widgets(text):
     t = (text or "").lower()
-    return re.search(r"\b5\b", t) is not None and ("minute" in t or "min" in t), {}
+    return has_num(t, 5) and ("minute" in t or "min" in t), {}
 
 
 def c_mirror(text):

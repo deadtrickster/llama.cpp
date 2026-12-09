@@ -1,0 +1,783 @@
+[
+{
+"id": "find-largest",
+"prompt": "In this workspace, which file is the largest? Answer with the file name and its size in bytes.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "The largest file is **`data/alpha.bin`**, with a size of **3,145,728 bytes** (3 MiB).\n\nFor comparison:\n- `data/beta.bin` \u2014 1,048,576 bytes\n- `notes.txt` \u2014 6 bytes",
+"turns": 1,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "find . -type f -not -path './.git/*' -printf '%s %p\\n' | sort -rn | head -20"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 126,
+"wall_s": 2.2,
+"grade": {
+"ok": true,
+"state": {
+"answer_ok": true
+},
+"tools_used": [
+"bash"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "fix-function",
+"prompt": "calc.py has a bug: average() returns the wrong value. Fix average() so that `python3 check.py` passes. Then report the value it prints.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Fixed. The bug was dividing by `len(xs) + 1` instead of `len(xs)`. `python3 check.py` now passes and prints:\n\n```\nok 2.0\n```",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "calc.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "check.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "calc.py",
+"content": "def average(xs):\n    total = 0\n    for x in xs:\n        total += x\n    return total / len(xs)\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 check.py"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 193,
+"wall_s": 3.2,
+"grade": {
+"ok": true,
+"state": {
+"check_py_passes": true
+},
+"tools_used": [
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "edit-config",
+"prompt": "In config.ini set retries to 7 and enable debug. Then confirm the two values.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Done. Both changes are in `config.ini` and confirmed by re-reading the file:\n\n- `retries = 7` (was 3) in the `[main]` section\n- `debug = true` (was false) in the `[log]` section",
+"turns": 3,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "config.ini"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "config.ini",
+"content": "[main]\nhost = localhost\nretries = 7\n\n[log]\ndebug = true\nlevel = info\n"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "config.ini"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 175,
+"wall_s": 2.7,
+"grade": {
+"ok": true,
+"state": {
+"config_ok": true
+},
+"tools_used": [
+"read",
+"write",
+"read"
+],
+"n_tool_calls": 3
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "grep-symbol",
+"prompt": "Which file defines the function frobnicate, and on which line? Answer as path:line.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "src/b.py:4",
+"turns": 1,
+"tool_calls": [
+{
+"name": "grep",
+"args": {
+"pattern": "def frobnicate"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 37,
+"wall_s": 0.9,
+"grade": {
+"ok": true,
+"state": {
+"answer_ok": true
+},
+"tools_used": [
+"grep"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "count-errors",
+"prompt": "How many lines of app.log contain the word ERROR? Answer with the number.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "29",
+"turns": 1,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "grep -c ERROR app.log"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 36,
+"wall_s": 0.8,
+"grade": {
+"ok": true,
+"state": {
+"expected": 29
+},
+"tools_used": [
+"bash"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "create-file",
+"prompt": "Create out/answer.txt whose exact content is the number 42 followed by a single newline. Then say done.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "done",
+"turns": 1,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "mkdir -p out && printf '42\\n' > out/answer.txt && od -c out/answer.txt"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 53,
+"wall_s": 1.0,
+"grade": {
+"ok": true,
+"state": {
+"file_ok": true
+},
+"tools_used": [
+"bash"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "csv-sum",
+"prompt": "sum the `amount` column of data.csv (header row included, first column is amount). Answer with the integer.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "**100**\n\n(10 + 25 + 7 + 58 = 100)",
+"turns": 1,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "data.csv"
+}
+}
+],
+"reasoning_tokens": 16,
+"completion_tokens": 70,
+"wall_s": 1.4,
+"grade": {
+"ok": true,
+"state": {
+"expected": 100
+},
+"tools_used": [
+"read"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "move-files",
+"prompt": "Move every *.txt file in the workspace root into a new directory done/. Report how many files you moved.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Done. I moved **2 files** (`one.txt` and `two.txt`) from the workspace root into the new `done/` directory.",
+"turns": 2,
+"tool_calls": [
+{
+"name": "glob",
+"args": {
+"pattern": "*.txt"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "mkdir -p done && mv one.txt two.txt done/ && ls done/"
+}
+}
+],
+"reasoning_tokens": 15,
+"completion_tokens": 117,
+"wall_s": 2.0,
+"grade": {
+"ok": true,
+"state": {
+"done_ok": true
+},
+"tools_used": [
+"glob",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "json-field",
+"prompt": "What version does package.json declare, and how many dependencies does it list? Answer as '<version> <count>'.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "2.4.1 4",
+"turns": 1,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "package.json"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 35,
+"wall_s": 1.0,
+"grade": {
+"ok": true,
+"state": {
+"expected": "2.4.1 4"
+},
+"tools_used": [
+"read"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "fix-script",
+"prompt": "run.py is supposed to write the input text upper-cased into output.txt, but running it fails. Fix it, run it, and report the content of output.txt.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Fixed and ran successfully.\n\n**The bug:** `run.py` called `text.upped()`, which doesn't exist (would raise `AttributeError`). The correct string method is `upper()`.\n\n**Result:** The script now runs cleanly, and `output.txt` contains:\n\n```\nHELLO AGENT\n```",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "run.py"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "ls -la"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "run.py",
+"content": "text = open('input.txt').read()\nopen('output.txt', 'w').write(text.upper())\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 run.py && cat output.txt"
+}
+}
+],
+"reasoning_tokens": 17,
+"completion_tokens": 257,
+"wall_s": 4.2,
+"grade": {
+"ok": true,
+"state": {
+"output_ok": true
+},
+"tools_used": [
+"read",
+"bash",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "todo-audit",
+"prompt": "How many distinct files under this workspace contain the marker TODO? Answer with the number and the file names.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "**3 distinct files** contain the marker `TODO`:\n\n1. `a.py` \u2014 `# TODO: one`\n2. `pkg/d.js` \u2014 `// TODO: two`\n3. `e.md` \u2014 `TODO`\n\n(The other files, `b.py` and `pkg/c.py`, do not contain the marker.)",
+"turns": 2,
+"tool_calls": [
+{
+"name": "grep",
+"args": {
+"pattern": "TODO"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "grep -rl TODO . ; echo ---; find . -type f | head -50"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 146,
+"wall_s": 2.5,
+"grade": {
+"ok": true,
+"state": {
+"expected": 3
+},
+"tools_used": [
+"grep",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "top-ip",
+"prompt": "Which client IP appears most often in access.log, and how many times? Answer as '<ip> <count>'.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "**10.0.0.7 30**\n\nIt appears 30 times in access.log, more than any other IP (the next most frequent, 10.0.0.5 and 10.0.0.4, each appear 12 times).",
+"turns": 2,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls; head -5 access.log 2>/dev/null"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "awk '{print $1}' access.log | sort | uniq -c | sort -rn | head -3"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 150,
+"wall_s": 2.7,
+"grade": {
+"ok": true,
+"state": {
+"expected": "10.0.0.7 30"
+},
+"tools_used": [
+"bash",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "h-crash-triage",
+"prompt": "report.py crashes on the data. Run it, find out why, make it work for every record (a record may carry the amount under `amount` or under `total`; records whose amount is not a number must be skipped), and report the final total.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Done. Here's what happened:\n\n**The crash:** `report.py` failed with `KeyError: 'amount'` on record 2, because that record stores its value under `total` instead of `amount`.\n\n**The fix:** The script now:\n1. Looks up the value under `amount`, falling back to `total` if absent.\n2. Skips any record whose value isn't a number (e.g., record 5 with `\"n/a\"` \u2014 which would have crashed the addition even after fixing the KeyError).\n\n**Result:** `total 97` (10 + 25 + 7 + 12 + 3 + 40, with the `\"n/a\"` record skipped).",
+"turns": 6,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "report.py"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "ls -la"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "records.jsonl"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 report.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "report.py",
+"content": "import json\n\ntotal = 0\nfor line in open('records.jsonl'):\n    rec = json.loads(line)\n    # amount may be under 'amount' or 'total'\n    value = rec.get('amount', rec.get('total'))\n    # skip records whose amount is not a number\n    if not isinstance(value, (int, float)) or isinstance(value, bool):\n        continue\n    total += value\nprint('total', total)\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 report.py"
+}
+}
+],
+"reasoning_tokens": 55,
+"completion_tokens": 534,
+"wall_s": 7.8,
+"grade": {
+"ok": true,
+"state": {
+"expected_total": 97
+},
+"tools_used": [
+"read",
+"bash",
+"read",
+"bash",
+"write",
+"bash"
+],
+"n_tool_calls": 6
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "h-refactor-rename",
+"prompt": "Rename the function `old_name` to `new_name` everywhere it is used (this is a real rename: no file may still mention the old name), and make `python3 run.py` pass.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Done. I renamed `old_name` to `new_name` in all three files (`lib.py`, `app.py`, `run.py`), verified no file mentions the old name anymore, and `python3 run.py` passes with output `ok 3`.",
+"turns": 3,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "grep -rn \"old_name\" . ; echo ---; ls"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "cat app.py lib.py run.py"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "sed -i 's/old_name/new_name/g' app.py lib.py run.py && grep -rn \"old_name\" . ; python3 run.py"
+}
+}
+],
+"reasoning_tokens": 18,
+"completion_tokens": 204,
+"wall_s": 3.3,
+"grade": {
+"ok": true,
+"state": {
+"grep_old_name": 1
+},
+"tools_used": [
+"bash",
+"bash",
+"bash"
+],
+"n_tool_calls": 3
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "h-log-window",
+"prompt": "In events.log, find the FIRST and the LAST line that contains TIMEOUT and report their timestamps exactly as they appear (the log mixes two timestamp formats).",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Found exactly two lines containing TIMEOUT in events.log:\n\n- **First** (line 38): `2025-01-02 13:19:00` \u2014 in the `YYYY-MM-DD HH:MM:SS` format\n- **Last** (line 213): `[17/Jan/2025:20:36:00]` \u2014 in the `[DD/Mon/YYYY:HH:MM:SS]` format\n\nSo the timestamps exactly as they appear are:\n1. First: **`2025-01-02 13:19:00`**\n2. Last: **`17/Jan/2025:20:36:00`** (wrapped in brackets)",
+"turns": 2,
+"tool_calls": [
+{
+"name": "grep",
+"args": {
+"pattern": "TIMEOUT",
+"path": "events.log"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "grep -n TIMEOUT events.log | head -1; grep -n TIMEOUT events.log | tail -1"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 265,
+"wall_s": 3.9,
+"grade": {
+"ok": true,
+"state": {},
+"tools_used": [
+"grep",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "h-aggregate-csv",
+"prompt": "In sales.csv report two things: the total amount for region eu, and which category has the highest total inside region eu. Answer as '<total> <category>'.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "**185 games**\n\n- EU total: 30 + 45 + 25 + 10 + 60 + 15 = 185\n- EU category totals: games 70, tools 60, books 45, food 10 \u2192 games is highest",
+"turns": 2,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "sales.csv"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "awk -F, '$2==\"eu\"{t+=$3; c[$1]+=$3} END{print t; for(k in c) print k, c[k]}' sales.csv"
+}
+}
+],
+"reasoning_tokens": 69,
+"completion_tokens": 231,
+"wall_s": 3.6,
+"grade": {
+"ok": true,
+"state": {
+"expected": "185 games"
+},
+"tools_used": [
+"read",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "h-implement-and-test",
+"prompt": "lib.py has a stub for chunk_ranges(n, size). Implement it to the docstring's contract and make `python3 test_lib.py` pass.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "Done. `chunk_ranges` now raises `ValueError` for `size <= 0` and otherwise builds chunks with `range(0, n, size)`, clamping each end at `n` via `min(start + size, n)`. `python3 test_lib.py` passes (prints `ok`).",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "lib.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "test_lib.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "lib.py",
+"content": "def chunk_ranges(n, size):\n    \"\"\"Return [(start, end), ...] covering range(0, n) in chunks of `size`.\n    The last chunk is truncated at n. n == 0 returns [].\n    size <= 0 raises ValueError.\n    \"\"\"\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    return [(start, min(start + size, n)) for start in range(0, n, size)]\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 test_lib.py"
+}
+}
+],
+"reasoning_tokens": 0,
+"completion_tokens": 288,
+"wall_s": 4.2,
+"grade": {
+"ok": true,
+"state": {},
+"tools_used": [
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "qwen4-prod"
+},
+{
+"id": "h-shell-report",
+"prompt": "The workspace has many part-XXX-YYY.txt files, each holding one line `value: N`. Sum N over the files whose YYY part is an odd number, and report the total.",
+"effort": null,
+"finished": true,
+"answered": true,
+"answer": "**Total: 178**\n\nI summed the `value: N` lines from all 26 files whose YYY part is odd (1, 3, or 5 \u2014 the third field cycles through 0\u20136, so odd values are 1, 3, 5). The individual values (2, 4, 6, 9, 11, 13, 3, 5, 7, 10, 12, 1, 4, 6, 8, 11, 13, 2, 5, 7, 9, 12, 1, 3, 6, 8) add up to **178**.",
+"turns": 7,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls part-*.txt | head -20; ls part-*.txt | wc -l"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "total=0; for f in part-*-*-[13579].txt; do v=$(sed 's/.*: *//' \"$f\"); total=$((total+v)); done; echo $total"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "ls part-*.txt | tail -10; ls | head"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "total=0; for f in $(ls part-*.txt | awk -F'-' '$3 ~ /^[13579]$/'); do v=$(sed 's/.*: *//' \"$f\"); total=$((total+v)); done; echo $total"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "ls part-*.txt | awk -F'-' '{print $3}' | sort -u; cat part-001-1.txt"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "total=0; for f in $(ls part-*.txt | awk -F'-' '$3 ~ /^[135]\\.txt$/'); do v=$(sed 's/.*: *//' \"$f\"); total=$((total+v)); done; echo $total"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "for f in $(ls part-*.txt | awk -F'-' '$3 ~ /^[135]\\.txt$/'); do echo \"$f $(cat $f)\"; done"
+}
+}
+],
+"reasoning_tokens": 154,
+"completion_tokens": 752,
+"wall_s": 11.0,
+"grade": {
+"ok": true,
+"state": {
+"expected": 178
+},
+"tools_used": [
+"bash",
+"bash",
+"bash",
+"bash",
+"bash",
+"bash",
+"bash"
+],
+"n_tool_calls": 7
+},
+"error": null,
+"tag": "qwen4-prod"
+}
+]

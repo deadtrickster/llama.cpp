@@ -1,0 +1,200 @@
+[
+ {
+  "i": 0,
+  "cat": "math",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 494,
+  "wall_s": 8.43
+ },
+ {
+  "i": 1,
+  "cat": "math",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 165,
+  "wall_s": 4.79
+ },
+ {
+  "i": 2,
+  "cat": "math",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 190,
+  "wall_s": 5.51
+ },
+ {
+  "i": 3,
+  "cat": "math",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 434,
+  "wall_s": 8.41
+ },
+ {
+  "i": 4,
+  "cat": "math",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 107,
+  "wall_s": 3.99
+ },
+ {
+  "i": 5,
+  "cat": "math",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 292,
+  "wall_s": 8.85
+ },
+ {
+  "i": 6,
+  "cat": "math",
+  "correct": true,
+  "note": {
+   "missing": []
+  },
+  "finished": true,
+  "reasoning_tokens": 167,
+  "wall_s": 6.12
+ },
+ {
+  "i": 7,
+  "cat": "code",
+  "correct": true,
+  "note": {
+   "detail": "[[\"case [2, 7, 11, 15]/9\", true], [\"case [3, 2, 4]/6\", true], [\"case [3, 3]/6\", true], [\"case [1, 5, 1, 5]/10\", true]]"
+  },
+  "finished": true,
+  "reasoning_tokens": 131,
+  "wall_s": 4.23
+ },
+ {
+  "i": 8,
+  "cat": "code",
+  "correct": true,
+  "note": {
+   "detail": "OK\n"
+  },
+  "finished": true,
+  "reasoning_tokens": 338,
+  "wall_s": 9.9
+ },
+ {
+  "i": 9,
+  "cat": "code",
+  "correct": true,
+  "note": {
+   "cmd": "find /tmp/tmpq4xjo25f/var/log -type f -printf '%s %p\\n' | sort -rn | head -5",
+   "out": "9000 /tmp/tmpq4xjo25f/var/log/nginx/b.log\n8000 /tmp/tmpq4xjo25f/var/log/f.log\n7000 /tmp/tmpq4xjo25f/var/log/d.log\n5000 /tmp/tmpq4xjo25f/var/log/a.log\n3000 /tmp/tmpq4xjo25f/var/log/e.log\n",
+   "rc": 0
+  },
+  "finished": true,
+  "reasoning_tokens": 197,
+  "wall_s": 5.01
+ },
+ {
+  "i": 10,
+  "cat": "code",
+  "correct": true,
+  "note": {
+   "detail": "[[\"has function\", true], [\"valid addrs\", true], [\"reject '256.1.1.1'\", true], [\"reject '1.2.3'\", true], [\"reject 'a.b.c.d'\", true], [\"reject '1.2.3.4.5'\", true], [\"reject ''\", true]]"
+  },
+  "finished": true,
+  "reasoning_tokens": 573,
+  "wall_s": 14.74
+ },
+ {
+  "i": 11,
+  "cat": "code",
+  "correct": true,
+  "note": {
+   "code_ok": true,
+   "diagnosis": true,
+   "detail": "[[\"has function\", true], [\"f(10)=55\", true], [\"f(200) fast\", true]]"
+  },
+  "finished": true,
+  "reasoning_tokens": 468,
+  "wall_s": 20.68
+ },
+ {
+  "i": 12,
+  "cat": "code",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 205,
+  "wall_s": 5.46
+ },
+ {
+  "i": 13,
+  "cat": "code",
+  "correct": true,
+  "note": {
+   "detail": "[[\"found class\", true], [\"min after push 5\", true], [\"min after push 2\", true], [\"min after push 7\", true], [\"min after push 1\", true], [\"min after pop\", true]]"
+  },
+  "finished": true,
+  "reasoning_tokens": 108,
+  "wall_s": 5.92
+ },
+ {
+  "i": 14,
+  "cat": "reason",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 121,
+  "wall_s": 3.8
+ },
+ {
+  "i": 15,
+  "cat": "reason",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 51,
+  "wall_s": 1.79
+ },
+ {
+  "i": 16,
+  "cat": "reason",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 980,
+  "wall_s": 22.34
+ },
+ {
+  "i": 17,
+  "cat": "reason",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 52,
+  "wall_s": 1.59
+ },
+ {
+  "i": 18,
+  "cat": "reason",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 120,
+  "wall_s": 3.77
+ },
+ {
+  "i": 19,
+  "cat": "reason",
+  "correct": true,
+  "note": {},
+  "finished": true,
+  "reasoning_tokens": 232,
+  "wall_s": 9.35
+ }
+]

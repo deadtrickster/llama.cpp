@@ -1,0 +1,39 @@
+{
+ "tag": "q38-low",
+ "quality": {
+  "n": 20,
+  "correct": 20,
+  "finished": 20,
+  "accuracy": 1.0
+ },
+ "agent": {
+  "n": 12,
+  "ok": 12,
+  "finished": 12,
+  "accuracy": 1.0,
+  "mean_turns": 2.17,
+  "mean_tool_calls": 2.17
+ },
+ "reasoning_tokens": {
+  "quality_mean": 271.25,
+  "quality_p90": 494,
+  "agent_mean": 69.25
+ },
+ "wall_s": {
+  "quality_mean": 7.73,
+  "quality_p90": 14.74,
+  "quality_total": 154.7,
+  "agent_mean": 4.51,
+  "agent_p90": 7.2,
+  "agent_total": 54.1
+ },
+ "never_finished": {
+  "quality": 0,
+  "agent": 0
+ },
+ "throughput": {},
+ "quality_per_minute": {
+  "agent_tasks_ok_per_min": 13.31,
+  "quality_pct_per_min": 38.8
+ }
+}

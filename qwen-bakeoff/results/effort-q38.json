@@ -1,0 +1,168 @@
+{
+ "label": "q38",
+ "levels": [
+  "low",
+  "medium",
+  "xhigh"
+ ],
+ "render": {
+  "default": {
+   "chars": 297,
+   "tokens": 53,
+   "head": "<|im_start|>system\\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and pri",
+   "first_ids": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716,
+    310,
+    830,
+    11553,
+    13
+   ]
+  },
+  "low": {
+   "chars": 226,
+   "tokens": 41,
+   "head": "<|im_start|>system\\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_",
+   "first_ids": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716,
+    310,
+    3238,
+    13,
+    13262
+   ]
+  },
+  "medium": {
+   "chars": 60,
+   "tokens": 11,
+   "head": "<|im_start|>user\\nhi<|im_end|>\\n<|im_start|>assistant\\n<think>\\n",
+   "first_ids": [
+    248045,
+    846,
+    198,
+    5834,
+    248046,
+    198,
+    248045,
+    74455,
+    198,
+    248068,
+    198
+   ]
+  },
+  "xhigh": {
+   "chars": 297,
+   "tokens": 53,
+   "head": "<|im_start|>system\\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and pri",
+   "first_ids": [
+    248045,
+    8678,
+    198,
+    24342,
+    286,
+    4879,
+    369,
+    716,
+    310,
+    830,
+    11553,
+    13
+   ]
+  }
+ },
+ "runs": [
+  {
+   "level": "low",
+   "prompt": "A train leaves A at 60 km/h, another leaves B 340 km away at",
+   "reasoning_tokens": 197,
+   "completion_tokens": 204,
+   "wall_s": 4.67,
+   "finish_reason": "stop",
+   "answer_starts": "**3**"
+  },
+  {
+   "level": "low",
+   "prompt": "Write a Python function that returns the two indices adding ",
+   "reasoning_tokens": 186,
+   "completion_tokens": 306,
+   "wall_s": 6.79,
+   "finish_reason": "stop",
+   "answer_starts": "```python\ndef two_sum(nums: list[int], target: int) -> list[int]:\n    seen = {}\n"
+  },
+  {
+   "level": "low",
+   "prompt": "A farmer must ferry a wolf, a goat and a cabbage; the boat c",
+   "reasoning_tokens": 3195,
+   "completion_tokens": 4027,
+   "wall_s": 80.62,
+   "finish_reason": "stop",
+   "answer_starts": "# The Wolf, Goat, and Cabbage Problem\n\n## The Shortest Sequence (7 crossings)\n\n|"
+  },
+  {
+   "level": "medium",
+   "prompt": "A train leaves A at 60 km/h, another leaves B 340 km away at",
+   "reasoning_tokens": 265,
+   "completion_tokens": 489,
+   "wall_s": 9.19,
+   "finish_reason": "stop",
+   "answer_starts": "## Setting Up the Problem\n\nLet **t** = hours elapsed since the first train's dep"
+  },
+  {
+   "level": "medium",
+   "prompt": "Write a Python function that returns the two indices adding ",
+   "reasoning_tokens": 302,
+   "completion_tokens": 446,
+   "wall_s": 9.61,
+   "finish_reason": "stop",
+   "answer_starts": "```python\ndef two_sum(nums: list[int], target: int) -> list[int]:\n    seen: dict"
+  },
+  {
+   "level": "medium",
+   "prompt": "A farmer must ferry a wolf, a goat and a cabbage; the boat c",
+   "reasoning_tokens": 3452,
+   "completion_tokens": 4327,
+   "wall_s": 88.91,
+   "finish_reason": "stop",
+   "answer_starts": "# The Wolf, Goat, and Cabbage\n\n## The rules\n\n* The farmer rows the boat; it hold"
+  },
+  {
+   "level": "xhigh",
+   "prompt": "A train leaves A at 60 km/h, another leaves B 340 km away at",
+   "reasoning_tokens": 201,
+   "completion_tokens": 206,
+   "wall_s": 4.45,
+   "finish_reason": "stop",
+   "answer_starts": "3"
+  },
+  {
+   "level": "xhigh",
+   "prompt": "Write a Python function that returns the two indices adding ",
+   "reasoning_tokens": 282,
+   "completion_tokens": 393,
+   "wall_s": 9.05,
+   "finish_reason": "stop",
+   "answer_starts": "```python\ndef two_sum(nums, target):\n    seen = {}\n    for i, x in enumerate(num"
+  },
+  {
+   "level": "xhigh",
+   "prompt": "A farmer must ferry a wolf, a goat and a cabbage; the boat c",
+   "reasoning_tokens": 15831,
+   "completion_tokens": 16712,
+   "wall_s": 441.6,
+   "finish_reason": "stop",
+   "answer_starts": "Assume the usual rules: if the farmer is not on a bank, the wolf and goat cannot"
+  }
+ ]
+}

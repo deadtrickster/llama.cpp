@@ -1,0 +1,474 @@
+[
+{
+"id": "find-largest",
+"prompt": "In this workspace, which file is the largest? Answer with the file name and its size in bytes.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "The largest file is **data/alpha.bin** at **3,145,728 bytes** (3 MB).",
+"turns": 1,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "find . -type f -exec ls -la {} \\; | sort -k5 -n -r | head -20"
+}
+}
+],
+"reasoning_tokens": 51,
+"completion_tokens": 137,
+"wall_s": 4.2,
+"grade": {
+"ok": true,
+"state": {
+"answer_ok": true
+},
+"tools_used": [
+"bash"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "fix-function",
+"prompt": "calc.py has a bug: average() returns the wrong value. Fix average() so that `python3 check.py` passes. Then report the value it prints.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Fixed. The bug was `total / (len(xs) + 1)` \u2014 it divided by one more than the number of elements. Changed it to `total / len(xs)`.\n\n`python3 check.py` now passes and prints: **`ok 2.0`**",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "calc.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "check.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "calc.py",
+"content": "def average(xs):\n    total = 0\n    for x in xs:\n        total += x\n    return total / len(xs)\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 check.py"
+}
+}
+],
+"reasoning_tokens": 46,
+"completion_tokens": 289,
+"wall_s": 7.2,
+"grade": {
+"ok": true,
+"state": {
+"check_py_passes": true
+},
+"tools_used": [
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "edit-config",
+"prompt": "In config.ini set retries to 7 and enable debug. Then confirm the two values.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Done. In `config.ini`:\n- `retries = 7` (under `[main]`)\n- `debug = true` (under `[log]`)\n\nBoth values were confirmed by re-reading the file after the edit.",
+"turns": 3,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "config.ini"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "config.ini",
+"content": "[main]\nhost = localhost\nretries = 7\n\n[log]\ndebug = true\nlevel = info\n"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "config.ini"
+}
+}
+],
+"reasoning_tokens": 69,
+"completion_tokens": 244,
+"wall_s": 6.0,
+"grade": {
+"ok": true,
+"state": {
+"config_ok": true
+},
+"tools_used": [
+"read",
+"write",
+"read"
+],
+"n_tool_calls": 3
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "grep-symbol",
+"prompt": "Which file defines the function frobnicate, and on which line? Answer as path:line.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "src/b.py:4",
+"turns": 1,
+"tool_calls": [
+{
+"name": "grep",
+"args": {
+"pattern": "def frobnicate"
+}
+}
+],
+"reasoning_tokens": 45,
+"completion_tokens": 86,
+"wall_s": 2.3,
+"grade": {
+"ok": true,
+"state": {
+"answer_ok": true
+},
+"tools_used": [
+"grep"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "count-errors",
+"prompt": "How many lines of app.log contain the word ERROR? Answer with the number.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "29",
+"turns": 1,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "grep -c \"ERROR\" app.log"
+}
+}
+],
+"reasoning_tokens": 29,
+"completion_tokens": 71,
+"wall_s": 2.0,
+"grade": {
+"ok": true,
+"state": {
+"expected": 29
+},
+"tools_used": [
+"bash"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "create-file",
+"prompt": "Create out/answer.txt whose exact content is the number 42 followed by a single newline. Then say done.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "done",
+"turns": 2,
+"tool_calls": [
+{
+"name": "write",
+"args": {
+"path": "out/answer.txt",
+"content": "42\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "od -c out/answer.txt"
+}
+}
+],
+"reasoning_tokens": 59,
+"completion_tokens": 143,
+"wall_s": 4.1,
+"grade": {
+"ok": true,
+"state": {
+"file_ok": true
+},
+"tools_used": [
+"write",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "csv-sum",
+"prompt": "sum the `amount` column of data.csv (header row included, first column is amount). Answer with the integer.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "The `amount` column contains 10, 25, 7, and 58 (the header row \"amount\" is not numeric).\n\n10 + 25 + 7 + 58 = **100**",
+"turns": 1,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "data.csv"
+}
+}
+],
+"reasoning_tokens": 234,
+"completion_tokens": 318,
+"wall_s": 6.8,
+"grade": {
+"ok": true,
+"state": {
+"expected": 100
+},
+"tools_used": [
+"read"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "move-files",
+"prompt": "Move every *.txt file in the workspace root into a new directory done/. Report how many files you moved.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Done. I moved **2 files** into the new `done/` directory:\n\n- `one.txt`\n- `two.txt`\n\n(`three.md` was left in place since it's not a `.txt` file.)",
+"turns": 2,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls -la && echo \"---\" && ls *.txt 2>/dev/null"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "mkdir -p done && mv one.txt two.txt done/ && ls -la done/"
+}
+}
+],
+"reasoning_tokens": 84,
+"completion_tokens": 226,
+"wall_s": 5.3,
+"grade": {
+"ok": true,
+"state": {
+"done_ok": true
+},
+"tools_used": [
+"bash",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "json-field",
+"prompt": "What version does package.json declare, and how many dependencies does it list? Answer as '<version> <count>'.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "2.4.1 4",
+"turns": 1,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "package.json"
+}
+}
+],
+"reasoning_tokens": 38,
+"completion_tokens": 77,
+"wall_s": 2.5,
+"grade": {
+"ok": true,
+"state": {
+"expected": "2.4.1 4"
+},
+"tools_used": [
+"read"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "fix-script",
+"prompt": "run.py is supposed to write the input text upper-cased into output.txt, but running it fails. Fix it, run it, and report the content of output.txt.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Fixed and ran successfully.\n\n**The bug:** `run.py` called `text.upped()`, which doesn't exist \u2014 the correct Python string method is `text.upper()`.\n\n**Fix applied:**\n```python\ntext = open('input.txt').read()\nopen('output.txt', 'w').write(text.upper())\n```\n\n**Content of output.txt:**\n```\nHELLO AGENT\n```",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "run.py"
+}
+},
+{
+"name": "glob",
+"args": {
+"pattern": "*"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "run.py",
+"content": "text = open('input.txt').read()\nopen('output.txt', 'w').write(text.upper())\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 run.py && cat output.txt"
+}
+}
+],
+"reasoning_tokens": 68,
+"completion_tokens": 334,
+"wall_s": 7.4,
+"grade": {
+"ok": true,
+"state": {
+"output_ok": true
+},
+"tools_used": [
+"read",
+"glob",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "todo-audit",
+"prompt": "How many distinct files under this workspace contain the marker TODO? Answer with the number and the file names.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "**3 distinct files** contain the marker `TODO`:\n\n1. `a.py` \u2014 `# TODO: one`\n2. `pkg/d.js` \u2014 `// TODO: two`\n3. `e.md` \u2014 `TODO`\n\n(The other files, `b.py` and `pkg/c.py`, do not contain the marker.)",
+"turns": 2,
+"tool_calls": [
+{
+"name": "grep",
+"args": {
+"pattern": "TODO"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "find . -type f | head -50 && echo --- && grep -rl TODO . 2>/dev/null"
+}
+}
+],
+"reasoning_tokens": 109,
+"completion_tokens": 266,
+"wall_s": 6.0,
+"grade": {
+"ok": true,
+"state": {
+"expected": 3
+},
+"tools_used": [
+"grep",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "top-ip",
+"prompt": "Which client IP appears most often in access.log, and how many times? Answer as '<ip> <count>'.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "10.0.0.7 30",
+"turns": 2,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls -la && head -5 access.log 2>/dev/null"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "awk '{print $1}' access.log | sort | uniq -c | sort -rn"
+}
+}
+],
+"reasoning_tokens": 60,
+"completion_tokens": 163,
+"wall_s": 4.3,
+"grade": {
+"ok": true,
+"state": {
+"expected": "10.0.0.7 30"
+},
+"tools_used": [
+"bash",
+"bash"
+],
+"n_tool_calls": 2
+},
+"error": null,
+"tag": "q38-xhigh"
+}
+]

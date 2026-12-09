@@ -1,0 +1,126 @@
+[
+{
+"shape": "8k_x1",
+"ntokens": 8192,
+"conc": 1,
+"rep": 0,
+"wall_s": 9.68,
+"reqs": [
+{
+"prompt_n": 8192,
+"prompt_ms": 7372.939,
+"prefill_tps": 1111.090163637594,
+"predicted_n": 128,
+"predicted_ms": 1723.265,
+"decode_tps": 73.69731294954634,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 9.66
+}
+]
+},
+{
+"shape": "8k_x3",
+"ntokens": 8192,
+"conc": 3,
+"rep": 0,
+"wall_s": 28.65,
+"reqs": [
+{
+"prompt_n": 8192,
+"prompt_ms": 15458.455,
+"prefill_tps": 529.9365298796031,
+"predicted_n": 128,
+"predicted_ms": 5555.363,
+"decode_tps": 22.860792355063026,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 27.63
+},
+{
+"prompt_n": 8192,
+"prompt_ms": 10890.931,
+"prefill_tps": 752.1854651360843,
+"predicted_n": 128,
+"predicted_ms": 3551.269,
+"decode_tps": 35.7618642800644,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 28.63
+},
+{
+"prompt_n": 8192,
+"prompt_ms": 12891.959,
+"prefill_tps": 635.4348474114756,
+"predicted_n": 128,
+"predicted_ms": 12350.811,
+"decode_tps": 10.282725563527771,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 26.51
+}
+]
+},
+{
+"shape": "32k_x1",
+"ntokens": 32768,
+"conc": 1,
+"rep": 0,
+"wall_s": 33.24,
+"reqs": [
+{
+"prompt_n": 32768,
+"prompt_ms": 29761.218,
+"prefill_tps": 1101.0302064922207,
+"predicted_n": 128,
+"predicted_ms": 1863.859,
+"decode_tps": 68.13820144120344,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 33.18
+}
+]
+},
+{
+"shape": "32k_x3",
+"ntokens": 32768,
+"conc": 3,
+"rep": 0,
+"wall_s": 128.53,
+"reqs": [
+{
+"prompt_n": 32768,
+"prompt_ms": 82675.311,
+"prefill_tps": 396.34565148475826,
+"predicted_n": 128,
+"predicted_ms": 30532.911,
+"decode_tps": 4.159446179239182,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 124.38
+},
+{
+"prompt_n": 32768,
+"prompt_ms": 48823.633,
+"prefill_tps": 671.1503832580422,
+"predicted_n": 128,
+"predicted_ms": 45276.989,
+"decode_tps": 2.8049568402174447,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 96.58
+},
+{
+"prompt_n": 32768,
+"prompt_ms": 79599.119,
+"prefill_tps": 411.66284767548746,
+"predicted_n": 128,
+"predicted_ms": 4525.914,
+"decode_tps": 28.06063040526179,
+"draft_n": 108,
+"draft_n_accepted": 108,
+"wall_s": 128.45
+}
+]
+}
+]

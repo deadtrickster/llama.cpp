@@ -15,10 +15,13 @@ def f(x, nd=1, dash="-"):
 
 def main():
     d = sys.argv[1]
-    tags = sys.argv[2:] or [os.path.basename(p)[8:-5] for p in sorted(glob.glob(os.path.join(d, "summary-*.json")))]
+    found = sorted(glob.glob(os.path.join(d, "summary-*.json")) + glob.glob(os.path.join(d, "*", "summary-*.json")))
+    tags = sys.argv[2:] or [os.path.basename(p)[8:-5] for p in found]
     rows = []
     for t in tags:
         p = os.path.join(d, "summary-%s.json" % t)
+        if not os.path.exists(p):
+            p = os.path.join(d, t, "summary-%s.json" % t)
         if not os.path.exists(p):
             print("(missing %s)" % p)
             continue

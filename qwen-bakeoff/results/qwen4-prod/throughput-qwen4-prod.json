@@ -1,0 +1,250 @@
+[
+{
+"shape": "8k_x1",
+"ntokens": 8192,
+"conc": 1,
+"rep": 0,
+"wall_s": 4.18,
+"reqs": [
+{
+"prompt_n": 8192,
+"prompt_ms": 2252.234,
+"prefill_tps": 3637.27747649667,
+"predicted_n": 128,
+"predicted_ms": 1352.893,
+"decode_tps": 93.87290790919901,
+"draft_n": 92,
+"draft_n_accepted": 80,
+"wall_s": 4.15
+}
+]
+},
+{
+"shape": "8k_x1",
+"ntokens": 8192,
+"conc": 1,
+"rep": 1,
+"wall_s": 3.85,
+"reqs": [
+{
+"prompt_n": 8192,
+"prompt_ms": 2312.295,
+"prefill_tps": 3542.8005509677614,
+"predicted_n": 128,
+"predicted_ms": 1268.789,
+"decode_tps": 100.0954453419757,
+"draft_n": 89,
+"draft_n_accepted": 82,
+"wall_s": 3.84
+}
+]
+},
+{
+"shape": "8k_x3",
+"ntokens": 8192,
+"conc": 3,
+"rep": 0,
+"wall_s": 15.07,
+"reqs": [
+{
+"prompt_n": 8192,
+"prompt_ms": 6838.178,
+"prefill_tps": 1197.9799297415188,
+"predicted_n": 128,
+"predicted_ms": 3460.858,
+"decode_tps": 36.696102527176784,
+"draft_n": 90,
+"draft_n_accepted": 81,
+"wall_s": 14.63
+},
+{
+"prompt_n": 8192,
+"prompt_ms": 7125.453,
+"prefill_tps": 1149.681290438657,
+"predicted_n": 128,
+"predicted_ms": 5596.977,
+"decode_tps": 22.69082041966583,
+"draft_n": 91,
+"draft_n_accepted": 81,
+"wall_s": 14.11
+},
+{
+"prompt_n": 8192,
+"prompt_ms": 3633.49,
+"prefill_tps": 2254.5816831751295,
+"predicted_n": 128,
+"predicted_ms": 2857.215,
+"decode_tps": 44.448877665838936,
+"draft_n": 90,
+"draft_n_accepted": 82,
+"wall_s": 15.06
+}
+]
+},
+{
+"shape": "8k_x3",
+"ntokens": 8192,
+"conc": 3,
+"rep": 1,
+"wall_s": 10.97,
+"reqs": [
+{
+"prompt_n": 8192,
+"prompt_ms": 3887.736,
+"prefill_tps": 2107.138962110596,
+"predicted_n": 128,
+"predicted_ms": 5598.931,
+"decode_tps": 22.682901432434157,
+"draft_n": 96,
+"draft_n_accepted": 79,
+"wall_s": 10.08
+},
+{
+"prompt_n": 8192,
+"prompt_ms": 3571.11,
+"prefill_tps": 2293.9646216442507,
+"predicted_n": 128,
+"predicted_ms": 2877.658,
+"decode_tps": 44.133111022922115,
+"draft_n": 89,
+"draft_n_accepted": 82,
+"wall_s": 10.96
+},
+{
+"prompt_n": 8192,
+"prompt_ms": 4972.155,
+"prefill_tps": 1647.5753471080448,
+"predicted_n": 128,
+"predicted_ms": 3456.935,
+"decode_tps": 36.73774600910923,
+"draft_n": 94,
+"draft_n_accepted": 80,
+"wall_s": 10.55
+}
+]
+},
+{
+"shape": "32k_x1",
+"ntokens": 32768,
+"conc": 1,
+"rep": 0,
+"wall_s": 12.44,
+"reqs": [
+{
+"prompt_n": 32768,
+"prompt_ms": 9695.029,
+"prefill_tps": 3379.8764294567864,
+"predicted_n": 128,
+"predicted_ms": 1439.954,
+"decode_tps": 88.197261856976,
+"draft_n": 94,
+"draft_n_accepted": 79,
+"wall_s": 12.41
+}
+]
+},
+{
+"shape": "32k_x1",
+"ntokens": 32768,
+"conc": 1,
+"rep": 1,
+"wall_s": 12.28,
+"reqs": [
+{
+"prompt_n": 32768,
+"prompt_ms": 9742.353,
+"prefill_tps": 3363.458499194189,
+"predicted_n": 128,
+"predicted_ms": 1386.929,
+"decode_tps": 91.56921515088371,
+"draft_n": 90,
+"draft_n_accepted": 82,
+"wall_s": 12.25
+}
+]
+},
+{
+"shape": "32k_x3",
+"ntokens": 32768,
+"conc": 3,
+"rep": 0,
+"wall_s": 47.2,
+"reqs": [
+{
+"prompt_n": 32768,
+"prompt_ms": 27270.149,
+"prefill_tps": 1201.606929247068,
+"predicted_n": 128,
+"predicted_ms": 4656.973,
+"decode_tps": 27.27093328649318,
+"draft_n": 94,
+"draft_n_accepted": 79,
+"wall_s": 47.17
+},
+{
+"prompt_n": 32768,
+"prompt_ms": 15921.3,
+"prefill_tps": 2058.1233944464334,
+"predicted_n": 128,
+"predicted_ms": 25676.902,
+"decode_tps": 4.946079554301372,
+"draft_n": 91,
+"draft_n_accepted": 81,
+"wall_s": 43.24
+},
+{
+"prompt_n": 32768,
+"prompt_ms": 27982.513,
+"prefill_tps": 1171.017056259386,
+"predicted_n": 128,
+"predicted_ms": 12991.518,
+"decode_tps": 9.775608978104021,
+"draft_n": 93,
+"draft_n_accepted": 80,
+"wall_s": 45.38
+}
+]
+},
+{
+"shape": "32k_x3",
+"ntokens": 32768,
+"conc": 3,
+"rep": 1,
+"wall_s": 45.66,
+"reqs": [
+{
+"prompt_n": 32768,
+"prompt_ms": 15094.019,
+"prefill_tps": 2170.926113184302,
+"predicted_n": 128,
+"predicted_ms": 25692.997,
+"decode_tps": 4.942981155526543,
+"draft_n": 93,
+"draft_n_accepted": 80,
+"wall_s": 42.52
+},
+{
+"prompt_n": 32768,
+"prompt_ms": 27297.635,
+"prefill_tps": 1200.3970307317832,
+"predicted_n": 128,
+"predicted_ms": 3933.814,
+"decode_tps": 32.28419035572094,
+"draft_n": 92,
+"draft_n_accepted": 80,
+"wall_s": 45.63
+},
+{
+"prompt_n": 32768,
+"prompt_ms": 27443.418,
+"prefill_tps": 1194.0203658305245,
+"predicted_n": 128,
+"predicted_ms": 12531.977,
+"decode_tps": 10.134075413639843,
+"draft_n": 94,
+"draft_n_accepted": 80,
+"wall_s": 44.14
+}
+]
+}
+]

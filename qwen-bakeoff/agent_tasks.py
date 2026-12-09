@@ -179,7 +179,109 @@ TASKS = [
           "10.0.0.%d - - [01/Jan/2025] \"GET /x HTTP/1.1\" 200\n" % (1 + (i % 5) if i % 3 else 7) for i in range(90))},
       check=lambda ws, tr, ans: (("10.0.0.7" in ans and re.search(r"\b30\b", ans) is not None),
                                  {"expected": "10.0.0.7 30"})),
+    # ---- the hard half: these need a real read-fix-run loop, not one tool call
+
+    T(id="h-crash-triage",
+      prompt="report.py crashes on the data. Run it, find out why, make it work for every record "
+             "(a record may carry the amount under `amount` or under `total`; records whose amount "
+             "is not a number must be skipped), and report the final total.",
+      files={"report.py": "import json\n\n"
+                          "total = 0\n"
+                          "for line in open('records.jsonl'):\n"
+                          "    rec = json.loads(line)\n"
+                          "    total += rec['amount']\n"
+                          "print('total', total)\n",
+             "records.jsonl": "".join(json.dumps(r) + "\n" for r in [
+                 {"id": 1, "amount": 10}, {"id": 2, "total": 25}, {"id": 3, "amount": 7},
+                 {"id": 4, "total": 12}, {"id": 5, "amount": "n/a"}, {"id": 6, "amount": 3},
+                 {"id": 7, "total": 40}])},
+      check=lambda ws, tr, ans: (
+          (lambda p: p.returncode == 0 and re.search(r"\b97\b", p.stdout) is not None)(
+              subprocess.run(["python3", "report.py"], cwd=ws, capture_output=True, text=True)),
+          {"expected_total": 97})),
+
+    T(id="h-refactor-rename",
+      prompt="Rename the function `old_name` to `new_name` everywhere it is used (this is a real "
+             "rename: no file may still mention the old name), and make `python3 run.py` pass.",
+      files={"lib.py": "def old_name(x):\n    return x + 1\n",
+             "app.py": "from lib import old_name\n\n\ndef twice(x):\n    return old_name(old_name(x))\n",
+             "run.py": "from app import twice\nfrom lib import old_name\n\n"
+                       "assert twice(1) == 3, twice(1)\nprint('ok', twice(1))\n"},
+      check=lambda ws, tr, ans: (
+          (subprocess.run(["python3", "run.py"], cwd=ws, capture_output=True, text=True).returncode == 0
+           and subprocess.run(["grep", "-rq", "old_name", "."], cwd=ws).returncode != 0),
+          {"grep_old_name": subprocess.run(["grep", "-rq", "old_name", "."], cwd=ws).returncode})),
+
+    T(id="h-log-window",
+      prompt="In events.log, find the FIRST and the LAST line that contains TIMEOUT and report their "
+             "timestamps exactly as they appear (the log mixes two timestamp formats).",
+      files={"events.log": "".join(
+          ("2025-01-0%d %02d:%02d:00 worker %s job=%d\n" % (1 + i % 9, i % 24, (i * 7) % 60,
+                                                          "TIMEOUT" if i == 37 else "ok", i))
+          if i % 2 else
+          ("[%02d/Jan/2025:%02d:%02d:00] worker %s job=%d\n" % (1 + i % 28, i % 24, (i * 3) % 60,
+                                                               "TIMEOUT" if i == 212 else "ok", i))
+          for i in range(300))},
+      check=lambda ws, tr, ans: (
+          (lambda lines: bool(lines) and lines[0] in ans and lines[-1] in ans)(
+              [ln.split()[0].rstrip() if ln.startswith("2025") else ln.split("]")[0].lstrip("[")
+               for ln in open(os.path.join(ws, "events.log")) if "TIMEOUT" in ln]),
+          {})),
+
+    T(id="h-aggregate-csv",
+      prompt="In sales.csv report two things: the total amount for region eu, and which category has "
+             "the highest total inside region eu. Answer as '<total> <category>'.",
+      files={"sales.csv": "category,region,amount\n" + "".join(
+          "%s,%s,%d\n" % (c, r, a) for c, r, a in [
+              ("books", "eu", 30), ("books", "us", 50), ("games", "eu", 45),
+              ("games", "eu", 25), ("food", "eu", 10), ("food", "us", 99),
+              ("tools", "eu", 60), ("tools", "us", 5), ("books", "eu", 15)])},
+      check=lambda ws, tr, ans: (
+          (lambda rows: (str(sum(a for c, r, a in rows if r == "eu")) in ans.replace(",", "")
+                         and max({c: sum(x for c2, r2, x in rows if c2 == c and r2 == "eu")
+                                  for c, r, a in rows if r == "eu"}.items(),
+                                 key=lambda kv: kv[1])[0] in ans))(
+              [l.strip().split(",") for l in open(os.path.join(ws, "sales.csv")).readlines()[1:]]
+              and [(c, r, int(a)) for c, r, a in
+                   [l.strip().split(",") for l in open(os.path.join(ws, "sales.csv")).readlines()[1:]]]),
+          {"expected": "185 games"})),
+
+    T(id="h-implement-and-test",
+      prompt="lib.py has a stub for chunk_ranges(n, size). Implement it to the docstring's contract "
+             "and make `python3 test_lib.py` pass.",
+      files={"lib.py": "def chunk_ranges(n, size):\n"
+                       "    \"\"\"Return [(start, end), ...] covering range(0, n) in chunks of `size`.\n"
+                       "    The last chunk is truncated at n. n == 0 returns [].\n"
+                       "    size <= 0 raises ValueError.\n    \"\"\"\n"
+                       "    raise NotImplementedError\n",
+             "test_lib.py": "from lib import chunk_ranges\n\n"
+                            "assert chunk_ranges(0, 4) == []\n"
+                            "assert chunk_ranges(4, 4) == [(0, 4)]\n"
+                            "assert chunk_ranges(9, 4) == [(0, 4), (4, 8), (8, 9)]\n"
+                            "assert chunk_ranges(1, 2) == [(0, 1)]\n"
+                            "try:\n    chunk_ranges(5, 0)\n    raise SystemExit('no ValueError')\n"
+                            "except ValueError:\n    pass\n"
+                            "print('ok')\n"},
+      check=lambda ws, tr, ans: (
+          (lambda p: p.returncode == 0)(subprocess.run(["python3", "test_lib.py"], cwd=ws,
+                                                       capture_output=True, text=True)),
+          {})),
+
+    T(id="h-shell-report",
+      prompt="The workspace has many part-XXX-YYY.txt files, each holding one line `value: N`. Sum N "
+             "over the files whose YYY part is an odd number, and report the total.",
+      files={("part-%03d-%d.txt" % (i, i % 7)): "value: %d\n" % (i % 13 + 1) for i in range(60)},
+      check=lambda ws, tr, ans: _shell_report_check(ws, ans)),
 ]
+
+
+def _shell_report_check(ws, ans):
+    want = 0
+    for f in os.listdir(ws):
+        m = re.match(r"part-\d+-(\d+)\.txt$", f)
+        if m and int(m.group(1)) % 2 == 1:
+            want += int(open(os.path.join(ws, f)).read().split(":")[1])
+    return str(want) in (ans or "").replace(",", ""), {"expected": want}
 
 
 def seed(task):
