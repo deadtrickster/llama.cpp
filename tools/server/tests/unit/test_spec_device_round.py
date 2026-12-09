@@ -528,22 +528,23 @@ def test_darwins_chain_is_decided_on_the_device_and_never_falls_back(tmp_path):
         server.stop()
 
 
-def _tok(sp, text: str) -> list:
-    res = sp.make_request("POST", "/tokenize", data={"content": text, "add_special": False}, timeout=60)
-    assert res.status_code == 200, res.body
-    return res.body["tokens"]
+# the budget counts GENERATED tokens only (common/sampling.cpp:513 feeds the rbudget sampler only when
+# is_generated), so the start tag has to be something the reply itself emits - it is the reference reply's first
+# token, detokenized; the message makes the forcing window several tokens wide, or a round would have to land on
+# the single forced token to be declined at all
+BUDGET_MSG = "In summary, the answer is the following."
 
-
-# the budget's start tag must be matched by a token matcher against the tokens the prompt actually became, so the
-# prompt is sent as ids and its tail is the tag's own ids; the message makes the forcing window several tokens
-# wide, or a round would have to land on the single forced token to be declined at all
-BUDGET_TAG = "1"
+# 2 tokens of counting, then the forced message and the end tag; the tags are filled in from the reference reply
 BUDGET_ASK = {
     "reasoning_budget_tokens": 2,
-    "reasoning_budget_start_tag": BUDGET_TAG,
-    "reasoning_budget_end_tag": BUDGET_TAG,
-    "reasoning_budget_message": "In summary, the answer is the following.",
+    "reasoning_budget_message": BUDGET_MSG,
 }
+
+
+def _detok(sp, ids: list) -> str:
+    res = sp.make_request("POST", "/detokenize", data={"tokens": ids}, timeout=60)
+    assert res.status_code == 200, res.body
+    return res.body["content"]
 
 
 def test_a_budget_that_forces_and_ends_gives_the_round_back(tmp_path):
@@ -554,27 +555,31 @@ def test_a_budget_that_forces_and_ends_gives_the_round_back(tmp_path):
     reference = _mk(tmp_path)
     reference.start(timeout_seconds=300)
     try:
-        prompt = _tok(reference, PROMPT) + _tok(reference, BUDGET_TAG)
-        base = _completion(reference, prompt, extra=BUDGET_ASK)
+        seen = _completion(reference, PROMPT)
+        tokens = seen.get("tokens")
+        assert tokens and len(tokens) > 12, f"the reference reply is too short to carry rounds: {seen}"
+        tag = _detok(reference, [tokens[0]])
+        ask = dict(BUDGET_ASK, reasoning_budget_start_tag=tag, reasoning_budget_end_tag=tag)
+        base = _completion(reference, PROMPT, extra=ask)
     finally:
         reference.stop()
 
-    tokens = base.get("tokens")
-    assert tokens and len(tokens) > 12, f"the budget reply is too short to carry rounds after its forcing: {base}"
+    got_tokens = base.get("tokens")
+    assert got_tokens and len(got_tokens) > 12, f"the budget reply is too short to carry rounds after its forcing: {base}"
 
     lazy = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
     lazy.start(timeout_seconds=300)
     try:
         before = _round_counters(lazy)
         split_before = _fallback_split(lazy)
-        got = _completion(lazy, prompt, extra=BUDGET_ASK)
+        got = _completion(lazy, PROMPT, extra=ask)
         after = _round_counters(lazy)
         split_after = _fallback_split(lazy)
     finally:
         lazy.stop()
 
-    assert got.get("tokens") == tokens, (
-        f"a round that resumed after the budget finished moved the answer: {got.get('tokens')} vs {tokens}")
+    assert got.get("tokens") == got_tokens, (
+        f"a round that resumed after the budget finished moved the answer: {got.get('tokens')} vs {got_tokens}")
     assert split_after["budget"] - split_before["budget"] > 0, (
         "no round was declined while the budget forced, so the forcing phase never landed inside a round: "
         f"{split_before} -> {split_after}")
