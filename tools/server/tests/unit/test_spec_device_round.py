@@ -613,9 +613,14 @@ def _small_test_model() -> str | None:
     return hits[0] if hits else None
 
 
-def _agent_ask(sp, fixture: dict, conversation: list) -> dict:
+def _agent_ask(sp, fixture: dict, conversation: list) -> dict | None:
+    # this model's template raises when the body carries a system role - it scans back for a user query and
+    # finds none - so the system content rides in the first user turn. The tools and the tool results, which is
+    # the shape under test, are untouched. None means the template refused this conversation's shape.
+    messages = [dict(m) for m in conversation]
+    messages[0] = {"role": "user", "content": fixture["system"].rstrip() + "\n\n" + messages[0]["content"]}
     data = {
-        "messages": [{"role": "system", "content": fixture["system"]}] + conversation,
+        "messages": messages,
         "tools": fixture["tools"],
         "tool_choice": "auto",
         "max_tokens": AGENT_N_PREDICT,
@@ -624,6 +629,8 @@ def _agent_ask(sp, fixture: dict, conversation: list) -> dict:
         "cache_prompt": False,
     }
     res = sp.make_request("POST", "/v1/chat/completions", data=data, timeout=600)
+    if res.status_code != 200 and "No user query found" in json.dumps(res.body):
+        return None
     assert res.status_code == 200, res.body
     msg = res.body["choices"][0]["message"]
     return {
@@ -660,24 +667,38 @@ def test_a_tools_request_answers_the_same_with_the_verdict_on_the_device(tmp_pat
     reference = mk(tool_grammar_lazy=True)
     reference.start(timeout_seconds=300)
     try:
-        base = [_agent_ask(reference, fixture, c) for c in fixture["conversations"]]
+        base = []
+        kept = []
+        for i, c in enumerate(fixture["conversations"]):
+            answer = _agent_ask(reference, fixture, c)
+            if answer is None:
+                continue
+            kept.append(i)
+            base.append(answer)
     finally:
         reference.stop()
+
+    assert len(kept) >= 2, (
+        f"{len(kept)} of {len(fixture['conversations'])} conversations came back from the reference arm, so an "
+        "identity here would rest on one shape")
+    print(f"tools request: {len(kept)} of {len(fixture['conversations'])} conversations ran ({kept})")
 
     device = mk(tool_grammar_lazy=True, spec_device_round=True, spec_device_round_lazy=True)
     device.start(timeout_seconds=300)
     try:
         before = _round_counters(device)
-        got = [_agent_ask(device, fixture, c) for c in fixture["conversations"]]
+        got = [_agent_ask(device, fixture, fixture["conversations"][i]) for i in kept]
         after = _round_counters(device)
     finally:
         device.stop()
 
     for i, (want, have) in enumerate(zip(base, got)):
         assert have["calls"] == want["calls"], (
-            f"conversation {i}: the tool calls moved with the verdict on the device: {have['calls']} vs {want['calls']}")
+            f"conversation {kept[i]}: the tool calls moved with the verdict on the device: "
+            f"{have['calls']} vs {want['calls']}")
         assert have["content"] == want["content"], (
-            f"conversation {i}: the text moved with the verdict on the device: {have['content']!r} vs {want['content']!r}")
+            f"conversation {kept[i]}: the text moved with the verdict on the device: "
+            f"{have['content']!r} vs {want['content']!r}")
 
     drafted = sum(x["timings"]["draft_n"] for x in got)
     assert drafted > 0, f"no round of a tools request drafted, so none of this exercised the verdict: {got}"
