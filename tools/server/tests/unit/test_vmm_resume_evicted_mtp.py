@@ -33,10 +33,12 @@ GPU = os.environ.get("VMM_CEILING_GPU", "2")
 MTP_MODEL = "/build/tmp/mtp-round/models/Qwen3.5-4B-MTP-Q4_K_M.gguf"
 PROMPT_N = 700           # prompt words per seat (the Qwen tokenizer makes ~2-3 tokens a word)
 N_DEC = 2500             # what each seat generates
-D_PROMPT_N = 4000        # the conversation that arrives while they decode
-D_DEC = 150
+D_PROMPT_N = 2000        # the conversation that arrives while they decode
+D_DEC = 2500             # still mid-flight when the wall arrives, so the ladder suspends a
+                         # live generation instead of evicting an idle one
 FIRE_AT = 500            # content events a seat must pass before D is admitted
 CEIL_MARGIN = 2048
+SEQ_MAX_PRESSURE = 4     # prod's "4 ids of 4": a resume must take an id the pool just freed
 N_CTX = 40000            # -c: covers every conversation; the env ceiling is the wall
 
 
@@ -44,7 +46,7 @@ def _conv(n_words, tag):
     return " ".join("%s:%05d" % (tag, i) for i in range(n_words))
 
 
-def _mk(tmp, ceiling_cells, kv_vmm):
+def _mk(tmp, ceiling_cells, kv_vmm, seq_max=None):
     if not os.path.exists(MTP_MODEL):
         pytest.skip(f"test model not available: {MTP_MODEL}")
     os.makedirs(str(tmp), exist_ok=True)
@@ -69,6 +71,8 @@ def _mk(tmp, ceiling_cells, kv_vmm):
     sp.spec_type = "draft-mtp"
     sp.cache_ram = 0
     sp.kv_vmm = kv_vmm
+    if seq_max is not None:
+        sp.seq_max = seq_max
     sp.log_path = str(tmp / "server.log")
     env = {"CUDA_VISIBLE_DEVICES": GPU}
     if ceiling_cells:
@@ -175,24 +179,27 @@ def _gen(sp, conv, slot, out, n_predict, fire_at=None):
             out.n_evt += 1
             if fire_at and out.n_evt == fire_at and out.started is not None:
                 out.started.set()
-        # a drafted round arrives as one event with several tokens: count what the server says
-        out.n_gen = max(out.n_gen, int(d.get("predicted_n") or 0))
-        out.draft_n = max(out.draft_n, int(d.get("draft_n") or 0))
-        out.draft_ok = max(out.draft_ok, int(d.get("draft_n_accepted") or 0))
+        # a drafted round arrives as one event with several tokens: the counts live under
+        # `timings` (server-task.cpp), not at the top level
+        tg = d.get("timings") or {}
+        out.n_gen = max(out.n_gen, int(tg.get("predicted_n") or 0))
+        out.draft_n = max(out.draft_n, int(tg.get("draft_n") or 0))
+        out.draft_ok = max(out.draft_ok, int(tg.get("draft_n_accepted") or 0))
         if d.get("stop"):
             out.stop = d.get("stop_type") or "stop"
             break
     out.text = "".join(buf)
 
 
-def _run(ceiling_cells, kv_vmm, tmp, tokenize=False):
-    sp = _mk(tmp, ceiling_cells, kv_vmm)
+def _run(ceiling_cells, kv_vmm, tmp, tokenize=False, seq_max=None):
+    sp = _mk(tmp, ceiling_cells, kv_vmm, seq_max)
     sp.start()
 
     a, b, c = Stream(started=threading.Event()), Stream(started=threading.Event()), \
         Stream(started=threading.Event())
     d, e, f2 = Stream(), Stream(), Stream()
     th = []
+    td = []
     try:
         toks = None
         if tokenize:
@@ -209,10 +216,18 @@ def _run(ceiling_cells, kv_vmm, tmp, tokenize=False):
             assert out.started.wait(600), \
                 f"seat {k} never started generating" + _why(
                     sp.log_path, r"server is listening", r"\[pool\]")
-        _gen(sp, _conv(D_PROMPT_N, "D"), None, d, D_DEC)
-        _gen(sp, "Reply with OK.", 0, e, 64)
-        _gen(sp, "Reply with OK too.", 0, f2, 64)
-        for t in th:
+        # D arrives while all three decode and generates on its own thread: it (or a seat)
+        # must still be mid-flight when the ceiling's wall arrives
+        t = threading.Thread(target=_gen, args=(sp, _conv(D_PROMPT_N, "D"), None, d, D_DEC))
+        t.start()
+        td.append(t)
+        t = threading.Thread(target=_gen, args=(sp, "Reply with OK.", 0, e, 64))
+        t.start()
+        td.append(t)
+        t = threading.Thread(target=_gen, args=(sp, "Reply with OK too.", 0, f2, 64))
+        t.start()
+        td.append(t)
+        for t in th + td:
             t.join(1200)
         assert not any(t.is_alive() for t in th), \
             "a seat's generation never ended (production's seat never resumed)" + _why(
@@ -251,7 +266,7 @@ def test_mtp_acceptance_survives_a_resume_onto_a_reused_id(tmp_path):
 
     for kv_vmm in (True, False):
         arm = "vmm" if kv_vmm else "copy"
-        got = _run(ceiling, kv_vmm, tmp_path / ("press-" + arm))
+        got = _run(ceiling, kv_vmm, tmp_path / ("press-" + arm), seq_max=SEQ_MAX_PRESSURE)
         freed, resumes = _shape(got["log"])
         grows = _vmm_grows_with_rows(got["log"]) if kv_vmm else []
         reused = [r for r in resumes if r[2] in freed]

@@ -50,8 +50,11 @@ IDX_MODEL = "/build/tmp/sched/wt/.test-models/qwen4exp-moe.gguf"
 PROMPT_N = 2000          # prompt words per decoding seat
 N_DEC = 6000             # what each of them generates
 D_PROMPT_N = 10000       # the conversation that arrives while they decode
-D_DEC = 200
+D_DEC = 3000             # long enough that D is still generating when the wall is reached,
+                         # so the ladder finds no idle resident and suspends a live one
 FIRE_AT = 1200           # tokens a seat must have generated before D is admitted
+SEQ_MAX_PRESSURE = 4     # prod's "4 ids of 4": the id ceiling is reached with the seats and
+                         # D on it, so a resume has to take an id the pool just freed
 CEIL_MARGIN = 2048       # room between what D leaves held and the ceiling, so D itself is
                          # admitted without anything evicted (prod's shape) and the wall is
                          # still reached while the seats run out their generations
@@ -63,7 +66,7 @@ def _conv(n_words, tag):
     return " ".join("%s:%05d" % (tag, i) for i in range(n_words))
 
 
-def _mk(tmp, n_ctx, ceiling_cells, kv_vmm):
+def _mk(tmp, n_ctx, ceiling_cells, kv_vmm, seq_max=None):
     if not os.path.exists(IDX_MODEL):
         pytest.skip(f"test model not available: {IDX_MODEL}")
     os.makedirs(str(tmp), exist_ok=True)
@@ -91,6 +94,8 @@ def _mk(tmp, n_ctx, ceiling_cells, kv_vmm):
     sp.spec_type = "none"
     sp.cache_ram = 0                    # nothing behind the seats: only the pool
     sp.kv_vmm = kv_vmm
+    if seq_max is not None:
+        sp.seq_max = seq_max
     sp.log_path = str(tmp / "server.log")
     # -c is NOT the wall (a rel-36 run grew the pool straight past it): the env ceiling is,
     # and it refuses every grow above it exactly like a device refusal
@@ -178,7 +183,8 @@ def _why(path, *patterns):
 class Stream:
     """One generation, watched as it arrives, so the test knows the seat is really decoding."""
     text: str = ""
-    n_tok: int = 0
+    n_evt: int = 0
+    n_gen: int = 0
     stop: str = ""
     started: threading.Event = None
     draft_n: int = 0
@@ -204,25 +210,30 @@ def _gen(sp, conv, slot, out, n_predict, fire_at=None):
             continue
         if "content" in d:
             buf.append(d.get("content") or "")
-            out.n_tok += 1
-            if fire_at and out.n_tok == fire_at and out.started is not None:
+            out.n_evt += 1
+            if fire_at and out.n_evt == fire_at and out.started is not None:
                 out.started.set()
-        out.draft_n = max(out.draft_n, int(d.get("draft_n") or 0))
-        out.draft_ok = max(out.draft_ok, int(d.get("draft_n_accepted") or 0))
+        # the final event carries empty content (the tokens are in the last partial), so the
+        # event count is one high; the counts live under `timings` (server-task.cpp)
+        tg = d.get("timings") or {}
+        out.n_gen = max(out.n_gen, int(tg.get("predicted_n") or 0))
+        out.draft_n = max(out.draft_n, int(tg.get("draft_n") or 0))
+        out.draft_ok = max(out.draft_ok, int(tg.get("draft_n_accepted") or 0))
         if d.get("stop"):
             out.stop = d.get("stop_type") or "stop"
             break
     out.text = "".join(buf)
 
 
-def _run(n_ctx, ceiling_cells, kv_vmm, tmp, tokenize=False):
-    sp = _mk(tmp, n_ctx, ceiling_cells, kv_vmm)
+def _run(n_ctx, ceiling_cells, kv_vmm, seq_max, tmp, tokenize=False):
+    sp = _mk(tmp, n_ctx, ceiling_cells, kv_vmm, seq_max)
     sp.start()                      # start() claims a port and waits for it to answer
 
     a, b, c = Stream(started=threading.Event()), Stream(started=threading.Event()), \
         Stream(started=threading.Event())
     d, e, f2 = Stream(), Stream(), Stream()
     th = []
+    td = []
     try:
         toks = None
         if tokenize:
@@ -243,13 +254,20 @@ def _run(n_ctx, ceiling_cells, kv_vmm, tmp, tokenize=False):
                     sp.log_path, r"server is listening", r"\[pool\]")
         # All three decoding, ~1200 tokens in: admit a long conversation, exactly as a
         # grouped restore does. Nothing is evicted for it (prod's `admit: ... restore-grouped`
-        # line has no eviction next to it) - the ceiling is what it runs into afterwards.
-        _gen(sp, _conv(D_PROMPT_N, "D"), None, d, D_DEC)
+        # line has no eviction next to it) - the ceiling is what it runs into afterwards. It
+        # generates on its own thread: it must still be mid-flight when the wall arrives.
+        t = threading.Thread(target=_gen, args=(sp, _conv(D_PROMPT_N, "D"), None, d, D_DEC))
+        t.start()
+        td.append(t)
         # Pull the offloaded one back with a short conversation, then another, so the freed
         # id is handed out twice - the resume-onto-a-reused-id path, more than once.
-        _gen(sp, "Reply with OK.", 0, e, 64)
-        _gen(sp, "Reply with OK too.", 0, f2, 64)
-        for t in th:
+        t = threading.Thread(target=_gen, args=(sp, "Reply with OK.", 0, e, 64))
+        t.start()
+        td.append(t)
+        t = threading.Thread(target=_gen, args=(sp, "Reply with OK too.", 0, f2, 64))
+        t.start()
+        td.append(t)
+        for t in th + td:
             t.join(600)
         assert not any(t.is_alive() for t in th), \
             "a seat's generation never ended (production's seat never resumed)" + _why(
@@ -257,7 +275,7 @@ def _run(n_ctx, ceiling_cells, kv_vmm, tmp, tokenize=False):
                 r"resumed at \d+ generated tokens", r"giving up the seat")
         return {
             "A": a.text, "B": b.text, "C": c.text,
-            "n": (a.n_tok, b.n_tok, c.n_tok),
+            "n": (a.n_gen, b.n_gen, c.n_gen),
             "stop": (a.stop, b.stop, c.stop),
             "toks": toks,
             "log": sp.log_path,
@@ -290,7 +308,7 @@ def _fail_diverged(kv_vmm, k, got, ref, i):
 def test_a_resume_onto_a_reused_id_leaves_the_other_seats_alone(tmp_path):
     # Control: no ceiling, so nothing is ever suspended. This is what the seats must
     # produce; it also proves the test asks for a shape the server can serve.
-    ref = _run(3 * (PROMPT_N + N_DEC) + D_PROMPT_N + D_DEC + 4096, None, True,
+    ref = _run(3 * (PROMPT_N + N_DEC) + D_PROMPT_N + D_DEC + 4096, None, True, None,
                tmp_path / "control", tokenize=True)
     assert ref["n"] == (N_DEC, N_DEC, N_DEC), f"control seats came up short: {ref['n']}"
     ctrl_freed, _ = _shape(ref["log"])
@@ -301,7 +319,7 @@ def test_a_resume_onto_a_reused_id_leaves_the_other_seats_alone(tmp_path):
     for kv_vmm in (True, False):
         arm = "vmm" if kv_vmm else "copy"
         got = _run(3 * (PROMPT_N + N_DEC) + D_PROMPT_N + D_DEC + 4096,
-                   ceiling, kv_vmm, tmp_path / ("press-" + arm))
+                   ceiling, kv_vmm, SEQ_MAX_PRESSURE, tmp_path / ("press-" + arm))
         freed, resumes = _shape(got["log"])
         assert freed, \
             f"kv-vmm={kv_vmm}: no suspension happened (ceiling {ceiling} too big)" + _why(
