@@ -6232,26 +6232,334 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         return false;
     }
 
-    // [restore-slice] a job with no key, no seat and no deadline: the install runs to its end here, from the same
-    // machine a sliced one runs one group at a time from
-    l2_install_job job;
+    // [restore-slice] with a slice budget the install is the staged machine, one slice per pass of the loop; this
+    // call runs it to the end only in the corner where install_begin() declined. With no budget the install is
+    // the release's own single call, unchanged from the body the release runs.
+    if (install_slice_us > 0) {
+        l2_install_job job;
 
-    job.it         = it;
-    job.ctx        = ctx;
-    job.ctx_dft    = ctx_dft;
-    job.seq_id     = seq_id;
-    job.store      = rows;
-    job.rows       = pre;
-    job.streamed   = pre != nullptr && pre->started();
-    job.t_begin_us = ggml_time_us();
+        job.it         = it;
+        job.ctx        = ctx;
+        job.ctx_dft    = ctx_dft;
+        job.seq_id     = seq_id;
+        job.store      = rows;
+        job.rows       = pre;
+        job.streamed   = pre != nullptr && pre->started();
+        job.t_begin_us = ggml_time_us();
 
-    install_step(job, nullptr);
+        install_step(job, nullptr);
 
-    if (job.no_draft) {
+        if (job.no_draft) {
+            loaded_no_draft = true;
+        }
+
+        return job.stage == L2_INSTALL_DONE;
+    }
+
+    server_prompt_cache_state & state = *it;
+
+    // whether the rows are already being read, so this call installs each group as it lands rather than reading
+    // them all first: the payload of a record and its rows are two files, and neither waits on the other
+    const bool streamed = pre != nullptr && pre->started();
+
+    const int64_t t_start = ggml_time_us();
+
+    llama_memory_t mem = llama_get_memory(ctx);
+
+    llama_memory_seq_rm(mem, seq_id, -1, -1);
+
+    const auto rollback = [&](const std::string & why) {
+        // nothing half-installed is left behind: a sequence that comes back from a record is either that
+        // conversation or empty, and the caller prefills on false
+        llama_memory_seq_rm(mem, seq_id, -1, -1);
+        // [draft-state] and the draft goes with it. The seat prefills this conversation again from scratch, so a
+        // draft KV left holding the conversation that had the seat before sits at positions this prompt does not
+        // have: every speculative batch is rejected and the task runs at acceptance 0, which then sticks to the
+        // seat for every task after it (measured in production: 93 tasks over 30 minutes). An empty draft sequence
+        // tracks the target again from the next batch, so dropping it costs a re-warm and nothing else
+        if (ctx_dft != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            SRV_INF(" - L2: the restore failed: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
+        }
+        SRV_WRN(" - L2: cannot restore %d tokens from %zu row groups: %s - the prompt will be processed in full\n",
+                (int) state.prompt.n_tokens(), state.groups.size(), why.c_str());
+    };
+
+    // the state a span does not carry. for a pure attention model this is a handful of framing bytes and the
+    // read is a no-op inside the cache; for a hybrid it is the recurrent state, which has no position to be a
+    // group of
+    if (!state.data.main.empty()) {
+        const size_t size = state.data.main.size();
+        const size_t n    = llama_state_seq_set_data_ext(ctx,
+                reinterpret_cast<const uint8_t *>(state.data.main.data()), size, seq_id,
+                LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (n != size) {
+            rollback("the non-row state did not install");
+            return false;
+        }
+    }
+
+    size_t n_skipped = 0;
+
+    for (const auto & g : state.groups) {
+        if (g.hash_hi == 0 && g.hash_lo == 0) {
+            // a window this conversation held no rows in - the list says "nothing here", and there is nothing
+            // to fetch. it is not a gap: the positions are covered, they are just empty
+            n_skipped++;
+        }
+    }
+
+    size_t n_fetched = 0;
+    size_t bytes     = 0;
+    size_t n_dev     = 0;
+    int64_t install_us = 0; // what the spans cost, for the phase line below
+
+    if (streamed) {
+        // each group is installed as its read and verify finish: by the time the record's payload is in, the ring's
+        // first groups already are, and the rest arrive while the earlier ones install. A group that cannot be read
+        // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
+        for (;;) {
+            size_t            i = 0;
+            cache_group_bytes buf;
+            std::string       why;
+
+            if (!pre->next(i, buf, why)) {
+                if (!why.empty()) {
+                    pre->cancel();
+                    rollback(why.c_str());
+
+                    return false;
+                }
+
+                break;
+            }
+
+            const int64_t t_inst = ggml_time_us();
+            const size_t  n_inst = llama_state_seq_set_data_span(ctx, buf.data(), buf.size(), seq_id);
+
+            install_us += ggml_time_us() - t_inst;
+
+            if (n_inst != buf.size()) {
+                pre->cancel();
+                rollback("a group of rows did not install");
+
+                return false;
+            }
+
+            n_fetched++;
+            bytes += buf.size();
+
+            // [restore-slice] the delay the sliced machine takes per group too, so the flag-0 arm of the slice
+            // test measures the one-call stall against a generating seat at test scale
+            if (const int64_t delay = l2_install_test_delay_us()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay));
+            }
+        }
+
+        n_dev = pre->n_devices();
+    } else {
+        // every group of the record in one call, for a caller that started no stream: the store looks up where each
+        // lives and reads each pack file on several threads at once, directly into these buffers
+        std::vector<cache_group_bytes> bufs;
+        std::string                    err;
+
+        n_dev = rows->read_many(state.groups, bufs, err);
+
+        if (!err.empty()) {
+            rollback(err.c_str());
+
+            return false;
+        }
+
+        for (size_t i = 0; i < bufs.size(); ++i) {
+            if (bufs[i].empty()) {
+                continue;
+            }
+
+            const int64_t t_inst = ggml_time_us();
+            const size_t  n_inst = llama_state_seq_set_data_span(ctx, bufs[i].data(), bufs[i].size(), seq_id);
+
+            install_us += ggml_time_us() - t_inst;
+
+            if (n_inst != bufs[i].size()) {
+                rollback("a group of rows did not install");
+
+                return false;
+            }
+
+            n_fetched++;
+            bytes += bufs[i].size();
+
+            bufs[i].release();
+
+            if (const int64_t delay = l2_install_test_delay_us()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay));
+            }
+        }
+    }
+
+    // the rows past the last whole window, which no group names and this record carries. A span like any
+    // other, installed after the groups because it covers the positions after theirs
+    const size_t bytes_tail = state.data.tail.size();
+
+    if (bytes_tail > 0) {
+        if (llama_state_seq_set_data_span(ctx, reinterpret_cast<const uint8_t *>(state.data.tail.data()),
+                                          bytes_tail, seq_id) != bytes_tail) {
+            rollback("the tail rows did not install");
+            return false;
+        }
+    }
+
+    // the draft's rows are its own sequence in its own context, and their own list. A failure here costs the
+    // speculation a prefill, not the conversation: the target's state is in and stays
+    size_t n_draft_fetched = 0;
+    size_t bytes_draft     = 0;
+    size_t n_dev_draft     = 0;
+    const size_t bytes_drft_tail = state.drft_tail.size();
+
+    if (!state.draft_groups.empty() || !state.data.drft.empty() || bytes_drft_tail > 0) {
+        llama_memory_t mem_dft = ctx_dft != nullptr ? llama_get_memory(ctx_dft) : nullptr;
+
+        const auto draft_rollback = [&](const std::string & why) {
+            if (mem_dft != nullptr) {
+                llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+            }
+            SRV_WRN(" - L2: cannot restore the draft of %d tokens from %zu row groups: %s - it will be prefilled again\n",
+                    (int) state.prompt.n_tokens(), state.draft_groups.size(), why.c_str());
+        };
+
+        if (ctx_dft == nullptr) {
+            draft_rollback("this server has no draft context");
+        } else if (state.data.drft.empty()) {
+            draft_rollback("the record carries no draft state to install the rows on");
+        } else {
+            const size_t size = state.data.drft.size();
+
+            // [draft-reinstall] empty the draft's sequence before installing, as the target's install does above:
+            // the partial state and the spans only ADD, so a draft still holding this conversation's rows - a
+            // diverged reuse, a re-install of the same sequence - would keep both copies and price the next
+            // resume at two cells per position
+            llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+
+            // PARTIAL_ONLY for the draft as for the target: the rows in its own sections are the rest
+            if (llama_state_seq_set_data_ext(ctx_dft, reinterpret_cast<const uint8_t *>(state.data.drft.data()),
+                    size, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+                draft_rollback("the non-row draft state did not install");
+            } else {
+                bool ok = true;
+
+                std::vector<cache_group_bytes> bufs_dft;
+                std::string                    err_dft;
+
+                n_dev_draft = rows->read_many(state.draft_groups, bufs_dft, err_dft);
+
+                if (!err_dft.empty()) {
+                    draft_rollback(err_dft.c_str());
+                    ok = false;
+                }
+
+                for (size_t i = 0; ok && i < bufs_dft.size(); ++i) {
+                    if (bufs_dft[i].empty()) {
+                        continue;
+                    }
+
+                    if (llama_state_seq_set_data_span(ctx_dft, bufs_dft[i].data(), bufs_dft[i].size(), seq_id)
+                            != bufs_dft[i].size()) {
+                        draft_rollback("a group of draft rows did not install");
+                        ok = false;
+                        break;
+                    }
+
+                    n_draft_fetched++;
+                    bytes_draft += bufs_dft[i].size();
+
+                    bufs_dft[i].release();
+                }
+
+                if (ok && bytes_drft_tail > 0 &&
+                    llama_state_seq_set_data_span(ctx_dft, reinterpret_cast<const uint8_t *>(state.drft_tail.data()),
+                            bytes_drft_tail, seq_id) != bytes_drft_tail) {
+                    draft_rollback("the draft tail rows did not install");
+                    ok = false;
+                }
+
+                if (ok && n_draft_fetched > 0) {
+                    SRV_INF(" - L2:   + the draft came back as %zu row group%s (%.3f MiB), read from %zu device%s\n",
+                            n_draft_fetched, n_draft_fetched == 1 ? "" : "s", bytes_draft / (1024.0 * 1024.0),
+                            n_dev_draft, n_dev_draft == 1 ? "" : "s");
+                }
+            }
+        }
+    } else if (ctx_dft != nullptr) {
+        // [draft-state] the record carries no draft material, so nothing above touched the draft: the seat's draft
+        // KV may still hold the conversation that had the seat before, while the target has just been installed
+        // from the record. Those cells sit at positions this conversation does not have, so every speculative batch
+        // is rejected. Drop them, and draft nothing over the hole they leave until a prefill fills it
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        SRV_INF(" - L2: the record carries no draft state: dropped the seat's draft KV for sequence %d\n", (int) seq_id);
         loaded_no_draft = true;
     }
 
-    return job.stage == L2_INSTALL_DONE;
+    // a window named with no hash is one whose span held no rows when the record was written. For a cache of
+    // per-token rows that is a hole where the conversation was, and the answer built over it is wrong rather than
+    // short, so a record that names one cannot install. A sliding-window model's rows are never grouped (grouping
+    // is refused for it) and a recurrent state resumes from a checkpoint, so neither reaches this check
+    if (!state_recurrent) {
+        size_t n_empty = 0;
+
+        for (const auto & g : state.groups) {
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                n_empty++;
+            }
+        }
+
+        if (n_empty > 0) {
+            rollback("the record names windows whose rows are not in the cache");
+            return false;
+        }
+    }
+
+    // the entry's data.main is the partial, and was marked so when unspill() read it: nothing may write it out
+    // as a whole state again
+    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+    char src[96];
+
+    if (n_fetched > 0) {
+        snprintf(src, sizeof(src), ", read from %zu device%s%s", n_dev, n_dev == 1 ? "" : "s",
+                 streamed ? " while the record's payload was" : "");
+    } else {
+        src[0] = '\0';
+    }
+
+    SRV_INF(" - L2: restored %7d tokens as %zu row group%s (%.3f MiB of rows) plus %.3f MiB of non-row state%s in %.0f ms\n",
+            (int) state.prompt.n_tokens(), n_fetched, n_fetched == 1 ? "" : "s", bytes / (1024.0 * 1024.0),
+            state.data.main.size() / (1024.0 * 1024.0), src, t_ms);
+
+    // the restore by phase, so a production log says where the time went without sampling the block device. The
+    // disk and verify figures are summed over the reader threads, so on two devices they can add up to more than
+    // the read took while the read overlapped the install
+    if (n_fetched > 0) {
+        SRV_INF(" - L2:   + phases: rows read %.0f ms (disk %.0f, verify %.0f), installed %.0f ms, "
+                "record %.0f ms, total %.0f ms\n",
+                streamed ? pre->wall_us() / 1000.0 : t_ms, pre != nullptr ? pre->disk_us() / 1000.0 : 0.0,
+                pre != nullptr ? pre->verify_us() / 1000.0 : 0.0, install_us / 1000.0,
+                (double) state.read_ms, (double) state.read_ms + t_ms);
+    }
+
+    if (bytes_tail > 0) {
+        SRV_INF(" - L2:   +%.3f MiB of tail rows past the last whole window, carried by the record itself\n",
+                bytes_tail / (1024.0 * 1024.0));
+    }
+
+    if (n_skipped > 0) {
+        SRV_INF(" - L2:   %zu of those windows held no rows of this conversation\n", n_skipped);
+    }
+
+    // [l2-wear] the record's rows and its partial went into a sequence: it has been read
+    state.read_by_restore = true;
+
+    return true;
 }
 
 uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>::iterator it,
