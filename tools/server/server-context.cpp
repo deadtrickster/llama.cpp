@@ -9305,6 +9305,72 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // [priority] --prefill-priority: the capped pass goes to the lowest (class, key) - interactive before
+        // batch, today's key inside a class. The scan sits above the decode-owed check because that check pays
+        // the generating slots by the holder's class. A batch prompt passed over --prefill-priority-max-passes
+        // capped passes ranks at the head of the interactive class until a chunk lands, then ages again
+        server_slot * prefill_holder = nullptr;
+        const bool    order_srf      = params_base.prefill_order_policy == 1;
+        if (params_base.prefill_priority && params_base.prefill_chunk > 0) {
+            const int64_t now_ms = ggml_time_ms();
+            const int64_t max_pp = params_base.prefill_priority_max_passes;
+            int64_t       best_cls = 0;
+            int64_t       best_key = 0;
+            for (auto & slot : slots) {
+                if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
+                        (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
+                        !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                    continue;
+                }
+                int64_t cls = slot.task->priority ? 1 : 0;
+                if (cls == 1 && max_pp > 0) {
+                    if (slot.p_prompt_wait_base < 0) {
+                        slot.p_prompt_wait_base = n_prefill_passes;
+                    }
+                    if (n_prefill_passes - slot.p_prompt_wait_base >= max_pp) {
+                        cls = -1;   // aged: the head of the interactive class until its next chunk
+                    }
+                }
+                int64_t key = slot.t_last_chunk_ms;
+                if (order_srf) {
+                    // the aged key the scan below computes, verbatim: priority ranks by class first and must
+                    // not silently lose srf's ageing of length-and-wait when the two flags are combined
+                    const int64_t remaining  = slot.task->n_tokens() - slot.prompt.n_tokens();
+                    const int64_t max_wait   = params_base.prefill_max_wait_ms;
+                    const int64_t max_passes = params_base.prefill_max_wait_passes;
+                    if (slot.t_prompt_start_ms == 0) {
+                        slot.t_prompt_start_ms = now_ms;
+                    }
+                    if (max_passes >= 0) {
+                        if (slot.p_prompt_wait_base < 0) {
+                            slot.p_prompt_wait_base = n_prefill_passes;
+                        }
+                        const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
+                        key = max_passes == 0 ? remaining
+                            : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
+                    } else {
+                        const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
+                                                                               : slot.t_prompt_start_ms);
+                        key = max_wait <= 0 ? remaining
+                            : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                    }
+                }
+                if (prefill_holder == nullptr || cls < best_cls ||
+                        (cls == best_cls && (key < best_key ||
+                             (key == best_key && order_srf &&
+                              slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)))) {
+                    prefill_holder = &slot;
+                    best_cls = cls;
+                    best_key = key;
+                }
+            }
+            if (prefill_holder != nullptr) {
+                SRV_DBG("prefill pass goes to seat %d of class %d (key %" PRId64 ")\n",
+                        prefill_holder->id, (int) best_cls, best_key);
+            }
+        }
+
         // [ratio] the third resource: positions in the batch loop. A batch that carries a prefill chunk AND the
         // generating slots' tokens gives each generating slot one token per batch, and a prefill batch takes as
         // long as its chunk (3.1 s per 512 tokens on GLM): the generating slot's rate becomes the prefill's batch
@@ -9363,9 +9429,9 @@ private:
         // [srf] --prefill-order srf gives a capped pass to the prompt with the fewest tokens left, so a short prompt
         // arriving behind a deep one is answered in its own passes. A prompt's key falls to 0 once it has waited out
         // its bound (--prefill-max-wait-passes, or --prefill-max-wait-ms), so none is starved past it; passes rule.
-        server_slot * prefill_holder = nullptr;
-        const bool    order_srf      = params_base.prefill_order_policy == 1;
-        if ((params_base.prefill_fair || order_srf) && params_base.prefill_chunk > 0 && admit_prefill) {
+        // Skipped when --prefill-priority already picked the holder above.
+        if (prefill_holder == nullptr && (params_base.prefill_fair || order_srf) &&
+                params_base.prefill_chunk > 0 && admit_prefill) {
             const int64_t now_ms     = ggml_time_ms();
             const int64_t max_wait   = params_base.prefill_max_wait_ms;
             const int64_t max_passes = params_base.prefill_max_wait_passes;
@@ -10209,7 +10275,8 @@ private:
                     // and the cap is for the pass, not for the slot: two prefills in one tick each paying
                     // the whole cap would put twice as many tokens in front of the generating slots
                     const bool capped = params_base.prefill_chunk > 0 && watching && may_chunk;
-                    if (capped && (params_base.prefill_fair || order_srf) && prefill_holder != nullptr) {
+                    if (capped && (params_base.prefill_fair || order_srf || params_base.prefill_priority) &&
+                            prefill_holder != nullptr) {
                         if (&slot == prefill_holder) {
                             holder_offered = true;
                         } else if (!holder_offered || holder_served) {
