@@ -34,6 +34,7 @@
 
 #include "dequantize.cuh"
 
+#include <cstddef>
 #include <cstring>
 
 bool ggml_cuda_strata_moe_enabled() {
@@ -88,71 +89,160 @@ static __device__ __forceinline__ void moe_wmma_f16(const void * a, const void *
     *(moe_f16_vec8f *) acc = d;
 }
 
-// One k-step of weights: MOE_F16_ROWS rows x MOE_F16_KS values, one thread per row.
+// Byte i of a region that was loaded into registers as vectors. Every call site uses a constant i
+// under #pragma unroll, which is what keeps the region in registers - a spill to local memory would
+// show up as Scratch_Size > 0 under rocprofv3 and would cost more than the byte loads it replaces.
+static __device__ __forceinline__ uint8_t moe_rb(const uint32_t * r, int i) {
+    return (uint8_t) (r[i >> 2] >> (8 * (i & 3)));
+}
+
+// One k-step of weights for one row: MOE_F16_KS values of thread `tid`, into sm + tid*LSTR.
+//
+// The bytes a row contributes to a k-step are contiguous, so they are read as vectors. The previous
+// version read them one byte at a time - 128 loads per thread per k-step for q4_K - and that load
+// count, not the traffic, is what the kernel spends its time on: by the counters this kernel reads
+// 0.75x the DRAM bytes mul_mat_q reads while taking 2.1x as long, and q4_K against q8_0 - which
+// differ ~3x in ALU work per value - take the same time to within 1%.
+//
+// The alignments stated below are not incidental, they fix what a "region" is. Each holds because k0
+// is a multiple of MOE_F16_KS = 128 and the row stride is ggml_row_size (144 B per 256 values for
+// q4_K, 176 for q5_K, 24 per 32 for q5_1, 34 per 32 for q8_0), which the caller checked equals
+// src0->nb[1], and because the tensor base is at least 16 B aligned.
 template <int T>
 static __device__ __forceinline__ void moe_stage_weights(
-        half * sw, const char * wk, int64_t sw1, int k0, int tid) {
-    half * srow = sw + tid * MOE_F16_LSTR;            // one weight row, k contiguous
+        half * sm, const char * wk, int64_t sw1, int k0, int tid) {
+    half * srow = sm + tid * MOE_F16_LSTR;            // one weight row, k contiguous
+    constexpr int NBLK = MOE_F16_KS / 32;             // 32-value sub-blocks per k-step
 
     if (T == 0) {                                                       // q8_0
-        const block_q8_0 * b = (const block_q8_0 *) (wk + tid * sw1) + (k0 >> 5);
-        const half2 d2 = __halves2half2(b->d, b->d);
+        // 4 blocks x 34 B = 136 B. k0/32 is a multiple of 4 so the region starts at 136*n: 8 B
+        // aligned, never 16 (a 34 B block cannot be), hence uint2 rather than uint4.
+        const char * p = wk + tid * sw1 + (int64_t) (k0 >> 5) * (int64_t) sizeof(block_q8_0);
+        uint32_t rv[34];
 #pragma unroll
-        for (int i = 0; i < 32; i += 2) {
-            *(half2 *) (srow + i) = __hmul2(__halves2half2(
-                __float2half_rn((float) b->qs[i]), __float2half_rn((float) b->qs[i + 1])), d2);
+        for (int i = 0; i < 17; ++i) {
+            // Unpacked through a value, not through *(uint2 *) rv: taking the address of the local
+            // array to store into it is what keeps a register-promoted array from being promoted.
+            const uint2 v = *(const uint2 *) (p + 8 * i);
+            rv[2 * i + 0] = v.x;
+            rv[2 * i + 1] = v.y;
+        }
+#pragma unroll
+        for (int blk = 0; blk < NBLK; ++blk) {
+            const int o = 34 * blk;
+            // qs is int8_t: sign-extend, as `(float) b->qs[i]` did implicitly before.
+            const half d = __ushort_as_half((uint16_t) (moe_rb(rv, o) | (moe_rb(rv, o + 1) << 8)));
+            const half2 d2 = __halves2half2(d, d);
+#pragma unroll
+            for (int i = 0; i < 32; i += 2) {
+                *(half2 *) (srow + 32 * blk + i) = __hmul2(__halves2half2(
+                    __float2half_rn((float) (int8_t) moe_rb(rv, o + 2 + i)),
+                    __float2half_rn((float) (int8_t) moe_rb(rv, o + 3 + i))), d2);
+            }
         }
     } else if (T == 1) {                                                // q5_1
-        const block_q5_1 * b = (const block_q5_1 *) (wk + tid * sw1) + (k0 >> 5);
-        const float2 dm = __half22float2(b->dm);
-        uint32_t qh;
-        memcpy(&qh, b->qh, sizeof(qh));
+        // 4 blocks x 24 B = 96 B at 96*n, which is 16 B aligned (24 B blocks, k0/32 a multiple of 4).
+        // The layout in this tree is { dm 0, qh 4, qs 8 } - the high bit comes before the nibbles.
+        const char * p = wk + tid * sw1 + (int64_t) (k0 >> 5) * (int64_t) sizeof(block_q5_1);
+        constexpr int QHOFF = (int) offsetof(block_q5_1, qh);
+        constexpr int QSOFF = (int) offsetof(block_q5_1, qs);
+        uint32_t rv[24];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = b->qs[j];
-            const int x0 = (q & 0xF) | (((qh >> j)      << 4) & 0x10);
-            const int x1 = (q >>  4) | ( (qh >> (j + 12)     ) & 0x10);
-            srow[j]      = __float2half_rn(x0 * dm.x + dm.y);
-            srow[j + 16] = __float2half_rn(x1 * dm.x + dm.y);
+        for (int i = 0; i < 6; ++i) {
+            const uint4 v = *(const uint4 *) (p + 16 * i);
+            rv[4 * i + 0] = v.x;
+            rv[4 * i + 1] = v.y;
+            rv[4 * i + 2] = v.z;
+            rv[4 * i + 3] = v.w;
+        }
+#pragma unroll
+        for (int blk = 0; blk < NBLK; ++blk) {
+            const uint32_t dmw = moe_rb(rv, 24 * blk)        | (moe_rb(rv, 24 * blk + 1) << 8)
+                               | (moe_rb(rv, 24 * blk + 2) << 16) | (moe_rb(rv, 24 * blk + 3) << 24);
+            const float2 dm = __half22float2(__halves2half2(
+                __ushort_as_half((uint16_t) (dmw & 0xFFFF)),
+                __ushort_as_half((uint16_t) (dmw >> 16))));
+            const uint32_t qh  = moe_rb(rv, 24 * blk + QHOFF)      | (moe_rb(rv, 24 * blk + QHOFF + 1) << 8)
+                               | (moe_rb(rv, 24 * blk + QHOFF + 2) << 16) | (moe_rb(rv, 24 * blk + QHOFF + 3) << 24);
+            const int      qb0 = 24 * blk + QSOFF;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t q = moe_rb(rv, qb0 + j);
+                const int x0 = (q & 0xF) | (((qh >> j)      << 4) & 0x10);
+                const int x1 = (q >>  4) | ( (qh >> (j + 12)     ) & 0x10);
+                srow[32 * blk + j]      = __float2half_rn(x0 * dm.x + dm.y);
+                srow[32 * blk + j + 16] = __float2half_rn(x1 * dm.x + dm.y);
+            }
         }
     } else {                                                            // q4_K, q5_K
-        const int blk = k0 >> 8, s = (k0 >> 5) & 7;                    // 256-value block, sub-block
-        uint8_t sc, m;
-        float d, mn;
-        const uint8_t * qs;
-        const uint8_t * qh = nullptr;
-        const int bit = s;                     // qh[j] holds one bit per value of every sub-block
-
-        if (T == 2) {
-            const block_q4_K * b = (const block_q4_K *) (wk + tid * sw1) + blk;
-            const float dall = __low2half(b->dm);
-            const float dmin = __high2half(b->dm);
-            get_scale_min_k4(s, b->scales, sc, m);
-            d  = dall * sc;
-            mn = dmin * m;
-            qs = b->qs + 32 * (s >> 1);
-        } else {
-            const block_q5_K * b = (const block_q5_K *) (wk + tid * sw1) + blk;
-            const float dall = __low2half(b->dm);
-            const float dmin = __high2half(b->dm);
-            get_scale_min_k4(s, b->scales, sc, m);
-            d  = dall * sc;
-            mn = dmin * m;
-            qs = b->qs + 32 * (s >> 1);
-            qh = b->qh;                        // 32 bytes per super-block, indexed by j, not by s
+        const int blk = k0 >> 8, s0 = (k0 >> 5) & 7;         // super-block, first sub-block in it
+        // The 16 B of dm + scales, the 64 B of qs these four sub-blocks need, and (q5_K only) the
+        // 32 B of qh. Offsets come from the structs rather than from memory, because the two types
+        // differ: q4_K is { dm 0, scales 4, qs 16 } while q5_K is { dm 0, scales 4, qh 16, qs 48 } -
+        // the high bits sit between the scales and the nibbles. Both leave every region here 16 B
+        // aligned off a super-block base that is itself 16 B aligned (144 B and 176 B strides): s0 is
+        // even because k0 is a multiple of 128, so the qs window starts at 16 or 80 for q4_K and at 48
+        // or 112 for q5_K. Reading only the 64 B of qs that belong to these four sub-blocks is what
+        // keeps the register set at 20 words instead of 40.
+        const char * wb = wk + tid * sw1
+            + (int64_t) blk * (int64_t) (T == 2 ? sizeof(block_q4_K) : sizeof(block_q5_K));
+        constexpr int QSOFF = (T == 2) ? (int) offsetof(block_q4_K, qs) : (int) offsetof(block_q5_K, qs);
+        constexpr int QHOFF = (int) offsetof(block_q5_K, qh);
+        const int   qbase   = QSOFF + 32 * (s0 >> 1);
+        uint32_t sv[4];                                        // dm + scales
+        uint32_t qv[16];                                       // the 64 B of qs for these sub-blocks
+        uint32_t qhv[8];                                       // q5_K only, read only when T == 3
+        {
+            const uint4 v = *(const uint4 *) wb;
+            sv[0] = v.x; sv[1] = v.y; sv[2] = v.z; sv[3] = v.w;
         }
-
-        const int hi = s & 1;
 #pragma unroll
-        for (int j = 0; j < 32; j += 2) {
-            int v0 = hi ? (qs[j + 0] >> 4) : (qs[j + 0] & 0xF);
-            int v1 = hi ? (qs[j + 1] >> 4) : (qs[j + 1] & 0xF);
-            if (T == 3) {
-                v0 += ((qh[j + 0] >> bit) & 1) << 4;
-                v1 += ((qh[j + 1] >> bit) & 1) << 4;
+        for (int i = 0; i < 4; ++i) {
+            const uint4 v = *(const uint4 *) (wb + qbase + 16 * i);
+            qv[4 * i + 0] = v.x; qv[4 * i + 1] = v.y; qv[4 * i + 2] = v.z; qv[4 * i + 3] = v.w;
+        }
+        if (T == 3) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint4 v = *(const uint4 *) (wb + QHOFF + 16 * i);
+                qhv[4 * i + 0] = v.x; qhv[4 * i + 1] = v.y; qhv[4 * i + 2] = v.z; qhv[4 * i + 3] = v.w;
             }
-            *(half2 *) (srow + j) = __halves2half2(
-                __float2half_rn(d * v0 - mn), __float2half_rn(d * v1 - mn));
+        }
+        const half dall = __ushort_as_half((uint16_t) (sv[0] & 0xFFFF));
+        const half dmin = __ushort_as_half((uint16_t) (sv[0] >> 16));
+
+#pragma unroll
+        for (int sub = 0; sub < NBLK; ++sub) {
+            const int s = s0 + sub;
+            // get_scale_min_k4 (dequantize.cuh:177) with q[x] = super-block byte 4 + x. This fork's
+            // j >= 4 branch is NOT upstream's: m is the high nibble of q[j+4] with the top two bits of
+            // q[j], where upstream reads the low nibble of q[j+5] and q[j-3]. Writing upstream's here
+            // passed nothing: 57 of 175 q4_K cases came back with ~0.2 relative error.
+            uint8_t sc, m;
+            if (s < 4) {
+                sc = moe_rb(sv, 4 + s) & 63;
+                m  = moe_rb(sv, 8 + s) & 63;
+            } else {
+                sc = (moe_rb(sv, 8 + s) & 0xF) | ((moe_rb(sv, s) >> 6) << 4);
+                m  = (moe_rb(sv, 8 + s) >> 4)  | ((moe_rb(sv, 4 + s) >> 6) << 4);
+            }
+            const float d  = (float) dall * sc;
+            const float mn = (float) dmin * m;
+            const int   hi = s & 1;
+            const int   qo = 32 * ((s >> 1) - (s0 >> 1));       // byte offset within qv
+
+#pragma unroll
+            for (int j = 0; j < 32; j += 2) {
+                int v0 = hi ? (moe_rb(qv, qo + j + 0) >> 4) : (moe_rb(qv, qo + j + 0) & 0xF);
+                int v1 = hi ? (moe_rb(qv, qo + j + 1) >> 4) : (moe_rb(qv, qo + j + 1) & 0xF);
+                if (T == 3) {
+                    // qh[j] holds one bit per value of every sub-block, at bit index s.
+                    v0 += ((moe_rb(qhv, j + 0) >> s) & 1) << 4;
+                    v1 += ((moe_rb(qhv, j + 1) >> s) & 1) << 4;
+                }
+                *(half2 *) (srow + 32 * sub + j) = __halves2half2(
+                    __float2half_rn(d * v0 - mn), __float2half_rn(d * v1 - mn));
+            }
         }
     }
 }
@@ -189,22 +279,21 @@ static __device__ __forceinline__ void moe_stage_act(
 }
 
 
-// One k-step is KS values of each row, which is KS/32 calls of the 32-value staggers. Leaving the
-// staggers at 32 values keeps the per-type dequant code untouched; what changes is the width of the
-// read the DRAM sees per weight row, and that is the whole point (34.6 GB/s at 16 B against
-// 186 GB/s at 144 B, measured in probe-sectors.cu).
+// One k-step is KS values of each row. The weights now do that in one call, because the region they
+// read is chosen to be exactly one k-step wide; the activations keep stepping in 32-value slices,
+// which is the width their 8-bytes-per-lane copy is built around. The two groups are no longer in
+// lockstep inside the step, but nothing outside it depends on that - only the barriers do.
 template <int T, int BN>
 static __device__ __forceinline__ void moe_stage_step(
         half * sm, const moe_f16_args & args, const char * wk, const int32_t * ids_src1,
         int k0, int ncols, int tid) {
-    half * sa = sm + MOE_F16_ROWS * MOE_F16_LSTR;
+    if (tid < MOE_F16_ROWS) {
+        moe_stage_weights<T>(sm, wk, args.sw1, k0, tid);
+    } else {
+        half * sa = sm + MOE_F16_ROWS * MOE_F16_LSTR;
 #pragma unroll
-    for (int sub = 0; sub < MOE_F16_KS / 32; ++sub) {
-        if (tid < MOE_F16_ROWS) {
-            moe_stage_weights<T>(sm + sub * 32, wk, args.sw1, k0 + sub * 32, tid);
-        } else {
-            moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1,
-                              k0 + sub * 32, sub * 32, ncols, tid);
+        for (int sub = 0; sub < MOE_F16_KS / 32; ++sub) {
+            moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1, k0 + sub * 32, sub * 32, ncols, tid);
         }
     }
 }
