@@ -346,8 +346,15 @@ bool ggml_cuda_mul_mat_id_f16(
     const int64_t ne_get_rows   = n_tokens * n_expert_used;
     const int64_t nchannels_y   = src1->ne[1];
 
-    if (dst->ne[1] != ne_get_rows || dst->ne[0] != m || src1->ne[0] != k) MOE_BAIL("dst->ne[1] != ne_get_rows || dst->ne[0] != m || src1->ne[0] != k");
-    if (src1->ne[2] != n_tokens) MOE_BAIL("src1->ne[2] != n_tokens");
+    // dst is [m, n_expert_used, n_tokens] and src1 is [k, n_expert_used_or_1, n_tokens]: the tokens
+    // live in dim 2, not in a flattened dim 1. ids_dst is it*n_expert_used + iex, which is a column
+    // index into dst read as [m, n_expert_used * n_tokens] - valid only while dims 1 and 2 are
+    // contiguous, so that is asserted rather than assumed.
+    if (dst->ne[0] != m || dst->ne[1] != n_expert_used || dst->ne[2] != n_tokens) MOE_BAIL("dst dims");
+    if (src1->ne[0] != k || src1->ne[2] != n_tokens) MOE_BAIL("src1 dims");
+    if (dst->nb[1] != m * (int64_t) sizeof(float) ||
+        dst->nb[2] != dst->ne[1] * dst->nb[1]) MOE_BAIL("dst dims 1,2 not contiguous");
+    if (src1->nb[1] == 0) MOE_BAIL("src1 is a broadcast view (nb[1] == 0)");
     if (n_expert_used < 1 || n_tokens < 1) MOE_BAIL("n_expert_used < 1 || n_tokens < 1");
 
     // BN must be wide enough to pay for itself: a tile of BN tokens does BN columns of mma work
