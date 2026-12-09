@@ -103,6 +103,25 @@ static void read_hint(const json & body, server_task & task) {
     task.has_hint = true;
 }
 
+// [priority] the class of prefill work the client asked for: the X-Llama-Priority header first, then the
+// body field "priority". Absent or unrecognized is interactive, so only an explicit demotion ever loses
+// a pass and a misspelled word is served as if nothing was said. Only --prefill-priority reads it
+static void read_priority(const std::map<std::string, std::string> & headers, const json & body, server_task & task) {
+    std::string v;
+    for (const auto & h : headers) {
+        if (str_to_lower(h.first) == "x-llama-priority") {
+            v = h.second;
+            break;
+        }
+    }
+    if (v.empty() && body.contains("priority") && body.at("priority").is_string()) {
+        v = body.at("priority").get<std::string>();
+    }
+    if (str_to_lower(v) == "batch") {
+        task.priority = 1;
+    }
+}
+
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -1786,6 +1805,8 @@ struct server_slot {
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
+            // [priority] the class this seat's request asked for; only --prefill-priority acts on it
+            res["priority"] = ptask->priority ? "batch" : "interactive";
             res["params"] = ptask->params.to_json(only_metrics);
             res["next_token"] = json::array({
                 {
@@ -7501,10 +7522,19 @@ private:
             case SERVER_TASK_TYPE_METRICS:
                 {
                     int n_processing_slots = 0;
+                    // [priority] prompt tokens still to prefill, by the class each request asked for
+                    int64_t prefill_queued[2] = {0, 0};
 
                     for (server_slot & slot : slots) {
                         if (slot.is_processing()) {
                             n_processing_slots++;
+                        }
+                        if (slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
+                            const int64_t left = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
+                            if (left > 0) {
+                                prefill_queued[slot.task->priority ? 1 : 0] += left;
+                            }
                         }
                     }
                     SRV_DBG("n_processing_slots = %d\n", n_processing_slots);
@@ -7519,6 +7549,8 @@ private:
                     res->metrics             = metrics;
                     res->pool_size           = pool_size();
                     res->pool_cells_held     = (uint32_t) pool_cells_held();
+                    res->prefill_queued_interactive = prefill_queued[0];
+                    res->prefill_queued_batch       = prefill_queued[1];
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -11659,6 +11691,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
+            read_priority(req.headers, data, task);
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat

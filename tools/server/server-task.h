@@ -234,6 +234,11 @@ struct server_task {
     int64_t next_turn_at   = -1;    // absolute ms when this conversation's next turn is expected: 0 not soon,
                                     // > 0 that instant, -1 unknown. An absolute instant expires by itself
 
+    // [priority] the class of prefill work this request asked for: 0 interactive, 1 batch, from the
+    // X-Llama-Priority header or the "priority" body field. Absent is interactive, so only an explicit
+    // demotion loses anything, and only --prefill-priority reads this at all
+    int     priority       = 0;
+
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
     struct decision {
