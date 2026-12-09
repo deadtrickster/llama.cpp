@@ -229,6 +229,10 @@ struct server_task {
     // (see --pool-restore-wait-ms)
     int64_t restore_wait_deadline_ms = 0;
 
+    // [pool-restore-wait] when that wait was armed, for the landed and timed-out lines. The budget itself
+    // lives on the conversation's cache entry - see restore_wait_spent
+    int64_t restore_wait_started_ms = 0;
+
     // [hint] what the harness knows and the graph cannot: the class of work this request is, whether a
     // person is waiting on its output, and when this conversation's next turn is expected. Private to a
     // harness that opted in (docs/HARNESS-HINTS.md); an absent hint, or one this server does not know,
