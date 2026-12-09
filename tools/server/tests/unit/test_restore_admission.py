@@ -254,19 +254,19 @@ def test_a_restore_wait_that_never_gets_its_cells_falls_back_to_the_prefill(tmp_
 
 # [pool-restore-evict] The wait is not the ladder. The rule this case drives: if the prefill fallback of
 # the SAME request could get N cells through the batch ladder (pool_admit -> pool_make_room), the restore
-# must get them too - a restore never loses to the prefill it replaces. The ladders differ in exactly one
-# rung: the batch path PARKS the largest prefill in progress ("parking the largest prefill with a copy")
-# - and it does that even under --pool-admit wait, which protects a GENERATING runner from suspension,
-# not a prefill from parking. The restore ladder has evict (finished residents), offload (yielded ones)
-# and a policy-gated suspend, but no park: beside a holder caught mid-prefill, the wait policy refuses it
-# the suspend ("no running generation is suspended under --pool-admit wait") and no rung can park - the
-# restore is refused and the prompt prefilled, while the very same prompt's chunks a moment later go over
-# that parked copy.
+# must get them too - a restore never loses to the prefill it replaces. The ladders once differed in exactly
+# one rung: the batch path PARKS the largest prefill in progress - and it does that even under --pool-admit
+# wait, which protects a GENERATING runner from suspension, not a prefill from parking - while the restore
+# ladder had evict (finished residents), offload (yielded ones) and a policy-gated suspend but no park, so
+# beside a holder caught mid-prefill the restore was refused and the prompt prefilled, while the very same
+# prompt's chunks a moment later went over that parked copy. The restore ladder now has the rung (and the
+# hatch below it stays the last resort for the states the rung may not park), so the case asserts the
+# ladder's OWN park answers, named for the restore's query.
 #
 # The shape: A is served and stays resident (its record lands on disk when P's arrival evicts it). P, a
 # 1100-token prompt, arrives and is caught between its chunks - it holds most of the pool, mid-prefill.
-# A's turn comes back: refused, prefilled. With the rung, the restore parks P exactly as the batch path
-# would, reads the record whole, and P resumes when A's turn ends.
+# A's turn comes back: the ladder parks P exactly as the batch path would, reads the record whole, and P
+# resumes when A's turn ends.
 
 def _scenario_vs_batch_ladder(sp: ServerProcess) -> tuple:
     prompt_a = _prompt_of(sp, SENT_A, N_A)
@@ -308,11 +308,12 @@ def test_a_restore_takes_the_cells_its_own_prefill_would_take(tmp_path):
     try:
         n_a, timings = _scenario_vs_batch_ladder(sp)
         text = _log(sp.log_path)
-        assert "it will be prefilled" in text, (
-            "the restore ladder never gave up beside the holder: the park gap never opened, nothing is "
-            "proven - the scenario missed its instant")
-        assert "parking the largest prefill with a copy" in text, (
-            "the routine never parked the mid-prefill holder: the cells came from somewhere else")
+        assert "a cached conversation coming back" in text, (
+            "the restore ladder never asked on the restore's own account, nothing is proven")
+        assert "parking the largest prefill with a copy" in text and \
+               "more cells needed) - a cached conversation coming back" in text, (
+            "the routine never parked the mid-prefill holder for the restore: the cells came from "
+            "somewhere else")
         assert "restore refused" not in text, (
             "the restore was refused and prefilled despite the rung")
         assert timings.get("cache_n", 0) >= 0.8 * n_a, (
