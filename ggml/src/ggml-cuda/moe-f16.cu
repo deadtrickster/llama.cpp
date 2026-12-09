@@ -358,8 +358,17 @@ bool ggml_cuda_mul_mat_id_f16(
 
     if (m % MOE_F16_ROWS != 0) MOE_BAIL("m % MOE_F16_ROWS != 0");
     if (k % MOE_F16_KS != 0) MOE_BAIL("k % MOE_F16_KS != 0");
-    if (type >= 2 && k % 256 != 0) MOE_BAIL("type >= 2 && k % 256 != 0");
-    if (src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)) MOE_BAIL("src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)");
+    // No k % 256 guard for the K-quant types, even though their staging reads a whole super-block:
+    // ggml_row_size rounds a row up to whole super-blocks (ceil(k/256)*144 for Q4_K), so the block
+    // containing the last k-step is inside the row, and each staged window is exactly one 32-value
+    // sub-block because k is a multiple of KS and KS of 32. This is what lets the Darwin-shape down
+    // projection (k=640) in, which is half of a MoE layer's matmuls.
+    // For a quantised tensor ggml sets nb[0] = ggml_type_size, which is the bytes per *block* (144
+    // for Q4_K), not per row - the row stride is nb[1]. Checking nb[0] against the row size here
+    // looked like a contiguity guard and was instead a k == blck_size guard: it passed for the
+    // k=256 shapes in test-backend-ops and rejected every real model shape, including k=2560.
+    if (src0->nb[1] != (int64_t) ggml_row_size(src0->type, k)) MOE_BAIL("src0 rows not contiguous");
+    if (src0->nb[2] != src0->ne[1] * src0->nb[1]) MOE_BAIL("src0 experts not contiguous");
     if (src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1) MOE_BAIL("src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1");
     if (src1->nb[1] % (int64_t) sizeof(float) != 0) MOE_BAIL("src1->nb[1] % (int64_t) sizeof(float) != 0");
     if (src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0) MOE_BAIL("src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0");
