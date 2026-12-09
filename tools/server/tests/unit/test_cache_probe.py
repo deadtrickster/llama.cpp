@@ -305,6 +305,8 @@ def test_a_probe_does_not_wake_a_sleeping_server():
         assert r.status_code == 200, (r.status_code, r.body)
         assert r.body["asleep"] is True, r.body
         assert r.body["best"]["tier"] == "disk" and r.body["best"]["tokens"] == 0, r.body
+        assert r.body["would_restore"] is False and r.body["reuse_tokens"] == 0, r.body
+        assert r.body["best_lcp_tokens"] == 0 and r.body["best_entry_tokens"] == 0, r.body
         # and it did not wake: the model is still unloaded
         assert sp.make_request("GET", "/props").body["is_sleeping"] is True, (
             "the probe woke the server:\n" + _evidence(log, "wake", "sleep", "loading"))
@@ -632,3 +634,105 @@ def test_a_probe_and_a_launch_agree_on_a_prompt_that_only_keeps_its_preamble():
     assert got == reused, (
         f"the probe reports {got} tokens where the launch reuses {reused} for the same prompt "
         f"(preamble {at}, entry {grown}): {probe.body}")
+
+
+def test_a_probe_measures_the_body_it_is_posted():
+    """A production report read the probe as ignoring the body: the same small prompt_tokens for a 7-token
+    "hi" and for a 212k-token chat body, which looks like a fixed preamble tokenized instead of the
+    request. What was actually measured was small: the small test bodies rendered to the same ~208-token
+    prompt (a template preamble dominates them) and matched a 158-token entry, while the real body was
+    never answered at all. The guard this needs is arithmetic: a chat body of N tokens measures near N,
+    and two bodies of different sizes do not answer the same number."""
+    log = server_log_path()
+    sp = _mk(log, cache_ram=64)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        text_a = _long(sp, 2000, "Conversation zero. ")
+        text_b = _long(sp, 2400, "Conversation one. ")
+        n_a = len(_tokens(sp, text_a))
+        n_b = len(_tokens(sp, text_b))
+
+        ra = sp.make_request("POST", "/v1/cache/probe", data={
+            "messages": [{"role": "user", "content": text_a}]})
+        rb = sp.make_request("POST", "/v1/cache/probe", data={
+            "messages": [{"role": "user", "content": text_b}]})
+        assert ra.status_code == 200 and rb.status_code == 200, (ra.body, rb.body)
+        print(f"probe bodies: {n_a} vs {n_b} tokens -> "
+              f"{ra.body['prompt_tokens']} vs {rb.body['prompt_tokens']}")
+
+        # the template wraps the content and re-joins tokens at the seams: measured 39 tokens of
+        # overhead on a 2082-token body, so the bound is loose enough for markup and tight enough that
+        # the constant ~208 answer the report feared could never pass it
+        assert abs(ra.body["prompt_tokens"] - n_a) <= 64, (n_a, ra.body)
+        assert abs(rb.body["prompt_tokens"] - n_b) <= 64, (n_b, rb.body)
+        assert ra.body["prompt_tokens"] != rb.body["prompt_tokens"], (ra.body, rb.body)
+
+        # and a tiny body measures tiny: the constant answer the report feared
+        r_hi = sp.make_request("POST", "/v1/cache/probe", data={
+            "messages": [{"role": "user", "content": "hi"}]})
+        assert r_hi.status_code == 200, r_hi.body
+        assert r_hi.body["prompt_tokens"] < 64, r_hi.body
+    finally:
+        sp.stop()
+
+
+def test_a_probe_reports_what_the_request_will_reuse():
+    """best.tokens and prompt_tokens alone cannot tell a restore from a coincidence: letibot read 158 of
+    208 as "Warm", held its re-seat, and the request then prefilled 212k tokens with cache_n 0, because
+    the ratio came from a template preamble over a small entry - a match the launcher never takes. The
+    probe has to answer with the numbers the launcher ranks on: the closest entry's depth (lcp, size,
+    f_keep, f_sim) and whether any entry would actually be restored, at how many tokens. A request that
+    keeps a tenth of the closest entry reads as no restore, whatever its ratio says."""
+    log = server_log_path()
+    sp = _mk(log, cache_ram=4096)
+    sp.start(timeout_seconds=180)
+    try:
+        _ready(sp)
+        # the dummy model's training context clamps the pool to 2048, so the entry is ~1200 tokens
+        entry_toks = _tokens(sp, _long(sp, 1200, "Conversation zero. "))
+        turn0 = _turn(sp, entry_toks)
+        # one neighbour turn so the live seat belongs to another conversation: a served request then
+        # matches the entry through the launcher's rules, not through a resident seat's free prefix
+        _turn(sp, _tokens(sp, _long(sp, 300, "Neighbour zero. ")))
+
+        # the request shares the entry's first 200 tokens and diverges there: the entry keeps a tenth
+        # of itself, below the 0.25 floor, so no launcher takes it however well it covers the request
+        head = entry_toks[:200] + _tokens(sp, "Zebra quantum: this sentence diverges on purpose. ")
+        assert head[200] != entry_toks[200], "fixture: the divergence must fall at token 200"
+
+        a = _probe(sp, head)
+        print(f"probe divergent head: {a}")
+        # the dummy tokenizer puts a BOS in front of every prompt, so 1 token is the floor any two
+        # conversations share; it is not a prompt-cache candidate
+        assert a["best"]["tokens"] <= 1, a
+        assert a["best_lcp_tokens"] == 200, a
+        assert len(entry_toks) <= a["best_entry_tokens"] <= len(entry_toks) + 16, a
+        assert 0.0 < a["f_keep"] < 0.25, a
+        assert a["f_sim"] > 0.8, a  # the entry covers the request almost whole - and is still refused
+        assert a["would_restore"] is False, a
+        assert a["reuse_tokens"] == 0, a
+
+        served_a = _turn(sp, head)
+        # 0 reused beyond the shared BOS: the launcher refused the entry, which is what the probe priced
+        assert served_a["timings"]["cache_n"] <= 1, served_a["timings"]
+
+        # the request is the entry's own conversation continued: the entry survives whole, the launcher
+        # takes it, and the probe says so with the depth the restore resumes from
+        follow = _tokens(sp, _long(sp, 600, "And the guide was right about the oasis. "))
+        cont = entry_toks + turn0["tokens"] + follow
+
+        b = _probe(sp, cont)
+        print(f"probe continued conversation: {b}")
+        assert b["would_restore"] is True, b
+        assert b["reuse_tokens"] == b["best_lcp_tokens"], b
+        assert b["reuse_tokens"] > 0, b
+        assert b["best_entry_tokens"] - b["reuse_tokens"] <= 16, b
+        assert b["f_keep"] >= 0.25, b
+
+        served_b = _turn(sp, cont)
+        assert served_b["timings"]["cache_n"] == b["reuse_tokens"], (
+            f"the probe priced a restore of {b['reuse_tokens']} tokens, the launch reused "
+            f"{served_b['timings']['cache_n']}: probe {b}, timings {served_b['timings']}")
+    finally:
+        sp.stop()
