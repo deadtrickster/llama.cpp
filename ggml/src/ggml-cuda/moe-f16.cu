@@ -1,0 +1,390 @@
+// fp16 WMMA MoE kernel for MUL_MAT_ID on RDNA3/RDNA3_5 (gfx1150/gfx1151).
+//
+// Why this exists: MMQ's int8 path is chosen for these shapes but its J (tile width in tokens)
+// forces each expert's weights to be re-read once per tile. At 8192 tokens with 512 experts and
+// top-10 routing each expert gets ~160 rows, so with J=48 the weights stream past the ALUs four
+// times and MMQ falls to 60 GB/s of useful traffic and 8.6 TFLOPS. This kernel uses a wide token
+// tile (BN=64/128), fp16 operands and one accumulator set per block, so an expert's rows cost one
+// or two weight passes instead of four, and it dequantises straight into LDS.
+//
+// int8 is the wrong operand type here: WMMA int8 on gfx1151 measures about half the fp16 rate.
+//
+// Structure per block: 256 threads (8 waves), 128 weight rows x BN tokens, each wave owning
+// 16 rows x BN columns. Weights are dequantised to f16 into LDS and f32 activations converted to
+// f16 into LDS, KS values per step, double-buffered so the next step's loads and dequant issue
+// while the current step's mma run (one __syncthreads per step).
+//
+// The tile table and the expert sort come from the fork's own mm_ids_helper (mmid.cu), used with
+// write_inverse = false, so ids_src1[c] is the dim-1 index of the src1 row that column c reads
+// (multiply by src1->nb[1] to get the element offset, as quantize_mmq_q8_1 does) and ids_dst[c] is
+// the row of dst that column c belongs to.
+//
+// This kernel is original to llama.cpp; it is not derived from Strata or gufo. The WMMA fragment
+// layout it relies on (lane l holds the 16 halves of row l>>4 at the tile's k base, both half-warps
+// the same data; acc[l][i] = D[2*i + (l>>4)][l & 15]) was established against a CPU reference.
+
+#include "moe-f16.cuh"
+
+#include "dequantize.cuh"
+
+#include <cstring>
+
+bool ggml_cuda_strata_moe_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_STRATA_MOE");
+        return e != nullptr && strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
+
+// Note on the guards: AMD_WMMA_AVAILABLE is only defined for the device compilation pass, so it
+// cannot gate this file as a whole - the host pass would compile the stub and that is what ends up
+// in the object. Only the kernel body and the device helpers below are gated by it; the launcher is
+// plain host code and a run-time compute-capability check (RDNA3_5, at the dispatch site) keeps it
+// from launching a kernel that has no mma in it.
+#if defined(GGML_USE_HIP)
+
+#define MOE_F16_ROWS 128        // weight rows per block
+#define MOE_F16_KS   32         // values per k-step
+#define MOE_F16_LSTR (MOE_F16_KS + 8)   // LDS row stride in halves, padded off the 32-half line
+
+// T: 0 = q8_0, 1 = q5_1, 2 = q4_K, 3 = q5_K.
+struct moe_f16_args {
+    const char * src0;
+    const float * src1;
+    float *       dst;
+    const int32_t * ids_src1;
+    const int32_t * ids_dst;
+    const ggml_cuda_mm_id_tile_spec * tile_spec;
+    int64_t sw1;            // bytes per src0 row
+    int64_t sw2;            // bytes per src0 expert
+    int64_t sd1;            // elements per dst row
+    int64_t sx1;            // elements per src1 row (src1->nb[1] / sizeof(float))
+    int64_t x_max;          // largest valid dim-1 index of src1
+    int     nkb;            // k / MOE_F16_KS
+};
+
+// The mma and the fragment loads need the RDNA WMMA builtins.
+#if defined(AMD_WMMA_AVAILABLE)
+
+using moe_f16_vec16 = __attribute__((ext_vector_type(16))) short;
+using moe_f16_vec8f = __attribute__((ext_vector_type(8)))  float;
+
+static __device__ __forceinline__ void moe_wmma_f16(const void * a, const void * b, float * acc) {
+    const moe_f16_vec16 af = *(const moe_f16_vec16 *) a;
+    const moe_f16_vec16 bf = *(const moe_f16_vec16 *) b;
+    const moe_f16_vec8f d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, *(const moe_f16_vec8f *) acc);
+    *(moe_f16_vec8f *) acc = d;
+}
+
+// One k-step of weights: MOE_F16_ROWS rows x MOE_F16_KS values, one thread per row.
+template <int T>
+static __device__ __forceinline__ void moe_stage_weights(
+        half * sw, const char * wk, int64_t sw1, int k0, int tid) {
+    half * srow = sw + tid * MOE_F16_LSTR;
+
+    if (T == 0) {                                                       // q8_0
+        const block_q8_0 * b = (const block_q8_0 *) (wk + tid * sw1) + (k0 >> 5);
+        const half2 d2 = __halves2half2(b->d, b->d);
+#pragma unroll
+        for (int i = 0; i < 32; i += 2) {
+            const half2 v = __halves2half2(
+                __float2half_rn((float) b->qs[i]), __float2half_rn((float) b->qs[i + 1]));
+            *(half2 *) (srow + i) = __hmul2(v, d2);
+        }
+    } else if (T == 1) {                                                // q5_1
+        const block_q5_1 * b = (const block_q5_1 *) (wk + tid * sw1) + (k0 >> 5);
+        const float2 dm = __half22float2(b->dm);
+        uint32_t qh;
+        memcpy(&qh, b->qh, sizeof(qh));
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = b->qs[j];
+            const int x0 = (q & 0xF) | (((qh >> j)      << 4) & 0x10);
+            const int x1 = (q >>  4) | ( (qh >> (j + 12)     ) & 0x10);
+            srow[j]      = __float2half_rn(x0 * dm.x + dm.y);
+            srow[j + 16] = __float2half_rn(x1 * dm.x + dm.y);
+        }
+    } else {                                                            // q4_K, q5_K
+        const int blk = k0 >> 8, s = (k0 >> 5) & 7;                    // 256-value block, sub-block
+        uint8_t sc, m;
+        float d, mn;
+        const uint8_t * qs;
+        const uint8_t * qh = nullptr;
+        const int bit = 2 * (s >> 1) + (s & 1);
+
+        if (T == 2) {
+            const block_q4_K * b = (const block_q4_K *) (wk + tid * sw1) + blk;
+            const float dall = __low2half(b->dm);
+            const float dmin = __high2half(b->dm);
+            get_scale_min_k4(s, b->scales, sc, m);
+            d  = dall * sc;
+            mn = dmin * m;
+            qs = b->qs + 32 * (s >> 1);
+        } else {
+            const block_q5_K * b = (const block_q5_K *) (wk + tid * sw1) + blk;
+            const float dall = __low2half(b->dm);
+            const float dmin = __high2half(b->dm);
+            get_scale_min_k4(s, b->scales, sc, m);
+            d  = dall * sc;
+            mn = dmin * m;
+            qs = b->qs + 32 * (s >> 1);
+            qh = b->qh + 32 * (s >> 1);
+        }
+
+        const int hi = s & 1;
+#pragma unroll
+        for (int j = 0; j < 32; j += 2) {
+            int v0 = hi ? (qs[j + 0] >> 4) : (qs[j + 0] & 0xF);
+            int v1 = hi ? (qs[j + 1] >> 4) : (qs[j + 1] & 0xF);
+            if (T == 3) {
+                v0 += ((qh[j + 0] >> bit) & 1) << 4;
+                v1 += ((qh[j + 1] >> bit) & 1) << 4;
+            }
+            const half2 v = __halves2half2(
+                __float2half_rn(d * v0 - mn), __float2half_rn(d * v1 - mn));
+            *(half2 *) (srow + j) = v;
+        }
+    }
+}
+
+// One k-step of activations: BN rows x MOE_F16_KS values, staged by the threads tid >= ROWS.
+// Each thread takes one float4 per pass, so a warp reads four whole 128 B lines.
+template <int BN>
+static __device__ __forceinline__ void moe_stage_act(
+        half * sa, const float * x, const int32_t * ids_src1, int64_t sx1, int k0, int tid) {
+    const int idx  = tid - MOE_F16_ROWS;
+    const int row0 = idx >> 3, col0 = (idx & 7) << 2;
+#pragma unroll
+    for (int p = 0; p < BN / 16; ++p) {
+        const int row = row0 + p * 16;
+        const float4 xf = *(const float4 *) (x + (int64_t) ids_src1[row] * sx1 + k0 + col0);
+        half * dst = sa + row * MOE_F16_LSTR + col0;
+        *(half2 *) dst       = __halves2half2(__float2half_rn(xf.x), __float2half_rn(xf.y));
+        *(half2 *) (dst + 2) = __halves2half2(__float2half_rn(xf.z), __float2half_rn(xf.w));
+    }
+}
+
+#endif // AMD_WMMA_AVAILABLE
+
+template <int T, int BN>
+static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) {
+#if defined(AMD_WMMA_AVAILABLE)
+    constexpr int CT = BN / 16;                     // 16-column tiles per wave
+
+    const ggml_cuda_mm_id_tile_spec tsj = args.tile_spec[blockIdx.y];
+    if (tsj.col_low == tsj.col_high) {
+        return;                                     // empty tile
+    }
+
+    extern __shared__ char smem_raw[];
+    half * sm = (half *) smem_raw;                  // 2 buffers of [ROWS][LSTR] + [BN][LSTR]
+    int32_t * ids_src1 = (int32_t *) (smem_raw + 2 * (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half));
+    int32_t * ids_dst  = ids_src1 + BN;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int r0   = warp * (MOE_F16_ROWS / 8);     // this wave's 16 weight rows
+
+    const int col_low = tsj.col_low;
+    const int ncols   = tsj.col_high - tsj.col_low;
+
+    // The ids arrays are padded for unconditional access; junk entries are clamped so the
+    // activation reads stay inside src1 and are dropped at the store.
+    if (tid < BN) {
+        const int32_t ro = args.ids_src1[col_low + tid];
+        ids_src1[tid] = ((uint64_t) ro > (uint64_t) args.x_max) ? 0 : ro;
+        ids_dst[tid]  = args.ids_dst[col_low + tid];
+    }
+    __syncthreads();
+
+    const char * wk = args.src0 + (int64_t) tsj.expert * args.sw2
+                            + (int64_t) blockIdx.x * MOE_F16_ROWS * args.sw1;
+
+    __align__(32) float acc[CT][8];
+#pragma unroll
+    for (int i = 0; i < CT; ++i) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    }
+
+    half * sa0 = sm + MOE_F16_ROWS * MOE_F16_LSTR;
+    if (tid < MOE_F16_ROWS) {
+        moe_stage_weights<T>(sm, wk, args.sw1, 0, tid);
+    } else {
+        moe_stage_act<BN>(sa0, args.src1, ids_src1, args.sx1, 0, tid);
+    }
+    __syncthreads();
+
+    for (int kb = 0; kb < args.nkb; ++kb) {
+        half * sw = sm + (kb & 1) * (MOE_F16_ROWS + BN) * MOE_F16_LSTR;
+        half * nw = sw + (MOE_F16_ROWS + BN) * MOE_F16_LSTR;
+        if (kb + 1 < args.nkb) {
+            if (tid < MOE_F16_ROWS) {
+                moe_stage_weights<T>(nw, wk, args.sw1, (kb + 1) * MOE_F16_KS, tid);
+            } else {
+                moe_stage_act<BN>(nw + MOE_F16_ROWS * MOE_F16_LSTR, args.src1, ids_src1,
+                                  args.sx1, (kb + 1) * MOE_F16_KS, tid);
+            }
+        }
+
+#pragma unroll
+        for (int kt = 0; kt < MOE_F16_KS / 16; ++kt) {
+            const int k16 = kt * 16;
+            const half * ap = sw + (r0 + (lane >> 4)) * MOE_F16_LSTR + k16;
+#pragma unroll
+            for (int ct = 0; ct < CT; ++ct) {
+                const half * bp = sw + MOE_F16_ROWS * MOE_F16_LSTR
+                                        + (ct * 16 + (lane >> 4)) * MOE_F16_LSTR + k16;
+                moe_wmma_f16(ap, bp, acc[ct]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // acc[l][i] = D[2*i + (l>>4)][l & 15]: each column is a different dst row, so the store is a
+    // scatter by construction. blockIdx.x varies fastest, so the row groups of one tile write
+    // adjacent parts of the same dst rows and the L2 merges them.
+    const int orow = lane >> 4, ocol = lane & 15;
+#pragma unroll
+    for (int ct = 0; ct < CT; ++ct) {
+        const int col = ct * 16 + ocol;
+        if (col < ncols) {
+            float * out = args.dst + (int64_t) ids_dst[col] * args.sd1
+                                + (int64_t) blockIdx.x * MOE_F16_ROWS + r0 + orow;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) out[2 * i] = acc[ct][i];
+        }
+    }
+#else
+    GGML_UNUSED(args);
+    NO_DEVICE_CODE;
+#endif // AMD_WMMA_AVAILABLE
+}
+
+template <int T, int BN>
+static void moe_f16_launch(
+        ggml_backend_cuda_context & ctx, moe_f16_args args, int64_t nrow_groups, int ntj,
+        cudaStream_t stream) {
+    const size_t smem = 2 * (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half) + 2 * BN * sizeof(int32_t);
+
+    static_assert(smem <= 64 * 1024, "too much shared memory");
+
+    void * kernel = (void *) moe_f16_kernel<T, BN>;
+    if (smem > 32 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            (const void *) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+    }
+
+    const dim3 grid((unsigned) nrow_groups, (unsigned) ntj, 1);
+    moe_f16_kernel<T, BN><<<grid, 256, smem, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_mul_mat_id_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    int type;
+    switch (src0->type) {
+        case GGML_TYPE_Q8_0: type = 0; break;
+        case GGML_TYPE_Q5_1: type = 1; break;
+        case GGML_TYPE_Q4_K: type = 2; break;
+        case GGML_TYPE_Q5_K: type = 3; break;
+        default: return false;
+    }
+
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != (int64_t) sizeof(int32_t)) return false;
+    if (dst->nb[0] != (int64_t) sizeof(float)) return false;
+
+    const int64_t k  = src0->ne[0];
+    const int64_t m  = src0->ne[1];
+    const int64_t ne = src0->ne[2];                     // experts
+
+    if (m % MOE_F16_ROWS != 0) return false;
+    if (type <= 1 ? (k % 32 != 0) : (k % 256 != 0)) return false;
+    if (src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)) return false;
+    if (src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1) return false;
+    if (src1->nb[1] % (int64_t) sizeof(float) != 0) return false;
+    if (src1->nb[2] % src1->nb[1] != 0 || dst->nb[1] % dst->nb[0] != 0) return false;
+
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t n_tokens      = ids->ne[1];
+    const int64_t ne_get_rows   = n_tokens * n_expert_used;
+    const int64_t nchannels_y   = src1->ne[1];
+
+    if (dst->ne[1] != ne_get_rows || dst->ne[0] != m || src1->ne[0] != k) return false;
+    if (src1->ne[2] != n_tokens) return false;
+    if (n_expert_used < 1 || n_tokens < 1) return false;
+
+    // BN must be wide enough to pay for itself: a tile of BN tokens does BN columns of mma work
+    // whether or not the expert has that many rows.
+    const int64_t rows_per_expert = ne_get_rows / ne;
+    const bool bn128 = rows_per_expert >= 64;
+    const int BN = bn128 ? 128 : 64;
+
+    const int ntj = (int) ((ne_get_rows + BN - 1) / BN + ne);
+
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+    ggml_cuda_pool_alloc<int32_t> ids_dst (ctx.pool(), ne_get_rows + BN - 1);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+
+    cudaStream_t stream = ctx.stream();
+
+    {
+        const int si1  = (int) (ids->nb[1] / ggml_element_size(ids));
+        const int sis1 = (int) (src1->nb[2] / src1->nb[1]);
+
+        ggml_cuda_launch_mm_ids_helper(
+            (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            (int) ne, (int) n_tokens, (int) n_expert_used, (int) nchannels_y,
+            BN, si1, sis1, /*write_inverse =*/ false, stream);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    moe_f16_args args;
+    args.src0      = (const char *) src0->data;
+    args.src1      = (const float *) src1->data;
+    args.dst       = (float *) dst->data;
+    args.ids_src1  = ids_src1.get();
+    args.ids_dst   = ids_dst.get();
+    args.tile_spec = tile_spec.get();
+    args.sw1       = src0->nb[1];
+    args.sw2       = src0->nb[2];
+    args.sd1       = dst->nb[1] / sizeof(float);
+    args.sx1       = src1->nb[1] / sizeof(float);
+    // The helper only ever emits it * sis1 + iex, so this is the exact upper bound; anything larger
+    // in the padded tail is junk and gets clamped to row 0 in the kernel.
+    args.x_max     = (n_tokens - 1) * (src1->nb[2] / src1->nb[1]) + (nchannels_y - 1);
+    args.nkb       = (int) (k / MOE_F16_KS);
+
+    if (bn128) {
+        switch (type) {
+            case 0: moe_f16_launch<0, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+            case 1: moe_f16_launch<1, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+            case 2: moe_f16_launch<2, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+            default: moe_f16_launch<3, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        }
+    } else {
+        switch (type) {
+            case 0: moe_f16_launch<0, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+            case 1: moe_f16_launch<1, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+            case 2: moe_f16_launch<2, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+            default: moe_f16_launch<3, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        }
+    }
+
+    return true;
+}
+
+#else  // !defined(GGML_USE_HIP)
+
+bool ggml_cuda_mul_mat_id_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(ids); GGML_UNUSED(dst);
+    return false;
+}
+
+#endif // defined(GGML_USE_HIP)

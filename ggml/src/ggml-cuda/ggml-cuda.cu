@@ -37,6 +37,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/moe-f16.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -2683,6 +2684,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        // Opt-in fp16 WMMA MoE path for RDNA3_5 (gfx1150/gfx1151): a wide token tile means an
+        // expert's weights are streamed once or twice instead of once per MMQ tile.
+        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && !scale_fold && ggml_cuda_strata_moe_enabled()
+                && ggml_cuda_mul_mat_id_f16(ctx, src0, src1, ids, dst)) {
             return false;
         }
 
