@@ -65,10 +65,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
+        // the top-k selection reads these keys directly, so a quantized -ctk would narrow the choice it makes;
+        // the cache stays f16 like the one llama_memory_hybrid holds for its compressor gates (llama-model.cpp)
+        const ggml_type idx_type_k = GGML_TYPE_F16;
+        if (ggml_is_quantized(type_k)) {
+            LLAMA_LOG_WARN("%s: indexer key cache stays %s rather than %s\n",
+                __func__, ggml_type_name(GGML_TYPE_F16), ggml_type_name(type_k));
+        }
+
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, idx_type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", /* is_indexer */ false, vmm);
     }()) {}
