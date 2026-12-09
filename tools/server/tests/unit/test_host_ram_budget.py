@@ -31,10 +31,16 @@ SENTENCE = (
 
 
 def budget_server(cache_dir: str, log: str, *, budget_mib) -> ServerProcess:
-    sp = ServerPreset.tinyllama2()
+    # tinygemma3's state copy is megabytes, so a 1 MiB ceiling is far below it and the pass must act;
+    # a stories260K-sized model maps too little state for any MiB-valued ceiling to ever be crossed
+    sp = ServerPreset.tinygemma3()
+    sp.n_gpu_layer = 0
+    sp.no_mmproj = True
+    sp.n_threads = 4
     sp.n_slots = 2
     sp.n_ctx = POOL
     sp.n_batch = 256
+    sp.n_ubatch = 256
     sp.kv_unified = True
     sp.pool_static = True          # the elastic pool would grow instead of suspending
     sp.pool_admit = "quantum"      # the policy that takes a running generation for room
@@ -82,7 +88,7 @@ def two_deep(server: ServerProcess) -> tuple[dict, dict]:
     def run(name: str, prompt: str, id_slot: int) -> None:
         out[name] = server.make_request("POST", "/completion", data = {
             "prompt": prompt, "n_predict": N_PREDICT, "temperature": 0.0,
-            "cache_prompt": True, "id_slot": id_slot})
+            "ignore_eos": True, "cache_prompt": True, "id_slot": id_slot})
 
     ta = threading.Thread(target = run, args = ("a", prompt_of(server, 300), 0))
     tb = threading.Thread(target = run, args = ("b", prompt_of(server, 20), 1))
