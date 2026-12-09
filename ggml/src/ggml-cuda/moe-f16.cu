@@ -45,7 +45,7 @@ bool ggml_cuda_strata_moe_enabled() {
 #if defined(GGML_USE_HIP)
 
 #define MOE_F16_ROWS 128        // weight rows per block
-#define MOE_F16_KS   32         // values per k-step
+#define MOE_F16_KS  128      // values per k-step: 72-136 B per weight row, see the read-size curve
 #define MOE_F16_LSTR (MOE_F16_KS + 8)   // LDS row stride in halves, padded off the 32-half line
 
 // T: 0 = q8_0, 1 = q5_1, 2 = q4_K, 3 = q5_K.
@@ -165,6 +165,26 @@ static __device__ __forceinline__ void moe_stage_act(
     }
 }
 
+
+// One k-step is KS values of each row, which is KS/32 calls of the 32-value staggers. Leaving the
+// staggers at 32 values keeps the per-type dequant code untouched; what changes is the width of the
+// read the DRAM sees per weight row, and that is the whole point (34.6 GB/s at 16 B against
+// 186 GB/s at 144 B, measured in probe-sectors.cu).
+template <int T, int BN>
+static __device__ __forceinline__ void moe_stage_step(
+        half * sm, const moe_f16_args & args, const char * wk, const int32_t * ids_src1,
+        int k0, int tid) {
+    half * sa = sm + MOE_F16_ROWS * MOE_F16_LSTR;
+#pragma unroll
+    for (int sub = 0; sub < MOE_F16_KS / 32; ++sub) {
+        if (tid < MOE_F16_ROWS) {
+            moe_stage_weights<T>(sm + sub * 32, wk, args.sw1, k0 + sub * 32, tid);
+        } else {
+            moe_stage_act<BN>(sa + sub * 32, args.src1, ids_src1, args.sx1, k0 + sub * 32, tid);
+        }
+    }
+}
+
 #endif // AMD_WMMA_AVAILABLE
 
 template <int T, int BN>
@@ -179,7 +199,7 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
 
     extern __shared__ char smem_raw[];
     half * sm = (half *) smem_raw;                  // 2 buffers of [ROWS][LSTR] + [BN][LSTR]
-    int32_t * ids_src1 = (int32_t *) (smem_raw + 2 * (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half));
+    int32_t * ids_src1 = (int32_t *) (smem_raw +  (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half));
     int32_t * ids_dst  = ids_src1 + BN;
 
     const int tid  = threadIdx.x;
@@ -209,25 +229,11 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
         for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
     }
 
-    half * sa0 = sm + MOE_F16_ROWS * MOE_F16_LSTR;
-    if (tid < MOE_F16_ROWS) {
-        moe_stage_weights<T>(sm, wk, args.sw1, 0, tid);
-    } else {
-        moe_stage_act<BN>(sa0, args.src1, ids_src1, args.sx1, 0, tid);
-    }
+    moe_stage_step<T, BN>(sm, args, wk, ids_src1, 0, tid);
     __syncthreads();
 
     for (int kb = 0; kb < args.nkb; ++kb) {
-        half * sw = sm + (kb & 1) * (MOE_F16_ROWS + BN) * MOE_F16_LSTR;
-        half * nw = sw + (MOE_F16_ROWS + BN) * MOE_F16_LSTR;
-        if (kb + 1 < args.nkb) {
-            if (tid < MOE_F16_ROWS) {
-                moe_stage_weights<T>(nw, wk, args.sw1, (kb + 1) * MOE_F16_KS, tid);
-            } else {
-                moe_stage_act<BN>(nw + MOE_F16_ROWS * MOE_F16_LSTR, args.src1, ids_src1,
-                                  args.sx1, (kb + 1) * MOE_F16_KS, tid);
-            }
-        }
+        half * sw = sm;
 
 #pragma unroll
         for (int kt = 0; kt < MOE_F16_KS / 16; ++kt) {
@@ -241,7 +247,15 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
             }
         }
         __syncthreads();
+
+        // No room to double buffer at KS=128 (56576 B of the 64 KB LDS). Overlap is not what the
+        // read-size curve asked for: the load is the long pole either way.
+        if (kb + 1 < args.nkb) {
+            moe_stage_step<T, BN>(sm, args, wk, ids_src1, (kb + 1) * MOE_F16_KS, tid);
+            __syncthreads();
+        }
     }
+
 
     // acc[l][i] = D[2*i + (l>>4)][l & 15]: each column is a different dst row, so the store is a
     // scatter by construction. blockIdx.x varies fastest, so the row groups of one tile write
@@ -267,7 +281,7 @@ template <int T, int BN>
 static void moe_f16_launch(
         ggml_backend_cuda_context & ctx, moe_f16_args args, int64_t nrow_groups, int ntj,
         cudaStream_t stream) {
-    const size_t smem = 2 * (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half) + 2 * BN * sizeof(int32_t);
+    const size_t smem = (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half) + 2 * BN * sizeof(int32_t);
 
     static_assert(smem <= 64 * 1024, "too much shared memory");
 
@@ -303,7 +317,8 @@ bool ggml_cuda_mul_mat_id_f16(
     const int64_t ne = src0->ne[2];                     // experts
 
     if (m % MOE_F16_ROWS != 0) return false;
-    if (type <= 1 ? (k % 32 != 0) : (k % 256 != 0)) return false;
+    if (k % MOE_F16_KS != 0) return false;
+    if (type >= 2 && k % 256 != 0) return false;
     if (src0->nb[0] != (int64_t) ggml_type_size(src0->type) * k / ggml_blck_size(src0->type)) return false;
     if (src1->nb[0] != (int64_t) sizeof(float) || src1->ne[3] != 1) return false;
     if (src1->nb[1] % (int64_t) sizeof(float) != 0) return false;
@@ -320,10 +335,10 @@ bool ggml_cuda_mul_mat_id_f16(
 
     // BN must be wide enough to pay for itself: a tile of BN tokens does BN columns of mma work
     // whether or not the expert has that many rows.
-    const int64_t rows_per_expert = ne_get_rows / ne;
-    const bool bn128 = rows_per_expert >= 64;
-    const int BN = bn128 ? 128 : 64;
-
+    // BN=80 for every type: exact at 4096 tokens (80 rows per expert, one tile) and exact at 8192
+    // (two tiles of 80, no ragged tail), and the widest BN that still leaves the LDS room for
+    // KS=128. Column-tile waste is not the thing to optimise, ct_max settled that.
+    const int BN = 80;
     const int ntj = (int) ((ne_get_rows + BN - 1) / BN + ne);
 
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
@@ -359,20 +374,11 @@ bool ggml_cuda_mul_mat_id_f16(
     args.x_max     = (n_tokens - 1) * (src1->nb[2] / src1->nb[1]) + (nchannels_y - 1);
     args.nkb       = (int) (k / MOE_F16_KS);
 
-    if (bn128) {
-        switch (type) {
-            case 0: moe_f16_launch<0, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-            case 1: moe_f16_launch<1, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-            case 2: moe_f16_launch<2, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-            default: moe_f16_launch<3, 128>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        }
-    } else {
-        switch (type) {
-            case 0: moe_f16_launch<0, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-            case 1: moe_f16_launch<1, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-            case 2: moe_f16_launch<2, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-            default: moe_f16_launch<3, 64>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
-        }
+    switch (type) {
+        case 0: moe_f16_launch<0, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 1: moe_f16_launch<1, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        case 2: moe_f16_launch<2, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
+        default: moe_f16_launch<3, BN>(ctx, args, m / MOE_F16_ROWS, ntj, stream); break;
     }
 
     return true;
