@@ -70,6 +70,7 @@ struct generation_params {
     bool                                  add_eos       = false;
     bool                                  is_inference  = true;
     bool                                  add_inference = false;
+    bool                                  tool_grammar_lazy = false; // the tool grammar may be handed to the sampler lazily
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
     common_peg_tokens                     specials;
 
