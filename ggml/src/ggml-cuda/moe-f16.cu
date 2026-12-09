@@ -381,7 +381,10 @@ bool ggml_cuda_mul_mat_id_f16(
     const int BN = 80;
     const int ntj = (int) ((ne_get_rows + BN - 1) / BN + ne);
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+    // Both id arrays are read for all BN slots of a tile from col_low, which runs past ne_get_rows
+    // on the last tile; the kernel clamps whatever it finds there, but the read itself has to be in
+    // bounds, so the padding is part of the allocation (as in the mmq path).
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows + BN - 1);
     ggml_cuda_pool_alloc<int32_t> ids_dst (ctx.pool(), ne_get_rows + BN - 1);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
