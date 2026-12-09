@@ -9310,6 +9310,7 @@ private:
         // the generating slots by the holder's class. A batch prompt passed over --prefill-priority-max-passes
         // capped passes ranks at the head of the interactive class until a chunk lands, then ages again
         server_slot * prefill_holder = nullptr;
+        bool          holder_aged    = false;   // the holder is a batch prompt past its bound: it ranks interactive
         const bool    order_srf      = params_base.prefill_order_policy == 1;
         if (params_base.prefill_priority && params_base.prefill_chunk > 0) {
             const int64_t now_ms = ggml_time_ms();
@@ -9366,6 +9367,7 @@ private:
                 }
             }
             if (prefill_holder != nullptr) {
+                holder_aged = best_cls < 0;
                 SRV_DBG("prefill pass goes to seat %d of class %d (key %" PRId64 ")\n",
                         prefill_holder->id, (int) best_cls, best_key);
             }
@@ -9401,7 +9403,9 @@ private:
             if (prefill_pending) {
                 // [priority] pay the generating slots by the class of the holder waiting for them: while a batch
                 // prompt holds the pass, interactive decode runs up to d_hi, and when only batch slots decode an
-                // interactive prefill cuts in at d_lo. Both bounds stay finite, so neither class starves.
+                // interactive prefill cuts in at d_lo. Both bounds stay finite, so neither class starves. A batch
+                // holder past its bound ranks interactive, and that includes the pay: its next pass is owed now,
+                // and holding back the chunk to pay d_hi on it would dilute the very bound that boosted it.
                 int32_t d = params_base.decode_per_prefill;
                 if (params_base.prefill_priority && !share_wall && prefill_holder != nullptr) {
                     bool gen_interactive = false;
@@ -9411,7 +9415,7 @@ private:
                             break;
                         }
                     }
-                    if (prefill_holder->task->priority) {
+                    if (prefill_holder->task->priority && !holder_aged) {
                         d = params_base.decode_per_prefill_interactive >= 0 ? params_base.decode_per_prefill_interactive
                                                                             : 2 * params_base.decode_per_prefill;
                     } else if (!gen_interactive) {
