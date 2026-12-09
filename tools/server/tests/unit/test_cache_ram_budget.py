@@ -1,13 +1,9 @@
 """
 --cache-ram is a ceiling on everything the RAM tier maps: an entry's own state AND the checkpoint states
-it keeps alive. The tier counts both (size_mapped, the `cache` column of [mem]), but the eviction ladder
-only gives back a checkpoint whose bytes the record carried inline - a depth the record *names* and the
-checkpoint store holds is treated as "the entry's buffer is the only copy" and is never shed. The tier
-then sits on bytes the disk already has, and refuses every conversation that follows.
-
-darwin@0 on rel-38.1: 31.6 GiB held under a 16384 MiB --cache-ram, 23.4 GiB of it checkpoint states.
-At test scale, one conversation is 58 MiB mapped (14 MiB state + 44 MiB checkpoints) and its record names
-3 checkpoint depths with 0 bytes inline, while the pkc- store behind it holds 85 MiB of the same states.
+it keeps alive (size_mapped, the `cache` column of [mem]). The eviction ladder only ever gave back a
+checkpoint the record carried inline: a depth the record *names* and the checkpoint store holds was read as
+"the entry's buffer is the only copy" and never went, so the tier sat on bytes the disk already had and
+refused every conversation that followed.
 """
 import os
 import re
@@ -44,7 +40,7 @@ SENT = [
     "The mountain road switched back eleven times before it reached the small stone chapel. ",
 ]
 
-CACHE_RAM = 64    # one entry maps 58 MiB (measured: 14 MiB state + 44 MiB checkpoints), so one fits and two do not
+CACHE_RAM = 64    # sized so that one conversation's entry fits and two do not
 N_CONV = 8        # distinct conversations, each long enough to carry checkpoint states
 PASSES = 6        # ~880 tokens per conversation
 

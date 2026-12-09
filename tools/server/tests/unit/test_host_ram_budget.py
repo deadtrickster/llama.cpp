@@ -1,14 +1,11 @@
 """
---host-ram-budget-mib is one ceiling over everything the server maps for state: live + pooled + staging, the
-same figure the [mem] line prints. The class with no budget of its own is a suspended generation's copy, so
-over the budget the server writes the oldest one down to a record of its own, drops its bytes, and reads them
-back when the resume comes - the conversation is never lost, only a read of the record is paid for.
+--host-ram-budget-mib is one ceiling over everything the server maps for state: live + pooled + staging,
+the same figure the [mem] line prints. The class with no budget of its own is a suspended generation's
+copy, so over the budget the server writes the oldest one down to a record of its own, drops its bytes,
+and reads them back when the resume comes - the conversation pays a read, never a loss.
 
-Flag off (the default): no [host-ram] line at all, nothing is written down, and the server behaves exactly
-as it did. The two tests below are the same workload with the flag on and off.
-
-Production shape (darwin@1, rel-38.1): 12.7 GiB of sequence copies under no budget at all, plus a RAM tier
-that holds 31.6 GiB under a 16384 MiB --cache-ram.
+Flag off (the default): no [host-ram] line at all, nothing is written down. The two tests below are the
+same workload with the flag on and off.
 """
 import os
 import re
