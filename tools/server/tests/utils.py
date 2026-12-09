@@ -247,6 +247,10 @@ class ServerProcess:
     prefill_order: str | None = None  # [srf] --prefill-order rotate|srf: who spends a capped prefill pass
     prefill_max_wait_ms: int | None = None  # [srf] --prefill-max-wait-ms: a prompt that has gone this long without a chunk goes next
     prefill_max_wait_passes: int | None = None  # [srf] --prefill-max-wait-passes: the same bound in capped passes; rules when set
+    prefill_priority: bool | None = None  # [priority] --prefill-priority: a capped prefill pass goes to the interactive class before the batch one
+    prefill_priority_max_passes: int | None = None  # [priority] --prefill-priority-max-passes: a batch prompt ranks as interactive again after this many passed-over passes
+    decode_per_prefill_interactive: int | None = None  # [priority] --decode-per-prefill-interactive: decode batches owed while a batch prompt holds the pass
+    decode_per_prefill_batch: int | None = None  # [priority] --decode-per-prefill-batch: decode batches while an interactive prompt holds and only batch slots generate
     decode_share_ms: int | None = None  # [ratio] --decode-share-ms: pay the generating slots in forward time, not batch counts
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
@@ -563,6 +567,14 @@ class ServerProcess:
             server_args.extend(["--prefill-max-wait-ms", self.prefill_max_wait_ms])
         if self.prefill_max_wait_passes is not None:
             server_args.extend(["--prefill-max-wait-passes", self.prefill_max_wait_passes])
+        if self.prefill_priority is not None:
+            server_args.append("--prefill-priority" if self.prefill_priority else "--no-prefill-priority")
+        if self.prefill_priority_max_passes is not None:
+            server_args.extend(["--prefill-priority-max-passes", self.prefill_priority_max_passes])
+        if self.decode_per_prefill_interactive is not None:
+            server_args.extend(["--decode-per-prefill-interactive", self.decode_per_prefill_interactive])
+        if self.decode_per_prefill_batch is not None:
+            server_args.extend(["--decode-per-prefill-batch", self.decode_per_prefill_batch])
         if self.decode_share_ms is not None:
             server_args.extend(["--decode-share-ms", self.decode_share_ms])
         if self.api_key:
