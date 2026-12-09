@@ -50,6 +50,7 @@
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/strata-moe.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
@@ -2626,6 +2627,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
 
+    // Strata's ported kernel keeps the ids on the device, so it needs no sync either
+    if (ggml_cuda_strata_moe_ok(dst, cc)) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
         return false;
     }
@@ -2679,6 +2685,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
+        }
+
+        if (ggml_cuda_strata_moe_ok(dst, cc)) {
+            // Strata's prompt MoE GEMM: its int8 matrix-core kernel and its grouping, for prefill-sized
+            // MUL_MAT_IDs on RDNA3.5. Opt-in (GGML_HIP_STRATA_MOE=1); without the flag this is MMQ.
+            ggml_cuda_mul_mat_id_strata(ctx, dst);
+            return false;
         }
 
         if (use_mmq_few) {
