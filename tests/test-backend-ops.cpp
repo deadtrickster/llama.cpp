@@ -1584,6 +1584,9 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            if (getenv("GGML_TEST_OPS_PRINT_ERR") != nullptr) {
+                printf("[%s] NMSE = %.9f (allowed %.9f) ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+            }
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
@@ -16205,6 +16208,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 0, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 256, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 128, n, 768, 0, false, false));
+        }
+    }
+
+    // darwin POCKET-Darwin-180B's expert GEMMs (512 experts, top-10, n_embd 2560, expert n_ff 640):
+    // gate/up on Q4_K / Q5_K with a broadcast src1, down on Q5_1 / Q8_0 with one src1 row per slot.
+    // Opt-in (GGML_TEST_MOE_DARWIN=1): the CPU reference at n=8192 is minutes of work and 470 MB of
+    // expert weights, which has no place in the default suite.
+    if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
+        for (const int64_t n_tok : {2048, 8192}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640,  n_tok, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 512, 10, true,  640,  n_tok, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
         }
     }
 
