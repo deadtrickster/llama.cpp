@@ -152,7 +152,8 @@ static __device__ __forceinline__ void moe_stage_weights(
 // Each thread takes one float4 per pass, so a warp reads four whole 128 B lines.
 template <int BN>
 static __device__ __forceinline__ void moe_stage_act(
-        half * sa, const float * x, const int32_t * ids_src1, int64_t sx1, int k0, int tid) {
+        half * sa, const float * x, const int32_t * ids_src1, int64_t sx1,
+        int k0, int krel, int tid) {
     const int idx  = tid - MOE_F16_ROWS;
     const int row0 = idx >> 3, col0 = (idx & 7) << 2;
 #pragma unroll
@@ -163,8 +164,10 @@ static __device__ __forceinline__ void moe_stage_act(
         // across the wave, so a contiguous [n][k] slab would need a 16-way scalar gather per mma
         // (probe-wmap4.cu measures which reading the hardware applies). Four scalar LDS writes here
         // buy one 32 B load per mma, and there are CT mmas per k-step for every act value staged.
+        // krel, not k0, addresses the slab: it holds one k-step and is reused every step, so the
+        // absolute k would walk past the end of it on every step after the first.
         constexpr int ASTR = BN + 2;                         // padded so consecutive k rows disagree
-        half * dst = sa + (k0 + col0) * ASTR + row;          // on the 32 banks
+        half * dst = sa + (krel + col0) * ASTR + row;        // on the 32 banks
         *dst                        = __float2half_rn(xf.x);
         *(dst + ASTR)               = __float2half_rn(xf.y);
         *(dst + 2 * ASTR)           = __float2half_rn(xf.z);
@@ -187,7 +190,8 @@ static __device__ __forceinline__ void moe_stage_step(
         if (tid < MOE_F16_ROWS) {
             moe_stage_weights<T>(sm + sub * 32, wk, args.sw1, k0 + sub * 32, tid);
         } else {
-            moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1, k0 + sub * 32, tid);
+            moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1,
+                              k0 + sub * 32, sub * 32, tid);
         }
     }
 }
