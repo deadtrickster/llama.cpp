@@ -350,6 +350,8 @@ class ServerProcess:
     llama_cache: str | None = None
     service_sock: str | None = None
     config_dir: str | None = None  # where the service keeps its lock file
+    load_mode: str | None = None     # --load-mode auto|none|mmap|mlock|mmap+mlock|dio
+    lazy_mode: str | None = None     # --lazy-mode on|auto|off (on-demand tensor reads)
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
     # keep the process running after the test, a later start() with the same config uses it again
     # set per test by conftest.py from the reuse_server / fresh_server markers
@@ -639,6 +641,10 @@ class ServerProcess:
             server_args.extend(["--cache-ram", self.cache_ram])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
+        if self.load_mode is not None:
+            server_args.extend(["--load-mode", self.load_mode])
+        if self.lazy_mode is not None:
+            server_args.extend(["--lazy-mode", self.lazy_mode])
         if self.n_cache_reuse is not None:
             server_args.extend(["--cache-reuse", self.n_cache_reuse])
         if self.n_ctx_checkpoints is not None:
