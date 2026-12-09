@@ -376,21 +376,25 @@ enables it; off by default until it is measured end to end.
 |---|---|---|---|
 | `gated_delta_net_cuda<128,0,0,1,4>` | 0.2446 | 35.7 | 6.85 |
 | `unary_op_kernel<&op_sigmoid>` (beta, and the MoE gates) | 0.1005 | 87.2 | 1.15 |
-| `scale_unary_kernel<&op_silu>` (conv output) | 0.0906 | 103.9 | 0.87 |
+| `scale_unary_kernel<&op_silu>` (MoE `{SCALE, UNARY}`, not the conv) | 0.0906 | 103.9 | 0.87 |
 | `unary_gated_op_kernel<&op_sigmoid>` (MoE shared gate) | 0.0760 | 50.5 | 1.50 |
-| `ssm_conv_f32<1,128,4>` | 0.0704 | 35.7 | 1.97 |
+| `ssm_conv_f32<apply_silu=1,128,4>` (conv + silu in one launch) | 0.0704 | 35.7 | 1.97 |
 | `unary_op_kernel<&op_softplus>` (alpha + `ssm_dt`) | 0.0558 | 35.2 | 1.58 |
 | `rms_norm_f32<float,32,1,1,0,0,1,float>` | 0.1507 | 71.4 | 2.11 |
 
 36 GDN layers per step (48 blocks, `full_attention_interval=4`). The recurrence is 35.7 launches/step,
 and everything at 35.7 or a multiple of it is GDN prework: the two q/k normalisations at 71.4 = 2 x 35.7,
-the conv and its silu, the beta sigmoid, the alpha softplus. Note that **`l2_norm_f32` appears nowhere in
-the trace** - the q/k norms run on `rms_norm_f32` with a flag, so the `l2_norm` kernel in the SUSHI-SPEED
+the conv (whose silu is inside it), the beta sigmoid, the alpha softplus. Note that **`l2_norm_f32`
+appears nowhere in the trace** - the q/k norms run on `rms_norm_f32` with a flag, so the `l2_norm` kernel in the SUSHI-SPEED
 map is not what this tree dispatches.
 
-The GDN prework that a fused kernel could absorb is therefore about 0.35-0.45 ms/step (conv + silu +
-softplus + sigmoid + the two norms, plus their launch overhead at ~1.5 us each), which matches the
--0.33 to -0.45 ms SUSHI-SPEED reports for the same fusion. The `k_bin_bcast<op_add/op_mul>` rows
+The GDN prework a fused kernel can absorb is about **0.08-0.10 ms/step**, not 0.35-0.45: the conv+silu
+pair and both q/k norm+scale pairs are already single launches, and `scale_unary_kernel<&op_silu>` is the
+MoE `{SCALE, UNARY}` fusion (~2.9 launches per layer, grid `n_embd`) rather than the conv's silu. What is
+left is the alpha gate: `{UNARY, MUL}` matches only when `ssm_a` has the same shape as the softplus, so
+the gate is one launch at n_t=1 and three at the spec-verify widths (n_t 2-5). `GGML_CUDA_GDN_FUSE=1`
+accepts the broadcast row and fuses `add -> softplus -> mul` into one launch - 72 -> 24 launches/step and
+80.4 -> 27.3 us/step across 24 GDN layers on card 2. The `k_bin_bcast<op_add/op_mul>` rows
 (0.39 ms/step) are shared with other nodes and are not attributable to GDN from this trace.
 
 ### Why these numbers come from card 1, and what card 2 can and cannot tell you
