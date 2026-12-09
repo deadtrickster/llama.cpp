@@ -212,6 +212,7 @@ class ServerProcess:
     parallel_max: int | None = None
     swa_full: bool | None = False
     server_slots: bool | None = False
+    session_release: bool | None = None  # [session-release] --session-release: POST /session/release frees a session's cells, keeps the record
     pooling: str | None = None
     api_key: str | None = None
     models_dir: str | None = None
@@ -539,6 +540,8 @@ class ServerProcess:
             server_args.extend(["--prefill-max-wait-ms", self.prefill_max_wait_ms])
         if self.prefill_max_wait_passes is not None:
             server_args.extend(["--prefill-max-wait-passes", self.prefill_max_wait_passes])
+        if self.session_release:
+            server_args.append("--session-release")
         if self.prefill_priority is not None:
             server_args.append("--prefill-priority" if self.prefill_priority else "--no-prefill-priority")
         if self.prefill_priority_max_passes is not None:
