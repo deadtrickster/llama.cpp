@@ -157,11 +157,18 @@ static __device__ __forceinline__ void moe_stage_act(
     const int row0 = idx >> 3, col0 = (idx & 7) << 2;
 #pragma unroll
     for (int p = 0; p < BN / 16; ++p) {
-        const int row = row0 + p * 16;
+        const int row = row0 + p * 16;                       // output column (n) this pass stages
         const float4 xf = *(const float4 *) (x + (int64_t) ids_src1[row] * sx1 + k0 + col0);
-        half * dst = sa + row * MOE_F16_LSTR + col0;
-        *(half2 *) dst       = __halves2half2(__float2half_rn(xf.x), __float2half_rn(xf.y));
-        *(half2 *) (dst + 2) = __halves2half2(__float2half_rn(xf.z), __float2half_rn(xf.w));
+        // The slab is stored [k][n], not [n][k]: the wmma B operand reads 16 halves of one k row
+        // across the wave, so a contiguous [n][k] slab would need a 16-way scalar gather per mma
+        // (probe-wmap4.cu measures which reading the hardware applies). Four scalar LDS writes here
+        // buy one 32 B load per mma, and there are CT mmas per k-step for every act value staged.
+        constexpr int ASTR = BN + 2;                         // padded so consecutive k rows disagree
+        half * dst = sa + (k0 + col0) * ASTR + row;          // on the 32 banks
+        *dst                        = __float2half_rn(xf.x);
+        *(dst + ASTR)               = __float2half_rn(xf.y);
+        *(dst + 2 * ASTR)           = __float2half_rn(xf.z);
+        *(dst + 3 * ASTR)           = __float2half_rn(xf.w);
     }
 }
 
@@ -180,7 +187,7 @@ static __device__ __forceinline__ void moe_stage_step(
         if (tid < MOE_F16_ROWS) {
             moe_stage_weights<T>(sm + sub * 32, wk, args.sw1, k0 + sub * 32, tid);
         } else {
-            moe_stage_act<BN>(sa + sub * 32, args.src1, ids_src1, args.sx1, k0 + sub * 32, tid);
+            moe_stage_act<BN>(sa, args.src1, ids_src1, args.sx1, k0 + sub * 32, tid);
         }
     }
 }
@@ -198,8 +205,10 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
     }
 
     extern __shared__ char smem_raw[];
-    half * sm = (half *) smem_raw;                  // 2 buffers of [ROWS][LSTR] + [BN][LSTR]
-    int32_t * ids_src1 = (int32_t *) (smem_raw +  (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half));
+    constexpr int ASTR = BN + 2;                    // act slab row stride in halves: [KS][ASTR]
+    half * sm = (half *) smem_raw;                  // weights [ROWS][LSTR], then acts [KS][ASTR]
+    int32_t * ids_src1 = (int32_t *) (smem_raw
+            + (MOE_F16_ROWS * MOE_F16_LSTR + MOE_F16_KS * ASTR) * sizeof(half));
     int32_t * ids_dst  = ids_src1 + BN;
 
     const int tid  = threadIdx.x;
@@ -244,7 +253,7 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 const half * bp = sw + MOE_F16_ROWS * MOE_F16_LSTR
-                                        + (ct * 16 + (lane & 15)) * MOE_F16_LSTR + k16;
+                                        + (k16 + (lane & 15)) * ASTR + ct * 16;
                 moe_wmma_f16(ap, bp, acc[ct]);
             }
         }
@@ -259,9 +268,9 @@ static __global__ void __launch_bounds__(256) moe_f16_kernel(moe_f16_args args) 
     }
 
 
-    // acc[l][i] = D[2*i + (l>>4)][l & 15]: each column is a different dst row, so the store is a
-    // scatter by construction. blockIdx.x varies fastest, so the row groups of one tile write
-    // adjacent parts of the same dst rows and the L2 merges them.
+    // Each accumulator column is a different dst row, so the store is a scatter by construction;
+    // blockIdx.x varies fastest, so the row groups of one tile write adjacent parts of the same
+    // dst rows and the L2 merges them.
     // acc[ct][l] is D[row = lane % 16][col = ct*16 + 2*l + lane/16] - the w32 layout, which is the
     // transpose of the wmma-16x16 layout a CUDA reader would expect. probe-wmap.cu in this tree
     // measures it; the all-ones check in probe-moe.cu cannot see a permutation.
@@ -287,7 +296,8 @@ template <int T, int BN>
 static void moe_f16_launch(
         ggml_backend_cuda_context & ctx, moe_f16_args args, int64_t nrow_groups, int ntj,
         cudaStream_t stream) {
-    const size_t smem = (MOE_F16_ROWS + BN) * MOE_F16_LSTR * sizeof(half) + 2 * BN * sizeof(int32_t);
+    const size_t smem = (MOE_F16_ROWS * MOE_F16_LSTR + MOE_F16_KS * (BN + 2)) * sizeof(half)
+                      + 2 * BN * sizeof(int32_t);
 
     static_assert(smem <= 64 * 1024, "too much shared memory");
 
