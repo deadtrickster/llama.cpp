@@ -2481,6 +2481,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_STAGE_MIB"));
     add_opt(common_arg(
+        {"--restore-install-slice-ms"}, "N",
+        string_format("[restore-slice] install a grouped restore in slices of at most N ms of install work per loop "
+            "pass, so the seats that are generating decode between them. The restoring seat stays out of the batch "
+            "until its install is complete, like a record still being read. 0 = install it in one blocking call "
+            "(default: %d)", params.restore_install_slice_ms),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--restore-install-slice-ms must be non-negative");
+            }
+            params.restore_install_slice_ms = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_INSTALL_SLICE_MS"));
+    add_opt(common_arg(
         {"--cache-restore-unit-mib"}, "N",
         string_format("[cache-restore] read a spilled prompt-cache state back in units of N MiB, yielding to "
             "the task queue between them so a long restore does not hold the server thread. 0 = read it in one "

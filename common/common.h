@@ -807,6 +807,9 @@ struct common_params {
     int32_t cache_wt_permit_mib  = 8192; // host MiB the writer may stage at once; 0 = RAM/128 clamped to 128..8192 MiB
     int32_t cache_stage_mib        = 0;     // [mover] host RAM the staged reads may hold at once (0 = a share of --cache-ram, clamped)
     int32_t cache_restore_unit_mib = 256; // read a spilled state in units of N MiB, yielding to the queue between them (0 = one read)
+    // [restore-slice] install a grouped restore in slices of at most N ms of install work per loop pass, so the other
+    // seats decode between them. 0 = one blocking install, as before
+    int32_t restore_install_slice_ms = 0;
     int32_t cache_spill_ckpt_mib   = 512; // spill an entry's newest checkpoint states up to N MiB per entry, so a restored conversation has a resume point below its tip (0 = metadata only)
     // [cache-trail] whether a record carries the checkpoint states the local store does not hold yet, newest first,
     // under the same byte and count caps. A conversation that hops replicas or comes back from disk otherwise keeps

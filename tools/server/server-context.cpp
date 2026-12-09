@@ -656,6 +656,12 @@ struct server_sequence {
     // is in the state, and the resume goes back through the prompt loop, not the generation loop
     bool in_prefill = false;
 
+    // [restore-slice] a grouped restore is putting this sequence's rows in, slice by slice, between the decode
+    // steps. While it is set the sequence is neither this conversation nor empty, so it is in no batch, is never
+    // saved to the cache and is never evicted - and only while it is set may the install roll the sequence back:
+    // an id that changed hands would lose somebody else's conversation
+    bool installing = false;
+
     // OFFLOADED only: the whole KV state, target and draft
     std::vector<uint8_t> data_tgt;
     std::vector<uint8_t> data_dft;
@@ -823,6 +829,12 @@ struct server_slot {
     server_sequence * seq = nullptr;
 
     bool bound() const { return seq != nullptr; }
+
+    // [restore-slice] the seat is filling its sequence from a record, in slices. The batch builder never sees a
+    // seat without a task, so the restoring seat is out of the batch by that rule alone; what this flag adds is
+    // that no other task may take the seat while the install holds it, and that the sequence it holds is not a
+    // candidate for eviction or for the cache's idle sweep
+    bool installing_restore = false;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -1127,6 +1139,14 @@ struct server_slot {
             mem.seq_rm(seq_id, -1, -1);
         }
 
+        prompt_tokens_clear();
+    }
+
+    // [restore-slice] the token list and the write cursors go, the cells stay: this seat is being filled from a
+    // record, slice by slice, and what its prompt named is a conversation whose rows are on their way in. Clearing
+    // the list is what keeps a half-installed sequence unsavable - an empty prompt writes no record - and clearing
+    // the cursors keeps a snapshot from naming windows the install has not reached yet
+    void prompt_tokens_clear() {
         prompt.clear();
 
         shares_cells = false;
@@ -2386,6 +2406,10 @@ private:
         // [mover] a read in flight must not outlive the context, and nothing may be installed after this
         if (prompt_cache) {
             prompt_cache->stop_mover();
+
+            // [restore-slice] and an install that was half done goes back to empty: the sequence it was filling
+            // must not outlive the context, and its entry's hold has to be released before the cache is spilled
+            prompt_cache->install_abort_all();
         }
 
         // [l2-persist] this runs on the sleep path too, where the model is unloaded
@@ -3352,6 +3376,13 @@ private:
             // answered). Wired here, with fetch_wake, and not in init(): load_model() runs again on every wake
             // from sleep and builds a new cache, which would otherwise have no idea what the queue is waiting for
             prompt_cache->task_waiting     = [this](uint64_t key) { return queue_tasks.deferred_with_fetch(key); };
+            // [restore-slice] the budget one pass of the loop spends installing a restore. With it the install runs
+            // between decode steps instead of holding the loop; 0 is the one blocking call it has always been
+            prompt_cache->install_slice_us = (int64_t) params_base.restore_install_slice_ms * 1000;
+            if (prompt_cache->install_slice_us > 0) {
+                SRV_INF(" - L2: %s", "a restore is installed in slices between the decode steps, so the seats that "
+                        "are generating keep generating while one seat is being filled\n");
+            }
             prompt_cache->sweep_orphans();
             // [mover] the read side of a restore runs here from now on: its own thread, and the host buffer type
             // the device offers so the install copies from pinned memory
@@ -3605,6 +3636,12 @@ private:
         return s.slot != nullptr && s.slot->is_processing();
     }
 
+    // [restore-slice] a sequence whose rows are being put in, slice by slice, is neither a finished conversation nor
+    // an empty one: it is not evicted, not saved, not matched to another task, and not priced as a resident
+    bool seq_installing(const server_sequence & s) const {
+        return s.installing || (s.slot != nullptr && s.slot->installing_restore);
+    }
+
     const server_prompt & seq_prompt(const server_sequence & s) const {
         return s.slot != nullptr ? s.slot->prompt : s.prompt;
     }
@@ -3742,7 +3779,7 @@ private:
     std::vector<server_sequence *> seq_evictable(seq_need need = SEQ_NEED_ID) {
         std::vector<server_sequence *> res;
         for (auto & s : seqs) {
-            if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+            if (s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s)) {
                 continue;
             }
             res.push_back(&s);
@@ -6298,9 +6335,10 @@ private:
         };
 
         // a resident sequence: the cells are here, so its restorable depth is the prefix it holds (and, on a
-        // recurrent model, the deepest checkpoint below it)
+        // recurrent model, the deepest checkpoint below it). A sequence being installed holds cells that are not a
+        // conversation yet, so it prices nothing ([restore-slice])
         for (const auto & s : seqs) {
-            if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+            if (s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s)) {
                 continue;
             }
             const auto & p = seq_prompt(s).tokens;
@@ -6372,7 +6410,7 @@ private:
             float f_sim_best = 0;
 
             for (auto & s : seqs) {
-                if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+                if (s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s)) {
                     continue;
                 }
                 if (task.id_slot != -1 && s.slot != nullptr && s.slot != ret) {
@@ -6439,6 +6477,13 @@ private:
             for (server_slot & slot : slots) {
                 // skip the slot if it is not available
                 if (slot.is_processing()) {
+                    continue;
+                }
+
+                // [restore-slice] a seat whose sequence is being filled from a record is not available either: it
+                // belongs to the task that asked for the restore, and handing it to anybody else would either lose
+                // the install or leave a half-installed conversation sitting on it
+                if (slot.installing_restore) {
                     continue;
                 }
 
@@ -6574,6 +6619,43 @@ private:
         return taken;
     }
 
+    // [restore-slice] the seat an install is filling, for a task that was deferred while it ran. The install owns
+    // that seat (its rows went into this sequence), so this task skips the seat hunt entirely. Gives the install up
+    // - what it wrote goes back to empty - if the seat is no longer the one it was started on, which the guards on
+    // a seat with an install on it are meant to make impossible
+    server_slot * resume_install_slot(server_task & task) {
+        if (!prompt_cache || task.fetch_key == 0 || (task.fetch_key & server_prompt_cache::install_key_bit) == 0) {
+            return nullptr;
+        }
+
+        llama_seq_id seq_id = -1;
+
+        if (!prompt_cache->install_job(task.fetch_key, &seq_id)) {
+            // the install is gone - dropped as unwanted, rolled back, or ended by a teardown. What it wrote is
+            // already rolled back, so the key is stale: clear it and let this task launch from the top
+            task.fetch_key = 0;
+
+            return nullptr;
+        }
+
+        // the sequence is the install's identity, and the seat is whichever one holds it
+        server_sequence * seq  = seq_by_id(seq_id);
+        server_slot     * slot = seq != nullptr ? seq->slot : nullptr;
+
+        if (slot == nullptr || !slot->bound() || slot->seq_id != seq_id || slot->is_processing()
+                || !seq->installing) {
+            SRV_WRN("install %llu: sequence %d is no longer the seat's - giving the restore up, id_task = %d\n",
+                    (unsigned long long) task.fetch_key, (int) seq_id, task.id);
+
+            prompt_cache->install_give_up(task.fetch_key);
+            task.fetch_key = 0;
+
+            return nullptr;
+        }
+
+        return slot;
+    }
+
     // The prompt cache is consulted here and not inside get_available_slot(), because the caller can still
     // defer the task after the seat has been chosen: a parent task whose child completions cannot all be
     // seated is deferred at the scheduling check below. Restoring before that installs the whole
@@ -6581,7 +6663,8 @@ private:
     // parent installs it again - measured on a request with n=6 over a seat cap of 3, which logged
     // "restored 138 tokens as 4 row groups" and was deferred 26 times. The install is not wrong (it
     // starts by emptying the sequence) it is just 0.5 s and a pass over every group, paid again.
-    bool launch_prompt_cache(server_slot & slot, server_task & task, const slot_cache_io & io, uint64_t * fetch_key) {
+    bool launch_prompt_cache(server_slot & slot, server_task & task, const slot_cache_io & io, uint64_t * fetch_key,
+            bool * seat_held = nullptr, bool resuming = false) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
@@ -6599,6 +6682,40 @@ private:
         // entry strictly beats it on both.
         const bool do_save = cache_usable && io.update_cache;
         const bool do_load = cache_usable;
+
+        // [restore-slice] resuming the task whose grouped restore is being installed between decodes. The save, the
+        // peer list and the room check were all paid when the install was started, and the record is already chosen
+        // and half in the KV; what is left is to ask whether the install is finished - the same question a fetch key
+        // answers for a read on the mover thread. prompt_load's post-processing then runs on the result exactly as
+        // it would on a restore that completed in one go, so the seat ends in one state either way
+        if (resuming) {
+            bool not_ready = false;
+
+            if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), /*cells_avail*/ 0,
+                    slots.size(), &not_ready, fetch_key)) {
+                // the install is gone (it was cancelled, or its seat could not be held): what it wrote is already
+                // rolled back, and the caller prefills this prompt from the top
+                slot.prompt_clear();
+            }
+
+            prompt_cache->update();
+
+            if (not_ready) {
+                if (seat_held != nullptr) {
+                    *seat_held = true;
+                }
+
+                return false;
+            }
+
+            slot.installing_restore = false;
+
+            if (slot.seq != nullptr) {
+                slot.seq->installing = false;
+            }
+
+            return true;
+        }
 
         // the save/load decision is otherwise invisible below INFO: every step of
         // it logs at SRV_TRC (verbosity 4), and when update_cache is false
@@ -6679,6 +6796,26 @@ private:
             // [mover] the record is being read off the loop: hand the seat back, take it out of the batch path,
             // and let the fetch's completion put the task back in line
             if (not_ready) {
+                if (fetch_key != nullptr && (*fetch_key & server_prompt_cache::install_key_bit) != 0) {
+                    // [restore-slice] a grouped restore running on the loop, not a mover read: the seat stays with
+                    // this task (the install is filling *its* sequence), the prompt that described what the seat
+                    // held before goes with the rows that no longer are it, and the room the pool granted is kept -
+                    // the same task asks for it again when the install ends
+                    slot.prompt_tokens_clear();
+
+                    slot.installing_restore = true;
+
+                    if (slot.seq != nullptr) {
+                        slot.seq->installing = true;
+                    }
+
+                    task.restore_wait_deadline_ms = 0;
+
+                    if (seat_held != nullptr) {
+                        *seat_held = true;
+                    }
+                }
+
                 return false;
             }
         }
@@ -7555,7 +7692,9 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
+            // [restore-slice] a seat whose sequence is being filled from a record is busy: the task that asked for
+            // the restore owns it, and a child completion handed to it would change the sequence under the install
+            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing() || slot.installing_restore, slot.t_last_used, &slot.prompt, slot.n_ctx };
 
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
@@ -8143,7 +8282,14 @@ private:
                     // every check below can still defer this task, and a restore before them installs the
                     // conversation into a seat that is then handed back - see launch_prompt_cache()
                     slot_cache_io cache_io;
-                    server_slot * slot = get_available_slot(task, &cache_io);
+
+                    // [restore-slice] a task whose grouped restore is being filled between decodes owns the seat the
+                    // install is writing into: it skips the seat hunt, and the launch below claims the install
+                    // rather than starting a new one
+                    server_slot * install_slot = resume_install_slot(task);
+                    const bool    resuming     = install_slot != nullptr;
+
+                    server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
                     //
                     // slot scheduling logic
@@ -8178,15 +8324,24 @@ private:
                     // the task is not deferred past this point
 
                     // [respell] before the cache is consulted, so both the restore and the write see the same,
-                    // longer prefix: the seat's own conversation or the record it would restore from
-                    respell_prompt(*slot, task);
+                    // longer prefix: the seat's own conversation or the record it would restore from. A task
+                    // resuming its own install was respelled when the install started, and its seat holds no
+                    // conversation now to respell against
+                    if (!resuming) {
+                        respell_prompt(*slot, task);
+                    }
 
-                    uint64_t fetch_key = 0;
-                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key)) {
+                    uint64_t fetch_key = resuming ? task.fetch_key : 0;
+                    bool     seat_held = false;
+
+                    if (!launch_prompt_cache(*slot, task, cache_io, &fetch_key, &seat_held, resuming)) {
                         // [mover] the record is being read on the mover thread. The seat goes back and the task
                         // waits, carrying the read it waits for: the queue will not hand it a seat until those
                         // bytes are here, and the loop decodes for everyone else in the meantime
-                        if (slot->bound()) {
+                        //
+                        // [restore-slice] a grouped install is the other half of that: the seat stays with the task
+                        // (its sequence is what is being filled) and the task waits carrying the install's key
+                        if (!seat_held && slot->bound()) {
                             slot->seat_release();
                         }
                         task.fetch_key = fetch_key;
@@ -9252,6 +9407,45 @@ private:
             // whose bytes are here (a task still waiting for its read is not a candidate)
             for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+            }
+
+            // [restore-slice] a grouped install is owed the loop between its slices: one pass installs at most the
+            // budget, and the seats that are generating decode between two of them instead of waiting out a whole
+            // restore. A job whose seat or task went away ends here, and a job that ended wakes the task waiting for
+            // it - the queue answers that key as "not before the install is over"
+            if (prompt_cache->install_in_flight()) {
+                prompt_cache->install_slices(prompt_cache->install_slice_us,
+                    [this](llama_seq_id sid) {
+                        const server_sequence * sq = seq_by_id(sid);
+                        return sq != nullptr && sq->installing && sq->slot != nullptr && sq->slot->seq_id == sid;
+                    },
+                    [this](llama_seq_id sid) {
+                        // the sequence goes back to empty, and its marks with it: the seat's own prompt went when
+                        // the install started, so from here the seat holds no conversation and the task prefills
+                        server_sequence * sq = seq_by_id(sid);
+
+                        if (sq == nullptr) {
+                            return;
+                        }
+
+                        sq->installing = false;
+
+                        if (sq->slot != nullptr) {
+                            sq->slot->installing_restore = false;
+                        }
+
+                        seq_mem.seq_rm(sid, -1, -1);
+                    });
+
+                for (size_t i = prompt_cache->poll_installs(); i > 0; --i) {
+                    queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
+                }
+
+                if (prompt_cache->install_in_flight() && prompt_cache->fetch_wake) {
+                    // the loop must not idle on a slice it owes: nothing else is guaranteed to wake it, and an idle
+                    // seat's periodic wake is a second away
+                    prompt_cache->fetch_wake();
+                }
             }
         }
 
