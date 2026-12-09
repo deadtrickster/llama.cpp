@@ -378,6 +378,19 @@ set_tests_properties(test-kpool-resize-qwen4exp PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
+# the indexer cache is the one the top-k selection reads, so it stays f16 whatever -ctk asks for
+llama_build(test-indexer-type.cpp LINK llama llama-common)
+llama_test(
+    test-indexer-type
+    NAME test-indexer-type-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-indexer-type-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+target_include_directories(test-indexer-type PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 # the KV cell count of a live context: grown, shrunk with live cells packed, refused without a throw
 foreach(n_ctx_model llama-dense qwen35-dense glm5next-moe)
     llama_test(
