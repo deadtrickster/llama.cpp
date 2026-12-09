@@ -14,7 +14,8 @@ import time
 
 from utils import *
 
-POOL = 1024           # cells: A alone (300 + 768) oversubscribes it, so B forces the copy out
+POOL = 1536           # cells: both conversations together oversubscribe it, so one is suspended mid-flight,
+                      # while each alone still fits - a generation the pool can never hold to its full ask
 N_PREDICT = 768
 BUDGET_MIB = 1        # far below what two conversations' state buffers map, so the pass must act
 
@@ -145,8 +146,8 @@ def test_the_host_budget_writes_the_oldest_suspended_generation_down(tmp_path):
 
     # both conversations completed in full: a budget may cost a read, never a generation
     for arm, body in (("A", a), ("B", b)):
-        assert body["timings"]["predicted_n"] == N_PREDICT, (
-            f"{arm} was cut short at {body['timings']['predicted_n']} of {N_PREDICT} tokens: {body['timings']}")
+        assert body.body["timings"]["predicted_n"] == N_PREDICT, (
+            f"{arm} was cut short at {body.body['timings']['predicted_n']} of {N_PREDICT} tokens: {body.body['timings']}")
 
 
 def test_with_the_flag_off_nothing_is_written_down_and_nothing_changes(tmp_path):
@@ -161,5 +162,5 @@ def test_with_the_flag_off_nothing_is_written_down_and_nothing_changes(tmp_path)
     assert not WRITTEN.findall(text), "a suspended generation was written down with the flag off"
 
     for arm, body in (("A", a), ("B", b)):
-        assert body["timings"]["predicted_n"] == N_PREDICT, (
-            f"{arm} was cut short at {body['timings']['predicted_n']} of {N_PREDICT} tokens")
+        assert body.body["timings"]["predicted_n"] == N_PREDICT, (
+            f"{arm} was cut short at {body.body['timings']['predicted_n']} of {N_PREDICT} tokens")
