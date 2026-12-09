@@ -14,11 +14,12 @@ from utils import *
 # at least 1 pass in 17 (spec: /build/tmp/sched-lead/DESIGN.md, "Priority rule").
 #
 # Two claims, tested apart. The ORDER: a later interactive prompt takes the pass from a batch prompt that
-# arrived first. The BOUND: the ageing counts capped passes - behind one drain of arrivals a batch prompt
-# with bound 1 is answered mid-drain, and the same prompt with bound 16 waits a large part of the drain
-# longer for its first token. With the flag off the holder rule is not in force and the first slot in slot
-# order spends the budget, so the control arm of the order test asserts the old direction and is green on
-# every build.
+# arrived first. The BOUND: each arm is measured against its own drain, not the other arm's wait (the shape
+# of 5ebeb7e45) - behind one drain of arrivals a batch prompt with bound 1 is answered in the front half of
+# its drain, with bound 16 only in the back half, and with the bound off (0: no ageing) only after the drain
+# has run: that control arm is what makes the bound test falsifiable. With the flag off the holder rule is
+# not in force and the first slot in slot order spends the budget, so the control arm of the order test
+# asserts the old direction and is green on every build.
 #
 # stories15M_MOE ships context_length=256 and a seat is capped at the model's training context, so the
 # override_kv below is what lets a deep prompt exist at all. Every request says cache_prompt False: with
@@ -38,7 +39,10 @@ DECODER_TOKENS = 20000     # must still be generating for the whole race: --pref
                            # while somebody is being read. No test waits for it: the server stops with the
                            # run, so a long generation costs no wall time
 CHUNK = 512
-DRAIN_BATCH_TOKENS = 2560  # five passes: reachable inside the drain at bound 1, not at bound 16
+DRAIN_BATCH_TOKENS = 5120  # ten passes. The batch prompt is alone for the first 0.15 s and lands a few chunks
+                           # in that gap on a fast model; ten are enough that however many the gap takes, bound
+                           # 16 still owes it more passes than its drain holds (16 x remaining > 72 arrivals x 2)
+                           # and its first token falls behind the drain, while bound 1 weaves it through the front
 SHORT_COUNT = 36           # one-pass arrivals, twelve per seat over seats 2, 3 and 4
 
 SENTENCE = (
@@ -238,11 +242,20 @@ def test_a_batch_prompt_passed_over_its_bound_is_served_within_its_bound(tmp_pat
         "this binary has no --prefill-priority: the pass bound it tests cannot be asked of it"
     lo = _run_drain(str(tmp_path / "prio-drain-lo.log"), priority_max_passes=1)
     hi = _run_drain(str(tmp_path / "prio-drain-hi.log"), priority_max_passes=16)
-    # bound 1: the batch prompt ranks interactive again after a single passed-over pass, so its five
-    # chunks weave through the drain and its first token lands well before the drain ends
+    ctl = _run_drain(str(tmp_path / "prio-drain-ctl.log"), priority_max_passes=0)
+    # each arm against its own drain, not the other arm's wait: how fast a pass is and how many chunks the
+    # batch prompt lands in the 0.15 s before the arrivals queue are machine speed, the bound's effect is the
+    # position of the batch prompt's first token inside the drain it races
+    # bound 1: the batch prompt ranks interactive again after a single passed-over pass, so its chunks weave
+    # through the drain and its first token lands in the front half
     assert lo["batch_first_ms"] < 0.5 * lo["last_arrival_ms"], \
-        f"a batch prompt with bound 1 was not answered mid-drain: {lo}"
-    # bound 16: the same drain costs it sixteen passed-over passes per chunk, so its first token lands a
-    # large part of the drain later - the bound counts capped passes, and the prompt still completes
-    assert hi["batch_first_ms"] > 3.0 * lo["batch_first_ms"], \
-        f"bound 16 did not delay the batch prompt behind bound 1: lo {lo}, hi {hi}"
+        f"a batch prompt with bound 1 was not answered in the front of its own drain: {lo}"
+    # bound 16: every chunk still owed costs sixteen passed-over passes, and ten chunks are more than the
+    # drain can pay, so its first token lands only after the drain it raced has run its back half
+    assert hi["batch_first_ms"] > 0.5 * hi["last_arrival_ms"], \
+        f"bound 16 did not hold the batch prompt to the back of its own drain: {hi}"
+    # the control that makes the two asserts above falsifiable: bound 0 ages nothing, so the batch prompt is
+    # served only where the drain leaves a gap - the back of it, always. If ageing ever broke into "the batch
+    # prompt is served whenever it asks", the hi arm would go front-half with this one
+    assert ctl["batch_first_ms"] > 0.5 * ctl["last_arrival_ms"], \
+        f"with ageing off the batch prompt was served in the front of its own drain: {ctl}"
