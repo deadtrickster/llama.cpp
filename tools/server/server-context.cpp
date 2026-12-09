@@ -126,6 +126,32 @@ static void read_priority(const std::map<std::string, std::string> & headers, co
     }
 }
 
+// [session-release] the conversation this request belongs to. A body carrying prompt_cache_key names its own
+// lane (a side call of one conversation sends "<id>-<caller>", a different key, so it is never freed with the
+// turn it sits beside); without one, X-Session-Id is the id. Nothing else consults it: it is stamped onto the
+// sequence and only POST /session/release reads it back
+static void read_session_key(
+        const std::map<std::string, std::string> & headers,
+        const json & body,
+        server_task & task) {
+    if (body.contains("prompt_cache_key") && body.at("prompt_cache_key").is_string()) {
+        task.session_key = body.at("prompt_cache_key").get<std::string>();
+        return;
+    }
+
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return s;
+    };
+
+    for (const auto & h : headers) {
+        if (lower(h.first) == "x-session-id") {
+            task.session_key = h.second;
+            return;
+        }
+    }
+}
+
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -552,6 +578,10 @@ struct server_sequence {
     // its next turn is expected at. 0 not soon, > 0 that instant, -1 unknown. The pool's eviction order reads
     // it, and an instant in the past has expired into "not soon" by itself
     int64_t hint_next_turn_at = -1;
+
+    // [session-release] the id POST /session/release frees by, carried from the request that last ran on this
+    // conversation (see server_task::session_key). Empty on a server that was not asked to track it
+    std::string session_key;
 
     // valid while UNSEATED; a seated sequence's prompt is slot->prompt
     server_prompt prompt;
@@ -3616,6 +3646,124 @@ private:
         seq_erase(s);
 
         return true;
+    }
+
+    // [session-release] what one release found: how much of the session left the pool, or what stopped it
+    struct session_release_outcome {
+        int     released    = 0;
+        size_t  cells_freed = 0;
+        bool    busy        = false;
+        int     busy_seq    = -1;
+    };
+
+    // A conversation that is done for now leaves the KV and the prompt cache keeps it: the entry covering its
+    // prompt is written to disk and the RAM it held is given back (no disk tier - nothing to write, and the
+    // RAM entry stays, which is the whole answer there). The sequence record is deleted rather than saved: with
+    // no record the next turn prefills from its own prompt, which is exactly what a released session's next
+    // turn is anyway.
+    //
+    // A sequence of the id that is running, or parked mid-generation with its cells still held, is refused
+    // rather than queued: a release must not fire into the session's own next turn and free a live
+    // conversation, and a caller that retries a moment later loses nothing.
+    session_release_outcome session_release(const std::string & key) {
+        session_release_outcome out;
+
+        for (const auto & s : seqs) {
+            if (s.session_key != key) {
+                continue;
+            }
+
+            if (s.offloaded() || s.mid_flight() || seq_running(s)) {
+                out.busy     = true;
+                out.busy_seq = s.seq_id;
+                return out;
+            }
+        }
+
+        // collected first: freeing one conversation must not disturb the walk over who else carries the id
+        // (`seqs` is a list, so these pointers stay valid across the erases)
+        std::vector<server_sequence *> targets;
+
+        for (auto & s : seqs) {
+            if (s.session_key == key) {
+                targets.push_back(&s);
+            }
+        }
+
+        const size_t held_before = pool_cells_held();
+
+        for (auto * s : targets) {
+            const auto & prompt = seq_prompt(*s);
+
+            // everything the erase destroys is read out here: the prompt (`get_tokens` asserts !has_mtmd, so
+            // it is cloned) and the LoRA the state was processed with. A prompt carrying media is not looked
+            // for afterwards at all - its match would rest on placeholder ids, which two different images
+            // share; such a conversation keeps its RAM entry and still gives up its cells
+            const bool spillable = prompt_cache != nullptr && !prompt.tokens.empty() && !prompt.tokens.has_media();
+
+            const server_tokens wanted(spillable ? prompt.tokens.clone() : server_tokens());
+            const std::vector<common_adapter_lora_info> lora(
+                    spillable ? prompt.lora : std::vector<common_adapter_lora_info>());
+
+            // into the cache first, and a save the cache refuses keeps the sequence (seq_evict): trading the
+            // conversation for the cells is the wrong answer for a session that said it is coming back
+            if (!seq_evict(*s, /*force*/ false, "session release")) {
+                SRV_WRN("session-release: session %s - the prompt cache refused seq %d, its cells stay held\n",
+                        key.c_str(), s->seq_id);
+                continue;
+            }
+
+            out.released++;
+
+            if (!spillable) {
+                continue;
+            }
+
+            server_prompt_cache_state * kept = nullptr;
+
+            for (auto & state : prompt_cache->states) {
+                if (state.dropped || !state.resident || state.writing || state.broken || state.main_is_partial) {
+                    continue;
+                }
+
+                if (state.prompt.tokens.get_common_prefix(wanted) != wanted.size()) {
+                    continue;
+                }
+
+                if (!are_lora_equal(state.prompt.lora, lora)) {
+                    continue;
+                }
+
+                // the shortest entry that still covers it: the released sequence's own tip, when the cache holds one
+                if (kept == nullptr || state.prompt.tokens.size() < kept->prompt.tokens.size()) {
+                    kept = &state;
+                }
+            }
+
+            if (kept == nullptr) {
+                SRV_INF("session-release: session %s - no cache entry covers the %zu tokens, nothing to keep\n",
+                        key.c_str(), wanted.size());
+                continue;
+            }
+
+            // the same write the eviction path does, asked by the session instead of by pressure: the copy is
+            // made before the buffers go, so the next turn pays a read and not a prefill
+            const size_t written = prompt_cache->spill(*kept, /*release_ram*/ true);
+
+            if (written > 0) {
+                prompt_cache->wait_write(*kept); // the answer says "kept": the record is on disk before it is sent
+            }
+
+            SRV_INF("session-release: session %s - %zu tokens kept on disk (%zu bytes, cache uid %lu)\n",
+                    key.c_str(), wanted.size(), written, (unsigned long) kept->uid);
+        }
+
+        out.cells_freed = held_before - pool_cells_held();
+
+        SRV_INF("session-release: session %s - %d sequence(s) released, %zu cells freed\n",
+                key.c_str(), out.released, out.cells_freed);
+
+        return out;
     }
 
     // [probe] what a request with these tokens would find, without touching anything: no load, no spill, no
@@ -7744,6 +7892,10 @@ private:
                     // eviction order reads it (a state that is coming back is worth keeping)
                     if (slot->seq != nullptr) {
                         slot->seq->hint_next_turn_at = task.next_turn_at;
+                        // [session-release] stamped where the conversation's other carried facts are: the id
+                        // belongs to the sequence, not to the request that brought it. It is empty unless the
+                        // flag is on, so an unarmed server stores nothing but an empty string
+                        slot->seq->session_key = task.session_key;
                     }
 
                     if (task.is_parent()) {
@@ -7902,6 +8054,24 @@ private:
                         err->err_type = ERROR_TYPE_SERVER;
                         queue_results.send(std::move(err));
                     }
+                } break;
+            case SERVER_TASK_TYPE_SESSION_RELEASE:
+                {
+                    // [session-release] the conversation is done for now: its idle sequences go back to the
+                    // cache, a generating one is refused (see session_release())
+                    const auto out = session_release(task.session_key);
+
+                    auto res = std::make_unique<server_task_result_session_release>();
+                    res->id          = task.id;
+                    res->released    = out.released;
+                    res->cells_freed = out.cells_freed;
+
+                    if (out.busy) {
+                        res->busy    = true;
+                        res->message = "session " + task.session_key + " is generating (seq " + std::to_string(out.busy_seq) + ")";
+                    }
+
+                    queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_GET:
                 {
@@ -12167,6 +12337,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
             read_priority(req.headers, data, task);
+            if (params.session_release) {
+                // [session-release] only asked for on a server that will read it back
+                read_session_key(req.headers, data, task);
+            }
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
@@ -12896,6 +13070,11 @@ void server_routes::init_routes() {
     // [probe] read-only warmth check, docs/HARNESS-HINTS.md
     this->post_cache_probe = [this](const server_http_req & req) {
         return handle_cache_probe(req);
+    };
+
+    // [session-release] POST /session/release: a conversation leaves the KV, the cache keeps it
+    this->post_session_release = [this](const server_http_req & req) {
+        return handle_session_release(req);
     };
 
     this->post_control = [this](const server_http_req & req) {
@@ -14255,6 +14434,83 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
                                          ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
+}
+
+// [session-release] POST /session/release - the caller says this conversation is done for now and its KV may
+// go; see server_context_impl::session_release(). Nothing here touches the model, so a sleeping server answers
+// without waking: one that holds no sequences has nothing to release
+std::unique_ptr<server_res_generator> server_routes::handle_session_release(const server_http_req & req) {
+    if (queue_tasks.is_sleeping()) {
+        auto asleep = create_response(/*bypass_sleep*/ true);
+        asleep->ok({
+            { "released", 0 }, { "cells_freed", 0 }, { "kept", "disk" }, { "message", "server is sleeping" },
+        });
+        return asleep;
+    }
+
+    auto res = create_response();
+
+    json body;
+
+    try {
+        body = json::parse(req.body);
+    } catch (const std::exception & e) {
+        res->error(format_error_response(string_format("session release body is not valid JSON: %s", e.what()),
+                                         ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    // the id is required, not inferred from a slot: the caller is the one that knows the conversation is over,
+    // and a body that names none is a client bug rather than a request to free everything
+    if (!body.contains("x_session") || !body.at("x_session").is_string()
+            || body.at("x_session").get<std::string>().empty()) {
+        res->error(format_error_response("x_session is required (a non-empty string)", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    // keep=disk is the only kind of release, because the point of this endpoint is that the prompt stays
+    // reachable. Dropping it is what /slots erase is for, so another value here is a call to a different route
+    if (!body.contains("keep") || body.at("keep") != "disk") {
+        res->error(format_error_response("keep must be \"disk\"", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    const std::string key = body.at("x_session").get<std::string>();
+
+    {
+        server_task task(SERVER_TASK_TYPE_SESSION_RELEASE);
+        task.id          = res->rd.get_new_id();
+        task.session_key = key;
+        res->rd.post_task(std::move(task), true); // high priority: housekeeping, not generation work
+    }
+
+    auto result = res->rd.next(req.should_stop);
+
+    if (!result) {
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+
+    const json out = result->to_json();
+
+    if (out.value("busy", false)) {
+        // refused, not queued: a release that fired into the session's own next turn would free a live
+        // conversation. The caller retries once its generation has ended
+        res->error({
+            { "code", 409 },
+            { "type", "conflict" },
+            { "message", out.value("message", "the session is generating") },
+        });
+        return res;
+    }
+
+    res->ok(out);
+    return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const server_http_req & req, task_response_type res_type) {

@@ -30,6 +30,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_CACHE_PROBE, // read-only warmth check, see docs/HARNESS-HINTS.md
+    SERVER_TASK_TYPE_SESSION_RELEASE, // [session-release] free a session's seq back to the cache, keep the record
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -242,6 +243,11 @@ struct server_task {
     // X-Llama-Priority header or the "priority" body field. Absent is interactive, so only an explicit
     // demotion loses anything, and only --prefill-priority reads this at all
     int     priority       = 0;
+
+    // [session-release] the conversation's id: prompt_cache_key if the body carried one (that is the
+    // per-lane key: a side call says "<id>-<caller>"), else the X-Session-Id header. Read only when
+    // --session-release is on; it is stamped onto the sequence at admission
+    std::string session_key;
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
@@ -705,6 +711,24 @@ struct server_task_result_cache_probe : server_task_result {
     json data = json::object();
 
     virtual json to_json() override;
+};
+
+// [session-release] the answer to POST /session/release: what left the pool, or the busy flag that says a
+// generation of this id is running and nothing moved (the route turns it into a 409)
+struct server_task_result_session_release : server_task_result {
+    int      released    = 0;
+    int64_t  cells_freed = 0;
+    bool     busy        = false;
+    std::string message;          // on busy: what holds the id
+
+    virtual json to_json() override {
+        json out = { { "released", released }, { "cells_freed", cells_freed }, { "kept", "disk" } };
+        if (busy) {
+            out["busy"]    = true;
+            out["message"] = message;
+        }
+        return out;
+    }
 };
 
 struct server_task_result_slot_save_load : server_task_result {
