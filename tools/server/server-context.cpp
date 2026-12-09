@@ -9399,9 +9399,29 @@ private:
                 }
             }
             if (prefill_pending) {
+                // [priority] pay the generating slots by the class of the holder waiting for them: while a batch
+                // prompt holds the pass, interactive decode runs up to d_hi, and when only batch slots decode an
+                // interactive prefill cuts in at d_lo. Both bounds stay finite, so neither class starves.
+                int32_t d = params_base.decode_per_prefill;
+                if (params_base.prefill_priority && !share_wall && prefill_holder != nullptr) {
+                    bool gen_interactive = false;
+                    for (const auto * slot_dec : generating) {
+                        if (slot_dec->task && !slot_dec->task->priority) {
+                            gen_interactive = true;
+                            break;
+                        }
+                    }
+                    if (prefill_holder->task->priority) {
+                        d = params_base.decode_per_prefill_interactive >= 0 ? params_base.decode_per_prefill_interactive
+                                                                            : 2 * params_base.decode_per_prefill;
+                    } else if (!gen_interactive) {
+                        d = params_base.decode_per_prefill_batch >= 0 ? params_base.decode_per_prefill_batch
+                                                                      : std::max<int32_t>(1, params_base.decode_per_prefill / 4);
+                    }
+                }
                 const bool owed = share_wall
                     ? decode_ms_since_prefill < params_base.decode_share_ms
-                    : n_decode_only < params_base.decode_per_prefill;
+                    : n_decode_only < d;
                 if (owed) {
                     admit_prefill = false;
                     n_decode_only++;
@@ -9410,7 +9430,7 @@ private:
                                 decode_ms_since_prefill, params_base.decode_share_ms, generating.size());
                     } else {
                         SRV_DBG("prefill held back: decode-only batch %d of %d (%zu generating)\n",
-                                n_decode_only, params_base.decode_per_prefill, generating.size());
+                                n_decode_only, d, generating.size());
                     }
                 } else {
                     n_decode_only = 0;
