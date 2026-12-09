@@ -25,6 +25,14 @@ MEM = re.compile(
 # what the tier says when it will not take an entry: bytes it holds, the budget, and what it refused
 FULL = re.compile(r"prompt cache is full: ([0-9.]+) MiB mapped under a ([0-9.]+) MiB limit")
 
+# the ladder naming the resume points it dropped, which only --cache-shed-unwritten-ckpt may take
+SHED = re.compile(r"cache ladder: dropping .*no record carries")
+
+
+def shed_unwritten(log: str) -> list[str]:
+    with open(log, errors = "replace") as f:
+        return [l for l in f.read().splitlines() if SHED.search(l)]
+
 SENT = [
     "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. ",
     "In a small village by the sea an old fisherman mended his nets every morning and told stories. ",
