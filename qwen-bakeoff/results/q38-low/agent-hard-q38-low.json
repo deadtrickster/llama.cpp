@@ -1,0 +1,335 @@
+[
+{
+"id": "h-crash-triage",
+"prompt": "report.py crashes on the data. Run it, find out why, make it work for every record (a record may carry the amount under `amount` or under `total`; records whose amount is not a number must be skipped), and report the final total.",
+"effort": "low",
+"finished": true,
+"answered": true,
+"answer": "Done.\n\n**Why it crashed:** The original script did `total += rec['amount']` for every record. Two problems:\n1. Some records store the value under `total` instead of `amount` (records 2, 4, 7), so `rec['amount']` raised `KeyError`.\n2. Record 5 has `\"amount\": \"n/a\"` (a string), which would raise `TypeError` when added to a number.\n\n**The fix:** For each record, take the value from `amount` if present, otherwise from `total`, and only add it if it's actually a number (excluding booleans). Non-numeric amounts are skipped.\n\n**Final total: 97** (10 + 25 + 7 + 12 + 3 + 40; the `\"n/a\"` record is skipped).",
+"turns": 5,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls -la"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "report.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "records.jsonl"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "report.py",
+"content": "import json\n\ntotal = 0\nfor line in open('records.jsonl'):\n    rec = json.loads(line)\n    value = rec.get('amount', rec.get('total'))\n    if isinstance(value, (int, float)) and not isinstance(value, bool):\n        total += value\nprint('total', total)\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 report.py"
+}
+}
+],
+"reasoning_tokens": 144,
+"completion_tokens": 557,
+"wall_s": 13.1,
+"grade": {
+"ok": true,
+"state": {
+"expected_total": 97
+},
+"tools_used": [
+"bash",
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 5
+},
+"error": null,
+"tag": "q38-low"
+},
+{
+"id": "h-refactor-rename",
+"prompt": "Rename the function `old_name` to `new_name` everywhere it is used (this is a real rename: no file may still mention the old name), and make `python3 run.py` pass.",
+"effort": "low",
+"finished": true,
+"answered": true,
+"answer": "Done. The rename is complete and verified:\n\n- **`lib.py`**: `def old_name(x)` \u2192 `def new_name(x)`\n- **`app.py`**: `from lib import old_name` \u2192 `from lib import new_name`, and `old_name(old_name(x))` \u2192 `new_name(new_name(x))`\n- **`run.py`**: `from lib import old_name` \u2192 `from lib import new_name`\n\nVerification:\n- A grep for `old_name` returns **no matches** \u2014 no file mentions the old name anymore.\n- `python3 run.py` exits 0 and prints `ok 3`.",
+"turns": 10,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "find . -type f -not -path '*/.git/*' | head -100"
+}
+},
+{
+"name": "grep",
+"args": {
+"pattern": "old_name"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "app.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "lib.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "run.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "lib.py",
+"content": "def new_name(x):\n    return x + 1\n"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "app.py",
+"content": "from lib import new_name\n\n\ndef twice(x):\n    return new_name(new_name(x))\n"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "run.py",
+"content": "from app import twice\nfrom lib import new_name\n\nassert twice(1) == 3, twice(1)\nprint('ok', twice(1))\n"
+}
+},
+{
+"name": "grep",
+"args": {
+"pattern": "old_name"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 run.py"
+}
+}
+],
+"reasoning_tokens": 209,
+"completion_tokens": 832,
+"wall_s": 15.5,
+"grade": {
+"ok": true,
+"state": {
+"grep_old_name": 1
+},
+"tools_used": [
+"bash",
+"grep",
+"read",
+"read",
+"read",
+"write",
+"write",
+"write",
+"grep",
+"bash"
+],
+"n_tool_calls": 10
+},
+"error": null,
+"tag": "q38-low"
+},
+{
+"id": "h-log-window",
+"prompt": "In events.log, find the FIRST and the LAST line that contains TIMEOUT and report their timestamps exactly as they appear (the log mixes two timestamp formats).",
+"effort": "low",
+"finished": true,
+"answered": true,
+"answer": "The first and last lines containing **TIMEOUT** in `events.log` are:\n\n| | Line | Timestamp |\n|---|---|---|\n| **First** | 38 | `2025-01-02 13:19:00` |\n| **Last** | 213 | `[17/Jan/2025:20:36:00]` |\n\nThe log indeed mixes two formats:\n- **First** uses the `YYYY-MM-DD HH:MM:SS` format.\n- **Last** uses the `[DD/Mon/YYYY:HH:MM:SS]` (Apache/CLF-style) format.",
+"turns": 1,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "grep -n \"TIMEOUT\" events.log | head -1; echo \"---\"; grep -n \"TIMEOUT\" events.log | tail -1"
+}
+}
+],
+"reasoning_tokens": 68,
+"completion_tokens": 283,
+"wall_s": 5.8,
+"grade": {
+"ok": true,
+"state": {},
+"tools_used": [
+"bash"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-low"
+},
+{
+"id": "h-aggregate-csv",
+"prompt": "In sales.csv report two things: the total amount for region eu, and which category has the highest total inside region eu. Answer as '<total> <category>'.",
+"effort": "low",
+"finished": true,
+"answered": true,
+"answer": "Total for region eu = 30 + 45 + 25 + 10 + 60 + 15 = **185**\n\nCategory totals inside eu:\n- books: 30 + 15 = 45\n- games: 45 + 25 = 70\n- food: 10\n- tools: 60\n\nHighest category = **games** (70)\n\n**185 games**",
+"turns": 1,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "sales.csv"
+}
+}
+],
+"reasoning_tokens": 178,
+"completion_tokens": 312,
+"wall_s": 5.9,
+"grade": {
+"ok": true,
+"state": {
+"expected": "185 games"
+},
+"tools_used": [
+"read"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-low"
+},
+{
+"id": "h-implement-and-test",
+"prompt": "lib.py has a stub for chunk_ranges(n, size). Implement it to the docstring's contract and make `python3 test_lib.py` pass.",
+"effort": "low",
+"finished": true,
+"answered": true,
+"answer": "Done. `chunk_ranges` is implemented and `python3 test_lib.py` passes.\n\nThe implementation:\n- Raises `ValueError` when `size <= 0`\n- Returns `[]` when `n == 0` (the `range(0, 0, size)` loop is empty)\n- Otherwise yields `(start, min(start + size, n))` for each `start` in `range(0, n, size)`, so the last chunk is truncated at `n`",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "lib.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "test_lib.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "lib.py",
+"content": "def chunk_ranges(n, size):\n    \"\"\"Return [(start, end), ...] covering range(0, n) in chunks of `size`.\n    The last chunk is truncated at n. n == 0 returns [].\n    size <= 0 raises ValueError.\n    \"\"\"\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    return [(start, min(start + size, n)) for start in range(0, n, size)]\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 test_lib.py"
+}
+}
+],
+"reasoning_tokens": 87,
+"completion_tokens": 450,
+"wall_s": 9.3,
+"grade": {
+"ok": true,
+"state": {},
+"tools_used": [
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "q38-low"
+},
+{
+"id": "h-shell-report",
+"prompt": "The workspace has many part-XXX-YYY.txt files, each holding one line `value: N`. Sum N over the files whose YYY part is an odd number, and report the total.",
+"effort": "low",
+"finished": true,
+"answered": true,
+"answer": "Both independent methods agree.\n\n**Total: 178**\n\nAcross the 60 `part-XXX-YYY.txt` files, 26 have an odd YYY part (1, 3, 5). Summing the `value: N` from those files gives **178**.",
+"turns": 5,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls -1 | head -50; echo \"---TOTAL---\"; ls -1 | wc -l"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "cat part-000-0.txt; echo; cat part-001-1.txt; echo; cat part-002-2.txt"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "total=0; count=0\nfor f in part-*.txt; do\n  yyy=$(echo \"$f\" | sed -E 's/part-[0-9]+-([0-9]+)\\.txt/\\1/')\n  if [ $((yyy % 2)) -eq 1 ]; then\n    n=$(sed -E 's/value: ([0-9]+)/\\1/' \"$f\")\n    total=$((total + n))\n    count=$((count + 1))\n  fi\ndone\necho \"files counted: $count\"\necho \"total: $total\""
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "awk -F'[-:]' '/^part-/{ if (($3 % 2)==1) s+=$4 } END{ print \"total:\", s }' part-*.txt"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "for f in part-*.txt; do\n  yyy=$(echo \"$f\" | grep -oE '[0-9]+\\.txt' | grep -oE '[0-9]+')\n  if [ $((yyy % 2)) -eq 1 ]; then\n    n=$(grep -oE '[0-9]+' \"$f\" | tail -1)\n    echo \"$f -> $n\"\n  fi\ndone | awk '{s+=$3} END{print \"sum:\", s, \"count:\", NR}'"
+}
+}
+],
+"reasoning_tokens": 147,
+"completion_tokens": 750,
+"wall_s": 18.2,
+"grade": {
+"ok": true,
+"state": {
+"expected": 178
+},
+"tools_used": [
+"bash",
+"bash",
+"bash",
+"bash",
+"bash"
+],
+"n_tool_calls": 5
+},
+"error": null,
+"tag": "q38-low"
+}
+]

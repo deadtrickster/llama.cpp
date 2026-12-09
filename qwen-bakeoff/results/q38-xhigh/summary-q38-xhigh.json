@@ -7,25 +7,25 @@
   "accuracy": 0.95
  },
  "agent": {
-  "n": 12,
-  "ok": 12,
-  "finished": 12,
+  "n": 18,
+  "ok": 18,
+  "finished": 18,
   "accuracy": 1.0,
-  "mean_turns": 2.0,
-  "mean_tool_calls": 2.0
+  "mean_turns": 2.61,
+  "mean_tool_calls": 2.61
  },
  "reasoning_tokens": {
   "quality_mean": 820.95,
   "quality_p90": 478,
-  "agent_mean": 74.33
+  "agent_mean": 106.61
  },
  "wall_s": {
   "quality_mean": 16.47,
   "quality_p90": 17.9,
   "quality_total": 329.4,
-  "agent_mean": 4.84,
-  "agent_p90": 7.2,
-  "agent_total": 58.1
+  "agent_mean": 6.98,
+  "agent_p90": 12.8,
+  "agent_total": 125.7
  },
  "never_finished": {
   "quality": 1,
@@ -33,7 +33,7 @@
  },
  "throughput": {},
  "quality_per_minute": {
-  "agent_tasks_ok_per_min": 12.39,
+  "agent_tasks_ok_per_min": 8.59,
   "quality_pct_per_min": 17.3
  }
 }

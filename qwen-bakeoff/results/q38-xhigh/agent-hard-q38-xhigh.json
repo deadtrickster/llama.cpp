@@ -1,0 +1,312 @@
+[
+{
+"id": "h-crash-triage",
+"prompt": "report.py crashes on the data. Run it, find out why, make it work for every record (a record may carry the amount under `amount` or under `total`; records whose amount is not a number must be skipped), and report the final total.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Fixed and working.\n\n**Why it crashed:** `report.py` did `total += rec['amount']` for every record, but:\n- Records 2, 4, and 7 carry the amount under `total` instead of `amount` \u2192 `KeyError` on record 2.\n- Record 5 has `\"amount\": \"n/a\"` \u2192 even with the key fixed, adding a string to a number would raise `TypeError`.\n\n**The fix:** for each record, take `amount` if present, otherwise `total`; skip the record if the value isn't a number (bools excluded too).\n\n**Result:** `total 97` (10 + 25 + 7 + 12 + 3 + 40, with record 5 skipped).",
+"turns": 6,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls -la"
+}
+},
+{
+"name": "glob",
+"args": {
+"pattern": "**/*"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "report.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "records.jsonl"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "report.py",
+"content": "import json\n\ntotal = 0\nfor line in open('records.jsonl'):\n    line = line.strip()\n    if not line:\n        continue\n    rec = json.loads(line)\n    amount = rec.get('amount', rec.get('total'))\n    if isinstance(amount, bool) or not isinstance(amount, (int, float)):\n        continue\n    total += amount\nprint('total', total)\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 report.py"
+}
+}
+],
+"reasoning_tokens": 276,
+"completion_tokens": 757,
+"wall_s": 16.9,
+"grade": {
+"ok": true,
+"state": {
+"expected_total": 97
+},
+"tools_used": [
+"bash",
+"glob",
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 6
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "h-refactor-rename",
+"prompt": "Rename the function `old_name` to `new_name` everywhere it is used (this is a real rename: no file may still mention the old name), and make `python3 run.py` pass.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Done. I renamed `old_name` to `new_name` in all three files:\n\n- **lib.py**: `def new_name(x): return x + 1`\n- **app.py**: `from lib import new_name` and `return new_name(new_name(x))`\n- **run.py**: `from lib import new_name`\n\nVerification: `grep -rn old_name .` finds no remaining mentions, and `python3 run.py` passes, printing `ok 3`.",
+"turns": 6,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "find . -type f | head -50"
+}
+},
+{
+"name": "grep",
+"args": {
+"pattern": "old_name"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "app.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "lib.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "run.py"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "sed -i 's/old_name/new_name/g' app.py lib.py run.py && grep -rn old_name . ; python3 run.py"
+}
+}
+],
+"reasoning_tokens": 86,
+"completion_tokens": 394,
+"wall_s": 8.9,
+"grade": {
+"ok": true,
+"state": {
+"grep_old_name": 1
+},
+"tools_used": [
+"bash",
+"grep",
+"read",
+"read",
+"read",
+"bash"
+],
+"n_tool_calls": 6
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "h-log-window",
+"prompt": "In events.log, find the FIRST and the LAST line that contains TIMEOUT and report their timestamps exactly as they appear (the log mixes two timestamp formats).",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "The log has 300 lines, and exactly two of them contain TIMEOUT:\n\n- **First TIMEOUT** (line 38): `2025-01-02 13:19:00` \u2014 ISO format\n- **Last TIMEOUT** (line 213): `[17/Jan/2025:20:36:00]` \u2014 Apache/CLF format (brackets included, exactly as it appears in the log)",
+"turns": 3,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "events.log"
+}
+},
+{
+"name": "grep",
+"args": {
+"pattern": "TIMEOUT",
+"path": "events.log"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "wc -l events.log && grep -n \"TIMEOUT\" events.log"
+}
+}
+],
+"reasoning_tokens": 237,
+"completion_tokens": 476,
+"wall_s": 14.2,
+"grade": {
+"ok": true,
+"state": {},
+"tools_used": [
+"read",
+"grep",
+"bash"
+],
+"n_tool_calls": 3
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "h-aggregate-csv",
+"prompt": "In sales.csv report two things: the total amount for region eu, and which category has the highest total inside region eu. Answer as '<total> <category>'.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "185 games",
+"turns": 1,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "sales.csv"
+}
+}
+],
+"reasoning_tokens": 122,
+"completion_tokens": 158,
+"wall_s": 3.7,
+"grade": {
+"ok": true,
+"state": {
+"expected": "185 games"
+},
+"tools_used": [
+"read"
+],
+"n_tool_calls": 1
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "h-implement-and-test",
+"prompt": "lib.py has a stub for chunk_ranges(n, size). Implement it to the docstring's contract and make `python3 test_lib.py` pass.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "Implemented `chunk_ranges` in lib.py:\n\n```python\ndef chunk_ranges(n, size):\n    \"\"\"Return [(start, end), ...] covering range(0, n) in chunks of `size`.\n    The last chunk is truncated at n. n == 0 returns [].\n    size <= 0 raises ValueError.\n    \"\"\"\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    return [(start, min(start + size, n)) for start in range(0, n, size)]\n```\n\nIt steps through `range(0, n, size)` and caps each chunk's end at `n`, so the last chunk is truncated naturally; `n == 0` yields `[]` since the range is empty, and `size <= 0` raises `ValueError`. `python3 test_lib.py` passes with `ok`.",
+"turns": 4,
+"tool_calls": [
+{
+"name": "read",
+"args": {
+"path": "lib.py"
+}
+},
+{
+"name": "read",
+"args": {
+"path": "test_lib.py"
+}
+},
+{
+"name": "write",
+"args": {
+"path": "lib.py",
+"content": "def chunk_ranges(n, size):\n    \"\"\"Return [(start, end), ...] covering range(0, n) in chunks of `size`.\n    The last chunk is truncated at n. n == 0 returns [].\n    size <= 0 raises ValueError.\n    \"\"\"\n    if size <= 0:\n        raise ValueError(\"size must be positive\")\n    return [(start, min(start + size, n)) for start in range(0, n, size)]\n"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "python3 test_lib.py"
+}
+}
+],
+"reasoning_tokens": 91,
+"completion_tokens": 510,
+"wall_s": 11.1,
+"grade": {
+"ok": true,
+"state": {},
+"tools_used": [
+"read",
+"read",
+"write",
+"bash"
+],
+"n_tool_calls": 4
+},
+"error": null,
+"tag": "q38-xhigh"
+},
+{
+"id": "h-shell-report",
+"prompt": "The workspace has many part-XXX-YYY.txt files, each holding one line `value: N`. Sum N over the files whose YYY part is an odd number, and report the total.",
+"effort": "xhigh",
+"finished": true,
+"answered": true,
+"answer": "The total is **178**.\n\nI summed the `value: N` from the 26 files whose YYY part is odd (1, 3, or 5) \u2014 verified with two independent methods (shell arithmetic and `bc`), both giving 178.",
+"turns": 3,
+"tool_calls": [
+{
+"name": "bash",
+"args": {
+"command": "ls | head -50; echo ---; ls | wc -l"
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "cat part-000-0.txt part-001-1.txt; echo ---; total=0; for f in part-*-1.txt part-*-3.txt part-*-5.txt; do v=$(sed -n 's/^value: *//p' \"$f\"); total=$((total + v)); done; echo \"total=$total\"; echo \"files: $(ls part-*-1.txt part-*-3.txt part-*-5.txt | wc -l)\""
+}
+},
+{
+"name": "bash",
+"args": {
+"command": "for f in part-*-1.txt part-*-3.txt part-*-5.txt; do sed -n 's/^value: *//p' \"$f\"; done | paste -sd+ | bc"
+}
+}
+],
+"reasoning_tokens": 215,
+"completion_tokens": 514,
+"wall_s": 12.8,
+"grade": {
+"ok": true,
+"state": {
+"expected": 178
+},
+"tools_used": [
+"bash",
+"bash",
+"bash"
+],
+"n_tool_calls": 3
+},
+"error": null,
+"tag": "q38-xhigh"
+}
+]
