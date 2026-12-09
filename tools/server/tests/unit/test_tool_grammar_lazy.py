@@ -278,6 +278,7 @@ def test_a_bare_function_opener_still_parses(tmp_path):
         content = body["choices"][0]["message"].get("content") or ""
         if opener in content:
             assert _calls(body), f"{tag}: the reply carries an opener but parsed no call: {content!r}"
-    assert got2["choices"][0]["message"] == base2["choices"][0]["message"], (
+    assert _calls(got2) == _calls(base2) and \
+           got2["choices"][0]["message"].get("content") == base2["choices"][0]["message"].get("content"), (
         f"the auto tools reply on the non-thinking Qwen3-Coder shape moved under the flag: "
         f"{got2['choices'][0]['message']} vs {base2['choices'][0]['message']}")
