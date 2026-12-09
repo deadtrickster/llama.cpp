@@ -5,6 +5,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -51,7 +52,7 @@ llama_pread_rows::~llama_pread_rows() {
     if (fd_direct != -1) { ::close(fd_direct); }
 }
 
-bool llama_pread_rows::set_weight(const std::string & path, size_t base_offs_, size_t row_bytes_, int64_t n_rows_) {
+bool llama_pread_rows::set_weight(const std::string & path, enum ggml_type type_, int64_t ne0_, size_t base_offs_, int64_t n_rows_) {
     fd = ::open(path.c_str(), O_RDONLY);
     if (fd == -1) {
         LLAMA_LOG_ERROR("%s: failed to open '%s' for lazy pread reads: %s\n",
@@ -78,12 +79,14 @@ bool llama_pread_rows::set_weight(const std::string & path, size_t base_offs_, s
         }
     }
 
+    type      = type_;
+    ne0       = ne0_;
     base_offs = base_offs_;
-    row_bytes = row_bytes_;
+    row_bytes = ggml_row_size(type, ne0);
     n_rows    = n_rows_;
 
-    LLAMA_LOG_INFO("%s: serving rows of %zu bytes from '%s' at offset %zu (O_DIRECT %s, alignment %zu)\n",
-            __func__, row_bytes, path.c_str(), base_offs,
+    LLAMA_LOG_INFO("%s: serving rows of %zu bytes (%s x %" PRId64 ") from '%s' at offset %zu (O_DIRECT %s, alignment %zu)\n",
+            __func__, row_bytes, ggml_type_name(type), ne0, path.c_str(), base_offs,
             fd_direct != -1 ? "available" : "unavailable, buffered", align);
     return true;
 }
@@ -105,10 +108,22 @@ static void pread_full(int fd, size_t offs, void * p, size_t len, const char * w
     }
 }
 
-void llama_pread_rows::gather(const int32_t * ids, size_t n, void * dst) {
+void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
     if (n == 0) {
         return;
     }
+
+    // the same dequantizer the CPU get_rows kernel uses, so the floats match a resident gather bit for bit
+    // (F32 has no to_float in the traits table - a row copy is the dequantization there)
+    const ggml_to_float_t to_float = ggml_get_type_traits(type)->to_float;
+    auto emit_row = [&](const void * src, float * dst_row) {
+        if (to_float) {
+            to_float(src, dst_row, ne0);
+        } else {
+            GGML_ASSERT(ggml_row_size(type, ne0) == (size_t) ne0 * sizeof(float));
+            std::memcpy(dst_row, src, row_bytes);
+        }
+    };
 
     // per-thread scratch: the ids' order, staging for merged runs, and the aligned O_DIRECT bounce
     thread_local std::vector<int32_t> ord;
@@ -169,9 +184,11 @@ void llama_pread_rows::gather(const int32_t * ids, size_t n, void * dst) {
             }
         }
 
-        // a single row read once goes straight into its place in dst, no staging
+        // a single row read once is dequantized straight into its place in dst, no second staging
         if (!direct && j - i == 1) {
-            pread_full(fd, offs, (uint8_t *) dst + (size_t) ord[i] * row_bytes, len, "llama_pread_rows");
+            runbuf.resize(len);
+            pread_full(fd, offs, runbuf.data(), len, "llama_pread_rows");
+            emit_row(runbuf.data(), dst + (size_t) ord[i] * ne0);
             i = j;
             continue;
         }
@@ -191,7 +208,7 @@ void llama_pread_rows::gather(const int32_t * ids, size_t n, void * dst) {
 
         for (size_t k = i; k < j; ++k) {
             const size_t in_span = span_pad + ((size_t) ids[ord[k]] - (size_t) r0) * row_bytes;
-            memcpy((uint8_t *) dst + (size_t) ord[k] * row_bytes, span + in_span, row_bytes);
+            emit_row(span + in_span, dst + (size_t) ord[k] * ne0);
         }
 
         i = j;
