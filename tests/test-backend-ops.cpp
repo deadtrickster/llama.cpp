@@ -16416,6 +16416,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // POCKET-Darwin-180B routed experts: 512 experts, top-10, n_embd 2560, expert n_ff 640.
+    // gate/up has a broadcast src1 (a token row is reused by its 10 experts), down does not. Only
+    // gate/up can be a K-quant: its rows are n_embd = 2560 values, while a down row is n_ff = 640,
+    // not a whole number of the K-quants' 256-value blocks. The Strix Halo int8-MMA port is measured
+    // against these shapes.
+    for (int bs : {640, 2048}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, true, 640, bs, 2560));
+        }
+        for (ggml_type type_a : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 2560, bs, 640));
+        }
+    }
+
     for (int K : {3, 5}) {
         for (int IC : {256, 2560}) {
             for (int IW_IH : {32, 64, 256}) {
