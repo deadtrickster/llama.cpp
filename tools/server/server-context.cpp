@@ -10325,6 +10325,8 @@ private:
                         ++n_prefill_passes;
                         slot.p_prompt_wait_base = n_prefill_passes;
                         holder_served |= (&slot == prefill_holder);
+                        SRV_DBG("seat %d takes a %d-token chunk: pass %" PRId64 " of a base %" PRId64 "\n",
+                                slot.id, (int) n_chunk, n_prefill_passes, slot.p_prompt_wait_base);
                     }
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
