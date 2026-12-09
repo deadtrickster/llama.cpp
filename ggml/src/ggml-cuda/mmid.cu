@@ -299,8 +299,13 @@ static void launch_mm_ids_helper(
     const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
-    const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
-    const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
+    // Sizing the store from n_tokens asks for 32 KB at 8192 tokens, which drops these one-warp
+    // blocks to 1..3 per CU and makes the scan latency-bound. A fixed cap keeps occupancy flat;
+    // experts with more matches than one store fill drain through the kernel's dump/re-loop pass.
+    constexpr size_t n_store_max = 1024;
+    const size_t ne_store_core = std::min(n_store_max, (size_t) n_tokens);
+    const size_t nbytes_shared = (ne_store_core + ne_shared_pad) * sizeof(mm_ids_helper_store);
+    GGML_ASSERT(nbytes_shared <= smpbo);
     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
     const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used_var, tile_width);
     mm_ids_helper<n_expert_used_template, type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>
