@@ -1580,6 +1580,12 @@ extern "C" {
     // after removing a sampler, the chain will no longer own it, and it will not be freed when the chain is freed
     LLAMA_API struct llama_sampler * llama_sampler_chain_remove(   struct llama_sampler * chain, int32_t i);
 
+    // Forget that this sampler was set up to run on the backend. llama_set_sampler() initialises a chain once,
+    // and while it is initialised the host path skips every sampler the backend runs - which is right while the
+    // chain is bound and wrong the moment it is not. Call this when a chain stops being bound (llama_set_sampler
+    // does, for the sequences it unbinds) so that the host samples through the whole chain again. Idempotent.
+    LLAMA_API void                   llama_sampler_backend_uninit(struct llama_sampler * smpl);
+
     // available samplers:
 
     LLAMA_API struct llama_sampler * llama_sampler_init_greedy(void);

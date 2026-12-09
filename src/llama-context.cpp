@@ -1382,6 +1382,25 @@ bool llama_context::set_n_seq_max(uint32_t n_seq_max_new) {
 
     cparams.n_seq_max = n_seq_max_new;
 
+    // ids at or above the new ceiling can never hold a row again, so a sampler bound for one of them is dead
+    // weight the reserve still sizes chains for; a later raise binds a fresh chain for the new ids
+    for (auto it = sampling.samplers.begin(); it != sampling.samplers.end(); ) {
+        if (it->first >= 0 && (uint32_t) it->first < n_seq_max_new) {
+            ++it;
+            continue;
+        }
+
+        llama_sampler * old = it->second;
+        it = sampling.samplers.erase(it);
+
+        const bool still_bound = std::any_of(sampling.samplers.begin(), sampling.samplers.end(),
+                [old](const auto & entry) { return entry.second == old; });
+
+        if (!still_bound) {
+            llama_sampler_backend_uninit(old);
+        }
+    }
+
     // output_reserve() asserts max(n_outputs, n_seq_max) <= n_outputs_max, and callers size n_outputs_max
     // by the ceiling they started with (the server: n_seq_max * outputs per sequence). Widen it with the
     // ceiling; the output buffer grows on demand in output_reserve() and the reserve below covers the graph.
@@ -2490,6 +2509,29 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return true;
     }
 
+    // the chain keeps the backend setup as state and the host path skips what the backend ran (see
+    // llama_sampler_chain_apply). Dropping the binding therefore has to forget that state, or every later host
+    // sample in that request runs with the samplers the backend used to run skipped - measured as a garbage
+    // token id right after a mid-reply unbind. A chain another sequence still has bound stays initialised.
+    auto unbind = [&](llama_seq_id id) {
+        auto it = sampling.samplers.find(id);
+        if (it == sampling.samplers.end()) {
+            return;
+        }
+
+        llama_sampler * old = it->second;
+        sampling.samplers.erase(it);
+
+        const bool still_bound = std::any_of(sampling.samplers.begin(), sampling.samplers.end(),
+                [old](const auto & entry) { return entry.second == old; });
+
+        if (!still_bound) {
+            llama_sampler_backend_uninit(old);
+        }
+
+        sched_need_reserve = true;
+    };
+
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
@@ -2498,10 +2540,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
             warned = true;
         }
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
-        }
-        sampling.samplers.erase(seq_id);
+        unbind(seq_id);
         return false;
     }
 
@@ -2513,6 +2552,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
+
+        unbind(seq_id);
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
@@ -2526,16 +2567,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
-        }
-
-        sampling.samplers.erase(seq_id);
+        unbind(seq_id);
 
         return false;
     }
 
-    sampling.samplers.erase(seq_id);
+    unbind(seq_id);
 
     sched_need_reserve = true;
 
