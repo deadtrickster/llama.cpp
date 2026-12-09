@@ -526,3 +526,58 @@ def test_darwins_chain_is_decided_on_the_device_and_never_falls_back(tmp_path):
             f"{before} -> {after}")
     finally:
         server.stop()
+
+
+def _tok(sp, text: str) -> list:
+    res = sp.make_request("POST", "/tokenize", data={"content": text, "add_special": False}, timeout=60)
+    assert res.status_code == 200, res.body
+    return res.body["tokens"]
+
+
+# the budget's start tag must be matched by a token matcher against the tokens the prompt actually became, so the
+# prompt is sent as ids and its tail is the tag's own ids; the message makes the forcing window several tokens
+# wide, or a round would have to land on the single forced token to be declined at all
+BUDGET_TAG = "1"
+BUDGET_ASK = {
+    "reasoning_budget_tokens": 2,
+    "reasoning_budget_start_tag": BUDGET_TAG,
+    "reasoning_budget_end_tag": BUDGET_TAG,
+    "reasoning_budget_message": "In summary, the answer is the following.",
+}
+
+
+def test_a_budget_that_forces_and_ends_gives_the_round_back(tmp_path):
+    """A reasoning budget masks while it forces and only while it forces. The round is bound at launch (counting
+    masks nothing), declined once the budget runs out and the forced message lands, and bound again the moment
+    that message is done - so the tail of the reply is decided on the device. The reply must not move: the device
+    ran the chain the host would have run."""
+    reference = _mk(tmp_path)
+    reference.start(timeout_seconds=300)
+    try:
+        prompt = _tok(reference, PROMPT) + _tok(reference, BUDGET_TAG)
+        base = _completion(reference, prompt, extra=BUDGET_ASK)
+    finally:
+        reference.stop()
+
+    tokens = base.get("tokens")
+    assert tokens and len(tokens) > 12, f"the budget reply is too short to carry rounds after its forcing: {base}"
+
+    lazy = _mk(tmp_path, spec_device_round=True, spec_device_round_lazy=True)
+    lazy.start(timeout_seconds=300)
+    try:
+        before = _round_counters(lazy)
+        split_before = _fallback_split(lazy)
+        got = _completion(lazy, prompt, extra=BUDGET_ASK)
+        after = _round_counters(lazy)
+        split_after = _fallback_split(lazy)
+    finally:
+        lazy.stop()
+
+    assert got.get("tokens") == tokens, (
+        f"a round that resumed after the budget finished moved the answer: {got.get('tokens')} vs {tokens}")
+    assert split_after["budget"] - split_before["budget"] > 0, (
+        "no round was declined while the budget forced, so the forcing phase never landed inside a round: "
+        f"{split_before} -> {split_after}")
+    assert after["device"] - before["device"] > 0, (
+        "the round never came back after the forcing ended: the tail of the reply was decided on the host: "
+        f"{before} -> {after}")
