@@ -169,6 +169,82 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// GGML_HIP_MMQ_MOE_TUNE (RDNA3.5 only, off by default): 1 picks the MoE tile by predicted traffic, a value >= 8
+// forces that tile width for tuning. The default rule takes the fewest column tiles, which re-streams an expert's
+// weights every J tokens and the activations once per row tile; at prefill-sized token counts that trade changes.
+static int ggml_cuda_mmq_moe_tune() {
+    static const int tune = []() {
+        const char * env = getenv("GGML_HIP_MMQ_MOE_TUNE");
+        return env == nullptr ? 0 : atoi(env);
+    }();
+    return tune;
+}
+
+static float ggml_cuda_mmq_ts_x(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+            return ggml_type_size(type) / 32.0f;
+        case GGML_TYPE_NVFP4:
+            return ggml_type_size(type) / 64.0f;
+        default: // the K-quant and IQ types use 256-quant blocks
+            return ggml_type_size(type) / (float) QK_K;
+    }
+}
+
+static int ggml_cuda_mmq_get_J_best_moe(
+        const ggml_type type, const int64_t ncols_x, const int64_t nrows_x, const int64_t n_experts, const int64_t nrows_act,
+        const int64_t ncols_opt, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
+        int * nthreads_best) {
+    const int forced = ggml_cuda_mmq_moe_tune();
+    const float ts_x = ggml_cuda_mmq_ts_x(type);
+
+    int J_best        = 0;
+    int nt_best       = 0;
+    float t_best      = FLT_MAX;
+
+    for (int J = 8; J <= 128; J += 8) {
+        if (forced >= 8 && J != forced) {
+            continue;
+        }
+
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+        if (config.type == GGML_TYPE_COUNT) {
+            continue;
+        }
+
+        if (mmq_get_nbytes_shared(config, cc) > smpbo) {
+            continue;
+        }
+
+        // An expert's weights are streamed once per column tile, the activations once per row tile.
+        const int ntiles_j = (int) ((ncols_opt + J - 1) / J);
+        const int ntiles_i = (int) ((nrows_x + config.I - 1) / config.I);
+        const double mem_us = (ntiles_j*(double) n_experts*nrows_x*ncols_x*ts_x + ntiles_i*(double) nrows_act*ncols_x*1.0625f) / 180e3;
+        // Padded WMMA work of all tiles (int8 WMMA measured at ~40 TOPS on this chip, 1 MAC == 2 FLOP).
+        const double mma_us = 2.0 * ntiles_j*(double) J*ntiles_i*config.I*ncols_x*n_experts / 40e6;
+        const float  t      = (float) (mem_us > mma_us ? mem_us : mma_us);
+
+        if (t < t_best) {
+            J_best   = J;
+            nt_best  = config.nthreads;
+            t_best   = t;
+        }
+    }
+
+    if (nthreads_best) {
+        *nthreads_best = nt_best;
+    }
+    return J_best;
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -268,6 +344,14 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+
+        if (ids && ggml_cuda_mmq_moe_tune() != 0 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc))) {
+            const int J_tuned = ggml_cuda_mmq_get_J_best_moe(src0->type, ne00, ne01, ne02, ne12*ids->ne[0], ncols_opt,
+                                                             fallback, cc, smpbo, prec_src1, &nthreads_best);
+            if (J_tuned > 0) {
+                J_best = J_tuned;
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 
