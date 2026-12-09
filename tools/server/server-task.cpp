@@ -1794,6 +1794,13 @@ std::string server_task_result_metrics::to_metrics() {
         }
     }
 
+    // [priority] the queued prefill split by class: a router pricing an interactive turn counts only
+    // the interactive queue plus aged batch, so the split has to exist on the wire
+    prometheus << "# HELP llamacpp:prefill_tokens_queued Prompt tokens not yet prefilled, by the class the request asked for\n"
+               << "# TYPE llamacpp:prefill_tokens_queued gauge\n"
+               << "llamacpp:prefill_tokens_queued{priority=\"interactive\"} " << prefill_queued_interactive << "\n"
+               << "llamacpp:prefill_tokens_queued{priority=\"batch\"} "       << prefill_queued_batch << "\n";
+
     // [l2-wear] the disk tier's bytes by what they are and by what made them be written, plus what the tier wrote
     // that no restore ever read. Cumulative from process start, so a scrape gap loses nothing, and labelled rather
     // than one name per case so a query can sum a whole axis

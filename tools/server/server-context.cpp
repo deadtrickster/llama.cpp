@@ -104,6 +104,29 @@ static void read_hint(const json & body, server_task & task) {
     task.has_hint = true;
 }
 
+// [priority] the class of prefill work the client asked for: the X-Llama-Priority header first, then the
+// body field "priority". Absent or unrecognized is interactive, so only an explicit demotion ever loses
+// a pass and a misspelled word is served as if nothing was said. Only --prefill-priority reads it
+static void read_priority(const std::map<std::string, std::string> & headers, const json & body, server_task & task) {
+    auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return s;
+    };
+    std::string v;
+    for (const auto & h : headers) {
+        if (lower(h.first) == "x-llama-priority") {
+            v = h.second;
+            break;
+        }
+    }
+    if (v.empty() && body.contains("priority") && body.at("priority").is_string()) {
+        v = body.at("priority").get<std::string>();
+    }
+    if (lower(v) == "batch") {
+        task.priority = 1;
+    }
+}
+
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -1807,6 +1830,8 @@ struct server_slot {
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
+            // [priority] the class this seat's request asked for; only --prefill-priority acts on it
+            res["priority"] = ptask->priority ? "batch" : "interactive";
             res["params"] = ptask->params.to_json(only_metrics);
             res["next_token"] = json::array({
                 {
@@ -2131,6 +2156,11 @@ public:
     // scrape during a long prefill otherwise waits for the loop: measured 1.5 s on /slots, which is one batch
     std::atomic<uint32_t> pool_size_pub{0};
     std::atomic<uint32_t> pool_cells_held_pub{0};
+
+    // [priority] the same tally the metrics task answers with, published so a scrape during a long
+    // prefill sees the queue the batch is starving instead of zero
+    std::atomic<int64_t> prefill_queued_inter_pub{0};
+    std::atomic<int64_t> prefill_queued_batch_pub{0};
 
     // [fast-read] the rest of what those two endpoints carry, as of the last iteration. Copied under live_mtx, and
     // read by an HTTP thread that could not reach the loop within its deadline
@@ -7858,12 +7888,13 @@ private:
             case SERVER_TASK_TYPE_METRICS:
                 {
                     int n_processing_slots = 0;
-
                     for (server_slot & slot : slots) {
                         if (slot.is_processing()) {
                             n_processing_slots++;
                         }
                     }
+                    int64_t prefill_queued[2];
+                    prefill_queued_by_class(prefill_queued);
                     SRV_DBG("n_processing_slots = %d\n", n_processing_slots);
 
                     auto res = std::make_unique<server_task_result_metrics>();
@@ -7876,6 +7907,8 @@ private:
                     res->metrics             = metrics;
                     res->pool_size           = pool_size();
                     res->pool_cells_held     = (uint32_t) pool_cells_held();
+                    res->prefill_queued_interactive = prefill_queued[0];
+                    res->prefill_queued_batch       = prefill_queued[1];
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -8692,12 +8725,31 @@ private:
         return true;
     }
 
+    // [priority] prompt tokens still to prefill, by the class each request asked for: the figure a
+    // router prices a turn against. Used by the metrics task and by publish_live, so both agree
+    void prefill_queued_by_class(int64_t out[2]) const {
+        out[0] = out[1] = 0;
+        for (const server_slot & slot : slots) {
+            if (slot.task && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
+                const int64_t left = (int64_t) slot.task->n_tokens() - (int64_t) slot.prompt.n_tokens();
+                if (left > 0) {
+                    out[slot.task->priority ? 1 : 0] += left;
+                }
+            }
+        }
+    }
+
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
     void publish_live() {
         pool_size_pub.store(pool_size());
         pool_cells_held_pub.store((uint32_t) pool_cells_held());
+        int64_t prefill_queued[2];
+        prefill_queued_by_class(prefill_queued);
+        prefill_queued_inter_pub.store(prefill_queued[0]);
+        prefill_queued_batch_pub.store(prefill_queued[1]);
 
         if (!params_base.endpoint_metrics && !params_base.endpoint_slots) {
             return;
@@ -9633,6 +9685,74 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // [priority] --prefill-priority: the capped pass goes to the lowest (class, key) - interactive before
+        // batch, today's key inside a class. The scan sits above the decode-owed check because that check pays
+        // the generating slots by the holder's class. A batch prompt passed over --prefill-priority-max-passes
+        // capped passes ranks at the head of the interactive class until a chunk lands, then ages again
+        server_slot * prefill_holder = nullptr;
+        bool          holder_aged    = false;   // the holder is a batch prompt past its bound: it ranks interactive
+        const bool    order_srf      = params_base.prefill_order_policy == 1;
+        if (params_base.prefill_priority && params_base.prefill_chunk > 0) {
+            const int64_t now_ms = ggml_time_ms();
+            const int64_t max_pp = params_base.prefill_priority_max_passes;
+            int64_t       best_cls = 0;
+            int64_t       best_key = 0;
+            for (auto & slot : slots) {
+                if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
+                        (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
+                        !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                    continue;
+                }
+                int64_t cls = slot.task->priority ? 1 : 0;
+                if (cls == 1 && max_pp > 0) {
+                    if (slot.p_prompt_wait_base < 0) {
+                        slot.p_prompt_wait_base = n_prefill_passes;
+                    }
+                    if (n_prefill_passes - slot.p_prompt_wait_base >= max_pp) {
+                        cls = -1;   // aged: the head of the interactive class until its next chunk
+                    }
+                }
+                int64_t key = slot.t_last_chunk_ms;
+                if (order_srf) {
+                    // the aged key the scan below computes, verbatim: priority ranks by class first and must
+                    // not silently lose srf's ageing of length-and-wait when the two flags are combined
+                    const int64_t remaining  = slot.task->n_tokens() - slot.prompt.n_tokens();
+                    const int64_t max_wait   = params_base.prefill_max_wait_ms;
+                    const int64_t max_passes = params_base.prefill_max_wait_passes;
+                    if (slot.t_prompt_start_ms == 0) {
+                        slot.t_prompt_start_ms = now_ms;
+                    }
+                    if (max_passes >= 0) {
+                        if (slot.p_prompt_wait_base < 0) {
+                            slot.p_prompt_wait_base = n_prefill_passes;
+                        }
+                        const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
+                        key = max_passes == 0 ? remaining
+                            : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
+                    } else {
+                        const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
+                                                                               : slot.t_prompt_start_ms);
+                        key = max_wait <= 0 ? remaining
+                            : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                    }
+                }
+                if (prefill_holder == nullptr || cls < best_cls ||
+                        (cls == best_cls && (key < best_key ||
+                             (key == best_key && order_srf &&
+                              slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)))) {
+                    prefill_holder = &slot;
+                    best_cls = cls;
+                    best_key = key;
+                }
+            }
+            if (prefill_holder != nullptr) {
+                holder_aged = best_cls < 0;
+                SRV_DBG("prefill pass goes to seat %d of class %d (key %" PRId64 ")\n",
+                        prefill_holder->id, (int) best_cls, best_key);
+            }
+        }
+
         // [ratio] the third resource: positions in the batch loop. A batch that carries a prefill chunk AND the
         // generating slots' tokens gives each generating slot one token per batch, and a prefill batch takes as
         // long as its chunk (3.1 s per 512 tokens on GLM): the generating slot's rate becomes the prefill's batch
@@ -9661,9 +9781,31 @@ private:
                 }
             }
             if (prefill_pending) {
+                // [priority] pay the generating slots by the class of the holder waiting for them: while a batch
+                // prompt holds the pass, interactive decode runs up to d_hi, and when only batch slots decode an
+                // interactive prefill cuts in at d_lo. Both bounds stay finite, so neither class starves. A batch
+                // holder past its bound ranks interactive, and that includes the pay: its next pass is owed now,
+                // and holding back the chunk to pay d_hi on it would dilute the very bound that boosted it.
+                int32_t d = params_base.decode_per_prefill;
+                if (params_base.prefill_priority && !share_wall && prefill_holder != nullptr) {
+                    bool gen_interactive = false;
+                    for (const auto * slot_dec : generating) {
+                        if (slot_dec->task && !slot_dec->task->priority) {
+                            gen_interactive = true;
+                            break;
+                        }
+                    }
+                    if (prefill_holder->task->priority && !holder_aged) {
+                        d = params_base.decode_per_prefill_interactive >= 0 ? params_base.decode_per_prefill_interactive
+                                                                            : 2 * params_base.decode_per_prefill;
+                    } else if (!gen_interactive) {
+                        d = params_base.decode_per_prefill_batch >= 0 ? params_base.decode_per_prefill_batch
+                                                                      : std::max<int32_t>(1, params_base.decode_per_prefill / 4);
+                    }
+                }
                 const bool owed = share_wall
                     ? decode_ms_since_prefill < params_base.decode_share_ms
-                    : n_decode_only < params_base.decode_per_prefill;
+                    : n_decode_only < d;
                 if (owed) {
                     admit_prefill = false;
                     n_decode_only++;
@@ -9672,7 +9814,7 @@ private:
                                 decode_ms_since_prefill, params_base.decode_share_ms, generating.size());
                     } else {
                         SRV_DBG("prefill held back: decode-only batch %d of %d (%zu generating)\n",
-                                n_decode_only, params_base.decode_per_prefill, generating.size());
+                                n_decode_only, d, generating.size());
                     }
                 } else {
                     n_decode_only = 0;
@@ -9691,9 +9833,9 @@ private:
         // [srf] --prefill-order srf gives a capped pass to the prompt with the fewest tokens left, so a short prompt
         // arriving behind a deep one is answered in its own passes. A prompt's key falls to 0 once it has waited out
         // its bound (--prefill-max-wait-passes, or --prefill-max-wait-ms), so none is starved past it; passes rule.
-        server_slot * prefill_holder = nullptr;
-        const bool    order_srf      = params_base.prefill_order_policy == 1;
-        if ((params_base.prefill_fair || order_srf) && params_base.prefill_chunk > 0 && admit_prefill) {
+        // Skipped when --prefill-priority already picked the holder above.
+        if (prefill_holder == nullptr && (params_base.prefill_fair || order_srf) &&
+                params_base.prefill_chunk > 0 && admit_prefill) {
             const int64_t now_ms     = ggml_time_ms();
             const int64_t max_wait   = params_base.prefill_max_wait_ms;
             const int64_t max_passes = params_base.prefill_max_wait_passes;
@@ -10539,7 +10681,8 @@ private:
                     // and the cap is for the pass, not for the slot: two prefills in one tick each paying
                     // the whole cap would put twice as many tokens in front of the generating slots
                     const bool capped = params_base.prefill_chunk > 0 && watching && may_chunk;
-                    if (capped && (params_base.prefill_fair || order_srf) && prefill_holder != nullptr) {
+                    if (capped && (params_base.prefill_fair || order_srf || params_base.prefill_priority) &&
+                            prefill_holder != nullptr) {
                         if (&slot == prefill_holder) {
                             holder_offered = true;
                         } else if (!holder_offered || holder_served) {
@@ -10568,6 +10711,8 @@ private:
                         ++n_prefill_passes;
                         slot.p_prompt_wait_base = n_prefill_passes;
                         holder_served |= (&slot == prefill_holder);
+                        SRV_DBG("seat %d takes a %d-token chunk: pass %" PRId64 " of a base %" PRId64 "\n",
+                                slot.id, (int) n_chunk, n_prefill_passes, slot.p_prompt_wait_base);
                     }
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -12055,6 +12200,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
+            read_priority(req.headers, data, task);
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
@@ -12466,6 +12612,8 @@ void server_routes::init_routes() {
             server_task_result_metrics tmp;
             tmp.pool_size       = ctx_server.pool_size_pub.load();
             tmp.pool_cells_held = ctx_server.pool_cells_held_pub.load();
+            tmp.prefill_queued_interactive = ctx_server.prefill_queued_inter_pub.load();
+            tmp.prefill_queued_batch       = ctx_server.prefill_queued_batch_pub.load();
             {
                 std::lock_guard<std::mutex> lock(ctx_server.live_mtx);
                 tmp.metrics            = ctx_server.live_metrics;

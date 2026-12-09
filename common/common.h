@@ -886,6 +886,10 @@ struct common_params {
     int32_t prefill_order_policy  = 0;     // [srf] who spends a capped prefill pass: 0 = rotate by wait, 1 = shortest remaining first; see --prefill-order
     int32_t prefill_max_wait_ms   = 2000;  // [srf] a prompt that has gone this long without a chunk goes next whatever its length; 0 = no bound; superseded by --prefill-max-wait-passes when that is set
     int32_t prefill_max_wait_passes = -1;  // [srf] a prompt passed over this many capped prefill passes goes next whatever its length; 0 = no bound, -1 = unset (the ms bound rules); see --prefill-max-wait-passes
+    bool    prefill_priority       = false; // [priority] the capped prefill pass goes to the lowest (class, key): interactive before batch; see --prefill-priority
+    int32_t prefill_priority_max_passes = 16; // [priority] a batch prompt passed over this many capped passes ranks as interactive for the next one, then ages again; see --prefill-priority-max-passes
+    int32_t decode_per_prefill_interactive = -1; // [priority] decode-only batches between prefill batches while a batch prompt holds the pass (default 2*--decode-per-prefill); -1 = unset; see --decode-per-prefill-interactive
+    int32_t decode_per_prefill_batch       = -1; // [priority] decode-only batches while an interactive prompt holds the pass and only batch slots generate (default max(1, d/4)); -1 = unset; see --decode-per-prefill-batch
     int32_t decode_share_ms       = 0;     // [ratio] ms of forward time the generating slots get between two prefill passes; 0 = off, --decode-per-prefill counts batches instead; see --decode-share-ms
     int32_t slot_defer_aging_ms   = 2000;  // [admission] a deferred task that has waited this long outranks every state in the deferred queue; see --slot-defer-aging
     bool    slot_defer_rank      = false; // [admission] order deferred tasks by the depth their conversation would resume from; off = arrival order; see --slot-defer-rank

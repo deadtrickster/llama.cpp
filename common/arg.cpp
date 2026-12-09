@@ -1898,6 +1898,66 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREFILL_MAX_WAIT_PASSES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prefill-priority"},
+        {"--no-prefill-priority"},
+        string_format(
+            "[priority] a capped prefill pass goes to the lowest (class, key): a request whose X-Llama-Priority\n"
+            "header (or \"priority\" body field) says batch is passed over for one that does not, today's key\n"
+            "inside a class. Absent is interactive, so only work demoted on purpose loses anything. A batch\n"
+            "prompt passed over --prefill-priority-max-passes capped passes ranks at the head of the interactive\n"
+            "class until it is served, so batch keeps at least 1 pass in 17 (default: %s)",
+            params.prefill_priority ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.prefill_priority = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_PRIORITY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-priority-max-passes"}, "N",
+        string_format(
+            "[priority] how many capped prefill passes a batch prompt may be passed over before it ranks at the\n"
+            "head of the interactive class for one pass, then ages again (default: %d, 0 = no aging). Only read\n"
+            "with --prefill-priority", params.prefill_priority_max_passes),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-priority-max-passes must be >= 0");
+            }
+            params.prefill_priority_max_passes = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_PRIORITY_MAX_PASSES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--decode-per-prefill-interactive"}, "N",
+        string_format(
+            "[priority] decode-only batches between two prefill batches while a batch prompt holds the pass and\n"
+            "an interactive slot is generating (default: %s = 2 * --decode-per-prefill). The interactive reader is\n"
+            "paid more while the demoted prompt prefills; --decode-per-prefill rules when the flag is off",
+            params.decode_per_prefill_interactive >= 0
+                ? string_format("%d", params.decode_per_prefill_interactive).c_str()
+                : "unset, 2 * --decode-per-prefill"),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--decode-per-prefill-interactive must be >= 0");
+            }
+            params.decode_per_prefill_interactive = value;
+        }
+    ).set_env("LLAMA_ARG_DECODE_PER_PREFILL_INTERACTIVE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--decode-per-prefill-batch"}, "N",
+        string_format(
+            "[priority] decode-only batches between two prefill batches while an interactive prompt holds the\n"
+            "pass and only batch slots generate (default: %s = max(1, --decode-per-prefill / 4)). Batch\n"
+            "generations are paid less while interactive work prefills; both bounds are finite, so neither class\n"
+            "starves",
+            params.decode_per_prefill_batch >= 0
+                ? string_format("%d", params.decode_per_prefill_batch).c_str()
+                : "unset, max(1, --decode-per-prefill / 4)"),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--decode-per-prefill-batch must be >= 0");
+            }
+            params.decode_per_prefill_batch = value;
+        }
+    ).set_env("LLAMA_ARG_DECODE_PER_PREFILL_BATCH").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--decode-share-ms"}, "N",
         string_format(
             "[ratio] ms of forward time the generating slots get between two prefill passes while both kinds of work\n"
