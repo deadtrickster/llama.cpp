@@ -990,12 +990,13 @@ static bool server_tokens_pieces(const llama_vocab * vocab, const llama_tokens &
     return true;
 }
 
-server_respell server_tokens::respell(const llama_context * ctx, const server_tokens & cached) const {
+server_respell server_tokens::respell(const llama_context * ctx, const server_tokens & cached, bool span) const {
     server_respell res;
 
     // a media chunk has no piece to compare, and a control token is compared by the text it renders rather than by
     // what the model reads: a reply that spelled "<|im_end|>" as text must not take the cached control token
     if (ctx == nullptr || has_media() || cached.has_media() || empty() || cached.empty()) {
+        res.why = "the prompt or the cached run carries media, or one of them is empty";
         return res;
     }
 
@@ -1006,9 +1007,13 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
 
     const size_t lcp = cached.get_common_prefix(*this);
 
+    // named on every refusal, so a caller can say what the refusal cost (see the log line in respell_prompt)
+    res.lcp = (int) lcp;
+
     // the prompt is the shorter of the two: nothing is past the divergence to take, and a prefix is already
     // reused as it is
     if (lcp == 0 || lcp >= cached.size() || lcp >= size()) {
+        res.why = "the two spellings share no prefix to respell onto, or the prompt is the shorter one";
         return res;
     }
 
@@ -1018,6 +1023,7 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
     std::string new_bytes;
 
     if (!server_tokens_pieces(vocab, old, lcp, old_bytes) || !server_tokens_pieces(vocab, mine, lcp, new_bytes)) {
+        res.why = "a media chunk sits past the divergence";
         return res;
     }
 
@@ -1026,6 +1032,7 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
                        - old_bytes.begin();
 
     if (agree == 0) {
+        res.why = "the two spellings say different bytes from the divergence on";
         return res;
     }
 
@@ -1039,12 +1046,14 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
 
     for (size_t i = lcp; i < old.size(); ++i) {
         if (old[i] == LLAMA_TOKEN_NULL) {
+            res.why = "a media chunk sits past the divergence";
             return res;
         }
         cum_old.push_back(cum_old.back() + common_token_to_piece(vocab, old[i], true).size());
     }
     for (size_t i = lcp; i < mine.size(); ++i) {
         if (mine[i] == LLAMA_TOKEN_NULL) {
+            res.why = "a media chunk sits past the divergence";
             return res;
         }
         cum_new.push_back(cum_new.back() + common_token_to_piece(vocab, mine[i], true).size());
@@ -1053,6 +1062,10 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
     size_t taken     = 0;
     size_t old_taken = 0;
 
+    // the prompt's own index at each cached index's byte offset: that pairing is what says whether a control token
+    // in the cached run stands in for text or for the very token the prompt carries
+    std::vector<int> paired(cum_old.size(), -1);
+
     for (size_t i = 0, j = 0; i < cum_old.size() && j < cum_new.size(); ) {
         if (cum_old[i] == cum_new[j]) {
             if (cum_old[i] > agree) {
@@ -1060,6 +1073,7 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
             }
             taken     = i;
             old_taken = j;
+            paired[i] = (int) j;
             ++i;
             ++j;
         } else if (cum_old[i] < cum_new[j]) {
@@ -1071,13 +1085,22 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
 
     if (taken == 0) {
         SRV_DBG("[respell] no: no boundary in common inside the %zu byte(s) both spellings agree on\n", agree);
+        res.why = "no token boundary is common to both spellings inside the bytes they agree on";
         return res;
     }
 
-    // a control token taken for text would change what the model reads, and the run stops being equivalent there
+    // a control token taken for text changes what the model reads, unless the prompt carries that same token at the
+    // same offset - and refusing then costs the whole reuse, since a cached run that ends at a reply ends with one
+    // (--cache-respell-span; off, a run that meets one is refused whole, as it always was)
     for (size_t i = lcp; i < lcp + taken; ++i) {
-        if (llama_vocab_is_control(vocab, old[i]) || llama_vocab_is_eog(vocab, old[i])) {
+        if (!llama_vocab_is_control(vocab, old[i]) && !llama_vocab_is_eog(vocab, old[i])) {
+            continue;
+        }
+        const int j = paired[i - lcp];
+        const bool same = span && j >= 0 && lcp + (size_t) j < mine.size() && mine[lcp + (size_t) j] == old[i];
+        if (!same) {
             SRV_DBG("[respell] no: the cached run holds a control token at %zu\n", lcp + i);
+            res.why = "the cached run holds a control token the prompt does not carry at the same place";
             return res;
         }
     }
@@ -1094,6 +1117,7 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
 
     if (candidate.detokenize(ctx, /*special*/ true) != want) {
         SRV_DBG("[respell] no: the respelled prompt does not detokenize to the same %zu byte(s)\n", want.size());
+        res.why = "the respelled prompt does not detokenize to the bytes the prompt arrived as";
         return res;
     }
 

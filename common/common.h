@@ -838,6 +838,10 @@ struct common_params {
     // then extends the record instead of branching off it, which is what makes the next record supersede it. Off:
     // the prompt is used as the client sent it, and a divergence inside the reply leaves a record nobody reads
     bool cache_respell = false;
+    // [respell-span] a take may cross a control token the prompt itself carries, at the same byte offset, instead of
+    // being refused whole at one. A cached run that ends at a reply ends with an end-of-turn marker, so refusing it
+    // costs the whole reuse; the token is taken only where the prompt carries that same one, so nothing else changes
+    bool cache_respell_span = false;
     // [wear] keep the newest prompt-end and reply-end state in host RAM and write it only when the conversation
     // leaves RAM (an eviction, --cache-idle-write-seconds, an unload or a shutdown). Agent turns arrive seconds
     // apart, so most of those states are superseded before anything reads them. Off: one record per turn.

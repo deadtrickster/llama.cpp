@@ -171,6 +171,9 @@ struct server_respell {
     int cached_taken = 0;  // cached tokens kept past the divergence
     int old_taken    = 0;  // the prompt's own tokens those cached tokens replace
     int added        = 0;  // tokens the prompt gained (+) or lost (-)
+    // why nothing was taken. Every refusal used to be SRV_DBG, so at production verbosity a refused respell was
+    // indistinguishable from the flag being off - which is one re-prefill of 9,450 tokens to explain by hand
+    const char * why = nullptr;
 };
 
 /**
@@ -305,8 +308,9 @@ public:
     server_tokens clone() const;
 
     // [respell] the same prompt spelled the way a cached sequence already holds it, where the two say the same
-    // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's
-    server_respell respell(const struct llama_context * ctx, const server_tokens & cached) const;
+    // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's. `span`: a take
+    // may cross a control token the prompt carries at the same place (--cache-respell-span), refused whole otherwise
+    server_respell respell(const struct llama_context * ctx, const server_tokens & cached, bool span = false) const;
 };
 
 

@@ -265,6 +265,7 @@ class ServerProcess:
     n_ctx_checkpoints: int | None = None
     checkpoint_min_step: int | None = None
     checkpoint_grid: int | None = None
+    checkpoint_max_gap: int | None = None  # floor on the exponential thinning: kept states never further apart
     cache_disk: int | None = None
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None
@@ -278,6 +279,7 @@ class ServerProcess:
     cache_degrade_keep_draft: bool | None = None  # [cache-ladder] keep an entry's draft through the shedding rung
     cache_record_tokens: int | None = None
     cache_respell: bool | None = None    # take the cached spelling of a reply the client re-sent, see --cache-respell
+    cache_respell_span: bool | None = None  # [respell-span] a respell may cross a control token the prompt carries
     cache_hold_tip: bool | None = None   # keep a conversation's tip state in RAM until it leaves RAM
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
     cache_state_dtype: str | None = None  # [state-dtype] f32 (default) or bf16 for a stored state's recurrent half
@@ -606,6 +608,8 @@ class ServerProcess:
             server_args.extend(["--checkpoint-min-step", self.checkpoint_min_step])
         if self.checkpoint_grid is not None:
             server_args.extend(["--checkpoint-grid", self.checkpoint_grid])
+        if self.checkpoint_max_gap is not None:
+            server_args.extend(["--checkpoint-max-gap", self.checkpoint_max_gap])
         if self.cache_spill_seconds is not None:
             server_args.extend(["--cache-spill-seconds", self.cache_spill_seconds])
         if self.cache_disk is not None:
@@ -635,6 +639,8 @@ class ServerProcess:
             server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
         if self.cache_respell is not None:
             server_args.extend(["--cache-respell" if self.cache_respell else "--no-cache-respell"])
+        if self.cache_respell_span is not None:
+            server_args.extend(["--cache-respell-span" if self.cache_respell_span else "--no-cache-respell-span"])
         if self.cache_hold_tip is not None:
             server_args.extend(["--cache-hold-tip" if self.cache_hold_tip else "--no-cache-hold-tip"])
         if self.cache_record_shape is not None:

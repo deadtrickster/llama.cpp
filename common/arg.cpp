@@ -2344,6 +2344,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_HOLD_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-respell-span"},
+        {"--no-cache-respell-span"},
+        string_format("[wear] let a respell run across a control token the prompt itself carries. A conversation's "
+            "cached run ends with the previous reply's end-of-turn marker, so a divergence anywhere behind it makes "
+            "every later respell cross that token, and a run that meets one is refused whole: the reuse then stops "
+            "at the divergence and the whole tail behind it is prefilled again. On, the token is taken where the "
+            "prompt carries the same token at the same byte offset, so nothing the model reads changes and the take "
+            "reaches the cached run's tip. Needs --cache-respell. (default: %s)",
+            params.cache_respell_span ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_respell_span = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESPELL_SPAN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-spill-grouped"},
         {"--no-cache-spill-grouped"},
         string_format("[wear] a conversation written from the RAM tier (an eviction, the idle write) is split into the "

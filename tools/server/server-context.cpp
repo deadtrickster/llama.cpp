@@ -6160,11 +6160,18 @@ private:
                 return; // shorter than what this prompt already holds: nothing to gain, and a walk to pay for
             }
 
-            auto r = task.tokens.respell(ctx_tgt, cached);
+            auto r = task.tokens.respell(ctx_tgt, cached, params_base.cache_respell_span);
 
             // the extra tokens are the cached spelling's, not the client's: they may not push the prompt past what
             // this seat can hold. Nothing is taken from n_predict to make room
             if (r.cached_taken == 0 || r.tokens.size() >= (size_t) slot.n_ctx) {
+                // a refusal costs the whole reuse past the divergence. Every reason used to be SRV_DBG, so at
+                // production verbosity it could not be told from the flag being off - one 9,450-token tail cost an
+                // hour to explain by hand. A prompt that already extends the cached run has nothing to lose
+                if (r.lcp >= 512 && (size_t) r.lcp < cached.size()) {
+                    SLT_INF(slot, "respell: no, %s (shared prefix %d of %zu cached token(s))\n",
+                            r.why ? r.why : "nothing to take", r.lcp, cached.size());
+                }
                 return;
             }
 
