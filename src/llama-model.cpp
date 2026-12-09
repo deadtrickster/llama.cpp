@@ -2234,8 +2234,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         ple_pread = std::make_unique<llama_pread_rows>();
-        if (!ple_pread->set_weight(fname, w.offs, ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]),
-                        per_layer_tok_embd->ne[1])) {
+        if (!ple_pread->set_weight(fname, per_layer_tok_embd->type, per_layer_tok_embd->ne[0],
+                        w.offs, per_layer_tok_embd->ne[1])) {
             throw std::runtime_error(format("failed to open '%s' for lazy PLE reads", fname.c_str()));
         }
     }
