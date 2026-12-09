@@ -27,6 +27,9 @@ struct llama_file {
 
     int file_id() const; // fileno overload
 
+    // the path the file was opened from; "(file*)" when it came from a FILE *
+    const char * fname() const;
+
     void seek(size_t offset, int whence) const;
 
     void read_raw(void * ptr, size_t len);
