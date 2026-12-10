@@ -21,8 +21,10 @@
 // Ported from Strata 3f72fa282604d2405e00a73c928c5076bc0c0df0 (MIT):
 //   engine/src/prefill/moe_fused_iq.cu
 //     :2075-2183  the gfx11 WMMA helpers (fragment types, nw_barrier, nw_wmma)
-//     :2184       native_w11_kernel - the int8 matrix-core GEMM (this file's strata_moe_w11_kernel,
-//                 its GU=false form: 128 weight rows against a 64-row tile, FP32 rows out)
+//     :2184       native_w11_kernel - the int8 matrix-core GEMM (this file's strata_moe_w11_kernel).
+//                 GU=false: 128 weight rows against a 64-row tile, FP32 rows out.  GU=true: the same
+//                 tile with the gate and up rows interleaved (:2227), the SwiGLU epilogue writing H
+//                 as int8 rows (:2363-2415), launched at :4655.
 //     :269        quant_act_nat_kernel - the int8 activation record
 //     :455-745    load_unit / convert - the per-format decode to int8 codes plus scales
 //     :257-266    the grouping tables
@@ -32,8 +34,8 @@
 // what a ggml MUL_MAT_ID needs changed: K, M and the strides are run-time instead of the compiled
 // expert geometry, one launch covers all experts instead of a range, and the slot record names the
 // output column as well as the activation row (ids may be a strided view and src1 broadcast over
-// the slots).  Strata's GU instance (gate and up rows interleaved, SwiGLU, H as int8) is not here:
-// the graph runs gate, up and down as three separate MUL_MAT_IDs.
+// the slots).  In the GU instance the gate and up rows live in two tensors instead of Strata's one
+// interleaved blob, so its geo.up_off / geo.gu_row become the up tensor's base pointer and row stride.
 //
 // This is the route Strata itself took for darwin's experts on gfx1151 Linux with
 // STRATA_PF_FUSED=1 STRATA_PF_FUSED_KQ=1 and no STRATA_PF_F16 (STATE.md): Q4_K / Q5_K gate/up and
@@ -435,17 +437,20 @@ static __device__ __forceinline__ void strata_moe_convert(const uint32_t (&w)[st
     }
 }
 
-// Strata's native_w11_kernel (moe_fused_iq.cu:2184) in its GU=false form: one work item is 128
-// weight rows against one 64-row tile, 8 waves (4 weight bands x 2 tile bands), two WMMA tiles each.
-// The weight row's 32-value sub-block is decoded to int8 in LDS per stage; the activations are read
-// by each lane straight from the int8 record, and every 32-value dot starts from MAGIC so that
-// dotf() converts the int32 to float exactly.
-template <int WT>
+// Strata's native_w11_kernel (moe_fused_iq.cu:2184): one work item is 128 weight rows against one
+// 64-row tile, 8 waves (4 weight bands x 2 tile bands), two WMMA tiles each.  The weight row's
+// 32-value sub-block is decoded to int8 in LDS per stage; the activations are read by each lane
+// straight from the int8 record, and every 32-value dot starts from MAGIC so that dotf() converts
+// the int32 to float exactly.  GU=true reads the gate rows from w and the up rows from w_up and
+// writes SwiGLU(gate, up) to the H record instead of writing FP32 rows.
+template <int WT, bool GU>
 __global__ void __launch_bounds__(STRATA_MOE_THREADS) __attribute__((amdgpu_waves_per_eu(1)))
-strata_moe_w11_kernel(const uint8_t * __restrict__ w, const int64_t w_expert, const int64_t w_row,
+strata_moe_w11_kernel(const uint8_t * __restrict__ w, const uint8_t * __restrict__ w_up,
+                      const int64_t w_expert, const int64_t w_row,
                       const uint8_t * __restrict__ act, const int act_ld,
                       const int32_t * __restrict__ scol, const int32_t * __restrict__ sact,
                       float * __restrict__ dst, const int64_t dst_col,
+                      uint8_t * __restrict__ hrec, const int h_ld,
                       const strata_moe_tables tb, const int n_expert, const int nstages, const int nfb) {
 #if !STRATA_MOE_W11
     // Built for another arch: the host gate only admits RDNA3.5, where the body below is compiled.
@@ -461,6 +466,8 @@ strata_moe_w11_kernel(const uint8_t * __restrict__ w, const int64_t w_expert, co
     __shared__ __align__(16) float  ws[2][STRATA_MOE_ROWS][4];      // their scales per 16 values
     __shared__ int sact_l[STRATA_MOE_TILE];
     __shared__ int sdst_l[STRATA_MOE_TILE];
+    // GU stages its 64x64 H tile here before quantising it (moe_fused_iq.cu:2203, Strata's hs_sep)
+    __shared__ float hs[GU ? STRATA_MOE_TILE : 1][STRATA_MOE_TILE + 1];
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
@@ -479,7 +486,9 @@ strata_moe_w11_kernel(const uint8_t * __restrict__ w, const int64_t w_expert, co
     for (int wi = blockIdx.x; wi < nwork; wi += gridDim.x) {
         const int2 tl = tb.tiles[t0 + wi / nfb];
         const int fb = wi % nfb, e = tl.x, row0 = tl.y, nrows = min(STRATA_MOE_TILE, tb.off[e + 1] - row0);
-        const uint8_t * wrow = w + (int64_t) e * w_expert + (int64_t) (fb * STRATA_MOE_ROWS + ur) * w_row;
+        const uint8_t * wrow = GU ? ((ur & 1) ? w_up : w) + (int64_t) e * w_expert +
+                                          (int64_t) (fb * (STRATA_MOE_ROWS / 2) + (ur >> 1)) * w_row
+                                  : w + (int64_t) e * w_expert + (int64_t) (fb * STRATA_MOE_ROWS + ur) * w_row;
         // a 256-value super-block spans four stages, a 32-value block one sub-block
         auto unit = [&](int s) -> const uint8_t * {
             return K256 ? wrow + (s >> 2) * BS : wrow + (2 * s + uj) * BS;
@@ -498,8 +507,10 @@ strata_moe_w11_kernel(const uint8_t * __restrict__ w, const int64_t w_expert, co
         __syncthreads();                                          // the previous item is done with the buffers
         if (tid < STRATA_MOE_TILE) {
             const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
-            sact_l[tid] = sact[r];
-            sdst_l[tid] = scol[r];
+            sact_l[tid] = sact ? sact[r] : r;                     // a down reading H names its own row
+            if constexpr (!GU) {
+                sdst_l[tid] = scol[r];
+            }
         }
         uint32_t raw[RAW] = {};
         strata_moe_load_unit<WT>(unit(0), sub(0), raw);
@@ -604,19 +615,73 @@ strata_moe_w11_kernel(const uint8_t * __restrict__ w, const int64_t w_expert, co
                 }
             }
         }
-        // the output rows: Strata's down epilogue (moe_fused_iq.cu:2420), into the MUL_MAT_ID column
-        // the slot was placed in instead of a dense row of the FP32 H image.
-        if (on) {
+        if constexpr (GU) {
+            // SwiGLU in the epilogue (moe_fused_iq.cu:2363): lane l and lane l ^ 16 hold the gate and
+            // the up of the same feature, so one shuffle pairs them, and the 64x64 result is staged in
+            // LDS rather than written as FP32.  The barrier is outside `on` because all 8 waves write
+            // this tile and every thread reads all of it below.
+            __syncthreads();
+            if (on) {
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+                for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-                    const int r = 32 * wn + 16 * nt + l16;
-                    if (r < nrows) {
-                        float * d = dst + (int64_t) sdst_l[r] * dst_col + fb * STRATA_MOE_ROWS + 32 * wm + 16 * mt + hi;
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int r = 32 * wn + 16 * nt + l16;
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            d[2 * i] = acc[mt][nt][i];
+                            const float up = __shfl_xor_sync(0xffffffffull, acc[mt][nt][i], 16);
+                            if (hi == 0) {
+                                const float gt = acc[mt][nt][i];
+                                hs[r][16 * wm + 8 * mt + i] = gt / (1.0f + __expf(-gt)) * up;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            // H block fb to int8 per 32 values, one thread per (tile row, half): codes, then d at +64
+            // and the codes' sum at +72 - the record the down's fetch_b reads (moe_fused_iq.cu:2404).
+            // The row is the dense placement row, which is where the down looks, not a dst column.
+            if (tid < 2 * STRATA_MOE_TILE) {
+                const int r = tid >> 1, hh = tid & 1;
+                if (r < nrows) {
+                    float am = 0.0f;
+#pragma unroll 8
+                    for (int j = 0; j < 32; ++j) {
+                        am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
+                    }
+                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    uint8_t * o = hrec + (int64_t) (row0 + r) * h_ld + (int64_t) fb * STRATA_MOE_AB;
+                    uint32_t wd[8] = {};
+                    int csum = 0;
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) {
+                        const int c = __float2int_rn(hs[r][32 * hh + j] * inv);
+                        csum += c;
+                        wd[j >> 2] |= (uint32_t) (uint8_t) (int8_t) c << (8 * (j & 3));
+                    }
+                    uint4 * o4 = reinterpret_cast<uint4 *>(o + 32 * hh);
+                    o4[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+                    o4[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
+                    *reinterpret_cast<float *>(o + 64 + 4 * hh) = am / 127.0f;
+                    *reinterpret_cast<float *>(o + 72 + 4 * hh) = (float) csum;
+                }
+            }
+        } else {
+            // the output rows: Strata's down epilogue (moe_fused_iq.cu:2420), into the MUL_MAT_ID column
+            // the slot was placed in instead of a dense row of the FP32 H image.
+            if (on) {
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int r = 32 * wn + 16 * nt + l16;
+                        if (r < nrows) {
+                            float * d = dst + (int64_t) sdst_l[r] * dst_col + fb * STRATA_MOE_ROWS + 32 * wm + 16 * mt + hi;
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                d[2 * i] = acc[mt][nt][i];
+                            }
                         }
                     }
                 }
@@ -657,12 +722,35 @@ static void ggml_cuda_strata_moe_said(const ggml_tensor * dst) {
                   (int) dst->src[0]->ne[2], (int) dst->src[2]->ne[0], (int) dst->src[1]->ne[2]);
 }
 
-bool ggml_cuda_strata_moe_ok(const ggml_tensor * dst, int cc) {
-    if (!ggml_cuda_strata_moe_flag()) {
-        return false;
+// The same, for a chain: one line naming the gate/up type as well, since that is what the GU kernel
+// reads and what a dispatch proof has to show.
+static void ggml_cuda_strata_moe_fused_said(const ggml_tensor * down, const ggml_tensor * w_gu) {
+    static int64_t seen[8];
+    static int     n_seen = 0;
+    const int64_t  key = (int64_t) w_gu->type * 0x1000000000000ll + (int64_t) down->src[0]->type * 0x10000000000ll
+                       + down->src[0]->ne[1] * 0x1000ll + down->src[0]->ne[0] * 0x100ll + down->src[0]->ne[2];
+    for (int i = 0; i < n_seen; ++i) {
+        if (seen[i] == key) {
+            return;
+        }
     }
+    if (n_seen < 8) {
+        seen[n_seen++] = key;
+    }
+    GGML_LOG_INFO("strata-moe fused: gate/up %s x down %s, n_embd = %d, n_ff = %d, %d experts, %d used, %d tokens\n",
+                  ggml_type_name(w_gu->type), ggml_type_name(down->src[0]->type), (int) down->src[0]->ne[1],
+                  (int) down->src[0]->ne[0], (int) down->src[0]->ne[2], (int) down->src[2]->ne[0],
+                  (int) down->src[2]->ne[1]);
+}
+
+// The per-node rules, without the flag: the fused matcher validates the down (and gate/up, with
+// gu = true) with these, so a node the fused path takes on is one the unfused path would have taken.
+static bool strata_moe_node_ok(const ggml_tensor * dst, int cc, bool gu) {
     if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         return false;   // the device bodies are compiled for RDNA3.5 only
+    }
+    if (dst->op != GGML_OP_MUL_MAT_ID) {
+        return false;
     }
 
     const ggml_tensor * src0 = dst->src[0];
@@ -685,9 +773,10 @@ bool ggml_cuda_strata_moe_ok(const ggml_tensor * dst, int cc) {
     const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
     const int64_t n_used = ids->ne[0], n_tokens = src1->ne[2];
 
-    // a work item is 128 weight rows and a stage 64 values of K; a 256-value block row needs whole
-    // super-blocks, and the grouping is one block with a thread per expert
-    if (K % 64 != 0 || M % 128 != 0 || (strata_moe_b256(src0->type) && K % 256 != 0)) {
+    // a work item is 128 weight rows against one tile; with GU those 128 rows are 64 features, so the
+    // gate and up only need whole 64-value blocks of n_ff.  A stage is 64 values of K, and a 256-value
+    // block row needs whole super-blocks.
+    if (K % 64 != 0 || M % (gu ? 64 : 128) != 0 || (strata_moe_b256(src0->type) && K % 256 != 0)) {
         return false;
     }
     if (E < 1 || E > 1024 || n_used < 1 || n_tokens < 1) {
@@ -706,14 +795,82 @@ bool ggml_cuda_strata_moe_ok(const ggml_tensor * dst, int cc) {
     if (ids->nb[0] != 4) {
         return false;
     }
-    if (dst->nb[0] != 4 || dst->nb[1] != M * 4 || dst->nb[2] != (int64_t) dst->ne[1] * dst->nb[1]) {
-        return false;   // the epilogue writes a column as one contiguous run of rows
+    if (!gu && (dst->nb[0] != 4 || dst->nb[1] != M * 4 || dst->nb[2] != (int64_t) dst->ne[1] * dst->nb[1])) {
+        return false;   // the epilogue writes a column as one contiguous run of rows (a GU writes H)
     }
     // prefill-sized: below this the tile machinery (a 64-row tile per work item) loses to MMVQ / MMQ
     if (n_used * n_tokens < 256 || n_used * n_tokens < 2 * E) {
         return false;
     }
     return ggml_is_contiguous(src0) || (src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] % 16 == 0);
+}
+
+bool ggml_cuda_strata_moe_ok(const ggml_tensor * dst, int cc) {
+    return ggml_cuda_strata_moe_flag() && strata_moe_node_ok(dst, cc, /*gu=*/false);
+}
+
+static int ggml_cuda_strata_moe_fused_flag() {
+    static const int on = []() {
+        const char * env = getenv("GGML_HIP_STRATA_MOE_FUSED");
+        return env != nullptr && env[0] == '1';
+    }();
+    return on;
+}
+
+// The gate and the up behind a down whose activation is the SwiGLU of two MUL_MAT_IDs over the same
+// input and the same ids - what build_moe_ffn builds (llama-graph.cpp:2464) when the checkpoint has
+// no merged ffn_gate_up_exps tensor.  The GU kernel reads the even rows of its tile from one tensor
+// and the odd rows from the other, so the two must agree on type and geometry, and llama-graph puts
+// the gate in src[0] (ggml_swiglu_split(cur, up)) so the epilogue silus the right half.
+static bool strata_moe_fused_parts(const ggml_tensor * down, const ggml_tensor ** gate, const ggml_tensor ** up) {
+    const ggml_tensor * glu = down->src[1];
+    if (glu == nullptr || glu->op != GGML_OP_GLU || glu->src[1] == nullptr) {
+        return false;   // ggml_swiglu_split, not the interleaved single-tensor form
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;   // the epilogue computes x * sigmoid(x) * y and nothing else
+    }
+    const ggml_tensor * g = glu->src[0], * u = glu->src[1];
+    if (g->op != GGML_OP_MUL_MAT_ID || u->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (g->src[1] != u->src[1] || g->src[2] != u->src[2] || g->src[2] != down->src[2]) {
+        return false;   // one input, one routing: a different ids would need its own grouping
+    }
+    const ggml_tensor * wg = g->src[0], * wu = u->src[0];
+    if (wg->type != wu->type || wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] || wg->ne[2] != wu->ne[2]) {
+        return false;
+    }
+    // the two row sets are walked with one pointer pair, so a merged ffn_gate_up_exps (which is one
+    // tensor, and never reaches here as two MUL_MAT_IDs) is not what this reads
+    *gate = g;
+    *up   = u;
+    return true;
+}
+
+bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc) {
+    if (!ggml_cuda_strata_moe_fused_flag()) {
+        return false;
+    }
+    const ggml_tensor * gate, * up;
+    if (!strata_moe_fused_parts(dst, &gate, &up)) {
+        return false;
+    }
+    // the gate/up read the layer input as one row per token; a per-slot src1 would need its own map
+    if (gate->src[1]->ne[1] != 1) {
+        return false;
+    }
+    // the launcher instantiates the pairs a K-quant checkpoint is built from (see the launch below);
+    // anything else falls back to the unfused path rather than running the wrong body
+    const ggml_type t_gu = gate->src[0]->type, t_d = dst->src[0]->type;
+    if (t_gu != GGML_TYPE_Q4_K && t_gu != GGML_TYPE_Q5_K && t_gu != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (t_d != GGML_TYPE_Q4_K && t_d != GGML_TYPE_Q5_K && t_d != GGML_TYPE_Q5_1 && t_d != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    return strata_moe_node_ok(dst, cc, /*gu=*/false) && strata_moe_node_ok(gate, cc, /*gu=*/true) &&
+           strata_moe_node_ok(up, cc, /*gu=*/true);
 }
 
 void ggml_cuda_mul_mat_id_strata(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -768,16 +925,17 @@ void ggml_cuda_mul_mat_id_strata(ggml_backend_cuda_context & ctx, ggml_tensor * 
 #if STRATA_MOE_W11
 #define STRATA_MOE_LAUNCH(T) do {                                                                \
         int occ = 0;                                                                             \
-        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, strata_moe_w11_kernel<T>,         \
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, strata_moe_w11_kernel<T, false>,  \
                                                          STRATA_MOE_THREADS, 0) != hipSuccess) { \
             occ = 0;                                                                             \
         }                                                                                        \
         CUDA_CHECK(cudaGetLastError());                                                          \
         const unsigned grid = (unsigned) std::min<int64_t>(tiles * nfb,                          \
                 (int64_t) sms * 2 * std::max(occ, 1));                                           \
-        strata_moe_w11_kernel<T><<<grid, STRATA_MOE_THREADS, 0, stream>>>(                       \
-                (const uint8_t *) src0->data, src0->nb[2], src0->nb[1], xa, nstages * STRATA_MOE_AB, \
-                scol, sact, (float *) dst->data, M, tb, (int) E, nstages, nfb);                  \
+        strata_moe_w11_kernel<T, false><<<grid, STRATA_MOE_THREADS, 0, stream>>>(                \
+                (const uint8_t *) src0->data, nullptr, src0->nb[2], src0->nb[1],                 \
+                xa, nstages * STRATA_MOE_AB,                                                     \
+                scol, sact, (float *) dst->data, M, nullptr, 0, tb, (int) E, nstages, nfb);      \
     } while (0)
     switch (src0->type) {
         case GGML_TYPE_Q4_K:  STRATA_MOE_LAUNCH(GGML_TYPE_Q4_K);  break;
@@ -792,6 +950,145 @@ void ggml_cuda_mul_mat_id_strata(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     CUDA_CHECK(cudaGetLastError());
     ggml_cuda_strata_moe_said(dst);
+}
+
+// One fused MoE FFN phase (GGML_HIP_STRATA_MOE_FUSED=1): gate and up as a single int8 GEMM with
+// SwiGLU in the epilogue writing H, then the down reading H.  The grouping runs once for both, the
+// same ids placing the same slots, and the down indexes H by that placement row - which is why no
+// pass copies H from one kernel to the other (Strata does the same: moe_fused_iq.cu:4655 and :4688).
+void ggml_cuda_mul_mat_id_strata_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * gate, * up;
+    if (!strata_moe_fused_parts(dst, &gate, &up)) {
+        GGML_ABORT("strata-moe: the fused chain changed between the match and the launch");
+    }
+    const ggml_tensor * src0 = dst->src[0];      // down_exps: K = n_ff, M = n_embd
+    const ggml_tensor * x    = gate->src[1];     // the layer input, one row per token
+    const ggml_tensor * ids  = dst->src[2];
+
+    const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
+    const int64_t n_used = ids->ne[0], n_tokens = x->ne[2];
+    const int64_t n_rows = n_used * n_tokens;
+    const int     nstages    = (int) (K / 64);                       // the down's blocks of n_ff
+    const int     nstages_gu = (int) (M / 64);                       // the gate/up's, of n_embd
+    const int     nfb        = (int) (M / STRATA_MOE_ROWS);
+    const int     nfb_gu     = (int) (K / (STRATA_MOE_ROWS / 2));    // 128 interleaved rows are 64 features
+    const int     h_ld       = nfb_gu * STRATA_MOE_AB;
+    const int     si1        = (int) (ids->nb[1] / 4);
+
+    cudaStream_t stream = ctx.stream();
+    const int    sms    = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+
+    const size_t tables_bytes = strata_moe_tiles_at((int) E) +
+                                ((size_t) ((n_rows + STRATA_MOE_TILE - 1) / STRATA_MOE_TILE) + E) * sizeof(int2);
+    const size_t src_bytes    = 2 * (size_t) n_rows * sizeof(int32_t);
+    const size_t xa_bytes     = (size_t) n_tokens * nstages_gu * STRATA_MOE_AB;
+    const size_t h_bytes      = (size_t) n_rows * h_ld;
+
+    ggml_cuda_pool_alloc<uint8_t> buf(ctx.pool(), tables_bytes + src_bytes + xa_bytes + h_bytes);
+    uint8_t * scratch = buf.ptr;
+    int32_t * scol    = (int32_t *) (scratch + tables_bytes);
+    int32_t * sact    = scol + n_rows;
+    uint8_t * xa      = (uint8_t *) (sact + n_rows);
+    uint8_t * h       = xa + xa_bytes;
+
+    const strata_moe_tables tb = strata_moe_tables_at(scratch, (int) E);
+    CUDA_CHECK(cudaMemsetAsync(tb.cnt, 0, (size_t) E * sizeof(int32_t), stream));
+
+    {
+        const unsigned nb = (unsigned) std::min<int64_t>((n_rows + 1023) / 1024, 4l * std::max(sms, 1));
+        strata_moe_count_kernel<<<nb, 1024, (size_t) E * sizeof(int32_t), stream>>>(
+            (const int32_t *) ids->data, (int) n_used, (int) n_tokens, si1, (int) E, tb.cnt);
+    }
+    strata_moe_scan_kernel<<<1, (unsigned) ((E + 31) / 32 * 32), 0, stream>>>(tb, (int) E);
+    // act_e = 0: the gate and up read the layer input, one activation row per token.  The down needs
+    // no such map: its rows are the placement rows H was written at, so it gets sact = nullptr.
+    strata_moe_place_kernel<<<(unsigned) ((n_rows + 255) / 256), 256, 0, stream>>>(
+        (const int32_t *) ids->data, (int) n_used, (int) n_tokens, si1, (int) E, tb, scol, sact,
+        /*act_e =*/ 0, /*act_t =*/ 1);
+    strata_moe_zero_skipped_kernel<<<(unsigned) ((n_rows + 255) / 256), 256, 0, stream>>>(
+        (const int32_t *) ids->data, (int) n_used, (int) n_tokens, si1, (int) E, M, (float *) dst->data);
+
+    {
+        const int64_t nblk = n_tokens * nstages_gu;
+        strata_moe_quant_act_kernel<<<(unsigned) std::min<int64_t>((nblk + 7) / 8, 65535), 256, 0, stream>>>(
+            (const float *) x->data, nblk, /*sx =*/ 64, xa);   // the rows run together: n_embd is a multiple of 64
+    }
+
+    const int64_t tiles = (n_rows + STRATA_MOE_TILE - 1) / STRATA_MOE_TILE + E;
+
+#if STRATA_MOE_W11
+    // Only the pairs a K-quant checkpoint is built from are instantiated: 3 gate/up types x 4 down
+    // types is twelve copies of a heavy kernel, and every other pair falls back to the unfused path.
+#define STRATA_MOE_FUSED_LAUNCH(GT, DT) do {                                                  \
+        int occ_gu = 0, occ_d = 0;                                                            \
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ_gu,                              \
+                strata_moe_w11_kernel<GT, true>, STRATA_MOE_THREADS, 0) != hipSuccess) {      \
+            occ_gu = 0;                                                                       \
+        }                                                                                     \
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ_d,                               \
+                strata_moe_w11_kernel<DT, false>, STRATA_MOE_THREADS, 0) != hipSuccess) {     \
+            occ_d = 0;                                                                        \
+        }                                                                                     \
+        CUDA_CHECK(cudaGetLastError());                                                       \
+        const unsigned grid_gu = (unsigned) std::min<int64_t>(tiles * nfb_gu,                 \
+                (int64_t) sms * 2 * std::max(occ_gu, 1));                                     \
+        const unsigned grid_d  = (unsigned) std::min<int64_t>(tiles * nfb,                    \
+                (int64_t) sms * 2 * std::max(occ_d, 1));                                      \
+        strata_moe_w11_kernel<GT, true><<<grid_gu, STRATA_MOE_THREADS, 0, stream>>>(          \
+                (const uint8_t *) gate->src[0]->data, (const uint8_t *) up->src[0]->data,     \
+                gate->src[0]->nb[2], gate->src[0]->nb[1],                                     \
+                xa, nstages_gu * STRATA_MOE_AB, nullptr, sact,                                \
+                nullptr, 0, h, h_ld, tb, (int) E, nstages_gu, nfb_gu);                        \
+        strata_moe_w11_kernel<DT, false><<<grid_d, STRATA_MOE_THREADS, 0, stream>>>(          \
+                (const uint8_t *) src0->data, nullptr, src0->nb[2], src0->nb[1],              \
+                h, h_ld, scol, nullptr,                                                       \
+                (float *) dst->data, M, nullptr, 0, tb, (int) E, nstages, nfb);               \
+    } while (0)
+#define STRATA_MOE_FUSED_DOWN(GT) switch (src0->type) {                                       \
+        case GGML_TYPE_Q4_K:  STRATA_MOE_FUSED_LAUNCH(GT, GGML_TYPE_Q4_K);  break;            \
+        case GGML_TYPE_Q5_K:  STRATA_MOE_FUSED_LAUNCH(GT, GGML_TYPE_Q5_K);  break;            \
+        case GGML_TYPE_Q5_1:  STRATA_MOE_FUSED_LAUNCH(GT, GGML_TYPE_Q5_1);  break;            \
+        default:              STRATA_MOE_FUSED_LAUNCH(GT, GGML_TYPE_Q8_0);  break;            \
+    }
+    switch (gate->src[0]->type) {
+        case GGML_TYPE_Q4_K:  STRATA_MOE_FUSED_DOWN(GGML_TYPE_Q4_K);  break;
+        case GGML_TYPE_Q5_K:  STRATA_MOE_FUSED_DOWN(GGML_TYPE_Q5_K);  break;
+        default:              STRATA_MOE_FUSED_DOWN(GGML_TYPE_Q8_0);  break;
+    }
+#undef STRATA_MOE_FUSED_DOWN
+#undef STRATA_MOE_FUSED_LAUNCH
+#endif // STRATA_MOE_W11
+
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_strata_moe_fused_said(dst, gate->src[0]);
+}
+
+#else // GGML_USE_HIP
+
+// The dispatch in ggml-cuda.cu and fusion.cu is built for every backend, so the symbols exist here
+// too and say no: the ported bodies are RDNA3.5 only.
+bool ggml_cuda_strata_moe_ok(const ggml_tensor * dst, int cc) {
+    GGML_UNUSED(dst);
+    GGML_UNUSED(cc);
+    return false;
+}
+
+bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc) {
+    GGML_UNUSED(dst);
+    GGML_UNUSED(cc);
+    return false;
+}
+
+void ggml_cuda_mul_mat_id_strata(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("strata-moe: the ported kernels are built for RDNA3.5 only");
+}
+
+void ggml_cuda_mul_mat_id_strata_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("strata-moe: the ported kernels are built for RDNA3.5 only");
 }
 
 #endif // GGML_USE_HIP
