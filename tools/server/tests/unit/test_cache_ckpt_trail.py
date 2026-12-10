@@ -317,8 +317,8 @@ def test_a_rewrite_ten_thousand_tokens_below_the_tip_resumes_within_two(tmp_path
     server = make_server(cache, log, **kw)
     server.start()
     try:
-        ids = tokens_of(server, FOX * 900)
-        assert len(ids) >= TIP + 400, f"the fixture tokenized to {len(ids)} tokens, need {TIP + 400}"
+        ids = tokens_of(server, FOX * 1200)
+        assert len(ids) >= TIP, f"the fixture tokenized to {len(ids)} tokens, need {TIP}"
         head = ids[:TIP]
 
         got = complete_ids(server, head, n_predict=4)
