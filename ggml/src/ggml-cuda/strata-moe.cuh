@@ -15,7 +15,7 @@ void ggml_cuda_mul_mat_id_strata(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 // GGML_HIP_STRATA_MOE_FUSED=1, and this MUL_MAT_ID is the down of a gate/up + SwiGLU + down chain
 // the fused kernels take (strata-moe.cu has the chain's shape, type and layout rules).
-bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc);
+bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc, const char ** why = nullptr);
 
 // The whole chain in two launches: gate and up as one int8 GEMM whose epilogue writes SwiGLU as the
 // H record, then the down reading that record.  dst is the down; the other three nodes are skipped.
