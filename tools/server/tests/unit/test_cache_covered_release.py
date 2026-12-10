@@ -237,11 +237,15 @@ def test_a_covered_entry_is_refused_by_the_idle_clock_once_not_once_a_pass(tmp_p
 
     text = read(log)
 
+    # the shutdown flush walks every entry once of its own accord, which is a different question: what is counted here
+    # is the pass loop, so everything up to the cleanup is the part the idle clock is answerable for
+    passes = text.split("cleaning up before exit")[0]
+
     # the nudge's own short conversation is covered too and is counted apart: the one under test is the long one
-    tried = [int(n) for n in COVERED.findall(text) if int(n) > 100]
+    tried = [int(n) for n in COVERED.findall(passes) if int(n) > 100]
 
     assert tried, "the idle clock never weighed the conversation at all:\n" + "\n".join(
-        [l for l in text.splitlines() if "L2:" in l][-8:])
+        [l for l in passes.splitlines() if "L2:" in l][-8:])
     assert len(tried) <= 1, (
         f"the spill was attempted {len(tried)} times for one unchanged conversation of {tried[0]} tokens: a refusal "
         f"that writes nothing and marks nothing is asked again on every pass of the loop - {len(tried)} lines and "
