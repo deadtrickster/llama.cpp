@@ -295,6 +295,7 @@ class ServerProcess:
     cache_degrade_keep_draft: bool | None = None  # [cache-ladder] keep an entry's draft through the shedding rung
     cache_record_tokens: int | None = None
     cache_respell: bool | None = None    # take the cached spelling of a reply the client re-sent, see --cache-respell
+    cache_respell_control: bool | None = None  # a take may cross a control token the prompt spells the same, see --cache-respell-control
     cache_hold_tip: bool | None = None   # keep a conversation's tip state in RAM until it leaves RAM
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
     cache_state_dtype: str | None = None  # [state-dtype] f32 (default) or bf16 for a stored state's recurrent half
@@ -674,6 +675,8 @@ class ServerProcess:
             server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
         if self.cache_respell is not None:
             server_args.extend(["--cache-respell" if self.cache_respell else "--no-cache-respell"])
+        if self.cache_respell_control is not None:
+            server_args.extend(["--cache-respell-control" if self.cache_respell_control else "--no-cache-respell-control"])
         if self.cache_hold_tip is not None:
             server_args.extend(["--cache-hold-tip" if self.cache_hold_tip else "--no-cache-hold-tip"])
         if self.cache_record_shape is not None:
