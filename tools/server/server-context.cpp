@@ -3934,6 +3934,16 @@ private:
             }
 
             if (oldest == nullptr || seq_write_down(*oldest) == 0) {
+                // one copy alone is always allowed: a state larger than the ceiling must still be suspendable, or a
+                // pool could never move the only generation holding it. The ceiling bounds the copies, and the one
+                // conversation that cannot fit under it is the one whose resume would strand the pool
+                if (held == 0) {
+                    SRV_WRN("[pool-suspend] %.1f MiB copy for %s is over the %d MiB ceiling with nothing held: taking "
+                            "it, a ceiling cannot refuse the only copy there is\n",
+                            need / 1048576.0, why, params_base.pool_suspend_host_max_mib);
+                    return true;
+                }
+
                 // a slot refused at the wall asks again on every tick, and the line per tick is what made the pool's
                 // own wait line once-per-wait: the ceiling is a state, not an event
                 const int64_t now = ggml_time_ms();
