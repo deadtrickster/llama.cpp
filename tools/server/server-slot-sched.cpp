@@ -5229,6 +5229,12 @@ struct server_prompt_cache::l2_install_job {
     int64_t t_begin_us  = 0;   // when the install started
     size_t  slices      = 0;   // [restore-slice] passes of the loop it took
     int     lcp_best    = 0;   // what the record covered of the request, for the test tag
+
+    // [restore-slice] the cells this install will take on each side, fixed at the start: the record's span less
+    // the windows that hold no rows (hash 0 - they install nothing). install_reserved_cells() answers what is
+    // left of it against the sequence's live cell count, and the pool holds that back from every other seat
+    size_t  claim_tgt   = 0;
+    size_t  claim_dft   = 0;
 };
 
 // one step of a grouped install: install until the deadline and return with the job open, or run to the end when
@@ -6075,6 +6081,26 @@ uint64_t server_prompt_cache::install_begin(std::list<server_prompt_cache_state>
     job->streamed   = job->rows != nullptr && job->rows->started();
     job->store      = store;
 
+    // [restore-slice] what the install will claim on each side. A window named with a zero hash holds no rows
+    // and takes no cells; everything else in the record's span does, the tail past the last whole window
+    // included - which is why the claim starts from the token count and only subtracts the empty windows
+    const auto claim_of = [](const server_prompt_cache_state & st,
+                             const std::vector<cache_group_id> & groups) -> size_t {
+        size_t empty = 0;
+        for (const auto & g : groups) {
+            if (g.hash_hi == 0 && g.hash_lo == 0) {
+                empty += (size_t) std::max(0, g.key.n_window);
+            }
+        }
+        const size_t n = (size_t) std::max(0, (int) st.prompt.n_tokens());
+        return n > empty ? n - empty : 0;
+    };
+
+    job->claim_tgt = claim_of(*it, it->groups);
+    if (ctx_dft != nullptr && !it->draft_groups.empty()) {
+        job->claim_dft = claim_of(*it, it->draft_groups);
+    }
+
     // the draft's rows start being read now rather than at the slice that reaches them, so the last part of the
     // install is not one blocking read of a whole draft. Its failure costs speculation, never the conversation, and
     // the read costs nothing while the target's rows are still going in
@@ -6125,6 +6151,43 @@ bool server_prompt_cache::install_ready(uint64_t key) const {
 
     // no such install: it was ended (a teardown, a seat lost, a cancel) and will not come back
     return true;
+}
+
+// [restore-slice] the cells the installs in flight still mean to fill. Each job's claim less what its sequence
+// already holds physically - llama_memory_seq_n_cells grows as the spans go in, so the reservation shrinks by
+// itself and there is no per-span counter to drift. A job whose sequence holds more than the claim (the seat's
+// previous conversation, until the partial read empties it in the first slice) reserves nothing beyond it: the
+// cells come back to the pool with that read and the spans take them from the grant. Done and failed jobs hold
+// nothing - their sequence is committed or rolled back - and every end path (claim, give up, seat lost, cancel,
+// teardown) erases the job from the list, which is the release
+size_t server_prompt_cache::install_reserved_cells() const {
+    size_t reserved = 0;
+
+    for (const auto & job : install_live) {
+        if (job->stage == L2_INSTALL_DONE || job->stage == L2_INSTALL_FAILED) {
+            continue;
+        }
+
+        const auto held = [](llama_context * ctx, llama_seq_id seq_id) -> size_t {
+            if (ctx == nullptr) {
+                return 0;
+            }
+            const int64_t n = llama_memory_seq_n_cells(llama_get_memory(ctx), seq_id);
+            return n > 0 ? (size_t) n : 0;
+        };
+
+        const size_t hold_t = held(job->ctx, job->seq_id);
+        const size_t hold_d = held(job->ctx_dft, job->seq_id);
+
+        const size_t need_t = job->claim_tgt > hold_t ? job->claim_tgt - hold_t : 0;
+        const size_t need_d = job->claim_dft > hold_d ? job->claim_dft - hold_d : 0;
+
+        // the pool answers free cells as the min of the two sides, so holding the larger remainder back is the
+        // conservative answer for both: neither side's consumers can reach the cells its install still wants
+        reserved += std::max(need_t, need_d);
+    }
+
+    return reserved;
 }
 
 void server_prompt_cache::install_slices(int64_t budget_us,
