@@ -635,3 +635,126 @@ def test_a_seat_borrows_the_preamble_state_another_seat_holds(tmp_path):
         f"the fold resumed from a state at {depth} and answered differently from the same turn on an empty cache "
         f"({res['choices'][0]['message']['content']!r} vs {ref['choices'][0]['message']['content']!r}): the borrowed "
         f"state is not the state of that prefix")
+
+
+# [fold-lineage] a fold that restores a deep-only record pays the preamble again, and so does every fold after it
+#
+# A client that folds rewrites its summary inside the ONE leading system message, so the depth every fold keeps
+# sits inside the block, under the end that no message boundary marks. Production shares 25718..26305 tokens of a
+# ~240k prompt, and 86 such folds re-prefilled from 0 across one lifetime on each replica - 17M tokens. The donor
+# record of darwin-1 task 207730 lists `record depths: n=223237 n=223239 n=225814 n=227444`: four states, which is
+# what --cache-spill-checkpoint-mib's 512 MiB buys at darwin's 125.3 MiB a state, all four of them inside the
+# newest state's own band. The budget was spent before the record ever looked below the band, so the rung pinned at
+# the shared prefix was never on it - and a pin that reaches no record dies with the seat, because a restored
+# conversation carries no pin of its own.
+#
+# The budget below is the same ratio at mamba's size: one state is 2.672 MiB (measured: every snapshot line says
+# `2.672 MiB: main 2.7`), so 10 MiB buys three of them and refuses a fourth - production's four of four, with the
+# band rung outside. Under one state the selection carries nothing at all and the fold re-prefills for a reason
+# that has nothing to do with the pin.
+SPILL_BUDGET_MIB = 10
+
+
+def test_a_fold_after_a_restart_resumes_at_the_pinned_prefix(tmp_path):
+    """The fold pins the prefix the next fold shares; the record has to carry that state or the pin dies when the
+    conversation leaves RAM, and the fold of a folded conversation re-prefills the preamble from 0 again. The byte
+    budget spends itself on the states near the tip, so the rung this far below the tip is the first thing it
+    refuses - which is why production's 86 folds were not one paid cost but an inherited one."""
+    if not os.path.exists(PROD_TEMPLATE):
+        pytest.skip(f"production template not available: {PROD_TEMPLATE}")
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    # production's sparse spacing: at the 64-token step the other tests use a checkpoint lands every 65 tokens and
+    # every reuse finds one, so nothing here would be at risk of being refused
+    kw = dict(chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True, temperature=0.0,
+              checkpoint_min_step=2048, cache_spill_checkpoint_mib=SPILL_BUDGET_MIB)
+
+    head = SYSTEM + " " + FOX * 16
+    tail = FOX * 12
+    fold = lambda summary, ask: [{"role": "system", "content": head + " " + summary},
+                                 {"role": "user", "content": ask}]
+
+    # lifetime 1: a conversation, then its first fold - refused, because its own states all sit above the depth it
+    # shares, and it pins that depth while it re-prefills
+    log1 = str(tmp_path / "l1.log")
+    run(cache_dir, log1, [fold(tail, USER_A),
+                          fold("Summary of the conversation so far: " + tail, "next question, " + USER_A)], **kw)
+    text1 = open(log1).read()
+
+    shared = [int(n) for n in SHARED.findall(text1) if int(n) > 0]
+    assert shared, (f"lifetime 1's fold never reported a refused reuse: "
+                    f"{[l for l in text1.splitlines() if 're-prefill' in l]}")
+    stable = shared[0]
+
+    line = next(l for l in text1.splitlines() if "full re-prefill: shared prefix" in l)
+    held = [int(n) for n in re.findall(r"\[n=(\d+)", line)]
+    assert held and min(held) > stable, (
+        f"the refused reuse did not have production's shape: a shared prefix of {stable} against checkpoints "
+        f"{held} - something sat at or below it")
+
+    pins = [int(d) for d in PINNED.findall(text1)]
+    assert any(abs(d - stable) <= 2 for d in pins), (
+        f"lifetime 1's fold did not pin the {stable}-token prefix its next fold shares: pinned {sorted(set(pins))}")
+
+    # lifetime 2: the fold of a folded conversation, over the same cache dir
+    log2 = str(tmp_path / "l2.log")
+    server = make_server(cache_dir, log2, **kw)
+    server.start()
+    try:
+        res_b = chat(server, fold("A different summary: " + tail + " " + tail, "another question, " + USER_A))
+        time.sleep(0.5)
+        text2 = open(log2).read()
+    finally:
+        server.stop()
+
+    m = RECORD_DEPTHS.search(text2)
+    depths = [int(d) for d in DEPTH.findall(m.group(1))] if m else []
+    assert depths, f"lifetime 2 restored no checkpoint states: {[l for l in text2.splitlines() if 'L2:' in l][-6:]}"
+    assert len(depths) < len(held), (
+        f"the record carried every rung the seat held ({depths} of {held}), so the byte budget refused none: this "
+        f"conversation is not the shape that loses the preamble rung")
+
+    refused = [l for l in text2.splitlines() if "full re-prefill: shared prefix" in l]
+    assert not refused, (
+        f"the fold of a folded conversation re-prefilled the {stable}-token preamble from 0: the record it restored "
+        f"carried {depths} and none of them at or below the prefix it shares: {refused}")
+    n_prompt_b = res_b["timings"]["prompt_n"] + res_b["timings"]["cache_n"]
+    assert res_b["timings"]["cache_n"] >= stable - 2, (
+        f"the fold reused {res_b['timings']['cache_n']} of {n_prompt_b} tokens, short of the {stable} it shares")
+
+    # a state at the WRONG depth answers differently, so the resume is checked against a cold server
+    cold_dir = str(tmp_path / "cold")
+    os.makedirs(cold_dir)  # --slot-save-path refuses a path that is not a directory, and the server exits 1
+    cold = make_server(cold_dir, str(tmp_path / "cold.log"), **kw)
+    cold.start()
+    try:
+        ref = chat(cold, fold("A different summary: " + tail + " " + tail, "another question, " + USER_A))
+    finally:
+        cold.stop()
+    assert res_b["choices"][0]["message"]["content"] == ref["choices"][0]["message"]["content"], (
+        f"the fold resumed from a state and answered differently from the same turn on an empty cache "
+        f"({res_b['choices'][0]['message']['content']!r} vs {ref['choices'][0]['message']['content']!r})")
+
+    # lifetime 3: the fold above wrote its own record over the same dir, so the rung has to have reached it too -
+    # otherwise the fix holds for one fold and the lineage goes deep-only again below it. It is LONGER than the
+    # prompt before it on purpose: a disk-only entry whose state sits past a shorter request is refused before its
+    # checkpoints are read, which is a different defect and would hide this one.
+    log3 = str(tmp_path / "l3.log")
+    server3 = make_server(cache_dir, log3, **kw)
+    server3.start()
+    try:
+        res_c = chat(server3, fold("A third summary, of both the summaries above: " + tail + " " + tail + " " + tail,
+                                   "and a third question, " + USER_A))
+        time.sleep(0.5)
+        text3 = open(log3).read()
+    finally:
+        server3.stop()
+
+    refused3 = [l for l in text3.splitlines() if "full re-prefill: shared prefix" in l]
+    assert not refused3, (
+        f"the third fold re-prefilled the preamble from 0: the rung did not propagate through the second fold's "
+        f"record: {refused3}")
+    assert res_c["timings"]["cache_n"] >= stable - 2, (
+        f"the third fold reused {res_c['timings']['cache_n']} of "
+        f"{res_c['timings']['prompt_n'] + res_c['timings']['cache_n']} tokens, short of the {stable} it shares")
