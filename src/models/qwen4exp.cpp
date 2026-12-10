@@ -777,7 +777,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, sentinel_pad);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -816,6 +816,9 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+
+    // pad the unused new-pool entries with the sentinel, for the fused QSA work tail
+    bool sentinel_pad = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -847,6 +850,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+
+    // the fused tail skips the sentinel entries, see build_qsa_sel
+    inp->sentinel_pad = cparams.fused_qsa_work_tail;
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -891,26 +897,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
     // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    // the sentinel padding of the padded entries (set_input_kpool) is written under exactly this flag,
+    // so the fused node and the unfused chain must switch on the same condition
+    if (cparams.fused_qsa_work_tail) {
+        // the fused node embeds the rope that build_rope would apply below, same parameters
+        const llama_rope_params rp = model.get_rope_params(cparams, il);
+        GGML_ASSERT(rp.n_rot > 0 && (rp.type & GGML_ROPE_TYPE_MROPE) != 0 && rp.n_rot <= idx_dim);
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        int sections[GGML_MROPE_SECTIONS];
+        std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
+
+        ggml_tensor * pool_k_new = kpool_cache.work_tail(
+                inp_kpool->new_pool_flat, inp_kpool->new_pool_rep, inp_kpool->new_pool_pos,
+                model.layers[il].index_k_norm, rp.factors,
+                rp.n_rot, rp.type, sections, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow,
+                1.0f/(float) kpool, hparams.f_norm_rms_eps);
+
+        res->add_fused_node({ LLM_FUSED_OP_QSA_WORK_TAIL, pool_k_new, il });
+        cb(pool_k_new, "indexer_pool_k_new", il);
+    } else {
+        ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
+        pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
+        cb(pooled_new, "indexer_pool_k_new", il);
+
+        // scatter the fresh pooled keys into their rep rows
+        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
-
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // gather all n_pool of them by cell: the older pools come from the rows earlier ubatches wrote
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);

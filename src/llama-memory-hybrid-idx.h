@@ -181,6 +181,14 @@ public:
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
+        // fused QSA work tail: gathers the member rows, averages them, RMS-normalizes, multiplies by the
+        // weight, rotates with the layer rope and stores the rep row, all in one node. Padded entries
+        // carrying the n_cells sentinel in their first member are skipped. See ggml_qsa_work_tail.
+        ggml_tensor * work_tail(ggml_tensor * idxs, ggml_tensor * reps, ggml_tensor * pos, ggml_tensor * weight,
+                ggml_tensor * freq_factors, int n_dims, int mode, const int sections[GGML_MROPE_SECTIONS],
+                int n_ctx_orig, float freq_base, float freq_scale, float ext_factor, float attn_factor,
+                float beta_fast, float beta_slow, float scale, float eps) const;
+
     private:
         friend class llama_memory_hybrid_idx_context;
 
@@ -237,9 +245,11 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // sentinel_pad: pad the unused new-pool entries with the n_cells sentinel instead of scratch cells,
+    //               so the fused QSA work tail skips them (only valid when the fused node consumes them)
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, bool sentinel_pad = false) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

@@ -160,6 +160,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_qsa_work_tail_probe = {
+    /*.op               =*/ LLM_FUSED_OP_QSA_WORK_TAIL,
+    /*.name             =*/ "fused QSA work tail",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -317,6 +323,12 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // opt-in fusion of the QSA key-side work tail, off unless GGML_CUDA_QSA_FUSE is set
+    const char * GGML_CUDA_QSA_FUSE = getenv("GGML_CUDA_QSA_FUSE");
+    cparams.fused_qsa_work_tail = hparams.indexer_top_k > 0 && GGML_CUDA_QSA_FUSE != nullptr
+        && atoi(GGML_CUDA_QSA_FUSE) != 0;
+    cparams.auto_qqwt = cparams.fused_qsa_work_tail;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -728,6 +740,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_qqwt) {
+        LLAMA_LOG_INFO("%s: resolving fused QSA work tail support:\n", func);
+        resolve(llm_fused_op_qsa_work_tail_probe, cparams.fused_qsa_work_tail);
+        cparams.auto_qqwt = false;
     }
 }
 

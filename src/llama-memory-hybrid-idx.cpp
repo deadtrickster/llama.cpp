@@ -748,6 +748,16 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, idxs);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::work_tail(
+        ggml_tensor * idxs, ggml_tensor * reps, ggml_tensor * pos, ggml_tensor * weight,
+        ggml_tensor * freq_factors, int n_dims, int mode, const int sections[GGML_MROPE_SECTIONS],
+        int n_ctx_orig, float freq_base, float freq_scale, float ext_factor, float attn_factor,
+        float beta_fast, float beta_slow, float scale, float eps) const {
+    return ggml_qsa_work_tail(ctx, key_gate, idxs, reps, pooled, pos, weight, freq_factors,
+            n_dims, mode, sections, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor,
+            beta_fast, beta_slow, scale, eps);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
@@ -888,7 +898,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, bool sentinel_pad) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -1101,8 +1111,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         for (uint32_t i = n_new; i < n_new_g; ++i) {
             const int64_t pad_cell = pad[i - n_new];
 
+            // with the fused work tail the padded entries carry the n_cells sentinel instead: the fused
+            // kernel skips them before touching memory, so the scatter (and the pad cell behind it) is
+            // never used. the unfused chain never sees sentinels, the model passes the same flag to both
+            const int32_t pad_idx = sentinel_pad ? sentinel : (int32_t) pad_cell;
+
             for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                nidx[(size_t) i*kpool + k] = pad_idx;
             }
             nrep[i] = pad_cell;
         }
