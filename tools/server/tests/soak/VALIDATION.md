@@ -113,9 +113,23 @@ That is 85c0ad10e's own fix showing its blind spot: the pinned rung sits at 1231
 every state the record carries is above it, so a fold whose new summary makes the shared band *shorter*
 (1080) finds nothing at or below the band and re-prefills the whole conversation.
 
-The `rawspell` leg (a client that sends the model's own ids once with a sampled split, then re-renders the
-same bytes as text) is what turns the control-token refusal into a cost; its own numbers are in the arm's
-notes (`rawspell: split at ..., the re-render paid N it already held`).
+The sharp form of it is the **raw-spelling leg**: a client that sends the model's own ids once with a
+sampled split, then re-renders the same bytes as text - the fork's own respell test at soak scale. It ends
+the prompt with the reply *and its end marker*, which is what a record holds, so the take stops there:
+
+```
+rawspell: split at 36 of 787, 750 cached tokens past it; the re-render paid 789 it already held
+
+[INV4] a re-sent reply was prefilled again (session 0, turn 4)
+    the prompt added 17 token(s) to the one before it and the server prefilled 789 of the tokens it
+    already had: the bytes are the model's own reply, re-rendered, and the take was refused - the fork's
+    respell exists to absorb exactly this
+    | prompt_n 806, new tail 17, reused 0 of 787
+```
+
+A 17-token tail cost the client all 787 tokens of the prompt it had just sent. (Run
+`/build/tmp/soak/run-20261210-171441`: the same three-minute arm, which fired INV2, INV4, INV6 and INV9 on
+its own - the four known bugs minus the sliced race, which needs the 5 ms arm.)
 
 ## Also found, not on the list
 

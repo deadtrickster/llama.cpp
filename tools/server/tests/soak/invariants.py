@@ -182,7 +182,17 @@ def inv4_resend_economy(run) -> list[Violation]:
         if fold_div is not None:
             continue   # the leading block moved under it: a fold, which INV5 judges
 
-        if control:
+        # the prompt's only new bytes are a turn's tail (a re-sent reply, a cancel's resend): anything it
+        # prefilled past that tail it had already sent, and a client pays that on every turn of a conversation
+        if tail <= 64:
+            out.append(Violation(
+                "INV4", f"a re-sent reply was prefilled again (session {t.session}, turn {t.seq})",
+                f"the prompt added {tail} token(s) to the one before it and the server prefilled {cost} of "
+                f"the tokens it already had: the bytes are the model's own reply, re-rendered, and the take "
+                f"was refused - the fork's respell exists to absorb exactly this",
+                [ln.text for ln in diverged[:2]] + [ln.text for ln in control[:1]]
+                + [f"prompt_n {t.prompt_n}, new tail {tail}, reused {t.cache_n} of {t.prev_total}"]))
+        elif control:
             out.append(Violation(
                 "INV4", f"a re-sent reply was refused its own spelling (session {t.session}, turn {t.seq})",
                 f"the turn re-prefilled {cost} token(s) the seat already held: the respell take stopped at a "

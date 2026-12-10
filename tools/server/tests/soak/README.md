@@ -9,6 +9,9 @@ conversations, a pool at its wall, a cache tier with a budget, a restart, a clie
 This directory is that gate. It drives a candidate `llama-server` with production-shaped agent traffic for a
 few minutes on one GPU and fails on nine named invariants read from the server's own log.
 
+**[VALIDATION.md](VALIDATION.md) is the gate's own proof**: a two-arm run against the live build (85c0ad10e)
+that failed on the four bugs above, with the server's lines. Read it before trusting a green run.
+
 ## Run it
 
 ```sh
@@ -76,7 +79,7 @@ production-like: `--cache-hold-tip --cache-respell --pool-restore-evict --prefil
 | 1 | no `cannot restore` / `failed to restore` / `state_read_meta: failed to find` | a sliced restore whose cells another seat's decode took between slices |
 | 2 | at flush, no `the cache refused it`, and offloaded sequences saved == offloaded | a suspended generation whose state the tier refused at shutdown: the client's conversation is gone |
 | 3 | after the restart every continuing session reuses >= 90% of its previous length (and more than the preamble) | a record that was never written, so the session comes back at the shared preamble |
-| 4 | a re-sent reply re-prefills only its new tail (+128 tokens); a larger re-prefill must be a split divergence resumed within 4k below it | the respell take refused at an end-of-turn control token: the reply is prefilled again every turn |
+| 4 | a turn that adds only a tail (<= 64 tokens) may not re-prefill the reply it re-sent; any other turn that re-prefills more than its tail must resume within 4k below the divergence | the respell take refused at an end-of-turn control token: the reply is prefilled again every turn |
 | 5 | a compacted conversation resumes at the rung it shares, never from 0 | a fold whose record carried no state at the preamble band, so the next fold re-prefilled 25k tokens |
 | 6 | no log template above 5/s across 10 s (the server's per-pass heartbeat excluded), and no runaway log | the covered-entry spill retried every pass: 1.8M lines at ~22/s |
 | 7 | anon RSS bounded: under a cap, and no monotonic growth past the growth cap | a tier that holds states nothing releases |

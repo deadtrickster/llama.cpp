@@ -143,6 +143,8 @@ class Soak:
         # restart's lifetime is the tight one, and both are the same knob a deployment sets.
         self.cache_dir = cache
         self.flags = self.make_flags(o.cache_ram)
+        if not o.rss_growth_mib:
+            o.rss_growth_mib = max(o.cache_ram, o.cache_ram_tight) + 1536
         self.run = Run(arm, o.binary, o.model, self.flags, slice_ms, self.workdir,
                        o.spin_rate, o.spin_seconds, o.log_cap_mib, o.rss_cap_mib, o.rss_growth_mib,
                        o.request_timeout)
@@ -673,7 +675,8 @@ def main() -> int:
     ap.add_argument("--rss-cap-mib", type=int, default=8192,
                     help="the model, the pool and the RAM tier live in anon RSS: give them room, or every "
                          "green run of a real model reads as a leak")
-    ap.add_argument("--rss-growth-mib", type=int, default=1536)
+    ap.add_argument("--rss-growth-mib", type=int, default=0,
+                    help="default: the RAM tier's own limit plus 1536 MiB - a tier filling up is not a leak")
     ap.add_argument("--allow-coverage-gaps", action="store_true",
                     help="report coverage gaps without failing the gate")
     ap.add_argument("--report", default=None, help="write the verdict as JSON here")
