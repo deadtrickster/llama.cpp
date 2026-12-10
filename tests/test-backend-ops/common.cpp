@@ -1222,6 +1222,11 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
             if (!ggml_backend_supports_op(backend, t)) {
                 supported = false;
+                if (getenv("GGML_TEST_OPS_PRINT_ERR")) {
+                    // the backend name alone does not say which node it turned down
+                    fprintf(stderr, "%s: %s does not support %s '%s'\n", __func__, ggml_backend_name(backend),
+                            ggml_op_name(t->op), t->name);
+                }
                 if (unsupported_str.empty()) {
                     unsupported_str = std::string(ggml_backend_name(backend));
                 } else {
