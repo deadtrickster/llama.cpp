@@ -143,3 +143,23 @@ from darwin-0: a 460032-cell pool fully held, three conversations of ~150k, and 
 every ~5 s at 3.2 s a resize (it re-stages every live cell) - 300 resizes, 668 s, ~60% of decode
 stalled. `--pool-min-grow` sets the floor; its derived default is on. A lone conversation still takes
 crumbs: it has no rung that frees its cells.
+
+## On a UMA APU, free is min(device, host MemAvailable) (2026-12-10)
+
+`pool_buft_free()` is the pool's one view of what a device has free, and on gfx1151 (Strix Halo - the
+IGPU, `GGML_BACKEND_DEVICE_TYPE_IGPU`, whose memory IS system RAM) that view lies: ROCm reports GTT
+free - its own mapping budget - and `cudaMemGetInfo` there returns host RAM totals against a 128 GiB
+GTT ceiling. lubuntu1 on 2026-12-10: MemAvailable 1.2 GiB, GTT free 115 GB, and the pool grew on the
+second figure until the OOM killer chose it. The `--seq-max-headroom` clamp could not help - it only
+compares against the same lying figure.
+
+The clamp is in the one reader: for a `GGML_BACKEND_DEVICE_TYPE_IGPU` device (and for the self-test's
+`:uma` fake device), free is the smaller of the device's answer and `MemAvailable` from `/proc/meminfo`
+(read at most every ~100 ms; unknown leaves the device's figure standing). A discrete card's path is
+byte-identical to before - its VRAM is not the host's, and consulting the host there would refuse
+grows that are free. Refusals say which two numbers were compared ("host MemAvailable X MiB < device
+Y MiB") in the same pricing string the ladder and `--seq-max-headroom` already log; a refused grow is
+the ordinary ladder outcome from there - eviction, spill, suspend - not an error. Test:
+`test_pool_uma.py` prices the fake wall against a fake host figure and checks the discrete device
+never consults it (`LLAMA_SERVER_HOST_MEM_AVAILABLE_MIB`; under `:uma` the fake host's free falls with
+the pool's own spend, the way the kernel's does).
