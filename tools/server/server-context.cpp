@@ -4519,29 +4519,12 @@ private:
                 free = free < 0 ? f_dft : std::min(free, f_dft);
             }
         }
-
-        size_t cells;
         if (free >= 0) {
-            cells = (size_t) free;
-        } else {
-            const size_t held = pool_cells_held();
-            const size_t n    = pool_size();
-            cells = held >= n ? 0 : n - held;
+            return (size_t) free;
         }
-
-        // [restore-slice] what an install in flight still means to fill is not free either. The launch grants a
-        // restore its room as accounting, and a sliced install fills it across passes: between two spans the
-        // cells are physically there, and a seat that decodes takes them, so a later group's find_slot fails
-        // (production darwin @1: `failed to find 256 available cells`, 1 in 90 restores). Subtracting the
-        // install's remaining claim here - the one place "free cells" is answered - sends every other seat
-        // through the pool's pressure ladder instead. Only the sliced flag: a one-call install holds its cells
-        // inside the pass that fills them, so with the flag off this number stays what it always was
-        if (prompt_cache != nullptr && params_base.restore_install_slice_ms > 0) {
-            const size_t reserved = prompt_cache->install_reserved_cells();
-            cells = cells > reserved ? cells - reserved : 0;
-        }
-
-        return cells;
+        const size_t held = pool_cells_held();
+        const size_t n    = pool_size();
+        return held >= n ? 0 : n - held;
     }
 
     uint32_t pool_min_ctx() const {
@@ -4883,15 +4866,6 @@ private:
     // --pool-min-ctx free. false: not shrunk, nothing changed
     bool pool_shrink_for(const pool_cost_t & need, const char * why) {
         if (!pool_elastic()) {
-            return false;
-        }
-
-        // [restore-slice] the cells an install in flight holds are not idle to give back: a shrink that cuts
-        // into them puts a later group under the same "no cells" a decoding seat does. The raise that asks for
-        // this shrink is answered "not now", and asks again once the install is claimed
-        if (prompt_cache != nullptr && params_base.restore_install_slice_ms > 0 && prompt_cache->install_in_flight()) {
-            SRV_INF("[pool] stays at %u cells: an install is in flight and holds the cells its spans will fill (%s)\n",
-                    pool_size(), why);
             return false;
         }
 
@@ -9699,11 +9673,7 @@ private:
         // [pool] nothing decodes this tick and a slot was refused admission: no decode will finish and free
         // cells, pool_make_room found nothing to move, so the wait would be forever - and the loop would spin
         // (measured 2026-09-18: 49 GB of log). The deepest waiter fails; its KV is spilled, not destroyed.
-        // [restore-slice] an install in flight breaks the premise: the loop does have work running - the install
-        // is filling its spans - and the wait ends when it claims and the reservation goes. Failing the waiter
-        // here would be the fix's own way of killing a seat that was only waiting out a sub-second install
-        if (batch.size() == 0 && !(prompt_cache != nullptr && params_base.restore_install_slice_ms > 0 &&
-                                   prompt_cache->install_in_flight())) {
+        if (batch.size() == 0) {
             batch.slot_batched = nullptr; // set when the generating slots were collected, before admission refused them
 
             server_slot * stuck = nullptr;

@@ -967,14 +967,6 @@ struct server_prompt_cache {
         return !install_live.empty();
     }
 
-    // [restore-slice] the cells the installs in flight still mean to fill: each job's claim minus what its
-    // sequence already holds (the spans fill it pass by pass, so this shrinks by itself and needs no per-span
-    // counting). The server subtracts it from its one answer to "how many cells are free", so between two
-    // slices the other seats see the pool as if the install's cells were already taken and go through the
-    // pressure ladder - suspend, evict, wait - instead of filling them. Jobs at an end (done, failed) hold
-    // nothing: their span is committed or rolled back, and the job leaves the list at its claim
-    size_t install_reserved_cells() const;
-
     // an install whose seat went away: undo what was written into it and forget the job, so the task that was
     // waiting for it prefills from the top instead of going on filling a sequence that is no longer its own
     void install_give_up(uint64_t key);
