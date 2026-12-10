@@ -1,5 +1,6 @@
 import os
 import re
+import subprocess
 
 import pytest
 from utils import *
@@ -242,3 +243,116 @@ def test_the_thinning_never_leaves_only_the_state_nearest_the_tip(tmp_path):
         kept_depths = [int(d.split("n=")[1].split(",")[0]) for d in depths.split("[") if "n=" in d]
         assert deepest_ever in kept_depths, (
             f"the deepest state the seat had ({deepest_ever}) was thinned at tip {tip}: kept {kept_depths}")
+
+
+# [ckpt-ladder] A client re-renders its recent turns, so the next request diverges a few thousand tokens
+# below the tip that was cached: measured over 4,157 divergences on darwin, reply_start - divergence is
+# 166 at the median, 2.7k at p75 and 8.5k at p90. Retention and the record carry both doubled the distance
+# from the tip, so the rungs sat at 2k/4k/8k/16k/32k/64k and a divergence halfway between two of them
+# resumed from the rung below it - half the distance, and up to 80k in production (task 167303: a tip of
+# 165923, states at 165742/165355/162857/154664/85753/61174/8192, a divergence at 146917, 92,311 tokens
+# re-prefilled in 156 s). --cache-ckpt-tip-ladder puts a checkpoint at, and keeps the state nearest,
+# 2k/4k/6k/8k/10k/12k and 16k/20k/24k/32k below the tip, then every 64k, 128k... The shape below is that
+# divergence: a 16k conversation whose next request rewrites the tail 10,240 tokens below the tip.
+
+TIP_LADDER = "--cache-ckpt-tip-ladder"
+TIP        = 16000    # the conversation's prompt, in tokens
+FAR        = 10240    # how far below the tip the client's rewrite diverges (the production ~10k)
+
+DIVERGES = re.compile(r"prompt diverges from the cached one at (\d+) of (\d+) tokens")
+RESUMED  = re.compile(r"restored context checkpoint \(pos_min = (-?\d+), pos_max = (-?\d+), n_tokens = (\d+), n_past = (-?\d+)")
+
+_help: str | None = None
+
+
+def server_help() -> str:
+    global _help
+    if _help is None:
+        binary = os.environ.get("LLAMA_SERVER_BIN_PATH") or "../../../build/bin/llama-server"
+        try:
+            _help = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=120).stdout
+        except (OSError, subprocess.SubprocessError):
+            _help = ""
+    return _help
+
+
+def supports_flag(flag: str) -> bool:
+    """the build this test is diffed against may predate the flag: drop it there so the evidence is the
+    behaviour (a full re-prefill below the tip), not 'unknown argument'"""
+    return flag in server_help()
+
+
+def tokens_of(server: ServerProcess, text: str) -> list[int]:
+    res = server.make_request("POST", "/tokenize", data={"content": text})
+    assert res.status_code == 200, f"/tokenize failed: {res.body}"
+    return res.body["tokens"]
+
+
+def complete_ids(server: ServerProcess, ids: list[int], n_predict: int = 1) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": ids, "n_predict": n_predict, "cache_prompt": True, "temperature": 0.0})
+    assert res.status_code == 200, f"request failed: {res.body}"
+    return res.body
+
+
+def test_a_rewrite_ten_thousand_tokens_below_the_tip_resumes_within_two(tmp_path):
+    """darwin re-prefilled 92k tokens for a rewrite 19k below the tip because the nearest state it held
+    below the divergence was 80k back. The seat below keeps a 16k conversation, grows it by one normal
+    turn (whose prefill is what thins the states the first turn took), and then a client rewrites the
+    tail 10,240 tokens below the tip: it must resume within ~2k of the divergence, not re-prefill it."""
+    if not os.path.exists(MODEL):
+        pytest.skip(f"test model not available: {MODEL}")
+
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    log = str(tmp_path / "server.log")
+
+    kw = dict(cache_group_tokens=None, cache_ram=0, cache_disk=None, slot_save_path=None,
+              cache_wt_tokens=0, cache_respell=False, n_ctx=20480, n_batch=2048, n_ubatch=512,
+              n_ctx_checkpoints=32, checkpoint_min_step=8192, checkpoint_grid=8192, n_threads=4,
+              override_kv="qwen4exp.context_length=int:20480")
+    if supports_flag(TIP_LADDER):
+        kw["cache_ckpt_tip_ladder"] = True
+
+    server = make_server(cache, log, **kw)
+    server.start()
+    try:
+        ids = tokens_of(server, FOX * 900)
+        assert len(ids) >= TIP + 400, f"the fixture tokenized to {len(ids)} tokens, need {TIP + 400}"
+        head = ids[:TIP]
+
+        got = complete_ids(server, head, n_predict=4)
+        assert got["timings"]["prompt_n"] == TIP, f"the first turn was not prefilled whole: {got['timings']}"
+
+        # one normal turn: the conversation grows, and this prefill runs the thinning pass at the new tip -
+        # which drops the first turn's states unless the retention rule keeps the ones at the anchors
+        extra = tokens_of(server, "The river went on and a boat passed by. " * 60)[:300]
+        assert len(extra) == 300
+        grown = head + extra
+        complete_ids(server, grown, n_predict=4)
+
+        # and the rewrite: the same conversation up to 10,240 tokens below the tip, then a different tail
+        div  = len(grown) - FAR
+        tail = tokens_of(server, "Suddenly the sky turned green. " * 40)[:200]
+        assert len(tail) == 200
+        rewrite = grown[:div] + tail
+        complete_ids(server, rewrite, n_predict=1)
+
+        text = open(log).read()
+    finally:
+        server.stop()
+
+    hits = DIVERGES.findall(text)
+    assert hits, f"the rewrite did not diverge from the cached prompt: {text.splitlines()[-6:]}"
+    at, cached = int(hits[-1][0]), int(hits[-1][1])
+    assert abs(at - div) <= 2, f"the rewrite diverged at {at}, not at the {div} it was built to share"
+    assert cached >= len(grown) - 2, f"the seat's cached prompt is {cached} tokens, shorter than the conversation"
+
+    # the checkpoint the rewrite actually resumed from, if it found one
+    after = text[text.rfind(f"prompt diverges from the cached one at {at} "):]
+    resumed = RESUMED.search(after)
+    hole = at - int(resumed.group(3)) if resumed else at
+    assert hole <= 2048 + 64, (
+        f"the rewrite diverged {at} tokens into a {cached}-token conversation and resumed {hole} tokens "
+        f"below it ({'a checkpoint at ' + resumed.group(3) if resumed else 'no checkpoint, a full re-prefill'}): "
+        f"the states the seat kept do not cover the tip band a client rewrites")

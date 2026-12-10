@@ -293,6 +293,7 @@ class ServerProcess:
     cache_stage_mib: int | None = None
     cache_spill_checkpoint_mib: int | None = None
     cache_carry_ckpt_trail: bool | None = None  # [cache-trail] carry the checkpoint states the local store lacks
+    cache_ckpt_tip_ladder: bool | None = None   # [ckpt-ladder] take and keep checkpoints at the tip's anchors
     cache_shed_unwritten_ckpt: bool | None = None  # [budget] --cache-ram may take a resume point no record carries
     host_ram_budget_mib: int | None = None      # [host-ram] a ceiling on live + pooled + staging
     cache_ckpt_trail_keep: int | None = None    # [cache-wear] hold a superseded record's ckpt states for its successor
@@ -669,6 +670,9 @@ class ServerProcess:
         if self.cache_carry_ckpt_trail is not None:
             server_args.extend(["--cache-carry-ckpt-trail" if self.cache_carry_ckpt_trail
                                 else "--no-cache-carry-ckpt-trail"])
+        if self.cache_ckpt_tip_ladder is not None:
+            server_args.extend(["--cache-ckpt-tip-ladder" if self.cache_ckpt_tip_ladder
+                                else "--no-cache-ckpt-tip-ladder"])
         if self.cache_shed_unwritten_ckpt is not None:
             server_args.extend(["--cache-shed-unwritten-ckpt" if self.cache_shed_unwritten_ckpt
                                 else "--no-cache-shed-unwritten-ckpt"])
