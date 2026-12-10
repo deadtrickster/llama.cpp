@@ -143,3 +143,42 @@ from darwin-0: a 460032-cell pool fully held, three conversations of ~150k, and 
 every ~5 s at 3.2 s a resize (it re-stages every live cell) - 300 resizes, 668 s, ~60% of decode
 stalled. `--pool-min-grow` sets the floor; its derived default is on. A lone conversation still takes
 crumbs: it has no rung that frees its cells.
+
+## A live turn chain, and who pays when two of them meet (2026-12-10)
+
+An agent session is a chain of turns with tens of seconds between them, and its context is 100-240k tokens:
+three or four of them share one replica's pool. The victim order above is blind to the gap - it knows what is
+running, what is finished, and how big each is, and the shallowest finished conversation is a *good* victim by
+rebuild cost. Measured on darwin (@0 and @1, the nine lifetimes of the rel-39/rel-40 line, 29 h) it was the
+wrong one: 226 evictions of a finished conversation, **152 of them (67%) taking one whose last request had
+finished inside 60 s**, and 99 of those with **that same conversation back within 60 s** - 190 GiB of restore
+reads for cells that were about to be wanted again. Idle at eviction p50 was 25 s. On the older builds the
+same blindness shows as running generations suspended for a sibling: 1184 of them over 369 h, a 4.8 GiB host
+copy each, 197 of 320 conversations suspended more than once.
+
+`--pool-active-turn-gap-ms T` (default 0, off) makes a conversation whose last request finished within `T` a
+**live chain**:
+
+- `seq_evictable` puts it after everything else, and among live chains takes the longest idle first. The order
+  by size applies only to what is not protected, because a deep victim is the one most likely to come back
+  (token-bound evictions returned within 60 s 74% of the time).
+- the id rung (`seq_id_acquire`) and the cell rung (`pool_evict_resident`) both refuse it, so a request with
+  nothing else to move waits for one of those turns to end instead of displacing it. The one rung that stays is
+  `seq_id_acquire`'s offload of a suspended generation, because a pool whose every id is held by suspended
+  generations has no other way to make progress.
+- the rungs that move a *computing* slot are off: a running generation is never suspended for another job's
+  cells (whatever `--pool-admit` says), a prefill is never parked, and a yielded resident's cells are not
+  taken. A "new request waits" is then the only answer, which is the point.
+
+`--pool-active-pin-tokens K` (default 0, no budget) is what the live chains may hold between them, most
+recently active first. A chain past the budget is not protected, and instead of losing everything it gives its
+tail back and keeps `--pool-active-prefix-tokens` (default 8192): `seq_trim_to` drops cells from the tail, cuts
+the prompt, its checkpoints and the write-through cursor with them, and the next turn re-prefills only what it
+lost. That fires where the memory can drop a tail at all - a recurrent state has no history behind its tip, so
+a hybrid model reports `FULL` or a bounded `RS` from `common_context_can_seq_rm` and its chains are evicted
+whole instead, which is also why a partial record restore is the right answer for those.
+
+With the flag off, nothing above is reached: `seq_pinned()` is empty and every order is the one it was.
+`tools/server/tests/unit/test_pool_active_pin.py` holds both halves - the run without the flag shows the
+shallow, just-answered conversation being evicted (`idle 0.1 s`), and the run with it shows the same cells
+being spared while the quiet one goes.

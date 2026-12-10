@@ -5452,8 +5452,12 @@ private:
             if (params_base.pool_active_turn_gap_ms > 0 && seq_is_pinned(s, pinned)) {
                 continue;
             }
+            const int    victim_id     = s->seq_id;
+            const size_t victim_tokens = seq_prompt(*s).tokens.size();
+            const double victim_quiet  = (ggml_time_us() - s->t_last_used) / 1e6;
             if (seq_evict(*s, force, why, SEQ_NEED_CELLS)) {
-                // [pool-active] who went and who was spared, with the figures the choice was made from
+                // [pool-active] who went and who was spared, with the figures the choice was made from (read before
+                // the eviction emptied the sequence)
                 if (params_base.pool_active_turn_gap_ms > 0 && !pinned.empty()) {
                     size_t kept_cells = 0;
                     for (const auto * p : pinned) {
@@ -5461,8 +5465,7 @@ private:
                     }
                     SRV_INF("[pool-active] took sequence %d (%zu tokens, quiet %.1f s) and kept %zu live chain(s) "
                             "holding %zu cells (%s)\n",
-                            s->seq_id, seq_prompt(*s).tokens.size(),
-                            (ggml_time_us() - s->t_last_used) / 1e6, pinned.size(), kept_cells, why);
+                            victim_id, victim_tokens, victim_quiet, pinned.size(), kept_cells, why);
                 }
                 return true;
             }

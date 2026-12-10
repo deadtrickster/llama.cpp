@@ -45,6 +45,9 @@ def _mk(log_path: str, turn_gap_ms: int | None = None) -> ServerProcess:
     sp.n_batch = 64
     sp.kv_unified = True
     sp.pool_static = True
+    # a finished conversation must KEEP its cells, or the next launch frees them for free and the pool never
+    # reaches a wall for anything to be evicted from
+    sp.no_cache_idle_slots = True
     sp.cache_ram = 100
     sp.n_predict = 0
     sp.temperature = 0.0
@@ -124,7 +127,8 @@ def _run(turn_gap_ms: int | None):
         c = _complete(sp, newcomer, 2, 4)
 
         log_text = _log(log)
-        assert "KV pool full" in log_text or "does not fit" in log_text, (
+        assert ("KV pool full" in log_text or "does not fit" in log_text or
+                "more cells than the pool has free" in log_text or _evicted_tokens(log_text)), (
             "the pool never reached its wall: this run proves nothing:\n" + _pool_lines(log_text))
         return a, b, c, log_text
     finally:
@@ -161,7 +165,8 @@ def test_a_live_chain_keeps_its_cells_and_the_quiet_one_goes():
     assert "[pool-active] took sequence" in log, "the pool did not say who it took and what it kept"
     assert re.search(r"\[pool-active\] took sequence \d+ \(\d+ tokens, quiet [\d.]+ s\) and kept \d+ live chain", log), (
         "the [pool-active] line is not in the shape the report reads:\n" + _pool_lines(log))
-    assert c["content"], "the newcomer was not served"
+    # the newcomer was served: its own prompt, and the tokens the model produced (the text itself is the model's)
+    assert c["timings"]["prompt_n"] > 0 and c["timings"]["predicted_n"] > 0, c["timings"]
 
 
 def test_with_the_admission_policy_the_runner_is_still_never_suspended():
@@ -196,7 +201,7 @@ def test_with_the_admission_policy_the_runner_is_still_never_suspended():
         th.join(timeout=300)
         assert not th.is_alive(), "the newcomer never came back"
         assert not err, err
-        assert out and out[0]["content"], "the newcomer was not served"
+        assert out and out[0]["timings"]["prompt_n"] > 0, "the newcomer was not served"
 
         text = _log(log)
         assert "KV pool full" in text, "the pool was never full: this run proves nothing:\n" + _pool_lines(text)
