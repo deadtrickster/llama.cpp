@@ -613,6 +613,10 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // before the reservation: the short head changes the shape of every graph the draft runs, and this is
+        // where the pool prices those graphs
+        draft_vocab_alloc();
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -631,8 +635,6 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
-
-    draft_vocab_alloc();
 }
 
 llama_context::~llama_context() {
@@ -2039,14 +2041,12 @@ bool llama_context::h_nextn_dev_alloc() {
     return true;
 }
 
-// the draft's shortlist head: a row subset of the LM head, materialised once so the draft's output projection
-// reads K rows instead of the whole vocabulary. it is a byte copy, not a requantisation - quant blocks lie
-// along ne[0], so one vocab row is a contiguous ggml_row_size() span and the shortlisted logits are identical
-// to the full head's. the graph scatters the K logits back into a full-vocab row of -inf, so the samplers, the
-// raw-logit copy and the penalties that index by absolute token id all stay as they are.
+// the draft's shortlist head: a row subset of the LM head, so the draft projects K logits instead of the whole
+// vocabulary. the copy is a byte copy, not a requantisation - quant blocks lie along ne[0], so one vocab row is a
+// contiguous ggml_row_size() span and the K logits are the head's own.
 bool llama_context::draft_vocab_alloc() {
     auto reset = [&]() {
-        draft_vocab_w   = nullptr;
+        draft_vocab_w.clear();
         draft_vocab_ids = nullptr;
         buf_draft_vocab.reset();
         ctx_draft_vocab.reset();
@@ -2057,7 +2057,7 @@ bool llama_context::draft_vocab_alloc() {
     const int32_t * ids   = cparams.draft_vocab_ids;
     const int64_t   n_ids = cparams.n_draft_vocab_ids;
 
-    // the ids are the input to this function, what the graphs read afterwards is the device copy
+    // the ids are input to this function, what the graphs read afterwards is the device copy
     cparams.draft_vocab_ids   = nullptr;
     cparams.n_draft_vocab_ids = 0;
 
@@ -2065,10 +2065,14 @@ bool llama_context::draft_vocab_alloc() {
         return true;
     }
 
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-        LLAMA_LOG_WARN("%s: the draft token shortlist only applies to an MTP draft, ignoring %lld ids\n",
-                __func__, (long long) n_ids);
+    auto ignore = [&](const std::string & why) {
+        LLAMA_LOG_WARN("%s: ignoring the draft token shortlist: %s\n", __func__, why.c_str());
+        reset();
         return false;
+    };
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        return ignore("only an MTP draft has an output projection of its own to narrow");
     }
 
     if (model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) {
@@ -2081,39 +2085,53 @@ bool llama_context::draft_vocab_alloc() {
         return true;
     }
 
-    // mirror the graphs: the nextn block's own head, else this model's, else the target's (qwen4exp borrows it)
-    const llama_model * m_head = &model;
-    ggml_tensor *       head   = nullptr;
+    // mirror graph_mtp for the nextn layers (the last n_layer_nextn of n_layer_all): each block's own head, else
+    // this model's, else the target's (qwen4exp borrows output.weight from the context it was loaded against)
+    std::vector<std::pair<const llama_model *, ggml_tensor *>> heads;
 
-    for (const auto & layer : model.layers) {
-        if (layer.nextn.shared_head_head) {
-            head = layer.nextn.shared_head_head;
-            break;
+    for (int il = (int) model.hparams.n_layer(); il < (int) model.hparams.n_layer_all; ++il) {
+        ggml_tensor *           h = model.layers[il].nextn.shared_head_head;
+        const llama_model     * m = &model;
+
+        if (h == nullptr) {
+            h = model.output;
+            if (h == nullptr && cparams.ctx_other) {
+                m = llama_get_model(cparams.ctx_other);
+                h = m->output;
+            }
+        }
+
+        if (h != nullptr && std::find(heads.begin(), heads.end(), std::make_pair(m, h)) == heads.end()) {
+            heads.push_back(std::make_pair(m, h));
         }
     }
 
-    if (head == nullptr) {
-        head = model.output;
+    if (heads.empty()) {
+        return ignore("the MTP draft has no LM head");
     }
 
-    if (head == nullptr && cparams.ctx_other) {
-        m_head = llama_get_model(cparams.ctx_other);
-        head   = m_head->output;
+    const int64_t n_embd   = heads.front().second->ne[0];
+    const int64_t n_vocab  = heads.front().second->ne[1];
+    ggml_backend_dev_t dev = heads.front().first->dev_output();
+
+    for (const auto & [m, h] : heads) {
+        if (h->ne[0] != n_embd || h->ne[1] != n_vocab) {
+            throw std::runtime_error("the MTP draft heads do not share an output shape, cannot shortlist them");
+        }
+        if (m->dev_output() != dev) {
+            throw std::runtime_error("the MTP draft heads live on different devices, cannot shortlist them");
+        }
+        // a byte copy would drop the scale
+        if (m->w_scales.get(h) != nullptr || m->w_scales.get_input(h) != nullptr) {
+            throw std::runtime_error("the token shortlist does not support an LM head with a weight or input scale");
+        }
+        if (h->nb[1] != ggml_row_size(h->type, h->ne[0])) {
+            throw std::runtime_error("the LM head rows are not contiguous, cannot shortlist them");
+        }
     }
 
-    if (head == nullptr) {
-        throw std::runtime_error("the MTP draft has no LM head to shortlist");
-    }
-
-    if (m_head->w_scales.get(head) != nullptr || m_head->w_scales.get_input(head) != nullptr) {
-        throw std::runtime_error("the token shortlist does not support an LM head with a weight or input scale");
-    }
-
-    const int64_t n_vocab   = head->ne[1];
-    const size_t  row_size  = ggml_row_size(head->type, head->ne[0]);
-
-    if (head->nb[1] != (int64_t) row_size) {
-        throw std::runtime_error("the LM head rows are not contiguous, cannot shortlist them");
+    if (n_ids >= n_vocab) {
+        return ignore(format("it holds %lld of the %lld tokens", (long long) n_ids, (long long) n_vocab));
     }
 
     for (int64_t i = 0; i < n_ids; ++i) {
@@ -2123,67 +2141,73 @@ bool llama_context::draft_vocab_alloc() {
         }
     }
 
-    ggml_backend_dev_t dev = m_head->dev_output();
-    ggml_backend_t     be  = dev ? backend_from_dev(dev) : nullptr;
+    ggml_backend_t be = dev ? backend_from_dev(dev) : nullptr;
     if (be == nullptr) {
-        LLAMA_LOG_WARN("%s: no device backend for the LM head, ignoring the draft token shortlist\n", __func__);
-        return false;
+        return ignore("there is no device backend for the LM head");
     }
 
     ggml_init_params params = {
-        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_size   =*/ (2*heads.size() + 1)*ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     ctx_draft_vocab.reset(ggml_init(params));
 
-    draft_vocab_w = ggml_new_tensor_2d(ctx_draft_vocab.get(), head->type, head->ne[0], n_ids);
-    ggml_set_name(draft_vocab_w, "draft_vocab_w");
-
     draft_vocab_ids = ggml_new_tensor_1d(ctx_draft_vocab.get(), GGML_TYPE_I32, n_ids);
     ggml_set_name(draft_vocab_ids, "draft_vocab_ids");
 
-    buf_draft_vocab.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft_vocab.get(), ggml_backend_dev_buffer_type(dev)));
-    if (!buf_draft_vocab) {
-        LLAMA_LOG_WARN("%s: failed to allocate the draft shortlist head, ignoring it\n", __func__);
-        reset();
-        return false;
+    for (size_t i = 0; i < heads.size(); ++i) {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_draft_vocab.get(), heads[i].second->type, n_embd, n_ids);
+        ggml_set_name(w, format("draft_vocab_w.%zu", i).c_str());
+        draft_vocab_w.push_back(std::make_pair(heads[i].second, w));
     }
 
-    // read the source in increasing id order, one window at a time, and place each row at its position in the
-    // list: the shortlist keeps the order the file gave so the ids tensor is what the samplers see
+    buf_draft_vocab.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft_vocab.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_draft_vocab) {
+        return ignore("the shortlist head could not be allocated on the device");
+    }
+
+    // read each source head in increasing id order, one window at a time, into a host buffer laid out in the order
+    // the list gave (the ids tensor is what tells a row which token it is)
     std::vector<int64_t> order(n_ids);
     for (int64_t i = 0; i < n_ids; ++i) {
         order[i] = i;
     }
     std::sort(order.begin(), order.end(), [&](const int64_t a, const int64_t b) { return ids[a] < ids[b]; });
 
-    std::vector<uint8_t> stage(row_size*n_ids);
+    std::vector<uint8_t> stage;
     std::vector<uint8_t> win;
 
-    const int64_t win_rows = std::max<int64_t>(1, (64 << 20) / (int64_t) row_size);
+    for (size_t i = 0; i < heads.size(); ++i) {
+        ggml_tensor * head = heads[i].second;
 
-    for (int64_t p = 0; p < n_ids;) {
-        const int64_t base  = ids[order[p]];
-        const int64_t avail = n_vocab - base;
-        const int64_t nrows = std::min(win_rows, avail);
+        const size_t  row_size = ggml_row_size(head->type, n_embd);
+        const int64_t win_rows = std::max<int64_t>(1, (64 << 20) / (int64_t) row_size);
 
-        win.resize(nrows*row_size);
-        ggml_backend_tensor_get(head, win.data(), base*row_size, nrows*row_size);
+        stage.resize(n_ids*row_size);
 
-        for (; p < n_ids && ids[order[p]] < base + nrows; ++p) {
-            const int64_t pos = order[p];
-            std::memcpy(stage.data() + pos*row_size, win.data() + (ids[pos] - base)*row_size, row_size);
+        for (int64_t p = 0; p < n_ids;) {
+            const int64_t base  = ids[order[p]];
+            const int64_t nrows = std::min(win_rows, n_vocab - base);
+
+            win.resize(nrows*row_size);
+            ggml_backend_tensor_get(head, win.data(), base*row_size, nrows*row_size);
+
+            for (; p < n_ids && ids[order[p]] < base + nrows; ++p) {
+                const int64_t pos = order[p];
+                std::memcpy(stage.data() + pos*row_size, win.data() + (ids[pos] - base)*row_size, row_size);
+            }
         }
+
+        ggml_backend_tensor_set(draft_vocab_w[i].second, stage.data(), 0, stage.size());
     }
 
-    ggml_backend_tensor_set(draft_vocab_w, stage.data(), 0, stage.size());
     ggml_backend_tensor_set(draft_vocab_ids, ids, 0, n_ids*sizeof(int32_t));
 
-    LLAMA_LOG_INFO("%s: %10s draft shortlist = %lld of %lld tokens, %.2f MiB on %s\n", __func__,
+    LLAMA_LOG_INFO("%s: %10s draft shortlist = %lld of %lld tokens, %zu head(s), %.2f MiB on %s\n", __func__,
             ggml_backend_buffer_name(buf_draft_vocab.get()),
-            (long long) n_ids, (long long) n_vocab, ggml_backend_buffer_get_size(buf_draft_vocab.get())/1024.0/1024.0,
-            ggml_backend_dev_name(dev));
+            (long long) n_ids, (long long) n_vocab, heads.size(),
+            ggml_backend_buffer_get_size(buf_draft_vocab.get())/1024.0/1024.0, ggml_backend_dev_name(dev));
 
     return true;
 }
@@ -4907,6 +4931,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (buf_draft_vocab) {
+        ret[ggml_backend_buffer_get_type(buf_draft_vocab.get())].model += ggml_backend_buffer_get_size(buf_draft_vocab.get());
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {

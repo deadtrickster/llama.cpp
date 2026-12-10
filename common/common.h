@@ -363,8 +363,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
-    // token ids the MTP draft may propose: its output projection reads only these rows of the LM head, so a token outside the list is never drafted.
-    // the target verifies every draft, so a shortlist costs acceptance and nothing else. empty = the full vocab, see --spec-draft-vocab
+    // token ids the MTP draft may propose: its projection reads only these rows of the LM head, so an id outside the list is never drafted.
+    // greedy drafting: this costs acceptance only. probabilistic verification reads the draft's own distribution, so it costs the text too. empty = full vocab
     std::vector<int32_t> vocab_ids;
     std::string vocab_file = ""; // where vocab_ids came from, for the log
 

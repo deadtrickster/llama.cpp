@@ -1397,10 +1397,15 @@ static std::vector<int32_t> parse_draft_vocab_file(const std::string & path) {
     while (std::getline(file, line)) {
         std::istringstream ss(line.substr(0, line.find('#')));
         while (ss >> id) {
-            if (id < 0) {
-                throw std::invalid_argument("the draft vocab file holds a negative token id");
+            if (id < 0 || id > INT32_MAX) {
+                throw std::invalid_argument("the draft vocab file holds a token id outside the range of an int32");
             }
             ids.push_back((int32_t) id);
+        }
+
+        // a value that is not a number stops the read: say so instead of shortlisting what came before it
+        if (!ss.eof()) {
+            throw std::invalid_argument("the draft vocab file holds something that is not a token id");
         }
     }
 
@@ -5379,9 +5384,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
         {"--spec-draft-vocab"}, "FILE",
-        "file of token ids (whitespace separated, '#' starts a comment) that the draft's output projection is "
-        "narrowed to. the draft scores only these tokens and the rest of the vocabulary is masked out, which "
-        "cuts the draft's lm_head by the same ratio. a drafted token outside the list is always rejected",
+        "file of token ids (whitespace separated, '#' starts a comment) to narrow the draft's output projection to. "
+        "the draft scores only these tokens and every other reads -inf, so a token outside the list is never "
+        "drafted: acceptance pays for the smaller lm_head, and the target still verifies over the whole vocabulary",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.vocab_ids  = parse_draft_vocab_file(value);
             params.speculative.draft.vocab_file = value;

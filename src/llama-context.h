@@ -543,8 +543,9 @@ private:
     // the MTP draft's shortlist head, see draft_vocab_alloc()
     ggml_context_ptr        ctx_draft_vocab;
     ggml_backend_buffer_ptr buf_draft_vocab;
-    ggml_tensor *           draft_vocab_w   = nullptr; // the shortlist rows of the LM head, [n_embd, K], the head's own type
-    ggml_tensor *           draft_vocab_ids = nullptr; // [K] I32: which vocab row each row of draft_vocab_w is
+    // one copy per distinct draft head: (the head the copy was taken from, its shortlisted rows [n_embd, K] in the head's own type)
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> draft_vocab_w;
+    ggml_tensor * draft_vocab_ids = nullptr; // [K] I32: which vocab row each row of draft_vocab_w is
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

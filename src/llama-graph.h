@@ -887,8 +887,8 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
 
-    // short head for a draft context: rows of the target's output projection, in the order of draft_vocab_ids
-    ggml_tensor * draft_vocab_w   = nullptr; // [n_embd, K], same quant type as the full head
+    // short head for a draft context: the rows of each distinct draft head, in the order of draft_vocab_ids
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> draft_vocab_w; // (the model head, its rows [n_embd, K] in the head's own type)
     ggml_tensor * draft_vocab_ids = nullptr; // [K] I32 absolute token ids
 
     const llama_weight_scales * w_scales = nullptr;
@@ -1171,8 +1171,8 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
 
-    // short head of a draft context, nullptr unless --spec-draft-vocab is in use
-    ggml_tensor * draft_vocab_w;
+    // one copy of the shortlisted rows per distinct draft head, plus the ids that say which token each row is
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> draft_vocab_w;
     ggml_tensor * draft_vocab_ids;
 
     const llama_weight_scales * w_scales;
@@ -1193,7 +1193,7 @@ struct llm_graph_context {
 
     // true when the draft's output projection is narrowed to a shortlist of tokens
     bool has_draft_vocab() const {
-        return draft_vocab_w != nullptr && draft_vocab_ids != nullptr;
+        return !draft_vocab_w.empty();
     }
 
     // project through the short head and scatter the K logits back into a full-vocab row
