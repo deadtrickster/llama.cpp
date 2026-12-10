@@ -2328,6 +2328,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RESPELL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-respell-control"},
+        {"--no-cache-respell-control"},
+        string_format("[wear] a respell may take a cached run that holds control or end-of-generation tokens when "
+            "the re-sent prompt spells the same token at the same position. A reply is bounded by exactly those "
+            "tokens, so a re-render that says the same bytes as the model's own reply - the client sent back its "
+            "text verbatim and only the tokenizer splits it differently - is otherwise refused whole, and the turn "
+            "re-prefills from the nearest checkpoint. The take still stops before the first control token the "
+            "prompt does not spell the same way, so text that looks like a control token is never taken for one. "
+            "(default: %s)",
+            params.cache_respell_control ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_respell_control = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESPELL_CONTROL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-hold-tip"},
         {"--no-cache-hold-tip"},
         string_format("[wear] keep a conversation's newest prompt-end and reply-end state in host RAM and write it "
