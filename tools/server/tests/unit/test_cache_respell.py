@@ -330,3 +330,146 @@ def test_a_conversation_with_media_is_not_respelled(tmp_path):
             f"a prompt with media was respelled:\n{''.join(text_log.splitlines(True)[-40:])}"
     finally:
         server.stop()
+
+
+# [respell-control] The agent turns that re-prefill thousands of tokens on darwin say the model's own bytes: the
+# client re-renders the whole conversation, the render is byte-identical to the raw reply (the byte-level lcp of
+# every record pair covers the cached side's whole tail), and the divergence is only the model's own split of its
+# text - it sampled the parameter tag as two tokens where the tokenizer merges the same bytes into one. The respell
+# walks that far and then refuses the whole take, because the run crosses the reply's turn marker, and a reply is
+# bounded by exactly those control tokens. With --cache-respell-control the take crosses a marker the prompt spells
+# with the same token, so the next turn extends the seat instead of re-prefilling the tool call from a checkpoint.
+#
+# The model's raw spelling is reproduced the way a client produces one: the first turn is sent as token ids, split
+# at a point the tokenizer would merge (the same split the sampled stream carries), and the ids are the seat's
+# cached tokens from then on. The second turn re-sends the same bytes as text, which is what a re-render is.
+
+# assembled from parts so the markers stay markers on their way to disk
+Q_IM_S = "<" + "|" + "im_start" + "|" + ">"
+Q_IM_E = "<" + "|" + "im_end" + "|" + ">"
+Q_FN   = "<" + "function=read" + ">"
+Q_PAR  = "<" + "parameter=path" + ">"
+Q_PFN  = "</" + "function" + ">"
+Q_PPAR = "</" + "parameter" + ">"
+
+# the reply's tool call, the qwen3-coder shape darwin's own template renders: the call first, then the
+# sentence that explains it, so a split the search finds in the reply sits inside the call's tags
+Q_CALL = (
+    "```\n" + Q_FN + "\n" + Q_PAR + "\n/tmp/reports/q3-summary-and-ledger.md\n" + Q_PPAR + "\n" + Q_PFN + "\n```\n"
+    "The report is long, so the read comes first and the numbers get checked against the ledger before I summarize it."
+)
+
+Q_TURN1 = Q_IM_S + "user\nRead the report and summarize it." + Q_IM_E + "\n" + Q_IM_S + "assistant\n" + Q_CALL + Q_IM_E + "\n"
+Q_TURN2 = Q_IM_S + "user\nNow summarize it in two sentences." + Q_IM_E + "\n" + Q_IM_S + "assistant\n"
+
+
+def qwen_server(tmp_path, control: bool) -> ServerProcess:
+    sp = ServerPreset.small_test()
+    sp.n_ctx = 2048
+    sp.n_batch = 512
+    sp.n_slots = 1
+    sp.n_predict = 0
+    sp.temperature = 0.0
+    sp.no_mmproj = True
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)  # --slot-save-path refuses a path that is not a directory yet
+    sp.slot_save_path = cache_dir
+    sp.cache_respell = True
+    if control:
+        sp.cache_respell_control = True
+    sp.server_metrics = False
+    sp.log_path = str(tmp_path / "server.log")
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.start(timeout_seconds=900)
+    return sp
+
+
+def detok(server: ServerProcess, ids: list[int]) -> str:
+    res = server.make_request("POST", "/detokenize", data={"tokens": ids})
+    assert res.status_code == 200, f"/detokenize failed: {res.body}"
+    return res.body["content"]
+
+
+def split_point(server: ServerProcess, canonical: list[int], lo: int, hi: int):
+    """the first token in canonical[lo:hi] whose piece the tokenizer spells differently when cut in two: the ids for
+    the halves spell the same bytes the one token does. None when the region holds no such token - the model would
+    have to sample exactly the tokenizer's own split for the turn not to diverge"""
+    for i in range(lo, hi):
+        piece = detok(server, [canonical[i]])
+        if len(piece) < 2:
+            continue
+        for k in range(1, len(piece)):
+            halves = (tokenize(server, piece[:k], add_special=False, parse_special=False)
+                      + tokenize(server, piece[k:], add_special=False, parse_special=False))
+            if halves != [canonical[i]] and detok(server, halves) == piece:
+                return i, halves
+    return None
+
+
+def tool_call_shape(server: ServerProcess):
+    """the turn's canonical ids, the reply's end marker position, and a split of one token inside the tool call the
+    tokenizer would merge: the ids the model's own sampled stream carries for the same bytes"""
+    canonical = tokenize(server, Q_TURN1, add_special=True, parse_special=True)
+    im_e = tokenize(server, Q_IM_E, parse_special=True)
+    assert len(im_e) == 1, f"the turn marker is not one token on this vocabulary: {im_e}"
+    last_e = len(canonical) - 1 - canonical[::-1].index(im_e[0])
+    # the assistant reply runs to the last marker; the divergence has to sit inside its tool call, with the
+    # reply's own end marker after it, which is the take the refusal used to kill
+    im_s = tokenize(server, Q_IM_S, parse_special=True)
+    asst = len(canonical) - 1 - canonical[::-1].index(im_s[0])
+    found = split_point(server, canonical, asst + 2, last_e)
+    assert found is not None, "this vocabulary spells the tool call with no token a cut re-spells differently"
+    return canonical, last_e, found
+
+
+def test_a_re_sent_tool_call_reply_is_respelled_across_its_turn_marker(tmp_path):
+    try:
+        server = qwen_server(tmp_path, control=True)
+    except Exception as err:  # the small-test fixture, downloaded once; a box without it is not this change's failure
+        pytest.skip(f"the small-test fixture could not be started: {err}")
+    try:
+        canonical, last_e, (i, halves) = tool_call_shape(server)
+
+        raw = canonical[:i] + halves + canonical[i + 1:]
+        assert detok(server, raw) == detok(server, canonical), "the raw spelling does not spell the turn"
+
+        first = complete(server, raw, n_predict=2)
+        assert first["timings"]["prompt_n"] >= len(raw) - 1, f"the raw turn was not run as sent: {first['timings']}"
+
+        second = complete(server, Q_TURN1 + Q_TURN2, n_predict=2)
+        new_tail = tokenize(server, Q_TURN2, add_special=True, parse_special=True)
+        log = read_log(server.log_path)
+        respells = list(RESPELLED.finditer(log))
+    finally:
+        server.stop()
+
+    assert respells, "no respell for the re-rendered turn: the take was refused at the turn marker\n" + log[-3000:]
+    took = int(respells[-1].group(3))
+    assert took >= len(raw) - i - 1, \
+        f"the take stopped {len(raw) - i - 1 - took} token(s) short of the reply's end marker: {respells[-1].group(0)}"
+    prompt_n = second["timings"]["prompt_n"]
+    # the few tokens past the new tail are the seat's checkpoint granularity: the deepest checkpoint below
+    # the take's end sits a few tokens short of it, and the turn re-prefills down to that checkpoint
+    assert prompt_n <= len(new_tail) + 8, \
+        f"the turn re-prefilled {prompt_n} token(s) where only the {len(new_tail)}-token tail is new"
+
+
+def test_without_the_flag_a_run_that_crosses_a_turn_marker_is_refused(tmp_path):
+    try:
+        server = qwen_server(tmp_path, control=False)
+    except Exception as err:
+        pytest.skip(f"the small-test fixture could not be started: {err}")
+    try:
+        canonical, last_e, (i, halves) = tool_call_shape(server)
+
+        raw = canonical[:i] + halves + canonical[i + 1:]
+        complete(server, raw, n_predict=2)
+        second = complete(server, Q_TURN1 + Q_TURN2, n_predict=2)
+        log = read_log(server.log_path)
+        respells = list(RESPELLED.finditer(log))
+    finally:
+        server.stop()
+
+    assert not respells, f"a take crossed the turn marker with the flag off: {respells[-1].group(0)}"
+    prompt_n = second["timings"]["prompt_n"]
+    assert prompt_n > 30, f"the refused take still re-prefilled only {prompt_n} token(s)"
