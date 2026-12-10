@@ -2461,6 +2461,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_CARRY_CKPT_TRAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-ckpt-tip-ladder"},
+        {"--no-cache-ckpt-tip-ladder"},
+        string_format("[ckpt-ladder] take a context checkpoint at, and keep the state nearest, 2k, 4k, 6k, 8k, 10k and "
+            "12k tokens below the tip, then 16k, 20k, 24k, 32k and every 64k, 128k... A client re-renders its recent "
+            "turns, so its next request diverges a few thousand tokens below the tip; retention that only doubled away "
+            "from the tip left holes of half its spacing exactly there, and a record carried the same shape to every "
+            "replica (default: %s)",
+            params.cache_ckpt_tip_ladder ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_ckpt_tip_ladder = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_CKPT_TIP_LADDER").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-shed-unwritten-ckpt"},
         {"--no-cache-shed-unwritten-ckpt"},
         string_format("[budget] let --cache-ram give back a checkpoint state no record carries, from an entry whose "

@@ -326,14 +326,14 @@ def test_a_rewrite_ten_thousand_tokens_below_the_tip_resumes_within_two(tmp_path
 
         # one normal turn: the conversation grows, and this prefill runs the thinning pass at the new tip -
         # which drops the first turn's states unless the retention rule keeps the ones at the anchors
-        extra = tokens_of(server, "The river went on and a boat passed by. " * 60)[:300]
+        extra = tokens_of(server, "The river went on and a boat passed by. " * 200)[:300]
         assert len(extra) == 300
         grown = head + extra
         complete_ids(server, grown, n_predict=4)
 
         # and the rewrite: the same conversation up to 10,240 tokens below the tip, then a different tail
         div  = len(grown) - FAR
-        tail = tokens_of(server, "Suddenly the sky turned green. " * 40)[:200]
+        tail = tokens_of(server, "Suddenly the sky turned green. " * 200)[:200]
         assert len(tail) == 200
         rewrite = grown[:div] + tail
         complete_ids(server, rewrite, n_predict=1)

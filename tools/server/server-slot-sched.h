@@ -284,6 +284,22 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
 
+// [ckpt-ladder] the distances below the tip at which a checkpoint is taken and kept: 2k, 4k, 6k, 8k, 10k, 12k,
+// then 16k, 20k, 24k, 32k, then doubling (64k, 128k...). Dense where a client's rewrite of its last turns lands
+// (measured over 4,157 darwin divergences: reply_start - divergence p75 2.7k, p90 8.5k), sparse past that band,
+// where a divergence pays a reset anyway. A rung is a distance, not a position: what is kept is the state nearest
+// each anchor, and a rewrite resumes from the deepest anchor at or below it
+inline const std::vector<int64_t> & server_ckpt_tip_ladder() {
+    static const std::vector<int64_t> rungs = [] {
+        std::vector<int64_t> out = { 2048, 4096, 6144, 8192, 10240, 12288, 16384, 20480, 24576, 32768 };
+        for (int64_t a = 65536; a <= (int64_t) 1 << 40; a *= 2) {
+            out.push_back(a);
+        }
+        return out;
+    }();
+    return rungs;
+}
+
 struct server_prompt_cache {
     // out of line with the destructor: `install_live` holds unique_ptrs to a job type that is only complete in
     // server-slot-sched.cpp, and an inline body here would need its deleter
@@ -805,6 +821,12 @@ struct server_prompt_cache {
     // is carried, and below it the ladder doubles. One --checkpoint-grid span, because the grid is the depth
     // promise a reader prices in advance; --checkpoint-min-step when the grid is off
     int32_t ckpt_band_tokens = 0;
+
+    // [ckpt-ladder] lay the record's trail out on the tip anchors instead of the band-then-doubling walk
+    // (--cache-ckpt-tip-ladder). The doubling leaves a divergence halfway between two rungs resuming from the one
+    // below it, half the distance away, and a client rewrites its last turns; a restored seat then inherits the
+    // same shape through every hop
+    bool ckpt_tip_ladder = false;
 
     // [cache-ladder] whether the shedding rung leaves the entry its MTP draft state (--cache-degrade-keep-draft).
     // With it the entry spills instead, which keeps the draft in its record and costs the RAM the spill frees

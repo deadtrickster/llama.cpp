@@ -790,6 +790,13 @@ struct common_params {
     // only the newest state, and a client that rewrites the tail of its last turn then diverges below every state
     // the record left. Each state is written once, then deduped; off restores the bytes-first-record wear rule
     bool cache_carry_ckpt_trail = true;
+    // [ckpt-ladder] take a context checkpoint at, and keep the state nearest, a fixed set of distances below the
+    // tip: 2k/4k/6k/8k/10k/12k, then 16k/20k/24k/32k, then every 64k, 128k... A client re-renders its recent
+    // turns, so its next request diverges a few thousand tokens below the tip (measured over 4,157 darwin
+    // divergences: p75 2.7k, p90 8.5k), and retention that only doubled away from the tip left holes of half
+    // its spacing exactly there (p99 35k; task 167303 resumed 80k below its divergence and re-prefilled 92k
+    // tokens in 156 s). Off: the doubling rule alone, as before the flag
+    bool cache_ckpt_tip_ladder = false;
     // [budget] whether --cache-ram may take a resume point no record gives back, from an entry whose record already
     // landed. The conversation still restores, at its tip or at the nearest depth a record names; a divergence below
     // the remaining depths then re-prefills. Off: the tier refuses the next entry instead of dropping a resume point

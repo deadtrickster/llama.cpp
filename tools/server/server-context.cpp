@@ -3203,6 +3203,9 @@ private:
             // makes to a reader, and with the grid off the min-step is the only spacing the seat is held to
             prompt_cache->ckpt_band_tokens = params_base.checkpoint_grid > 0
                 ? params_base.checkpoint_grid : params_base.checkpoint_min_step;
+            // [ckpt-ladder] and whether the trail is laid out on the tip anchors instead: a record carried by the
+            // doubling walk hands a restored seat the same holes, so the rungs have to survive the hop too
+            prompt_cache->ckpt_tip_ladder = params_base.cache_ckpt_tip_ladder;
             // the rung that sheds RAM leaves the entry its draft state unless asked not to: a record without it
             // restores a seat that cannot speculate, and no prefill of it is cheap at the depth a spill is for
             prompt_cache->degrade_keep_draft = params_base.cache_degrade_keep_draft;
@@ -7502,6 +7505,14 @@ private:
             int     n_thinned = 0; // the states this pass takes, and which: see the line below the loop
             std::string thinned;
 
+            // [ckpt-ladder] the rung of the tip's anchor ladder this pass has reached: a state is kept when it is
+            // the nearest one at or past an anchor, so the rungs a client's rewrite resumes from survive a turn
+            // that only grows the conversation. The doubling rule below keeps a rewrite halfway between two of
+            // its rungs restoring from the one under it - half the distance, and up to 80k in production
+            static const std::vector<int64_t> no_ladder;
+            const std::vector<int64_t> & ladder = params_base.cache_ckpt_tip_ladder ? server_ckpt_tip_ladder() : no_ladder;
+            size_t ladder_i = 0;
+
             // the deepest state is the only resume point a deep truncation has: the log-spaced rule below can
             // leave it out, and a restored trail sits packed near the tip, so it always kept one shallow state
             // and took every deep one. Held here, put back after the pass
@@ -7522,11 +7533,20 @@ private:
                 const bool pinned = std::find(slot.prompt.pinned_n_tokens.begin(), slot.prompt.pinned_n_tokens.end(), (*it)->n_tokens) != slot.prompt.pinned_n_tokens.end();
                 const bool turn_start = std::find(slot.prompt.turn_start_n_tokens.begin(), slot.prompt.turn_start_n_tokens.end(), (*it)->n_tokens) != slot.prompt.turn_start_n_tokens.end();
 
+                // [ckpt-ladder] and the rung of the tip's ladder: the first state at or past each anchor. The
+                // position advances whatever this state's fate is: it is the nearest one the anchor has
+                bool on_ladder = false;
+                while (ladder_i < ladder.size() && dist >= ladder[ladder_i]) {
+                    on_ladder = true;
+                    ladder_i++;
+                }
+
                 // retention is log-spaced from the tip: the span between two kept states doubles, and there is
                 // no min-step floor here - that floor governs when a NEW state is taken (is_checkpoint_due), not
                 // which of the ones the seat already has survives. With the floor the rule kept the newest and
                 // took everything else: a restored trail sits 30..1000 tokens from the tip and all of it went
-                if ((*it)->id_task == id_task || pinned || turn_start || keep_dist == 0 || dist >= keep_dist*CHECKPOINT_EXP_FACTOR || gap_floor) {
+                if ((*it)->id_task == id_task || pinned || turn_start || keep_dist == 0 || dist >= keep_dist*CHECKPOINT_EXP_FACTOR ||
+                        gap_floor || on_ladder) {
                     if ((*it)->id_task != id_task) {
                         keep_dist = dist;
                     }
@@ -10976,6 +10996,28 @@ private:
                             && n_tokens % params_base.checkpoint_grid == 0;
                     };
 
+                    // [ckpt-ladder] and the anchors a client's rewrite of its last turns resumes from: a fixed set of
+                    // distances below the end of this prompt (server_ckpt_tip_ladder). The grid bounds a divergence by
+                    // one span (8k at the default), and a rewrite lands at the median 166 and the p90 8.5k below the
+                    // tip, so the near band needs rungs the grid does not place
+                    const auto is_tip_anchor = [&](int64_t at) {
+                        if (!params_base.cache_ckpt_tip_ladder) {
+                            return false;
+                        }
+                        const int64_t left = slot.task->n_tokens() - at;
+                        for (const int64_t anchor : server_ckpt_tip_ladder()) {
+                            if (anchor > (int64_t) slot.task->n_tokens()) {
+                                break;
+                            }
+                            // the batch that lands on the anchor is cut by whichever break comes first, so the
+                            // start it leaves the checkpoint on may sit a token or two off it
+                            if (std::llabs(left - anchor) <= 2) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     // [scheduler] the chunk this prefill may add: what the batch has left, capped by what the
                     // pool can seat - made room for if it can be, else the prefill waits this tick
@@ -11127,6 +11169,12 @@ private:
                             break;
                         }
 
+                        // [ckpt-ladder] and on a tip anchor, so the state lands exactly at the depth a client's
+                        // rewrite of the next turns resumes from instead of at the last grid point above it
+                        if (do_checkpoint && is_tip_anchor(slot.prompt.n_tokens())) {
+                            break;
+                        }
+
                         // [divergence-checkpoint] break where the prompt diverged from the cached one
                         if (do_checkpoint && slot.divergence_n > 0 && slot.prompt.n_tokens() == slot.divergence_n) {
                             break;
@@ -11186,6 +11234,9 @@ private:
                     }
                     const bool is_sched_start = is_checkpoint_due(n_tokens_start);
                     const bool is_grid_start = is_grid_point(n_tokens_start);
+                    // [ckpt-ladder] the batch starts on an anchor a rewrite resumes from: never skipped by the
+                    // ordinary mid-prompt gate below, and never held to the min-step spacing
+                    const bool is_tip_anchor_start = is_tip_anchor(n_tokens_start);
                     const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
 
                     // entire prompt has been processed
@@ -11225,7 +11276,8 @@ private:
                         // the only pin was 54628, the moving end of the leading block): the state at the prefix
                         // the next fold shares was never created, so the next fold re-prefilled it again
                         if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
-                            !reaches_last_user && !reaches_preamble_end && !is_reprefill_start && !is_lead_end) {
+                            !is_tip_anchor_start && !reaches_last_user && !reaches_preamble_end && !is_reprefill_start &&
+                            !is_lead_end) {
                             do_checkpoint = false;
                         }
                     }
@@ -11248,7 +11300,7 @@ private:
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || is_first_user_message || is_preamble_start || is_reprefill_start ||
-                            is_lead_end || near_prompt_end || is_divergence_start ||
+                            is_lead_end || near_prompt_end || is_divergence_start || is_tip_anchor_start ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
                             (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
