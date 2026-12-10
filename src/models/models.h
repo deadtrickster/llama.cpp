@@ -17,6 +17,14 @@ static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * 
     return ggml_scale(ctx, ggml_rms_norm(ctx, x, eps/n), 1.0f/sqrtf(n));
 }
 
+// [TAG_RECURRENT_REPLAY]
+// rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
+// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
+// the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
+static inline bool rs_replay_keep(uint32_t n_rs_seq, int64_t n_seq_tokens) {
+    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) n_rs_seq + 1;
+}
+
 //
 // base classes
 //
@@ -3340,6 +3348,16 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
                     ggml_tensor * x,
+                        int64_t   state_cols,
+                        int64_t   channels,
+                            int   il);
+
+        // GGML_HIP_GDN_CONV_DIRECT form of the conv: no concat copy, the op writes the cells
+        ggml_tensor * build_conv_state_direct(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * conv_states_all,
+                    ggml_tensor * x,
+                    ggml_tensor * conv_kernel,
                         int64_t   state_cols,
                         int64_t   channels,
                             int   il);
