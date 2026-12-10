@@ -37,8 +37,14 @@ serialises a restore against another seat's decode, and the flag is off in some 
 `-lv 3`, and about 6 GB of anon RSS.
 
 ```sh
-# a single arm, while iterating
+# a single arm, while iterating (the arm that carries the sliced-restore race)
 /build/tmp/soak/run.sh ./build/bin/llama-server --arms 5 --minutes 2
+
+# a CPU build: fewer sessions, a smaller pool, a shorter arm (the soak prints the shape it resolved)
+/build/tmp/soak/run.sh ./build-cpu/bin/llama-server --profile cpu
+
+# the quickest full-gate pass a fix needs: one arm, 90 s of growth, ~4 minutes
+/build/tmp/soak/run.sh ./build/bin/llama-server --profile quick
 
 # compare a candidate against the build it replaces: temp-0 replies must be identical (INV8)
 /build/tmp/soak/run.sh ./build/bin/llama-server --baseline-binary /build/tmp/rel39/deploy/llama-server

@@ -485,6 +485,10 @@ class Soak:
         t0 = time.time()
         print(f"\n=== arm {self.arm}: slice {self.slice_ms} ms, port block, cache {self.workdir}/cache",
               flush=True)
+        print(f"    {self.o.sessions} sessions, -c {self.o.ctx} --parallel {self.o.parallel}, "
+              f"RAM tier {self.o.cache_ram}/{self.o.cache_ram_tight} MiB, disk {self.o.cache_disk} MiB, "
+              f"grid {self.o.grid}, growth {self.o.minutes} min, profile {self.o.profile or 'custom'}",
+              flush=True)
         self.start("l0")
         try:
             cl = self.clients[0]
@@ -552,6 +556,16 @@ class Soak:
 # ---------------------------------------------------------------------------------------------
 # report
 # ---------------------------------------------------------------------------------------------
+
+# the shapes a device needs: a CPU build cannot prefills as fast, so the same pressure at the pool's wall
+# is reached with fewer sessions, a smaller pool and a shorter growth budget
+PROFILES = {
+    "gpu": {},
+    "cpu": {"sessions": 3, "ctx": 8192, "minutes": 1.0, "spin_generation": 1200, "flush_wait": 40},
+    "quick": {"arms": "5", "minutes": 1.5},
+    "quick": {"arms": "5", "minutes": 1.5},
+}
+
 
 def hottest(log, n: int = 5) -> list:
     """the templates the server printed fastest, so a reader can see what a busy pass looks like even
@@ -680,7 +694,16 @@ def main() -> int:
     ap.add_argument("--allow-coverage-gaps", action="store_true",
                     help="report coverage gaps without failing the gate")
     ap.add_argument("--report", default=None, help="write the verdict as JSON here")
+    ap.add_argument("--profile", choices=["gpu", "cpu", "quick"], default=None,
+                    help="a shape for a slower device, applied to the stems still at their default: "
+                         "cpu = fewer sessions, a smaller pool and a shorter arm, because a CPU build "
+                         "prefills 5-10x slower and the pressure phases have to still fit")
     o = ap.parse_args()
+    if o.profile:
+        # whatever the caller set on the command line wins; only the untouched knobs move
+        for name, val in PROFILES[o.profile].items():
+            if getattr(o, name) == ap.get_default(name):
+                setattr(o, name, val)
 
     all_runs, all_viol, all_cov = [], [], []
     for arm in [a.strip() for a in o.arms.split(",") if a.strip()]:
