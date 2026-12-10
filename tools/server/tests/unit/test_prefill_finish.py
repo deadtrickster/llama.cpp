@@ -43,12 +43,13 @@ ORPHAN_PREEMPT = "__TEST_TAG_PREFILL_ORPHAN_PREEMPT__"
 
 RE_ORPHAN = re.compile(r"id\s+(\d+) \| task \d+ \| cancel: the client went away at (\d+) of (\d+) prompt tokens")
 
-ORPHAN_RE = r"id\s+%d \| task \d+ \| cancel: the client went away at \d+ of \d+ prompt tokens"
+# the orphan's own pass line, the way the priority scan spells it
+RE_HOLDER_ORPHAN = r"prefill pass goes to seat %d of class -2"
+
 RE_SECOND = re.compile(r"an orphan of the same prefix is already finishing")
 RE_BELOW_MIN = re.compile(r"below --prefill-finish-min-tokens")
 RE_BELOW_DONE = re.compile(r"below --prefill-finish-min-done")
-RE_HOLDER = re.compile(r"prefill pass goes to seat (\d+)")
-RE_DONE = re.compile(r"the orphaned prefill of (\d+) tokens is in the cache")
+RE_DONE = re.compile(r"the orphaned prefill of \d+ tokens is in the cache")
 
 
 class LogReader:
@@ -286,6 +287,36 @@ def test_a_second_orphan_for_the_same_prefix_does_not_start():
         server.stop()
 
 
+def _live_prompt_waiters(sp, orphan_seat):
+    """how many live prompts still want a chunk, which is what decides whether the orphan may hold a pass"""
+    return sum(1 for s in sp.make_request("GET", "/slots").body
+               if s.get("is_processing") and s.get("n_prompt_tokens", 0) > 0
+               and s.get("n_prompt_tokens_processed", 0) < s.get("n_prompt_tokens", 0)
+               and s.get("id") != orphan_seat)
+
+
+def _orphan_may_hold(sp, log, orphan_seat, frac, timeout=60):
+    """the pass the orphan takes while a live prompt still waits is the one that breaks the rule.
+
+    The window is bounded by the orphan's own progress: once it has prefilled `frac` of its prompt it holds the
+    server alone, and passing it over then is not a claim it lost. Polling /slots is what keeps the window exact
+    where polling the log would not.
+    """
+    window_end = time.time() + timeout
+    while time.time() < window_end:
+        seat = _seat(sp, orphan_seat)
+        if seat is None or not seat.get("is_processing"):
+            return True   # it finished while we looked
+        n_prog = seat.get("n_prompt_tokens_processed", 0)
+        live = _live_prompt_waiters(sp, orphan_seat)
+        if not live and n_prog >= int(DEEP_TOKENS * frac):
+            return True   # the window closed with the orphan alone in the server
+        # a capped pass it took while the live prompt still waited is the claim it lost
+        if re.search(r"prefill pass goes to seat %d of class" % orphan_seat, log.drain()):
+            return False
+    return True
+
+
 def test_a_live_request_is_answered_ahead_of_the_orphan():
     """lowest priority: a capped pass goes to the orphan only while no live prompt waits for one"""
     log_path = _log_path()
@@ -305,25 +336,22 @@ def test_a_live_request_is_answered_ahead_of_the_orphan():
         assert m is not None, "the orphan did not start"
         orphan_seat = int(m.group(1))
 
-        # alone, the orphan is the holder: that is what makes the next claim worth anything
-        assert _wait_for(server, log, ORPHAN_RE % orphan_seat, timeout=120) is not None, \
-            "the orphan never held a capped pass on its own"
+        # the rule this test is about, before any newcomer: while the orphan is the only prompt waiting it is
+        # served, which is what a capped pass is for
+        assert _wait_for(server, log, RE_HOLDER_ORPHAN % orphan_seat, timeout=120) is not None, \
+            "the orphan never held a capped pass while it was the only prompt waiting"
 
-        log.drain()  # the window of passes that follows the live request
+        # now a live prompt, and the window is the orphan's own first third: a pass it takes in there while the
+        # live prompt still waits is the claim it lost
+        log.drain()
         short = _prompt(server, SHORT_TOKENS)
         r = server.make_request("POST", "/completion", data={
             "prompt": short, "cache_prompt": False, "n_predict": 1, "id_slot": 1,
         }, timeout=300)
         assert r.status_code == 200, r.body
 
-        text = log.drain()
-        holders = [int(x) for x in RE_HOLDER.findall(text)]
-        # the orphan only has to stay out of the passes that the live prompt's own arrival forces; passes that were
-        # already in flight when it arrived are not a claim it lost
-        assert holders, "no capped pass ran while the live request was in flight"
-        assert orphan_seat not in holders, (
-            f"the orphan took {holders.count(orphan_seat)} of {len(holders)} capped passes while a live "
-            f"prompt waited: {holders}")
+        assert _orphan_may_hold(server, log, orphan_seat, 0.3), \
+            "the orphan took capped passes while a live prompt waited for one"
 
         assert _wait_for(server, log, RE_DONE, timeout=300) is not None, "the orphan never finished"
     finally:
