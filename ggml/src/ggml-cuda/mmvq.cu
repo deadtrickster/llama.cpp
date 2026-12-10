@@ -300,6 +300,20 @@ static int ggml_cuda_mmq_moe_rows() {
     return moe_rows;
 }
 
+// GGML_HIP_RDNA_KQ=1 routes multi-row MUL_MAT_ID (MoE) to the ported Strata RDNA kernel
+// (see the rdna_kq_moe_kernel comment below) for Q4_K/Q5_K on RDNA3/3.5.
+static bool ggml_cuda_rdna_kq() {
+    static const bool on = []() {
+#if defined(__HIP_PLATFORM_AMD__)
+        const char * env = getenv("GGML_HIP_RDNA_KQ");
+        return env != nullptr && atoi(env) != 0;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
@@ -323,6 +337,12 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
             const int moe_rows = ggml_cuda_mmq_moe_rows();
             if (moe_rows > 0) {
                 return moe_rows < MMVQ_MAX_BATCH_SIZE ? moe_rows : MMVQ_MAX_BATCH_SIZE;
+            }
+            // the ported Strata RDNA multi-column MoE kernel covers these types; it needs the
+            // MVQ arm to accept the multi-row MUL_MAT_ID batches in the first place
+            if (ggml_cuda_rdna_kq() &&
+                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+                return MMVQ_MAX_BATCH_SIZE;
             }
             return get_mmvq_mmid_max_batch_rdna3(type);
         }
@@ -1289,6 +1309,224 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, 0);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// ----------------------------------------------------------------------------
+// Ported from Strata (MIT, (c) 2026 Niko1221 and the Strata contributors) commit
+// 3f72fa282604d2405e00a73c928c5076bc0c0df0, src/strata/engine/src/kernels/cuda/rdna_mmvq.cu:164
+// (rdna_kq_kernel) and its dispatch at :259. One Wave32 per weight row, NC token columns
+// accumulated per weight read, DPP reduction. Re-bucketed for the fork's MUL_MAT_ID: a prep
+// kernel groups the (expert, token) pairs by expert so one launch per MUL_MAT_ID keeps the
+// expert's weights in registers across the tokens routed to it, and the fork's gate-GLU
+// epilogue replaces Strata's separate swiglu pass. Q4_K/Q5_K only.
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ float kq_wsum32(float v) {
+#define KQ_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+    v += KQ_DPP(v, 0x161);
+    v += KQ_DPP(v, 0x162);
+    v += KQ_DPP(v, 0x164);
+    v += KQ_DPP(v, 0x168);
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#undef KQ_DPP
+    return v;
+}
+
+__device__ __forceinline__ uint32_t kq_ld32u(const uint8_t* p) {
+    return *reinterpret_cast<const uint32_t*>(p);
+}
+
+__device__ __forceinline__ int kq_dot4_s8(int w, int a, int acc) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, w, true, a, acc, false);
+#else
+    return __builtin_amdgcn_sdot4(w, a, acc, false);
+#endif
+}
+
+__device__ __forceinline__ int kq_dot2(int w0, int w1, const int* q, int acc) {
+    acc = kq_dot4_s8(w0, q[0], acc);
+    return kq_dot4_s8(w1, q[1], acc);
+}
+
+// Buckets the MUL_MAT_ID (expert, token) pairs by expert: used_expert/pair_base form a CSR and
+// pair_y/pair_dst carry each pair's activation offset (q8_1 blocks) and dst offset (floats).
+__global__ void moe_kq_prep(
+    const int32_t* __restrict__ ids, const int nch_dst, const int ncols_dst, const int ids_stride,
+    const int nch_y, const uint32_t stride_ch_y, const uint32_t stride_col_y,
+    const uint32_t stride_ch_dst, const uint32_t stride_col_dst,
+    int* __restrict__ n_used, int* __restrict__ used_expert,
+    int* __restrict__ pair_base, int* __restrict__ pair_y, int* __restrict__ pair_dst,
+    int* __restrict__ tmp /* 2*P: counts then cursor */) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const int P = nch_dst * ncols_dst;
+    int* counts = tmp;
+    int* cursor = tmp + P;
+    int nu = 0;
+    for (int p = 0; p < P; ++p) {
+        const int e = ids[(p % nch_dst) + (p / nch_dst) * ids_stride];
+        int u = 0;
+        while (u < nu && used_expert[u] != e) ++u;
+        if (u == nu) {
+            used_expert[nu] = e;
+            counts[nu] = 0;
+            ++nu;
+        }
+        ++counts[u];
+    }
+    int base = 0;
+    for (int u = 0; u < nu; ++u) {
+        pair_base[u] = base;
+        cursor[u] = base;
+        base += counts[u];
+    }
+    pair_base[nu] = base;
+    for (int ch = 0; ch < nch_dst; ++ch) {
+        for (int t = 0; t < ncols_dst; ++t) {
+            const int e = ids[ch + t * ids_stride];
+            int u = 0;
+            while (u < nu && used_expert[u] != e) ++u;
+            const int pos = cursor[u]++;
+            pair_y[pos] = (ch % nch_y) * (int) stride_ch_y + t * (int) stride_col_y;
+            pair_dst[pos] = ch * (int) stride_ch_dst + t * (int) stride_col_dst;
+        }
+    }
+    *n_used = nu;
+}
+
+template <ggml_type type, bool has_fusion, int NC_MAX = 8>
+__global__ void __launch_bounds__(256) rdna_kq_moe_kernel(
+    const void* __restrict__ vx, const void* __restrict__ vy,
+    const int* __restrict__ n_used, const int* __restrict__ used_expert,
+    const int* __restrict__ pair_base, const int* __restrict__ pair_y, const int* __restrict__ pair_dst,
+    float* __restrict__ dst,
+    const uint32_t ncols_x, const uint32_t nrows_x,
+    const uint32_t stride_channel_x, const uint32_t stride_row_x,
+    const ggml_cuda_mm_fusion_args_device fusion) {
+    constexpr int B = (type == GGML_TYPE_Q4_K) ? 144 : 176;
+    const int u = blockIdx.y;
+    if (u >= *n_used) {
+        return;
+    }
+    const int e   = used_expert[u];
+    const int cnt = pair_base[u + 1] - pair_base[u];
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= (int) nrows_x) {
+        return;
+    }
+    const int nsb = ncols_x / 256;
+    const int j  = lane >> 2, l0 = (lane & 3) * 8;
+    const uint8_t* w  = (const uint8_t*) vx + ((size_t) e * stride_channel_x + (size_t) row * stride_row_x) * B;
+    const uint8_t* wg = (has_fusion && fusion.gate != nullptr)
+        ? (const uint8_t*) fusion.gate + ((size_t) e * stride_channel_x + (size_t) row * stride_row_x) * B
+        : nullptr;
+    const uint8_t* yb = (const uint8_t*) vy;
+    float acc[NC_MAX];
+    float gacc[NC_MAX];
+#pragma unroll
+    for (int c = 0; c < NC_MAX; ++c) {
+        acc[c] = 0.0f;
+        gacc[c] = 0.0f;
+    }
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = w + (size_t) sb * B;
+        const int qo = (type == GGML_TYPE_Q4_K ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
+        uint32_t v0 = (kq_ld32u(b + qo) >> ns) & 0x0f0f0f0fu, v1 = (kq_ld32u(b + qo + 4) >> ns) & 0x0f0f0f0fu;
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            v0 |= ((kq_ld32u(b + 16 + l0) >> j) & 0x01010101u) << 4;
+            v1 |= ((kq_ld32u(b + 16 + l0 + 4) >> j) & 0x01010101u) << 4;
+        }
+        const int w0 = (int) v0, w1 = (int) v1;
+        const uint32_t s0 = kq_ld32u(b + 4), s1 = kq_ld32u(b + 8), s2 = kq_ld32u(b + 12);
+        auto sb8 = [&](int k) -> int {
+            const uint32_t wd = k < 4 ? s0 : (k < 8 ? s1 : s2);
+            return (int) ((wd >> (8 * (k & 3))) & 0xffu);
+        };
+        int sc, m;
+        if (j < 4) { sc = sb8(j) & 63; m = sb8(j + 4) & 63; }
+        else { sc = (sb8(j + 4) & 0xF) | ((sb8(j - 4) >> 6) << 4); m = (sb8(j + 4) >> 4) | ((sb8(j) >> 6) << 4); }
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(b));
+        const float f1 = dm.x * (float) sc;
+        const float f2 = dm.y * (float) m;
+
+        int gw0 = 0, gw1 = 0;
+        float gf1 = 0.0f, gf2 = 0.0f;
+        if (wg) {
+            const uint8_t* bg = wg + (size_t) sb * B;
+            uint32_t g0 = (kq_ld32u(bg + qo) >> ns) & 0x0f0f0f0fu, g1_ = (kq_ld32u(bg + qo + 4) >> ns) & 0x0f0f0f0fu;
+            if constexpr (type == GGML_TYPE_Q5_K) {
+                g0 |= ((kq_ld32u(bg + 16 + l0) >> j) & 0x01010101u) << 4;
+                g1_ |= ((kq_ld32u(bg + 16 + l0 + 4) >> j) & 0x01010101u) << 4;
+            }
+            gw0 = (int) g0;
+            gw1 = (int) g1_;
+            const uint32_t gs0 = kq_ld32u(bg + 4), gs1 = kq_ld32u(bg + 8), gs2 = kq_ld32u(bg + 12);
+            auto gsb8 = [&](int k) -> int {
+                const uint32_t wd = k < 4 ? gs0 : (k < 8 ? gs1 : gs2);
+                return (int) ((wd >> (8 * (k & 3))) & 0xffu);
+            };
+            int gsc, gm;
+            if (j < 4) { gsc = gsb8(j) & 63; gm = gsb8(j + 4) & 63; }
+            else { gsc = (gsb8(j + 4) & 0xF) | ((gsb8(j - 4) >> 6) << 4); gm = (gsb8(j + 4) >> 4) | ((gsb8(j) >> 6) << 4); }
+            const float2 gdm = __half22float2(*reinterpret_cast<const __half2*>(bg));
+            gf1 = gdm.x * (float) gsc;
+            gf2 = gdm.y * (float) gm;
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC_MAX; ++c) {
+            if (c >= cnt) {
+                break;
+            }
+            // q8_1 block: half2 (d, d_s) then 32 int8; per 256-element super-block: 8 blocks
+            const uint8_t* x8 = yb + ((size_t) pair_y[pair_base[u] + c] + sb * 8 + j) * 36;
+            const int* q = reinterpret_cast<const int*>(x8 + 4) + (l0 >> 2);
+            const float d8 = __half2float(*reinterpret_cast<const __half*>(x8));
+            const int s1_ = kq_dot2(w0, w1, q, 0);
+            const int s2_ = kq_dot2(0x01010101, 0x01010101, q, 0);
+            acc[c] = fmaf(d8, f1 * (float) s1_ - f2 * (float) s2_, acc[c]);
+            if (wg) {
+                const int g1_ = kq_dot2(gw0, gw1, q, 0);
+                gacc[c] = fmaf(d8, gf1 * (float) g1_ - gf2 * (float) s2_, gacc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC_MAX; ++c) {
+        if (c >= cnt) {
+            break;
+        }
+        const float v = kq_wsum32(acc[c]);
+        if (lane == 0) {
+            float result = v;
+            if (wg) {
+                const float gate_value = kq_wsum32(gacc[c]);
+                switch (fusion.glu_op) {
+                    case GGML_GLU_OP_SWIGLU:
+                        result *= ggml_cuda_op_silu_single(gate_value);
+                        break;
+                    case GGML_GLU_OP_GEGLU:
+                        result *= ggml_cuda_op_gelu_single(gate_value);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_OAI:
+                        result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_CLAMP:
+                        result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
+                        break;
+                    default:
+                        result = result * gate_value;
+                        break;
+                }
+            }
+            dst[(size_t) pair_dst[pair_base[u] + c] + row] = result;
+        }
+    }
+}
+#endif // __HIP_PLATFORM_AMD__
+
 template <ggml_type type>
 static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1321,6 +1559,47 @@ static void mul_mat_vec_q_moe_launch(
             ncols_dst, ids_stride);
     }
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// One prep + one main launch per MUL_MAT_ID; returns false (fall back to the fork MoE kernel)
+// for shapes the port does not cover.
+template <ggml_type type>
+static bool rdna_kq_moe_launch(ggml_cuda_pool & pool,
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t ncols_dst, const int nchannels_dst, const int nch_y,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ids_stride, cudaStream_t stream) {
+    if (ncols_dst > 8) {
+        return false;
+    }
+    if (fusion.shared_up != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+        fusion.x_scale != nullptr || fusion.gate_scale != nullptr) {
+        return false;
+    }
+    const int P = nchannels_dst * ncols_dst;
+    ggml_cuda_pool_alloc<int> scr(pool, (size_t) (1 + P + (P + 1) + 3 * P));
+    int * n_used      = scr.ptr;
+    int * used_expert = n_used + 1;
+    int * pair_base   = used_expert + P;
+    int * pair_y      = pair_base + P + 1;
+    int * pair_dst    = pair_y + P;
+    int * tmp         = pair_dst + P;
+    moe_kq_prep<<<1, 32, 0, stream>>>(ids, nchannels_dst, (int) ncols_dst, (int) ids_stride,
+        nch_y, stride_channel_y, stride_col_y, stride_channel_dst, stride_col_dst,
+        n_used, used_expert, pair_base, pair_y, pair_dst, tmp);
+    const dim3 grid((nrows_x + 7) / 8, P);
+    const bool use_gate = fusion.gate != nullptr;
+    if (use_gate) {
+        rdna_kq_moe_kernel<type, true><<<grid, 256, 0, stream>>>(vx, vy, n_used, used_expert,
+            pair_base, pair_y, pair_dst, dst, ncols_x, nrows_x, stride_channel_x, stride_row_x, fusion);
+    } else {
+        rdna_kq_moe_kernel<type, false><<<grid, 256, 0, stream>>>(vx, vy, n_used, used_expert,
+            pair_base, pair_y, pair_dst, dst, ncols_x, nrows_x, stride_channel_x, stride_row_x, fusion);
+    }
+    return true;
+}
+#endif
 
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
@@ -1413,6 +1692,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
     };
 
     if (has_ids && ncols_dst > 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // ported Strata multi-column MoE GEMV; one launch with device-side expert bucketing
+        if (ggml_cuda_rdna_kq() &&
+            (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) &&
+            rdna_kq_moe_launch<type>(*pool, vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst,
+                nchannels_dst, (int) nchannels_y_fd.z,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride, stream)) {
+            return;
+        }
+#endif
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
