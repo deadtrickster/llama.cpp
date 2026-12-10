@@ -286,9 +286,10 @@ class Client:
             "predicted_n": int(tm.get("predicted_n") or 0),
         }
 
-    def complete_ids(self, ids: list[int], n_predict: int, kind: str, lifetime: int,
-                     prev: Turn | None, new_tokens: int = 0) -> Turn:
-        """A turn sent as token ids: a client that manages its own tokens (the raw spelling)."""
+    def complete(self, prompt, n_predict: int, kind: str, lifetime: int,
+                 prev: Turn | None, new_tokens: int = 0) -> Turn:
+        """A turn over /completion: `prompt` is text, or token ids for a client that manages its own
+        tokens (the raw spelling)."""
         self.seq += 1
         t = Turn(seq=self.seq, session=self.session_id, kind=kind, lifetime=lifetime,
                  t0=time.time(), t1=0.0,
@@ -298,7 +299,7 @@ class Client:
                  log_off0=self.server.log_size())
         try:
             r = requests.post(self.server.url("/completion"),
-                              json={"prompt": ids, "n_predict": n_predict, "temperature": 0.0,
+                              json={"prompt": prompt, "n_predict": n_predict, "temperature": 0.0,
                                     "top_k": 1, "seed": 42, "cache_prompt": True},
                               timeout=self.timeout)
             t.status = r.status_code

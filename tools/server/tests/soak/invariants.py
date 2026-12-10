@@ -197,10 +197,12 @@ def inv4_resend_economy(run) -> list[Violation]:
                 [ln.text for ln in full[:2]] + [ln.text for ln in diverged[:1]]))
         elif cost > RESUME_BELOW:
             out.append(Violation(
-                "INV4", f"a turn resumed too far below its divergence (session {t.session}, turn {t.seq})",
-                f"the turn re-prefilled {cost} token(s) the seat already held, past the {RESUME_BELOW}-token "
-                f"bound a checkpoint trail has to keep - a restore from a record whose deepest checkpoint is "
-                f"thousands of tokens below the divergence is the same damage as a refused take",
+                "INV4", f"a turn paid again for tokens it had already sent (session {t.session}, "
+                        f"turn {t.seq})",
+                f"the client's next turn re-prefilled {cost} token(s) that its previous turn had already sent, "
+                f"past the {RESUME_BELOW}-token bound a checkpoint trail has to keep: the cache could put only "
+                f"{t.cache_n} of the {t.prev_total} tokens the seat held last turn under it (a record whose "
+                f"deepest rung sits thousands below, or one that shares nothing past the preamble)",
                 [ln.text for ln in diverged[:1]] + [ln.text for ln in restored[:2]]
                 + [ln.text for ln in win[-3:]]))
         # else: a real split divergence, resumed within the bound and explained by a restore - a note

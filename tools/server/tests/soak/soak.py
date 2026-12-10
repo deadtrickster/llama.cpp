@@ -372,20 +372,24 @@ class Soak:
     def phase_rawspell(self) -> None:
         """The raw-spelling leg: a client that manages its own tokens sends the model's own stream once
         (ids, with one token split the way a sampler splits it), then re-renders the same bytes as text.
-        The cached prompt already carries the reply and its end marker - which is what production's
-        records hold - so the run a respell would take crosses `<|im_end|>`, and the refusal costs the
-        whole reply. This is the fork's own respell test at soak scale."""
+
+        The prompt is written here rather than through the template, so the leg is byte-exact and does not
+        depend on what the template does with an assistant message whose content is a tool call. It ends with
+        the reply and its end marker, which is what a record holds, so the run a respell would take crosses
+        `<|im_end|>` - the refusal this leg exists for. The fork's own respell test has the same shape."""
         cl = self.clients[0]
         try:
-            sys_msg = {"role": "system", "content": PROBE_SYSTEM}
-            user1 = {"role": "user", "content": "Write the reader into the pack store module."}
-            done = [sys_msg, user1, {"role": "assistant", "content": RAWS_REPLY}]
-            base = cl.tokenize(cl.apply_template(done, None, add_generation_prompt=False),
-                               add_special=True, parse_special=True)
+            head = ("<|im_start|>system\nYou write code into a source tree.<|im_end|>\n"
+                    "<|im_start|>user\nWrite the reader into the pack store module.<|im_end|>\n"
+                    "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            tail = ("<|im_start|>user\nNow add a test for the reader.<|im_end|>\n"
+                    "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            full = head + RAWS_REPLY + "<|im_end|>\n"
+            base = cl.tokenize(full, add_special=True, parse_special=True)
             reply_ids = cl.tokenize(RAWS_REPLY, add_special=False, parse_special=True)
-            at = len(base) - 1 - base[::-1].index(reply_ids[0]) if reply_ids[0] in base else -1
+            at = len(base) - 1 - base[::-1].index(reply_ids[0]) if reply_ids and reply_ids[0] in base else -1
             if at < 0:
-                self.run.note("rawspell: the reply's first token is not in the render")
+                self.run.note("rawspell: the reply's first token is not in the prompt")
                 return
             found = find_split(cl, base, at + 2, min(at + len(reply_ids), at + 60))
             if found is None:
@@ -395,16 +399,15 @@ class Soak:
                 return
             i, halves = found
             raw = base[:i] + halves + base[i + 1:]
-            first = cl.complete_ids(raw, n_predict=2, kind="rawspell", lifetime=self.lifetime, prev=None)
+
+            first = cl.complete(raw, 2, "rawspell", self.lifetime, None)
             self.run.add(first)
-            user2 = {"role": "user", "content": "Now add a test for the reader."}
-            msgs = [sys_msg, user1, {"role": "assistant", "content": RAWS_REPLY}, user2]
             off0 = self.server.log_size()
-            second = cl.chat(msgs, None, "rawspell-render", self.lifetime, first, n_predict=64)
+            second = cl.complete(full + tail, 32, "rawspell-render", self.lifetime, first)
             second.log_off0, second.log_off1 = off0, self.server.log_size()
             self.run.add(second)
-            self.run.note(f"rawspell: split at {i} of {len(raw)} tokens ({len(base) - i} cached tokens past "
-                          f"it), the re-render paid {second.prompt_n - second.new_tail:.0f} it already held")
+            self.run.note(f"rawspell: split at {i} of {len(raw)}, {len(base) - i} cached tokens past it; "
+                          f"the re-render paid {second.prompt_n - second.new_tail:.0f} it already held")
         except Exception as err:
             self.run.note(f"rawspell leg skipped: {type(err).__name__}: {err}")
 
