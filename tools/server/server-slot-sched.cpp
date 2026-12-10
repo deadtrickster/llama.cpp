@@ -2208,9 +2208,79 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
     const int64_t newest_depth = ckpts.empty() ? 0 : (int64_t) ckpts[order.front()]->n_tokens;
     int64_t last_dist = 0;
 
+    // [fold-lineage] the rung a fold of this conversation resumes from, reserved before the band and the ladder
+    // spend the budget near the tip. A pin is a depth the thinning may never take, and a record that carries no
+    // state there loses it when the conversation leaves RAM - a restored conversation has no pin of its own, so
+    // every fold below it re-prefills from 0 (production: 86 folds, 17M tokens, a donor record starting at 223237
+    // against prompts that shared 25788, which is 512 MiB / 125.3 MiB a state spent inside the newest band).
+    // Naming a state the store holds writes no bytes, so the reservation costs the conversation its states' bytes
+    // once, and every later record pays budget for a rung it writes nothing for.
+    if (!prompt.pinned_n_tokens.empty()) {
+        const auto named = [&](size_t i) {
+            if (store == nullptr) {
+                return false;
+            }
+            cache_group_id id;
+            id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
+            id.key.n_window = 1;
+            cache_pack_store::hash128(ckpts[i]->data_tgt.data(), ckpts[i]->data_tgt.size(), id.hash_hi, id.hash_lo);
+            return store->exists_or_pinned(id);
+        };
+
+        // the shared prefix moves by a few hundred tokens between folds, so the rung at the pin and the one under
+        // it are both kept: a rung above a divergence is no resume point
+        const int64_t band = *std::min_element(prompt.pinned_n_tokens.begin(), prompt.pinned_n_tokens.end());
+
+        size_t pay  = ckpts.size();   // the deepest rung at or below the pin: worth its bytes, once
+        size_t name = ckpts.size();   // the one under that, as a name only
+
+        for (size_t i = 0; i < ckpts.size(); i++) {
+            if (ckpts[i]->data_tgt.empty()) {
+                continue;
+            }
+            if (ckpts[i]->n_tokens <= band && (pay == ckpts.size() || ckpts[i]->n_tokens > ckpts[pay]->n_tokens)) {
+                pay = i;
+            }
+        }
+        for (size_t i = 0; pay != ckpts.size() && i < ckpts.size(); i++) {
+            if (ckpts[i]->data_tgt.empty() || ckpts[i]->n_tokens >= ckpts[pay]->n_tokens) {
+                continue;
+            }
+            if (name == ckpts.size() || ckpts[i]->n_tokens > ckpts[name]->n_tokens) {
+                name = i;
+            }
+        }
+
+        for (const size_t i : { pay, name }) {
+            if (i == ckpts.size() || sizes[i] != 0) {
+                continue;
+            }
+            const size_t n = ckpts[i]->data_tgt.size();
+
+            // a reserved rung spends the budget and takes a slot like any rung the record carries: the record
+            // stays inside --cache-spill-checkpoint-mib, and what the fold costs is one state near the tip
+            if ((int) carried >= max_ckpt || used + n > budget) {
+                continue;
+            }
+
+            // the rung under the pin is taken only where the store already holds it, never written for its own
+            // sake; the pinned one is written where this pass writes states at all
+            if (!named(i) && (i == name || naming_only || (store != nullptr && !carry))) {
+                continue;
+            }
+            sizes[i]  = n;
+            used     += n;
+            carried++;
+        }
+    }
+
     for (const auto i : order) {
         const size_t n = ckpts[i]->data_tgt.size();
         if (n == 0) {
+            continue;
+        }
+        if (sizes[i] != 0) {
+            newest = false;   // the reservation above took this one; it is not carried twice
             continue;
         }
         if ((int) carried >= max_ckpt || used + n > budget) {
