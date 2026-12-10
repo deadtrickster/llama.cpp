@@ -2522,6 +2522,36 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+                             const ggml_tensor * src1, ggml_tensor * dst);
+
+// The hyper-connection read, unfused reference: two mat-muls over the same activation written into the
+// two row ranges of the stacked output. It lives here because ggml_cuda_mul_mat is static to this file;
+// the fused kernel (one pass over x for both row sets) replaces this body behind GGML_HIP_HC_FUSED.
+void ggml_cuda_op_dsv4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * w_down   = dst->src[1];
+    const ggml_tensor * w_inject = dst->src[2];
+
+    const int64_t n_lo = w_down->ne[1];
+    const int64_t hc   = w_inject->ne[1];
+
+    GGML_ASSERT(dst->nb[0] == (int64_t) sizeof(float));
+    GGML_ASSERT(w_down->ne[0]   == x->ne[0]);
+    GGML_ASSERT(w_inject->ne[0] == x->ne[0]);
+    GGML_ASSERT(w_down->ne[1] + hc == dst->ne[0]);
+
+    // shallow views over the two row ranges: same row stride, fewer columns each
+    ggml_tensor lo  = *dst;
+    ggml_tensor inj = *dst;
+    lo.ne[0]  = n_lo;
+    inj.ne[0] = hc;
+    inj.data  = (char *) dst->data + n_lo * dst->nb[0];
+
+    ggml_cuda_mul_mat(ctx, w_down,   x, &lo);
+    ggml_cuda_mul_mat(ctx, w_inject, x, &inj);
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -3233,6 +3263,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
+            break;
+        case GGML_OP_DSV4_HC_READ:
+            ggml_cuda_op_dsv4_hc_read(ctx, dst);
             break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
@@ -5032,6 +5065,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
+        case GGML_OP_DSV4_HC_READ:
+            {
+                // the activation is f32; a weight tensor is fine as f32 or as any type with a to-fp32 path
+                // (f32 itself has none, it needs none)
+                const auto weight_ok = [](enum ggml_type t) {
+                    return t == GGML_TYPE_F32 || ggml_get_to_fp32_cuda(t) != nullptr;
+                };
+                return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    weight_ok(op->src[1]->type) && weight_ok(op->src[2]->type);
+            }
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:

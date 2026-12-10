@@ -5530,6 +5530,43 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_read : public test_dsv4_hc {
+    const int64_t   n;           // activation width (hc * n_embd)
+    const int64_t   n_lo;        // hc_down rows
+    const int64_t   n_hc;        // hc_inject rows
+    const int64_t   n_tokens;
+    const ggml_type type_down;   // the checkpoint keeps these two apart, and at different types
+    const ggml_type type_inject;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_READ";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(n, n_lo, n_hc, n_tokens, type_down, type_inject);
+    }
+
+    test_dsv4_hc_read(int64_t n = 128, int64_t n_lo = 32, int64_t n_hc = 4, int64_t n_tokens = 17,
+                      ggml_type type_down = GGML_TYPE_Q8_0, ggml_type type_inject = GGML_TYPE_F32)
+        : n(n), n_lo(n_lo), n_hc(n_hc), n_tokens(n_tokens), type_down(type_down), type_inject(type_inject) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type_down, n, n_lo);
+        ggml_set_name(w_down, "w_down");
+
+        ggml_tensor * w_inject = ggml_new_tensor_2d(ctx, type_inject, n, n_hc);
+        ggml_set_name(w_inject, "w_inject");
+
+        out = ggml_dsv4_hc_read(ctx, x, w_down, w_inject);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -12636,6 +12673,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
+
+    // the hyper-connection read: the two weight types darwin keeps apart (Q8_0 down, F32 inject), the
+    // small shapes the other dsv4 cases use, and the model's own geometry at a test-sized token count
+    test_cases.emplace_back(new test_dsv4_hc_read());
+    test_cases.emplace_back(new test_dsv4_hc_read(256, 320, 4, 17));
+    test_cases.emplace_back(new test_dsv4_hc_read(10240, 320, 4, 64));
+    test_cases.emplace_back(new test_dsv4_hc_read(10240, 320, 4, 256));
+    test_cases.emplace_back(new test_dsv4_hc_read(1024, 320, 4, 17, GGML_TYPE_F32, GGML_TYPE_F32));
 
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
