@@ -32,6 +32,9 @@ TURNS = 6
 RECORD = re.compile(r"L2: (?:wrote through|spilled)\s+(\d+) tokens \(([0-9.]+) MiB: main ([0-9.]+)")
 RESTORED_CKPT = re.compile(r"restored (\d+) checkpoint state.*newest at (\d+) tokens")
 
+# the refusal a spill makes against a conversation the disk already holds, and the token count it names
+COVERED = re.compile(r"L2: (\d+) tokens of this conversation are already on disk")
+
 
 def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     if not os.path.exists(MODEL):
@@ -209,6 +212,40 @@ def test_a_turn_through_the_ram_tier_writes_only_its_new_rows(tmp_path):
     assert "are already on disk, not writing the state again" in text or "the release writes nothing" in text, (
         f"the idle write never saw a record to stand on:\n" + "\n".join(
             [l for l in text.splitlines() if "L2:" in l and ("record" in l or "spilled" in l)][-6:]))
+
+
+def test_a_covered_entry_is_refused_by_the_idle_clock_once_not_once_a_pass(tmp_path):
+    """An entry of a conversation the disk already covers has nothing to write, and that answer does not change
+    between passes: a refusal that leaves the entry as it was is asked again on every pass of the loop - a
+    covered_by() over the whole tier and an INFO line each time. darwin-1 logged 1.8M of them, ~45 ms apart."""
+    cache = str(tmp_path / "cache")
+    os.makedirs(cache)
+    log = str(tmp_path / "server.log")
+
+    # the RAM tier keeps the conversation's own state, so the release also writes the record that covers it
+    server = make_server(cache, log, cache_ram=64, idle_write_seconds=1)
+    server.start()
+    try:
+        complete(server, PROMPT)
+        # the seat has to change hands: an idle entry is only looked at by a pass, and a server with no work sleeps
+        complete(server, OTHER, cache_prompt=False)
+        time.sleep(1.4)  # past the idle clock, so the entry is weighed on every pass from here
+        for _ in range(25):
+            complete(server, NUDGE, cache_prompt=False)
+    finally:
+        server.stop()
+
+    text = read(log)
+
+    # the nudge's own short conversation is covered too and is counted apart: the one under test is the long one
+    tried = [int(n) for n in COVERED.findall(text) if int(n) > 100]
+
+    assert tried, "the idle clock never weighed the conversation at all:\n" + "\n".join(
+        [l for l in text.splitlines() if "L2:" in l][-8:])
+    assert len(tried) <= 1, (
+        f"the spill was attempted {len(tried)} times for one unchanged conversation of {tried[0]} tokens: a refusal "
+        f"that writes nothing and marks nothing is asked again on every pass of the loop - {len(tried)} lines and "
+        f"{len(tried)} covered_by() calls over the whole tier for one conversation")
 
 
 def test_a_covered_release_still_restores_the_same_depth(tmp_path):
