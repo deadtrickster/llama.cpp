@@ -1836,7 +1836,8 @@ static bool rdna_kq_moe_launch(ggml_cuda_pool & pool,
         return false;
     }
     const int P = nchannels_dst * ncols_dst;
-    ggml_cuda_pool_alloc<int> scr(pool, (size_t) (1 + P + (P + 1) + 3 * P));
+    // n_used(1) + used_expert(P) + pair_base(P+1) + pair_y(P) + pair_dst(P) + tmp(2P)
+    ggml_cuda_pool_alloc<int> scr(pool, (size_t) (1 + P + (P + 1) + 4 * P));
     int * n_used      = scr.ptr;
     int * used_expert = n_used + 1;
     int * pair_base   = used_expert + P;
