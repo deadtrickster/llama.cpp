@@ -1490,6 +1490,11 @@ struct test_case {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
                 if (!ggml_backend_supports_op(backend, t)) {
                     supported = false;
+                    if (getenv("GGML_TEST_OPS_PRINT_ERR")) {
+                        // the backend name alone does not say which node it turned down
+                        fprintf(stderr, "%s: %s does not support %s '%s'\n", __func__, ggml_backend_name(backend),
+                                ggml_op_name(t->op), t->name);
+                    }
                     if (unsupported_str.empty()) {
                         unsupported_str = std::string(ggml_backend_name(backend));
                     } else {
@@ -16550,6 +16555,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (const int64_t n_tok : {512, 2048, 4096, 8192}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640, n_tok, 2560));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
+    }
+
+    // the same shapes as a whole MoE FFN. The fusion the HIP port adds replaces the *chain* of three
+    // MUL_MAT_IDs and the SwiGLU, not a single GEMM, so the fused-vs-unfused A/B is measured on the
+    // chain. Those cases allocate 1.5 GB of weights each and only make sense against the fused port,
+    // so they are opt-in.
+    if (getenv("GGML_TEST_MOE_DARWIN")) {
+        for (const int64_t n_tok : { 2048, 4096, 8192 }) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, 0));
+        }
+        test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, 8192, 0));
     }
 
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
