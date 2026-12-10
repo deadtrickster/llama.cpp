@@ -48,7 +48,15 @@ serialises a restore against another seat's decode, and the flag is off in some 
 
 # compare a candidate against the build it replaces: temp-0 replies must be identical (INV8)
 /build/tmp/soak/run.sh ./build/bin/llama-server --baseline-binary /build/tmp/rel39/deploy/llama-server
+
+# a fix's own knob, straight through to the server, and then what moved against the last run
+/build/tmp/soak/run.sh /build/tmp/rerender/deploy/llama-server --server-flag=--cache-respell-control
+python3 compare.py /build/tmp/soak/run-<before> /build/tmp/soak/run-<after>
 ```
+
+`compare.py <before-run-dir> <after-run-dir>` prints, per arm and per invariant, the count before and after
+and the verdict (`MOVED to green`, `moved`, `unchanged`, `WORSE`), plus the coverage counts. A fix that
+clears its own invariant and drags another up with it is not a fix, and that has to be one command.
 
 ## What it drives (traffic.py, soak.py)
 
