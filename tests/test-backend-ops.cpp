@@ -14235,6 +14235,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560,  n, 640, {1, 1}, {1, 1}));
     }
 
+    // the tiny-N F32 dot path (GGML_HIP_DENSE_DOT): the HC inject shape (4 x 10240) and a wider
+    // N, at a token count that fills one 32-row block and one that leaves a partial block.
+    for (int m : {4, 8}) {
+        for (int n : {32, 192}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, 10240, {1, 1}, {1, 1}));
+        }
+    }
+
+    // the F32 weight shape the f16 path converts per call: the MoE router (512 x 2560)
+    for (int n : {64, 192}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 2560, {1, 1}, {1, 1}));
+    }
+
 #if 1
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
