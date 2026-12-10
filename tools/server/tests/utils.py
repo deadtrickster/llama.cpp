@@ -238,6 +238,9 @@ class ServerProcess:
     decode_per_prefill_interactive: int | None = None  # [priority] --decode-per-prefill-interactive: decode batches owed while a batch prompt holds the pass
     decode_per_prefill_batch: int | None = None  # [priority] --decode-per-prefill-batch: decode batches while an interactive prompt holds and only batch slots generate
     decode_share_ms: int | None = None  # [ratio] --decode-share-ms: pay the generating slots in forward time, not batch counts
+    prefill_finish_on_disconnect: bool | None = None  # [orphan] --prefill-finish-on-disconnect: a seat keeps prefilling a prompt whose client went away
+    prefill_finish_min_tokens: int | None = None  # [orphan] --prefill-finish-min-tokens: the prompt must be this deep to be worth finishing
+    prefill_finish_min_done: int | None = None  # [orphan] --prefill-finish-min-done: the percent of the prompt already in the KV that makes finishing worth it
     spec_draft_n_min: int | None = None
     spec_draft_n_max: int | None = None
     spec_adaptive_n_max: bool = False
@@ -549,6 +552,13 @@ class ServerProcess:
             server_args.extend(["--decode-per-prefill-batch", self.decode_per_prefill_batch])
         if self.decode_share_ms is not None:
             server_args.extend(["--decode-share-ms", self.decode_share_ms])
+        if self.prefill_finish_on_disconnect is not None:
+            server_args.append("--prefill-finish-on-disconnect" if self.prefill_finish_on_disconnect
+                               else "--no-prefill-finish-on-disconnect")
+        if self.prefill_finish_min_tokens is not None:
+            server_args.extend(["--prefill-finish-min-tokens", self.prefill_finish_min_tokens])
+        if self.prefill_finish_min_done is not None:
+            server_args.extend(["--prefill-finish-min-done", self.prefill_finish_min_done])
         if self.api_key:
             server_args.extend(["--api-key", self.api_key])
         if self.spec_draft_n_max:
