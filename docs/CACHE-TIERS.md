@@ -179,6 +179,16 @@ the break landed on 26038 and the too-close rule accepted it, but the gate above
 checkpoints had no term for a boundary which is not a user start, so no state was taken and the next fold prefilled
 those 26k again.
 
+A pin is only half of it, because a pin lives on the prompt and a record carries none. The byte
+budget a spill spends on checkpoint states (`--cache-spill-checkpoint-mib`, 512 MiB against a
+125.3 MiB state on the production model) goes to the states nearest the tip, so a rung 200k tokens
+below it is the first thing it refuses: darwin-1's fold below a restored conversation found a
+record carrying [223237, 223239, 225814, 227444] against a prompt sharing 25744, and prefilled
+from 0 - 86 times over one lifetime on each replica. A pinned depth now reserves its place in that
+budget before the band and the ladder run, and a state the store already holds is named for free,
+so a conversation pays for the rung once and every later record carries it; what the reservation
+costs comes off the states nearest the tip.
+
 ### `--cache-record-shape`: the form of a snapshot
 
 A conversation written when its turn ends, when it is evicted or when the server stops is written `grouped`
