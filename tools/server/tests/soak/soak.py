@@ -217,6 +217,8 @@ class Soak:
                     cancel_after=cancel_after)
         self.run.add(t)
         if t.error:
+            if user is not None:
+                s.history.pop()   # the turn never happened: leaving it would grow every later prompt
             self.run.note(f"session {s.sid} {kind}: {t.error}")
         elif not t.cancelled:
             s.append_reply(t)
@@ -563,7 +565,8 @@ class Soak:
 # is reached with fewer sessions, a smaller pool and a shorter growth budget
 PROFILES = {
     "gpu": {},
-    "cpu": {"sessions": 3, "ctx": 8192, "minutes": 1.0, "spin_generation": 1200, "flush_wait": 40},
+    "cpu": {"sessions": 3, "ctx": 8192, "minutes": 1.0, "spin_generation": 1200, "flush_wait": 60,
+            "request_timeout": 600, "phase_deadline": 900},
     "quick": {"arms": "5", "minutes": 1.5},
     "quick": {"arms": "5", "minutes": 1.5},
 }

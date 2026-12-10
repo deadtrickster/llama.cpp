@@ -58,10 +58,23 @@ echo "soak: $BIN"
 echo "soak: workdir $OUT, log $OUT/gate.log, card lock $CARD_LOCK"
 
 (
+    # a queue on the card lock is silent: no output, no CPU. The gate's own job supervisor reads that
+    # as a dead job and kills it (2026-12-10: 30 minutes of waiting, killed). Say so, once a minute.
+    (
+        while :; do
+            sleep 60
+            echo "soak: waiting for $CARD_LOCK"
+        done
+    ) &
+    heartbeat=$!
     flock -w "$LOCK_WAIT" 9 || {
+        kill "$heartbeat" 2>/dev/null
         echo "soak: could not take $CARD_LOCK within ${LOCK_WAIT}s" >&2
         exit 3
     }
+    kill "$heartbeat" 2>/dev/null
+    wait "$heartbeat" 2>/dev/null
+    echo "soak: card lock taken"
     trap cleanup EXIT INT TERM
     before=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 2 2>/dev/null || echo "?")
     nice -n 19 taskset -c "$CPU_SET" python3 "$HERE/soak.py" \
