@@ -12,6 +12,8 @@ import re
 import threading
 import time
 
+import pytest
+
 from utils import *
 
 POOL = 1536           # cells: both conversations together oversubscribe it, so one is suspended mid-flight,
@@ -23,6 +25,14 @@ HOST_BUDGET = re.compile(r"\[host-ram\] mapped ([0-9.]+) MiB of a (\d+) MiB budg
                          r"pooled ([0-9.]+), staging ([0-9.]+)\): answering ([0-9.]+) MiB")
 WRITTEN = re.compile(r"\[host-ram\] wrote task (\d+)'s ([0-9.]+) MiB suspended state down")
 RESTORED = re.compile(r"restored task (\d+) under sequence \d+")
+
+# what the tier says after a write whose rows went to the packs: N of M groups new, the rest already there
+ROW_GROUPS = re.compile(r"\+ (\d+) of (\d+) row groups new")
+
+# the resume that reads a grouped record's payload as if it were a whole state: the section table of a partial
+# names cells that are not there, and the install of that blob is what fails
+AGNOSTIC_CELL = re.compile(r"invalid seq_id-agnostic kv cell")
+RESTORE_FAIL  = re.compile(r"restore: failed to restore (target|draft) KV state")
 
 # one pass of a resume that could not be given room. On a busy box this is printed once per loop iteration per
 # suspended generation, which is how one production lifetime came to hold half a million of them
@@ -38,7 +48,16 @@ SENTENCE = (
 )
 
 
-def budget_server(cache_dir: str, log: str, *, budget_mib, shed: bool = True) -> ServerProcess:
+# The grouped arm (test_a_record_split_into_row_groups_comes_back...) is opt-in and needs a model of its own:
+# the row-group splitter needs a KV that *has* row groups, tinygemma3 has none, and the 256-token qwen4exp-moe
+# that does cannot be oversubscribed. See that test for the geometry it expects; GROUP_* are its ask.
+GROUP_POOL    = 512
+GROUP_PREDICT = 200
+GROUP_TOKENS  = 32
+
+
+def budget_server(cache_dir: str, log: str, *, budget_mib, shed: bool = True, model_file: str | None = None,
+                  n_ctx: int | None = None, **flags) -> ServerProcess:
     # tinygemma3's state copy is megabytes, so a 1 MiB ceiling is far below it and the pass must act;
     # a stories260K-sized model maps too little state for any MiB-valued ceiling to ever be crossed
     sp = ServerPreset.tinygemma3()
@@ -60,10 +79,20 @@ def budget_server(cache_dir: str, log: str, *, budget_mib, shed: bool = True) ->
     sp.slot_save_path = cache_dir
     sp.host_ram_budget_mib = budget_mib
     sp.host_ram_shed_generation = shed
+    if model_file is not None:
+        # a model the tier can split into row groups (see the grouped test): a local file, not a hub pull
+        sp.model_file = model_file
+        sp.model_hf_repo = None
+        sp.model_hf_file = None
+        sp.model_alias = os.path.basename(model_file)
+    if n_ctx is not None:
+        sp.n_ctx = n_ctx
     if os.environ.get("LLAMA_TESTS_NO_SHED_ARG") == "1":
         # a server with no --host-ram-shed-generation yet: the same workload, rung 2 unconditionally, which is what
         # the red arm of the flag's test needs
         sp.host_ram_shed_generation = None
+    for k, v in flags.items():
+        setattr(sp, k, v)
     sp.log_path = log
     sp.env = {
         "CUDA_VISIBLE_DEVICES": "",
@@ -113,11 +142,11 @@ def two_deep(server: ServerProcess) -> tuple[dict, dict]:
     return out["a"], out["b"]
 
 
-def run_arm(tmp_path, name: str, budget_mib, *, shed: bool = True) -> tuple[str, dict, dict]:
+def run_arm(tmp_path, name: str, budget_mib, *, shed: bool = True, **flags) -> tuple[str, dict, dict]:
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / f"{name}.log")
-    server = budget_server(cache_dir, log, budget_mib = budget_mib, shed = shed)
+    server = budget_server(cache_dir, log, budget_mib = budget_mib, shed = shed, **flags)
     server.start(timeout_seconds = 120)
     try:
         wait_ready(server)
@@ -243,3 +272,85 @@ def test_the_budget_leaves_the_suspended_generations_alone_without_the_flag(tmp_
     for arm, body in (("A", a), ("B", b)):
         assert body.body["timings"]["predicted_n"] == N_PREDICT, (
             f"{arm} was cut short at {body.body['timings']['predicted_n']} of {N_PREDICT} tokens")
+
+
+def test_a_record_split_into_row_groups_comes_back_through_its_rows(tmp_path):
+    """Production's shape: --cache-record-shape grouped (the default) with --cache-group-tokens set, so spill()
+    puts the state's rows in the packs and keeps only what a span cannot carry in the record's payload. The resume
+    of a generation the budget wrote down must install that record the way a cached prompt's restore does - through
+    the row groups. It does not: it hands the partial payload to the whole-state reader, which reads cell ids out of
+    the framing and refuses (darwin-0, 2026-12-09: 8 write-downs, 1090 failed restores of the same 68777192 bytes,
+    846 'invalid seq_id-agnostic kv cell').
+
+    This needs a model whose KV has row groups AND whose context is long enough that two conversations overflow the
+    KV pool, because the case only exists once the budget has a suspended generation to write down. The one model
+    here that has row groups, .test-models/qwen4exp-moe.gguf (it logs "+ 7 of 7 row groups new"), is trained on 256
+    tokens, so the server clamps the context there and no conversation can oversubscribe the pool - rung 2 never
+    runs, and the test would assert about nothing. So it is opt-in: point LLAMA_TESTS_GROUPED_MODEL at a real
+    row-group model (any production-shaped one) and it runs both arms."""
+    model = os.environ.get("LLAMA_TESTS_GROUPED_MODEL")
+    if not model:
+        pytest.skip("needs a row-group model with a context long enough to oversubscribe the pool; "
+                    "set LLAMA_TESTS_GROUPED_MODEL=/path/to/model.gguf")
+    if not os.path.exists(model):
+        pytest.skip(f"test model with row groups not available: {model}")
+
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "grouped.log")
+
+    server = budget_server(cache_dir, log, budget_mib = BUDGET_MIB, model_file = model, n_ctx = GROUP_POOL,
+                           cache_dirs = [str(tmp_path / "packs")], cache_group_tokens = GROUP_TOKENS,
+                           n_batch = 32, n_ubatch = 32, n_predict = GROUP_PREDICT)
+    server.start(timeout_seconds = 180)
+    try:
+        wait_ready(server)
+        out = {}
+
+        def run(name: str, prompt: str, id_slot: int) -> None:
+            out[name] = server.make_request("POST", "/completion", data = {
+                "prompt": prompt, "n_predict": GROUP_PREDICT, "temperature": 0.0,
+                "ignore_eos": True, "cache_prompt": True, "id_slot": id_slot})
+
+        ta = threading.Thread(target = run, args = ("a", prompt_of(server, 200), 0))
+        tb = threading.Thread(target = run, args = ("b", prompt_of(server, 40), 1))
+        ta.start()
+        tb.start()
+        ta.join(timeout = 300)
+        tb.join(timeout = 300)
+        assert not ta.is_alive() and not tb.is_alive(), "a request never returned"
+        time.sleep(0.5)
+        with open(log, errors = "replace") as f:
+            text = f.read()
+    finally:
+        server.stop()
+
+    a, b = out["a"], out["b"]
+    assert a.status_code == 200 and b.status_code == 200, (
+        f"a request failed: A {a.status_code}, B {b.status_code}")
+
+    written = WRITTEN.findall(text)
+    assert written, "rung 2 never ran, so this proves nothing: " + (
+        "\n".join(l for l in text.splitlines() if "[host-ram]" in l)[-1500:])
+
+    # precondition: the record the write-down landed is really the grouped shape, or the case is the one above
+    groups = ROW_GROUPS.findall(text)
+    assert groups, "the tier wrote no row groups, so the write-down's record is a whole state: " + (
+        "\n".join(l for l in text.splitlines() if "row group" in l or "written whole" in l)[-1500:])
+
+    task_id = written[0][0]
+
+    # the two lines the wrong reader produces, in that order: the garbage cell ids, then the refused install
+    assert not AGNOSTIC_CELL.findall(text), (
+        f"task {task_id}'s record was parsed as a whole state: " + "\n".join(
+            l for l in text.splitlines() if "agnostic" in l)[:600])
+    assert not RESTORE_FAIL.findall(text), (
+        f"task {task_id} was written down and its record would not install: " + "\n".join(
+            l for l in text.splitlines() if "failed to restore" in l)[:600])
+
+    assert re.search(rf"restored task {task_id} under sequence \d+", text), (
+        f"task {task_id} was written down and never resumed from its grouped record")
+
+    for arm, body in (("A", a), ("B", b)):
+        assert body.body["timings"]["predicted_n"] == GROUP_PREDICT, (
+            f"{arm} was cut short at {body.body['timings']['predicted_n']} of {GROUP_PREDICT} tokens")

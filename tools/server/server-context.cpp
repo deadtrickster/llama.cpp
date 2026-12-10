@@ -3948,11 +3948,14 @@ private:
         return held;
     }
 
-    // [host-ram] the state a budget pass wrote down, read back into the vectors the resume installs from: the entry
-    // is the one the shed named, and what it costs is the record's own read
-    bool seq_restore_from_cache(server_sequence & s) {
+    // [host-ram] the state a budget pass wrote down, read back into the resume: the entry is the one the shed
+    // named, and what it costs is the record's own read. 0: nothing to read from (the resume pass retries, the
+    // record is still there). 1: the bytes are in the sequence's vectors, for the whole-state install the caller
+    // does. 2: the record is the grouped shape, so install_groups() has already put the state under `id` and the
+    // caller must not hand the partial blob to the whole-state reader again
+    int seq_restore_from_cache(server_sequence & s, llama_seq_id id, size_t & bytes_in, size_t & groups_in) {
         if (prompt_cache == nullptr) {
-            return false;
+            return 0;
         }
 
         for (auto & st : prompt_cache->states) {
@@ -3961,7 +3964,23 @@ private:
             }
 
             if (prompt_cache->unspill(st) != server_prompt_cache::L2_READ_OK) {
-                return false;   // transient: the resume pass retries and the record is still there
+                return 0;   // transient: the resume pass retries and the record is still there
+            }
+
+            // [wear] a grouped record keeps its rows in the packs and `data.main` is only what a span cannot carry.
+            // That blob is not a state: read as one its section table names cells that are not there (production:
+            // "invalid seq_id-agnostic kv cell", then 1090 failed restores of the same 68777192 bytes), so the
+            // resume takes the row-group install a cached prompt's restore takes, and the conversation comes back
+            if (st.main_is_partial || !st.groups.empty()) {
+                if (!prompt_cache->install_groups(st, ctx_tgt, ctx_dft, id, nullptr)) {
+                    SRV_WRN("[host-ram] task %d's record would not install from its %zu row groups under sequence %d\n",
+                            s.task->id, st.groups.size(), id);
+                    return 0;
+                }
+
+                bytes_in   = st.spill_bytes;
+                groups_in  = st.groups.size();
+                return 2;
             }
 
             if (st.data.main.size() > 0) {
@@ -3971,10 +3990,11 @@ private:
                 s.data_dft.assign(st.data.drft.data(), st.data.drft.data() + st.data.drft.size());
             }
 
-            return !s.data_tgt.empty();
+            bytes_in = s.data_tgt.size() + s.data_dft.size();
+            return !s.data_tgt.empty() ? 1 : 0;
         }
 
-        return false;
+        return 0;
     }
 
     // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
@@ -4084,13 +4104,21 @@ private:
         // a budget pass wrote this state down and gave its bytes back: it comes back out of the entry it named,
         // which is the record's own read and never a second sampling of anything. A miss is the resume pass's
         // retry, and the state it wants is still on disk
-        if (s.data_tgt.empty() && s.cache_uid != 0 && !seq_restore_from_cache(s)) {
+        size_t shed_bytes  = 0;
+        size_t shed_groups = 0;
+        const int shed = (s.data_tgt.empty() && s.cache_uid != 0)
+            ? seq_restore_from_cache(s, id, shed_bytes, shed_groups) : 1;
+        if (shed == 0) {
             SRV_WRN("restore: task %d's state is not in the entry the host budget wrote it to (%llu)\n",
                     s.task->id, (unsigned long long) s.cache_uid);
             return false;
         }
 
-        if (llama_state_seq_set_data_ext(ctx_tgt, s.data_tgt.data(), s.data_tgt.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
+        // a grouped install put the target's rows, the state a span cannot carry and the draft's half under `id`
+        // already. Handing that record's partial blob to the whole-state reader is what refused it and threw the
+        // conversation away, so both installs below are skipped for it
+        if (shed != 2 && llama_state_seq_set_data_ext(ctx_tgt, s.data_tgt.data(), s.data_tgt.size(), id,
+                    LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
             SRV_ERR("restore: failed to restore target KV state (%zu bytes) for task %d\n", s.data_tgt.size(), s.task->id);
             // an id past the ceiling (the restore failed for that very reason) has nothing to clear, and
             // common_memory::seq_rm aborts on it
@@ -4099,7 +4127,7 @@ private:
             }
             return false;
         }
-        if (ctx_dft && !s.data_dft.empty()) {
+        if (shed != 2 && ctx_dft && !s.data_dft.empty()) {
             // [draft-price] test hook: every CPU model here has one geometry, so a draft half that does not fit
             // while the target's does cannot be produced from outside the process any other way
             static const bool test_dft_fail = getenv("LLAMA_SERVER_DRAFT_RESTORE_TEST") != nullptr;
@@ -4126,8 +4154,10 @@ private:
             }
         }
 
-        SRV_INF("restored task %d under sequence %d (%.1f MiB target + %.1f MiB draft state)\n",
-                s.task->id, id, s.data_tgt.size() / 1048576.0, s.data_dft.size() / 1048576.0);
+        SRV_INF("restored task %d under sequence %d (%.1f MiB target + %.1f MiB draft state%s)\n",
+                s.task->id, id, s.data_tgt.size() / 1048576.0, s.data_dft.size() / 1048576.0,
+                shed == 2 ? string_format(", %zu row groups and %.1f MiB read from its record",
+                        shed_groups, shed_bytes / 1048576.0).c_str() : "");
 
         s.seq_id = id;
         s.cache_uid = 0;   // the state is in the pool now, so nothing has to read that entry again
