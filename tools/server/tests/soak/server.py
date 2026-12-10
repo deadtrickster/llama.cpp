@@ -76,6 +76,7 @@ class Server:
                 self.health.append((time.time() - self.t_start, r.status_code))
                 if r.status_code == 200:
                     self.startup_seconds = time.time() - t0
+                    self.health = []   # the probes before the server was up are not the run's health
                     return
             except Exception:
                 self.health.append((time.time() - self.t_start, None))
@@ -97,7 +98,7 @@ class Server:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def stop(self, timeout: float = 120) -> int | None:
+    def stop(self, timeout: float = 90) -> int | None:
         """SIGTERM, and wait: production's stop is a SIGTERM with a graceful flush."""
         if self.proc is None or self.proc.poll() is not None:
             self.exit_code = None if self.proc is None else self.proc.returncode

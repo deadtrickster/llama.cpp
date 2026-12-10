@@ -260,6 +260,32 @@ class Client:
         t.log_off1 = self.server.log_size()
         return t
 
+    def complete_greedy(self, prompt: str, n_predict: int = 24, n_probs: int = 5) -> dict:
+        """one greedy answer with its top-k logprobs: the instrument the fork's own restore-equivalence gate
+        uses, because a restore copies the state's floats and the answer's tokens plus the logprobs of each
+        position are what tells a copied state from a wrong one"""
+        r = requests.post(self.server.url("/completion"),
+                          json={"prompt": prompt, "n_predict": n_predict, "temperature": 0.0,
+                                "top_k": 1, "seed": 42, "cache_prompt": True, "ignore_eos": True,
+                                "n_probs": n_probs, "post_sampling_probs": False},
+                          timeout=self.timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"/completion answered {r.status_code}: {r.text[:300]}")
+        j = r.json()
+        tm = j.get("timings") or {}
+        probs = j.get("completion_probabilities") or []
+        return {
+            "content": j.get("content") or "",
+            "tokens": [p["id"] for p in probs] or j.get("tokens") or [],
+            "logprobs": [{"id": p["id"],
+                          "logprob": p.get("logprob"),
+                          "top": [(t["id"], t.get("logprob")) for t in (p.get("top_logprobs") or [])]}
+                         for p in probs],
+            "prompt_n": int(tm.get("prompt_n") or 0),
+            "cache_n": int(tm.get("cache_n") or 0),
+            "predicted_n": int(tm.get("predicted_n") or 0),
+        }
+
     def complete_ids(self, ids: list[int], n_predict: int, kind: str, lifetime: int,
                      prev: Turn | None, new_tokens: int = 0) -> Turn:
         """A turn sent as token ids: a client that manages its own tokens (the raw spelling)."""

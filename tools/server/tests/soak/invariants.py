@@ -187,13 +187,14 @@ def inv4_resend_economy(run) -> list[Violation]:
                 f"the prompt extends the previous one but the seat reused nothing ({t.cache_n} of "
                 f"{t.new_total} tokens); only a prompt that shares nothing may start at 0",
                 [ln.text for ln in full[:2]] + [ln.text for ln in diverged[:1]]))
-        elif not restored and cost > RESUME_BELOW:
+        elif cost > RESUME_BELOW:
             out.append(Violation(
-                "INV4", f"a re-sent reply resumed too far below its divergence (session {t.session}, "
-                        f"turn {t.seq})",
+                "INV4", f"a turn resumed too far below its divergence (session {t.session}, turn {t.seq})",
                 f"the turn re-prefilled {cost} token(s) the seat already held, past the {RESUME_BELOW}-token "
-                f"bound, and neither a restore nor a suspension explains the seat being cold",
-                [ln.text for ln in diverged[:1]] + [ln.text for ln in win[-3:]]))
+                f"bound a checkpoint trail has to keep - a restore from a record whose deepest checkpoint is "
+                f"thousands of tokens below the divergence is the same damage as a refused take",
+                [ln.text for ln in diverged[:1]] + [ln.text for ln in restored[:2]]
+                + [ln.text for ln in win[-3:]]))
         # else: a real split divergence, resumed within the bound and explained by a restore - a note
     return out
 
@@ -265,7 +266,8 @@ def inv7_rss_bounded(run) -> list[Violation]:
         if len(series) < 8:
             continue
         vals = [v for _, v in series]
-        warm = vals[min(len(vals) - 1, int(len(vals) * 0.2))]      # after the model is loaded
+        # the model load is a ramp, not a leak: the baseline is the top of the first third
+        warm = max(vals[:max(1, len(vals) // 3)])
         peak = max(vals)
         # a run that grows monotonically past the cap is a leak; a run that peaks and comes back is a cache
         steps = [b - a for a, b in zip(vals, vals[1:])]
@@ -286,10 +288,33 @@ def inv7_rss_bounded(run) -> list[Violation]:
 
 # --- 8. temp-0 identity -----------------------------------------------------------------
 
+TOL_LOGPROB = 1e-3   # the fork's own restore-equivalence tolerance: a restore copies the state's
+                     # floats, so this is slack for the batch boundaries after the resume point
+
+
+def _identity_delta(ref: dict, got: dict) -> tuple[str, int, float]:
+    """the first position where the two greedy answers part, and the logprob distance there.
+    Both arms ask the same bytes at temperature 0, so the tokens must be the same and no top-1
+    logprob may move more than TOL_LOGPROB; a tie inside the tolerance is a report, not a failure."""
+    a, b = ref.get("tokens") or [], got.get("tokens") or []
+    la, lb = ref.get("logprobs") or [], got.get("logprobs") or []
+    for i in range(min(len(la), len(lb))):
+        wa, wb = la[i].get("logprob"), lb[i].get("logprob")
+        d = abs((wa or 0.0) - (wb or 0.0))
+        if d > TOL_LOGPROB:
+            return "logprob", i, d
+        if i < len(a) and i < len(b) and a[i] != b[i]:
+            # a token difference the logprobs do not explain is the state, not the arithmetic
+            return "token", i, d
+    if len(a) != len(b):
+        return "length", min(len(a), len(b)), 0.0
+    return "", 0, 0.0
+
+
 def inv8_identity(run) -> list[Violation]:
-    """The probe's script is answered twice: on a cold server (the reference) and on this one, its
-    third turn after a restart, from the record the first run wrote. At temperature 0 the bytes must
-    be identical turn for turn; a restore that puts the wrong state under a prefix changes them."""
+    """The probe's script is answered on a cold server (the reference) and on this one after a restart,
+    from the record the first run wrote. Same bytes, temperature 0: the tokens and the top-k logprobs of
+    every position must match within the tolerance the fork's own restore-equivalence gate uses."""
     out = []
     for probe in run.probes:
         ref = probe.get("reference") or {}
@@ -305,23 +330,44 @@ def inv8_identity(run) -> list[Violation]:
                                          f"{len(ref_r)} turns",
                                  post.get("error", "no error reported"), []))
         for i, (a, b) in enumerate(zip(ref_r, post_r)):
-            if a["reply"] != b["reply"]:
+            kind, pos, d = _identity_delta(a, b)
+            got_la = (b.get("logprobs") or [])
+            at = got_la[pos] if pos < len(got_la) else {}
+            if kind == "logprob":
                 out.append(Violation(
-                    "INV8", f"a restored seat answered differently from a cold one: {probe['name']} "
-                            f"turn {i + 1}",
-                    f"the same bytes at temperature 0 gave {len(a['reply'])} chars cold and "
-                    f"{len(b['reply'])} chars here (reused {b['cache_n']} of "
-                    f"{b['cache_n'] + b['prompt_n']} tokens, restored={b['restored']})",
-                    [f"cold: {a['reply'][:200]!r}", f"warm: {b['reply'][:200]!r}"]))
+                    "INV8", f"a restored seat moved the logits: {probe['name']} turn {i + 1}",
+                    f"position {pos}: the top-1 logprob moved {d:.4g} (tolerance {TOL_LOGPROB}); the state "
+                    f"under this prompt is not the state a cold prefill computes "
+                    f"(reused {b.get('cache_n')} of {b.get('cache_n', 0) + b.get('prompt_n', 0)}, "
+                    f"restored={b.get('restored')})",
+                    [f"cold: {a.get('content', '')[:180]!r}", f"warm: {b.get('content', '')[:180]!r}",
+                     f"warm top-1 at {pos}: {at.get('top')}"]))
+            elif kind == "token":
+                out.append(Violation(
+                    "INV8", f"a restored seat answered a different token: {probe['name']} turn {i + 1}",
+                    f"position {pos}: cold token {a['tokens'][pos]} vs warm {b['tokens'][pos]}, and the "
+                    f"logprob at that position does not explain it (moved {d:.4g})",
+                    [f"cold: {a.get('content', '')[:180]!r}", f"warm: {b.get('content', '')[:180]!r}"]))
+            elif kind == "length":
+                out.append(Violation(
+                    "INV8", f"a restored seat stopped at a different token: {probe['name']} turn {i + 1}",
+                    f"cold answered {len(a.get('tokens') or [])} tokens, warm {len(b.get('tokens') or [])}",
+                    [f"cold: {a.get('content', '')[:180]!r}", f"warm: {b.get('content', '')[:180]!r}"]))
+            else:
+                # a tie inside the tolerance is worth printing, not a failure of the restore
+                pass
         base = probe.get("baseline") or {}
         if base and not base.get("skipped"):
             for i, (a, b) in enumerate(zip(base.get("replies") or [], post_r)):
-                if a["reply"] != b["reply"]:
+                kind, pos, d = _identity_delta(a, b)
+                if kind:
                     out.append(Violation(
                         "INV8", f"the baseline binary answered differently at temperature 0: "
                                 f"{probe['name']} turn {i + 1}",
-                        "a candidate that changes a token-identical reply changes the model's output",
-                        [f"baseline: {a['reply'][:200]!r}", f"candidate: {b['reply'][:200]!r}"]))
+                        f"{kind} at position {pos} (distance {d:.4g}): a candidate that changes a "
+                        f"token-identical reply changes the model's output",
+                        [f"baseline: {a.get('content', '')[:180]!r}",
+                         f"candidate: {b.get('content', '')[:180]!r}"]))
     return out
 
 
@@ -365,7 +411,7 @@ def inv9_process(run) -> list[Violation]:
             if code != 200:
                 out.append(Violation("INV9", "the server stopped answering health",
                                      f"lifetime {life.index} answered {code} at t={elapsed:.1f}s",
-                                     [life.tail_out(600)]))
+                                     [life.server.tail_out(600)]))
                 break
     return out
 

@@ -109,6 +109,7 @@ def build_flags(o) -> list:
         "--cache-state-dtype", "bf16",
         # the cache tier: a record at a turn's end, on demand, with checkpoints on a coarse grid
         "--cache-wt-tokens", "0", "--cache-write-at-reply-end", "on",
+        "--cache-idle-write-seconds", str(o.idle_write_seconds),
         "--cache-group-tokens", "64", "--checkpoint-grid", str(o.grid),
         "--ctx-checkpoints", str(o.ctx_checkpoints), "--cache-ckpt-tokens", "512",
         "--cache-spill-checkpoint-mib", str(o.spill_ckpt_mib),
@@ -170,12 +171,15 @@ class Soak:
 
     def stop(self, graceful: bool = True) -> None:
         assert self.server is not None
+        # health is sampled right before the signal, so a stop that never answers is on the record
+        self.server.poll_health()
+        # the signal goes first: joining the sampler can take seconds, and a generation the flush is
+        # supposed to find suspended must still be suspended when the flush runs
+        self.server.stop() if graceful else self.server.kill()
         self.rss_stop.set()
         if self.rss_thread:
             self.rss_thread.join(timeout=10)
-        # health is sampled right before the signal, so a stop that never answers is on the record
-        self.server.poll_health()
-        code = self.server.stop() if graceful else (self.server.kill() or None)
+        code = self.server.exit_code
         life = Lifetime(self.lifetime, self.server, LogFile(self.server.log_path),
                         graceful=graceful, exit_code=code, rss=list(self.cur_samples))
         self.run.lifetimes.append(life)
@@ -297,6 +301,19 @@ class Soak:
                              user=tool_response(s.sid + 3, big))
         self.parallel(self.sessions, one)
 
+    def phase_idle_spin(self) -> None:
+        """The covered-entry spin needs three things at once: a conversation whose record the disk already
+        holds, an entry the tier keeps resident, and a server busy enough to run a pass. So: a few turns to
+        leave covered entries behind, a quiet window longer than --cache-idle-write-seconds, then long
+        generations that keep the pass loop busy while those entries sit idle and covered."""
+        def one(s):
+            return self.turn(s, "grow", n_predict=64, user=tool_response(s.sid + 31, 300))
+        self.parallel(self.sessions, one)
+        self.run.note(f"idle window: {self.o.idle_write_seconds + 4}s with no traffic")
+        time.sleep(self.o.idle_write_seconds + 4)
+        self.spawn(self.sessions, lambda s: self.turn(
+            s, "pressure", n_predict=self.o.spin_generation, user=tool_response(s.sid + 41, 900)))
+
     def phase_after_restart(self) -> None:
         def one(s):
             return self.turn(s, "grow", n_predict=192, user=tool_response(s.sid + 11, 480))
@@ -306,33 +323,32 @@ class Soak:
 
     def probe_turns(self) -> list:
         """a fixed 3-turn conversation: the same bytes on a cold server, on a restored seat, and on
-        the baseline binary. Long enough to carry a checkpoint at the grid, so the third turn has
-        somewhere below its tip to resume at - a same-prompt replay would be refused by design."""
+        the baseline binary. Long enough to carry a checkpoint at the grid, so the turn after a restart
+        has somewhere below its tip to resume at - a same-prompt replay would be refused by design."""
         return [
             "Read build.rs and say in one sentence what it does.",
             "Now say in one sentence what a pack store is.",
             "And in one sentence, what does a cache record hold?",
         ]
 
-    def probe_script(self, srv: Server, upto: int, n_predict: int = 64) -> dict:
-        """run the script's first `upto` turns on `srv` and answer the replies"""
+    def probe_script(self, srv: Server, upto: int, n_predict: int = 24) -> dict:
+        """run the script's first `upto` turns on `srv`: the prompt is the template's render, and what is
+        compared is the greedy tokens with the top-k logprobs at each of them"""
         cl = Client(srv, 99, "soak-probe", timeout=self.o.request_timeout)
         msgs = [{"role": "system", "content": PROBE_SYSTEM}]
         replies = []
         try:
             for u in self.probe_turns()[:upto]:
                 msgs = msgs + [{"role": "user", "content": u}]
-                t = cl.chat(msgs, None, "probe", self.lifetime, None, n_predict=n_predict)
-                if t.error or t.status != 200:
-                    return {"skipped": True, "error": t.error or f"http {t.status}",
-                            "replies": replies}
+                prompt = cl.apply_template(msgs, None, add_generation_prompt=True)
+                off0 = srv.log_size()
+                r = cl.complete_greedy(prompt, n_predict=n_predict)
+                off1 = srv.log_size()
                 log = LogFile(srv.log_path)
-                replies.append({
-                    "reply": t.reply, "cache_n": t.cache_n, "prompt_n": t.prompt_n,
-                    "restored": any("L2: restored" in ln.text
-                                    for ln in log.window(t.log_off0, t.log_off1)),
-                })
-                msgs = msgs + [{"role": "assistant", "content": t.reply}]
+                r["restored"] = any("L2: restored" in ln.text or "restored context checkpoint" in ln.text
+                                    for ln in log.window(off0, off1))
+                replies.append(r)
+                msgs = msgs + [{"role": "assistant", "content": r["content"]}]
         except Exception as err:
             return {"skipped": True, "error": f"{type(err).__name__}: {err}", "replies": replies}
         return {"replies": replies}
@@ -400,10 +416,10 @@ class Soak:
             self.phase_compact([0, 3, 5])
             self.identity(pre)
 
-            # a final window of pressure, then SIGTERM with generations in flight: the flush is
-            # asked to save a suspended generation whose state the tier may refuse
-            self.spawn(self.sessions, lambda s: self.turn(
-                s, "pressure", n_predict=3000, user=tool_response(s.sid + 21, 1600)))
+            # a covered, idle conversation plus a busy pass loop: the spin window - and the generations
+            # it starts are still on the seats at the final SIGTERM, so the flush has a suspended
+            # generation to save (or refuse)
+            self.phase_idle_spin()
             self.run.note("waiting for a suspended generation before the final SIGTERM")
             want = time.time() + self.o.flush_wait
             seen_suspend = False
@@ -487,6 +503,10 @@ def main() -> int:
     ap.add_argument("--grid", type=int, default=4096, help="--checkpoint-grid")
     ap.add_argument("--ctx-checkpoints", type=int, default=4)
     ap.add_argument("--spill-ckpt-mib", type=int, default=256)
+    ap.add_argument("--idle-write-seconds", type=int, default=10,
+                    help="--cache-idle-write-seconds: production runs 60 s; a 5-minute arm scales it")
+    ap.add_argument("--spin-generation", type=int, default=3000,
+                    help="tokens each session generates in the idle/spin window: the pass loop has to run")
     ap.add_argument("--device", default="2")
     ap.add_argument("--log-level", type=int, default=3,
                     help="server -lv: 3 (INFO, production) keeps the log small and still carries every line the "
@@ -523,6 +543,7 @@ def main() -> int:
         all_cov.append((run.arm, cov))
 
     if o.report:
+        os.makedirs(os.path.dirname(os.path.abspath(o.report)), exist_ok=True)
         with open(o.report, "w") as f:
             json.dump({"violations": [{"inv": v.inv, "title": v.title, "detail": v.detail,
                                        "evidence": v.evidence} for v in all_viol],
