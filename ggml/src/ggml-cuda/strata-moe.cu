@@ -877,34 +877,45 @@ static int64_t strata_moe_fused_min_rows(void) {
     return rows;
 }
 
-bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc) {
+// why is set to a static reason string when the answer is no, so the matcher can say which rule
+// declined under GGML_HIP_STRATA_MOE_DEBUG - a flag that silently does nothing is not debuggable.
+bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc, const char ** why) {
+    const char * no = nullptr;
     if (!ggml_cuda_strata_moe_fused_flag()) {
         return false;
     }
     const ggml_tensor * gate, * up;
     if (!strata_moe_fused_parts(dst, &gate, &up)) {
-        return false;
+        no = "the down's input is not the swiglu of two MUL_MAT_IDs over one input and one routing";
     }
     // the gate/up read the layer input as one row per token; a per-slot src1 would need its own map
-    if (gate->src[1]->ne[1] != 1) {
-        return false;
+    else if (gate->src[1]->ne[1] != 1) {
+        no = "the gate/up input is per slot";
     }
     // the rows the chain processes: one activation row per (slot, token). That is what the tiles are
     // built over, so it is what decides whether the fused body has enough work to pay for its setup
-    if (dst->src[2]->ne[0] * gate->src[1]->ne[2] < strata_moe_fused_min_rows()) {
-        return false;
+    else if (dst->src[2]->ne[0] * gate->src[1]->ne[2] < strata_moe_fused_min_rows()) {
+        no = "the chain has fewer rows than the gate requires";
     }
     // the launcher instantiates the pairs a K-quant checkpoint is built from (see the launch below);
     // anything else falls back to the unfused path rather than running the wrong body
-    const ggml_type t_gu = gate->src[0]->type, t_d = dst->src[0]->type;
-    if (t_gu != GGML_TYPE_Q4_K && t_gu != GGML_TYPE_Q5_K && t_gu != GGML_TYPE_Q8_0) {
-        return false;
+    else if (gate->src[0]->type != GGML_TYPE_Q4_K && gate->src[0]->type != GGML_TYPE_Q5_K &&
+             gate->src[0]->type != GGML_TYPE_Q8_0) {
+        no = "the gate/up type is not one of the instantiated pairs";
+    } else if (dst->src[0]->type != GGML_TYPE_Q4_K && dst->src[0]->type != GGML_TYPE_Q5_K &&
+               dst->src[0]->type != GGML_TYPE_Q5_1 && dst->src[0]->type != GGML_TYPE_Q8_0) {
+        no = "the down type is not one of the instantiated pairs";
+    } else if (!strata_moe_node_ok(dst, cc, /*gu=*/false)) {
+        no = "the down fails the node rules (shape, layout, strides, device)";
+    } else if (!strata_moe_node_ok(gate, cc, /*gu=*/true)) {
+        no = "the gate fails the node rules (shape, layout, strides, device)";
+    } else if (!strata_moe_node_ok(up, cc, /*gu=*/true)) {
+        no = "the up fails the node rules (shape, layout, strides, device)";
     }
-    if (t_d != GGML_TYPE_Q4_K && t_d != GGML_TYPE_Q5_K && t_d != GGML_TYPE_Q5_1 && t_d != GGML_TYPE_Q8_0) {
-        return false;
+    if (no != nullptr && why != nullptr) {
+        *why = no;
     }
-    return strata_moe_node_ok(dst, cc, /*gu=*/false) && strata_moe_node_ok(gate, cc, /*gu=*/true) &&
-           strata_moe_node_ok(up, cc, /*gu=*/true);
+    return no == nullptr;
 }
 
 void ggml_cuda_mul_mat_id_strata(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1107,9 +1118,12 @@ bool ggml_cuda_strata_moe_ok(const ggml_tensor * dst, int cc) {
     return false;
 }
 
-bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc) {
+bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc, const char ** why) {
     GGML_UNUSED(dst);
     GGML_UNUSED(cc);
+    if (why != nullptr) {
+        *why = "the ported kernels are built for RDNA3.5 only";
+    }
     return false;
 }
 
