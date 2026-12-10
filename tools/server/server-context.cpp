@@ -59,6 +59,22 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// [test] a client that hangs up mid-prefill is noticed on the handler's next HTTP_POLLING_SECONDS poll, so a test
+// that has to watch what happens between two chunks of a prompt needs those chunks further apart than that. This
+// sleeps after each chunk of a prompt is cached; read once, and unset it costs nothing.
+static int64_t test_prefill_delay_ms() {
+    static const int64_t delay_ms = [] {
+        if (const char * v = std::getenv("LLAMA_SERVER_TEST_PREFILL_DELAY_MS")) {
+            const int64_t n = std::strtoll(v, nullptr, 10);
+            if (n > 0) {
+                return n;
+            }
+        }
+        return (int64_t) 0;
+    }();
+    return delay_ms;
+}
+
 // [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
 // optional and anything this server does not recognise is ignored, so a request without one, or with a
 // newer shape, is served exactly as it was before the hint existed.
@@ -10777,6 +10793,13 @@ private:
                     const llama_pos p0 = slot.prompt.tokens.pos_next();
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+
+                    // [test] see test_prefill_delay_ms(): off unless a test asks for it, and then it is the whole
+                    // point that the chunks are far apart while everything else about the server keeps running
+                    const int64_t prefill_delay_ms = test_prefill_delay_ms();
+                    if (prefill_delay_ms > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(prefill_delay_ms));
+                    }
 
                     slot.mem.seq_rm(slot.seq_id, p0, -1);
 
