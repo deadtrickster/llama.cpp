@@ -2306,6 +2306,7 @@ private:
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
     int64_t t_last_suspend_refused_ms = 0; // [pool-suspend] a slot at the wall asks every tick; say so once a second
+    int64_t t_last_active_kept_ms     = 0; // [pool-active] same: the rung is asked every tick while a sibling waits
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
@@ -3657,6 +3658,141 @@ private:
         return need == SEQ_NEED_ID ? "id-bound" : "token-bound";
     }
 
+    // [pool-active] a live turn chain: its last request finished inside --pool-active-turn-gap-ms, which is the gap
+    // an agent session leaves between the turns of one task. The clock is t_last_used - the last launch, release or
+    // re-seat - so for a finished conversation it is the instant its turn ended
+    bool seq_active(const server_sequence & s) const {
+        const int32_t gap_ms = params_base.pool_active_turn_gap_ms;
+        if (gap_ms <= 0 || s.seq_id < 0 || s.t_last_used <= 0) {
+            return false;
+        }
+        return ggml_time_us() - s.t_last_used <= (int64_t) gap_ms * 1000;
+    }
+
+    // [pool-active] the live chains whose cells --pool-active-pin-tokens protects, most recently active first until
+    // the budget is spent. A chain that is in flight is never a victim anyway, so it is neither charged to the
+    // budget nor listed here; an empty one holds no cells worth protecting
+    std::vector<const server_sequence *> seq_pinned() const {
+        std::vector<const server_sequence *> res;
+        if (params_base.pool_active_turn_gap_ms <= 0) {
+            return res;
+        }
+
+        std::vector<const server_sequence *> act;
+        for (const auto & s : seqs) {
+            if (!seq_active(s) || s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s)) {
+                continue;
+            }
+            if (seq_prompt(s).tokens.empty()) {
+                continue;
+            }
+            act.push_back(&s);
+        }
+        std::sort(act.begin(), act.end(), [](const server_sequence * a, const server_sequence * b) {
+            return a->t_last_used > b->t_last_used;
+        });
+
+        size_t spent = 0;
+        for (const auto * s : act) {
+            const size_t n = seq_prompt(*s).tokens.size();
+            if (params_base.pool_active_pin_tokens > 0 &&
+                spent + n > (size_t) params_base.pool_active_pin_tokens) {
+                break;
+            }
+            spent += n;
+            res.push_back(s);
+        }
+        return res;
+    }
+
+    static bool seq_is_pinned(const server_sequence * s, const std::vector<const server_sequence *> & pinned) {
+        return std::find(pinned.begin(), pinned.end(), s) != pinned.end();
+    }
+
+    bool seq_is_pinned(const server_sequence & s) const {
+        return seq_is_pinned(&s, seq_pinned());
+    }
+
+    // [pool-active] is this slot's work the pool's to move for another job's room? Under the flag, never while the
+    // slot is driving a request: the asker waits for it to finish instead of the runner paying a copy
+    bool pool_may_move_slot(const server_slot & slot) const {
+        if (params_base.pool_active_turn_gap_ms <= 0) {
+            return true;
+        }
+        return !(slot.is_processing() || slot.installing_restore);
+    }
+
+    // [pool-active] rung 1c: a live chain past the pin budget gives its TAIL back and keeps its pinned prefix - the
+    // part every one of its turns needs again. Refused (nothing touched) where the tail cannot be dropped at all:
+    // a recurrent state has no history behind its tip, so a hybrid model reports FULL or a bounded RS and its
+    // chains are evicted whole instead. Returns true when cells came back
+    bool seq_trim_to(server_sequence & s, size_t n_more, const char * why) {
+        if (params_base.pool_active_prefix_tokens <= 0 || s.slot == nullptr) {
+            return false;
+        }
+        server_slot & slot = *s.slot;
+        if (slot.is_processing() || slot.installing_restore || slot.prompt.tokens.has_media()) {
+            return false;
+        }
+        // the draft context would have to be rolled back with it, and a draft is a standalone context of its own
+        if (ctx_dft != nullptr || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            return false;
+        }
+
+        const size_t n      = slot.prompt.n_tokens();
+        const size_t prefix = (size_t) params_base.pool_active_prefix_tokens;
+        const size_t keep   = std::max(prefix, n > n_more ? n - n_more : 0);
+        if (keep + 1 >= n) {
+            return false; // nothing worth giving back: what is needed is the whole tail
+        }
+
+        // the cells first, and the prompt only if they really went: a memory that refuses leaves the sequence as
+        // it was, and any of them that did go are exactly the ones past `keep` that the cut below drops
+        auto * mem = llama_get_memory(ctx_tgt);
+        const int64_t free_before = llama_memory_n_cells_free(mem);
+        const bool    ok          = llama_memory_seq_rm(mem, s.seq_id, (llama_pos) keep, -1);
+        const int64_t free_after  = llama_memory_n_cells_free(mem);
+        if (!ok && free_after <= free_before) {
+            return false;
+        }
+
+        slot.prompt.tokens.keep_first(keep);
+        slot.prompt.checkpoints.remove_if([&](const auto & ckpt) { return ckpt->n_tokens > (int) keep; });
+        slot.wt_cut((int) keep, prompt_cache ? prompt_cache->group_tokens : 0);
+
+        SRV_INF("[pool-active] trimmed sequence %d to its pinned prefix: %zu -> %zu tokens (%zu cells back for %s)\n",
+                s.seq_id, n, keep, (size_t) (free_after - free_before), why);
+        return true;
+    }
+
+    // [pool-active] rung 1c for the ladders: the live chains PAST the budget, longest idle first, are the ones that
+    // give a tail back. The protected ones keep everything they hold - that is what the budget bought them
+    bool pool_trim_active(size_t n_more, const char * why) {
+        if (params_base.pool_active_turn_gap_ms <= 0 || params_base.pool_active_pin_tokens <= 0) {
+            return false;
+        }
+
+        const auto pinned = seq_pinned();
+        std::vector<server_sequence *> over;
+        for (auto & s : seqs) {
+            if (!seq_active(s) || s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s) ||
+                seq_is_pinned(&s, pinned)) {
+                continue;
+            }
+            over.push_back(&s);
+        }
+        std::sort(over.begin(), over.end(), [](const server_sequence * a, const server_sequence * b) {
+            return a->t_last_used < b->t_last_used;
+        });
+
+        for (auto * s : over) {
+            if (seq_trim_to(*s, n_more, why)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // finished sequences nobody is decoding, cheapest to give up first for `need`
     std::vector<server_sequence *> seq_evictable(seq_need need = SEQ_NEED_ID) {
         std::vector<server_sequence *> res;
@@ -3666,6 +3802,7 @@ private:
             }
             res.push_back(&s);
         }
+        const auto pinned = seq_pinned();
         std::sort(res.begin(), res.end(), [&](const server_sequence * a, const server_sequence * b) {
             // [hint] what the conversation said about its next turn outranks how cheap it is to drop: one
             // that is not coming back goes first (0), one nobody said anything about keeps the order it
@@ -3685,13 +3822,24 @@ private:
             if (ka != kb) {
                 return ka < kb;
             }
+            // [pool-active] a live chain's cells are not the pool's to take while anything else can go: the
+            // conversation is between turns, and the restore this buys is the work the cache tier exists to avoid
+            const bool pa = seq_is_pinned(a, pinned);
+            const bool pb = seq_is_pinned(b, pinned);
+            if (pa != pb) {
+                return pb;
+            }
             const size_t na = seq_prompt(*a).tokens.size();
             const size_t nb = seq_prompt(*b).tokens.size();
-            if ((na == 0) != (nb == 0)) {
-                return na == 0;
-            }
-            if (need == SEQ_NEED_CELLS && na != nb) {
-                return na < nb;
+            if (!pa) {
+                // an empty sequence holds an id and nothing else either way, and cells being what is short, the
+                // shallowest finished conversation goes first rather than one deep victim that costs the most
+                if ((na == 0) != (nb == 0)) {
+                    return na == 0;
+                }
+                if (need == SEQ_NEED_CELLS && na != nb) {
+                    return na < nb;
+                }
             }
             return a->t_last_used < b->t_last_used;
         });
@@ -5028,8 +5176,13 @@ private:
 
         // a state the cache refuses is skipped on the first pass; if every candidate is refused the LRU one goes
         // anyway, as the launch path always did, because refusing the request is worse
+        const auto pinned = seq_pinned();
         for (int pass = 0; pass < 2; ++pass) {
             for (auto * s : seq_evictable()) {
+                // [pool-active] an id is not worth a live chain: this request waits for a turn to finish instead
+                if (params_base.pool_active_turn_gap_ms > 0 && seq_is_pinned(s, pinned)) {
+                    continue;
+                }
                 id = s->seq_id;
                 if (seq_evict(*s, /*force*/ pass == 1, why)) {
                     return id;
@@ -5286,6 +5439,7 @@ private:
             return false;
         }
 
+        const auto pinned = seq_pinned();
         for (auto * s : seq_evictable(SEQ_NEED_CELLS)) {
             if (seq_prompt(*s).tokens.empty()) {
                 continue;
@@ -5293,8 +5447,40 @@ private:
             if (keep != nullptr && s->slot == keep) {
                 continue;
             }
+            // [pool-active] a live chain is not a victim: the request that needs the cells waits for one of its
+            // turns to finish, or a chain past the budget gives a tail back instead (pool_trim_active)
+            if (params_base.pool_active_turn_gap_ms > 0 && seq_is_pinned(s, pinned)) {
+                continue;
+            }
             if (seq_evict(*s, force, why, SEQ_NEED_CELLS)) {
+                // [pool-active] who went and who was spared, with the figures the choice was made from
+                if (params_base.pool_active_turn_gap_ms > 0 && !pinned.empty()) {
+                    size_t kept_cells = 0;
+                    for (const auto * p : pinned) {
+                        kept_cells += seq_prompt(*p).tokens.size();
+                    }
+                    SRV_INF("[pool-active] took sequence %d (%zu tokens, quiet %.1f s) and kept %zu live chain(s) "
+                            "holding %zu cells (%s)\n",
+                            s->seq_id, seq_prompt(*s).tokens.size(),
+                            (ggml_time_us() - s->t_last_used) / 1e6, pinned.size(), kept_cells, why);
+                }
                 return true;
+            }
+        }
+
+        // [pool-active] nothing else could go and a live chain was kept: say so once a second, it is the state the
+        // pool is in while a sibling waits for one of those chains to finish a turn
+        if (params_base.pool_active_turn_gap_ms > 0 && !pinned.empty()) {
+            const int64_t now = ggml_time_ms();
+            if (t_last_active_kept_ms == 0 || now - t_last_active_kept_ms >= 1000) {
+                t_last_active_kept_ms = now;
+                size_t held = 0;
+                for (const auto * s : pinned) {
+                    held += seq_prompt(*s).tokens.size();
+                }
+                SRV_INF("[pool-active] kept %zu live chain(s) holding %zu cells (%s); it waits for one of their turns\n",
+                        pinned.size(), held, why);
+                SRV_DBG("%s", "__TEST_TAG_POOL_ACTIVE_KEPT__\n");
             }
         }
 
@@ -5304,6 +5490,11 @@ private:
     // rung 1b: a yielded generation that holds cells while waiting for a seat gives them up
     bool pool_offload_waiting() {
         if (!params_base.kv_unified) {
+            return false;
+        }
+        // [pool-active] a yielded generation IS a request in flight: under the flag its cells are not taken for a
+        // sibling's room, the sibling waits for a turn to finish
+        if (params_base.pool_active_turn_gap_ms > 0) {
             return false;
         }
 
@@ -5484,8 +5675,13 @@ private:
                 // room comes from a running generation finishing, and the residents are worth more waiting
                 {
                     size_t reach = pool_cells_free();
+                    const auto pinned = seq_pinned();
                     for (const auto & o : seqs) {
                         if (o.seq_id >= 0 && !o.offloaded() && !o.mid_flight() && !seq_running(o)) {
+                            // [pool-active] a live chain is not room the restore can count on
+                            if (params_base.pool_active_turn_gap_ms > 0 && seq_is_pinned(&o, pinned)) {
+                                continue;
+                            }
                             reach += seq_prompt(o).tokens.size();
                         }
                     }
@@ -5546,9 +5742,25 @@ private:
                 n += slot.prompt.n_tokens();
             }
         }
+        const auto pinned = seq_pinned();
         for (const auto & s : seqs) {
             if (s.seq_id < 0 || s.offloaded() || s.slot == &keep) {
                 continue;
+            }
+            // [pool-active] a live chain keeps its cells, but a chain PAST the budget can still give its tail
+            // back: that tail is reachable, its pinned prefix is not
+            if (params_base.pool_active_turn_gap_ms > 0) {
+                if (seq_is_pinned(&s, pinned)) {
+                    continue;
+                }
+                if (seq_active(s) && !s.mid_flight() && !seq_running(s) && !seq_installing(s)) {
+                    const size_t held = seq_prompt(s).tokens.size();
+                    const size_t pref = (size_t) std::max(0, params_base.pool_active_prefix_tokens);
+                    if (s.slot != nullptr && held > pref + 1) {
+                        n += held - pref;
+                        continue;
+                    }
+                }
             }
             // [pool-restore] a generation that yielded its seat and waits resident holds cells it gives up
             // with one copy (rung 1b, pool_offload_waiting). Measured 2026-10-07 on GLM: two of them held
@@ -5594,6 +5806,10 @@ private:
         if (params_base.pool_admit_policy == 0) {
             return false;
         }
+        // [pool-active] never a running session, whatever the admission policy
+        if (params_base.pool_active_turn_gap_ms > 0) {
+            return false;
+        }
         (void) asker;
         return victim.n_gen_floor <= 0 || (int64_t) victim.stats.n_gen >= victim.n_gen_floor;
     }
@@ -5613,9 +5829,10 @@ private:
 
         // [pool-admit] under the default policy a restore does not take a running generation: it is refused here
         // and this conversation prefills instead, waiting behind the runners - the newcomer pays, not the runner
-        if (params_base.pool_admit_policy == 0) {
-            SRV_INF("[pool-admit] %zu more cells for %s: refused, no running generation is suspended under --pool-admit wait\n",
-                    n_more, why);
+        if (params_base.pool_admit_policy == 0 || params_base.pool_active_turn_gap_ms > 0) {
+            SRV_INF("[pool-admit] %zu more cells for %s: refused, no running generation is suspended under %s\n",
+                    n_more, why, params_base.pool_active_turn_gap_ms > 0 ? "--pool-active-turn-gap-ms" :
+                                                                         "--pool-admit wait");
             return false;
         }
 
@@ -5676,6 +5893,10 @@ private:
         if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() || slot.prompt.n_tokens() <= 0) {
             return false;
         }
+        // [pool-active] a prefill in progress is a request in flight, and its rows in the KV are its own work
+        if (!pool_may_move_slot(slot)) {
+            return false;
+        }
         if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT &&
             slot.state != SLOT_STATE_STARTED) {
             return false;
@@ -5709,7 +5930,11 @@ private:
                 return true;
             }
         }
-
+        // [pool-active] rung 1c: nothing but live chains is left, so one that is past the pin budget gives its
+        // tail back rather than the whole conversation going
+        if (pool_trim_active(n_more, why)) {
+            return true;
+        }
         // [pool-admit] the rungs that move a computing slot. `quantum` keeps the order it always had: any running
         // generation, the asker included, largest first, then a parked prefill. `wait` takes no runner for another
         // job's room at all - it parks a prefill, and only then moves the asker itself, which cannot help but is
@@ -5916,6 +6141,15 @@ private:
                 if (n_more == 0) {
                     return true;
                 }
+            }
+        }
+
+        // [pool-active] rung 1c: a live chain past the pin budget gives its tail back and keeps its prefix
+        while (n_more > 0 && pool_trim_active(n_more, why)) {
+            SRV_INF("[pool-active] %s: gave a live chain's tail back for it (%zu more cells were needed)\n", why, n_more);
+            n_more = need_more();
+            if (n_more == 0) {
+                return true;
             }
         }
 

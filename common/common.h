@@ -526,6 +526,14 @@ struct common_params {
     bool    pool_free_idle_first  = false;
     int32_t pool_admit_policy     = 0;     // [pool-admit] 0 = the newcomer waits, 1 = the runner is suspended for it
     int32_t pool_turn_tokens      = 0;     // [pool-admit] tokens a resumed generation may run before it can be taken again (0 = off)
+    // [pool-active] a conversation whose last request finished within this many ms is a live turn chain: the pool
+    // does not take its cells to seat a sibling. 0 = off (the eviction order is the one it always was)
+    int32_t pool_active_turn_gap_ms    = 0;
+    // [pool-active] the cells the live chains may hold between them (most recently active first); past it a chain
+    // is not protected and gives its tail back (keeps its pinned prefix) rather than its whole context. 0 = no budget
+    int32_t pool_active_pin_tokens     = 0;
+    // [pool-active] the prefix a chain trimmed past the budget keeps: the part every turn of the chain needs again
+    int32_t pool_active_prefix_tokens  = 8192;
     int32_t pool_grow_refuse_ms   = 250;   // [pool] how long a refused grow is remembered (0 = re-price it every tick)
     // [pool-restore-evict] a restore refused by the launch ladder keeps driving the batch path's own routine
     // (pool_make_room) for itself until the record fits or nothing can move. see --pool-restore-evict

@@ -3461,6 +3461,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_TURN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-active-turn-gap-ms"}, "N",
+            string_format(
+                "[pool-active] a conversation whose last request finished within N ms is a live turn chain: the pool does\n"
+                "not take its cells to seat a sibling, it takes the longest-idle conversation first, and a request with\n"
+                "nothing but live chains to move waits instead. 0 = off. (default: %d)",
+                params.pool_active_turn_gap_ms),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-active-turn-gap-ms\n");
+                }
+                params.pool_active_turn_gap_ms = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_ACTIVE_TURN_GAP_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
+            {"--pool-active-pin-tokens"}, "N",
+            string_format(
+                "[pool-active] the cells the live chains may hold between them, most recently active first; a chain past\n"
+                "it is not protected and gives its tail back (keeping --pool-active-prefix-tokens) rather than its whole\n"
+                "context. 0 = no budget: every live chain keeps all its cells. (default: %d)",
+                params.pool_active_pin_tokens),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-active-pin-tokens\n");
+                }
+                params.pool_active_pin_tokens = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_ACTIVE_PIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
+            {"--pool-active-prefix-tokens"}, "N",
+            string_format(
+                "[pool-active] the prefix a live chain trimmed past its pin budget keeps: the part of the conversation\n"
+                "every one of its turns needs again. (default: %d)", params.pool_active_prefix_tokens),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-active-prefix-tokens\n");
+                }
+                params.pool_active_prefix_tokens = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_ACTIVE_PREFIX_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-grow-refuse-ms"}, "N",
             string_format(
                 "[pool] remember a refused grow for this long instead of pricing it again on every tick; a pool at the\n"
