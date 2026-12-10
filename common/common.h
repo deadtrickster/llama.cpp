@@ -824,6 +824,12 @@ struct common_params {
     // checkpoints, the suspended generations' copies and the freed slabs still mapped - measured so that the number
     // is live + pooled + staging, the same figure [mem] prints. 0 = off, which is exactly today's behaviour
     int32_t host_ram_budget_mib = 0;
+    // [pool-suspend] a ceiling on the host bytes the suspended generations hold: the copies the sequence registry
+    // keeps for conversations off their seat, which neither --cache-ram nor --host-ram-budget-mib counts (a copy is a
+    // vector, not a state buffer) and which production grows to 30-44 GiB across seven sequences. Over it the oldest
+    // copy is written down and given back; if that yields nothing the copy is not made and the asker waits.
+    // 0 = off, which is exactly today's behaviour
+    int32_t pool_suspend_host_max_mib = 0;
     // [wear] keep a superseded record's checkpoint states for the longer record that replaced it, up to N depths,
     // newest first. A dead record is the only namer of the states it named, so they become punchable, and the
     // conversation's next record writes the same state again to name that depth (measured: 148 of 311 states written
