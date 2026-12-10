@@ -7728,7 +7728,44 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    supersede_contained(prompt);
+    // remove any cached prompts that are fully contained in the current prompt
+    for (auto it = states.begin(); it != states.end();) {
+        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+
+        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+            if (it->writing && !it->spilled()) {
+                // the write is still running and there is no file yet: this entry is the only thing that will ever
+                // name the one on its way, and the row groups its writer thread appends are named by nothing else.
+                // Erasing it here makes the write an orphan the moment it lands - the file is unlinked, the groups
+                // sit at zero references - so the copy was wear nothing asked for. Every other picker of a victim
+                // (lru_find_inactive_first, trim_disk, release_superseded) passes a writing entry by; this loop is
+                // the one that did not. It goes on the next pass, when its file exists and the branch below keeps it
+                SRV_TRC(" - keeping the entry of %d tokens with its write still in flight\n", len);
+                ++it;
+                continue;
+            }
+
+            if (it->spilled()) {
+                // not gone for good yet: the longer snapshot that supersedes it reaches disk at the next
+                // mirror or eviction, and until then this file is the only copy a crash leaves. it stays as
+                // a disk-only index entry; spill() of the longer one releases it (release_superseded)
+                SRV_TRC(" - keeping the file of obsolete cached prompt with length %d as a disk-only index entry\n", len);
+                it->data = {};
+                it->prompt.checkpoints.clear();
+                it->prompt.pinned_n_tokens.clear();
+                it->prompt.turn_start_n_tokens.clear();
+                it->resident = false;
+                ++it;
+                continue;
+            }
+
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
+
+            it = erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     if (limit_size > 0) {
         // make room before allocating, measured as the slabs the tier maps: a buffer's capacity is what RSS sees
@@ -7786,88 +7823,6 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.data        =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
-        },
-        /*.spill_path  =*/ {},
-        /*.spill_bytes =*/ 0,
-        /*.resident    =*/ true,
-        /*.t_last_used =*/ ggml_time_us(),
-        /*.uid         =*/ 0,
-        /*.writing     =*/ false,
-        /*.write_release =*/ false,
-        /*.degrade_level =*/ 0,
-        /*.spilled_checkpoints =*/ {},
-        /*.spilled_ckpt_bytes  =*/ {},
-    });
-
-    return &states.back();
-}
-
-void server_prompt_cache::supersede_contained(const server_prompt & prompt) {
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            if (it->writing && !it->spilled()) {
-                // the write is still running and there is no file yet: this entry is the only thing that will ever
-                // name the one on its way, and the row groups its writer thread appends are named by nothing else.
-                // Erasing it here makes the write an orphan the moment it lands - the file is unlinked, the groups
-                // sit at zero references - so the copy was wear nothing asked for. Every other picker of a victim
-                // (lru_find_inactive_first, trim_disk, release_superseded) passes a writing entry by; this loop is
-                // the one that did not. It goes on the next pass, when its file exists and the branch below keeps it
-                SRV_TRC(" - keeping the entry of %d tokens with its write still in flight\n", len);
-                ++it;
-                continue;
-            }
-
-            if (it->spilled()) {
-                // not gone for good yet: the longer snapshot that supersedes it reaches disk at the next
-                // mirror or eviction, and until then this file is the only copy a crash leaves. it stays as
-                // a disk-only index entry; spill() of the longer one releases it (release_superseded)
-                SRV_TRC(" - keeping the file of obsolete cached prompt with length %d as a disk-only index entry\n", len);
-                it->data = {};
-                it->prompt.checkpoints.clear();
-                it->prompt.pinned_n_tokens.clear();
-                it->prompt.turn_start_n_tokens.clear();
-                it->resident = false;
-                ++it;
-                continue;
-            }
-
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-server_prompt_cache_state * server_prompt_cache::adopt(const server_prompt & prompt, common_state_buf main, common_state_buf drft) {
-    if (main.empty()) {
-        return nullptr;
-    }
-
-    // the entry alloc() would refuse, from bytes that are already mapped: the caller keeps its own reference, so
-    // nothing here depends on the write that follows landing
-    if (contains(prompt)) {
-        return nullptr;
-    }
-
-    supersede_contained(prompt);
-
-    states.push_back({
-        /*.prompt =*/ {
-            /*.tokens              =*/ prompt.tokens.clone(),
-            /*.checkpoints         =*/ prompt.checkpoints,
-            /*.lora                =*/ prompt.lora,
-            /*.pinned_n_tokens     =*/ prompt.pinned_n_tokens,
-            /*.preamble_pin        =*/ prompt.preamble_pin,
-            /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
-            /*.deep_reuse          =*/ prompt.deep_reuse,
-        },
-        /*.data        =*/ {
-            /*.main =*/ std::move(main),
-            /*.drft =*/ std::move(drft),
         },
         /*.spill_path  =*/ {},
         /*.spill_bytes =*/ 0,

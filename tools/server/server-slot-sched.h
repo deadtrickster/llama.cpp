@@ -1125,15 +1125,6 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft,
                                       bool refuse_when_full = true);
 
-    // [suspended-flush] the same entry alloc() builds, from buffers the caller already holds: the payload is shared,
-    // not copied (common_state_buf counts references), and the tier's limits are not consulted, because those bytes
-    // are mapped already. Null when some entry holds the prompt in full
-    server_prompt_cache_state * adopt(const server_prompt & prompt, common_state_buf main, common_state_buf drft);
-
-    // retire the entries `prompt` covers in full: erased, or kept as disk-only index entries while their file is the
-    // only copy. The loop alloc() runs before it takes a new state, and adopt() with it
-    void supersede_contained(const server_prompt & prompt);
-
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
