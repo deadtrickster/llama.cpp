@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include <cstdlib>
 #include "graph.cuh"
 #include "dsv4-hc.cuh"
 #include "binbcast.cuh"
@@ -873,6 +874,30 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     }
 
     return true;
+}
+
+// The Strata MoE chain declines silently - the graph just runs unfused - so the matcher reports the
+// rule that said no under GGML_HIP_STRATA_MOE_DEBUG, once per reason (the reasons are literals, so
+// the pointers dedupe them).  A flag that is set and does nothing is a mystery otherwise.
+static void strata_moe_fused_no(const ggml_tensor * down, const char * why, int cc) {
+    static const bool on = getenv("GGML_HIP_STRATA_MOE_DEBUG") != nullptr;
+    if (!on) {
+        return;
+    }
+    static const char * seen[12];
+    static int           n_seen = 0;
+    for (int k = 0; k < n_seen; ++k) {
+        if (seen[k] == why) {
+            return;
+        }
+    }
+    if (n_seen < 12) {
+        seen[n_seen++] = why;
+    }
+    const ggml_tensor * w = down->src[0];
+    GGML_LOG_INFO("strata-moe fused: declined (%s): cc = %d, down %s, k = %d, m = %d, %d experts, %d used,"
+                  " %d tokens\n", why, cc, ggml_type_name(w->type), (int) w->ne[0], (int) w->ne[1],
+                  (int) w->ne[2], (int) down->src[2]->ne[0], (int) down->src[1]->ne[2]);
 }
 
 // the fused mat-vec kernels read a bias with the element strides of the result
@@ -2501,23 +2526,38 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // and the GLU are not computed at all.  That is what ggml_can_fuse_subgraph_ext is for here: it
     // says each of the three intermediates has no use outside these four nodes and is not a graph
     // output.  Four nodes, so three are skipped and the down's own write is the chain's only output.
-    if (node->op == GGML_OP_MUL_MAT_ID &&
-        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID },
-                               { i + 3 })) {
-        ggml_tensor * glu  = cgraph->nodes[i + 2];
-        ggml_tensor * down = cgraph->nodes[i + 3];
+    //
+    // A chain that is declined here is silent - the graph just runs unfused - so the reasons are
+    // printed under GGML_HIP_STRATA_MOE_DEBUG, once per reason: the person who set the flag and does
+    // not see the dispatch line needs the rule that said no, not a mystery.
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID },
+                                    { i + 3 })) {
+            strata_moe_fused_no(node, "the four nodes are not adjacent and dead", cc);
+        } else {
+            ggml_tensor * glu  = cgraph->nodes[i + 2];
+            ggml_tensor * down = cgraph->nodes[i + 3];
 
-        // build_moe_ffn emits the up first, so the graph order is not the GLU's src order: the two
-        // MUL_MAT_IDs only have to be the GLU's sources, and the roles come from the GLU itself.
-        const bool sources = (glu->src[0] == cgraph->nodes[i] || glu->src[0] == cgraph->nodes[i + 1]) &&
-                             (glu->src[1] == cgraph->nodes[i] || glu->src[1] == cgraph->nodes[i + 1]) &&
-                             down->src[1] == glu;
+            // build_moe_ffn emits the up first, so the graph order is not the GLU's src order: the two
+            // MUL_MAT_IDs only have to be the GLU's sources, and the roles come from the GLU itself.
+            const bool sources = (glu->src[0] == cgraph->nodes[i] || glu->src[0] == cgraph->nodes[i + 1]) &&
+                                 (glu->src[1] == cgraph->nodes[i] || glu->src[1] == cgraph->nodes[i + 1]) &&
+                                 down->src[1] == glu;
 
-        if (sources && ggml_cuda_strata_moe_fused_ok(down, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
-            int out_nodes[] = { i + 3 };
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_nodes, 1)) {
-                ggml_cuda_mul_mat_id_strata_fused(*cuda_ctx, down);
-                return 3;
+            const char * why = nullptr;
+            if (!sources) {
+                strata_moe_fused_no(down, "the GLU's sources are not the two MUL_MAT_IDs", cc);
+            } else if (!ggml_cuda_strata_moe_fused_ok(down, cc, &why)) {
+                strata_moe_fused_no(down, why != nullptr ? why : "the chain does not match the port", cc);
+            } else {
+                int out_nodes[] = { i + 3 };
+                if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_nodes, 1)) {
+                    strata_moe_fused_no(down, "the down's write overlaps a live source", cc);
+                } else {
+                    ggml_cuda_mul_mat_id_strata_fused(*cuda_ctx, down);
+                    return 3;
+                }
             }
         }
     }
