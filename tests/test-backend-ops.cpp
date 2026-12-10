@@ -5689,6 +5689,103 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV, state form: reads x and the conv history in place and writes the state cells.
+// The conv output (silu'd when `silu`, which lets the backend fuse the two) and the cells are
+// concatenated so both are compared against the reference.
+struct test_ssm_conv_state : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne_x;    // {d_inner, n_t, n_s, 1}
+    const int64_t K;
+    const int64_t n_hist;                 // columns of the channel-major history (0: time-major past)
+    const int64_t n_d;                    // cell columns, K-1 .. K-1+n_t
+    const bool alias;                     // the cells are the row the history is read from
+    const bool non_cont;
+    const bool silu;                      // silu the conv output, which the backend fuses into the kernel
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SSM_CONV_STATE";
+    }
+
+    // the fused silu case has to run as one graph: the backend only fuses a graph it computes whole
+    bool run_whole_graph() override { return silu; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type, ne_x, K, n_hist, n_d, alias, non_cont, silu);
+    }
+
+    test_ssm_conv_state(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne_x = {1024, 64, 1, 1},
+            int64_t K = 4, int64_t n_hist = 0, int64_t n_d = 0, bool alias = false, bool non_cont = false,
+            bool silu = false)
+        : type(type), ne_x(ne_x), K(K), n_hist(n_hist), n_d(n_d), alias(alias), non_cont(non_cont), silu(silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t C  = ne_x[0];
+        const int64_t Ts = ne_x[1];
+        const int64_t S  = ne_x[2];
+        const int64_t P  = K - 1;
+        const int64_t nd = n_hist > 0 ? (n_d > 0 ? n_d : P) : P;
+
+        ggml_tensor * x;
+        if (non_cont) {
+            // the qkv_mixed view: a row stride that spans the z rows the matmul also wrote
+            ggml_tensor * x_full = ggml_new_tensor_4d(ctx, type, C, 2*Ts, S, 1);
+            x = ggml_view_3d(ctx, x_full, C, Ts, S, 2*x_full->nb[1], x_full->nb[2], 0);
+        } else {
+            x = ggml_new_tensor_4d(ctx, type, C, Ts, S, 1);
+        }
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, type, K, C, 1, 1);
+
+        // past and the cells as the qwen4exp builder views them: the time-major conv state row, or the
+        // channel-major history row with the column list; `alias` puts the cells on the bytes past reads
+        ggml_tensor * past;
+        ggml_tensor * cell;
+        ggml_tensor * idx = nullptr;
+        if (n_hist > 0) {
+            const int64_t n_rows = alias ? n_hist : n_hist + nd;
+            ggml_tensor * cache = ggml_new_tensor_3d(ctx, type, C, n_rows, S);
+            past = ggml_view_3d(ctx, cache, C, n_hist, S, cache->nb[1], cache->nb[2], 0);
+            cell = ggml_view_3d(ctx, cache, C, nd, S, cache->nb[1], cache->nb[2],
+                    alias ? 0 : n_hist*C*ggml_element_size(cache));
+            idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, P, S);
+        } else {
+            // {d_conv - 1, C, S}: the cells are the last nd columns of the same row shape
+            cell = ggml_new_tensor_3d(ctx, type, nd, C, S);
+            past = alias ? cell : ggml_new_tensor_3d(ctx, type, P, C, S);
+        }
+
+        ggml_tensor * conv = ggml_ssm_conv_state(ctx, x, w, past, idx, cell);
+        if (silu) {
+            conv = ggml_silu(ctx, conv);
+        }
+
+        ggml_tensor * cells = ggml_cpy(ctx, cell,
+                ggml_new_tensor_3d(ctx, type, cell->ne[0], cell->ne[1], cell->ne[2]));
+        return ggml_concat(ctx,
+                ggml_reshape_1d(ctx, conv, ggml_nelements(conv)),
+                ggml_reshape_1d(ctx, cells, ggml_nelements(cells)), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // the window columns must be real columns of the history: consecutive ones, like n_rep + c
+        const int64_t P = K - 1;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<int32_t> data(ggml_nelements(t), 0);
+            for (int64_t s = 0; s < t->ne[1]; ++s) {
+                for (int64_t j = 0; j < t->ne[0]; ++j) {
+                    data[j + t->ne[0]*s] = (int32_t) ((s + j) % (n_hist - P + 1));
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -13779,6 +13876,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
+
+    // ssm_conv state form: the window is read out of past and the cells are written by the op. The
+    // prefill sizes cross the kernel's 256-token chunk boundary (515), and `alias` is the production
+    // shape where the cells are the very row past is read from.
+    for (int64_t d_conv : {2, 4, 7}) {
+        for (int64_t d_inner : {1024, 2048}) {
+            for (int64_t n_t : {1, 5, 64, 515}) {
+                for (int alias : {0, 1}) {
+                    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {d_inner, n_t, 1, 1}, d_conv, 0, 0, alias != 0, false));
+                }
+            }
+            // the replay layout: n_hist = (K-1) + n_rs_seq + 1 columns, the window picked by the column list
+            const int64_t n_hist = d_conv - 1 + 5;
+            for (int64_t n_t : {1, 2, 3, 64}) {
+                test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {d_inner, n_t, 2, 1}, d_conv, n_hist, d_conv - 1, true,  false));
+                test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {d_inner, n_t, 2, 1}, d_conv, n_hist, d_conv - 1, false, false));
+            }
+            test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {d_inner, 3, 1, 1}, d_conv, n_hist, 3 + d_conv - 1, true, false)); // keep
+            test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {d_inner, 64, 1, 1}, d_conv, 0, 0, false, true)); // x not contiguous
+        }
+    }
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {10240, 515, 1, 1}, 4, 0, 0, true, false));       // qwen4exp prefill, state row
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {10240, 515, 1, 1}, 4, 8, 3, true, false));       // + replay, commit
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {10240, 5,   1, 1}, 4, 8, 8, true, false));       // decode, keep
+    // the production graph silus the conv output: {SSM_CONV, UNARY} fuses and the kernel writes silu itself
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {10240, 515, 1, 1}, 4, 0, 0, true, false, true));
+    test_cases.emplace_back(new test_ssm_conv_state(GGML_TYPE_F32, {10240, 5,   1, 1}, 4, 8, 8, true, false, true));
 
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
