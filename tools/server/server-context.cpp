@@ -3709,10 +3709,6 @@ private:
         return std::find(pinned.begin(), pinned.end(), s) != pinned.end();
     }
 
-    bool seq_is_pinned(const server_sequence & s) const {
-        return seq_is_pinned(&s, seq_pinned());
-    }
-
     // [pool-active] is this slot's work the pool's to move for another job's room? Under the flag, never while the
     // slot is driving a request: the asker waits for it to finish instead of the runner paying a copy
     bool pool_may_move_slot(const server_slot & slot) const {
@@ -5896,8 +5892,10 @@ private:
         if (&slot == keep || !slot.is_processing() || !slot.task || !slot.bound() || slot.prompt.n_tokens() <= 0) {
             return false;
         }
-        // [pool-active] a prefill in progress is a request in flight, and its rows in the KV are its own work
-        if (!pool_may_move_slot(slot)) {
+        // [pool-active] a prefill in progress is a request in flight, and its rows in the KV are its own work: under
+        // the flag a slot is never parked for a SIBLING's room. The asker parking itself is the wait itself, and
+        // with nothing else movable it is the only alternative to the newcomer failing (see below)
+        if (!pool_may_move_slot(slot) && &slot != asker) {
             return false;
         }
         if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT &&
@@ -5907,7 +5905,10 @@ private:
         if (slot.task->is_parent() || slot.task->is_child()) {
             return false;
         }
-        if (params_base.pool_admit_policy == 0 && &slot == asker) {
+        // [pool-active] under the flag the asker's own prefill is what waits: it gives back the cells it has, the
+        // running chain decodes, and its prefill resumes. Refusing it as well would leave the pool with nothing to
+        // move and nothing decoding, which the loop answers by failing the deepest waiter
+        if (params_base.pool_admit_policy == 0 && params_base.pool_active_turn_gap_ms <= 0 && &slot == asker) {
             return false;
         }
         return true;

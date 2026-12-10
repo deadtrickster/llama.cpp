@@ -3492,7 +3492,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             {"--pool-active-prefix-tokens"}, "N",
             string_format(
                 "[pool-active] the prefix a live chain trimmed past its pin budget keeps: the part of the conversation\n"
-                "every one of its turns needs again. (default: %d)", params.pool_active_prefix_tokens),
+                "every one of its turns needs again. 0 = never trim a tail. (default: %d)", params.pool_active_prefix_tokens),
             [](common_params & params, int value) {
                 if (value < 0) {
                     throw std::invalid_argument("error: invalid value for --pool-active-prefix-tokens\n");
