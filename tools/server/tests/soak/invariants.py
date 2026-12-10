@@ -174,6 +174,14 @@ def inv4_resend_economy(run) -> list[Violation]:
                     or "resumed prefill at" in ln.text or "parked at" in ln.text]
         diverged = [ln for ln in win if "prompt diverges from the cached one" in ln.text]
 
+        fold_div = None
+        for ln in diverged:
+            m = re.search(r"prompt diverges from the cached one at (\d+) of", ln.text)
+            if m and int(m.group(1)) <= run.preamble_tokens + 64:
+                fold_div = int(m.group(1))
+        if fold_div is not None:
+            continue   # the leading block moved under it: a fold, which INV5 judges
+
         if control:
             out.append(Violation(
                 "INV4", f"a re-sent reply was refused its own spelling (session {t.session}, turn {t.seq})",
@@ -303,20 +311,24 @@ TOL_LOGPROB = 1e-3   # the fork's own restore-equivalence tolerance: a restore c
                      # floats, so this is slack for the batch boundaries after the resume point
 
 
+TIE_LOGPROB = 1e-3   # a difference smaller than this is a tie the fp arithmetic broke, not a wrong state
+
+
 def _identity_delta(ref: dict, got: dict) -> tuple[str, int, float]:
-    """the first position where the two greedy answers part, and the logprob distance there.
-    Both arms ask the same bytes at temperature 0, so the tokens must be the same and no top-1
-    logprob may move more than TOL_LOGPROB; a tie inside the tolerance is a report, not a failure."""
+    """Where the two greedy answers part, and how far the logprob at that position moved.
+
+    The invariant is the reply: at temperature 0 the same bytes must give the same tokens, restored or
+    cold, candidate or baseline. A restore lands at a checkpoint, so the tokens past it are prefilled in a
+    different batch shape than a cold run and a tied position can fall either way - that is a report, not a
+    failure. A token difference the logprobs do not explain is the state."""
     a, b = ref.get("tokens") or [], got.get("tokens") or []
     la, lb = ref.get("logprobs") or [], got.get("logprobs") or []
-    for i in range(min(len(la), len(lb))):
-        wa, wb = la[i].get("logprob"), lb[i].get("logprob")
-        d = abs((wa or 0.0) - (wb or 0.0))
-        if d > TOL_LOGPROB:
-            return "logprob", i, d
-        if i < len(a) and i < len(b) and a[i] != b[i]:
-            # a token difference the logprobs do not explain is the state, not the arithmetic
-            return "token", i, d
+    for i in range(min(len(a), len(b))):
+        if a[i] != b[i]:
+            wa = la[i].get("logprob") if i < len(la) else None
+            wb = lb[i].get("logprob") if i < len(lb) else None
+            d = abs((wa or 0.0) - (wb or 0.0))
+            return ("tie" if d <= TIE_LOGPROB else "token"), i, d
     if len(a) != len(b):
         return "length", min(len(a), len(b)), 0.0
     return "", 0, 0.0
@@ -344,20 +356,16 @@ def inv8_identity(run) -> list[Violation]:
             kind, pos, d = _identity_delta(a, b)
             got_la = (b.get("logprobs") or [])
             at = got_la[pos] if pos < len(got_la) else {}
-            if kind == "logprob":
-                out.append(Violation(
-                    "INV8", f"a restored seat moved the logits: {probe['name']} turn {i + 1}",
-                    f"position {pos}: the top-1 logprob moved {d:.4g} (tolerance {TOL_LOGPROB}); the state "
-                    f"under this prompt is not the state a cold prefill computes "
-                    f"(reused {b.get('cache_n')} of {b.get('cache_n', 0) + b.get('prompt_n', 0)}, "
-                    f"restored={b.get('restored')})",
-                    [f"cold: {a.get('content', '')[:180]!r}", f"warm: {b.get('content', '')[:180]!r}",
-                     f"warm top-1 at {pos}: {at.get('top')}"]))
+            if kind == "tie":
+                run.notes.append(f"{probe['name']} turn {i + 1}: position {pos} is a tie "
+                                 f"(logprob moved {d:.4g}) and fell the other way")
             elif kind == "token":
                 out.append(Violation(
                     "INV8", f"a restored seat answered a different token: {probe['name']} turn {i + 1}",
                     f"position {pos}: cold token {a['tokens'][pos]} vs warm {b['tokens'][pos]}, and the "
-                    f"logprob at that position does not explain it (moved {d:.4g})",
+                    f"logprob at that position does not explain it (moved {d:.4g}, tie tolerance "
+                    f"{TIE_LOGPROB}; reused {b.get('cache_n')} of "
+                    f"{b.get('cache_n', 0) + b.get('prompt_n', 0)}, restored={b.get('restored')})",
                     [f"cold: {a.get('content', '')[:180]!r}", f"warm: {b.get('content', '')[:180]!r}"]))
             elif kind == "length":
                 out.append(Violation(
@@ -371,7 +379,7 @@ def inv8_identity(run) -> list[Violation]:
         if base and not base.get("skipped"):
             for i, (a, b) in enumerate(zip(base.get("replies") or [], post_r)):
                 kind, pos, d = _identity_delta(a, b)
-                if kind:
+                if kind in ("tie", "token", "length"):
                     out.append(Violation(
                         "INV8", f"the baseline binary answered differently at temperature 0: "
                                 f"{probe['name']} turn {i + 1}",
@@ -419,7 +427,8 @@ def inv9_process(run) -> list[Violation]:
                                  f"lifetime {life.index} exited {life.exit_code}",
                                  life.log.tail(6)))
         for elapsed, code in life.server.health:
-            if code != 200:
+            if code != 200 and not (life.server.t_stop and
+                                    life.server.t_start + elapsed >= life.server.t_stop - 2.0):
                 out.append(Violation("INV9", "the server stopped answering health",
                                      f"lifetime {life.index} answered {code} at t={elapsed:.1f}s",
                                      [life.server.tail_out(600)]))

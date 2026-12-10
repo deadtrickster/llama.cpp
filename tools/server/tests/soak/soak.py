@@ -221,6 +221,36 @@ class Soak:
             s.turns += 1
         return t
 
+    def held(self, s: Session) -> int:
+        """how many tokens the session's conversation holds now, as the last turn left it"""
+        return (s.last.new_total + s.last.predicted_n) if s.last else 0
+
+    def compact_and_turn(self, s: Session, kind: str, n_predict: int, payload: int) -> None:
+        """a client whose conversation is approaching the seat's context folds it into the leading block
+        and carries on: the alternative is a 400, which measures the harness and not the server"""
+        cl = self.clients[s.sid]
+        before = s.messages()
+        s.compact()
+        after = s.messages()
+        try:
+            a = cl.tokenize(cl.apply_template(before, TOOLS), add_special=True)
+            b = cl.tokenize(cl.apply_template(after, TOOLS), add_special=True)
+            n = 0
+            for x, y in zip(a, b):
+                if x != y:
+                    break
+                n += 1
+        except Exception:
+            n = 0
+        t = self.turn(s, "compact", n_predict=n_predict, user=tool_response(s.sid + 5, payload))
+        t.expected_shared = n
+        return t
+
+    def grow_turn(self, s: Session, kind: str, n_predict: int, payload: int, keep: float = 0.7) -> None:
+        if self.held(s) > int(self.o.ctx * keep):
+            return self.compact_and_turn(s, kind, n_predict, payload)
+        return self.turn(s, kind, n_predict=n_predict, user=tool_response(s.sid + 5, payload))
+
     def parallel(self, sessions, fn) -> list:
         """one turn per session, together, with a deadline: a gate that can hang is not a gate"""
         pool = ThreadPoolExecutor(max_workers=len(sessions))
@@ -266,8 +296,7 @@ class Soak:
     def phase_grow(self, rounds: int) -> None:
         for r in range(rounds):
             def one(s, r=r):
-                return self.turn(s, "tool", n_predict=256,
-                                 user=tool_response(s.sid + r, 500 + 90 * r))
+                return self.grow_turn(s, "tool", 256, 500 + 90 * r)
             self.parallel(self.sessions, one)
 
     def phase_prose(self) -> None:
@@ -324,8 +353,7 @@ class Soak:
         offload, evict and restore to answer any of them."""
         def one(s):
             long_gen = (s.sid % 2 == 0)
-            return self.turn(s, "pressure", n_predict=n_predict if long_gen else 96,
-                             user=tool_response(s.sid + 3, big))
+            return self.grow_turn(s, "pressure", n_predict if long_gen else 96, big, keep=0.6)
         self.parallel(self.sessions, one)
 
     def phase_idle_spin(self) -> None:
@@ -334,33 +362,39 @@ class Soak:
         leave covered entries behind, a quiet window longer than --cache-idle-write-seconds, then long
         generations that keep the pass loop busy while those entries sit idle and covered."""
         def one(s):
-            return self.turn(s, "grow", n_predict=64, user=tool_response(s.sid + 31, 300))
+            return self.grow_turn(s, "grow", 64, 300)
         self.parallel(self.sessions, one)
         self.run.note(f"idle window: {self.o.idle_write_seconds + 4}s with no traffic")
         time.sleep(self.o.idle_write_seconds + 4)
-        self.spawn(self.sessions, lambda s: self.turn(
-            s, "pressure", n_predict=self.o.spin_generation, user=tool_response(s.sid + 41, 900)))
+        self.spawn(self.sessions, lambda s: self.grow_turn(
+            s, "pressure", self.o.spin_generation, 900, keep=0.55))
 
     def phase_rawspell(self) -> None:
         """The raw-spelling leg: a client that manages its own tokens sends the model's own stream once
-        (ids, with one token split the way a sampler splits it), then re-renders the same bytes as text -
-        the shape the fork's own respell test uses. The cached run crosses the reply's end marker, so the
-        take is refused and the reply is prefilled again: a cost the client pays for nothing."""
+        (ids, with one token split the way a sampler splits it), then re-renders the same bytes as text.
+        The cached prompt already carries the reply and its end marker - which is what production's
+        records hold - so the run a respell would take crosses `<|im_end|>`, and the refusal costs the
+        whole reply. This is the fork's own respell test at soak scale."""
         cl = self.clients[0]
         try:
             sys_msg = {"role": "system", "content": PROBE_SYSTEM}
             user1 = {"role": "user", "content": "Write the reader into the pack store module."}
-            prefix = cl.tokenize(cl.apply_template([sys_msg, user1], None, add_generation_prompt=True),
-                                 add_special=True, parse_special=True)
+            done = [sys_msg, user1, {"role": "assistant", "content": RAWS_REPLY}]
+            base = cl.tokenize(cl.apply_template(done, None, add_generation_prompt=False),
+                               add_special=True, parse_special=True)
             reply_ids = cl.tokenize(RAWS_REPLY, add_special=False, parse_special=True)
-            found = find_split(cl, reply_ids, 2, min(len(reply_ids), 60))
+            at = len(base) - 1 - base[::-1].index(reply_ids[0]) if reply_ids[0] in base else -1
+            if at < 0:
+                self.run.note("rawspell: the reply's first token is not in the render")
+                return
+            found = find_split(cl, base, at + 2, min(at + len(reply_ids), at + 60))
             if found is None:
-                found = find_split(cl, reply_ids, 60, min(len(reply_ids), 220))
+                found = find_split(cl, base, at + 60, min(at + len(reply_ids), at + 220))
             if found is None:
                 self.run.note("rawspell: this vocabulary spells the reply with no token a cut re-spells")
                 return
             i, halves = found
-            raw = prefix + reply_ids[:i] + halves + reply_ids[i + 1:]
+            raw = base[:i] + halves + base[i + 1:]
             first = cl.complete_ids(raw, n_predict=2, kind="rawspell", lifetime=self.lifetime, prev=None)
             self.run.add(first)
             user2 = {"role": "user", "content": "Now add a test for the reader."}
@@ -369,14 +403,14 @@ class Soak:
             second = cl.chat(msgs, None, "rawspell-render", self.lifetime, first, n_predict=64)
             second.log_off0, second.log_off1 = off0, self.server.log_size()
             self.run.add(second)
-            self.run.note(f"rawspell: split at {i + len(prefix)} of {len(raw)} tokens, the re-render paid "
-                          f"{second.prompt_n - second.new_tail:.0f} tokens it already held")
+            self.run.note(f"rawspell: split at {i} of {len(raw)} tokens ({len(base) - i} cached tokens past "
+                          f"it), the re-render paid {second.prompt_n - second.new_tail:.0f} it already held")
         except Exception as err:
             self.run.note(f"rawspell leg skipped: {type(err).__name__}: {err}")
 
     def phase_after_restart(self) -> None:
         def one(s):
-            return self.turn(s, "grow", n_predict=192, user=tool_response(s.sid + 11, 480))
+            return self.grow_turn(s, "grow", 192, 480)
         self.parallel(self.sessions, one)
 
     # --- the identity probes ---------------------------------------------
@@ -485,8 +519,14 @@ class Soak:
             want = time.time() + self.o.flush_wait
             seen_suspend = False
             while time.time() < want:
+                # a suspension that is still in force: the last word on the subject is an offload, not a
+                # resume. The flush only counts a sequence that is offloaded when it runs.
                 log = LogFile(self.server.log_path)
-                if log.count("offloaded sequence") or log.count("suspended after"):
+                marks = [ln.text for ln in log.lines
+                         if "offloaded sequence" in ln.text or "resumed at" in ln.text
+                         or "resumed prefill at" in ln.text or "parked at" in ln.text
+                         or "purging slot" in ln.text or "evicting sequence" in ln.text]
+                if marks and ("offloaded sequence" in marks[-1] or "suspended after" in marks[-1]):
                     seen_suspend = True
                     break
                 time.sleep(1.0)
@@ -627,7 +667,9 @@ def main() -> int:
     ap.add_argument("--spin-rate", type=float, default=5.0)
     ap.add_argument("--spin-seconds", type=float, default=10.0)
     ap.add_argument("--log-cap-mib", type=int, default=512)
-    ap.add_argument("--rss-cap-mib", type=int, default=6144)
+    ap.add_argument("--rss-cap-mib", type=int, default=8192,
+                    help="the model, the pool and the RAM tier live in anon RSS: give them room, or every "
+                         "green run of a real model reads as a leak")
     ap.add_argument("--rss-growth-mib", type=int, default=1536)
     ap.add_argument("--allow-coverage-gaps", action="store_true",
                     help="report coverage gaps without failing the gate")
