@@ -194,12 +194,16 @@ def _run(tmp_path, with_disk: bool):
 def _check(log: str, contended: dict[int, dict], what: str) -> None:
     peak, trace = copy_peak_mib(log)
     offloads = [t[2] for t in trace if t[0] == "offload"]
-    assert len(offloads) >= 2, (
-        "fewer than two generations were suspended at once: this run created no host pressure to cap\n" + what)
+    assert offloads, "no generation was ever suspended: this run proves nothing about the cap\n" + what
     one_copy = max(offloads)
     assert one_copy <= CAP_MIB, (
         f"a single copy is {one_copy:.1f} MiB, over the {CAP_MIB} MiB cap: the fixture can no longer tell one copy "
         f"from two, and a server is right to take the one copy it needs\n" + what)
+    # the pressure has to be real: either a second copy was taken (nothing was in its way) or the cap itself stopped
+    # one, which is the whole point - a run where neither happened never reached the ceiling
+    assert len(offloads) >= 2 or REFUSED.search(log) or WROTE_DOWN.search(log), (
+        f"only one generation was suspended and the cap never acted on a second: this run created no host pressure\n"
+        + what)
     assert peak <= CAP_MIB, (
         f"the suspended generations held {peak:.1f} MiB on the host under a {CAP_MIB} MiB cap, in copies of up to "
         f"{one_copy:.1f} MiB; trace: {trace[:40]}\n" + what)
