@@ -15,6 +15,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "spec-gate.h"
 
 #include "../../src/llama-ext.h" // staging API: the row-window serializer the slot file's draft half is read with
 
@@ -626,6 +627,8 @@ struct server_sequence {
     // [spec-adaptive] the draft cap the sequence earned from its own acceptance travels with it across a suspend
     int                      spec_adapt_level = 0;
     int                      spec_adapt_cap   = 0;
+    // [spec-gate] and so does the depth tier its miss-rate regime earned
+    server_spec_gate         spec_gate;
     llama_tokens             spec_draft;
     llama_tokens             spec_prompt;
     std::vector<int32_t>     spec_i_batch;
@@ -821,6 +824,10 @@ struct server_slot {
     // else the literal cap. One rung down per window under 0.25 accepted, one up per window at/above 0.50
     int         spec_adapt_level = 0;
     int         spec_adapt_cap   = 0;
+
+    // [spec-gate] this sequence's miss-rate regime, sampled per settled round: the tier it names caps the
+    // draft depth. State lives per sequence (it travels below) and resets when a new task clears the prompt
+    server_spec_gate spec_gate;
 
     // [--spec-cost-depth] the shape this seat's last round ran at, so a pick prices one more draft token against
     // a round that happened rather than against a model
@@ -1079,6 +1086,8 @@ struct server_slot {
         // shorter one belonged to the conversation that just left
         spec_adapt_level = 0;
         spec_adapt_cap   = 0;
+        // [spec-gate] same rule: the gate's regime was this task's
+        spec_gate.reset();
     }
 
     // [divergence] why a returning turn kept less of its cached prompt than it had cached: the client
@@ -1599,6 +1608,7 @@ struct server_slot {
             s.spec_off               = spec_off;
             s.spec_adapt_level       = spec_adapt_level;
             s.spec_adapt_cap         = spec_adapt_cap;
+            s.spec_gate              = spec_gate;
             s.spec_draft             = spec_draft;
             s.spec_prompt            = spec_prompt;
             s.spec_i_batch           = spec_i_batch;
@@ -1691,6 +1701,7 @@ struct server_slot {
             // belongs to the conversation that just left, and its acceptance says nothing about this one
             spec_adapt_level = 0;
             spec_adapt_cap   = 0;
+            spec_gate.reset();
             return;
         }
 
@@ -1711,6 +1722,7 @@ struct server_slot {
         spec_off               = s.spec_off;
         spec_adapt_level       = s.spec_adapt_level;
         spec_adapt_cap         = s.spec_adapt_cap;
+        spec_gate              = s.spec_gate;
         spec_draft             = s.spec_draft;
         spec_prompt            = s.spec_prompt;
         spec_i_batch           = s.spec_i_batch;
@@ -9872,6 +9884,13 @@ private:
                     n_draft_max = std::min(n_draft_max, slot.spec_adapt_cap);
                 }
 
+                // [spec-gate] and the tier this sequence's miss-rate regime earned, floored like the adaptive
+                // rungs so a draft under n_min is never paid for and then thrown unverified
+                if (n_draft_max > 0 && params_base.speculative.draft.gate) {
+                    const int g_floor = std::max<int32_t>(1, params_base.speculative.draft.n_min);
+                    n_draft_max = std::min(n_draft_max, std::max(slot.spec_gate.tier(), g_floor));
+                }
+
                 // [--spec-cost-depth] and the depth this seat can afford at the shape its rounds run at
                 if (n_draft_max > 0 && params_base.speculative.draft.cost_depth_max > 0) {
                     n_draft_max = cost_pick_depth(slot, n_draft_max);
@@ -11899,6 +11918,19 @@ private:
             // restore of a stale seat would have done by accident
             slot.draft_win_n   += (int) n_draft;
             slot.draft_win_acc += (int) n_accepted;
+
+            // [spec-gate] one settled round of this sequence's draft: what it offered and what survived.
+            // The tier it names next round is decided in spec-gate.h, not here
+            if (params_base.speculative.draft.gate && spec && n_draft > 0) {
+                const int was = slot.spec_gate.tier();
+                slot.spec_gate.note_round((int) n_draft, (int) n_accepted);
+                const int now = slot.spec_gate.tier();
+                if (now != was) {
+                    SLT_INF(slot, "draft gate tier %d -> %d: %.3f miss, streak %d, wasted %d of %d rounds\n",
+                            was, now, slot.spec_gate.miss_rate(), slot.spec_gate.hit_streak,
+                            server_spec_gate::window_misses(slot.spec_gate.window), slot.spec_gate.window_len);
+                }
+            }
 
             if (slot.draft_win_n >= 64) {
                 const int drafted = slot.draft_win_n;

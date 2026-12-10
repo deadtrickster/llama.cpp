@@ -5,6 +5,7 @@
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
+#include "../tools/server/spec-gate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -937,6 +938,161 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+//
+// server_spec_gate (--spec-gate): deterministic acceptance sequences drive the depth tier with hysteresis
+//
+
+static void test_spec_gate_tiers(testing & t) {
+    // cold start: nothing sampled yet, and the first rounds, draft at 1
+    server_spec_gate g;
+    t.assert_equal("cold", 1, g.tier());
+    g.note_round(4, 4); // 4 samples, a full round
+    t.assert_equal("warm once sampled", 3, g.tier());
+
+    // the deep tier needs the streak, not just a clean EMA
+    for (int i = 2; i <= 7; i++) {
+        g.note_round(4, 4);
+        t.assert_equal("streak below 8 stays warm", 3, g.tier());
+    }
+    g.note_round(4, 4); // the 8th full round
+    t.assert_equal("streak 8 enters deep", 4, g.tier());
+
+    // an isolated miss soft-decays 4 -> 3, it never collapses to 1
+    g.note_round(4, 2);
+    t.assert_equal("one partial falls to warm", 3, g.tier());
+    g.note_round(4, 4);
+    t.assert_equal("one full does not re-enter deep", 3, g.tier()); // streak 1
+    for (int i = 2; i <= 8; i++) {
+        g.note_round(4, 4);
+    }
+    t.assert_equal("streak again enters deep", 4, g.tier());
+}
+
+static void test_spec_gate_burst_cooldown_probe(testing & t) {
+    server_spec_gate g;
+    g.note_round(4, 4); // warm
+
+    // one wasted round is not yet a burst
+    g.note_round(3, 0);
+    t.assert_equal("one wasted round stays warm", 3, g.tier());
+
+    // two consecutive wasted rounds: tier 1 and a cooldown of 8 rounds
+    g.note_round(1, 0);
+    t.assert_equal("burst drops to 1", 1, g.tier());
+    t.assert_equal("cooldown armed at 8", 8, g.cooldown);
+
+    // the cooldown holds tier 1 for its 8 rounds even though every one fully lands, and those forced-depth
+    // rounds earn no streak
+    for (int i = 0; i < 8; i++) {
+        t.assert_equal("held at 1 while cooling", 1, g.tier());
+        g.note_round(1, 1);
+    }
+    t.assert_equal("cooldown over, one probe armed", true, g.probing);
+    t.assert_equal("the probe drafts at 1", 1, g.tier());
+
+    // the probe lands: the burst state clears and the gate recovers through warm, not straight to deep
+    g.note_round(1, 1);
+    t.assert_equal("probe hit disarms", false, g.probing);
+    t.assert_equal("cooldown stays 0", 0, g.cooldown);
+    t.assert_equal("miss streak cleared", 0, g.miss_streak);
+    t.assert_equal("recovery climbs through warm", 3, g.tier());
+}
+
+static void test_spec_gate_probe_miss_doubles(testing & t) {
+    server_spec_gate g;
+    g.note_round(4, 4);
+    g.note_round(1, 0);
+    g.note_round(1, 0); // burst -> cooldown 8, next 16
+    t.assert_equal("first cooldown 8", 8, g.cooldown);
+    t.assert_equal("next 16", 16, g.next_cooldown);
+
+    for (int i = 0; i < 8; i++) {
+        g.note_round(1, 1);
+    }
+    g.note_round(1, 0); // the probe misses: re-arm at the doubled length
+    t.assert_equal("re-armed at 16", 16, g.cooldown);
+    t.assert_equal("next 32", 32, g.next_cooldown);
+
+    for (int i = 0; i < 16; i++) {
+        g.note_round(1, 1);
+    }
+    g.note_round(1, 0); // and again, up to the cap
+    t.assert_equal("re-armed at 32", 32, g.cooldown);
+    t.assert_equal("next stays 32", 32, g.next_cooldown);
+
+    for (int i = 0; i < 32; i++) {
+        g.note_round(1, 1);
+    }
+    g.note_round(1, 1); // and a probe that lands still ends it, with the doubling budget reset
+    t.assert_equal("ends after the cap", false, g.probing);
+    t.assert_equal("cooldown gone", 0, g.cooldown);
+    t.assert_equal("budget reset for next time", 8, g.next_cooldown);
+    t.assert_equal("recovers through warm", 3, g.tier());
+}
+
+static void test_spec_gate_window_burst(testing & t) {
+    server_spec_gate g;
+    g.note_round(4, 4); // warm
+
+    // wasted rounds with hits between: the streak guard never fires, the window catches them at 4 of 10
+    g.note_round(1, 0);
+    g.note_round(1, 1);
+    g.note_round(1, 0);
+    g.note_round(1, 1);
+    g.note_round(1, 0);
+    g.note_round(1, 1);
+    t.assert_equal("three wasted in six still warm", 3, g.tier());
+    g.note_round(1, 1);
+    g.note_round(1, 0); // the 4th wasted round inside the last 10
+    t.assert_equal("window burst drops to 1", 1, g.tier());
+    t.assert_equal("cooldown armed", 8, g.cooldown);
+}
+
+static void test_spec_gate_cold_by_ema(testing & t) {
+    // a regime that keeps accepting a quarter of each draft: no burst ever fires (something always lands),
+    // so the EMA alone must reach tier 1
+    server_spec_gate g;
+    for (int i = 0; i < 8; i++) {
+        g.note_round(4, 1);
+    }
+    t.assert_equal("75% miss is cold", 1, g.tier());
+    t.assert_equal("EMA past the boundary", true, g.miss_rate() > 0.5);
+
+    // and it climbs back when the regime turns: the EMA decides both ways
+    for (int i = 0; i < 64; i++) {
+        g.note_round(4, 4);
+    }
+    t.assert_equal("EMA back under the hot boundary", true, g.miss_rate() < 0.15);
+    t.assert_equal("with the streak, deep", 4, g.tier());
+}
+
+static void test_spec_gate_reset_and_copy(testing & t) {
+    server_spec_gate g;
+    g.note_round(4, 4);
+    g.note_round(1, 0);
+    g.note_round(1, 0); // burst state
+
+    // what seat_release / seat_acquire do: a value copy carries the regime across the suspend
+    server_spec_gate s = g;
+    t.assert_equal("copy keeps cooldown", g.cooldown, s.cooldown);
+    t.assert_equal("copy keeps miss streak", g.miss_streak, s.miss_streak);
+    s.note_round(1, 1);
+    t.assert_equal("the original is untouched", 8, g.cooldown);
+
+    // what prompt_clear does: a new task starts cold, and the doubling budget starts over
+    g.reset();
+    t.assert_equal("reset clears cooldown", 0, g.cooldown);
+    t.assert_equal("reset clears the doubling budget", 8, g.next_cooldown);
+    t.assert_equal("reset clears the EMA", 0.0, g.miss_rate());
+    t.assert_equal("reset starts cold", 1, g.tier());
+
+    // degenerate inputs cannot take the estimator down
+    g.note_round(0, 0);
+    g.note_round(4, -1);
+    g.note_round(4, 99);
+    t.assert_equal("clamped", true, g.miss_rate() >= 0.0 && g.miss_rate() <= 1.0);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -966,6 +1122,12 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("spec_gate_tiers", test_spec_gate_tiers);
+    t.test("spec_gate_burst_cooldown_probe", test_spec_gate_burst_cooldown_probe);
+    t.test("spec_gate_probe_miss_doubles", test_spec_gate_probe_miss_doubles);
+    t.test("spec_gate_window_burst", test_spec_gate_window_burst);
+    t.test("spec_gate_cold_by_ema", test_spec_gate_cold_by_ema);
+    t.test("spec_gate_reset_and_copy", test_spec_gate_reset_and_copy);
 
     return t.summary();
 }

@@ -5253,6 +5253,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_ADAPTIVE_N_MAX"));
     add_opt(common_arg(
+        {"--spec-gate"},
+        {"--no-spec-gate"},
+        string_format("[spec] pick each sequence's draft depth tier (1, 3 or 4) from a miss-rate EMA with "
+            "hysteresis (default: %s). Per settled round the EMA samples every drafted token (alpha 1/16): "
+            "miss under 15%% with a streak of 8 fully-accepted rounds drafts 4, miss over 50%% drafts 1, "
+            "otherwise 3. Two consecutive rounds that accept nothing (or 4 of the last 10) drop to 1 with a "
+            "cooldown that doubles from 8 to 32 rounds and a single recovery round ending it. The tier travels "
+            "with the sequence across a suspend and resets on a new task",
+            params.speculative.draft.gate ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.speculative.draft.gate = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GATE"));
+    add_opt(common_arg(
         {"--spec-device-round"},
         {"--no-spec-device-round"},
         string_format("[spec] keep the round's verdict on the device (default: %s). The target samples every verify "

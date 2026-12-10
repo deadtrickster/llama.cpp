@@ -350,6 +350,7 @@ struct common_params_speculative_draft {
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     bool adaptive_n_max = false; // shorten a sequence's draft length from its recent acceptance, see --spec-adaptive-n-max
+    bool gate           = false; // pick the draft depth tier from a per-sequence miss-rate EMA, see --spec-gate
 
     // Choose each round's draft depth by measured tokens per ms, over 1..min(this, n_max). 0 = off, see
     // --spec-cost-depth. The round pays for the verify rows it adds, and at a concurrency where the group's
