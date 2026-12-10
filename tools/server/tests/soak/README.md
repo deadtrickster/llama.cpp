@@ -90,6 +90,14 @@ that resumed at its rung, and an identity probe that came back from a record. If
 the soak says so and fails: a pass that tested nothing is not a pass. `--allow-coverage-gaps` downgrades that
 to a report.
 
+`selftest.py` proves the checks themselves: a dozen synthetic runs, each the smallest log plus the
+client-side numbers that should trip one invariant, plus the control that must stay green. It runs in a
+second, needs no GPU, and is the first thing to run after touching `invariants.py`.
+
+```sh
+cd tools/server/tests/soak && python3 selftest.py     # SELFTEST PASSED
+```
+
 ## Reading a verdict
 
 ```

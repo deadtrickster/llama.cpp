@@ -151,7 +151,7 @@ def inv3_restart_continuity(run) -> list[Violation]:
 
 # --- 4. a re-sent reply pays only its tail ----------------------------------------------
 
-EXTENDS = ("grow", "tool", "resend", "prose", "pressure")
+EXTENDS = ("grow", "tool", "resend", "prose", "pressure", "rawspell-render")
 
 
 def inv4_resend_economy(run) -> list[Violation]:

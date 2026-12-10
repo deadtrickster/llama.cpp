@@ -141,7 +141,7 @@ class Soak:
         # restart's lifetime is the tight one, and both are the same knob a deployment sets.
         self.cache_dir = cache
         self.flags = self.make_flags(o.cache_ram)
-        self.run = Run(arm, o.binary, o.model, flags, slice_ms, self.workdir,
+        self.run = Run(arm, o.binary, o.model, self.flags, slice_ms, self.workdir,
                        o.spin_rate, o.spin_seconds, o.log_cap_mib, o.rss_cap_mib, o.rss_growth_mib,
                        o.request_timeout)
         self.server: Server | None = None
@@ -352,6 +352,8 @@ class Soak:
                                  add_special=True, parse_special=True)
             reply_ids = cl.tokenize(RAWS_REPLY, add_special=False, parse_special=True)
             found = find_split(cl, reply_ids, 2, min(len(reply_ids), 60))
+            if found is None:
+                found = find_split(cl, reply_ids, 60, min(len(reply_ids), 220))
             if found is None:
                 self.run.note("rawspell: this vocabulary spells the reply with no token a cut re-spells")
                 return
@@ -597,7 +599,7 @@ def main() -> int:
     ap.add_argument("--parallel", type=int, default=6)
     ap.add_argument("--cache-ram", type=int, default=1024,
                     help="the RAM tier of the first lifetime: generous, so conversations stay resident")
-    ap.add_argument("--cache-ram-tight", type=int, default=320,
+    ap.add_argument("--cache-ram-tight", type=int, default=192,
                     help="the RAM tier after the restart: tight, so the shutdown flush has to refuse a "
                          "suspended generation's state (the production loss this gate is for)")
     ap.add_argument("--cache-disk", type=int, default=1024)
@@ -606,7 +608,7 @@ def main() -> int:
     ap.add_argument("--spill-ckpt-mib", type=int, default=256)
     ap.add_argument("--idle-write-seconds", type=int, default=10,
                     help="--cache-idle-write-seconds: production runs 60 s; a 5-minute arm scales it")
-    ap.add_argument("--spin-generation", type=int, default=3000,
+    ap.add_argument("--spin-generation", type=int, default=4000,
                     help="tokens each session generates in the idle/spin window: the pass loop has to run")
     ap.add_argument("--device", default="2")
     ap.add_argument("--log-level", type=int, default=3,
