@@ -16612,6 +16612,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // darwin's prefill attention as the model runs it: DK/DV 256, 24 query heads over 2 KV heads
+    // (12:1, written as nh = 2 KV heads with nr = {12, 1}), a fresh causal KV of n_q tokens, and in
+    // front of it the indexer's selection - 4 cells a pick, the top 2048 cells (512 picks) per query.
+    // The question these answer: why FA costs 1.95x more per token in one 8192-query pass than in
+    // four 2048-query ones when the causal work is the same either way.
+    if (getenv("GGML_TEST_DARWIN_FA")) {
+        for (const int64_t nq : { 2048, 4096, 8192 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, nq, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, nq));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 24, 2, nq, nq, 4, nq/4, std::min<int64_t>(512, nq/4), 3));
+        }
+        // the same 8192-token KV with fewer queries: separates "the KV is longer" (mask and K/V traffic,
+        // which every arm pays in proportion) from "the query block is longer" (the tiling and the grid)
+        for (const int64_t nq : { 2048, 4096 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 8192));
+        }
+    }
+
     // QSA gather on RDNA WMMA (GGML_HIP_SPARSE_FA): the (8, 8) tile at 128k depth, and a production-like
     // nb=512 pass at the arm depths. Budget 2048, 2 KV heads, 24 Q heads.
     for (int64_t nq : {1, 8, 512}) {
