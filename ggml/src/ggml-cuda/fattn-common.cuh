@@ -1355,10 +1355,12 @@ static __global__ void dequantize_q8_0_gather_rows(
     const int j  = blockIdx.x*rows_per_block + warp;
 
     auto dequant_row = [&] __device__ (const char * row, half * out) {
-        const block_q8_0 * q  = (const block_q8_0 *) row;
-        const half2        dd = __half2half2(q->d);
-
         for (int e = lane*8; e < D; e += warp_size*8) {
+            // one warp of lanes covers 8 consecutive elements each, always inside a single block;
+            // e % QK8_0 is in {0, 8, 16, 24}, so the 8 elements never cross a block border
+            const block_q8_0 * q  = (const block_q8_0 *) (row + (e / QK8_0) * sizeof(block_q8_0));
+            const half2        dd = __half2half2(q->d);
+
             union { uint4 u; half2 h[4]; } v;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
