@@ -322,6 +322,15 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
 
         t.join(timeout=300)
         assert "gen" in out and out["gen"]["done"], "the generation on the generating seat never returned"
+
+        # the same answer again on the same seat once the install is over. A box that is merely busy lengthens a
+        # span, it cannot shorten one, so the fastest alone leg is the tightest estimate of the answer's own
+        # length available here: with a single leg, a load spike during THAT leg inverts the comparison below and
+        # the case fails on the box rather than on the code
+        control_after = stream(server, gen, GEN_N, id_slot=GEN_SLOT)
+        assert len(control_after["stamps"]) >= GEN_N // 2, (
+            f"precondition: the second control answer produced {len(control_after['stamps'])} tokens: "
+            f"{control_after['timings']}")
     finally:
         server.stop()
 
@@ -365,8 +374,11 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
     assert n_gen == list(range(n_gen[0], n_gen[0] + len(n_gen))), "precondition: a token of the answer is missing"
     server_gaps = stats_of([t for t, _ in tokens])
 
-    # the same answer's own span, first token to last, on the server's clock and then as the response reports it
-    span_c = control["timings"]["predicted_ms"]
+    # the same answer's own span, first token to last, on the server's clock and then as the response reports it.
+    # the baseline is the FASTER of the two alone legs, for the reason above
+    span_c_before = control["timings"]["predicted_ms"]
+    span_c_after  = control_after["timings"]["predicted_ms"]
+    span_c        = min(span_c_before, span_c_after)
     span_o = gen_run["timings"]["predicted_ms"]
     log_span = tokens[-1][0] - tokens[0][0]
 
@@ -376,8 +388,9 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
           f"{span.get('release', span['last']):.3f} s)")
     print(f"[restore-slice {SLICE_MS} ms] the generating seat, server side: {len(tokens)} tokens, gap p50 "
           f"{server_gaps['p50'] * 1000:.1f} ms, p99 {server_gaps['p99'] * 1000:.1f} ms, "
-          f"max {server_gaps['max'] * 1000:.1f} ms; its span {log_span:.3f} s against the control's {span_c:.0f} ms "
-          f"(as the response reports it {span_o:.0f} ms)")
+          f"max {server_gaps['max'] * 1000:.1f} ms; its span {log_span:.3f} s against the faster control's "
+          f"{span_c:.0f} ms (the two alone legs were {span_c_before:.0f} and {span_c_after:.0f} ms; as the "
+          f"response reports the overlapped one {span_o:.0f} ms)")
     print(f"[restore-slice {SLICE_MS} ms] the same answer at the client: gap p50 {client['p50'] * 1000:.1f} ms, "
           f"p99 {client['p99'] * 1000:.1f} ms, max {client['max'] * 1000:.1f} ms")
 
@@ -385,8 +398,9 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
     # about the install's hold, which no client-side buffering can produce
     assert span_o - span_c >= SPAN_FRACTION * held_ms, (
         f"the generating answer's span grew by only {span_o - span_c:.0f} ms while another seat held the loop for "
-        f"{held_ms:.0f} ms of install work ({install['window']:.0f} ms of window): {span_c:.0f} ms alone, "
-        f"{span_o:.0f} ms overlapped. The install did not run inside this answer")
+        f"{held_ms:.0f} ms of install work ({install['window']:.0f} ms of window): {span_c:.0f} ms alone (the "
+        f"faster of {span_c_before:.0f} before and {span_c_after:.0f} after), {span_o:.0f} ms overlapped. The "
+        f"install did not run inside this answer")
 
     assert server_gaps["max"] * 1000.0 <= MAX_GAP_MS, (
         f"the seat that was generating waited {server_gaps['max'] * 1000:.0f} ms for its next token while another "
