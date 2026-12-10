@@ -4172,15 +4172,18 @@ private:
     // prices an id at nothing (a unified attention cache adds no per-sequence rows). Until 2026-09-07 that
     // path had run on CUDA only, and the production log is where its first defect was found.
     //
-    // LLAMA_SERVER_POOL_SELFTEST=<budget_mib>:<id_mib> prices a buffer type WITHOUT a device as one with
+    // LLAMA_SERVER_POOL_SELFTEST=<budget_mib>:<id_mib>[:uma] prices a buffer type WITHOUT a device as one with
     // <budget_mib> in total, of which the pool's cells (at the pool's own per-cell cost, the same number
     // pool_shrink_for uses) and <id_mib> per id of the ceiling are spent; the id charge is added to what the
-    // model reports. Buffer types with a real device are untouched, so this is inert on CUDA. Test scaffolding
-    // only (tools/server/tests/unit/test_pool_elastic.py), never set in production.
+    // model reports. Buffer types with a real device are untouched, so this is inert on CUDA. The :uma field
+    // says this fake device is the host's own RAM (an integrated GPU), which brings the host-MemAvailable cap
+    // below into play for it. Test scaffolding only (tools/server/tests/unit/test_pool_elastic.py,
+    // test_pool_uma.py), never set in production.
     struct pool_selftest_t {
-        bool   on       = false;
-        size_t budget   = 0;
-        size_t id_bytes = 0;
+        bool   on          = false;
+        size_t budget      = 0;
+        size_t id_bytes    = 0;
+        bool   host_shared = false;   // ":uma" - the fake device is the host's own RAM
     };
 
     static const pool_selftest_t & pool_selftest() {
@@ -4192,10 +4195,12 @@ private:
             }
             double budget = 0.0;
             double id     = 0.0;
-            if (sscanf(e, "%lf:%lf", &budget, &id) == 2 && budget >= 0.0 && id >= 0.0) {
-                res.on       = true;
-                res.budget   = (size_t) (budget * 1048576.0);
-                res.id_bytes = (size_t) (id     * 1048576.0);
+            char   tail[16] = {0};
+            if (sscanf(e, "%lf:%lf:%15s", &budget, &id, tail) >= 2 && budget >= 0.0 && id >= 0.0) {
+                res.on          = true;
+                res.budget      = (size_t) (budget * 1048576.0);
+                res.id_bytes    = (size_t) (id     * 1048576.0);
+                res.host_shared = std::strcmp(tail, "uma") == 0;
             }
             return res;
         }();
@@ -4211,21 +4216,98 @@ private:
         return step.count(buft) ? step.at(buft) / 256 : 0;
     }
 
-    // what `buft` has free: its device's answer, or under the self-test a priced answer for a buffer type
-    // that has no device. false: nobody to ask (the resize will attempt and see)
-    bool pool_buft_free(ggml_backend_buffer_type_t buft, size_t & free) const {
+    // the override value alone (-1 unset): under the self-test's ":uma" the fake host is a CAPACITY in MiB,
+    // and like the kernel's MemAvailable it falls as this process spends - see pool_buft_free
+    static long long pool_host_mem_override_bytes() {
+        static const long long v = []() {
+            const char * e = std::getenv("LLAMA_SERVER_HOST_MEM_AVAILABLE_MIB");
+            return e != nullptr ? (long long) atoll(e) * 1048576 : -1;
+        }();
+        return v;
+    }
+
+    // [pool-uma] MemAvailable from /proc/meminfo: the host RAM a new allocation can still get. On an
+    // integrated device the allocator's free figure is its own mapping budget, not this - ROCm's GTT is
+    // system RAM and never sees the host running out (lubuntu1 2026-12-10: 115 GB of GTT against 1 GiB of
+    // MemAvailable, and the OOM killer answered). -1: unknown, and the device's own figure stands. Cached
+    // ~100 ms because pool_fits prices every candidate step; a stale figure only re-asks next tick.
+    static long long pool_host_mem_available_bytes() {
+        const long long test = pool_host_mem_override_bytes();
+        if (test >= 0) {
+            return test;
+        }
+#if defined(__linux__)
+        static long long cached    = -1;
+        static int64_t   cached_ms = 0;
+        const int64_t    now       = ggml_time_ms();
+        if (cached_ms != 0 && now - cached_ms < 100) {
+            return cached;
+        }
+        long long avail_kb = -1;
+        if (FILE * f = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                if (sscanf(line, "MemAvailable: %lld kB", &avail_kb) == 1) {
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        cached    = avail_kb >= 0 ? avail_kb * 1024 : -1;
+        cached_ms = now;
+        return cached;
+#else
+        return -1;
+#endif
+    }
+
+    // what `buft` has free: its device's answer, capped by host RAM when that memory IS the host's - an
+    // integrated GPU (GGML_BACKEND_DEVICE_TYPE_IGPU, from hipDeviceProp.integrated: on gfx1151 the pool's
+    // cells are GTT, system RAM). Under the self-test, a priced answer for a buffer type with no device,
+    // where ":uma" says the fake device is the host's and the fake host's free falls with the pool's spend
+    // the way the kernel's does. false: nobody to ask (the resize will attempt and see).
+    // `note` (optional) says when it was the host figure that bound the answer.
+    bool pool_buft_free(ggml_backend_buffer_type_t buft, size_t & free, std::string * note = nullptr) const {
         auto * dev = ggml_backend_buft_get_device(buft);
-        if (dev != nullptr) {
-            size_t total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
+        if (dev == nullptr) {
+            const auto & st = pool_selftest();
+            if (!st.on) {
+                return false;
+            }
+            const size_t spent = pool_cell_bytes(buft) * pool_size() + st.id_bytes * seq_ceiling();
+            free = spent >= st.budget ? 0 : st.budget - spent;
+            if (!st.host_shared) {
+                return true;
+            }
+            const long long over = pool_host_mem_override_bytes();
+            const long long host_free = over >= 0
+                ? std::max<long long>(0, over - (long long) spent)     // a fake host of C MiB, falling as we spend
+                : pool_host_mem_available_bytes();                     // real MemAvailable already carries our spend
+            if (host_free < 0 || (size_t) host_free >= free) {
+                return true;
+            }
+            if (note != nullptr) {
+                *note = string_format(", host MemAvailable %.1f MiB < device %.1f MiB",
+                        host_free / 1048576.0, free / 1048576.0);
+            }
+            free = (size_t) host_free;
             return true;
         }
-        const auto & st = pool_selftest();
-        if (!st.on) {
-            return false;
+
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            return true; // a discrete card: its own figure, exactly as before
         }
-        const size_t spent = pool_cell_bytes(buft) * pool_size() + st.id_bytes * seq_ceiling();
-        free = spent >= st.budget ? 0 : st.budget - spent;
+        const long long host_free = pool_host_mem_available_bytes();
+        if (host_free < 0 || (size_t) host_free >= free) {
+            return true; // unknown, or the device is what binds
+        }
+        if (note != nullptr) {
+            *note = string_format(", host MemAvailable %.1f MiB < device %.1f MiB",
+                    host_free / 1048576.0, free / 1048576.0);
+        }
+        free = (size_t) host_free;
         return true;
     }
 
@@ -4370,7 +4452,8 @@ private:
     }
 
     // does `need` fit on every device next to `reserve` and the headroom? `str` says what was asked; the
-    // headroom is named, or a refusal reads as arithmetic that fits
+    // headroom is named, or a refusal reads as arithmetic that fits. On an integrated device the free figure
+    // is the host's (pool_buft_free) and the refusal says which two numbers were compared.
     bool pool_fits(const pool_cost_t & need, const pool_cost_t & reserve, std::string & str) const {
         const size_t headroom = (size_t) params_base.seq_max_headroom_mib * 1024 * 1024;
         const std::string headroom_str = headroom > 0
@@ -4386,16 +4469,17 @@ private:
         str.clear();
         for (const auto & [buft, bytes] : all) {
             const size_t res = reserve.count(buft) ? reserve.at(buft) : 0;
-            size_t free = 0;
-            if (!pool_buft_free(buft, free)) {
+            size_t       free = 0;
+            std::string  note;
+            if (!pool_buft_free(buft, free, &note)) {
                 // no device to ask (the CPU buffer type reports none): attempt and see, as the resize does
                 str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (no device to ask)", str.empty() ? "" : ", ",
                         ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, headroom_str.c_str());
                 continue;
             }
-            str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (%.1f MiB free)", str.empty() ? "" : ", ",
+            str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (%.1f MiB free%s)", str.empty() ? "" : ", ",
                     ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, headroom_str.c_str(),
-                    free / 1048576.0);
+                    free / 1048576.0, note.c_str());
             if (bytes + res + headroom > free) {
                 fits = false;
             }
