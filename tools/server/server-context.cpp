@@ -6484,7 +6484,7 @@ private:
             if (!other.prefill_orphan || &other == &slot) {
                 continue;
             }
-            if (slot.prompt.tokens.get_common_prefix(other.prompt.tokens) >= n_done) {
+            if ((int) slot.prompt.tokens.get_common_prefix(other.prompt.tokens) >= n_done) {
                 SLT_DBG(slot, "cancel: an orphan of the same prefix is already finishing, dropping these %d tokens\n",
                         n_done);
                 return false;
@@ -6501,6 +6501,11 @@ private:
 
         if (prompt_cache && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
             prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
+            if (prompt_cache->record_grouped) {
+                // a grouped record carries the rows, and the rows are what a restore reads: they have to be on the
+                // store before the seat lets go of them
+                prompt_cache->wait_writes();
+            }
             try {
                 if (slot.prompt_save(*prompt_cache, /*must_save*/ true)) {
                     prompt_cache->update();
@@ -6511,7 +6516,7 @@ private:
         }
 
         SLT_INF(slot, "the orphaned prefill of %d tokens is in the cache\n", n_asked);
-        SRV_DBG(slot, "%s", "__TEST_TAG_PREFILL_ORPHAN_DONE__\n");
+        SLT_DBG(slot, "%s", "__TEST_TAG_PREFILL_ORPHAN_DONE__\n");
 
         slot.release();
         slot.i_batch = -1;
@@ -6548,7 +6553,7 @@ private:
 
         SLT_WRN(slot, "KV pool full: dropping the orphaned prefill (%d of %d prompt tokens in the KV, %d pending) - %s\n",
                 slot.prompt.n_tokens(), slot.task->n_tokens(), n_pending, why);
-        SRV_DBG(slot, "%s", "__TEST_TAG_PREFILL_ORPHAN_PREEMPT__\n");
+        SLT_DBG(slot, "%s", "__TEST_TAG_PREFILL_ORPHAN_PREEMPT__\n");
 
         if (n_pending > 0 && !slot_drop_pending(slot, n_pending)) {
             return false;
@@ -8018,11 +8023,14 @@ private:
                             // seat is what turns the rest of the prefill into something a retry can restore. Off, or
                             // under either bound, this is the release it has always been.
                             if (params_base.prefill_finish_on_disconnect && slot.is_processing() &&
-                                    !slot.prefill_orphan && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                                    prefill_orphan_wanted(slot)) {
-                                slot.prefill_orphan = true;
-                                SLT_INF(slot, "cancel: the client went away at %d of %d prompt tokens, finishing them\n",
-                                        slot.prompt.n_tokens(), slot.task->n_tokens());
+                                    !slot.prefill_orphan && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                                if (prefill_orphan_wanted(slot)) {
+                                    slot.prefill_orphan = true;
+                                    SLT_INF(slot, "cancel: the client went away at %d of %d prompt tokens, finishing them\n",
+                                            slot.prompt.n_tokens(), slot.task->n_tokens());
+                                } else {
+                                    slot.release();
+                                }
                             } else {
                                 slot.release();
                             }
@@ -9935,24 +9943,17 @@ private:
                     slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                     slot.task->n_tokens() - slot.prompt.n_tokens() > 0;
             };
-            const auto live_waiter = [&]() {
-                for (const auto & slot : slots) {
-                    if (!prompt_wants_chunk(slot) || slot.prefill_orphan) {
-                        continue;
-                    }
-                    return true;
-                }
-                return false;
-            };
             for (int pass = 0; pass < 2 && prefill_holder == nullptr; ++pass) {
-                if (pass == 1 && !live_waiter()) {
-                    break;
-                }
                 for (auto & slot : slots) {
                     if (!prompt_wants_chunk(slot) || slot.pool_waiting) {
                         continue;
                     }
-                    // [orphan] the back of the queue: rank -2, below a batch prompt that has aged past its bound
+                    // [orphan] the back of the queue: pass 0 seats the live prompts and skips an orphan, so an
+                    // orphan is weighed only in the second pass - which this loop reaches only when pass 0 seated
+                    // no one. A lone orphan is then served instead of going without; one beside a live prompt waits.
+                    if (pass == 0 && slot.prefill_orphan) {
+                        continue;
+                    }
                     int64_t cls = slot.prefill_orphan ? -2 : (slot.task->priority ? 1 : 0);
                     bool aged = false;
                     if (cls == 1 && max_pp > 0) {
@@ -9965,9 +9966,11 @@ private:
                     }
                     int64_t key = slot.t_last_chunk_ms;
                     if (order_srf) {
-                        // the aged key the scan below computes, verbatim: priority ranks by class first and must
-                        // not silently lose srf's ageing of length-and-wait when the two flags are combined
+                        // the aged key the fair/srf scan below computes, verbatim: priority ranks by class first and
+                        // must not silently lose srf's ageing of length-and-wait when the two flags are combined
                         const int64_t remaining  = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        const int64_t max_wait   = params_base.prefill_max_wait_ms;
+                        const int64_t max_passes = params_base.prefill_max_wait_passes;
                         if (slot.t_prompt_start_ms == 0) {
                             slot.t_prompt_start_ms = now_ms;
                         }
