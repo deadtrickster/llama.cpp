@@ -1,0 +1,366 @@
+// Dense MUL_MAT with a Q8_0 weight as dequantize-to-F16 plus a gfx11 f16 WMMA GEMM, after Strata's
+// STRATA_PF_GEMM kernel (engine 0.1.77, prefill/wmma_gemm.cu kernel_bk64 + kernel, ported
+// verbatim: 128 x 256 x 64 tile, grouped tile order GM=8, LDS stride BK+8).
+//
+// Why a second path when MMQ exists: on gfx1151 the int8 WMMA and the f16 WMMA issue at the same
+// rate (measured, wmma-rate probe), but the MMQ kernel reaches only ~23 TFLOPS on the darwin
+// dense shapes while this kernel reaches ~40 (78% of the 51 TFLOPS issue peak). The F16 operands
+// cost twice the bytes, so the path only takes shapes where the GEMM is compute-bound: measured
+// at M=2048, qkv N10240 K2560 1.44x, attn_q N12288 K2560 1.48x, attn_gate N6144 K2560 1.36x,
+// hc_up N10240 K320 2.08x, shexp_down N2560 K640 1.33x over MMQ; ssm_out N2560 K6144 0.70x and
+// the N<=512 shapes lose and stay on MMQ. The routing rule below encodes that boundary.
+//
+// Numerics: the activations are rounded to F16 (10-bit mantissa) instead of Q8_1 (8-bit, block
+// scale). Both are approximations of the F32 input and neither is a subset of the other, so
+// outputs differ from both the MMQ and the F32 reference at ~1e-3 relative; FP16 saturates at
+// 65504, so an activation beyond that becomes inf. Strata's prefill runs the same precision.
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common.cuh"
+#include "dense-f16.cuh"
+
+#include <cstdio>
+#include <cstdlib>
+
+// the kernels' bodies build only for gfx11 device passes; the arch macros are absent in host and
+// CUDA passes, so the launcher compiles everywhere and gates on the runtime cc instead.
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+#define DENSE_F16_GFX11 1
+#else
+#define DENSE_F16_GFX11 0
+#endif
+
+// the launcher is host code: the gfx arch macros are only defined in the device pass, so it
+// compiles on every HIP build and takes the runtime cc (and the kernels' presence is guaranteed
+// by DENSE_F16_GFX11 in the device pass of the same build).
+#if defined(GGML_USE_HIP)
+#define DENSE_F16_GFX11_HOST 1
+#else
+#define DENSE_F16_GFX11_HOST 0
+#endif
+
+typedef _Float16 h16 __attribute__((ext_vector_type(16)));
+typedef float f8 __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ h16 d16_frag(const _Float16 * p) {
+    const uint4 a = *reinterpret_cast<const uint4 *>(p), b = *reinterpret_cast<const uint4 *>(p + 8);
+    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(h16, w);
+}
+
+namespace pfg {
+constexpr int BM = 128, BK = 32, LDK = BK + 8, GM = 8;
+
+// The BK 32 double-buffered kernel: 128 x BN tile, 2 barriers per 32 k.
+template <int BN, int WN>
+__global__ void __launch_bounds__(256) kernel(const _Float16 * __restrict__ X, const _Float16 * __restrict__ W,
+                                              float * __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                              int ldx, int ldw) {
+#if DENSE_F16_GFX11
+    constexpr int TN = WN / 16, NB = BN / 64;
+    __shared__ __align__(16) _Float16 sA[2][BM][LDK];
+    __shared__ __align__(16) _Float16 sB[2][BN][LDK];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 2, sq = tid & 3;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    f8 acc[4][TN];
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    uint4 ra0 = ldA(0, sr), ra1 = ldA(0, sr + 64), rb0 = ldB(0, sr), rb1 = ldB(0, sr + 64), rb2 = rb0, rb3 = rb0;
+    if constexpr (NB > 2) { rb2 = ldB(0, sr + 128); rb3 = ldB(0, sr + 192); }
+    int buf = 0;
+    *reinterpret_cast<uint4 *>(&sA[0][sr][8 * sq]) = ra0; *reinterpret_cast<uint4 *>(&sA[0][sr + 64][8 * sq]) = ra1;
+    *reinterpret_cast<uint4 *>(&sB[0][sr][8 * sq]) = rb0; *reinterpret_cast<uint4 *>(&sB[0][sr + 64][8 * sq]) = rb1;
+    if constexpr (NB > 2) { *reinterpret_cast<uint4 *>(&sB[0][sr + 128][8 * sq]) = rb2; *reinterpret_cast<uint4 *>(&sB[0][sr + 192][8 * sq]) = rb3; }
+    __syncthreads();
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const bool more = k0 + BK < K;
+        if (more) {
+            ra0 = ldA(k0 + BK, sr); ra1 = ldA(k0 + BK, sr + 64); rb0 = ldB(k0 + BK, sr); rb1 = ldB(k0 + BK, sr + 64);
+            if constexpr (NB > 2) { rb2 = ldB(k0 + BK, sr + 128); rb3 = ldB(k0 + BK, sr + 192); }
+        }
+#pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            h16 a[4], bb[TN];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = d16_frag(&sA[buf][64 * wm + 16 * i + l16][ks]);
+#pragma unroll
+            for (int j = 0; j < TN; ++j) bb[j] = d16_frag(&sB[buf][WN * wn + 16 * j + l16][ks]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], bb[j], acc[i][j]);
+        }
+        if (more) {
+            const int nb = buf ^ 1;
+            *reinterpret_cast<uint4 *>(&sA[nb][sr][8 * sq]) = ra0; *reinterpret_cast<uint4 *>(&sA[nb][sr + 64][8 * sq]) = ra1;
+            *reinterpret_cast<uint4 *>(&sB[nb][sr][8 * sq]) = rb0; *reinterpret_cast<uint4 *>(&sB[nb][sr + 64][8 * sq]) = rb1;
+            if constexpr (NB > 2) { *reinterpret_cast<uint4 *>(&sB[nb][sr + 128][8 * sq]) = rb2; *reinterpret_cast<uint4 *>(&sB[nb][sr + 192][8 * sq]) = rb3; }
+            __syncthreads();
+            buf = nb;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float * y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#else
+    GGML_UNUSED(X); GGML_UNUSED(W); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K);
+    GGML_UNUSED(ldy); GGML_UNUSED(accumulate); GGML_UNUSED(ldx); GGML_UNUSED(ldw);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// The BK 64 single-buffered kernel: 128 x 256 tile, the next tile held in 12 staging registers,
+// 2 barriers per 64 k. Measured the faster of the two on every wide shape (see the file comment).
+__global__ void __launch_bounds__(256) kernel_bk64(const _Float16 * __restrict__ X, const _Float16 * __restrict__ W,
+                                                   float * __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                                   int ldx, int ldw) {
+#if DENSE_F16_GFX11
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4 *>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4 *>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4 *>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4 *>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4 *>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4 *>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4 *>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4 *>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4 *>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4 *>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4 *>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4 *>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    f8 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = d16_frag(&sA[ar][ks]), a1 = d16_frag(&sA[ar + 16][ks]), a2 = d16_frag(&sA[ar + 32][ks]),
+                      a3 = d16_frag(&sA[ar + 48][ks]);
+            const h16 b0 = d16_frag(&sB[br][ks]), b1 = d16_frag(&sB[br + 16][ks]), b2 = d16_frag(&sB[br + 32][ks]),
+                      b3 = d16_frag(&sB[br + 48][ks]);
+#define PFG_ROW(i, a) \
+    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]); \
+    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]); \
+    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]); \
+    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
+            PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
+#undef PFG_ROW
+        }
+        if (more) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                if (m < M) {
+                    float * y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#else
+    GGML_UNUSED(X); GGML_UNUSED(W); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K);
+    GGML_UNUSED(ldy); GGML_UNUSED(accumulate); GGML_UNUSED(ldx); GGML_UNUSED(ldw);
+    NO_DEVICE_CODE;
+#endif
+}
+}  // namespace pfg
+
+// Q8_0 weight rows -> F16 rows, one 32-value block per thread.
+static __global__ void dequant_q8_0_to_f16(const block_q8_0 * __restrict__ wq, _Float16 * __restrict__ wf, int64_t nblk) {
+    const int64_t j = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (j >= nblk) return;
+    const block_q8_0 * blk = wq + j;
+    const float d = blk->d;
+#pragma unroll
+    for (int i = 0; i < 32; i += 2) {
+        wf[j * 32 + i]     = (_Float16) (d * blk->qs[i]);
+        wf[j * 32 + i + 1] = (_Float16) (d * blk->qs[i + 1]);
+    }
+}
+
+// F32 activations [M, ldx] -> F16 [M, K], one thread per value.
+static __global__ void cvt_f32_to_f16(const float * __restrict__ xf, int64_t ldx, _Float16 * __restrict__ wf, int K,
+                                      int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int m = i / K, k = i - m * K;
+    wf[i] = (_Float16) xf[m * ldx + k];
+}
+
+// a flag that reads its env once and treats "0" and the empty string as off
+static bool env_flag_on(const char * name) {
+    const char * env = getenv(name);
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+}
+
+static bool dense_f16_enabled() {
+    static const bool on = env_flag_on("GGML_HIP_DENSE_F16");
+    return on;
+}
+
+// GGML_HIP_DENSE_F16_DEBUG=1: log every dispatch instead of once per shape.
+static bool dense_f16_debug() {
+    static const bool on = env_flag_on("GGML_HIP_DENSE_F16_DEBUG");
+    return on;
+}
+
+// log a dispatch, deduplicated to one line per (N, K) shape unless the debug env is set
+static void dense_f16_log(int64_t N, int64_t K, int64_t M, const char * which, unsigned grid) {
+    static int64_t seen_n[32];
+    static int64_t seen_k[32];
+    static int seen = 0;
+    if (!dense_f16_debug()) {
+        for (int i = 0; i < seen; ++i) {
+            if (seen_n[i] == N && seen_k[i] == K) return;
+        }
+        if (seen < 32) {
+            seen_n[seen] = N;
+            seen_k[seen] = K;
+            seen++;
+        }
+    }
+    fprintf(stderr, "dense-f16 %s: N=%lld K=%lld M=%lld grid=%u\n", which, (long long) N, (long long) K, (long long) M, grid);
+}
+
+bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#else
+    if (!dense_f16_enabled()) {
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t K = src0->ne[0];
+    const int64_t N = src0->ne[1];
+    const int64_t M = src1->ne[1];
+
+    // the shape boundary measured on gfx1151 (file comment): compute-bound shapes only
+    if (M < 64 || K % 32 != 0 || N < 512) {
+        return false;
+    }
+    if (!(N >= 6144 || (N >= 2048 && K <= 1024))) {
+        return false;
+    }
+
+    // contiguity the kernels rely on: full weight rows, 4-byte dst rows, a 16B-aligned src1 row stride
+    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K)) {
+        return false;
+    }
+    if (dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t ldx = src1->nb[1] / sizeof(float);
+    if (src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float) != 0 || ldx < K || ldx % 8 != 0) {
+        return false;
+    }
+    const int64_t ldy = dst->nb[1] / sizeof(float);
+    if (dst->nb[1] % sizeof(float) != 0 || ldy < N) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t nblk = N * K / 32;
+    ggml_cuda_pool_alloc<char> w_f16(ctx.pool(), N * K * (int64_t) sizeof(_Float16));
+    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * K * (int64_t) sizeof(_Float16));
+
+    dequant_q8_0_to_f16<<<(unsigned) ((nblk + 127) / 128), 128, 0, stream>>>(
+            (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk);
+    cvt_f32_to_f16<<<(unsigned) ((M * K + 255) / 256), 256, 0, stream>>>(
+            (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, M * K);
+
+    const int64_t mt = (M + 127) / 128;
+    if (N >= 1024 && K % 64 == 0) {
+        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        dense_f16_log(N, K, M, "bk64", grid);
+        pfg::kernel_bk64<<<grid, 256, 0, stream>>>(
+                (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
+                (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
+    } else if (N >= 1024) {
+        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        dense_f16_log(N, K, M, "bk32w", grid);
+        pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(
+                (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
+                (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
+    } else {
+        const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
+        dense_f16_log(N, K, M, "bk32n", grid);
+        pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(
+                (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
+                (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
+    }
+
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif  // !DENSE_F16_GFX11_HOST
+}
