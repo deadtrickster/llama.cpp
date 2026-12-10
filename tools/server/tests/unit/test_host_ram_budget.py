@@ -24,6 +24,10 @@ HOST_BUDGET = re.compile(r"\[host-ram\] mapped ([0-9.]+) MiB of a (\d+) MiB budg
 WRITTEN = re.compile(r"\[host-ram\] wrote task (\d+)'s ([0-9.]+) MiB suspended state down")
 RESTORED = re.compile(r"restored task (\d+) under sequence \d+")
 
+# one pass of a resume that could not be given room. On a busy box this is printed once per loop iteration per
+# suspended generation, which is how one production lifetime came to hold half a million of them
+NO_ROOM = re.compile(r"more do not fit \(resuming a suspended generation\)")
+
 SENTENCE = (
     "Once upon a time in a land far away, there lived a brave knight "
     "who traveled across mountains and rivers to find the legendary "
@@ -164,3 +168,50 @@ def test_with_the_flag_off_nothing_is_written_down_and_nothing_changes(tmp_path)
     for arm, body in (("A", a), ("B", b)):
         assert body.body["timings"]["predicted_n"] == N_PREDICT, (
             f"{arm} was cut short at {body.body['timings']['predicted_n']} of {N_PREDICT} tokens")
+
+
+def test_a_resume_that_cannot_be_given_room_waits_instead_of_spinning(tmp_path):
+    """A suspended generation is retried until the pool can hold it, and while anything else runs the wait is a
+    legitimate one. What it must not be is one attempt per loop iteration: production prints about one refusal a
+    second per replica at idle, a stretch of one replica's log holds 560814 of them from a build with nothing
+    between the tries, and the requests that could have run compete with the retry for the same passes. The wait
+    backs off.
+
+    The wall is faked with LLAMA_SERVER_POOL_SELFTEST, which prices the device-less CPU buffer type as a device of
+    a given size (the same hook test_pool_elastic.py uses): tinygemma3 costs ~16 KiB per cell, so a 24 MiB device
+    holds the 1536-cell pool the server starts with and refuses every grow past it - the resume asks for room, the
+    device says no, forever. Without the fake, a CPU resize always succeeds and the case never arises."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "spin.log")
+
+    sp = budget_server(cache_dir, log, budget_mib = None)
+    sp.pool_static = False              # an elastic pool that is asked to grow, and told no
+    sp.env["LLAMA_SERVER_POOL_SELFTEST"] = "24:0"
+    sp.start(timeout_seconds = 120)
+    try:
+        wait_ready(sp)
+        a, b = two_deep(sp)
+        time.sleep(0.5)
+        with open(log, errors = "replace") as f:
+            text = f.read()
+    finally:
+        sp.stop()
+
+    waits = NO_ROOM.findall(text)
+    assert waits, "the pool never refused a resume, so the wait is not being exercised: " + "\n".join(
+        l for l in text.splitlines() if "stays at" in l)[-1500:]
+
+    # one generation waiting for room is worth a handful of attempts over the minutes it waits, not one per pass
+    assert len(waits) < 100, (
+        f"{len(waits)} refused resume attempts in one wait: the retry is not backing off")
+
+    # and nothing is left waiting forever: both requests are answered, whether or not the room ever appeared
+    assert a.status_code in (200, 503) and b.status_code in (200, 503), (
+        f"a request was not answered: A {a.status_code}, B {b.status_code}")
+    ok = [body for resp, body in ((a, a.body), (b, b.body)) if resp.status_code == 200]
+    assert ok, "neither conversation was served: " + "\n".join(
+        l for l in text.splitlines() if "resume" in l or "giving up" in l)[-1500:]
+    assert max(body["timings"]["predicted_n"] for body in ok) == N_PREDICT, (
+        "the generation that could be seated was cut short: " +
+        str([body["timings"] for body in ok]))
