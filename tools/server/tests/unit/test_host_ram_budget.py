@@ -354,3 +354,90 @@ def test_a_record_split_into_row_groups_comes_back_through_its_rows(tmp_path):
     for arm, body in (("A", a), ("B", b)):
         assert body.body["timings"]["predicted_n"] == GROUP_PREDICT, (
             f"{arm} was cut short at {body.body['timings']['predicted_n']} of {GROUP_PREDICT} tokens")
+
+
+def test_a_resume_that_cannot_ever_get_room_answers_its_client_with_the_server_quiet(tmp_path):
+    """A resume that can never get room still answers its client, with the server quiet.
+
+    When nothing is processing and no other sequence is mid-flight, a refused resume takes the branch that says
+    "will retry once" and then, on the next attempt, answers the client with an error. The case worth pinning is
+    that the client IS answered: no second request is sent here, so the answer can only come from a pass the
+    server ran for its own reasons.
+
+    It passes on the pre-backoff build too - checked, same shape, same markers - so it is a guard and not a red
+    test for anything in this branch. The reason it passes on both: the refused sequence's task stays in the
+    queue's deferred set, and a non-empty queue is what the wait predicate tests, so passes keep arriving and
+    the retry lands. What would make this go red is a change to that - the deferral allowed to sleep, or the
+    retry moved behind a timer nothing rings.
+
+    The wall is the same fake as the spin test (LLAMA_SERVER_POOL_SELFTEST prices the device-less CPU buffer type
+    as a device of a given size): it holds the pool the server starts with and leaves nothing free, so the
+    suspended state never fits an empty pool either. B is the only thing running; when it finishes the server is
+    quiet, and A must still be answered - by a pass of the server's own, not by a request this test does not
+    send."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "strand.log")
+
+    sp = budget_server(cache_dir, log, budget_mib = None)
+    sp.pool_static = False              # an elastic pool that is asked to grow, and told no
+    # The wall goes BETWEEN B's ask and A's. tinygemma3 costs ~16 KiB per cell, so 14 MiB is ~896 cells: B
+    # (20 tokens + 768 generated, ~788) fits and runs to its end, A (300 + 768, ~1068) never fits - not even in an
+    # empty pool. That is what makes the resume fail while nothing else runs. A wall above both asks, which is what
+    # I had first, just lets the pool shrink when B lets go and A's resume succeeds: no strand, no case, nothing
+    # proven
+    sp.env["LLAMA_SERVER_POOL_SELFTEST"] = "14:0"
+    sp.start(timeout_seconds = 120)
+    try:
+        wait_ready(sp)
+
+        out = {}
+
+        def run(name: str, prompt: str, id_slot: int, n_predict: int) -> None:
+            out[name] = sp.make_request("POST", "/completion", data = {
+                "prompt": prompt, "n_predict": n_predict, "temperature": 0.0,
+                "ignore_eos": True, "cache_prompt": True, "id_slot": id_slot})
+
+        ta = threading.Thread(target = run, args = ("a", prompt_of(sp, 300), 0, N_PREDICT))
+        # the two_deep shape, which is the one that really suspends someone: A's 300-token prompt plus a full
+        # generation and B's own full generation together exceed what the fake lets the pool reach, so one of them is
+        # pushed off mid-decode. B started generating first, so B is the one that finishes first - and once it has,
+        # nothing is running, while under the fake the pool's free figure never recovers (it is the budget minus what
+        # the pool SIZE costs, not minus what anyone is holding). A's resume therefore goes on failing with nobody
+        # running, which is exactly the branch that had no wake
+        tb = threading.Thread(target = run, args = ("b", prompt_of(sp, 20), 1, N_PREDICT))
+        ta.start()
+        tb.start()
+
+        tb.join(timeout = 240)
+        assert not tb.is_alive(), "the short-prompt request never returned: the fixture is not the one the test needs"
+
+        time.sleep(1.0)
+        with open(log, errors = "replace") as f:
+            warm = f.read()
+        # precondition: something really was suspended, or there is no resume here to strand
+        assert "offloaded sequence" in warm, (
+            "the pool never suspended a generation, so there is no resume to strand: " + "\n".join(
+                l for l in warm.splitlines() if "pool" in l or "suspend" in l)[-1500:])
+
+        # B is done and nothing else was sent: the server is quiet, and A's resume is the only work there is
+        ta.join(timeout = 30)
+        assert not ta.is_alive(), (
+            "A was never answered with the server quiet: its retry is waiting for a request that does not come. "
+            "The strand is the !may_wait branch arming nothing - see resume_backoff_due().")
+
+        time.sleep(0.5)
+        with open(log, errors = "replace") as f:
+            text = f.read()
+    finally:
+        sp.stop()
+
+    a = out["a"]
+    # an answer is the point; which answer depends on whether any room ever appeared
+    assert a.status_code in (200, 500, 503), f"A got {a.status_code}, not an answer"
+    assert "will retry once" in text, (
+        "the branch under test never ran, so this proves nothing: " + "\n".join(
+            l for l in text.splitlines() if "resume" in l or "stays at" in l)[-1500:])
+    assert "giving up" in text or a.status_code == 200, (
+        "the retry never landed: the client was answered by something other than the pass the wake is supposed "
+        "to run: " + "\n".join(l for l in text.splitlines() if "resume" in l)[-1500:])
