@@ -11631,9 +11631,15 @@ struct test_flash_attn_ext_top_k : public test_case {
     const int64_t n_top;    // picks per query
     const int64_t n_extra;  // cells every query also sees
     const bool    mask_inf; // the base mask hides some cells of its own
+    const ggml_type type_K;
+    const ggml_type type_V;
 
     std::string vars() override {
-        return VARS_TO_STR11(hsk, hsv, nh, nh_kv, nb, n_kv, n_blk, n_pick, n_top, n_extra, mask_inf);
+        std::string s = VARS_TO_STR11(hsk, hsv, nh, nh_kv, nb, n_kv, n_blk, n_pick, n_top, n_extra, mask_inf);
+        if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+            s += std::string(",type_K=") + ggml_type_name(type_K) + ",type_V=" + ggml_type_name(type_V);
+        }
+        return s;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -11643,9 +11649,10 @@ struct test_flash_attn_ext_top_k : public test_case {
 
     test_flash_attn_ext_top_k(int64_t hsk = 256, int64_t hsv = 256, int64_t nh = 8, int64_t nh_kv = 1,
             int64_t nb = 1, int64_t n_kv = 8192, int64_t n_blk = 4, int64_t n_pick = 2048,
-            int64_t n_top = 64, int64_t n_extra = 3, bool mask_inf = false)
+            int64_t n_top = 64, int64_t n_extra = 3, bool mask_inf = false,
+            ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16)
         : hsk(hsk), hsv(hsv), nh(nh), nh_kv(nh_kv), nb(nb), n_kv(n_kv), n_blk(n_blk), n_pick(n_pick),
-          n_top(n_top), n_extra(n_extra), mask_inf(mask_inf) {}
+          n_top(n_top), n_extra(n_extra), mask_inf(mask_inf), type_K(type_K), type_V(type_V) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // the model builds the base row as a fill of zeros, and that is what lets the CUDA ids path
@@ -11674,10 +11681,10 @@ struct test_flash_attn_ext_top_k : public test_case {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, 1);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsk, n_kv, nh_kv, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, n_kv, nh_kv, 1);
         ggml_set_name(k, "k");
 
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsv, n_kv, nh_kv, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_V, hsv, n_kv, nh_kv, 1);
         ggml_set_name(v, "v");
 
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/sqrtf((float) hsk), 0.0f, 0.0f);
@@ -11728,12 +11735,17 @@ struct test_flash_attn_ext_top_k : public test_case {
 
     double max_nmse_err() override {
         // the CUDA sparse path already sits on the default boundary at 8k-16k depth with the ids flag
-        // off, so this case states its own bound rather than inherit one it cannot hold
+        // off, so this case states its own bound rather than inherit one it cannot hold; with a quantized
+        // K/V it carries the bound the quantized flash_attn_ext cases use
+        if (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+            return 5e-4;
+        }
         return 5e-7;
     }
 
     size_t op_size(ggml_tensor * t) override {
-        return ggml_nbytes(t) + size_t(n_kv)*nh_kv*(hsk + hsv)*2 + size_t(nb)*nh*hsk*4
+        return ggml_nbytes(t) + size_t(n_kv)*nh_kv*(ggml_row_size(type_K, hsk) + ggml_row_size(type_V, hsv))
+            + size_t(nb)*nh*hsk*4
             + size_t(nb)*(n_top + n_extra)*sizeof(int32_t) + size_t(n_pick)*(n_blk*sizeof(int32_t) + sizeof(float));
     }
 };
@@ -12625,6 +12637,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             // FATTN_KQ_STRIDE, and darwin's 115207-token cache sits inside a 115200-wide padded pool.
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115200, 4, 2048, 64, 3));
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115200, 4, 2048, 64, 3));
+            // the same selection over a q8_0 cache: on CUDA the sparse call gathers only the listed rows
+            // instead of dequantizing the whole cache, so this is the gather's own correctness case
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 8192, 4, 2048, 64, 3, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 8192, 4, 2048, 64, 3, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115200, 4, 2048, 64, 3, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
         // cells without scores (DSA)
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));

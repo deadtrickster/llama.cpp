@@ -7,6 +7,7 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstring>
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
@@ -1314,12 +1315,93 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+// GGML_CUDA_Q8_SPARSE_GATHER: a sparse FA call reads only the rows its index lists name, so with a q8_0 K/V cache
+// only those rows need converting to the f16 scratch the MMA kernel reads, not the whole tensor.
+// 1: gather where that is less work than the full conversion, 2 (or compare): run both paths and compare the outputs.
+// Read per call, like the split-scan knob above.
+static int ggml_cuda_q8_sparse_gather_mode() {
+    const char * env = getenv("GGML_CUDA_Q8_SPARSE_GATHER");
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    return strcmp(env, "compare") == 0 ? 2 : atoi(env);
+}
+
+// One warp per list entry, dequantizing that row into every (head, sequence) slice the list applies to. Warp 0 of
+// the first block also writes row 0, which the sparse loader reads for its padded slots. The scale of this q8_0
+// format is a half and the arithmetic is the same half x half of dequantize_block_q8_0_f16, so a gathered row is
+// bit-identical to the row the full-tensor conversion writes.
+static __global__ void dequantize_q8_0_gather_rows(
+        const char * __restrict__ src, half * __restrict__ dst,
+        const int32_t * __restrict__ indices, const int32_t * __restrict__ counts,
+        const int n_kv_max, const int n_groups, const int n_head_kv, const int n_seq, const int mask_ne3,
+        const int D, const int64_t nb1, const int64_t nb2, const int64_t nb3,
+        const int64_t dst_nb2, const int64_t dst_nb3) {
+    ggml_cuda_pdl_sync();
+
+    const int warp_size      = ggml_cuda_get_physical_warp_size();
+    const int rows_per_block = blockDim.x / warp_size;
+
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    const int list = blockIdx.y;
+
+    const int count = counts[list];
+    if (blockIdx.x*rows_per_block >= count) {
+        return;
+    }
+
+    const int mb = list / n_groups;
+    const int j  = blockIdx.x*rows_per_block + warp;
+
+    auto dequant_row = [&] __device__ (const char * row, half * out) {
+        const block_q8_0 * q  = (const block_q8_0 *) row;
+        const half2        dd = __half2half2(q->d);
+
+        for (int e = lane*8; e < D; e += warp_size*8) {
+            union { uint4 u; half2 h[4]; } v;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int8_t * qs = q->qs + (e % QK8_0) + 2*i;
+                v.h[i] = __hmul2(make_half2((float) qs[0], (float) qs[1]), dd);
+            }
+            *(uint4 *) (out + e) = v.u;
+        }
+    };
+
+    for (int hk = 0; hk < n_head_kv; ++hk) {
+        for (int s = mb; s < n_seq; s += mask_ne3) {
+            if (blockIdx.x == 0 && warp == 0) {
+                dequant_row(src + (int64_t)hk*nb2 + (int64_t)s*nb3, dst + (int64_t)hk*dst_nb2 + (int64_t)s*dst_nb3);
+            }
+            if (j < count) {
+                const int32_t idx = indices[(int64_t)list*n_kv_max + j];
+                if (idx >= 0) {
+                    dequant_row(src + idx*nb1 + (int64_t)hk*nb2 + (int64_t)s*nb3,
+                                dst + idx*D     + (int64_t)hk*dst_nb2 + (int64_t)s*dst_nb3);
+                }
+            }
+        }
+    }
+}
+
+// Comparator mode: the two KQVs of one call. Bit patterns of non-negative floats order like their values, so the
+// max abs difference rides an atomicMax of ints.
+static __global__ void fattn_q8_gather_compare(const float * a, const float * b, const int64_t n, int * res) {
+    for (int64_t i = (int64_t)blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x*blockDim.x) {
+        if (a[i] != b[i]) {
+            atomicAdd(res + 0, 1);
+            atomicMax(res + 1, __float_as_int(fabsf(a[i] - b[i])));
+        }
+    }
+}
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const int q8_mode = 0
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1365,6 +1447,36 @@ void launch_fattn(
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
+    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
+    const int gqa_ratio    = Q->ne[2] / K->ne[2];
+    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
+    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
+
+    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
+    int32_t n_kv_max = 0;
+    int32_t * sparse_indices = nullptr;
+    int32_t * sparse_counts  = nullptr;
+    if (use_sparse) {
+        GGML_ASSERT(mask != nullptr);
+        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+        GGML_ASSERT(n_kv_max_query > 0);
+        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+
+        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
+
+        // the split scan needs the per-chunk counts alongside the per-list counts
+        const int32_t n_chunks = ggml_cuda_sparse_scan_chunks(mask, ncols1, Q->ne[1]);
+
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists*(1 + (n_chunks - 1)));
+        sparse_indices = KV_max.ptr;
+        sparse_counts  = KV_max.ptr + size_t(n_kv_max)*n_lists;
+        if (n_chunks > 1) {
+            ggml_cuda_flash_attn_ext_compact_mask_chunked(mask, sparse_indices, sparse_counts, sparse_counts + n_lists, Q->ne[1], ncols1, n_kv_max, n_chunks, main_stream);
+        } else {
+            ggml_cuda_flash_attn_ext_compact_mask(mask, sparse_indices, sparse_counts, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
+    }
+
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
     size_t nb12 = K->nb[2];
@@ -1375,13 +1487,42 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
+    // q8_0 with a sparse mask: the kernel reads only the listed rows of the scratch (plus row 0 for its padded
+    // slots), so those rows can be gathered instead of converting the whole tensor. Mode 1 gathers where that is
+    // less traffic than the full conversion; mode 2 always gathers, and the comparator below reruns the call with
+    // the full conversion to diff the two.
+    const bool gather_K = q8_mode >= 1 && use_sparse && need_f16_K && K->type == GGML_TYPE_Q8_0 &&
+        (q8_mode == 2 || (int64_t(ntiles_x)*n_kv_max <= K->ne[1]));
+    const bool gather_V = q8_mode >= 1 && use_sparse && need_f16_V && !V_is_K_view && V->type == GGML_TYPE_Q8_0 &&
+        (q8_mode == 2 || (int64_t(ntiles_x)*n_kv_max <= V->ne[1]));
+    if (gather_K || gather_V) {
+        // the gather writes one K/V slice per Q batch sequence, exactly like the kernel addresses them
+        GGML_ASSERT(Q->ne[3] <= K->ne[3]);
+        GGML_ASSERT(Q->ne[3] <= V->ne[3]);
+    }
+
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        if (gather_K) {
+            const int rows_per_block = 256 / warp_size;
+            const dim3 blocks_gather((n_kv_max + rows_per_block - 1) / rows_per_block, ntiles_x * mask->ne[3], 1);
+
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_gather, dim3(256, 1, 1), 0, main_stream);
+            ggml_cuda_kernel_launch(dequantize_q8_0_gather_rows, launch_params,
+                K_data, K_f16, sparse_indices, sparse_counts,
+                n_kv_max, ntiles_x, int32_t(K->ne[2]), int32_t(Q->ne[3]), int32_t(mask->ne[3]),
+                int32_t(K->ne[0]), int64_t(nb11), int64_t(nb12), int64_t(nb13),
+                int64_t(K->ne[1])*K->ne[0], int64_t(K->ne[1])*K->ne[0]*K->ne[2]);
+            CUDA_CHECK(cudaGetLastError());
+
+            nb11 = K->ne[0] * sizeof(half);
+            nb12 = K->ne[1] * nb11;
+            nb13 = K->ne[2] * nb12;
+        } else if (ggml_is_contiguously_allocated(K)) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
 
@@ -1415,7 +1556,22 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
+            if (gather_V) {
+                const int rows_per_block = 256 / warp_size;
+                const dim3 blocks_gather((n_kv_max + rows_per_block - 1) / rows_per_block, ntiles_x * mask->ne[3], 1);
+
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_gather, dim3(256, 1, 1), 0, main_stream);
+                ggml_cuda_kernel_launch(dequantize_q8_0_gather_rows, launch_params,
+                    V_data, V_f16, sparse_indices, sparse_counts,
+                    n_kv_max, ntiles_x, int32_t(V->ne[2]), int32_t(Q->ne[3]), int32_t(mask->ne[3]),
+                    int32_t(V->ne[0]), int64_t(nb21), int64_t(nb22), int64_t(nb23),
+                    int64_t(V->ne[1])*V->ne[0], int64_t(V->ne[1])*V->ne[0]*V->ne[2]);
+                CUDA_CHECK(cudaGetLastError());
+
+                nb21 = V->ne[0] * sizeof(half);
+                nb22 = V->ne[1] * nb21;
+                nb23 = V->ne[2] * nb22;
+            } else if (ggml_is_contiguously_allocated(V)) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
                 V_data = (char *) V_f16;
@@ -1446,33 +1602,6 @@ void launch_fattn(
     GGML_ASSERT(nb21 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
-
-    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
-    const int gqa_ratio    = Q->ne[2] / K->ne[2];
-    const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
-    const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
-
-    // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
-    int32_t n_kv_max = 0;
-    if (use_sparse) {
-        GGML_ASSERT(mask != nullptr);
-        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
-        GGML_ASSERT(n_kv_max_query > 0);
-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
-
-        const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
-
-        // the split scan needs the per-chunk counts alongside the per-list counts
-        const int32_t n_chunks = ggml_cuda_sparse_scan_chunks(mask, ncols1, Q->ne[1]);
-
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists*(1 + (n_chunks - 1)));
-        int32_t * counts = KV_max.ptr + size_t(n_kv_max)*n_lists;
-        if (n_chunks > 1) {
-            ggml_cuda_flash_attn_ext_compact_mask_chunked(mask, KV_max.ptr, counts, counts + n_lists, Q->ne[1], ncols1, n_kv_max, n_chunks, main_stream);
-        } else {
-            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts, Q->ne[1], ncols1, n_kv_max, main_stream);
-        }
-    }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
@@ -1692,4 +1821,42 @@ void launch_fattn(
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
+
+    // comparator mode: the call above gathered; rerun it with the full-tensor conversion and diff the two outputs.
+    // Debug aid for GGML_CUDA_Q8_SPARSE_GATHER=compare, host-syncs on purpose, never part of a normal run.
+    if (q8_mode == 2 && (gather_K || gather_V)) {
+        ggml_cuda_pool_alloc<float> kqv_full(pool);
+        kqv_full.alloc(ggml_nelements(KQV));
+        CUDA_CHECK(cudaMemcpyAsync(kqv_full.ptr, KQV->data, ggml_nbytes(KQV), cudaMemcpyDeviceToDevice, main_stream));
+
+        launch_fattn<DV, ncols1, ncols2, T_K_stride, T_V_stride>(
+            ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, stream_k, use_sparse,
+            warp_size, async_kv_preload, 0);
+
+        ggml_cuda_pool_alloc<int> cmp_res(pool);
+        cmp_res.alloc(2);
+        CUDA_CHECK(cudaMemsetAsync(cmp_res.ptr, 0, 2*sizeof(int), main_stream));
+
+        const int64_t n_cmp = ggml_nelements(KQV);
+        const dim3 blocks_cmp((unsigned) std::min<int64_t>(int64_t(nsm)*32, (n_cmp + 255) / 256), 1, 1);
+
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_cmp, dim3(256, 1, 1), 0, main_stream);
+        ggml_cuda_kernel_launch(fattn_q8_gather_compare, launch_params,
+            (const float *) KQV->data, (const float *) kqv_full.ptr, n_cmp, cmp_res.ptr);
+        CUDA_CHECK(cudaGetLastError());
+
+        int host_res[2];
+        CUDA_CHECK(cudaMemcpyAsync(host_res, cmp_res.ptr, sizeof(host_res), cudaMemcpyDeviceToHost, main_stream));
+        CUDA_CHECK(cudaStreamSynchronize(main_stream));
+
+        if (host_res[0] != 0) {
+            float max_diff;
+            memcpy(&max_diff, &host_res[1], sizeof(float));
+            GGML_LOG_ERROR("%s: q8 sparse gather differs from the full conversion in %d of %lld outputs, max |diff| %g\n",
+                __func__, host_res[0], (long long) n_cmp, max_diff);
+        } else {
+            GGML_LOG_INFO("%s: q8 sparse gather identical to the full conversion over %lld outputs\n",
+                __func__, (long long) n_cmp);
+        }
+    }
 }

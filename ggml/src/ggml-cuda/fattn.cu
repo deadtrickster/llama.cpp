@@ -1075,7 +1075,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             } else {
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
-                    if (Q->ne[1] <= 2) {
+                    // q8_0 K/V with the gather knob: a sparse call on the MMA kernel dequantizes only the rows
+                    // its index lists name, while the vec kernel is dense and converts the whole cache per call
+                    const bool q8_sparse_decode = ggml_cuda_q8_sparse_gather_mode() != 0 &&
+                        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                        gqa_opt_applies && gqa_ratio > 4 &&
+                        ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+                        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+                    if (Q->ne[1] <= 2 && !q8_sparse_decode) {
                         return BEST_FATTN_KERNEL_VEC;
                     }
                 } else {

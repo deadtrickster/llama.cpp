@@ -2174,8 +2174,16 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     }
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
+
+    // the gather knob is decided here rather than inside launch_fattn, the kernels themselves never see it:
+    // they read the same f16 scratch either way
+    int q8_mode = use_sparse ? ggml_cuda_q8_sparse_gather_mode() : 0;
+    if (q8_mode != 0 && dst->src[1]->type != GGML_TYPE_Q8_0 && dst->src[2]->type != GGML_TYPE_Q8_0) {
+        q8_mode = 0;
+    }
+
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload, q8_mode);
 }
 
 
