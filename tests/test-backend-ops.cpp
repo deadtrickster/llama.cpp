@@ -14221,6 +14221,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // the RDNA3 F16 dense path (GGML_HIP_DENSE_F16, dense-f16.cu) over the weight shapes it routes
+    // (m = weight rows, k = 2560 or 320 or 640, n = tokens): wide-N long-K (qkv/attn_gate/attn_q),
+    // wide-N short-K (hc_up) and mid-N short-K (shared-expert down). Few tokens keeps the CPU
+    // reference cheap; 192 is one full 128-token tile plus a partial one.
+    for (int m : {6144, 10240, 12288}) {
+        for (int n : {64, 192}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, 2560, {1, 1}, {1, 1}));
+        }
+    }
+    for (int n : {64, 192}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, n, 320, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560,  n, 640, {1, 1}, {1, 1}));
+    }
+
 #if 1
     for (ggml_type type_a : base_types) {
         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {

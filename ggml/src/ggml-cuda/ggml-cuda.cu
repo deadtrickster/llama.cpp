@@ -25,6 +25,7 @@
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
+#include "ggml-cuda/dense-f16.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
@@ -2584,6 +2585,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (use_mmq_few) {
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+    // GGML_HIP_DENSE_F16: the compute-bound dense Q8_0 shapes run as dequantize + f16 WMMA
+    // (measured 1.33-2.08x over MMQ on gfx1151, see dense-f16.cu); everything else falls through.
+    if (ggml_cuda_mul_mat_dense_f16(ctx, src0, src1, dst)) {
         return false;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
