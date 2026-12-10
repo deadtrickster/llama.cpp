@@ -1973,6 +1973,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DECODE_SHARE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prefill-finish-on-disconnect"},
+        {"--no-prefill-finish-on-disconnect"},
+        string_format(
+            "[orphan] a client that goes away mid-prefill used to cost the server its work: the task was cancelled,\n"
+            "the seat released, and a retry of the same prompt started from zero. With this the seat keeps\n"
+            "prefilling to the end of the prompt with no client attached, at the back of every queue (it never takes\n"
+            "a capped pass while a live prompt waits), and the conversation lands in the prompt cache the way a\n"
+            "finished reply's does, so the retry restores instead of starting over (default: %s)",
+            params.prefill_finish_on_disconnect ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.prefill_finish_on_disconnect = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_FINISH_ON_DISCONNECT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-finish-min-tokens"}, "N",
+        string_format(
+            "[orphan] how deep a prompt must be for its unfinished prefill to be worth finishing (default: %d). A\n"
+            "shorter one is dropped exactly as it is today, however far it got: the pass it would cost is worth\n"
+            "more to the requests that are waiting", params.prefill_finish_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-finish-min-tokens must be >= 0");
+            }
+            params.prefill_finish_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_FINISH_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-finish-min-done"}, "N",
+        string_format(
+            "[orphan] percent of the prompt already in the KV that makes finishing the rest worth the pass\n"
+            "(default: %d, 0 = no bound). Under it the prefill is dropped as it is today: the work a retry would\n"
+            "have had to do again is small, and the KV it holds is small too", params.prefill_finish_min_done),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 100) {
+                throw std::invalid_argument("--prefill-finish-min-done must be between 0 and 100");
+            }
+            params.prefill_finish_min_done = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_FINISH_MIN_DONE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-dir"}, "DIR",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
         "and records are spread over them, a group lives in exactly one, and --cache-disk stays one budget across "

@@ -891,6 +891,9 @@ struct common_params {
     int32_t decode_per_prefill_interactive = -1; // [priority] decode-only batches between prefill batches while a batch prompt holds the pass (default 2*--decode-per-prefill); -1 = unset; see --decode-per-prefill-interactive
     int32_t decode_per_prefill_batch       = -1; // [priority] decode-only batches while an interactive prompt holds the pass and only batch slots generate (default max(1, d/4)); -1 = unset; see --decode-per-prefill-batch
     int32_t decode_share_ms       = 0;     // [ratio] ms of forward time the generating slots get between two prefill passes; 0 = off, --decode-per-prefill counts batches instead; see --decode-share-ms
+    bool    prefill_finish_on_disconnect = false; // [orphan] a seat keeps prefilling a prompt whose client went away and caches the result; see --prefill-finish-on-disconnect
+    int32_t prefill_finish_min_tokens = 8192;  // [orphan] the prompt must be this deep to be worth finishing; see --prefill-finish-min-tokens
+    int32_t prefill_finish_min_done   = 25;    // [orphan] percent of the prompt already in the KV that makes finishing it worth the pass; see --prefill-finish-min-done
     int32_t slot_defer_aging_ms   = 2000;  // [admission] a deferred task that has waited this long outranks every state in the deferred queue; see --slot-defer-aging
     bool    slot_defer_rank      = false; // [admission] order deferred tasks by the depth their conversation would resume from; off = arrival order; see --slot-defer-rank
 

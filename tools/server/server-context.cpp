@@ -1156,6 +1156,10 @@ struct server_slot {
     // the capped passes it was passed over, which a long pass does not exhaust. -1 = not seen yet
     int64_t p_prompt_wait_base = -1;
 
+    // [orphan] this seat is finishing a prompt whose client went away: the task stays, no token is sampled and
+    // nothing is sent, and the seat is given back when the prompt's end lands. Off = the seat belongs to nobody
+    bool prefill_orphan = false;
+
     // [divergence-checkpoint] token count at which the current prompt diverged from the cached one
     // while no checkpoint sat at or below it; the re-prefill breaks a batch there and pins a
     // checkpoint, so the next prompt sharing that prefix restores instead of re-prefilling.
@@ -1198,6 +1202,7 @@ struct server_slot {
         t_last_chunk_ms = 0;
         t_prompt_start_ms = 0;
         p_prompt_wait_base = -1;
+        prefill_orphan = false;
 
         n_predict_max = -1;
 
@@ -5464,6 +5469,11 @@ private:
         if (slot.task->is_parent() || slot.task->is_child()) {
             return false;
         }
+        // [orphan] and an orphan is dropped, not parked: parking it would keep a cancelled task alive on a seat
+        // nobody holds, with a mid_flight sequence nothing will ever resume
+        if (slot.prefill_orphan) {
+            return false;
+        }
         if (params_base.pool_admit_policy == 0 && &slot == asker) {
             return false;
         }
@@ -5483,6 +5493,11 @@ private:
             return true;
         }
         if (pool_offload_waiting()) {
+            return true;
+        }
+        // [orphan] a prompt nobody is waiting for is the cheapest thing in the pool to give up: it is dropped, not
+        // parked, because its conversation is saved on the way out and a parked one would strand its sequence
+        if (pool_drop_orphan(why)) {
             return true;
         }
         for (int pass = 0; pass < 2; ++pass) {
@@ -6444,6 +6459,127 @@ private:
 
     // fail `slot` with `err`: its KV up to the pending tokens is spilled to the prompt cache, its pending
     // tokens (n_pending of them, from batch offset `off` on) leave the batch
+    // [orphan] may this seat keep prefilling a prompt whose client went away? The bounds are the two the flags
+    // carry: the prompt must be deep enough to be worth finishing, and enough of it must already be in the KV.
+    // A second orphan of the same prefix is refused - one conversation is finished once, and a retry that leaves
+    // again must not pay for the same tail a second time.
+    bool prefill_orphan_wanted(const server_slot & slot) const {
+        const int n_asked = slot.task->n_tokens();
+        const int n_done  = slot.prompt.n_tokens();
+
+        if (n_asked < params_base.prefill_finish_min_tokens) {
+            SLT_DBG(slot, "cancel: %d of %d prompt tokens are below --prefill-finish-min-tokens (%d), dropping them\n",
+                    n_done, n_asked, params_base.prefill_finish_min_tokens);
+            return false;
+        }
+
+        if (params_base.prefill_finish_min_done > 0 &&
+                n_done * 100 < (int64_t) n_asked * params_base.prefill_finish_min_done) {
+            SLT_DBG(slot, "cancel: %d of %d prompt tokens are below --prefill-finish-min-done (%d%%), dropping them\n",
+                    n_done, n_asked, params_base.prefill_finish_min_done);
+            return false;
+        }
+
+        for (const auto & other : slots) {
+            if (!other.prefill_orphan || &other == &slot) {
+                continue;
+            }
+            if (slot.prompt.tokens.get_common_prefix(other.prompt.tokens) >= n_done) {
+                SLT_DBG(slot, "cancel: an orphan of the same prefix is already finishing, dropping these %d tokens\n",
+                        n_done);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // [orphan] the orphan's own end: the prompt's last token is in the KV, so the conversation is what a finished
+    // reply's is - written through and saved - and the seat goes back with it. No token is sampled, nothing is sent.
+    void prefill_orphan_finish(server_slot & slot) {
+        const int n_asked = slot.task->n_tokens();
+
+        if (prompt_cache && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+            prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
+            try {
+                if (slot.prompt_save(*prompt_cache, /*must_save*/ true)) {
+                    prompt_cache->update();
+                }
+            } catch (const std::exception & e) {
+                SLT_WRN(slot, "the orphaned prefill could not be saved: %s\n", e.what());
+            }
+        }
+
+        SLT_INF(slot, "the orphaned prefill of %d tokens is in the cache\n", n_asked);
+        SRV_DBG(slot, "%s", "__TEST_TAG_PREFILL_ORPHAN_DONE__\n");
+
+        slot.release();
+        slot.i_batch = -1;
+    }
+
+    // [orphan] the KV a prompt whose client left is worth is what the seat holds now: spill it rather than let the
+    // room come from throwing the work away. The pending tokens leave the batch the way every other rung cuts them.
+    bool pool_drop_orphan(const char * why) {
+        server_slot * victim = nullptr;
+        for (auto & slot : slots) {
+            if (!slot.prefill_orphan || !slot.is_processing() || !slot.task) {
+                continue;
+            }
+            if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &slot;
+            }
+        }
+        if (victim == nullptr) {
+            return false;
+        }
+
+        server_slot & slot = *victim;
+
+        int32_t n_pending = 0;
+        int32_t off       = 0;
+        for (int32_t i = 0; i < batch.size(); i++) {
+            if (batch.tokens[i].seq_id == slot.seq_id) {
+                if (n_pending == 0) {
+                    off = i;
+                }
+                n_pending++;
+            }
+        }
+
+        SLT_WRN(slot, "KV pool full: dropping the orphaned prefill (%d of %d prompt tokens in the KV, %d pending) - %s\n",
+                slot.prompt.n_tokens(), slot.task->n_tokens(), n_pending, why);
+        SRV_DBG(slot, "%s", "__TEST_TAG_PREFILL_ORPHAN_PREEMPT__\n");
+
+        if (n_pending > 0 && !slot_drop_pending(slot, n_pending)) {
+            return false;
+        }
+        slot.spec_draft.clear();
+        slot.spec_i_batch.clear();
+        batch_drop_pending(slot, off);
+
+        // the batch's compatibility anchor (lora, embeddings) must stay a seated slot with tokens in the batch
+        if (batch.slot_batched == &slot) {
+            batch.slot_batched = nullptr;
+            for (auto & other : slots) {
+                if (&other == &slot || !other.is_processing() || !other.task) {
+                    continue;
+                }
+                for (const auto & t : batch.tokens) {
+                    if (t.seq_id == other.seq_id) {
+                        batch.slot_batched = &other;
+                        break;
+                    }
+                }
+                if (batch.slot_batched) {
+                    break;
+                }
+            }
+        }
+
+        prefill_orphan_finish(slot);
+        return true;
+    }
+
     bool fail_slot_under_pressure(server_slot & slot, int32_t n_pending, int32_t off, const std::string & err) {
         SLT_ERR(slot, "%s n_tokens = %d, n_pending = %d\n", err.c_str(), slot.prompt.n_tokens(), n_pending);
 
@@ -7878,7 +8014,18 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
-                            slot.release();
+                            // [orphan] the client is gone and a deep prompt is in flight: keeping the task and the
+                            // seat is what turns the rest of the prefill into something a retry can restore. Off, or
+                            // under either bound, this is the release it has always been.
+                            if (params_base.prefill_finish_on_disconnect && slot.is_processing() &&
+                                    !slot.prefill_orphan && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                    prefill_orphan_wanted(slot)) {
+                                slot.prefill_orphan = true;
+                                SLT_INF(slot, "cancel: the client went away at %d of %d prompt tokens, finishing them\n",
+                                        slot.prompt.n_tokens(), slot.task->n_tokens());
+                            } else {
+                                slot.release();
+                            }
                             break;
                         }
                     }
@@ -9779,57 +9926,77 @@ private:
             const int64_t max_pp = params_base.prefill_priority_max_passes;
             int64_t       best_cls = 0;
             int64_t       best_key = 0;
-            for (auto & slot : slots) {
-                if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
-                        (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
-                        !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
-                    continue;
+            // [orphan] the scan is run twice: an orphan is passed over while any live prompt still wants a chunk,
+            // and holds the pass when none does. The second pass is what a lone orphan needs - it would otherwise
+            // never be served at all.
+            const auto prompt_wants_chunk = [](const server_slot & slot) {
+                return slot.is_processing() && slot.task && !slot.task->is_child() &&
+                    (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) &&
+                    slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    slot.task->n_tokens() - slot.prompt.n_tokens() > 0;
+            };
+            const auto live_waiter = [&]() {
+                for (const auto & slot : slots) {
+                    if (!prompt_wants_chunk(slot) || slot.prefill_orphan) {
+                        continue;
+                    }
+                    return true;
                 }
-                int64_t cls = slot.task->priority ? 1 : 0;
-                if (cls == 1 && max_pp > 0) {
-                    if (slot.p_prompt_wait_base < 0) {
-                        slot.p_prompt_wait_base = n_prefill_passes;
-                    }
-                    if (n_prefill_passes - slot.p_prompt_wait_base >= max_pp) {
-                        cls = -1;   // aged: the head of the interactive class until its next chunk
-                    }
+                return false;
+            };
+            for (int pass = 0; pass < 2 && prefill_holder == nullptr; ++pass) {
+                if (pass == 1 && !live_waiter()) {
+                    break;
                 }
-                int64_t key = slot.t_last_chunk_ms;
-                if (order_srf) {
-                    // the aged key the scan below computes, verbatim: priority ranks by class first and must
-                    // not silently lose srf's ageing of length-and-wait when the two flags are combined
-                    const int64_t remaining  = slot.task->n_tokens() - slot.prompt.n_tokens();
-                    const int64_t max_wait   = params_base.prefill_max_wait_ms;
-                    const int64_t max_passes = params_base.prefill_max_wait_passes;
-                    if (slot.t_prompt_start_ms == 0) {
-                        slot.t_prompt_start_ms = now_ms;
+                for (auto & slot : slots) {
+                    if (!prompt_wants_chunk(slot) || slot.pool_waiting) {
+                        continue;
                     }
-                    if (max_passes >= 0) {
+                    // [orphan] the back of the queue: rank -2, below a batch prompt that has aged past its bound
+                    int64_t cls = slot.prefill_orphan ? -2 : (slot.task->priority ? 1 : 0);
+                    bool aged = false;
+                    if (cls == 1 && max_pp > 0) {
                         if (slot.p_prompt_wait_base < 0) {
                             slot.p_prompt_wait_base = n_prefill_passes;
                         }
-                        const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
-                        key = max_passes == 0 ? remaining
-                            : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
-                    } else {
-                        const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
-                                                                               : slot.t_prompt_start_ms);
-                        key = max_wait <= 0 ? remaining
-                            : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                        if (n_prefill_passes - slot.p_prompt_wait_base >= max_pp) {
+                            aged = true;   // the head of the interactive class until its next chunk
+                        }
                     }
-                }
-                if (prefill_holder == nullptr || cls < best_cls ||
-                        (cls == best_cls && (key < best_key ||
-                             (key == best_key && order_srf &&
-                              slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)))) {
-                    prefill_holder = &slot;
-                    best_cls = cls;
-                    best_key = key;
+                    int64_t key = slot.t_last_chunk_ms;
+                    if (order_srf) {
+                        // the aged key the scan below computes, verbatim: priority ranks by class first and must
+                        // not silently lose srf's ageing of length-and-wait when the two flags are combined
+                        const int64_t remaining  = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        if (slot.t_prompt_start_ms == 0) {
+                            slot.t_prompt_start_ms = now_ms;
+                        }
+                        if (max_passes >= 0) {
+                            if (slot.p_prompt_wait_base < 0) {
+                                slot.p_prompt_wait_base = n_prefill_passes;
+                            }
+                            const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
+                            key = max_passes == 0 ? remaining
+                                : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
+                        } else {
+                            const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
+                                                                                   : slot.t_prompt_start_ms);
+                            key = max_wait <= 0 ? remaining
+                                : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                        }
+                    }
+                    if (prefill_holder == nullptr || aged || cls < best_cls ||
+                            (cls == best_cls && !aged && (key < best_key ||
+                                 (key == best_key && order_srf &&
+                                  slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)))) {
+                        prefill_holder = &slot;
+                        best_cls = cls;
+                        best_key = key;
+                        holder_aged = aged;
+                    }
                 }
             }
             if (prefill_holder != nullptr) {
-                holder_aged = best_cls < 0;
                 SRV_DBG("prefill pass goes to seat %d of class %d (key %" PRId64 ")\n",
                         prefill_holder->id, (int) best_cls, best_key);
             }
@@ -9922,39 +10089,62 @@ private:
             const int64_t max_wait   = params_base.prefill_max_wait_ms;
             const int64_t max_passes = params_base.prefill_max_wait_passes;
             int64_t       best_key   = 0;
-            for (auto & slot : slots) {
-                if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
-                        (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
-                        !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
-                        slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
-                    continue;
-                }
-                const int64_t remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
-                int64_t key = slot.t_last_chunk_ms;
-                if (order_srf) {
-                    // srf replaces the --prefill-fair key, it does not blend with it: with both flags the holder
-                    // is the aged shortest-remaining, which is what the init notice above promises
-                    if (slot.t_prompt_start_ms == 0) {
-                        slot.t_prompt_start_ms = now_ms;
+            // [orphan] the same two passes the priority scan makes: an orphan is last while a live prompt waits
+            // for a chunk, and holds the pass when none does
+            const auto orphan_last = [&]() {
+                for (const auto & slot : slots) {
+                    if (slot.prefill_orphan || !slot.is_processing() || !slot.task ||
+                            (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
+                            !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                            slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                        continue;
                     }
-                    if (max_passes >= 0) {
-                        if (slot.p_prompt_wait_base < 0) {
-                            slot.p_prompt_wait_base = n_prefill_passes;
+                    return true;
+                }
+                return false;
+            };
+            for (int pass = 0; pass < 2 && prefill_holder == nullptr; ++pass) {
+                if (pass == 1 && !orphan_last()) {
+                    break;
+                }
+                for (auto & slot : slots) {
+                    if (!slot.is_processing() || slot.pool_waiting || !slot.task || slot.task->is_child() ||
+                            (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) ||
+                            !slot.can_split() || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                            slot.task->n_tokens() - slot.prompt.n_tokens() <= 0) {
+                        continue;
+                    }
+                    // [orphan] passed over while a live prompt still wants a chunk
+                    if (slot.prefill_orphan && pass == 0 && orphan_last()) {
+                        continue;
+                    }
+                    const int64_t remaining = slot.task->n_tokens() - slot.prompt.n_tokens();
+                    int64_t key = slot.t_last_chunk_ms;
+                    if (order_srf) {
+                        // srf replaces the --prefill-fair key, it does not blend with it: with both flags the holder
+                        // is the aged shortest-remaining, which is what the init notice above promises
+                        if (slot.t_prompt_start_ms == 0) {
+                            slot.t_prompt_start_ms = now_ms;
                         }
-                        const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
-                        key = max_passes == 0 ? remaining
-                            : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
-                    } else {
-                        const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
-                                                                               : slot.t_prompt_start_ms);
-                        key = max_wait <= 0 ? remaining
-                            : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                        if (max_passes >= 0) {
+                            if (slot.p_prompt_wait_base < 0) {
+                                slot.p_prompt_wait_base = n_prefill_passes;
+                            }
+                            const int64_t passed = n_prefill_passes - slot.p_prompt_wait_base;
+                            key = max_passes == 0 ? remaining
+                                : remaining * std::max<int64_t>(0, max_passes - std::min(passed, max_passes)) / max_passes;
+                        } else {
+                            const int64_t waited = now_ms - (slot.t_last_chunk_ms ? slot.t_last_chunk_ms
+                                                                                   : slot.t_prompt_start_ms);
+                            key = max_wait <= 0 ? remaining
+                                : remaining * std::max<int64_t>(0, max_wait - std::min(waited, max_wait)) / max_wait;
+                        }
                     }
-                }
-                if (prefill_holder == nullptr || key < best_key ||
-                        (key == best_key && order_srf && slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)) {
-                    prefill_holder = &slot;
-                    best_key       = key;
+                    if (prefill_holder == nullptr || key < best_key ||
+                            (key == best_key && order_srf && slot.t_prompt_start_ms < prefill_holder->t_prompt_start_ms)) {
+                        prefill_holder = &slot;
+                        best_key       = key;
+                    }
                 }
             }
             if (prefill_holder != nullptr && order_srf) {
@@ -11418,6 +11608,14 @@ private:
             }
 
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                // [orphan] the prompt's end is the orphan's finish line: the work is in the KV and no client will
+                // read a token from it, so the conversation is saved and the seat goes back. Above the sampling
+                // assert below on purpose - nothing here is owed a sampler.
+                if (slot.prefill_orphan) {
+                    prefill_orphan_finish(slot);
+                    return;
+                }
+
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch.view);
