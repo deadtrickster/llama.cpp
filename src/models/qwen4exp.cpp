@@ -1475,6 +1475,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     return cur;
 }
 
+// GGML_HIP_GDN_CONV_DIRECT: the conv reads the gathered state and x in place and writes the cells
+// itself, so the [state; x^T] concat copy never runs. Default off.
+static bool gdn_conv_direct() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_GDN_CONV_DIRECT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
@@ -1541,8 +1551,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
+    ggml_tensor * conv_output_proper = nullptr;
+    ggml_tensor * conv_input = nullptr;
+    // the conv reads its past and writes its cells in place: no concat copy, no store copy. Both state
+    // layouts the model can run on are covered; anything else falls back to the concat path.
+    if (gdn_conv_direct() && conv_kernel_size >= 2 && conv_kernel_size <= 8 &&
+            (cparams.rs_replay || cparams.n_rs_seq == 0)) {
+        conv_output_proper = build_conv_state_direct(inp, conv_states_all, qkv_mixed, conv_kernel,
+                conv_kernel_size - 1, conv_channels, il);
+    }
+    if (conv_output_proper == nullptr) {
+        conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size - 1, conv_channels, il);
+    }
 
     ggml_tensor * state = nullptr;
     if (inp) {
@@ -1553,7 +1574,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (conv_input != nullptr) {
+        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -1803,6 +1826,67 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
 // Read a conv history out of its own recurrent row and write the new tail back.
 // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
+
+// Same conv as build_conv_state_at reads, without the copies around it: the kernel reads the window
+// out of past (through the column list when the model replays) and writes the cells itself.
+ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_direct(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        conv_states_all,
+        ggml_tensor *        x,
+        ggml_tensor *        conv_kernel,
+        int64_t              state_cols,
+        int64_t              channels,
+        int                  il) {
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t row_total    = conv_states_all->ne[0];
+
+    if (cparams.rs_replay) {
+        // the same history row build_conv_state_replay reads: [window | pending], one row per cell
+        const int64_t n_hist = state_cols + cparams.n_rs_seq + 1;
+        const int64_t n_dst  = rs_replay_keep(cparams.n_rs_seq, n_seq_tokens) ? state_cols + n_seq_tokens : state_cols;
+        if (row_total != channels*n_hist || inp->rep_cols_r == nullptr || inp->rep_cols_r->ne[0] != state_cols) {
+            return nullptr;
+        }
+
+        ggml_tensor * hist = ggml_reshape_3d(ctx0,
+                build_rs(inp, conv_states_all, row_total, n_seqs), channels, n_hist, n_seqs);
+        cb(hist, "conv_hist", il);
+
+        // the cells of this ubatch: the head row, the same view build_conv_state_replay copies into
+        ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_hist, conv_states_all->ne[1]);
+        ggml_tensor * cell = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs,
+                hist_all->nb[1], hist_all->nb[2], mctx_cur->get_head()*hist_all->nb[2]);
+
+        return ggml_ssm_conv_state(ctx0, x, conv_kernel, hist, inp->rep_cols_r, cell);
+    }
+
+    if (cparams.n_rs_seq != 0) {
+        return nullptr; // the snapshot layout with rollback slots has no direct form
+    }
+
+    GGML_ASSERT(state_cols * channels == row_total);
+
+    // the same gather the concat path reads: it may be a copy or a view of the cache
+    auto it = rs_rows.find(conv_states_all);
+    if (it == rs_rows.end()) {
+        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+    }
+    ggml_tensor * state = ggml_reshape_3d(ctx0, it->second, state_cols, channels, n_seqs);
+    cb(state, "conv_state_at", il);
+
+    // the cells build_conv_state_store copies out of the concat: the last state_cols tokens, written
+    // time-major straight into the row the state is read from
+    const size_t esz = ggml_element_size(conv_states_all);
+    ggml_tensor * cell = ggml_view_3d(ctx0, conv_states_all, state_cols, channels, n_seqs,
+            state_cols*esz, conv_states_all->nb[1], mctx_cur->get_head()*conv_states_all->nb[1]);
+    GGML_ASSERT(cell->nb[1] == state->nb[1] && cell->nb[2] == state->nb[2]);   // the op wants past's layout
+
+    return ggml_ssm_conv_state(ctx0, x, conv_kernel, state, nullptr, cell);
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,

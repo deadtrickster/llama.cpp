@@ -125,14 +125,8 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
 }
 
 // [TAG_RECURRENT_REPLAY]
-// rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
-// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
-// the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
 // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
-// stays valid and the scheduler never re-plans.
-static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
-}
+// stays valid and the scheduler never re-plans. rs_replay_keep() is shared with the direct conv (models.h).
 
 ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         llm_graph_input_rs * inp,
@@ -184,7 +178,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    const int64_t n_dst = rs_replay_keep(cparams.n_rs_seq, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
 
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
@@ -248,7 +242,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * pv  = gather(spv,  cv);
     ggml_tensor * pgb = gather(spgb, cgb);
 
-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+    const bool keep = rs_replay_keep(cparams.n_rs_seq, n_seq_tokens);
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
