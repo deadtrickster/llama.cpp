@@ -32,6 +32,13 @@ RUN_ID=$(date +%Y%m%d-%H%M%S)
 OUT="$WORKDIR/run-$RUN_ID"
 mkdir -p "$OUT"
 
+# the checks themselves first: a gate whose invariants no longer fire is a vacuous green
+if ! python3 "$HERE/selftest.py" >"$OUT/selftest.log" 2>&1; then
+    echo "soak: the invariants' own self-test failed, refusing to gate: $OUT/selftest.log" >&2
+    tail -20 "$OUT/selftest.log" >&2
+    exit 5
+fi
+
 # what this run must not leave behind: a server of ours, named by our own workdir
 leftovers() {
     pgrep -af "llama-server" | grep -F -- "$OUT" || true

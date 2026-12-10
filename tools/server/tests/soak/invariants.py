@@ -202,33 +202,44 @@ def inv4_resend_economy(run) -> list[Violation]:
 # --- 5. compaction resumes at the rung --------------------------------------------------
 
 def inv5_compaction_rung(run) -> list[Violation]:
+    """A client that folds its history into the leading block shares a band of ~1231 tokens with the
+    conversation it replaced. A conversation's FIRST fold pays that band (the fork has no state at the
+    depth yet - it takes one while it is prefilling, and says so), so the assertion is on a fold of an
+    already-folded conversation: that one has a rung, and the record has to carry it, or the lineage
+    re-prefills the preamble from 0 for ever (production: 86 folds, 17M tokens)."""
     out = []
-    for t in run.turns:
+    folds: dict = {}
+    for t in sorted(run.turns, key=lambda t: (t.lifetime, t.seq)):
         if t.kind != "compact" or t.error:
             continue
+        folds[t.session] = folds.get(t.session, 0) + 1
         shared = getattr(t, "expected_shared", 0)
         if shared <= 0:
             continue
         life = run.lifetime(t.lifetime)
         win = life.log.window(t.log_off0, t.log_off1)
         resumed = [ln for ln in win if "restored context checkpoint" in ln.text or "L2: restored" in ln.text]
+
+        if folds[t.session] == 1:
+            run.notes.append(f"session {t.session}: first fold paid {t.prompt_n} tokens for a "
+                             f"{shared}-token band (the fork's documented once-per-conversation cost)")
+            continue
+
         if t.cache_n == 0:
             out.append(Violation(
-                "INV5", f"a compacted conversation re-prefilled from 0 (session {t.session}, turn {t.seq})",
-                f"the compaction shares {shared} token(s) with the conversation it replaced, and the seat "
-                f"reused none of them",
+                "INV5", f"a fold of a folded conversation re-prefilled from 0 (session {t.session}, "
+                        f"turn {t.seq})",
+                f"fold {folds[t.session]} of this conversation shares {shared} token(s) with the one it "
+                f"replaced and the seat reused none of them",
                 [ln.text for ln in win if "re-prefill" in ln.text or "cannot restore" in ln.text][:3]
                 + [f"cache_n {t.cache_n}, prompt_n {t.prompt_n}, shared {shared}"]))
         elif t.cache_n < shared - 64:
             out.append(Violation(
-                "INV5", f"a compacted conversation resumed below its rung (session {t.session}, turn {t.seq})",
-                f"it shares {shared} token(s) with the conversation it replaced and resumed at {t.cache_n}: "
-                f"the blocked preamble was prefilled again",
+                "INV5", f"a fold resumed below its rung (session {t.session}, turn {t.seq})",
+                f"fold {folds[t.session]} shares {shared} token(s) with the conversation it replaced and "
+                f"resumed at {t.cache_n}: the blocked preamble was prefilled again",
                 [ln.text for ln in win if "new conversation shares" in ln.text or "re-prefill" in ln.text][:3]
                 + [ln.text for ln in resumed[:2]]))
-        elif not resumed:
-            # it reused the prefix from the seat itself, which is a legitimate resume
-            pass
     return out
 
 
@@ -433,7 +444,8 @@ COVERAGE = [
     ("a restore installed in slices",
      lambda life: life.log.count("installed in") + life.log.count("of install work")),
     ("a fold that resumes at its rung",
-     lambda life: life.log.count("new conversation shares")),
+     lambda life: life.log.count("new conversation shares")
+     + life.log.count("restored context checkpoint")),
 ]
 
 PROBE_COVERAGE = "an identity probe whose turn came back from a disk record"

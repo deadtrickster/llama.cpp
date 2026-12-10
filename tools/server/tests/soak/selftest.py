@@ -140,15 +140,21 @@ def main() -> int:
                                     prev_total=5500, prev_predicted=100)])
     ok &= check("INV4 quiet when only the tail was prefilled", cheap, I.inv4_resend_economy, False)
 
-    # 5. a compaction that resumed from 0
-    comp = turn(kind="compact", prompt_n=4000, cache_n=0, prev_total=5000, prev_predicted=100)
-    comp.expected_shared = 1100
-    ok &= check("INV5 fires when a fold re-prefilled from 0", make_run(LOG_INFO, [comp]),
-                I.inv5_compaction_rung, True)
-    comp2 = turn(kind="compact", prompt_n=60, cache_n=1080, prev_total=5000, prev_predicted=100)
-    comp2.expected_shared = 1100
-    ok &= check("INV5 quiet when it resumed at the rung", make_run(LOG_INFO, [comp2]),
+    # 5. a compaction that resumed from 0 (the first fold of a conversation is the documented cost,
+    #    so the assertion is on the second)
+    def fold(seq, cache_n, shared=1100):
+        t = turn(seq=seq, kind="compact", prompt_n=4000 - cache_n, cache_n=cache_n,
+                 prev_total=5000, prev_predicted=100)
+        t.expected_shared = shared
+        return t
+
+    first = fold(1, 0)
+    ok &= check("INV5 quiet on a conversation's first fold", make_run(LOG_INFO, [first]),
                 I.inv5_compaction_rung, False)
+    ok &= check("INV5 fires when a fold of a folded conversation re-prefilled from 0", make_run(
+        LOG_INFO, [first, fold(2, 0)]), I.inv5_compaction_rung, True)
+    ok &= check("INV5 quiet when it resumed at the rung", make_run(
+        LOG_INFO, [first, fold(2, 1080)]), I.inv5_compaction_rung, False)
 
     # 6. a spin, and the pass heartbeat that is not one
     # 100 lines a second for 12 seconds: stamps are MM.SS.mmm.uuu

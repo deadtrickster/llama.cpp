@@ -8,10 +8,12 @@ Exit status is 0 only when every invariant held and the run actually exercised t
 it asserts (see invariants.py, `coverage`). Every violation is printed with the log lines and
 the client-side numbers behind it.
 
-The phases are the traffic model of traffic.py: first contact, growth by tool results, long
-prose replies re-sent by the client, compaction (a summary into the leading block), a cancel and
-immediate re-send of a long prefill, pool pressure, a SIGTERM and a restart over the same cache
-dir, then more turns, another compaction, and a final SIGTERM with generations in flight.
+The phases are the traffic model of traffic.py: first contact, growth by tool results, long prose
+replies re-sent by the client, compaction (a summary into the leading block), a cancel and immediate
+re-send of a long prefill, pool pressure, a SIGTERM and a restart over the same cache dir, more turns,
+a second compaction, the identity probe, the raw-spelling leg (the respell path), then a quiet window
+and a long generation that leave covered entries idle under a busy pass loop - and a SIGTERM with those
+generations still on their seats, so the flush has a suspended one to save.
 """
 
 import argparse
