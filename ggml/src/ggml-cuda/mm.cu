@@ -570,6 +570,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+    // GGML_HIP_DENSE_DOT: a tiny-N F32 MUL_MAT (the HC inject) is a GEMV the BLAS GEMM prices as a
+    // 4-column GEMM; the dot kernel reads the activation stream once (see dense-f16.cu).
+    if (ggml_cuda_mul_mat_dense_dot(ctx, src0, src1, dst)) {
+        return false;
+    }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
