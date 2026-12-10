@@ -169,6 +169,43 @@ def test_a_live_chain_keeps_its_cells_and_the_quiet_one_goes():
     assert c["timings"]["prompt_n"] > 0 and c["timings"]["predicted_n"] > 0, c["timings"]
 
 
+def test_a_live_chain_past_the_budget_gives_its_tail_back():
+    """--pool-active-pin-tokens is the fairness valve: a live chain that would take the protected set past the budget
+    is not dropped, it gives its TAIL back and keeps its pinned prefix, so its next turn pays only what it lost."""
+    log = server_log_path()
+    sp = _mk(log, TURN_GAP_MS)
+    sp.pool_active_pin_tokens = 700       # room for one live chain, not for two
+    sp.pool_active_prefix_tokens = 64
+    sp.start(timeout_seconds=120)
+    try:
+        _wait_ready(sp)
+        deep     = _prompt_of(sp, DEEP_PROMPT)
+        shallow  = _prompt_of(sp, SHALLOW_PROMPT)
+        newcomer = _prompt_of(sp, NEWCOMER_PROMPT)
+
+        # both turns now: both conversations are live chains when the newcomer asks
+        a = _complete(sp, deep, 0, 8)
+        b = _complete(sp, shallow, 1, 8)
+        c = _complete(sp, newcomer, 2, 4)
+
+        text = _log(log)
+        trimmed = re.findall(r"\[pool-active\] trimmed sequence (\d+) to its pinned prefix: "
+                             r"(\d+) -> (\d+) tokens", text)
+        assert trimmed, "no live chain was trimmed past the budget:\n" + _pool_lines(text)
+        before, after = int(trimmed[0][1]), int(trimmed[0][2])
+        assert before > after >= 64, f"the trim kept {after} of {before} tokens, not its prefix: {trimmed}"
+        assert not [t for t in _evicted_tokens(text) if DEEP_PROMPT <= t], (
+            "the chain was evicted whole instead of trimmed:\n" + _pool_lines(text))
+
+        # what it kept is what its next turn does not pay for again
+        a2 = _complete(sp, deep, 0, 4)
+        assert a2["timings"]["cache_n"] >= after - 1, (
+            f"the next turn reused {a2['timings']['cache_n']} tokens, not the {after} the trim kept: {a2['timings']}")
+        assert c["timings"]["prompt_n"] > 0, "the newcomer was not served"
+    finally:
+        sp.stop()
+
+
 def test_with_the_admission_policy_the_runner_is_still_never_suspended():
     """--pool-admit quantum takes a RUNNING generation for another job's cells. Under the flag it must not: the two
     rungs that move a computing slot are off, so the newcomer waits for the runner's turn to end."""

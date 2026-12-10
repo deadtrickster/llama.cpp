@@ -5443,9 +5443,11 @@ private:
             if (keep != nullptr && s->slot == keep) {
                 continue;
             }
-            // [pool-active] a live chain is not a victim: the request that needs the cells waits for one of its
-            // turns to finish, or a chain past the budget gives a tail back instead (pool_trim_active)
-            if (params_base.pool_active_turn_gap_ms > 0 && seq_is_pinned(s, pinned)) {
+            // [pool-active] no live chain is a victim of the CELL rung: one inside the budget waits for its turn to
+            // finish, and one past it gives a tail back (rung 1c, pool_trim_active) - the whole conversation only
+            // goes once the trim cannot help (a recurrent target, or a chain down to its prefix already)
+            if (params_base.pool_active_turn_gap_ms > 0 &&
+                (seq_is_pinned(s, pinned) || seq_active(*s))) {
                 continue;
             }
             const int    victim_id     = s->seq_id;
