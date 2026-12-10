@@ -36,6 +36,7 @@ SENTENCE = (
 )
 
 TURN_GAP_MS = 1500
+RUNNER_TOKENS = 60
 
 
 def _mk(log_path: str, turn_gap_ms: int | None = None) -> ServerProcess:
@@ -69,12 +70,25 @@ def _wait_ready(sp: ServerProcess, timeout_s: int = 180):
     raise AssertionError("server never became ready")
 
 
-def _prompt_of(sp: ServerProcess, n_tokens: int) -> str:
-    r = sp.make_request("POST", "/tokenize", data={"content": SENTENCE})
-    assert r.status_code == 200
-    per = len(r.body["tokens"])
-    assert per > 0
-    return SENTENCE * (n_tokens // per + 1)
+def _prompt_of(sp: ServerProcess, n_tokens: int, tag: str = "") -> str:
+    """A prompt of about n_tokens whose FIRST tokens are unique to `tag`.
+
+    Distinct from the first token on purpose: `SENTENCE * k` makes the shorter prompt a strict prefix of the
+    longer one, the launch path then reuses the other seat's cells (measured: "new conversation shares 253 of
+    254 tokens with seat 0"), and the pool never sees two conversations to choose between.
+    """
+    lead = f"Session {tag.upper()} reporting. " if tag else ""
+
+    def ntok(text: str) -> int:
+        r = sp.make_request("POST", "/tokenize", data={"content": text})
+        assert r.status_code == 200
+        assert r.body["tokens"], "the tokenizer returned nothing"
+        return len(r.body["tokens"])
+
+    per     = ntok(SENTENCE)
+    lead_n  = ntok(lead) if lead else 0
+    reps    = max(1, (n_tokens - lead_n) // per + 1)
+    return lead + SENTENCE * reps
 
 
 def _complete(sp: ServerProcess, prompt: str, id_slot: int, n_predict: int) -> dict:
@@ -114,9 +128,9 @@ def _run(turn_gap_ms: int | None):
     try:
         _wait_ready(sp)
 
-        deep    = _prompt_of(sp, DEEP_PROMPT)
-        shallow = _prompt_of(sp, SHALLOW_PROMPT)
-        newcomer = _prompt_of(sp, NEWCOMER_PROMPT)
+        deep     = _prompt_of(sp, DEEP_PROMPT, "alpha")
+        shallow  = _prompt_of(sp, SHALLOW_PROMPT, "beta")
+        newcomer = _prompt_of(sp, NEWCOMER_PROMPT, "gamma")
 
         a = _complete(sp, deep, 0, 8)
         # A goes quiet for longer than the turn gap: it is no longer a live chain, whatever the flag says
@@ -179,9 +193,9 @@ def test_a_live_chain_past_the_budget_gives_its_tail_back():
     sp.start(timeout_seconds=120)
     try:
         _wait_ready(sp)
-        deep     = _prompt_of(sp, DEEP_PROMPT)
-        shallow  = _prompt_of(sp, SHALLOW_PROMPT)
-        newcomer = _prompt_of(sp, NEWCOMER_PROMPT)
+        deep     = _prompt_of(sp, DEEP_PROMPT, "alpha")
+        shallow  = _prompt_of(sp, SHALLOW_PROMPT, "beta")
+        newcomer = _prompt_of(sp, NEWCOMER_PROMPT, "gamma")
 
         # both turns now: both conversations are live chains when the newcomer asks
         a = _complete(sp, deep, 0, 8)
@@ -218,10 +232,12 @@ def test_with_the_admission_policy_the_runner_is_still_never_suspended():
     try:
         _wait_ready(sp)
 
-        runner_prompt = _prompt_of(sp, 600)
-        newcomer_prompt = _prompt_of(sp, 500)
+        runner_prompt = _prompt_of(sp, 600, "alpha")
+        newcomer_prompt = _prompt_of(sp, 500, "beta")
 
-        alone = _complete(sp, runner_prompt, 0, 380)
+        # 60 tokens is enough for the newcomer to arrive *while* the runner generates, and short enough that the
+        # test does not sit through a contended CPU generation (measured 1.9 t/s under the contention it creates)
+        alone = _complete(sp, runner_prompt, 0, RUNNER_TOKENS)
         out = []
         err = []
 
@@ -234,7 +250,7 @@ def test_with_the_admission_policy_the_runner_is_still_never_suspended():
         th = threading.Thread(target=go)
         th.start()
         time.sleep(0.1)
-        contended = _complete(sp, runner_prompt, 0, 380)
+        contended = _complete(sp, runner_prompt, 0, RUNNER_TOKENS)
         th.join(timeout=300)
         assert not th.is_alive(), "the newcomer never came back"
         assert not err, err

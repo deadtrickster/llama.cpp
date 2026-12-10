@@ -3737,7 +3737,12 @@ private:
 
         const size_t n      = slot.prompt.n_tokens();
         const size_t prefix = (size_t) params_base.pool_active_prefix_tokens;
-        const size_t keep   = std::max(prefix, n > n_more ? n - n_more : 0);
+        // give back what the asker needs AND a batch of slack. Trimming exactly `n_more` leaves the pool full
+        // again on the next batch, so the rung runs again and again until the chain is down to its prefix and the
+        // ladder's last resort (suspending the asker itself for one cell) strands the request: measured on
+        // tinygemma3, 625 -> 565 -> 535 tokens and then a 1-cell self-suspend that could never resume
+        const size_t slack = std::min<size_t>(llama_n_batch(ctx_tgt), std::max<size_t>(16, pool_size() / 8)) + slots.size();
+        const size_t keep  = std::max(prefix, n > n_more + slack ? n - (n_more + slack) : 0);
         if (keep + 1 >= n) {
             return false; // nothing worth giving back: what is needed is the whole tail
         }
@@ -5982,7 +5987,10 @@ private:
             }
             parking = victim != nullptr;
         }
-        if (!victim) {
+        // [pool-active] the asker is not moved for its own room either: a request suspended for one cell cannot
+        // come back (measured: 1-cell self-suspend, "will retry once", never resumed). It waits instead, and a wait
+        // that cannot end is answered by the loop's own guard with a reason, not by a stranded suspend
+        if (!victim && params_base.pool_active_turn_gap_ms <= 0) {
             victim = pick_running(/*self*/ true);
         }
         if (!victim) {
