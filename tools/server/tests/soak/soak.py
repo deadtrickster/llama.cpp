@@ -634,19 +634,19 @@ def main() -> int:
     ap.add_argument("--template", default=DEFAULT_TEMPLATE)
     ap.add_argument("--workdir", default="/build/tmp/soak")
     ap.add_argument("--arms", default="0,5", help="comma-separated --restore-install-slice-ms values")
-    ap.add_argument("--minutes", type=float, default=4.0, help="growth budget per arm")
+    ap.add_argument("--minutes", type=float, default=2.5, help="growth budget per arm")
     ap.add_argument("--max-grow-rounds", type=int, default=40)
     ap.add_argument("--sessions", type=int, default=6)
-    ap.add_argument("--ctx", type=int, default=12288)
+    ap.add_argument("--ctx", type=int, default=16384)
     ap.add_argument("--parallel", type=int, default=6)
     ap.add_argument("--cache-ram", type=int, default=1024,
                     help="the RAM tier of the first lifetime: generous, so conversations stay resident")
     ap.add_argument("--cache-ram-tight", type=int, default=192,
                     help="the RAM tier after the restart: tight, so the shutdown flush has to refuse a "
                          "suspended generation's state (the production loss this gate is for)")
-    ap.add_argument("--cache-disk", type=int, default=1024)
-    ap.add_argument("--grid", type=int, default=4096, help="--checkpoint-grid")
-    ap.add_argument("--ctx-checkpoints", type=int, default=4)
+    ap.add_argument("--cache-disk", type=int, default=4096)
+    ap.add_argument("--grid", type=int, default=2048, help="--checkpoint-grid")
+    ap.add_argument("--ctx-checkpoints", type=int, default=2)
     ap.add_argument("--spill-ckpt-mib", type=int, default=256)
     ap.add_argument("--idle-write-seconds", type=int, default=10,
                     help="--cache-idle-write-seconds: production runs 60 s; a 5-minute arm scales it")
@@ -657,7 +657,7 @@ def main() -> int:
                     help="server -lv: 3 (INFO, production) keeps the log small and still carries every line the "
                          "invariants read; 5 adds the debug reasons (respell refusals) at ~25 MB/min")
     ap.add_argument("--cancel-after", type=float, default=0.4)
-    ap.add_argument("--phase-deadline", type=float, default=300,
+    ap.add_argument("--phase-deadline", type=float, default=240,
                     help="how long one phase of concurrent turns may take before the harness moves on")
     ap.add_argument("--request-timeout", type=float, default=180,
                     help="a turn that has not answered in this long is a stranded client, not a slow one")

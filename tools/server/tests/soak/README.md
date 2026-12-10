@@ -21,15 +21,17 @@ anything else as `soak.py` options. It
 - holds `/build/tmp/card2.lock` for the whole run (the soak is the only GPU work it does),
 - runs on `nice -n 19 taskset -c 24-31`, ports 19100-19199, its own cache dirs under `/build/tmp/soak/run-<id>`,
 - kills every server it started inside the flock and then checks that nothing of this run is left on card 2,
-- exits **0 only when every invariant held and every mechanism was reached**, 2 on a bad invocation, 3 if the
-  card lock could not be taken, 4 if a server of the run survived, 1 on any violation.
+- exits **0 only when every invariant held and every mechanism was reached**, 1 on any violation, 2 on a bad
+  invocation, 3 if the card lock could not be taken, 4 if a server of the run survived, 5 if the invariants'
+  own self-test failed (a gate whose checks no longer fire is a vacuous green).
 
 The verdict is printed and written to `run-<id>/gate.log` (the whole run's log) and `run-<id>/report.json`
 (violations with their evidence, and the coverage counts).
 
 Two arms run by default - `--restore-install-slice-ms 0` and `5` - because the sliced install is what
 serialises a restore against another seat's decode, and the flag is off in some deployments. A full gate is
-about 15-20 minutes on card 2.
+13-16 minutes on card 2 (measured: 13m09s for both arms at `--minutes 2.5`), ~0.5-2 MiB of log per arm at
+`-lv 3`, and about 6 GB of anon RSS.
 
 ```sh
 # a single arm, while iterating
