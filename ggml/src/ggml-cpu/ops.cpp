@@ -12817,7 +12817,7 @@ void ggml_compute_forward_qsa_work_tail(
             for (int64_t c = 0; c < dim; ++c) {
                 float acc = GGML_BF16_TO_FP32(kg[(int64_t)idx0*stride + c]);
                 for (int64_t k = 1; k < kpool; ++k) {
-                    acc = GGML_FP32_TO_BF16(acc + GGML_BF16_TO_FP32(kg[(int64_t)idrow[k]*stride + c]));
+                    acc = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(acc + GGML_BF16_TO_FP32(kg[(int64_t)idrow[k]*stride + c])));
                 }
                 mean[c] = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(acc*scale));
             }
