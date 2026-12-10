@@ -50,6 +50,7 @@
 #include "ggml-common.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #define STRATA_MOE_MAGIC   0x4B400000     // the bits of 1.5 * 2^23 (moe_fused_iq.cu:112)
 #define STRATA_MOE_MAGICF  12582912.0f
@@ -860,6 +861,20 @@ static bool strata_moe_fused_parts(const ggml_tensor * down, const ggml_tensor *
     return true;
 }
 
+// The row count from which the fused chain beats MMQ, and the env that lowers it. Measured on the
+// darwin layer (n_embd 2560, n_ff 640, 512 experts, top-10, gate/up q4_K, down q5_1) against MMQ on the
+// same graph, whole-phase us/op: 0.99x at 20480 rows (2048 tokens), 1.14x at 30720, 1.07x at 40960,
+// 1.30x at 61440, 1.15x at 81920. The gate sits at the first row count that won in both of the two
+// windows it was measured in, which is 40960: below it the flag is a loss some runs, and an env that is
+// never a loss is the only kind worth shipping. A test that wants the fused body on small shapes lowers it.
+static int64_t strata_moe_fused_min_rows(void) {
+    static const int64_t rows = []() {
+        const char * env = getenv("GGML_HIP_STRATA_MOE_FUSED_MIN_ROWS");
+        return env != nullptr ? strtoll(env, nullptr, 10) : (int64_t) 40960;
+    }();
+    return rows;
+}
+
 bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc) {
     if (!ggml_cuda_strata_moe_fused_flag()) {
         return false;
@@ -870,6 +885,11 @@ bool ggml_cuda_strata_moe_fused_ok(const ggml_tensor * dst, int cc) {
     }
     // the gate/up read the layer input as one row per token; a per-slot src1 would need its own map
     if (gate->src[1]->ne[1] != 1) {
+        return false;
+    }
+    // the rows the chain processes: one activation row per (slot, token). That is what the tiles are
+    // built over, so it is what decides whether the fused body has enough work to pay for its setup
+    if (dst->src[2]->ne[0] * gate->src[1]->ne[2] < strata_moe_fused_min_rows()) {
         return false;
     }
     // the launcher instantiates the pairs a K-quant checkpoint is built from (see the launch below);
