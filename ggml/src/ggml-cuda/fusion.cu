@@ -1248,6 +1248,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        // the state-form conv (ggml_ssm_conv_state) has no channel-wise bias in its kernel
+        if (ssm_conv->src[2] != nullptr) {
+            return false;
+        }
+
         // ADD must consume ssm_conv's output and broadcast a 1-D channel-wise bias.
         const ggml_tensor * bias = (add->src[0] == ssm_conv) ? add->src[1] : add->src[0];
         if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias)) {

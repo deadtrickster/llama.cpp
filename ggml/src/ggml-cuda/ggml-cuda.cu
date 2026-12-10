@@ -5064,6 +5064,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
+            if (op->src[2] != nullptr) {
+                // state form (ggml_ssm_conv_state): reads x and past in place, writes the state cells
+                const bool hist = op->src[3] != nullptr;
+                return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                       op->src[2]->type == GGML_TYPE_F32 && op->src[4]->type == GGML_TYPE_F32 &&
+                       op->type == GGML_TYPE_F32 &&
+                       (!hist || op->src[3]->type == GGML_TYPE_I32) &&
+                       op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                       op->src[2]->nb[0] == sizeof(float) && op->src[4]->nb[0] == sizeof(float) &&
+                       op->src[1]->ne[0] >= 2 && op->src[1]->ne[0] <= 8 && ggml_is_contiguous(op);
+            }
             // assumes d_inner % threads == 0
             return op->src[0]->ne[1] % 128 == 0;
         }
