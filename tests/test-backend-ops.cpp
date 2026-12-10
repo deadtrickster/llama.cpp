@@ -11481,7 +11481,7 @@ struct test_qsa_work_tail : public test_case {
     const int64_t n_cells;
     const int64_t kpool;
     const int64_t n_new;
-    const int     sections[GGML_MROPE_SECTIONS];
+    int           sections[GGML_MROPE_SECTIONS];
 
     std::string vars() override {
         return VARS_TO_STR6(type, dim, n_dims, n_cells, kpool, n_new);
@@ -11537,9 +11537,14 @@ struct test_qsa_work_tail : public test_case {
 
         std::mt19937 gen(0x5441);
 
-        ggml_tensor * idxs = ggml_find_tensor(ctx, "idxs");
-        ggml_tensor * reps = ggml_find_tensor(ctx, "reps");
-        ggml_tensor * pos  = ggml_find_tensor(ctx, "pos");
+        ggml_tensor * idxs = nullptr;
+        ggml_tensor * reps = nullptr;
+        ggml_tensor * pos  = nullptr;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if      (strcmp(t->name, "idxs") == 0) { idxs = t; }
+            else if (strcmp(t->name, "reps") == 0) { reps = t; }
+            else if (strcmp(t->name, "pos")  == 0) { pos  = t; }
+        }
 
         // the first and the last entry are padded entries: sentinel members, the kernel must skip them
         std::vector<int32_t> idata(ggml_nelements(idxs));
