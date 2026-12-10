@@ -650,6 +650,10 @@ struct server_sequence {
     // once and then answers the task instead of dropping it.
     int n_resume_failures = 0;
 
+    // [pool] not before this instant is another resume attempted for this sequence: a wait that costs a pass every
+    // pass is a spin, and the backoff doubles per failed attempt. 0 = no wait running
+    int64_t t_next_resume_ms = 0;
+
     bool seated()     const { return slot != nullptr; }
     bool mid_flight() const { return task != nullptr; }
     bool offloaded()  const { return seq_id < 0; }
@@ -3681,6 +3685,22 @@ private:
         return res;
     }
 
+    // [pool] the resume backoff's own wake. Deferring a refused resume until `t_next_resume_ms` takes the attempt
+    // out of the pass, and the queue's idle wait does not run update_slots() - so without a wake of its own the
+    // retry only happens when the *next* request arrives, and a request waiting for exactly that resume waits
+    // forever on a quiet server. The queue consults this once a second (max_wait_time in server-queue.cpp), which
+    // is the floor the backoff is measured against anyway: the point of the backoff is that a refused resume costs
+    // one pass a second at most, and this is what makes it one a second *at least* too.
+    bool resume_backoff_due() const {
+        const int64_t now = ggml_time_ms();
+        for (const auto & s : seqs) {
+            if (s.t_next_resume_ms != 0 && s.t_next_resume_ms <= now) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // [seq] a finished conversation leaves the KV: into the prompt cache when there is one and it takes it,
     // then its cells go and the record with them. A refused save (state over the cache limit) keeps the
     // sequence unless `force` - the caller decided losing it beats the alternative. No cache at all means
@@ -4498,17 +4518,30 @@ private:
         str.clear();
         for (const auto & [buft, bytes] : all) {
             const size_t res = reserve.count(buft) ? reserve.at(buft) : 0;
+
+            // [seq-max] the headroom is room left on the device for its compute graph. A host buffer type is not
+            // device memory, and its buft answers for the GPU: ggml_backend_cuda_device_get_host_buffer_type hands
+            // out a buft whose device is the CUDA device, so pool_buft_free(CUDA_Host) reports free VRAM - which is
+            // why a refusal for a pinned host allocation quotes the card's space. Charging it the card's headroom
+            // refuses an allocation the host could have made, so a host buffer type is charged none. The allocation
+            // is still attempted, and still fails if the host cannot supply it
+            const bool   host    = ggml_backend_buft_is_host(buft);
+            const size_t hr      = host ? 0 : headroom;
+            const std::string hr_str = headroom == 0
+                ? std::string()
+                : (host ? std::string(" (host buffer: no --seq-max-headroom charge)") : headroom_str);
+
             size_t free = 0;
             if (!pool_buft_free(buft, free)) {
                 // no device to ask (the CPU buffer type reports none): attempt and see, as the resize does
                 str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (no device to ask)", str.empty() ? "" : ", ",
-                        ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, headroom_str.c_str());
+                        ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, hr_str.c_str());
                 continue;
             }
             str += string_format("%s%s %.1f MiB + %.1f MiB reserve%s (%.1f MiB free)", str.empty() ? "" : ", ",
-                    ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, headroom_str.c_str(),
+                    ggml_backend_buft_name(buft), bytes / 1048576.0, res / 1048576.0, hr_str.c_str(),
                     free / 1048576.0);
-            if (bytes + res + headroom > free) {
+            if (bytes + res + hr > free) {
                 fits = false;
             }
         }
@@ -9165,6 +9198,17 @@ private:
 
                 const int n_gen_at = s.n_decoded_at_suspend;
 
+                // [pool] waiting is not the same as spinning. Every pass a suspended generation cannot seat costs an
+                // id acquisition, a pool_grow attempt and the line saying the pool stays where it is. In today's
+                // traffic that is about a refusal a second per replica; a stretch of one replica's log holds 560814
+                // of those lines, from a build with nothing between the tries, and the requests that could have run
+                // compete with the retry for the same passes. The gap doubles per failed attempt, from 200 ms to a
+                // 30 s floor, and a restore that succeeds clears it. A sequence past its deadline is never gated -
+                // RULE 1 is a guarantee on time asleep, not a suggestion
+                if (s.offloaded() && !force && s.t_next_resume_ms > ggml_time_ms()) {
+                    continue;
+                }
+
                 // the seat a preemption freed for this sequence, if one was needed on the way
                 server_slot * taken = nullptr;
 
@@ -9208,6 +9252,8 @@ private:
                             if (s.n_resume_failures++ == 0) {
                                 SRV_WRN("failed to resume a suspended generation (%d tokens in): no room in the KV pool yet, waiting\n", n_gen_at);
                             }
+                            s.t_next_resume_ms = ggml_time_ms() + std::min<int64_t>(
+                                    200LL << std::min(s.n_resume_failures, 7), 30000);
                             continue;
                         }
 
@@ -9225,6 +9271,7 @@ private:
                     }
 
                     s.n_resume_failures = 0;
+                    s.t_next_resume_ms  = 0;
                 }
 
                 // the seat, in rising order of cost: the one a preemption just freed; an idle one; a new one; and past
@@ -12081,6 +12128,11 @@ void server_context::start_loop() {
     std::function<bool()> restore_wait_wake = [impl = impl.get()]() {
         return impl->queue_tasks.restore_wait_expired(ggml_time_ms());
     };
+    // [pool] a suspended generation whose resume backoff has come due is work nothing is asking the queue for: the
+    // deferred attempt needs a wake of its own or the request waiting on it sleeps through it (resume_backoff_due)
+    std::function<bool()> resume_backoff_wake = [impl = impl.get()]() {
+        return impl->resume_backoff_due();
+    };
     // [host-ram] a ceiling on what the pool maps is measured over the pool and not the cache, so the wake cannot
     // be tied to a task either: a quiet server is where the bytes sit and nothing is asking for them
     std::function<bool()> host_budget_wake;
@@ -12092,9 +12144,13 @@ void server_context::start_loop() {
             return live + pooled > budget;
         };
     }
-    std::function<bool()> periodic_wake = restore_wait_wake;
+    std::function<bool()> periodic_wake = [restore_wait_wake, resume_backoff_wake]() {
+        return restore_wait_wake() || resume_backoff_wake();
+    };
     if (pool_wake) {
-        periodic_wake = [pool_wake, restore_wait_wake]() { return pool_wake() || restore_wait_wake(); };
+        periodic_wake = [pool_wake, restore_wait_wake, resume_backoff_wake]() {
+            return pool_wake() || restore_wait_wake() || resume_backoff_wake();
+        };
     }
     if (host_budget_wake) {
         periodic_wake = [host_budget_wake, periodic_wake]() { return host_budget_wake() || periodic_wake(); };
