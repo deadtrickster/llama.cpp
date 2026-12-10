@@ -2461,16 +2461,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_SHED_UNWRITTEN_CKPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--host-ram-budget-mib"}, "N",
-        string_format("[host-ram] a ceiling in MiB on everything the server maps for state: the prompt cache, "
-            "the slot and registry checkpoints, the suspended generations' copies, and the freed slabs still mapped "
-            "(live + pooled + staging, the figures the [mem] line prints). Over it the cache gives back what a "
-            "record already holds, and the oldest suspended generation is written down and dropped. "
+        string_format("[host-ram] a ceiling in MiB on the state the server maps: the prompt cache's states, the slot "
+            "and registry checkpoints and the freed slabs still mapped (live + pooled + staging, the figures the "
+            "[mem] line prints). It does not count a generation suspended mid-decode's copy, which is a plain "
+            "allocation and not a mapped state buffer, so this ceiling is not a bound on the process. Over it the "
+            "cache gives back what a record already holds: an entry's own state, then the checkpoint states a record "
+            "carries. The suspended generations are written down too only with --host-ram-shed-generation. "
             "0 = off (default: %d)",
             params.host_ram_budget_mib),
         [](common_params & params, int value) {
             params.host_ram_budget_mib = value;
         }
     ).set_env("LLAMA_ARG_HOST_RAM_BUDGET_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--host-ram-shed-generation"},
+        {"--no-host-ram-shed-generation"},
+        string_format("[host-ram] let --host-ram-budget-mib write the oldest suspended generation down to a record of "
+            "its own and drop its bytes, to pay a deficit the records could not (default: %s). Off, the budget stops "
+            "at what a record already holds, which costs a read and never a generation: a cache entry's own state and "
+            "the checkpoint states its record carries. On, the largest class of state the server holds - the copies of "
+            "conversations suspended mid-generation - becomes reachable, at the price of that record's read when the "
+            "conversation resumes",
+            params.host_ram_shed_generation ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.host_ram_shed_generation = value;
+        }
+    ).set_env("LLAMA_ARG_HOST_RAM_SHED_GENERATION").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-pin-preamble"},
         {"--no-cache-pin-preamble"},

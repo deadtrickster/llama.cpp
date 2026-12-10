@@ -795,6 +795,12 @@ struct common_params {
     // checkpoints, the suspended generations' copies and the freed slabs still mapped - measured so that the number
     // is live + pooled + staging, the same figure [mem] prints. 0 = off, which is exactly today's behaviour
     int32_t host_ram_budget_mib = 0;
+    // [host-ram] whether the budget may write a suspended generation down to a record of its own to pay a deficit
+    // (rung 2). Off: the budget answers a deficit from what the records already hold - an entry's own state, and the
+    // checkpoint copies a record carries. Those two cost a read and nothing else; the third reaches the largest class
+    // of state there is and is the one an operator opts into. Note that `mapped` does not contain these copies (they
+    // are vectors, not state buffers), so the ceiling never sees the bytes this rung is the only one that can shed
+    bool host_ram_shed_generation = false;
     // [wear] keep a superseded record's checkpoint states for the longer record that replaced it, up to N depths,
     // newest first. A dead record is the only namer of the states it named, so they become punchable, and the
     // conversation's next record writes the same state again to name that depth (measured: 148 of 311 states written

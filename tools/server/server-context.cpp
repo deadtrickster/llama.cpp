@@ -3979,7 +3979,8 @@ private:
 
     // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
     // process maps for state, which is the same figure the [mem] line prints, so the number the operator tunes is
-    // the number the ladder acts on. Two rungs: what a record already holds, then the oldest suspended generation
+    // the number the ladder acts on. Three rungs, cheapest first: what a record already holds, the checkpoint states
+    // a record carries, then - only with --host-ram-shed-generation - the oldest suspended generation
     void host_budget_pass() {
         if (params_base.host_ram_budget_mib <= 0) {
             return;
@@ -3987,11 +3988,14 @@ private:
 
         const size_t budget = (size_t) params_base.host_ram_budget_mib << 20;
 
-        size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0;
-        common_state_buf_live_stats(n_live, live);
-        common_state_buf_pool_stats(n_pooled, pooled);
-        const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
-        const size_t mapped  = live + pooled + staging;
+        size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0, staging = 0, mapped = 0;
+        const auto measure = [&]() {
+            common_state_buf_live_stats(n_live, live);
+            common_state_buf_pool_stats(n_pooled, pooled);
+            staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
+            mapped  = live + pooled + staging;
+        };
+        measure();
 
         // a single spike must not shed a gigabyte: the overshoot has to survive two passes
         if (mapped <= budget) {
@@ -4011,8 +4015,24 @@ private:
             deficit = freed >= deficit ? 0 : deficit - freed;
         }
 
-        // rung 2: the oldest suspended generation, written down to a record of its own and only then dropped
-        while (deficit > 0) {
+        // rung 1.5: the checkpoint states of entries whose own record carries them. [mem] bills these to the entry,
+        // and on the grouped record shape rung 1 cannot reach any of them - that entry's state is a partial, so the
+        // shed skips it - while the checkpoints stay (production: 8.3 GiB of them across 585 entries, 1 of which was
+        // resident). This is the cache ladder's own rung, called from here so a host deficit has a way to pay that
+        // costs a read. It gives one entry's depths per call, so the figure is re-measured between calls; 64 bounds
+        // the pass, not the intent
+        size_t n_ckpt_shed = 0;
+        while (deficit > 0 && prompt_cache != nullptr && n_ckpt_shed < 64 && prompt_cache->shed_checkpoints()) {
+            ++n_ckpt_shed;
+            measure();
+            deficit = mapped > budget ? mapped - budget : 0;
+        }
+
+        // rung 2: the oldest suspended generation, written down to a record of its own and only then dropped. Off
+        // unless the operator asked for it: this is the rung that reaches the largest class of state the server holds
+        // (production: 30 GiB of suspended copies, which `mapped` does not contain), and it is the only one that can
+        // cost a conversation rather than a read
+        while (deficit > 0 && params_base.host_ram_shed_generation) {
             server_sequence * oldest = nullptr;
 
             for (auto & s : seqs) {
@@ -4038,7 +4058,7 @@ private:
 
         // one line per pass that gives something back; a stall where the rungs are spent says so once, not
         // every pass - the bytes that are left belong to seats and checkpoints, which this ladder cannot take
-        const size_t gave_back = want - deficit;
+        const size_t gave_back = deficit >= want ? 0 : want - deficit;
         if (gave_back > 0) {
             n_host_ram_stalled = false;
         }
@@ -4046,6 +4066,11 @@ private:
             SRV_WRN("[host-ram] mapped %.1f MiB of a %d MiB budget (live %.1f, pooled %.1f, staging %.1f): answering %.1f MiB\n",
                     mapped / 1048576.0, params_base.host_ram_budget_mib, live / 1048576.0, pooled / 1048576.0,
                     staging / 1048576.0, want / 1048576.0);
+            if (deficit > 0 && !params_base.host_ram_shed_generation) {
+                SRV_WRN("[host-ram] %.1f MiB of that is left unpaid: the suspended generations are not written down "
+                        "without --host-ram-shed-generation (rung 1.5 gave back %zu entries' checkpoints)\n",
+                        deficit / 1048576.0, n_ckpt_shed);
+            }
             n_host_ram_stalled = gave_back == 0;
         }
     }

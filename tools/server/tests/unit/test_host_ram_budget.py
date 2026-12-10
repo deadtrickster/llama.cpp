@@ -28,6 +28,9 @@ RESTORED = re.compile(r"restored task (\d+) under sequence \d+")
 # suspended generation, which is how one production lifetime came to hold half a million of them
 NO_ROOM = re.compile(r"more do not fit \(resuming a suspended generation\)")
 
+# the budget naming the deficit it could not pay, and why
+UNPAID = re.compile(r"\[host-ram\] ([0-9.]+) MiB of that is left unpaid")
+
 SENTENCE = (
     "Once upon a time in a land far away, there lived a brave knight "
     "who traveled across mountains and rivers to find the legendary "
@@ -35,7 +38,7 @@ SENTENCE = (
 )
 
 
-def budget_server(cache_dir: str, log: str, *, budget_mib) -> ServerProcess:
+def budget_server(cache_dir: str, log: str, *, budget_mib, shed: bool = True) -> ServerProcess:
     # tinygemma3's state copy is megabytes, so a 1 MiB ceiling is far below it and the pass must act;
     # a stories260K-sized model maps too little state for any MiB-valued ceiling to ever be crossed
     sp = ServerPreset.tinygemma3()
@@ -56,6 +59,11 @@ def budget_server(cache_dir: str, log: str, *, budget_mib) -> ServerProcess:
     sp.cache_wt_tokens = 0         # the eviction path: an entry is born spilled, so rung 1 has no candidate
     sp.slot_save_path = cache_dir
     sp.host_ram_budget_mib = budget_mib
+    sp.host_ram_shed_generation = shed
+    if os.environ.get("LLAMA_TESTS_NO_SHED_ARG") == "1":
+        # a server with no --host-ram-shed-generation yet: the same workload, rung 2 unconditionally, which is what
+        # the red arm of the flag's test needs
+        sp.host_ram_shed_generation = None
     sp.log_path = log
     sp.env = {
         "CUDA_VISIBLE_DEVICES": "",
@@ -105,11 +113,11 @@ def two_deep(server: ServerProcess) -> tuple[dict, dict]:
     return out["a"], out["b"]
 
 
-def run_arm(tmp_path, name: str, budget_mib) -> tuple[str, dict, dict]:
+def run_arm(tmp_path, name: str, budget_mib, *, shed: bool = True) -> tuple[str, dict, dict]:
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / f"{name}.log")
-    server = budget_server(cache_dir, log, budget_mib = budget_mib)
+    server = budget_server(cache_dir, log, budget_mib = budget_mib, shed = shed)
     server.start(timeout_seconds = 120)
     try:
         wait_ready(server)
@@ -215,3 +223,23 @@ def test_a_resume_that_cannot_be_given_room_waits_instead_of_spinning(tmp_path):
     assert max(body["timings"]["predicted_n"] for body in ok) == N_PREDICT, (
         "the generation that could be seated was cut short: " +
         str([body["timings"] for body in ok]))
+
+
+def test_the_budget_leaves_the_suspended_generations_alone_without_the_flag(tmp_path):
+    """Rung 2 is the only rung that can cost a conversation, so --host-ram-budget-mib alone must not take it: the
+    pass reports the ceiling, gives back what the records hold, and says what it could not pay and why."""
+    text, a, b = run_arm(tmp_path, "no_shed", BUDGET_MIB, shed = False)
+
+    assert a.status_code == 200 and b.status_code == 200, (
+        f"a request failed: A {a.status_code}, B {b.status_code}")
+
+    assert "offloaded sequence" in text, "the pool never suspended a generation: the control proves nothing"
+    assert HOST_BUDGET.findall(text), "the budget pass never reported itself over the ceiling"
+    assert not WRITTEN.findall(text), (
+        "a suspended generation was written down without --host-ram-shed-generation: " + "\n".join(
+            l for l in text.splitlines() if "[host-ram]" in l)[-1500:])
+    assert UNPAID.findall(text), "the pass said nothing about the deficit it left unpaid"
+
+    for arm, body in (("A", a), ("B", b)):
+        assert body.body["timings"]["predicted_n"] == N_PREDICT, (
+            f"{arm} was cut short at {body.body['timings']['predicted_n']} of {N_PREDICT} tokens")
