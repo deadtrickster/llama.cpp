@@ -2225,7 +2225,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // chain. Those cases allocate 1.5 GB of weights each and only make sense against the fused port,
     // so they are opt-in.
     if (getenv("GGML_TEST_MOE_DARWIN")) {
-        for (const int64_t n_tok : { 2048, 4096, 8192 }) {
+        for (const int64_t n_tok : { 2048, 3072, 4096, 6144, 8192 }) {
             test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, 0));
         }
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, 8192, 0));
