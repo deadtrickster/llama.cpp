@@ -121,7 +121,8 @@ def build_flags(o, cache_ram_mib: int) -> list:
         "-n", "256", "--temp", "0", "--top-k", "1", "--seed", "42",
         "-lv", str(o.log_level),
     ]
-    return f
+    # a fix's own knob, straight through: the gate is the same and the binary differs
+    return f + list(o.server_flag)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -487,7 +488,8 @@ class Soak:
               flush=True)
         print(f"    {self.o.sessions} sessions, -c {self.o.ctx} --parallel {self.o.parallel}, "
               f"RAM tier {self.o.cache_ram}/{self.o.cache_ram_tight} MiB, disk {self.o.cache_disk} MiB, "
-              f"grid {self.o.grid}, growth {self.o.minutes} min, profile {self.o.profile or 'custom'}",
+              f"grid {self.o.grid}, growth {self.o.minutes} min, profile {self.o.profile or 'custom'}, "
+              f"extra {self.o.server_flag or 'none'}",
               flush=True)
         self.start("l0")
         try:
@@ -694,6 +696,9 @@ def main() -> int:
     ap.add_argument("--allow-coverage-gaps", action="store_true",
                     help="report coverage gaps without failing the gate")
     ap.add_argument("--report", default=None, help="write the verdict as JSON here")
+    ap.add_argument("--server-flag", action="append", default=[],
+                    help="an extra llama-server flag for this candidate (repeatable), e.g. "
+                         "--server-flag=--cache-respell-control")
     ap.add_argument("--profile", choices=["gpu", "cpu", "quick"], default=None,
                     help="a shape for a slower device, applied to the stems still at their default: "
                          "cpu = fewer sessions, a smaller pool and a shorter arm, because a CPU build "
