@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
+#include "dense-f16.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
@@ -552,6 +553,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (use_mmq_few) {
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
+    }
+    // GGML_HIP_DENSE_F16: the compute-bound dense Q8_0 shapes run as dequantize + f16 WMMA
+    // (measured 1.33-2.08x over MMQ on gfx1151, see dense-f16.cu); everything else falls through.
+    if (ggml_cuda_mul_mat_dense_f16(ctx, src0, src1, dst)) {
+        return false;
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
