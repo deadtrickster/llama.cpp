@@ -11473,6 +11473,108 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_QSA_WORK_TAIL
+struct test_qsa_work_tail : public test_case {
+    const ggml_type type;
+    const int64_t dim;      // cache half width, the pooled key width
+    const int64_t n_dims;   // rope n_dims <= dim
+    const int64_t n_cells;
+    const int64_t kpool;
+    const int64_t n_new;
+    const int     sections[GGML_MROPE_SECTIONS];
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, dim, n_dims, n_cells, kpool, n_new);
+    }
+
+    test_qsa_work_tail(ggml_type type = GGML_TYPE_F32, int64_t dim = 128, int64_t n_dims = 128, int64_t n_cells = 32,
+            int64_t kpool = 4, int64_t n_new = 6, const int sections[GGML_MROPE_SECTIONS] = nullptr)
+        : type(type), dim(dim), n_dims(n_dims), n_cells(n_cells), kpool(kpool), n_new(n_new) {
+        if (sections) {
+            std::copy(sections, sections + GGML_MROPE_SECTIONS, this->sections);
+        } else {
+            const int def[GGML_MROPE_SECTIONS] = { (int) n_dims/4, (int) n_dims/4, (int) n_dims/4, (int) n_dims/4 };
+            std::copy(def, def + GGML_MROPE_SECTIONS, this->sections);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // one cache: raw half | pooled half, the same layout the hybrid idx cache uses
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, 2*dim, n_cells);
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * key_gate = ggml_view_2d(ctx, cache, dim, n_cells, cache->nb[1], 0);
+        ggml_tensor * dst      = ggml_view_2d(ctx, cache, dim, n_cells, cache->nb[1], dim*ggml_type_size(type));
+
+        ggml_tensor * idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_new);
+        ggml_set_name(idxs, "idxs");
+
+        ggml_tensor * reps = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_new);
+        ggml_set_name(reps, "reps");
+
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_new);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * weight = ggml_new_tensor_1d(ctx, type, dim);
+        ggml_set_name(weight, "weight");
+
+        ggml_tensor * out = ggml_qsa_work_tail(ctx, key_gate, idxs, reps, dst, pos, weight, nullptr,
+                (int) n_dims, GGML_ROPE_TYPE_IMROPE, sections, /* n_ctx_orig */ 1024,
+                /* freq_base */ 10000.0f, /* freq_scale */ 1.0f, /* ext_factor */ 0.0f,
+                /* attn_factor */ 1.0f, /* beta_fast */ 32.0f, /* beta_slow */ 1.0f,
+                /* scale */ 1.0f/(float) kpool, /* eps */ 1e-6f);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "cache") == 0 || strcmp(t->name, "weight") == 0) {
+                init_tensor_uniform(t);
+            }
+        }
+
+        std::mt19937 gen(0x5441);
+
+        ggml_tensor * idxs = ggml_find_tensor(ctx, "idxs");
+        ggml_tensor * reps = ggml_find_tensor(ctx, "reps");
+        ggml_tensor * pos  = ggml_find_tensor(ctx, "pos");
+
+        // the first and the last entry are padded entries: sentinel members, the kernel must skip them
+        std::vector<int32_t> idata(ggml_nelements(idxs));
+        std::vector<int64_t> rdata(n_new);
+
+        std::uniform_int_distribution<int32_t> cell(0, n_cells - 1);
+        for (auto & c : idata) {
+            c = cell(gen);
+        }
+        for (int64_t p = 0; p < n_new; ++p) {
+            rdata[p] = 2*p; // distinct rep rows
+        }
+        for (int64_t p : { (int64_t) 0, n_new - 1 }) {
+            for (int64_t k = 0; k < kpool; ++k) {
+                idata[p*kpool + k] = (int32_t) n_cells; // sentinel
+            }
+            rdata[p] = n_cells; // tripwire: read at all, it stores out of bounds
+        }
+
+        std::vector<int32_t> pdata(4*n_new);
+        std::uniform_int_distribution<int32_t> pp(0, 999);
+        for (auto & v : pdata) {
+            v = pp(gen);
+        }
+
+        ggml_backend_tensor_set(idxs, idata.data(), 0, idata.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(reps, rdata.data(), 0, rdata.size()*sizeof(int64_t));
+        ggml_backend_tensor_set(pos,  pdata.data(), 0, pdata.size()*sizeof(int32_t));
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        return ggml_nbytes(t);
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -12645,6 +12747,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    // fused QSA key-side work tail, the chain types the cache can carry
+    {
+        const int sect16[GGML_MROPE_SECTIONS] = { 8, 4, 4, 0 };
+        test_cases.emplace_back(new test_qsa_work_tail(GGML_TYPE_F32));
+        test_cases.emplace_back(new test_qsa_work_tail(GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_qsa_work_tail(GGML_TYPE_F32, 16, 8, 32, 4, 6, sect16));
+        test_cases.emplace_back(new test_qsa_work_tail(GGML_TYPE_BF16, 16, 8, 32, 4, 6, sect16));
     }
 
     // glu ops
