@@ -592,9 +592,10 @@ struct server_sequence {
     // an id that changed hands would lose somebody else's conversation
     bool installing = false;
 
-    // OFFLOADED only: the whole KV state, target and draft
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    // OFFLOADED only: the whole KV state, target and draft. A shared buffer, so a flush can hand these bytes to the
+    // prompt cache instead of copying them at the one moment a process holds the most of them
+    common_state_buf data_tgt;
+    common_state_buf data_dft;
 
     // [host-ram] the prompt cache entry the budget wrote this generation into when it gave the vectors back;
     // 0 means its state is here in the vectors
@@ -2375,25 +2376,56 @@ private:
         int n_offl       = 0;
         int n_offl_saved = 0;
 
+        // [suspended-flush] a suspended generation goes down first, and the biggest of them first of all: it is the
+        // largest state a shutdown can lose and the only class with no seat to be written out of, so the writer's
+        // queue carries it before the conversations that could be rebuilt from a record already on disk.
+        // The tier's own entry when it takes one, else the same bytes shared into an index entry: either way the
+        // spill below writes it with the record writer a live sequence uses - rows, checkpoint states, the preamble
+        // rung, the draft - where a refusal here used to leave nothing on disk and the client re-prefilled 183k
+        // tokens of a 235k-token conversation at the next restart
+        std::vector<server_sequence *> suspended;
+        for (auto & s : seqs) {
+            if (s.offloaded() && !s.prompt.tokens.empty()) {
+                suspended.push_back(&s);
+            }
+        }
+        std::stable_sort(suspended.begin(), suspended.end(), [](const server_sequence * a, const server_sequence * b) {
+            return a->data_tgt.size() + a->data_dft.size() > b->data_tgt.size() + b->data_dft.size();
+        });
+
+        for (auto * s : suspended) {
+            n_offl++;
+
+            if (prompt_cache->contains(s->prompt)) {
+                n_cached++;
+                continue;
+            }
+
+            // a resident entry is what makes a wake from sleeping a copy out of RAM instead of a read of the record
+            auto * cur = s->data_tgt.empty() ? nullptr : prompt_cache->alloc(s->prompt, s->data_tgt.size(), s->data_dft.size());
+            if (cur == nullptr && !s->data_tgt.empty()) {
+                // refused: over the tier's limit, or full of entries already waiting for the disk. The sequence's
+                // buffers become the entry itself - shared, not copied, and not weighed, because these bytes are
+                // mapped already - and spill_all() writes the record from them
+                cur = prompt_cache->adopt(s->prompt, s->data_tgt, s->data_dft);
+            } else if (cur != nullptr) {
+                std::memcpy(cur->data.main.data(), s->data_tgt.data(), s->data_tgt.size());
+                if (!s->data_dft.empty()) {
+                    std::memcpy(cur->data.drft.data(), s->data_dft.data(), s->data_dft.size());
+                }
+            }
+
+            if (cur != nullptr) {
+                n_offl_saved++;
+            } else {
+                SRV_WRN("flush: suspended task %d holds %d tokens and cannot be written down (no disk tier?)\n",
+                        s->task != nullptr ? s->task->id : -1, s->prompt.n_tokens());
+            }
+        }
+
         for (auto & s : seqs) {
             if (s.offloaded()) {
-                n_offl++;
-                auto * cur = prompt_cache->alloc(s.prompt, s.data_tgt.size(), s.data_dft.size());
-                if (cur == nullptr) {
-                    if (prompt_cache->contains(s.prompt)) {
-                        n_cached++;
-                    } else {
-                        SRV_WRN("flush: suspended task %d holds %d tokens but the cache refused it (state over the cache size limit?)\n",
-                                s.task->id, s.prompt.n_tokens());
-                    }
-                    continue;
-                }
-                std::memcpy(cur->data.main.data(), s.data_tgt.data(), s.data_tgt.size());
-                if (!s.data_dft.empty()) {
-                    std::memcpy(cur->data.drft.data(), s.data_dft.data(), s.data_dft.size());
-                }
-                n_offl_saved++;
-                continue;
+                continue;   // above
             }
 
             if (ctx_tgt == nullptr) {
@@ -3941,14 +3973,11 @@ private:
             return 0;
         }
 
-        auto * cur = prompt_cache->alloc(s.prompt, s.data_tgt.size(), s.data_dft.size(), /*refuse_when_full*/ false);
+        // the entry shares these bytes instead of copying them: the write reads them once, and the sequence keeps its
+        // own reference, so a write that does not land leaves the state where it was
+        auto * cur = prompt_cache->adopt(s.prompt, s.data_tgt, s.data_dft);
         if (cur == nullptr) {
-            return 0;   // the tier will not take it at this moment
-        }
-
-        std::memcpy(cur->data.main.data(), s.data_tgt.data(), s.data_tgt.size());
-        if (!s.data_dft.empty()) {
-            std::memcpy(cur->data.drft.data(), s.data_dft.data(), s.data_dft.size());
+            return 0;   // the tier already holds this conversation
         }
 
         const size_t held = s.data_tgt.size() + s.data_dft.size();
@@ -4002,10 +4031,12 @@ private:
             }
 
             if (st.data.main.size() > 0) {
-                s.data_tgt.assign(st.data.main.data(), st.data.main.data() + st.data.main.size());
+                s.data_tgt.resize(st.data.main.size());
+                std::memcpy(s.data_tgt.data(), st.data.main.data(), st.data.main.size());
             }
             if (st.data.drft.size() > 0) {
-                s.data_dft.assign(st.data.drft.data(), st.data.drft.data() + st.data.drft.size());
+                s.data_dft.resize(st.data.drft.size());
+                std::memcpy(s.data_dft.data(), st.data.drft.data(), st.data.drft.size());
             }
 
             return !s.data_tgt.empty();
