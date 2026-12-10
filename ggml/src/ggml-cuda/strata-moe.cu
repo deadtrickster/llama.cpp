@@ -702,18 +702,37 @@ static int ggml_cuda_strata_moe_flag() {
 }
 
 // One line per shape the first time the kernel is launched for it: the dispatch proof a test reads.
-static void ggml_cuda_strata_moe_said(const ggml_tensor * dst) {
-    static int64_t seen[16];
-    static int     n_seen = 0;
-    const int64_t  key = (int64_t) dst->src[0]->type * 0x1000000000000ll
-                       + dst->src[0]->ne[0] * 0x1000000ll + dst->src[0]->ne[1] * 0x1000ll + dst->src[1]->ne[2];
+// The shape is compared field by field rather than packed into one int64 - a packing that fits n_embd
+// in 12 bits collides for any model wider than 4096, and a collision here hides a real dispatch.
+struct strata_moe_shape {
+    int64_t type;
+    int64_t k;
+    int64_t m;
+    int64_t n_experts;
+    int64_t n_used;
+    int64_t n_tokens;
+};
+
+static bool strata_moe_shape_seen(strata_moe_shape * seen, int & n_seen, const strata_moe_shape s) {
     for (int i = 0; i < n_seen; ++i) {
-        if (seen[i] == key) {
-            return;
+        if (seen[i].type == s.type && seen[i].k == s.k && seen[i].m == s.m && seen[i].n_experts == s.n_experts &&
+            seen[i].n_used == s.n_used && seen[i].n_tokens == s.n_tokens) {
+            return true;
         }
     }
     if (n_seen < 16) {
-        seen[n_seen++] = key;
+        seen[n_seen++] = s;
+    }
+    return false;
+}
+
+static void ggml_cuda_strata_moe_said(const ggml_tensor * dst) {
+    static strata_moe_shape seen[16];
+    static int              n_seen = 0;
+    const strata_moe_shape  s = { dst->src[0]->type, dst->src[0]->ne[0], dst->src[0]->ne[1],
+                                  dst->src[0]->ne[2], dst->src[2]->ne[0], dst->src[1]->ne[2] };
+    if (strata_moe_shape_seen(seen, n_seen, s)) {
+        return;
     }
     GGML_LOG_INFO("strata-moe: MUL_MAT_ID on the ported kernel: type %s, k = %d, m = %d, %d experts, %d of them used,"
                   " %d tokens\n", ggml_type_name(dst->src[0]->type), (int) dst->src[0]->ne[0], (int) dst->src[0]->ne[1],
@@ -723,17 +742,12 @@ static void ggml_cuda_strata_moe_said(const ggml_tensor * dst) {
 // The same, for a chain: one line naming the gate/up type as well, since that is what the GU kernel
 // reads and what a dispatch proof has to show.
 static void ggml_cuda_strata_moe_fused_said(const ggml_tensor * down, const ggml_tensor * w_gu) {
-    static int64_t seen[8];
-    static int     n_seen = 0;
-    const int64_t  key = (int64_t) w_gu->type * 0x1000000000000ll + (int64_t) down->src[0]->type * 0x10000000000ll
-                       + down->src[0]->ne[1] * 0x1000ll + down->src[0]->ne[0] * 0x100ll + down->src[0]->ne[2];
-    for (int i = 0; i < n_seen; ++i) {
-        if (seen[i] == key) {
-            return;
-        }
-    }
-    if (n_seen < 8) {
-        seen[n_seen++] = key;
+    static strata_moe_shape seen[16];
+    static int              n_seen = 0;
+    const strata_moe_shape  s = { down->src[0]->type * 0x100 + w_gu->type, down->src[0]->ne[1], down->src[0]->ne[0],
+                                  down->src[0]->ne[2], down->src[2]->ne[0], down->src[2]->ne[1] };
+    if (strata_moe_shape_seen(seen, n_seen, s)) {
+        return;
     }
     GGML_LOG_INFO("strata-moe fused: gate/up %s x down %s, n_embd = %d, n_ff = %d, %d experts, %d used, %d tokens\n",
                   ggml_type_name(w_gu->type), ggml_type_name(down->src[0]->type), (int) down->src[0]->ne[1],
