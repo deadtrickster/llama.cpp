@@ -990,7 +990,7 @@ static bool server_tokens_pieces(const llama_vocab * vocab, const llama_tokens &
     return true;
 }
 
-server_respell server_tokens::respell(const llama_context * ctx, const server_tokens & cached) const {
+server_respell server_tokens::respell(const llama_context * ctx, const server_tokens & cached, bool control_ok) const {
     server_respell res;
 
     // a media chunk has no piece to compare, and a control token is compared by the text it renders rather than by
@@ -1053,33 +1053,68 @@ server_respell server_tokens::respell(const llama_context * ctx, const server_to
     size_t taken     = 0;
     size_t old_taken = 0;
 
-    for (size_t i = 0, j = 0; i < cum_old.size() && j < cum_new.size(); ) {
-        if (cum_old[i] == cum_new[j]) {
-            if (cum_old[i] > agree) {
-                break;
+    // the longest common boundary pair at or below `cap`: `taken` cached tokens and `old_taken` prompt tokens
+    // cover the same bytes, and the splice keeps every token one of the two spellings already had
+    const auto walk = [&](size_t cap) {
+        taken     = 0;
+        old_taken = 0;
+
+        for (size_t i = 0, j = 0; i < cum_old.size() && j < cum_new.size(); ) {
+            if (cum_old[i] == cum_new[j]) {
+                if (cum_old[i] > cap) {
+                    break;
+                }
+                taken     = i;
+                old_taken = j;
+                ++i;
+                ++j;
+            } else if (cum_old[i] < cum_new[j]) {
+                ++i;
+            } else {
+                ++j;
             }
-            taken     = i;
-            old_taken = j;
-            ++i;
-            ++j;
-        } else if (cum_old[i] < cum_new[j]) {
-            ++i;
-        } else {
-            ++j;
         }
-    }
+    };
+
+    walk(agree);
 
     if (taken == 0) {
         SRV_DBG("[respell] no: no boundary in common inside the %zu byte(s) both spellings agree on\n", agree);
         return res;
     }
 
-    // a control token taken for text would change what the model reads, and the run stops being equivalent there
-    for (size_t i = lcp; i < lcp + taken; ++i) {
-        if (llama_vocab_is_control(vocab, old[i]) || llama_vocab_is_eog(vocab, old[i])) {
+    // a control token taken for text would change what the model reads, and the run stops being equivalent there.
+    // One the prompt spells with the same token at the same bytes says the same thing either way, so a take that
+    // crosses it still leaves the model reading the prompt it was sent - and a reply is bounded by exactly those
+    // tokens, so without crossing them a re-render that says the model's own bytes is refused whole
+    for (size_t i = 0; i < taken; ++i) {
+        if (!llama_vocab_is_control(vocab, old[lcp + i]) && !llama_vocab_is_eog(vocab, old[lcp + i])) {
+            continue;
+        }
+
+        if (!control_ok) {
             SRV_DBG("[respell] no: the cached run holds a control token at %zu\n", lcp + i);
             return res;
         }
+
+        // the prompt's own token starting at this byte offset, when it starts one there: a boundary the walk
+        // found, or none when the prompt spells these bytes as ordinary text
+        const size_t   off = cum_old[i];
+        const auto     it  = std::lower_bound(cum_new.begin(), cum_new.end(), off);
+        const size_t   j   = it != cum_new.end() && *it == off ? (size_t) (it - cum_new.begin()) : cum_new.size();
+
+        if (j < cum_new.size() - 1 && mine[lcp + j] == old[lcp + i]) {
+            continue; // the prompt spells this control token itself
+        }
+
+        // stop before it: the take keeps only what the two spellings agree on below the token
+        walk(off);
+
+        if (taken == 0) {
+            SRV_DBG("[respell] no: the cached run holds a control token at %zu the prompt does not spell\n", lcp + i);
+            return res;
+        }
+        break;
     }
 
     llama_tokens out;

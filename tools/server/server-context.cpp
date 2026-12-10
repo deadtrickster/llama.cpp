@@ -6328,7 +6328,7 @@ private:
                 return; // shorter than what this prompt already holds: nothing to gain, and a walk to pay for
             }
 
-            auto r = task.tokens.respell(ctx_tgt, cached);
+            auto r = task.tokens.respell(ctx_tgt, cached, params_base.cache_respell_control);
 
             // the extra tokens are the cached spelling's, not the client's: they may not push the prompt past what
             // this seat can hold. Nothing is taken from n_predict to make room
