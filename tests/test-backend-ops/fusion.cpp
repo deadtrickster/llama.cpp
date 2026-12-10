@@ -2661,6 +2661,79 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// The MoE FFN phase exactly as llm_graph_context::build_moe_ffn emits it: the up and the gate as two
+// MUL_MAT_IDs over one broadcast input and one routing, ggml_swiglu_split between them, and the down
+// reading the result.  Whole graph, so a backend that fuses the chain into fewer kernels (the ported
+// Strata path on RDNA3.5) is compared against the CPU running all four, and the down is the only
+// node whose bytes are compared.
+struct test_moe_ffn_chain : public test_case {
+    const ggml_type type_gu;
+    const ggml_type type_down;
+    const int64_t   n_embd;
+    const int64_t   n_ff;
+    const int64_t   n_mats;
+    const int64_t   n_used;
+    const int64_t   n;
+    const bool      skip; // set some ids to a negative value
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_gu, type_down, n_embd, n_ff, n_mats, n_used, n, skip);
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "MOE_FFN_CHAIN"; }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * n * n_used * (2 * n_embd * n_ff + n_ff * n_embd);
+    }
+
+    test_moe_ffn_chain(ggml_type type_gu, ggml_type type_down, int64_t n_embd, int64_t n_ff,
+                       int64_t n_mats, int64_t n_used, int64_t n, bool skip = false)
+        : type_gu(type_gu), type_down(type_down), n_embd(n_embd), n_ff(n_ff),
+          n_mats(n_mats), n_used(n_used), n(n), skip(skip) {
+        GGML_ASSERT(n_used <= n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // [n_embd, 1, n]: one row per token, broadcast over the slots, as the layer input is
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type_gu,   n_embd, n_ff,   n_mats);
+        ggml_tensor * up_w   = ggml_new_tensor_3d(ctx, type_gu,   n_embd, n_ff,   n_mats);
+        ggml_tensor * down_w = ggml_new_tensor_3d(ctx, type_down, n_ff,   n_embd, n_mats);
+
+        // the order build_moe_ffn emits: the up first, then the gate, then SwiGLU(gate, up), then the
+        // down - a backend matching the chain reads the roles off the GLU, not off this order
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, up_w,   x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, x, ids);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * out  = ggml_mul_mat_id(ctx, down_w, glu, ids);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_mul_mat_id_ids(ctx, n_mats, skip);
+    }
+};
+
 // MUL_MATs on one src1 as consecutive nodes, which a backend can run as one grouped mat-vec
 struct test_mul_mat_group : public test_case {
     // weight rows of each MUL_MAT: the odd ones end in a partial block where a block has more than one row
@@ -4868,6 +4941,29 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_slice_mean(GGML_TYPE_F32, 2560, 4, 3, sigmoid, 0.25f));
         test_cases.emplace_back(new test_slice_mean(GGML_TYPE_F32, 64, 3, 7, sigmoid, 1.0f/3.0f));
         test_cases.emplace_back(new test_slice_mean(GGML_TYPE_F32, 16, 2, 1, sigmoid, 0.5f));
+    }
+    // darwin POCKET-Darwin-180B expert layer as one chain, opt-in (GGML_TEST_MOE_DARWIN=1)
+    if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
+        // the same layer as one chain, so a backend that fuses gate + up + SwiGLU + down is compared
+        // against the CPU running all four (GGML_HIP_STRATA_MOE_FUSED=1 does that on RDNA3.5). The
+        // CPU reference is the slow part, so it is only asked for at n = 2048; the larger sizes are
+        // there for a perf run (-m 1), which does no CPU work, next to the per-GEMM baseline above.
+        for (const int64_t n_tok : {2048}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, n_tok));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, n_tok));
+        }
+        for (const int64_t n_tok : {4096, 8192}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok));
+        }
+    }
+
+    // gate + up + Swiglu + down as one graph. Small enough for the default suite: the fused paths
+    // need 256 routed rows to be worth their tile machinery, so n = 1024 with top-4 is the smallest
+    // shape that reaches them.
+    for (bool skip : {false, true}) {
+        test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 256, 128, 16, 4, 1024, skip));
+        test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 256, 128, 16, 4, 1024, skip));
     }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
