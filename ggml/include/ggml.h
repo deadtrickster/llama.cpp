@@ -2350,6 +2350,24 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // state form of the conv: reads the d_conv - 1 token columns that precede sx from past instead of
+    // from a materialised concat, and writes the state cells itself. sx is {d_inner, n_t, n_s}
+    // (token-major), c is {d_conv, d_inner}, and input column j of [past; sx] is
+    //   idx == NULL: past is {d_conv - 1, d_inner, n_s} and column j is past[j]
+    //   idx != NULL: past is {d_inner, ne[1], n_s} channel-major and column j is past[.., idx[s*n_p + j], ..]
+    // The window is always d_conv - 1 columns, the ones a state row holds: with idx it is picked per
+    // sequence out of the longer history row, so idx->ne[0] == d_conv - 1 and past->ne[1] >= that.
+    // cell has the layout of past and keeps the n_d columns that end at the last token: cell column j
+    // is input column n_p + n_t - n_d + j, with n_p = d_conv - 1. Same result as
+    // ggml_ssm_conv(concat(past, transpose(sx)), c) plus a copy of the last n_d input columns into cell.
+    GGML_API struct ggml_tensor * ggml_ssm_conv_state(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * cell);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,

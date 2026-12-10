@@ -5819,6 +5819,61 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+// ggml_ssm_conv_state
+
+struct ggml_tensor * ggml_ssm_conv_state(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * sx,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * idx,
+        struct ggml_tensor  * cell) {
+    GGML_ASSERT(ggml_is_3d(sx));
+    GGML_ASSERT(ggml_is_matrix(c));
+    GGML_ASSERT(ggml_is_3d(past));
+    GGML_ASSERT(sx->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32 &&
+                past->type == GGML_TYPE_F32 && cell->type == GGML_TYPE_F32);
+
+    const int64_t d_conv  = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t n_t     = sx->ne[1];
+    const int64_t n_s     = sx->ne[2];
+
+    GGML_ASSERT(sx->ne[0] == d_inner);
+    GGML_ASSERT(d_conv >= 2);
+    GGML_ASSERT(n_t >= 1);
+
+    // the window is the d_conv - 1 columns a state row holds: the kernels advance a register ring
+    // anchored at that column, so a shorter window would pair the taps with the wrong tokens
+    const int64_t n_p = d_conv - 1;
+    // the cell follows the layout of past: channel-major with the column list, time-major without
+    const int64_t n_d = idx != NULL ? cell->ne[1] : cell->ne[0];
+    if (idx != NULL) {
+        // a window of columns picked per sequence out of a channel-major history row
+        GGML_ASSERT(idx->type == GGML_TYPE_I32 && ggml_is_matrix(idx));
+        GGML_ASSERT(past->ne[0] == d_inner && past->ne[2] == n_s);
+        GGML_ASSERT(idx->ne[1] == n_s && idx->ne[0] == n_p && past->ne[1] >= n_p);
+        GGML_ASSERT(ggml_is_3d(cell) && cell->ne[0] == d_inner && cell->ne[2] == n_s);
+    } else {
+        GGML_ASSERT(past->ne[0] == n_p && past->ne[1] == d_inner && past->ne[2] == n_s);
+        GGML_ASSERT(ggml_is_3d(cell) && cell->ne[1] == d_inner && cell->ne[2] == n_s);
+    }
+    GGML_ASSERT(n_d >= 1 && n_d <= n_p + n_t);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_inner, n_t, n_s);
+
+    result->op     = GGML_OP_SSM_CONV;
+    result->src[0] = sx;
+    result->src[1] = c;
+    result->src[2] = past;
+    result->src[3] = idx;
+    result->src[4] = cell;
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_p);
+
+    return result;
+}
+
 // ggml_ssm_scan
 
 struct ggml_tensor * ggml_ssm_scan(
