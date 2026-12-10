@@ -201,6 +201,11 @@ struct server_prompt_cache_state {
     // the restore's log line prices its phases, and the record's own read is one of them
     int64_t read_ms = 0;
 
+    // [wear] how far the disk was last found to hold this entry's own prompt, by covered_by() in spill(). An entry
+    // the disk covers whole has nothing to write, and that answer holds while the entry does - without this the idle
+    // clock asks again, and logs again, on every pass of the loop
+    int disk_covered = 0;
+
     // [pool-restore-wait] a launch of this conversation already spent its wait for pool cells: the budget is
     // the conversation's, so a resend cannot arm another wait instead of prefilling
     mutable bool restore_wait_spent = false;

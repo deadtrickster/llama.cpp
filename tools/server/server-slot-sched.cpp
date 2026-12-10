@@ -2485,6 +2485,10 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     if (covered_release) {
         const int n_cover = covered_by(state.prompt, &state).covered;
 
+        // kept on the entry: an answer of "the disk holds it" does not change while the entry does, and the idle
+        // clock would otherwise ask - and log - once per pass of the loop for it
+        state.disk_covered = n_cover;
+
         if (n_cover >= (int) state.prompt.n_tokens()) {
             SRV_INF(" - L2: %d tokens of this conversation are already on disk, not writing the state again\n", n_cover);
             return 0;

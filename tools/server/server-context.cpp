@@ -8875,6 +8875,11 @@ private:
             if (state.t_last_used > 0 && now_ms - state.t_last_used / 1000 < prompt_cache->idle_write_ms) {
                 continue; // still warm: the next turn may take it from RAM, which is cheaper than either write
             }
+            // and not one the disk was already found to cover whole: there is nothing to write, and asking again on
+            // every pass costs a covered_by() over the tier and a log line for an answer that cannot have changed
+            if (state.disk_covered >= (int) state.prompt.tokens.size()) {
+                continue;
+            }
 
             const size_t flushed = prompt_cache->spill(state, /*release_ram*/ true, L2_WEAR_IDLE);
 
