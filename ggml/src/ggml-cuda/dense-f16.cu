@@ -243,6 +243,57 @@ static __global__ void cvt_f32_to_f16(const float * __restrict__ xf, int64_t ldx
     wf[i] = (_Float16) xf[m * ldx + k];
 }
 
+// A tiny-N F32 MUL_MAT (the HC inject: N 4, K 10240) is a GEMV, and rocBLAS runs it as a GEMM
+// whose four columns each re-read the whole activation row: 69 GB/s, 1.21 ms at M 2048. Here the N
+// weight rows are staged in LDS once per K chunk, so the activation stream is read exactly once.
+template <int N, int MT>
+__global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W, const float * __restrict__ X,
+        float * __restrict__ Y, int M, int K, int ldx, int ldw, int ldy) {
+    constexpr int KC = 1024;  // 16 KiB of LDS at N 4, so every block of a prefill batch is resident
+    __shared__ float sw[N * KC];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int m0 = blockIdx.x * MT;
+    float acc[MT / 8][N];
+#pragma unroll
+    for (int r = 0; r < MT / 8; ++r)
+#pragma unroll
+        for (int j = 0; j < N; ++j) acc[r][j] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += KC) {
+        const int kc = K - k0 < KC ? K - k0 : KC;
+        for (int i = tid; i < N * kc; i += blockDim.x) {
+            const int j = i / kc, k = i - j * kc;
+            sw[j * KC + k] = W[(size_t) j * ldw + k0 + k];
+        }
+        __syncthreads();
+        const float * x = X + (size_t) (m0 + warp * (MT / 8)) * ldx + k0;
+#pragma unroll
+        for (int r = 0; r < MT / 8; ++r) {
+            if (m0 + warp * (MT / 8) + r >= M) break;
+            float a[N];
+#pragma unroll
+            for (int j = 0; j < N; ++j) a[j] = 0.0f;
+            for (int k = lane; k < kc; k += 32) {
+                const float xv = x[(size_t) r * ldx + k];
+#pragma unroll
+                for (int j = 0; j < N; ++j) a[j] += xv * sw[j * KC + k];
+            }
+#pragma unroll
+            for (int j = 0; j < N; ++j) acc[r][j] += a[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < MT / 8; ++r) {
+        const int m = m0 + warp * (MT / 8) + r;
+        if (m >= M) break;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const float v = warp_reduce_sum<32>(acc[r][j]);
+            if (lane == 0) Y[(size_t) m * ldy + j] = v;
+        }
+    }
+}
+
 // a flag that reads its env once and treats "0" and the empty string as off
 static bool env_flag_on(const char * name) {
     const char * env = getenv(name);
@@ -260,22 +311,24 @@ static bool dense_f16_debug() {
     return on;
 }
 
-// log a dispatch, deduplicated to one line per (N, K) shape unless the debug env is set
-static void dense_f16_log(int64_t N, int64_t K, int64_t M, const char * which, unsigned grid) {
+// log a dispatch, deduplicated to one line per kernel and (N, K) shape unless the debug env is set
+static void dense_log(const char * kind, int64_t N, int64_t K, int64_t M, const char * which, unsigned grid) {
+    static const char * seen_kind[32];
     static int64_t seen_n[32];
     static int64_t seen_k[32];
     static int seen = 0;
     if (!dense_f16_debug()) {
         for (int i = 0; i < seen; ++i) {
-            if (seen_n[i] == N && seen_k[i] == K) return;
+            if (seen_kind[i] == kind && seen_n[i] == N && seen_k[i] == K) return;
         }
         if (seen < 32) {
+            seen_kind[seen] = kind;
             seen_n[seen] = N;
             seen_k[seen] = K;
             seen++;
         }
     }
-    fprintf(stderr, "dense-f16 %s: N=%lld K=%lld M=%lld grid=%u\n", which, (long long) N, (long long) K, (long long) M, grid);
+    fprintf(stderr, "%s %s: N=%lld K=%lld M=%lld grid=%u\n", kind, which, (long long) N, (long long) K, (long long) M, grid);
 }
 
 bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -293,7 +346,10 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
         return false;
     }
 
-    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    // F32 weights (the MoE router, K 2560 N 512) are converted per call; the conversion is the
+    // weight's own bytes once, against a BLAS GEMM that measured 2.5 TFLOPS on that shape.
+    const bool w_f32 = src0->type == GGML_TYPE_F32;
+    if ((src0->type != GGML_TYPE_Q8_0 && !w_f32) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
@@ -304,16 +360,17 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
 
-    // the shape boundary measured on gfx1151 (file comment): compute-bound shapes only
+    // the shape boundary measured on gfx1151 (file comment): compute-bound shapes only. Every F32
+    // weight that clears N 512 is worth the conversion; the Q8_0 shapes also have to be wide.
     if (M < 64 || K % 32 != 0 || N < 512) {
         return false;
     }
-    if (!(N >= 6144 || (N >= 2048 && K <= 1024))) {
+    if (!w_f32 && !(N >= 6144 || (N >= 2048 && K <= 1024))) {
         return false;
     }
 
     // contiguity the kernels rely on: full weight rows, 4-byte dst rows, a 16B-aligned src1 row stride
-    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K)) {
+    if (src0->nb[1] != (w_f32 ? (size_t) K * sizeof(float) : ggml_row_size(GGML_TYPE_Q8_0, K))) {
         return false;
     }
     if (dst->nb[0] != sizeof(float)) {
@@ -334,32 +391,109 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     ggml_cuda_pool_alloc<char> w_f16(ctx.pool(), N * K * (int64_t) sizeof(_Float16));
     ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * K * (int64_t) sizeof(_Float16));
 
-    dequant_q8_0_to_f16<<<(unsigned) ((nblk + 127) / 128), 128, 0, stream>>>(
-            (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk);
+    if (w_f32) {
+        cvt_f32_to_f16<<<(unsigned) ((N * K + 255) / 256), 256, 0, stream>>>(
+                (const float *) src0->data, K, (_Float16 *) w_f16.get(), (int) K, N * K);
+    } else {
+        dequant_q8_0_to_f16<<<(unsigned) ((nblk + 127) / 128), 128, 0, stream>>>(
+                (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk);
+    }
     cvt_f32_to_f16<<<(unsigned) ((M * K + 255) / 256), 256, 0, stream>>>(
             (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, M * K);
 
     const int64_t mt = (M + 127) / 128;
     if (N >= 1024 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
-        dense_f16_log(N, K, M, "bk64", grid);
+        dense_log("dense-f16", N, K, M, "bk64", grid);
         pfg::kernel_bk64<<<grid, 256, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
                 (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
     } else if (N >= 1024) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
-        dense_f16_log(N, K, M, "bk32w", grid);
+        dense_log("dense-f16", N, K, M, "bk32w", grid);
         pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
                 (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
     } else {
         const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
-        dense_f16_log(N, K, M, "bk32n", grid);
+        dense_log("dense-f16", N, K, M, "bk32n", grid);
         pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
                 (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
     }
 
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif  // !DENSE_F16_GFX11_HOST
+}
+
+// GGML_HIP_DENSE_DOT (off by default): a tiny-N F32 MUL_MAT goes to the dot kernel above. The
+// kernel is plain FMA with no matrix instruction, so any HIP device takes it.
+bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#else
+    static const bool on = env_flag_on("GGML_HIP_DENSE_DOT");
+    if (!on) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t K = src0->ne[0];
+    const int64_t N = src0->ne[1];
+    const int64_t M = src1->ne[1];
+    if (N < 1 || N > 8 || M < 32 || M > (1 << 20) || K < 256 || K > (1 << 20)) {
+        return false;
+    }
+
+    // contiguity the kernel relies on: full weight rows, 4-byte dst rows
+    if (src0->nb[1] != (size_t) K * sizeof(float)) {
+        return false;
+    }
+    const int64_t ldx = src1->nb[1] / sizeof(float);
+    if (src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float) != 0 || ldx < K) {
+        return false;
+    }
+    const int64_t ldy = dst->nb[1] / sizeof(float);
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 || ldy < N) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const unsigned grid = (unsigned) ((M + 31) / 32);
+    const float * w = (const float *) src0->data;
+    const float * x = (const float *) src1->data;
+    float * y = (float *) dst->data;
+
+#define DENSE_DOT_CASE(n)                                                                          \
+    case n:                                                                                        \
+        kernel_dotn<n, 32><<<grid, 256, 0, stream>>>(w, x, y, (int) M, (int) K, (int) ldx, (int) K, \
+                (int) ldy);                                                                        \
+        break;
+    switch (N) {
+        DENSE_DOT_CASE(1)
+        DENSE_DOT_CASE(2)
+        DENSE_DOT_CASE(3)
+        DENSE_DOT_CASE(4)
+        DENSE_DOT_CASE(5)
+        DENSE_DOT_CASE(6)
+        DENSE_DOT_CASE(7)
+        DENSE_DOT_CASE(8)
+        default:
+            return false;
+    }
+#undef DENSE_DOT_CASE
+
+    dense_log("dense-dot", N, K, M, "n", grid);
     CUDA_CHECK(cudaGetLastError());
     return true;
 #endif  // !DENSE_F16_GFX11_HOST
