@@ -907,8 +907,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         int sections[GGML_MROPE_SECTIONS];
         std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
 
+        // the 2-D idxs, not the flat view: the kernel indexes rows per pool, and one tensor
+        // shared by the QSA layers uploads once
         ggml_tensor * pool_k_new = kpool_cache.work_tail(
-                inp_kpool->new_pool_flat, inp_kpool->new_pool_rep, inp_kpool->new_pool_pos,
+                inp_kpool->new_pool_idxs, inp_kpool->new_pool_rep, inp_kpool->new_pool_pos,
                 model.layers[il].index_k_norm, rp.factors,
                 rp.n_rot, rp.type, sections, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
                 rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow,
