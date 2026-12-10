@@ -43,6 +43,14 @@ rung exists). 10 rungs is 656 MiB of state per conversation at production's 65.6
 ~460 MiB today - inside the existing budget (`--ctx-checkpoints 32`, `--cache-spill-checkpoint-mib 512`,
 `spill_ckpt_max 8`). Chosen: **2k to 12k, 4k to 24k, 8k to 32k, then doubling**.
 
+### In wall time (each event priced at its own `prompt eval time` rate)
+
+Both logs hold 46,630 prompt evaluations = **106.2 h** of prompt processing. The 3,887 divergence events I could
+join to their own timing spent **41,172 s (11.4 h)** re-prefilling, of which **32,481 s (9.0 h)** was the hole
+between the resume point and the divergence - tokens that were already in the cache and were thrown away. The tip
+ladder gives back **13,036 s (3.6 h, 4.83M tokens)** of that; the rest is divergences deeper than the 32k band,
+which is where item D's preamble rung and the deep tail apply.
+
 ## Step 2 - the fix (flag `--cache-ckpt-tip-ladder`, default off)
 
 1. creation: a checkpoint is taken at tip-A for every anchor A the prompt passes (`is_tip_anchor`),
@@ -59,8 +67,29 @@ request diverges ~10k before the tip, must resume within ~2k of the divergence.
 ## Status
 
 - [x] measured
-- [ ] red test (must fail on 85c0ad10e / with the flag off)
-- [ ] fix
+- [x] red test written (`test_cache_ckpt_trail.py::test_a_rewrite_ten_thousand_tokens_below_the_tip_resumes_within_two`,
+      a 16k conversation, one normal turn to thin, then a rewrite 10,240 below the tip)
+- [ ] red proven on the base binary, green on this one
 - [ ] cache/pool suites diffed by test id vs base, same window
-- [ ] restore-equivalence 14/14, four arms (`/build/tmp/rel39/on-leakfix/gate2.sh`)
+- [ ] restore-equivalence 14/14, four arms
 - [ ] CUDA 89;120 deploy dir `/build/tmp/ckpt-ladder/deploy`
+
+## The state budget, measured
+
+Replayed the ladder rule against every real thinning pass (`thin_ladder.py`, 41,322 passes over both logs; each
+`thinned` line names the whole set the seat held, with distances):
+
+- states held before a pass: p50 8, p90 10-11, max 32 (`--ctx-checkpoints 32` is the cap);
+- **states the ladder adds to retention: p50 0, p90 1, mean 0.43** - the near band's rungs mostly do not exist
+  yet at production's grid-8k cadence, so keeping them costs almost nothing in RAM;
+- states the doubling dropped inside the 32k band: p50 1-2 per pass, p90 4, **67,631 states over the two logs**.
+
+So retention is free; the deliberate cost is on the creation side: up to 10 new rungs per prompt prefill (65.6
+MiB a state at production depth), which takes a conversation from ~8 held states to ~13-14 (~920 MiB against
+~460 MiB today) - inside the slot cap, and the record still carries at most `spill_ckpt_max` = 8 under
+`--cache-spill-checkpoint-mib` 512 (the anchors past the 16k one and the deep tail are what it drops). Six such
+conversations with their main states still fit a 16 GiB RAM tier; that is the number to watch for thrash.
+
+Builds: `/build/tmp/ckpt-ladder/build-cpu` (this branch), `build-base` (an `git archive 85c0ad10e` snapshot in
+`base-src`), both `-DGGML_NATIVE=ON`, Release, `-j 2` under `flock /build/tmp/build.lock` and the sil3 wait.
+Gate: `gate.sh suites` (46 cache/pool files, both binaries, diffed by FAILED id) and `gate.sh equiv`.
