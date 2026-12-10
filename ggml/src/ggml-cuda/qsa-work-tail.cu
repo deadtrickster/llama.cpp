@@ -93,13 +93,15 @@ static __device__ __forceinline__ float qsa_stage_round(float x) {
 
 template <typename T, bool has_ff, bool vec_reduce>
 static __global__ void qsa_work_tail(
-        const T *          GGML_CUDA_RESTRICT key_gate,
-        const int32_t *    GGML_CUDA_RESTRICT idxs,
-        const int64_t *    GGML_CUDA_RESTRICT reps,
-        T *                GGML_CUDA_RESTRICT dst,
-        const int32_t *    GGML_CUDA_RESTRICT pos,
-        const T *          GGML_CUDA_RESTRICT weight,
-        const float *      GGML_CUDA_RESTRICT freq_factors,
+        // no GGML_CUDA_RESTRICT here: nvcc's stub generator drops __restrict__ when the kernel
+        // also takes structs by value, which breaks the multi-arch host pass
+        const T *          key_gate,
+        const int32_t *    idxs,
+        const int64_t *    reps,
+        T *                dst,
+        const int32_t *    pos,
+        const T *          weight,
+        const float *      freq_factors,
         const int          dim,
         const int          kpool,
         const int          n_new,
