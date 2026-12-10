@@ -2589,6 +2589,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
+        case GGML_OP_DSV4_HC_READ:
+            ggml_cuda_op_dsv4_hc_read(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -4615,6 +4618,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                 (op->src[3] == nullptr || op->src[3]->type == op->type);
+        case GGML_OP_DSV4_HC_READ:
+            {
+                // the activation is f32; a weight tensor is fine as f32 or as any type with a to-fp32 path
+                // (f32 itself has none, it needs none)
+                const auto weight_ok = [](enum ggml_type t) {
+                    return t == GGML_TYPE_F32 || ggml_get_to_fp32_cuda(t) != nullptr;
+                };
+                return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    weight_ok(op->src[1]->type) && weight_ok(op->src[2]->type);
+            }
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
