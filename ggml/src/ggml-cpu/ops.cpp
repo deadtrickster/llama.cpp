@@ -11837,6 +11837,80 @@ void ggml_compute_forward_dsv4_hc_pre(
     }
 }
 
+// ggml_compute_forward_dsv4_hc_read
+//
+// The reference for the fused read: the same arithmetic the graph does when the checkpoint keeps the
+// down and inject weights apart, i.e. two mat-vecs over one activation, written stacked. Rows are
+// interleaved over the threads; the token loop is outside so each activation row is read once.
+
+static void ggml_compute_forward_dsv4_hc_read_f(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * w_down   = dst->src[1];
+    const ggml_tensor * w_inject = dst->src[2];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t n     = x->ne[0];
+    const int64_t nt    = x->ne[1];
+    const int64_t n_lo  = w_down->ne[1];
+    const int64_t hc    = w_inject->ne[1];
+
+    const ggml_type_traits_cpu * tr_down   = ggml_get_type_traits_cpu(w_down->type);
+    const ggml_type_traits_cpu * tr_inject = ggml_get_type_traits_cpu(w_inject->type);
+
+    GGML_ASSERT(tr_down->vec_dot   != nullptr);
+    GGML_ASSERT(tr_inject->vec_dot != nullptr);
+    GGML_ASSERT(n % ggml_blck_size(w_down->type)   == 0);
+    GGML_ASSERT(n % ggml_blck_size(w_inject->type) == 0);
+
+    // a quantized vec_dot wants its y operand in that type's vec_dot_type, not the raw f32 row: the
+    // activation is converted once per token here and reused by every row, the same way the mul_mat
+    // kernels stage it.
+    const ggml_type vt_down   = tr_down->vec_dot_type;
+    const ggml_type vt_inject = tr_inject->vec_dot_type;
+    const ggml_type_traits_cpu * tr_vd = ggml_get_type_traits_cpu(vt_down);
+    const ggml_type_traits_cpu * tr_vi = ggml_get_type_traits_cpu(vt_inject);
+    GGML_ASSERT(tr_vd->from_float != nullptr && tr_vi->from_float != nullptr);
+
+    const size_t yb_down   = ggml_row_size(vt_down,   n);
+    const size_t yb_inject = ggml_row_size(vt_inject, n);
+    std::vector<char> y_down(yb_down);
+    std::vector<char> y_inject(yb_inject);
+    const bool same_y = vt_down == vt_inject;
+
+    for (int64_t t = 0; t < nt; ++t) {
+        const float * xt = (const float *) ((const char *) x->data + t*x->nb[1]);
+        float       * ot = (float       *) ((char       *) dst->data + t*dst->nb[1]);
+
+        tr_vd->from_float(xt, y_down.data(), n);
+        if (!same_y) {
+            tr_vi->from_float(xt, y_inject.data(), n);
+        }
+        const char * y_d = y_down.data();
+        const char * y_i = same_y ? y_down.data() : y_inject.data();
+
+        for (int64_t r = params->ith; r < n_lo; r += params->nth) {
+            float sum = 0.0f;
+            tr_down->vec_dot(n, &sum, 0, (const char *) w_down->data + r*w_down->nb[1], 0, y_d, 0, 1);
+            ot[r] = sum;
+        }
+        for (int64_t r = params->ith; r < hc; r += params->nth) {
+            float sum = 0.0f;
+            tr_inject->vec_dot(n, &sum, 0, (const char *) w_inject->data + r*w_inject->nb[1], 0, y_i, 0, 1);
+            ot[n_lo + r] = sum;
+        }
+    }
+}
+
+void ggml_compute_forward_dsv4_hc_read(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    ggml_compute_forward_dsv4_hc_read_f(params, dst);
+}
+
 // ggml_compute_forward_dsv4_hc_post
 
 template <typename T>

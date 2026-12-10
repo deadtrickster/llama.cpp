@@ -1108,6 +1108,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_COMB",
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
+    "DSV4_HC_READ",
     "TOP_K_MASK",
 
     "UNARY",
@@ -1130,7 +1131,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1247,7 +1248,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6866,6 +6867,37 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[1] = residual;
     result->src[2] = post;
     result->src[3] = comb;
+
+    return result;
+}
+
+// The hyper-connection read: one pass over the activation producing the hc_down rows and, behind them,
+// the hc_inject rows - what ggml_mul_mat does twice when the checkpoint keeps the two weight tensors
+// apart (darwin does), each walk costing a full read of the [hc * n_embd, n_tokens] stream. The rows
+// come out stacked so the graph takes them as two views, as it already does for a folded w_down_inject.
+struct ggml_tensor * ggml_dsv4_hc_read(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w_down,
+        struct ggml_tensor  * w_inject) {
+    const int64_t n  = x->ne[0];
+    const int64_t nt = x->ne[1];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
+
+    GGML_ASSERT(w_down->ne[0]   == n);
+    GGML_ASSERT(w_inject->ne[0] == n);
+    GGML_ASSERT(w_down->ne[2]   == 1 && w_down->ne[3]   == 1);
+    GGML_ASSERT(w_inject->ne[2] == 1 && w_inject->ne[3] == 1);
+
+    struct ggml_tensor * result =
+        ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_down->ne[1] + w_inject->ne[1], nt);
+
+    result->op     = GGML_OP_DSV4_HC_READ;
+    result->src[0] = x;
+    result->src[1] = w_down;
+    result->src[2] = w_inject;
 
     return result;
 }

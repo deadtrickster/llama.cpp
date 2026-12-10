@@ -3,6 +3,7 @@
 #include "mm.cuh"
 #include "convert.cuh"
 #include "dense-f16.cuh"
+#include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
@@ -577,6 +578,33 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+}
+
+// The hyper-connection read, unfused reference: two mat-muls over the same activation written into the
+// two row ranges of the stacked output. It lives here because ggml_cuda_mul_mat is static to this file;
+// the fused kernel (one pass over x for both row sets) replaces this body behind GGML_HIP_HC_FUSED.
+void ggml_cuda_op_dsv4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * w_down   = dst->src[1];
+    const ggml_tensor * w_inject = dst->src[2];
+
+    const int64_t n_lo = w_down->ne[1];
+    const int64_t hc   = w_inject->ne[1];
+
+    GGML_ASSERT(dst->nb[0] == (int64_t) sizeof(float));
+    GGML_ASSERT(w_down->ne[0]   == x->ne[0]);
+    GGML_ASSERT(w_inject->ne[0] == x->ne[0]);
+    GGML_ASSERT(w_down->ne[1] + hc == dst->ne[0]);
+
+    // shallow views over the two row ranges: same row stride, fewer columns each
+    ggml_tensor lo  = *dst;
+    ggml_tensor inj = *dst;
+    lo.ne[0]  = n_lo;
+    inj.ne[0] = hc;
+    inj.data  = (char *) dst->data + n_lo * dst->nb[0];
+
+    ggml_cuda_mul_mat(ctx, w_down,   x, &lo);
+    ggml_cuda_mul_mat(ctx, w_inject, x, &inj);
 }
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
