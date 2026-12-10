@@ -2305,6 +2305,7 @@ private:
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
+    int64_t t_last_suspend_refused_ms = 0; // [pool-suspend] a slot at the wall asks every tick; say so once a second
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
@@ -3916,6 +3917,77 @@ private:
         return out;
     }
 
+    // [pool-suspend] the host bytes the suspended generations hold: the copies the registry keeps for conversations
+    // off their seat. This is the figure the [mem] line prints as `sequence copies`, and the one --pool-suspend-host-max-mib caps
+    size_t seq_copies_bytes() const {
+        size_t n = 0;
+        for (const auto & s : seqs) {
+            n += s.data_tgt.capacity() + s.data_dft.capacity();
+        }
+        return n;
+    }
+
+    // [pool-suspend] what suspending `s` would cost the host, asked before the copy exists: the size llama would write,
+    // which is the same query seq_offload makes and touches no state
+    size_t seq_suspend_cost(const server_sequence & s) const {
+        if (s.seq_id < 0) {
+            return 0;
+        }
+        size_t n = llama_state_seq_get_size_ext(ctx_tgt, s.seq_id, state_flags(params_base));
+        if (ctx_dft != nullptr) {
+            n += llama_state_seq_get_size_ext(ctx_dft, s.seq_id, state_flags(params_base));
+        }
+        return n;
+    }
+
+    // [pool-suspend] --pool-suspend-host-max-mib: is there room on the host for one more suspended copy? Over the
+    // ceiling the oldest copy already in RAM is written down to a record and given back, which costs a read at its
+    // resume and no conversation; when nothing can be written down the copy is refused, and the caller leaves the
+    // slots where they are so the asker waits for a generation to finish instead
+    bool pool_suspend_fits(server_sequence & s, const char * why) {
+        if (params_base.pool_suspend_host_max_mib <= 0) {
+            return true;
+        }
+
+        const size_t cap  = (size_t) params_base.pool_suspend_host_max_mib << 20;
+        const size_t need = seq_suspend_cost(s);
+        size_t held = seq_copies_bytes();
+        bool   wrote = false;
+
+        while (held + need > cap) {
+            server_sequence * oldest = nullptr;
+            for (auto & c : seqs) {
+                if (&c == &s || !c.mid_flight() || !c.offloaded() || c.cache_uid != 0 || c.data_tgt.empty()) {
+                    continue;
+                }
+                if (oldest == nullptr || c.t_suspended_ms < oldest->t_suspended_ms) {
+                    oldest = &c;
+                }
+            }
+
+            if (oldest == nullptr || seq_write_down(*oldest) == 0) {
+                // a slot refused at the wall asks again on every tick, and the line per tick is what made the pool's
+                // own wait line once-per-wait: the ceiling is a state, not an event
+                const int64_t now = ggml_time_ms();
+                if (t_last_suspend_refused_ms == 0 || now - t_last_suspend_refused_ms >= 1000) {
+                    t_last_suspend_refused_ms = now;
+                    SRV_WRN("[pool-suspend] %.1f MiB held of a %d MiB ceiling and this copy needs %.1f: %s waits for a "
+                            "generation to finish\n",
+                            held / 1048576.0, params_base.pool_suspend_host_max_mib, need / 1048576.0, why);
+                }
+                return false;
+            }
+            wrote = true;
+            held = seq_copies_bytes();
+        }
+
+        if (wrote) {
+            SRV_INF("[pool-suspend] a copy of %.1f MiB fits %.1f MiB of a %d MiB ceiling: the oldest was written down\n",
+                    need / 1048576.0, held / 1048576.0, params_base.pool_suspend_host_max_mib);
+        }
+        return true;
+    }
+
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
     void seq_offload(server_sequence & s) {
@@ -4958,6 +5030,11 @@ private:
         if (allow_offload) {
             auto cands = seq_mid_flight(/*resident_only*/ true);
             if (!cands.empty()) {
+                // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over. Refused,
+                // no id is handed out and the launch waits - nothing of the candidate's was touched
+                if (!pool_suspend_fits(*cands.front(), "a sequence id for another conversation")) {
+                    return -1;
+                }
                 id = cands.front()->seq_id;
                 seq_offload(*cands.front());
                 return id;
@@ -5222,6 +5299,11 @@ private:
 
         auto cands = seq_mid_flight(/*resident_only*/ true);
         if (cands.empty()) {
+            return false;
+        }
+        // [pool-suspend] this rung copies a yielded generation out for another job's cells, so it is one of the
+        // places --pool-suspend-host-max-mib applies; refused, the ladder moves on to the next rung
+        if (!pool_suspend_fits(*cands.front(), "a yielded generation giving its cells up")) {
             return false;
         }
 
@@ -5672,6 +5754,12 @@ private:
     // [park] the one tail that moves a computing slot's cells out with a copy, shared by both ladders so a
     // restore frees exactly what the same request's prefill would
     bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why) {
+        // [pool-suspend] the copy this would make is what the host ceiling caps: asked before anything is dropped,
+        // because a refusal has to leave the slot exactly as it was - the caller then leaves the asker waiting
+        if (slot.seq != nullptr && !pool_suspend_fits(*slot.seq, why)) {
+            return false;
+        }
+
         // its tokens in the batch built so far were never decoded: cut the prompt back to the KV
         int32_t n_pending = 0;
         for (int32_t i = 0; i < batch.size(); i++) {

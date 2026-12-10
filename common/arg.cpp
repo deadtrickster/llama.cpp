@@ -3500,6 +3500,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_RESTORE_WAIT_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-suspend-host-max-mib"}, "N",
+            string_format(
+                "[pool-suspend] a ceiling in MiB on the host bytes the suspended generations hold: the whole KV state\n"
+                "copied out when the pool takes a running generation's cells (the `sequence copies` figure of [mem]).\n"
+                "Neither --cache-ram nor --host-ram-budget-mib counts these - a copy is a vector, not a state buffer -\n"
+                "and production holds 30-44 GiB of them. Over it the oldest copy is written down to a record of its own\n"
+                "and given back, which costs a read at its resume; if nothing can be written down the copy is not made\n"
+                "and the asking slot waits for a generation to finish. Set it to at least one full-depth state.\n"
+                "(default: %d, 0 = off, which is no ceiling at all)", params.pool_suspend_host_max_mib
+            ),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-suspend-host-max-mib\n");
+                }
+                params.pool_suspend_host_max_mib = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_SUSPEND_HOST_MAX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-static"},
             "[pool] pin the KV cell count to -c for the life of the server (default: the pool grows for tokens and shrinks for sequence ids under --kv-unified)",
             [](common_params & params) {
