@@ -46,7 +46,7 @@ SLOT    = re.compile(r"id\s+\d+ \| task (\d+) \|")
 # what the cap did instead of copying past it: the oldest copy written down to a record (the rung
 # --host-ram-budget-mib sheds a suspended generation with), and the copy it refuses to make at all
 WROTE_DOWN = re.compile(r"\[host-ram\] wrote task (\d+)'s ([0-9.]+) MiB")
-REFUSED    = re.compile(r"\[pool-suspend\].*waits for a generation to finish")
+OVER_CAP   = re.compile(r"\[pool-suspend\] over the (\d+) MiB ceiling")
 
 
 def supports_flag(flag: str) -> bool:
@@ -191,7 +191,9 @@ def _run(tmp_path, with_disk: bool):
         sp.stop()
 
 
-def _check(log: str, contended: dict[int, dict], what: str) -> None:
+def _check(log: str, contended: dict[int, dict], what: str, bounded: bool = True) -> None:
+    """`bounded`: the run has somewhere to write a copy down, so the ceiling holds. Without that the ceiling is paid
+    for by taking the copy over it, and what must hold instead is that every request still finishes."""
     peak, trace = copy_peak_mib(log)
     offloads = [t[2] for t in trace if t[0] == "offload"]
     assert offloads, "no generation was ever suspended: this run proves nothing about the cap\n" + what
@@ -199,15 +201,16 @@ def _check(log: str, contended: dict[int, dict], what: str) -> None:
     assert one_copy <= CAP_MIB, (
         f"a single copy is {one_copy:.1f} MiB, over the {CAP_MIB} MiB cap: the fixture can no longer tell one copy "
         f"from two, and a server is right to take the one copy it needs\n" + what)
-    # the pressure has to be real: either a second copy was taken (nothing was in its way) or the cap itself stopped
-    # one, which is the whole point - a run where neither happened never reached the ceiling
-    assert len(offloads) >= 2 or REFUSED.search(log) or WROTE_DOWN.search(log), (
+    # the pressure has to be real: a second copy was taken, or the cap acted on one - wrote it down or took it over
+    assert len(offloads) >= 2 or WROTE_DOWN.search(log) or OVER_CAP.search(log), (
         f"only one generation was suspended and the cap never acted on a second: this run created no host pressure\n"
         + what)
-    assert peak <= CAP_MIB, (
-        f"the suspended generations held {peak:.1f} MiB on the host under a {CAP_MIB} MiB cap, in copies of up to "
-        f"{one_copy:.1f} MiB; trace: {trace[:40]}\n" + what)
-    assert len(contended) == N_CONV, f"{len(contended)} of {N_CONV} requests came back"
+    if bounded:
+        assert peak <= CAP_MIB, (
+            f"the suspended generations held {peak:.1f} MiB on the host under a {CAP_MIB} MiB cap, in copies of up "
+            f"to {one_copy:.1f} MiB; trace: {trace[:40]}\n" + what)
+    assert len(contended) == N_CONV, (
+        f"{len(contended)} of {N_CONV} requests came back: nothing may be refused room on the host\n" + what)
     for i, body in contended.items():
         assert body["timings"]["predicted_n"] == GEN_TOKENS, (
             f"conversation {i} stopped after {body['timings']['predicted_n']} of {GEN_TOKENS} tokens")
@@ -228,20 +231,19 @@ def test_the_copies_of_suspended_generations_stay_under_the_cap(tmp_path):
             f"conversation {i} diverged after being suspended and resumed from a record")
 
 
-@pytest.mark.xfail(strict=False, reason="the refusal rung is unsafe as a hard stop: measured on tinygemma3, a "
-                   "pinned pool of one and --pool-turn-tokens 0, refusing the second copy leaves a slot holding "
-                   "650 of the 733 cells it needs and the server answers that client "
-                   "'Context size has been exceeded' (lab2x1, build-fix, 2026-12-10). The write-down arm is the "
-                   "production shape and passes; this arm records that a refusal must not be the only way to stay "
-                   "under the ceiling - it needs a bounded fail-open before the pool cannot make progress")
-def test_without_a_record_the_newcomer_waits_instead(tmp_path):
-    """No disk tier to write a copy down to: the cap has nothing to give back, so it does not copy and the asking
-    slot waits for a generation to finish. The bytes stay under the cap - but the wait now has no end when the
-    pool cannot seat the waiter, which is why this is an xfail rather than a green run."""
+def test_without_a_record_the_copy_is_taken_over_the_cap(tmp_path):
+    """No disk tier to write a copy down to, which is a full or a slow disk in production: the ceiling has nothing
+    to give back, so the copy is taken over it and the line says which of the two it was. Nothing waits and nothing
+    is refused - every generation finishes, and the ones that were suspended still resume."""
     alone, contended, log = _run(tmp_path, with_disk=False)
-    _check(log, contended, _pool_lines(log))
-    assert REFUSED.search(log) or WROTE_DOWN.search(log), (
-        "the cap was never reached: no refusal and no write-down in the run\n" + _pool_lines(log))
+    _check(log, contended, _pool_lines(log), bounded=False)
+    assert OVER_CAP.search(log), (
+        f"the ceiling was never exceeded with nothing to write down: this arm proved nothing\n" + _pool_lines(log))
+    assert "no disk tier to write a copy to" in log, (
+        f"the line that says the ceiling was taken over does not say why\n" + _pool_lines(log))
+    for i, body in contended.items():
+        assert body["timings"]["predicted_n"] == GEN_TOKENS, (
+            f"conversation {i} was not finished: {body['timings']['predicted_n']} of {GEN_TOKENS} tokens")
 
 
 def _pool_lines(log: str) -> str:
