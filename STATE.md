@@ -69,7 +69,10 @@ request diverges ~10k before the tip, must resume within ~2k of the divergence.
 - [x] measured
 - [x] red test written (`test_cache_ckpt_trail.py::test_a_rewrite_ten_thousand_tokens_below_the_tip_resumes_within_two`,
       a 16k conversation, one normal turn to thin, then a rewrite 10,240 below the tip)
-- [ ] red proven on the base binary, green on this one
+- [x] red proven on the base binary, green on this one - same shape, same window:
+      base `85c0ad10e`: "the rewrite diverged 6060 tokens into a 16303-token conversation and resumed 6060 tokens
+      below it (no checkpoint, a full re-prefill)"; branch: diverged at 6060, restored the checkpoint at 5762
+      (hole 298), anchors landed at 3714/5762/7810/9858
 - [ ] cache/pool suites diffed by test id vs base, same window
 - [ ] restore-equivalence 14/14, four arms
 - [ ] CUDA 89;120 deploy dir `/build/tmp/ckpt-ladder/deploy`
