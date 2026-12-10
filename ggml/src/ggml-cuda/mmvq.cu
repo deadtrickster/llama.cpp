@@ -310,6 +310,17 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
     }
 }
 
+// GGML_HIP_MMQ_MOE_ROWS (RDNA3/3.5, 0 = unset): keep MUL_MAT_ID on MVQ up to N rows instead of the
+// tuned single-token-row cap. An MTP verify window runs 1+n_draft rows whose experts overlap, so one
+// weight read amortizes over all of them - the shape Strata's multi-column RDNA GEMV is built for.
+static int ggml_cuda_mmq_moe_rows() {
+    static const int moe_rows = []() {
+        const char * env = getenv("GGML_HIP_MMQ_MOE_ROWS");
+        return env == nullptr ? 0 : atoi(env);
+    }();
+    return moe_rows;
+}
+
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
@@ -330,6 +341,10 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
             return get_mmvq_mmid_max_batch_rdna4(type);
         }
         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+            const int moe_rows = ggml_cuda_mmq_moe_rows();
+            if (moe_rows > 0) {
+                return moe_rows < MMVQ_MAX_BATCH_SIZE ? moe_rows : MMVQ_MAX_BATCH_SIZE;
+            }
             return get_mmvq_mmid_max_batch_rdna3(type);
         }
         if (GGML_CUDA_CC_IS_RDNA1(cc) || GGML_CUDA_CC_IS_RDNA2(cc)) {
@@ -343,6 +358,23 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         }
     }
     return MMVQ_MAX_BATCH_SIZE;
+}
+
+// One-shot dispatch proof for GGML_HIP_MMQ_MOE_ROWS: log the first MVQ MUL_MAT_ID the tuned
+// single-token-row table would have handed to MMQ.
+void ggml_cuda_mmvq_mmid_log_once(ggml_type type, int64_t nrows, int64_t n_experts, int cc) {
+    const int moe_rows = ggml_cuda_mmq_moe_rows();
+    if (moe_rows <= 0 || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) ||
+        nrows <= get_mmvq_mmid_max_batch_rdna3(type)) {
+        return;
+    }
+    static bool logged = false;
+    if (logged) {
+        return;
+    }
+    logged = true;
+    GGML_LOG_INFO("%s: MUL_MAT_ID %s x %lld tokens x %lld experts on MVQ (GGML_HIP_MMQ_MOE_ROWS=%d)\n",
+                 __func__, ggml_type_name(type), (long long) nrows, (long long) n_experts, moe_rows);
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
@@ -499,7 +531,9 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #if defined(RDNA4)
     return get_mmvq_mmid_max_batch_rdna4(type);
 #elif defined(RDNA3) || defined(RDNA4_M)
-    return get_mmvq_mmid_max_batch_rdna3(type);
+    // GGML_HIP_MMQ_MOE_ROWS can raise the runtime cap above the tuned table, so this kernel must be
+    // launchable with MMVQ_MAX_BATCH_SIZE warps even where the default cap is lower.
+    return MMVQ_MAX_BATCH_SIZE;
 #elif defined(RDNA2) || defined(RDNA1)
     return get_mmvq_mmid_max_batch_rdna1_rdna2(type);
 #elif defined(CDNA)
