@@ -1948,7 +1948,22 @@ void ggml_cuda_qsa_mask_materialize(ggml_backend_cuda_context & ctx, const ggml_
     ggml_cuda_op_top_k_mask(ctx, const_cast<ggml_tensor *>(sel));
 }
 
-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// GGML_HIP_FA_QCHUNK=<n>: run a long query pass as ceil(n_q/n) sub-passes, each with its own query
+// range and so its own causal prefix. Measured on the darwin FA shape (DK/DV 256, 24 Q heads over 2 KV
+// heads, causal): the kernel's cost is the dense product nb*kv - at fixed kv=8192, going from 2048 to
+// 8192 queries costs 3.64x where a causally-aware kernel would pay 2.28x - so one n_q-row pass costs
+// ~n_q*n_kv while c-row sub-passes cost the sum of c*(range end), which is also the product a chunked
+// ubatch pays (10c^2 against 16c^2 for the darwin prefill). Off by default; the value is the sub-pass
+// width in query rows (2048 is the darwin prefill's).
+static int ggml_cuda_fa_qchunk() {
+    static const int chunk = []() {
+        const char * env = getenv("GGML_HIP_FA_QCHUNK");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return chunk;
+}
+
+static void ggml_cuda_flash_attn_ext_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 
     // a marked selection mask was never written: whatever reads its rows needs them first
@@ -1969,6 +1984,56 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
+    }
+}
+
+void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int chunk = ggml_cuda_fa_qchunk();
+    ggml_tensor * Q    = dst->src[0];
+    ggml_tensor * mask = dst->src[3];
+    if (chunk <= 0 || Q == nullptr || Q->ne[1] <= chunk) {
+        ggml_cuda_flash_attn_ext_impl(ctx, dst);
+        return;
+    }
+
+    // each sub-pass is a shallow view: Q's query rows, the mask's query columns, the output's rows, and
+    // - the part that actually buys the time - K, V and the mask truncated to this sub-range's causal
+    // bound (q0 + len). The dense kernel takes its K/V extent from K->ne[1] and there is no mask-derived
+    // bound in that path, so without the truncation every sub-pass still walks the whole cache. Truncating
+    // is exact: a causal mask hides every row above the query's own position, and this range's positions
+    // all sit below q0 + len.
+    ggml_tensor q_view    = *Q;
+    ggml_tensor k_view    = *dst->src[1];
+    ggml_tensor v_view    = dst->src[2] != nullptr ? *dst->src[2] : *Q;
+    ggml_tensor mask_view = *Q; // only src[3] is replaced, and only when the graph has a mask
+    ggml_tensor dst_view  = *dst;
+    dst_view.src[0] = &q_view;
+    dst_view.src[1] = &k_view;
+    if (dst->src[2] != nullptr) {
+        dst_view.src[2] = &v_view;
+    }
+    if (mask != nullptr) {
+        mask_view       = *mask;
+        dst_view.src[3] = &mask_view;
+    }
+    for (int64_t q0 = 0; q0 < Q->ne[1]; q0 += chunk) {
+        const int64_t len = std::min<int64_t>(chunk, Q->ne[1] - q0);
+        // the causal bound of this range in K/V rows, never past what K actually holds
+        const int64_t kv_here = std::min<int64_t>(q0 + len, dst->src[1]->ne[1]);
+        q_view.data    = (char *) Q->data + q0 * Q->nb[1];
+        q_view.ne[1]   = len;
+        k_view.ne[1]   = kv_here;
+        if (dst->src[2] != nullptr) {
+            v_view.ne[1] = kv_here;
+        }
+        dst_view.data  = (char *) dst->data + q0 * dst->nb[1];
+        dst_view.ne[1] = len;
+        if (mask != nullptr) {
+            mask_view.data  = (char *) mask->data + q0 * mask->nb[1];
+            mask_view.ne[0] = std::min<int64_t>(kv_here, mask->ne[0]);
+            mask_view.ne[1] = len;
+        }
+        ggml_cuda_flash_attn_ext_impl(ctx, &dst_view);
     }
 }
 
