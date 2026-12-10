@@ -718,7 +718,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         head_w = qwen4exp_shared_model(cparams, model, "output.weight").output;
         GGML_ASSERT(head_w && "QWEN4EXP MTP: the target model has no LM head to borrow");
     }
-    cur = build_lora_mm(head_w, cur);
+    cur = has_draft_vocab() ? build_draft_vocab_logits(cur, head_w) : build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

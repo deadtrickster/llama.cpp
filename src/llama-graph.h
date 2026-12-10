@@ -886,6 +886,11 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+
+    // short head for a draft context: rows of the target's output projection, in the order of draft_vocab_ids
+    ggml_tensor * draft_vocab_w   = nullptr; // [n_embd, K], same quant type as the full head
+    ggml_tensor * draft_vocab_ids = nullptr; // [K] I32 absolute token ids
+
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -984,6 +989,8 @@ struct llm_graph_params {
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            draft_vocab_w   == other.draft_vocab_w   &&
+            draft_vocab_ids == other.draft_vocab_ids &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1163,6 +1170,11 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+
+    // short head of a draft context, nullptr unless --spec-draft-vocab is in use
+    ggml_tensor * draft_vocab_w;
+    ggml_tensor * draft_vocab_ids;
+
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -1178,6 +1190,17 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // true when the draft's output projection is narrowed to a shortlist of tokens
+    bool has_draft_vocab() const {
+        return draft_vocab_w != nullptr && draft_vocab_ids != nullptr;
+    }
+
+    // project through the short head and scatter the K logits back into a full-vocab row
+    // filled with -inf, so every sampler downstream sees absolute token ids and an unchanged shape
+    ggml_tensor * build_draft_vocab_logits(
+              ggml_tensor * cur,
+              ggml_tensor * h) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {

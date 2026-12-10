@@ -441,6 +441,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // token ids an MTP draft's output projection may propose, [n_draft_vocab_ids]. null = the full vocab.
+        // the draft projects through those rows only and the rest of the row is -inf, so it can never draft a token outside the list
+        const int32_t * draft_vocab_ids;
+        int32_t         n_draft_vocab_ids;
     };
 
     struct llama_model_tensor_override {

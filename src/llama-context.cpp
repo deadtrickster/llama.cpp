@@ -232,6 +232,9 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
+    cparams.draft_vocab_ids   = params.draft_vocab_ids;
+    cparams.n_draft_vocab_ids = params.n_draft_vocab_ids;
+
     cparams.ctx_other = nullptr;
 
     // TODO: more generic
@@ -628,6 +631,8 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    draft_vocab_alloc();
 }
 
 llama_context::~llama_context() {
@@ -2030,6 +2035,155 @@ bool llama_context::h_nextn_dev_alloc() {
 
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
+
+    return true;
+}
+
+// the draft's shortlist head: a row subset of the LM head, materialised once so the draft's output projection
+// reads K rows instead of the whole vocabulary. it is a byte copy, not a requantisation - quant blocks lie
+// along ne[0], so one vocab row is a contiguous ggml_row_size() span and the shortlisted logits are identical
+// to the full head's. the graph scatters the K logits back into a full-vocab row of -inf, so the samplers, the
+// raw-logit copy and the penalties that index by absolute token id all stay as they are.
+bool llama_context::draft_vocab_alloc() {
+    auto reset = [&]() {
+        draft_vocab_w   = nullptr;
+        draft_vocab_ids = nullptr;
+        buf_draft_vocab.reset();
+        ctx_draft_vocab.reset();
+    };
+
+    reset();
+
+    const int32_t * ids   = cparams.draft_vocab_ids;
+    const int64_t   n_ids = cparams.n_draft_vocab_ids;
+
+    // the ids are the input to this function, what the graphs read afterwards is the device copy
+    cparams.draft_vocab_ids   = nullptr;
+    cparams.n_draft_vocab_ids = 0;
+
+    if (ids == nullptr || n_ids <= 0) {
+        return true;
+    }
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        LLAMA_LOG_WARN("%s: the draft token shortlist only applies to an MTP draft, ignoring %lld ids\n",
+                __func__, (long long) n_ids);
+        return false;
+    }
+
+    if (model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP) {
+        throw std::runtime_error(format("%s draft: the token shortlist is only implemented for qwen35, qwen35moe and qwen4exp",
+                model.arch_name().c_str()));
+    }
+
+    // the fitting contexts are built from models with no tensor data to read
+    if (model.no_alloc()) {
+        return true;
+    }
+
+    // mirror the graphs: the nextn block's own head, else this model's, else the target's (qwen4exp borrows it)
+    const llama_model * m_head = &model;
+    ggml_tensor *       head   = nullptr;
+
+    for (const auto & layer : model.layers) {
+        if (layer.nextn.shared_head_head) {
+            head = layer.nextn.shared_head_head;
+            break;
+        }
+    }
+
+    if (head == nullptr) {
+        head = model.output;
+    }
+
+    if (head == nullptr && cparams.ctx_other) {
+        m_head = llama_get_model(cparams.ctx_other);
+        head   = m_head->output;
+    }
+
+    if (head == nullptr) {
+        throw std::runtime_error("the MTP draft has no LM head to shortlist");
+    }
+
+    if (m_head->w_scales.get(head) != nullptr || m_head->w_scales.get_input(head) != nullptr) {
+        throw std::runtime_error("the token shortlist does not support an LM head with a weight or input scale");
+    }
+
+    const int64_t n_vocab   = head->ne[1];
+    const size_t  row_size  = ggml_row_size(head->type, head->ne[0]);
+
+    if (head->nb[1] != (int64_t) row_size) {
+        throw std::runtime_error("the LM head rows are not contiguous, cannot shortlist them");
+    }
+
+    for (int64_t i = 0; i < n_ids; ++i) {
+        if (ids[i] < 0 || ids[i] >= n_vocab) {
+            throw std::runtime_error(format("the draft token shortlist holds id %d, the vocabulary has %lld tokens",
+                    ids[i], (long long) n_vocab));
+        }
+    }
+
+    ggml_backend_dev_t dev = m_head->dev_output();
+    ggml_backend_t     be  = dev ? backend_from_dev(dev) : nullptr;
+    if (be == nullptr) {
+        LLAMA_LOG_WARN("%s: no device backend for the LM head, ignoring the draft token shortlist\n", __func__);
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_draft_vocab.reset(ggml_init(params));
+
+    draft_vocab_w = ggml_new_tensor_2d(ctx_draft_vocab.get(), head->type, head->ne[0], n_ids);
+    ggml_set_name(draft_vocab_w, "draft_vocab_w");
+
+    draft_vocab_ids = ggml_new_tensor_1d(ctx_draft_vocab.get(), GGML_TYPE_I32, n_ids);
+    ggml_set_name(draft_vocab_ids, "draft_vocab_ids");
+
+    buf_draft_vocab.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft_vocab.get(), ggml_backend_dev_buffer_type(dev)));
+    if (!buf_draft_vocab) {
+        LLAMA_LOG_WARN("%s: failed to allocate the draft shortlist head, ignoring it\n", __func__);
+        reset();
+        return false;
+    }
+
+    // read the source in increasing id order, one window at a time, and place each row at its position in the
+    // list: the shortlist keeps the order the file gave so the ids tensor is what the samplers see
+    std::vector<int64_t> order(n_ids);
+    for (int64_t i = 0; i < n_ids; ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](const int64_t a, const int64_t b) { return ids[a] < ids[b]; });
+
+    std::vector<uint8_t> stage(row_size*n_ids);
+    std::vector<uint8_t> win;
+
+    const int64_t win_rows = std::max<int64_t>(1, (64 << 20) / (int64_t) row_size);
+
+    for (int64_t p = 0; p < n_ids;) {
+        const int64_t base  = ids[order[p]];
+        const int64_t avail = n_vocab - base;
+        const int64_t nrows = std::min(win_rows, avail);
+
+        win.resize(nrows*row_size);
+        ggml_backend_tensor_get(head, win.data(), base*row_size, nrows*row_size);
+
+        for (; p < n_ids && ids[order[p]] < base + nrows; ++p) {
+            const int64_t pos = order[p];
+            std::memcpy(stage.data() + pos*row_size, win.data() + (ids[pos] - base)*row_size, row_size);
+        }
+    }
+
+    ggml_backend_tensor_set(draft_vocab_w, stage.data(), 0, stage.size());
+    ggml_backend_tensor_set(draft_vocab_ids, ids, 0, n_ids*sizeof(int32_t));
+
+    LLAMA_LOG_INFO("%s: %10s draft shortlist = %lld of %lld tokens, %.2f MiB on %s\n", __func__,
+            ggml_backend_buffer_name(buf_draft_vocab.get()),
+            (long long) n_ids, (long long) n_vocab, ggml_backend_buffer_get_size(buf_draft_vocab.get())/1024.0/1024.0,
+            ggml_backend_dev_name(dev));
 
     return true;
 }
@@ -3509,6 +3663,8 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.draft_vocab_w   =*/ draft_vocab_w,
+        /*.draft_vocab_ids =*/ draft_vocab_ids,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
@@ -5051,6 +5207,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.draft_vocab_ids             =*/ nullptr,
+        /*.n_draft_vocab_ids           =*/ 0,
     };
 
     return result;

@@ -3398,6 +3398,19 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
 
+    // the shortlist narrows only the draft's projection, the target keeps verifying over the whole vocabulary
+    if (!params.speculative.draft.vocab_ids.empty()) {
+        if (spec_mtp) {
+            LOG_INF("%s: draft token shortlist: %d ids from '%s'\n", __func__,
+                    (int) params.speculative.draft.vocab_ids.size(), params.speculative.draft.vocab_file.c_str());
+
+            cparams.draft_vocab_ids   = params.speculative.draft.vocab_ids.data();
+            cparams.n_draft_vocab_ids = (int32_t) params.speculative.draft.vocab_ids.size();
+        } else {
+            LOG_WRN("%s: the draft token shortlist only applies to an MTP draft, ignoring it\n", __func__);
+        }
+    }
+
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;

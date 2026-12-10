@@ -1382,6 +1382,38 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
     return fields;
 }
 
+// token ids, one per line or whitespace separated, '#' starts a comment. sorted and deduped: the order is free
+// and sorted ids let the draft head read its source rows in one sweep
+static std::vector<int32_t> parse_draft_vocab_file(const std::string & path) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        throw std::invalid_argument("could not open the draft vocab file");
+    }
+
+    std::vector<int32_t> ids;
+    std::string line;
+    int64_t     id;
+
+    while (std::getline(file, line)) {
+        std::istringstream ss(line.substr(0, line.find('#')));
+        while (ss >> id) {
+            if (id < 0) {
+                throw std::invalid_argument("the draft vocab file holds a negative token id");
+            }
+            ids.push_back((int32_t) id);
+        }
+    }
+
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+
+    if (ids.empty()) {
+        throw std::invalid_argument("the draft vocab file holds no token ids");
+    }
+
+    return ids;
+}
+
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     // per-example default params
     // we define here to make sure it's included in llama-gen-docs
@@ -5345,6 +5377,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.backend_sampling = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
+    add_opt(common_arg(
+        {"--spec-draft-vocab"}, "FILE",
+        "file of token ids (whitespace separated, '#' starts a comment) that the draft's output projection is "
+        "narrowed to. the draft scores only these tokens and the rest of the vocabulary is masked out, which "
+        "cuts the draft's lm_head by the same ratio. a drafted token outside the list is always rejected",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.vocab_ids  = parse_draft_vocab_file(value);
+            params.speculative.draft.vocab_file = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB"));
     add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
         string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "

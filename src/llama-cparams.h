@@ -74,4 +74,8 @@ struct llama_cparams {
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
+
+    // token ids the MTP draft's output projection may propose, see draft_vocab_alloc()
+    const int32_t * draft_vocab_ids = nullptr;
+    int32_t         n_draft_vocab_ids = 0;
 };
