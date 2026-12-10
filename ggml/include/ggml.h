@@ -415,6 +415,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_QSA_WORK_TAIL,
 
         GGML_OP_UNARY,
 
@@ -2594,6 +2595,41 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // QSA key-side work tail: for every new pooled slot, gather its kpool raw indexer keys from the
+    // idx cache, average them, RMS-normalize, multiply by the per-column weight, rotate with the layer
+    // rope and store the result into the pooled half of its rep row. One launch replaces the
+    // gather + sum + scale + norm + mul + rope + scatter chain.
+    // An entry whose first member cell is the n_cells sentinel is a padded entry: it is skipped
+    // without touching memory, because its pooled slot is never read.
+    // key_gate: [dim, n_cells] cache rows (row stride may be 2*dim), F32 or BF16
+    // idxs:     I32 [kpool, n_new] member cells, flat
+    // reps:     I64 [n_new] destination pooled cells
+    // dst:      [dim, n_new] view of the pooled cache half (the write base), same type as key_gate
+    // pos:      I32 [4*n_new] mrope positions, one set of 4 per new pool
+    // weight:   [dim] per-column RMS weight, same type as key_gate
+    // res:      a view of dst
+    GGML_API struct ggml_tensor * ggml_qsa_work_tail(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * key_gate,
+            struct ggml_tensor  * idxs,
+            struct ggml_tensor  * reps,
+            struct ggml_tensor  * dst,
+            struct ggml_tensor  * pos,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * freq_factors,
+            int                   n_dims,
+            int                   mode,
+            const int             sections[GGML_MROPE_SECTIONS],
+            int                   n_ctx_orig,
+            float                 freq_base,
+            float                 freq_scale,
+            float                 ext_factor,
+            float                 attn_factor,
+            float                 beta_fast,
+            float                 beta_slow,
+            float                 scale,
+            float                 eps);
 
     // custom operators
 

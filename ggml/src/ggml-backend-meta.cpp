@@ -157,6 +157,12 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
         return false;
     }
 
+    if (op->op == GGML_OP_QSA_WORK_TAIL) {
+        // the fused write into one device's idx cache has no meta split, the scheduler keeps the
+        // unfused chain or places the node on a single device
+        return false;
+    }
+
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
     return std::all_of(meta_dev_ctx->simple_devs.begin(), meta_dev_ctx->simple_devs.end(),

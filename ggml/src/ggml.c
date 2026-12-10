@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "QSA_WORK_TAIL",
 
     "UNARY",
 
@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1217,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "qsa_work_tail(key_gate, idxs, reps, dst, pos, weight)",
 
     "unary(x)",
 
@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6861,6 +6863,82 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_qsa_work_tail
+
+struct ggml_tensor * ggml_qsa_work_tail(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * key_gate,
+        struct ggml_tensor  * idxs,
+        struct ggml_tensor  * reps,
+        struct ggml_tensor  * dst,
+        struct ggml_tensor  * pos,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * freq_factors,
+        int                   n_dims,
+        int                   mode,
+        const int             sections[GGML_MROPE_SECTIONS],
+        int                   n_ctx_orig,
+        float                 freq_base,
+        float                 freq_scale,
+        float                 ext_factor,
+        float                 attn_factor,
+        float                 beta_fast,
+        float                 beta_slow,
+        float                 scale,
+        float                 eps) {
+    GGML_ASSERT(key_gate->type == GGML_TYPE_F32 || key_gate->type == GGML_TYPE_BF16);
+    GGML_ASSERT(key_gate->nb[0] == ggml_type_size(key_gate->type));
+    GGML_ASSERT(dst->type == key_gate->type);
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+    GGML_ASSERT(idxs->type == GGML_TYPE_I32 && idxs->ne[1] > 0);
+    GGML_ASSERT(reps->type == GGML_TYPE_I64 && reps->ne[0] == idxs->ne[1]);
+    GGML_ASSERT(dst->ne[0] == key_gate->ne[0]);
+    GGML_ASSERT(weight->type == key_gate->type && weight->ne[0] == key_gate->ne[0] && weight->ne[1] == 1);
+    GGML_ASSERT((mode & GGML_ROPE_TYPE_MROPE) != 0 && "qsa_work_tail expects an mrope rope");
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && pos->ne[0] == 4*idxs->ne[1]);
+    GGML_ASSERT(n_dims > 0 && n_dims % 2 == 0 && n_dims <= key_gate->ne[0]);
+    GGML_ASSERT(eps >= 0.0f);
+
+    if (freq_factors) {
+        GGML_ASSERT(freq_factors->type == GGML_TYPE_F32);
+        GGML_ASSERT(freq_factors->ne[0] >= n_dims/2);
+    }
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, dst);
+
+    int32_t params[16];
+    params[0] = n_dims;
+    params[1] = mode;
+    params[2] = 0; // no_trunc
+    params[3] = n_ctx_orig;
+    if (sections) {
+        memcpy(params + 4, sections, sizeof(int32_t) * GGML_MROPE_SECTIONS);
+    } else {
+        memset(params + 4, 0, sizeof(int32_t) * GGML_MROPE_SECTIONS);
+    }
+    memcpy(params +  8, &freq_base,    sizeof(float));
+    memcpy(params +  9, &freq_scale,   sizeof(float));
+    memcpy(params + 10, &ext_factor,   sizeof(float));
+    memcpy(params + 11, &attn_factor,  sizeof(float));
+    memcpy(params + 12, &beta_fast,    sizeof(float));
+    memcpy(params + 13, &beta_slow,    sizeof(float));
+    memcpy(params + 14, &scale,        sizeof(float));
+    memcpy(params + 15, &eps,          sizeof(float));
+
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_QSA_WORK_TAIL;
+    result->src[0] = key_gate;
+    result->src[1] = idxs;
+    result->src[2] = reps;
+    result->src[3] = dst;
+    result->src[4] = pos;
+    result->src[5] = weight;
+    result->src[6] = freq_factors;
 
     return result;
 }

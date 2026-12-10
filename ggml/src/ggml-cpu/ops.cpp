@@ -12716,3 +12716,167 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// ggml_compute_forward_qsa_work_tail
+//
+// reference implementation of ggml_qsa_work_tail: it mirrors the unfused CPU chain stage by stage,
+// get_rows copy, per-slice adds, the scale, rms_norm (ggml_float sum, 1/sqrtf), the mul, rope_multi
+// (cache_init + rotate_pairs arithmetic) and the set_rows store, bf16 rounding per stage included.
+void ggml_compute_forward_qsa_work_tail(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * key_gate = dst->src[0];
+    const ggml_tensor * idxs     = dst->src[1];
+    const ggml_tensor * reps     = dst->src[2];
+    const ggml_tensor * dst_t    = dst->src[3];
+    const ggml_tensor * pos      = dst->src[4];
+    const ggml_tensor * weight   = dst->src[5];
+    const ggml_tensor * ff       = dst->src[6];
+
+    GGML_ASSERT(key_gate->type == GGML_TYPE_F32 || key_gate->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst_t->type == key_gate->type && weight->type == key_gate->type);
+    GGML_ASSERT(key_gate->nb[0] == ggml_type_size(key_gate->type));
+
+    const int    n_dims     = ((const int32_t *) dst->op_params)[0];
+    const int    mode       = ((const int32_t *) dst->op_params)[1];
+    const bool   truncate   = ((const int32_t *) dst->op_params)[2] == 0;
+    const int    n_ctx_orig = ((const int32_t *) dst->op_params)[3];
+
+    int sections[4];
+    memcpy(sections, (const int32_t *) dst->op_params + 4, sizeof(int)*4);
+
+    float freq_base;
+    float freq_scale;
+    float ext_factor;
+    float attn_factor;
+    float beta_fast;
+    float beta_slow;
+    float scale;
+    float eps;
+
+    memcpy(&freq_base,    (const int32_t *) dst->op_params +  8, sizeof(float));
+    memcpy(&freq_scale,   (const int32_t *) dst->op_params +  9, sizeof(float));
+    memcpy(&ext_factor,   (const int32_t *) dst->op_params + 10, sizeof(float));
+    memcpy(&attn_factor,  (const int32_t *) dst->op_params + 11, sizeof(float));
+    memcpy(&beta_fast,    (const int32_t *) dst->op_params + 12, sizeof(float));
+    memcpy(&beta_slow,    (const int32_t *) dst->op_params + 13, sizeof(float));
+    memcpy(&scale,        (const int32_t *) dst->op_params + 14, sizeof(float));
+    memcpy(&eps,          (const int32_t *) dst->op_params + 15, sizeof(float));
+
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE);
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+
+    const int64_t dim     = key_gate->ne[0];
+    const int64_t kpool   = idxs->ne[0];
+    const int64_t n_new   = idxs->ne[1];
+    const int64_t n_cells = key_gate->ne[1];
+
+    GGML_ASSERT(dim <= 512);
+    GGML_ASSERT(n_dims > 0 && n_dims % 2 == 0 && n_dims <= dim);
+
+    const size_t  ts      = ggml_type_size(key_gate->type);
+    const int64_t stride  = key_gate->nb[1] / ts;
+
+    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, truncate, corr_dims);
+
+    const float *   freq_factors = ff ? (const float *) ff->data : NULL;
+    const int32_t * pos_data     = (const int32_t *) pos->data;
+    const int32_t * idx_data     = (const int32_t *) idxs->data;
+    const int64_t * rep_data     = (const int64_t *) reps->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float mean[512];
+    float cache[512 + CACHE_LINE_SIZE_F32];
+
+    for (int64_t p = ith; p < n_new; p += nth) {
+        const int32_t * idrow = idx_data + p*kpool;
+
+        const int32_t idx0 = idrow[0];
+        if (idx0 >= n_cells) {
+            // padded entry: nothing to pool and the destination slot is never read
+            continue;
+        }
+
+        // gather + mean: slice 0 + slice 1 + ... in order, then the scale, bf16 rounding per stage
+        if (key_gate->type == GGML_TYPE_F32) {
+            const float * kg = (const float *) key_gate->data;
+            for (int64_t c = 0; c < dim; ++c) {
+                float acc = kg[(int64_t)idx0*stride + c];
+                for (int64_t k = 1; k < kpool; ++k) {
+                    acc += kg[(int64_t)idrow[k]*stride + c];
+                }
+                mean[c] = acc*scale;
+            }
+        } else {
+            const ggml_bf16_t * kg = (const ggml_bf16_t *) key_gate->data;
+            for (int64_t c = 0; c < dim; ++c) {
+                float acc = GGML_BF16_TO_FP32(kg[(int64_t)idx0*stride + c]);
+                for (int64_t k = 1; k < kpool; ++k) {
+                    acc = GGML_FP32_TO_BF16(acc + GGML_BF16_TO_FP32(kg[(int64_t)idrow[k]*stride + c]));
+                }
+                mean[c] = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(acc*scale));
+            }
+        }
+
+        // rms_norm like ggml_compute_forward_rms_norm
+        ggml_float sum = 0.0;
+        for (int64_t c = 0; c < dim; ++c) {
+            sum += (ggml_float)(mean[c] * mean[c]);
+        }
+
+        const float mean_sum = sum/dim;
+        const float rms      = 1.0f/sqrtf(mean_sum + eps);
+
+        // rope cache like ggml_compute_forward_rope_flt with mrope positions
+        ggml_mrope_cache_init(
+                pos_data[p], pos_data[p + n_new], pos_data[p + 2*n_new], pos_data[p + 3*n_new],
+                sections, is_imrope, /*indep_sects=*/false,
+                freq_scale, freq_factors, corr_dims, dim, ext_factor, attn_factor,
+                cache, /*sin_sign=*/1.0f, theta_scale);
+
+        // norm, mul and rotate, stored into the rep row of the pooled cache half
+        if (key_gate->type == GGML_TYPE_F32) {
+            const float * w = (const float *) weight->data;
+            float * dstc = (float *) ((char *) dst_t->data + (int64_t)rep_data[p]*stride*ts);
+
+            for (int64_t t = 0; t < n_dims/2; ++t) {
+                const float x0 = rms*mean[t]           * w[t];
+                const float x1 = rms*mean[t + n_dims/2] * w[t + n_dims/2];
+
+                const float cos_theta = cache[2*t + 0];
+                const float sin_theta = cache[2*t + 1];
+
+                dstc[t]             = x0*cos_theta - x1*sin_theta;
+                dstc[t + n_dims/2]  = x0*sin_theta + x1*cos_theta;
+            }
+            for (int64_t c = n_dims; c < dim; ++c) {
+                dstc[c] = rms*mean[c] * w[c];
+            }
+        } else {
+            const ggml_bf16_t * w = (const ggml_bf16_t *) weight->data;
+            ggml_bf16_t * dstc = (ggml_bf16_t *) ((char *) dst_t->data + (int64_t)rep_data[p]*stride*ts);
+
+            for (int64_t t = 0; t < n_dims/2; ++t) {
+                const float n0 = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(rms*mean[t]));
+                const float n1 = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(rms*mean[t + n_dims/2]));
+                const float x0 = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(n0 * GGML_BF16_TO_FP32(w[t])));
+                const float x1 = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(n1 * GGML_BF16_TO_FP32(w[t + n_dims/2])));
+
+                const float cos_theta = cache[2*t + 0];
+                const float sin_theta = cache[2*t + 1];
+
+                dstc[t]            = GGML_FP32_TO_BF16(x0*cos_theta - x1*sin_theta);
+                dstc[t + n_dims/2] = GGML_FP32_TO_BF16(x0*sin_theta + x1*cos_theta);
+            }
+            for (int64_t c = n_dims; c < dim; ++c) {
+                const float n0 = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(rms*mean[c]));
+                dstc[c] = GGML_FP32_TO_BF16(n0 * GGML_BF16_TO_FP32(w[c]));
+            }
+        }
+    }
+}
