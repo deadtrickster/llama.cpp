@@ -699,6 +699,9 @@ def main() -> int:
     ap.add_argument("--allow-coverage-gaps", action="store_true",
                     help="report coverage gaps without failing the gate")
     ap.add_argument("--report", default=None, help="write the verdict as JSON here")
+    ap.add_argument("--server-flags-file", default=None,
+                    help="a file of extra llama-server flags, one per line (a release's own production "
+                         "command line, so nothing is retyped and a flag cannot be lost)")
     ap.add_argument("--server-flag", action="append", default=[],
                     help="an extra llama-server flag for this candidate (repeatable), e.g. "
                          "--server-flag=--cache-respell-control")
@@ -707,6 +710,10 @@ def main() -> int:
                          "cpu = fewer sessions, a smaller pool and a shorter arm, because a CPU build "
                          "prefills 5-10x slower and the pressure phases have to still fit")
     o = ap.parse_args()
+    if o.server_flags_file:
+        with open(o.server_flags_file) as f:
+            extra = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+        o.server_flag = extra + list(o.server_flag)
     if o.profile:
         # whatever the caller set on the command line wins; only the untouched knobs move
         for name, val in PROFILES[o.profile].items():

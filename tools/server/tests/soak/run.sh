@@ -61,6 +61,7 @@ echo "soak: workdir $OUT, log $OUT/gate.log, card lock $CARD_LOCK"
     # a queue on the card lock is silent: no output, no CPU. The gate's own job supervisor reads that
     # as a dead job and kills it (2026-12-10: 30 minutes of waiting, killed). Say so, once a minute.
     (
+        exec 9>&- # the child must not keep the lock file open: a finished run would still look like a holder
         while :; do
             sleep 60
             echo "soak: waiting for $CARD_LOCK"
