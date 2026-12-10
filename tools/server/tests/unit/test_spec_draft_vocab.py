@@ -2,8 +2,9 @@
 
 The shortlist is a row subset of the LM head, copied byte for byte, so the logit it hands a listed token is the
 number the full head hands it, and a token that is not on the list can never be drafted. The target still verifies
-over its whole vocabulary, so the answer is the same in every arm and only the acceptance moves - that is the
-property these tests hold. The saving itself is bandwidth, and bandwidth is measured on a card, not here.
+over its whole vocabulary, so with the greedy drafting these arms run the answer is the same in every arm and only
+the acceptance moves - that is the property these tests hold. The saving itself is bandwidth, and bandwidth is
+measured on a card, not here.
 """
 
 import glob
@@ -52,6 +53,9 @@ def _mk(tmp_path, model: str, **flags) -> ServerProcess:
     sp.spec_draft_n_max = 4
     sp.spec_draft_n_min = 4
     sp.log_path = server_log_path()
+    # the draft context reports the shortlist at llama library info, which the server's default threshold hides:
+    # a log-reading test has to ask for trace (4) or the line it looks for is never written
+    sp.log_verbosity = 4
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}  # CPU only: this is an equivalence test, not a speed test
     for name, value in flags.items():
         setattr(sp, name, value)
@@ -94,13 +98,28 @@ def _write_ids(tmp_path, name: str, ids: list[int]) -> str:
     return path
 
 
-def test_a_shortlist_that_holds_the_reply_answers_the_same(tmp_path):
-    """The reply with the draft scoring only the tokens its own reply is made of is the reply without the
-    shortlist, and the draft still gets tokens accepted.
+def _assert_engaged(sp: ServerProcess, ids: list[int]):
+    """the draft context says how many ids it shortlisted; an arm that ignored the file never writes that line,
+    and would otherwise pass by answering with the full head. The arms run at -lv 4 for this: at the server's
+    default threshold the library's info lines are hidden, and the line is absent for that reason alone.
 
-    The list is built from the reference arm's answer, so every token that answer contains is on it. That is the
-    narrow list a real shortlist is: it does not hold the vocabulary, it holds what the traffic says. Equality
-    here is the byte-copy claim - a requantised or reordered head would move the argmax.
+    The count is taken from the set, because the parser sorts and dedupes the file - a list cut out of tokenized
+    text repeats ids, and the server reports what it kept, not what it was handed"""
+    with open(sp.log_path) as f:
+        log = f.read()
+    needle = f"draft shortlist = {len(set(ids))} of"
+    assert needle in log, (
+        f"no draft context reported a shortlist of {len(set(ids))} ids, so this arm answered with the full head; "
+        f"expected '{needle}' in {sp.log_path}")
+
+
+def test_a_shortlist_that_holds_the_reply_answers_the_same(tmp_path):
+    """The draft answers the same with its projection narrowed to the tokens its own reply is made of, and it
+    still has tokens accepted.
+
+    The reply is the target's, so equality alone would hold even for a short head that scored these ids wrongly;
+    acceptance with a list this narrow is what pins the short head, and the log line is what pins the file. A
+    requantised or reordered head shows up as a draft that proposes the listed tokens and has none accepted.
     """
     model = _small_test_model()
     if model is None:
@@ -125,6 +144,8 @@ def test_a_shortlist_that_holds_the_reply_answers_the_same(tmp_path):
         got = _ask(short, PROMPT)
     finally:
         short.stop()
+
+    _assert_engaged(short, ids)
 
     assert got["text"] == base["text"], (
         f"the answer moved with the draft's projection narrowed to {len(ids)} tokens: "
@@ -171,6 +192,8 @@ def test_a_shortlist_that_excludes_the_reply_drafts_nothing_that_survives(tmp_pa
         got = _ask(arm, PROMPT)
     finally:
         arm.stop()
+
+    _assert_engaged(arm, hostile)
 
     assert got["text"] == base["text"], (
         f"the answer moved with the draft restricted to {len(hostile)} tokens of another subject: "

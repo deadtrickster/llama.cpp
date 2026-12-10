@@ -318,6 +318,7 @@ class ServerProcess:
     state_buf_pool_idle_seconds: int | None = None  # [state-buf-pool] a slab no save reused for N s goes back
     env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
     log_path: str | None = None
+    log_verbosity: int | None = None  # -lv N: llama library info is tagged trace (4), which the default hides
     ui_mcp_proxy: bool = False
     ui_mcp_proxy_allow_private_urls: bool = False
     media_allow_private_urls: bool = False
@@ -577,6 +578,8 @@ class ServerProcess:
         if self.spec_synth_rates is not None:
             rates = ",".join(str(rate) for rate in self.spec_synth_rates)
             server_args.extend(["--spec-synth-rates", rates])
+        if self.log_verbosity is not None:
+            server_args.extend(["-lv", str(self.log_verbosity)])
         if self.no_ui:
             server_args.append("--no-ui")
         if self.no_models_autoload:
