@@ -566,7 +566,7 @@ class Soak:
 PROFILES = {
     "gpu": {},
     "cpu": {"sessions": 3, "ctx": 8192, "minutes": 1.0, "spin_generation": 1200, "flush_wait": 60,
-            "request_timeout": 600, "phase_deadline": 900},
+            "request_timeout": 600, "phase_deadline": 900, "arms": "5"},
     "quick": {"arms": "5", "minutes": 1.5},
     "quick": {"arms": "5", "minutes": 1.5},
 }
