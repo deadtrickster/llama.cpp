@@ -191,6 +191,143 @@ def stream(server: ServerProcess, prompt: list, n_predict: int, id_slot: int | N
     return rec
 
 
+# --- the room the restore grabbed at launch has to still be there when a later slice asks for it ----
+#
+# Production (darwin @1, 2026-12-10, --restore-install-slice-ms 5): a restore of 191848 tokens as 749 row
+# groups died mid-install with `state_read_meta: failed to find 256 available cells in kv cache` ->
+# `state_read_meta: failed to restore kv span` (src/llama-kv-cache.cpp:4060) -> a full prefill of the
+# conversation, ~1.5 min. 1 in 90 restores, 6 hits in the log. The pool's room is granted at the restore
+# launch (`pool_room_for_restore`, server-context.cpp:5808) and is accounting only: pool_cells_free()
+# (server-context.cpp:4401) reads physical free cells, and between two slices a seat that decodes takes
+# whatever is physically free. The one-call install (flag 0) cannot hit this - it fills the whole span
+# inside a single pass of the loop, so nobody gets between its groups.
+#
+# The shape: a static kv-unified pool, a finished conversation left on a fourth seat as the pressure path's
+# answer, two seats generating 1 token (1 cell) per pass, and a restore whose free cells over its claim run
+# out mid-install. The install spends a 32-cell span per pass - paced by the 8 ms group delay to ~37 passes -
+# and the intruders take their cells at the pass rate, which the deferred install holds to ~15 ms a pass:
+# measured ~37 cells over the window. Unreserved, their cumulative take pushes a late span's `find_slot` under
+# 32 free cells and the whole install rolls back to a full prefill. Reserved, the generating seats are refused
+# early, evict the finished conversation, and the spans never see the pool move under them.
+
+RESERVE_CTX = 3072          # one static pool of 3072 cells (--kv-unified, --pool-static)
+RESERVE_DONE = 700          # tokens of the finished conversation on seat 3: the evictable slack
+RESERVE_DELAY_US = 32000    # the reserve case's group delay: one delayed span per pass of the loop, so the
+                            # generating seats take exactly one cell each per pass and their take across the
+                            # install is pinned to (passes in the window) x (seats) - not to the box's speed
+RESERVE_HEADROOM = 16       # free cells over the record's claim when the restore launches. The install is 37
+                            # spans of 32 and the claim covers them, so the take that matters is the one the
+                            # generators slip in alongside: 1-2 cells per seat per pass over ~37 passes. With
+                            # 16 (less the few they get out before the probe is sent), the pool goes under a
+                            # span's 32 cells at the last spans even at one cell per seat per pass - the
+                            # production shape, dying near the end of a long install - while the launch's own
+                            # grant (claim + 1 per seat) still lands without the ladder running preemptively
+RESERVE_GEN_N = 300         # what each generating seat is asked for, and what it must still deliver
+RESERVE_UNITS = "A lighthouse keeper logged the ships each night, wind from the north. "
+
+def make_reserve_server(cache_dir: str | None, log: str, slice_ms: int, **kw) -> ServerProcess:
+    sp = make_server(cache_dir, log, slice_ms, **kw)
+    sp.n_slots = 4
+    sp.n_ctx = RESERVE_CTX
+    sp.override_kv = f"qwen4exp.context_length=int:{RESERVE_CTX}"
+    sp.kv_unified = True
+    sp.pool_static = True
+    # the finished conversation must still hold its cells when the restore launches: with cache_idle_slots
+    # on (and it is on under --kv-unified), the new conversation's own launch frees the idle seats first,
+    # the pool gains their 704 cells, and no seat is ever refused anything - the case passes vacuously
+    sp.no_cache_idle_slots = True
+    # one 32 ms span per pass paces the whole window: the generators' take is then the passes it contains
+    sp.env["LLAMA_SERVER_TEST_INSTALL_DELAY_US"] = str(RESERVE_DELAY_US)
+    return sp
+
+
+def test_a_sliced_restore_keeps_its_cells_against_a_generating_seat(tmp_path):
+    cache = cache_dir_of(tmp_path, "reserve")
+
+    # the record, written at the same geometry the reader runs at (the record's key carries the pool shape)
+    server = make_reserve_server(cache, str(tmp_path / "write.log"), slice_ms=0)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    # seats 0 and 2 generate, seat 1 restores, seat 3 holds the finished conversation. The generators'
+    # prompts are sized so the free cells over the RESTORE'S CLAIM (the record's tokens - not the probe's,
+    # whose tail beyond the record the restore does not claim) are RESERVE_HEADROOM when it launches.
+    n_gen = (RESERVE_CTX - (RESERVE_DONE + 4) - len(rec) - RESERVE_HEADROOM + 1) // 2
+    assert n_gen > 100, f"no room for the shape: each generator's prompt would be {n_gen} tokens"
+
+    log_r = str(tmp_path / "read.log")
+    server = make_reserve_server(cache, log_r, slice_ms=SLICE_MS, debug=True,
+                                 cache_write_at_reply_end="off")
+    server.start()
+    out = {}
+    try:
+        # a finished conversation, left idle on seat 3: it keeps its cells until pressure asks for them.
+        # 60 units, sliced: 30 of them is ~420 tokens and the slice to RESERVE_DONE would no-op, leaving the
+        # slack a different size than the pool math below prices it at
+        done_prompt = tok(server, RESERVE_UNITS * 60)[:RESERVE_DONE]
+        greedy(server, done_prompt, n_predict=4, id_slot=3)
+        time.sleep(0.5)
+
+        gen = tok(server, GEN_UNIT * 40)[:n_gen]
+        streams = [{"stamps": [], "text": "", "timings": {}, "done": False} for _ in range(2)]
+
+        def gen_long(i):
+            out[f"gen{i}"] = stream(server, gen, RESERVE_GEN_N, id_slot=2 * i, rec=streams[i])
+
+        threads = [threading.Thread(target=gen_long, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+
+        deadline = time.time() + 60
+        while not streams[0]["stamps"] and time.time() < deadline:
+            time.sleep(0.002)
+        assert streams[0]["stamps"], "the generating seats never produced a token"
+
+        # the restore launches while the seats are generating: from here every pass of the loop takes cells
+        got = greedy(server, probe, n_predict=8, id_slot=1)
+
+        for t in threads:
+            t.join(timeout=300)
+        assert all(f"gen{i}" in out and out[f"gen{i}"]["done"] for i in range(2)), \
+            "a generating seat's answer never returned"
+    finally:
+        server.stop()
+
+    text = read(log_r)
+    # first the production signature: a span that finds no cells rolls the install back, and a rolled-back
+    # install never reaches its report line - checking the report first would bury the failure under
+    # "the restore never ran", which is true here but is not the thing this case is about
+    assert not re.search(r"failed to find \d+ available cells", text), (
+        "a span of the install found no cells: what the launch granted was taken physically between slices "
+        "- the production failure:\n" + l2_lines(text))
+    install = install_report(text)
+    assert install, (
+        "the restore never ran as a restore - not one install of the record reached its report (the shape "
+        "never formed, so this run proves nothing):\n" + l2_lines(text))
+    assert install["tokens"] >= len(rec) - 16, (
+        f"the install covered {install['tokens']} of {len(rec)} record tokens:\n" + l2_lines(text))
+    assert install["slices"] >= 10, (
+        f"precondition: the install took {install['slices']} slice(s) - it has to cross passes for the "
+        "question to be the right one:\n" + l2_lines(text))
+
+    assert got["timings"]["cache_n"] >= len(rec) - 16, (
+        f"the restoring seat kept {got['timings']['cache_n']} cached tokens of {len(rec)}: the install fell "
+        "back to a full prefill:\n" + l2_lines(text))
+    for i in range(2):
+        assert len(streams[i]["stamps"]) >= RESERVE_GEN_N - 2, (
+            f"generating seat {2 * i} stopped at {len(streams[i]['stamps'])} tokens of {RESERVE_GEN_N}")
+    assert "purging slot 3 with" in text, (
+        "precondition: the finished conversation was never purged for its cells - no seat ever went through "
+        "the pressure path, so nothing here proves the install's cells survived it:\n" + l2_lines(text))
+
+
 def stats_of(stamps: list) -> dict:
     gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]))
     return {
