@@ -89,9 +89,11 @@
 #include <memory>
 #include <mutex>
 #include <cstdarg>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3598,6 +3600,114 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// per-node GPU timing: GGML_CUDA_NODE_TIMING is a comma list of ggml op names (or ALL).
+// Events around each node's compute (fused groups are timed with their anchor node) are
+// aggregated per op and reported at the end of the graph compute that collected them.
+// CUDA graphs stay off while it is on, so the measured pass is the direct evaluation.
+struct ggml_cuda_node_timing_state {
+    bool                              on = false;
+    bool                              all = false;
+    std::unordered_set<enum ggml_op>  ops;
+};
+
+static bool ggml_cuda_node_timing(ggml_cuda_node_timing_state & st) {
+    static const ggml_cuda_node_timing_state cached = [] {
+        ggml_cuda_node_timing_state s;
+        const char * env = getenv("GGML_CUDA_NODE_TIMING");
+        if (!env) {
+            return s;
+        }
+        s.on = true;
+        std::string list(env);
+        for (auto & c : list) {
+            c = toupper(c);
+        }
+        if (list == "ALL") {
+            s.all = true;
+            return s;
+        }
+        std::unordered_set<std::string> wanted;
+        size_t pos = 0;
+        while (pos < list.size()) {
+            const size_t end = list.find(',', pos);
+            const std::string tok = list.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+            if (!tok.empty()) {
+                wanted.insert(tok);
+            }
+            if (end == std::string::npos) {
+                break;
+            }
+            pos = end + 1;
+        }
+        for (int op = 0; op < GGML_OP_COUNT; ++op) {
+            if (wanted.count(ggml_op_name((enum ggml_op) op)) != 0) {
+                s.ops.insert((enum ggml_op) op);
+            }
+        }
+        return s;
+    }();
+    st = cached;
+    return st.on;
+}
+
+struct ggml_cuda_node_timing_events {
+    struct timed {
+        cudaEvent_t start = nullptr;
+        cudaEvent_t stop  = nullptr;
+        enum ggml_op op   = GGML_OP_NONE;
+    };
+
+    std::vector<timed> timed_nodes;
+
+    void begin(ggml_backend_cuda_context & cuda_ctx, enum ggml_op op) {
+        timed t;
+        t.op = op;
+        // cudaEventCreateWithFlags is the one event constructor the vendor shims map
+        CUDA_CHECK(cudaEventCreateWithFlags(&t.start, 0));
+        CUDA_CHECK(cudaEventCreateWithFlags(&t.stop,  0));
+        CUDA_CHECK(cudaEventRecord(t.start, cuda_ctx.stream()));
+        timed_nodes.push_back(t);
+    }
+
+    void end(ggml_backend_cuda_context & cuda_ctx) {
+        CUDA_CHECK(cudaEventRecord(timed_nodes.back().stop, cuda_ctx.stream()));
+    }
+
+    void report_and_clear() {
+        if (timed_nodes.empty()) {
+            return;
+        }
+
+        std::unordered_map<enum ggml_op, std::pair<int64_t, float>> by_op;
+        for (auto & t : timed_nodes) {
+            CUDA_CHECK(cudaEventSynchronize(t.stop));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, t.start, t.stop));
+            auto & e = by_op[t.op];
+            e.first++;
+            e.second += ms;
+            CUDA_CHECK(cudaEventDestroy(t.start));
+            CUDA_CHECK(cudaEventDestroy(t.stop));
+        }
+
+        std::vector<std::pair<enum ggml_op, std::pair<int64_t, float>>> rows(by_op.begin(), by_op.end());
+        std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.second > b.second.second; });
+
+        float total = 0.0f;
+        for (const auto & row : rows) {
+            total += row.second.second;
+        }
+        for (const auto & row : rows) {
+            GGML_LOG_INFO("[node-timing] %-24s n=%-8lld total=%10.3f ms  (%5.1f%%)\n",
+                    ggml_op_name(row.first), (long long) row.second.first, row.second.second,
+                    total > 0.0f ? 100.0f*row.second.second/total : 0.0f);
+        }
+        GGML_LOG_INFO("[node-timing] %-24s n=%-8lld total=%10.3f ms\n", "TOTAL", (long long) timed_nodes.size(), total);
+
+        timed_nodes.clear();
+    }
+};
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph_key graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3615,6 +3725,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
+
+    ggml_cuda_node_timing_state timing_st;
+    ggml_cuda_node_timing(timing_st);
+    ggml_cuda_node_timing_events timing_events;
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
         if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
@@ -3754,6 +3868,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                const bool node_timing = timing_st.on && (timing_st.all || timing_st.ops.count(node->op) != 0);
+
+                if (node_timing) {
+                    timing_events.begin(*cuda_ctx, node->op);
+                }
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -3763,6 +3883,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    if (node_timing) {
+                        timing_events.end(*cuda_ctx);
+                    }
                     i += nodes_to_skip;
                     continue;
                 }
@@ -3784,6 +3907,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (node_timing) {
+                    timing_events.end(*cuda_ctx);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3814,6 +3940,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
     }
+
+    timing_events.report_and_clear();
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
@@ -3894,6 +4022,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
                 }
             }
         }
+    }
+
+    // the node timing measures the direct evaluation: captured events would only cover the
+    // capture pass, so graphs stay off while it is on
+    ggml_cuda_node_timing_state node_timing_st;
+    if (ggml_cuda_node_timing(node_timing_st)) {
+        use_cuda_graph = false;
     }
 #endif // USE_CUDA_GRAPH
 
