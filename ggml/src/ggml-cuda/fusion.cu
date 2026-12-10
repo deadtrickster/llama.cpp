@@ -21,6 +21,7 @@
 #include "slice-mean.cuh"
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
+#include "strata-moe.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
@@ -2328,6 +2329,32 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
             return 5;
+        }
+    }
+
+    // Strata's fused MoE FFN phase (GGML_HIP_STRATA_MOE_FUSED=1): gate and up as one int8 GEMM whose
+    // epilogue writes SwiGLU as the H record, then the down reading that record - so the gate, the up
+    // and the GLU are not computed at all.  That is what ggml_can_fuse_subgraph_ext is for here: it
+    // says each of the three intermediates has no use outside these four nodes and is not a graph
+    // output.  Four nodes, so three are skipped and the down's own write is the chain's only output.
+    if (node->op == GGML_OP_MUL_MAT_ID &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID },
+                               { i + 3 })) {
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        ggml_tensor * down = cgraph->nodes[i + 3];
+
+        // build_moe_ffn emits the up first, so the graph order is not the GLU's src order: the two
+        // MUL_MAT_IDs only have to be the GLU's sources, and the roles come from the GLU itself.
+        const bool sources = (glu->src[0] == cgraph->nodes[i] || glu->src[0] == cgraph->nodes[i + 1]) &&
+                             (glu->src[1] == cgraph->nodes[i] || glu->src[1] == cgraph->nodes[i + 1]) &&
+                             down->src[1] == glu;
+
+        if (sources && ggml_cuda_strata_moe_fused_ok(down, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+            int out_nodes[] = { i + 3 };
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out_nodes, 1)) {
+                ggml_cuda_mul_mat_id_strata_fused(*cuda_ctx, down);
+                return 3;
+            }
         }
     }
 
