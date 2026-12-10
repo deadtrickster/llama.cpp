@@ -291,7 +291,9 @@ public:
 
     // [respell] the same prompt spelled the way a cached sequence already holds it, where the two say the same
     // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's
-    server_respell respell(const struct llama_context * ctx, const server_tokens & cached) const;
+    // `control_ok` lets a take cross a control token the prompt spells with the same token, see
+    // --cache-respell-control
+    server_respell respell(const struct llama_context * ctx, const server_tokens & cached, bool control_ok = false) const;
 };
 
 
