@@ -78,7 +78,24 @@ def _complete(sp: ServerProcess, prompt: str, timeout: float = 60):
 
 
 def _grew_lines(log: str):
-    return [(int(a), int(b)) for a, b in re.findall(r"\[pool\] (\d+) -> (\d+) cells", log) if int(b) > int(a)]
+    # the resize INFO line ("[pool] 256 -> 512 cells (256 held, ...") is the only one that says a grow
+    # LANDED. The same "N -> M cells" pattern also opens the DEBUG pricing line of every candidate that
+    # did NOT fit ("[pool] 256 -> 512 cells does not fit: ...") - counting those as grows reads a refusal
+    # as the thing it refused.
+    return [(int(a), int(b)) for a, b in re.findall(r"\[pool\] (\d+) -> (\d+) cells \(", log) if int(b) > int(a)]
+
+
+def _wait_log(path: str, ok, timeout: float = 3.0) -> str:
+    """The server's log is written by the async common_log worker: a read the instant a request returns
+    can still miss the lines that request just caused (measured: the same binary, the same test, red on
+    the assert and green on the one after it, across two runs). Poll until ok(text) or the deadline."""
+    text = ""
+    deadline = time.time() + timeout
+    while True:
+        text = _log(path)
+        if ok(text) or time.time() >= deadline:
+            return text
+        time.sleep(0.05)
 
 
 def _host_refusals(log: str):
@@ -100,7 +117,7 @@ def test_a_uma_grow_past_host_mem_available_is_refused():
             _complete(sp, _prompt_of(sp, 700), timeout=15)  # needs a grow the host cannot pay for
         except Exception:
             pass  # the refusal shape (an error answer or no answer) is not what this asserts
-        text = _log(log)
+        text = _wait_log(log, lambda t: _host_refusals(t) or _grew_lines(t))
 
         refusals = _host_refusals(text)
         assert refusals, (
@@ -127,7 +144,7 @@ def test_a_discrete_device_never_consults_the_host():
         assert r.status_code == 200, r.body
         assert r.body["tokens_evaluated"] >= 700
 
-        text = _log(log)
+        text = _wait_log(log, _grew_lines)
         assert _grew_lines(text), "the discrete fixture did not grow: the control proves nothing"
         assert not _host_refusals(text), (
             f"a discrete device consulted the host: {_host_refusals(text)[:2]}")
@@ -146,7 +163,7 @@ def test_a_uma_grow_within_host_mem_available_is_allowed():
         assert r.status_code == 200, r.body
         assert r.body["tokens_evaluated"] >= 700
 
-        text = _log(log)
+        text = _wait_log(log, _grew_lines)
         assert _grew_lines(text), "the pool did not grow for a 700-token prompt with a 64 MiB host"
         assert not _host_refusals(text), f"a fitting grow was refused against the host: {_host_refusals(text)[:2]}"
     finally:
@@ -167,7 +184,8 @@ def test_seq_max_headroom_is_held_against_host_mem_available():
                 status = _complete(sp, _prompt_of(sp, 700), timeout=15).status_code
             except Exception:
                 status = None
-            return status, _grew_lines(_log(log)), _host_refusals(_log(log))
+            text = _wait_log(log, lambda t: _host_refusals(t) or _grew_lines(t))
+            return status, _grew_lines(text), _host_refusals(text)
         finally:
             sp.stop()
 
@@ -217,7 +235,7 @@ def test_three_conversations_at_a_uma_wall_are_served_by_eviction():
             time.sleep(0.05)
         for t in threads:
             t.join(timeout=300)
-        text = _log(log)
+        text = _wait_log(log, _host_refusals, timeout=5.0)
     finally:
         sp.stop()
 
