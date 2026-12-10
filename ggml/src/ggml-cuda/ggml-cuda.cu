@@ -3599,6 +3599,56 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// GGML_HIP_NODE_TIMING=1: per-node GPU timing via events recorded on the compute stream and
+// aggregated per op, printed to stderr every 3 s. In-process replacement for external
+// profilers on the full model (rocprofv3 around the 114 GB server hung lubuntu1 2026-12-10).
+static bool ggml_cuda_node_timing_on() {
+    static const bool on = []() {
+        const char * env = getenv("GGML_HIP_NODE_TIMING");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
+struct ggml_cuda_node_timing_state {
+    std::vector<cudaEvent_t>     ev;       // 2 per node, grown to the largest graph
+    std::vector<uint8_t>         computed; // per node in the current graph
+    std::vector<cudaEvent_t>     fev;      // 2 per fused region in the current eval
+    std::vector<std::pair<size_t, std::string>> pending_fused; // (fev pair idx, tag)
+    std::map<std::string, std::pair<double, long>> acc; // tag -> (gpu ms, count)
+    double last_print_ms = 0.0;
+};
+
+static ggml_cuda_node_timing_state & ggml_cuda_node_timing() {
+    static ggml_cuda_node_timing_state s;
+    return s;
+}
+
+static std::string ggml_cuda_node_timing_tag(const ggml_tensor * node) {
+    std::string t = ggml_op_name(node->op);
+    if (node->src[0] != nullptr) {
+        t += "/";
+        t += ggml_type_name(node->src[0]->type);
+    }
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != nullptr) {
+        t += "/t" + std::to_string(node->src[2]->ne[1]); // routed token rows (verify 5, draft 1)
+    } else if (node->op == GGML_OP_MUL_MAT && node->src[1] != nullptr) {
+        t += "/r" + std::to_string(node->src[1]->ne[1]);
+    }
+    return t;
+}
+
+static void ggml_cuda_node_timing_print(const char * why) {
+    auto & s = ggml_cuda_node_timing();
+    std::vector<std::pair<std::string, std::pair<double, long>>> v(s.acc.begin(), s.acc.end());
+    std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
+    fprintf(stderr, "[node-timing %s] top ops by GPU ms\n", why);
+    for (size_t i = 0; i < v.size() && i < 64; ++i) {
+        fprintf(stderr, "  %-30s %10.1f ms %8ld x  %7.4f ms/ea\n", v[i].first.c_str(),
+                v[i].second.first, v[i].second.second, v[i].second.first / (double) std::max(1L, v[i].second.second));
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph_key graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3755,7 +3805,31 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip;
+                const bool fuse_timing = ggml_cuda_node_timing_on() && !use_cuda_graph;
+                auto & s0 = ggml_cuda_node_timing();
+                size_t fused_pair = (size_t) -1;
+                if (fuse_timing) {
+                    fused_pair = s0.pending_fused.size();
+                    if (s0.fev.size() < 2 * fused_pair + 2) {
+                        s0.fev.resize(2 * fused_pair + 2, nullptr);
+                    }
+                    if (s0.fev[2 * fused_pair] == nullptr) {
+                        CUDA_CHECK(cudaEventCreateWithFlags(&s0.fev[2 * fused_pair], 0));
+                    }
+                    if (s0.fev[2 * fused_pair + 1] == nullptr) {
+                        CUDA_CHECK(cudaEventCreateWithFlags(&s0.fev[2 * fused_pair + 1], 0));
+                    }
+                    CUDA_CHECK(cudaEventRecord(s0.fev[2 * fused_pair], cuda_ctx->stream()));
+                    nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    CUDA_CHECK(cudaEventRecord(s0.fev[2 * fused_pair + 1], cuda_ctx->stream()));
+                    if (nodes_to_skip != 0) {
+                        std::string ft = "FUSED/" + ggml_cuda_node_timing_tag(node);
+                        s0.pending_fused.emplace_back(fused_pair, std::move(ft));
+                    }
+                } else {
+                    nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3784,7 +3858,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                const bool node_timing = ggml_cuda_node_timing_on() && !use_cuda_graph;
+                auto & s = ggml_cuda_node_timing();
+                if (node_timing) {
+                    const size_t pair = 2 * (size_t) i;
+                    if (s.ev.size() < pair + 2) {
+                        s.ev.resize(pair + 2, nullptr);
+                    }
+                    // Create lazily: graphs of different shapes fuse different node ranges, so
+                    // a grown pool can hold never-created (null) slots that a later graph hits.
+                    if (s.ev[pair] == nullptr) {
+                        CUDA_CHECK(cudaEventCreateWithFlags(&s.ev[pair], 0));
+                    }
+                    if (s.ev[pair + 1] == nullptr) {
+                        CUDA_CHECK(cudaEventCreateWithFlags(&s.ev[pair + 1], 0));
+                    }
+                    s.computed.resize(cgraph->n_nodes);
+                    CUDA_CHECK(cudaEventRecord(s.ev[pair], cuda_ctx->stream()));
+                    s.computed[i] = 1;
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (node_timing) {
+                    CUDA_CHECK(cudaEventRecord(s.ev[2 * (size_t) i + 1], cuda_ctx->stream()));
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3793,6 +3889,60 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+            }
+        }
+
+        if (ggml_cuda_node_timing_on() && !use_cuda_graph) {
+            auto & s = ggml_cuda_node_timing();
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            for (auto & pf : s.pending_fused) {
+                float ms = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+                const bool ok_ms = hipEventElapsedTime(&ms, s.fev[2 * pf.first], s.fev[2 * pf.first + 1]) == cudaSuccess;
+#else
+                const bool ok_ms = cudaEventElapsedTime(&ms, s.fev[2 * pf.first], s.fev[2 * pf.first + 1]) == cudaSuccess;
+#endif
+                if (ok_ms) {
+                    auto & a = s.acc[pf.second];
+                    a.first += ms;
+                    a.second += 1;
+                }
+            }
+            s.pending_fused.clear();
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                if (i >= (int) s.computed.size() || !s.computed[i]) {
+                    continue;
+                }
+                if (s.ev[2 * (size_t) i] == nullptr || s.ev[2 * (size_t) i + 1] == nullptr) {
+                    s.computed[i] = 0;
+                    continue;
+                }
+                float ms = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+                hipError_t err = hipEventElapsedTime(&ms, s.ev[2 * (size_t) i], s.ev[2 * (size_t) i + 1]);
+#else
+                cudaError_t err = cudaEventElapsedTime(&ms, s.ev[2 * (size_t) i], s.ev[2 * (size_t) i + 1]);
+#endif
+                if (err != cudaSuccess) {
+                    fprintf(stderr, "[node-timing] elapsed FAILED tag=%s err=%d (%s)\n", ggml_cuda_node_timing_tag(cgraph->nodes[i]).c_str(),
+                            (int) err,
+#if defined(__HIP_PLATFORM_AMD__)
+                            hipGetErrorString(err));
+#else
+                            cudaErrorToString(err));
+#endif
+                    s.computed[i] = 0;
+                    continue;
+                }
+                auto & a = s.acc[ggml_cuda_node_timing_tag(cgraph->nodes[i])];
+                a.first += ms;
+                a.second += 1;
+                s.computed[i] = 0;
+            }
+            const double now = ggml_time_ms();
+            if (now - s.last_print_ms > 3000.0) {
+                s.last_print_ms = now;
+                ggml_cuda_node_timing_print("periodic");
             }
         }
 
@@ -3897,6 +4047,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    // per-node timing needs the direct per-node eval path, so no graph capture
+    if (ggml_cuda_node_timing_on()) {
+        use_cuda_graph = false;
+    }
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
