@@ -339,6 +339,36 @@ static bool ggml_cuda_rdna_kq() {
     return on;
 }
 
+// Diagnostic knob for the acceptance experiment: only route MUL_MAT_ID columns >= this many
+// token rows through the port. 1 = every drafted/verify batch (default), 5 = verify only, so
+// the drafts stay on the fork kernel and draft/verify kernel consistency can be switched off.
+static int ggml_cuda_rdna_kq_min_cols() {
+    static const int n = []() {
+#if defined(__HIP_PLATFORM_AMD__)
+        const char * env = getenv("GGML_HIP_RDNA_KQ_MIN_COLS");
+        return env != nullptr ? atoi(env) : 1;
+#else
+        return 1;
+#endif
+    }();
+    return n;
+}
+
+// Upper bound of the same diagnostic: with GGML_HIP_RDNA_KQ_MIN_COLS=1 and
+// GGML_HIP_RDNA_KQ_MAX_COLS=4 the drafted (1/4-row) batches port and the 5-row verify pass
+// stays on the fork kernel - the mirror image of the default knob.
+static int ggml_cuda_rdna_kq_max_cols() {
+    static const int n = []() {
+#if defined(__HIP_PLATFORM_AMD__)
+        const char * env = getenv("GGML_HIP_RDNA_KQ_MAX_COLS");
+        return env != nullptr ? atoi(env) : 8;
+#else
+        return 8;
+#endif
+    }();
+    return n;
+}
+
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
@@ -1797,7 +1827,8 @@ static bool rdna_kq_moe_launch(ggml_cuda_pool & pool,
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ids_stride, cudaStream_t stream) {
-    if (ncols_dst > 8) {
+    if ((int) ncols_dst < ggml_cuda_rdna_kq_min_cols() ||
+        (int) ncols_dst > ggml_cuda_rdna_kq_max_cols()) {
         return false;
     }
     if (fusion.shared_up != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
