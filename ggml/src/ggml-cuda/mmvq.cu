@@ -359,11 +359,12 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
             if (moe_rows > 0) {
                 return moe_rows < MMVQ_MAX_BATCH_SIZE ? moe_rows : MMVQ_MAX_BATCH_SIZE;
             }
-            // the ported Strata RDNA multi-column MoE kernel covers these types; it needs the
-            // MVQ arm to accept the multi-row MUL_MAT_ID batches in the first place
+            // the ported Strata RDNA multi-column MoE kernel covers these types up to 8 token
+            // columns; raising the cap further is a prefill regression (MVQ moe beats MMQ
+            // only for tiny batches, see MUL_MAT_ID/q4_K/t2048: 6.6 -> 10.0 ms)
             if (ggml_cuda_rdna_kq() &&
                 (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
-                return MMVQ_MAX_BATCH_SIZE;
+                return 8;
             }
             return get_mmvq_mmid_max_batch_rdna3(type);
         }
