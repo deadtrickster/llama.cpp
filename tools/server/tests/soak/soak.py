@@ -21,13 +21,15 @@ import sys
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 
 import invariants
 from logwatch import LogFile
 from server import Server
-from traffic import PROBE_SYSTEM, TASKS, TOOLS, Client, Session, tool_response
+from traffic import (PROBE_SYSTEM, RAWS_REPLY, TASKS, TOOLS, Client, Session, find_split,
+                     tool_response)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODEL = "/build/tmp/mtp-round/models/Qwen3.5-4B-MTP-Q4_K_M.gguf"
@@ -96,12 +98,12 @@ class Run:
 # flags
 # ---------------------------------------------------------------------------------------------
 
-def build_flags(o) -> list:
+def build_flags(o, cache_ram_mib: int) -> list:
     f = [
         "-c", str(o.ctx), "--parallel", str(o.parallel), "--pool-static", "--kv-unified",
         "-ngl", "99", "-t", "4", "--no-ui", "--jinja",
         "--chat-template-file", o.template,
-        "--cache-ram", str(o.cache_ram), "--cache-disk", str(o.cache_disk),
+        "--cache-ram", str(cache_ram_mib), "--cache-disk", str(o.cache_disk),
         "--slot-save-path", "{cache}",
         # production-like knobs, the ones the gate is about
         "--cache-hold-tip", "--cache-respell", "--pool-restore-evict",
@@ -133,8 +135,12 @@ class Soak:
         os.makedirs(self.workdir, exist_ok=True)
         cache = os.path.join(self.workdir, "cache")
         os.makedirs(cache, exist_ok=True)
-        flags = [x.replace("{cache}", cache).replace("{slice}", str(slice_ms)) for x in build_flags(o)]
-        self.flags = flags
+        # the RAM tier is sized per lifetime: a 1/5-scale tier cannot be both generous enough to keep
+        # conversations resident (what a spin needs) and tight enough for the flush to refuse a suspended
+        # generation's state (what the shutdown invariant needs). Lifetime 0 is the generous one, the
+        # restart's lifetime is the tight one, and both are the same knob a deployment sets.
+        self.cache_dir = cache
+        self.flags = self.make_flags(o.cache_ram)
         self.run = Run(arm, o.binary, o.model, flags, slice_ms, self.workdir,
                        o.spin_rate, o.spin_seconds, o.log_cap_mib, o.rss_cap_mib, o.rss_growth_mib,
                        o.request_timeout)
@@ -147,9 +153,15 @@ class Soak:
         self.cur_samples: list = []
         self.pending: list = []
 
+    def make_flags(self, cache_ram_mib: int) -> list:
+        return [x.replace("{cache}", self.cache_dir).replace("{slice}", str(self.slice_ms))
+                for x in build_flags(self.o, cache_ram_mib)]
+
     # --- server lifetime -------------------------------------------------
 
-    def start(self, name: str) -> None:
+    def start(self, name: str, cache_ram_mib: int | None = None) -> None:
+        if cache_ram_mib is not None:
+            self.flags = self.make_flags(cache_ram_mib)
         srv = Server(self.o.binary, self.o.model, self.flags, self.workdir, name, device=self.o.device)
         srv.start(timeout=self.o.start_timeout)
         self.server = srv
@@ -208,8 +220,21 @@ class Soak:
         return t
 
     def parallel(self, sessions, fn) -> list:
-        with ThreadPoolExecutor(max_workers=len(sessions)) as pool:
-            return list(pool.map(fn, sessions))
+        """one turn per session, together, with a deadline: a gate that can hang is not a gate"""
+        pool = ThreadPoolExecutor(max_workers=len(sessions))
+        futs = [pool.submit(fn, s) for s in sessions]
+        out, done = [], set()
+        try:
+            for f in as_completed(futs, timeout=self.o.phase_deadline):
+                out.append(f.result())
+                done.add(f)
+        except FuturesTimeout:
+            stuck = [f"{sessions[i].sid}" for i, f in enumerate(futs) if f not in done]
+            self.run.note(f"phase deadline {self.o.phase_deadline:.0f}s: session(s) {','.join(stuck)} "
+                          f"had not answered")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return out
 
     def spawn(self, sessions, fn) -> None:
         """start turns that are still in flight when the harness does something else - the final
@@ -314,6 +339,37 @@ class Soak:
         self.spawn(self.sessions, lambda s: self.turn(
             s, "pressure", n_predict=self.o.spin_generation, user=tool_response(s.sid + 41, 900)))
 
+    def phase_rawspell(self) -> None:
+        """The raw-spelling leg: a client that manages its own tokens sends the model's own stream once
+        (ids, with one token split the way a sampler splits it), then re-renders the same bytes as text -
+        the shape the fork's own respell test uses. The cached run crosses the reply's end marker, so the
+        take is refused and the reply is prefilled again: a cost the client pays for nothing."""
+        cl = self.clients[0]
+        try:
+            sys_msg = {"role": "system", "content": PROBE_SYSTEM}
+            user1 = {"role": "user", "content": "Write the reader into the pack store module."}
+            prefix = cl.tokenize(cl.apply_template([sys_msg, user1], None, add_generation_prompt=True),
+                                 add_special=True, parse_special=True)
+            reply_ids = cl.tokenize(RAWS_REPLY, add_special=False, parse_special=True)
+            found = find_split(cl, reply_ids, 2, min(len(reply_ids), 60))
+            if found is None:
+                self.run.note("rawspell: this vocabulary spells the reply with no token a cut re-spells")
+                return
+            i, halves = found
+            raw = prefix + reply_ids[:i] + halves + reply_ids[i + 1:]
+            first = cl.complete_ids(raw, n_predict=2, kind="rawspell", lifetime=self.lifetime, prev=None)
+            self.run.add(first)
+            user2 = {"role": "user", "content": "Now add a test for the reader."}
+            msgs = [sys_msg, user1, {"role": "assistant", "content": RAWS_REPLY}, user2]
+            off0 = self.server.log_size()
+            second = cl.chat(msgs, None, "rawspell-render", self.lifetime, first, n_predict=64)
+            second.log_off0, second.log_off1 = off0, self.server.log_size()
+            self.run.add(second)
+            self.run.note(f"rawspell: split at {i + len(prefix)} of {len(raw)} tokens, the re-render paid "
+                          f"{second.prompt_n - second.new_tail:.0f} tokens it already held")
+        except Exception as err:
+            self.run.note(f"rawspell leg skipped: {type(err).__name__}: {err}")
+
     def phase_after_restart(self) -> None:
         def one(s):
             return self.turn(s, "grow", n_predict=192, user=tool_response(s.sid + 11, 480))
@@ -411,9 +467,10 @@ class Soak:
             # the restart: SIGTERM, then the same cache dir again
             self.stop(graceful=True)
             self.next_lifetime()
-            self.start("l1")
+            self.start("l1", cache_ram_mib=self.o.cache_ram_tight)
             self.phase_after_restart()
             self.phase_compact([0, 3, 5])
+            self.phase_rawspell()
             self.identity(pre)
 
             # a covered, idle conversation plus a busy pass loop: the spin window - and the generations
@@ -447,7 +504,37 @@ class Soak:
 # report
 # ---------------------------------------------------------------------------------------------
 
-def report(run: Run, violations: list, covered: list) -> None:
+def hottest(log, n: int = 5) -> list:
+    """the templates the server printed fastest, so a reader can see what a busy pass looks like even
+    when nothing crossed the spin threshold"""
+    from logwatch import is_pass_rate
+    by: dict = {}
+    for ln in log.lines:
+        if ln.stamp < 0 or is_pass_rate(ln.tmpl):
+            continue
+        by.setdefault(ln.tmpl, []).append(ln.stamp)
+    rows = []
+    for tmpl, stamps in by.items():
+        span = max(stamps) - min(stamps)
+        rows.append((tmpl, len(stamps), span, len(stamps) / span if span > 0 else float(len(stamps))))
+    rows.sort(key=lambda r: -r[3])
+    return rows[:n]
+
+
+TITLES = {
+    "INV1": "no restore failed",
+    "INV2": "the flush saved every sequence",
+    "INV3": "a restarted session came back whole",
+    "INV4": "a re-sent reply paid only its tail",
+    "INV5": "a fold resumed at its rung",
+    "INV6": "no log template spins",
+    "INV7": "host RSS stayed bounded",
+    "INV8": "temp-0 replies are identical",
+    "INV9": "no crash, health, a clean stop, no stranded client",
+}
+
+
+def report(run: Run, violations: list, covered: list, verdicts: list) -> None:
     print(f"\n=== {run.arm}: {len(run.turns)} turns, {len(run.lifetimes)} lifetime(s), "
           f"{sum(l.log.size for l in run.lifetimes) / 1048576:.1f} MiB of log")
     ok = [t for t in run.turns if not t.error]
@@ -461,6 +548,16 @@ def report(run: Run, violations: list, covered: list) -> None:
             print(f"      {f}")
     for n in run.notes:
         print(f"    . {n}")
+    print(f"\n=== invariants on {run.arm}")
+    for name, got in verdicts:
+        mark = "ok " if not got else "FIRED"
+        print(f"    {mark} {name:5s} {TITLES.get(name, ''):52s} "
+              f"{'' if not got else str(len(got)) + ' violation(s)'}")
+    print("\n=== busiest log templates (rate over each lifetime, pass heartbeat excluded)")
+    for life in run.lifetimes:
+        hot = hottest(life.log, 5)
+        for tmpl, n, span, rate in hot:
+            print(f"    L{life.index} {rate:6.1f}/s {n:6d} in {span:5.0f}s  {tmpl[:90]}")
     print(f"\n=== coverage ({len(covered)} checked)")
     for what, n in covered:
         print(f"    {'ok ' if n else 'MISSING'} {n:6d}  {what}")
@@ -498,7 +595,11 @@ def main() -> int:
     ap.add_argument("--sessions", type=int, default=6)
     ap.add_argument("--ctx", type=int, default=12288)
     ap.add_argument("--parallel", type=int, default=6)
-    ap.add_argument("--cache-ram", type=int, default=256)
+    ap.add_argument("--cache-ram", type=int, default=1024,
+                    help="the RAM tier of the first lifetime: generous, so conversations stay resident")
+    ap.add_argument("--cache-ram-tight", type=int, default=320,
+                    help="the RAM tier after the restart: tight, so the shutdown flush has to refuse a "
+                         "suspended generation's state (the production loss this gate is for)")
     ap.add_argument("--cache-disk", type=int, default=1024)
     ap.add_argument("--grid", type=int, default=4096, help="--checkpoint-grid")
     ap.add_argument("--ctx-checkpoints", type=int, default=4)
@@ -512,7 +613,9 @@ def main() -> int:
                     help="server -lv: 3 (INFO, production) keeps the log small and still carries every line the "
                          "invariants read; 5 adds the debug reasons (respell refusals) at ~25 MB/min")
     ap.add_argument("--cancel-after", type=float, default=0.4)
-    ap.add_argument("--request-timeout", type=float, default=240,
+    ap.add_argument("--phase-deadline", type=float, default=300,
+                    help="how long one phase of concurrent turns may take before the harness moves on")
+    ap.add_argument("--request-timeout", type=float, default=180,
                     help="a turn that has not answered in this long is a stranded client, not a slow one")
     ap.add_argument("--flush-wait", type=float, default=60)
     ap.add_argument("--start-timeout", type=float, default=600)
@@ -531,13 +634,15 @@ def main() -> int:
     for arm in [a.strip() for a in o.arms.split(",") if a.strip()]:
         sod = Soak(o, f"slice{arm}", int(arm))
         run = sod.run_arm()
-        viol = []
-        for _, fn in invariants.ALL:
-            viol.extend(fn(run))
+        viol, verdicts = [], []
+        for name, fn in invariants.ALL:
+            got = fn(run)
+            verdicts.append((name, got))
+            viol.extend(got)
         cov = coverage_rows(run)
         if not o.allow_coverage_gaps:
             viol.extend(invariants.coverage(run))
-        report(run, viol, cov)
+        report(run, viol, cov, verdicts)
         all_runs.append(run)
         all_viol.extend(viol)
         all_cov.append((run.arm, cov))

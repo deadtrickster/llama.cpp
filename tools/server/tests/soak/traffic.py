@@ -319,6 +319,41 @@ class Client:
         return t
 
 
+# a client-authored assistant reply, long enough that being refused its own spelling costs more than a
+# turn's tail: the shape letibot's tool transport produces (a file written through `edit`, multi-line)
+RAWS_PEER_PATH = "/build/tmp/soak/work/pack_store.rs"
+RAWS_PEER_FILE = "".join(f"fn read_group_{i:02d}(store: &PackStore, id: GroupId) -> Result<Bytes> {{\n"
+                         f"    // a reader copies path/offset/size out under the store mutex and then reads\n"
+                         f"    let slot = store.lookup(id).ok_or(Error::Missing(id))?;\n"
+                         f"    read_at(&store.path, slot.offset, slot.size)\n}}\n\n" for i in range(9))
+RAWS_REPLY = ("I will write the reader into the pack store module.\n\n<tool_call>\n<function=edit>\n"
+              "<parameter=path>\n" + RAWS_PEER_PATH + "\n</parameter>\n<parameter=old_string>\n\n"
+              "</parameter>\n<parameter=new_string>\n" + RAWS_PEER_FILE + "\n</parameter>\n"
+              "</function>\n</tool_call>")
+
+
+def find_split(cl, ids: list[int], lo: int, hi: int):
+    """The first token in ids[lo:hi] whose piece the tokenizer spells differently when cut in two: the
+    ids of the halves spell the same bytes as the one token. That is the split the model's own sampled
+    stream carries and a re-render cannot reproduce - the divergence a respell is there to absorb."""
+    for i in range(lo, min(hi, len(ids))):
+        try:
+            piece = cl.detokenize([ids[i]])
+        except Exception:
+            continue
+        if len(piece) < 3:
+            continue
+        for k in range(1, len(piece)):
+            try:
+                halves = (cl.tokenize(piece[:k], add_special=False, parse_special=False)
+                          + cl.tokenize(piece[k:], add_special=False, parse_special=False))
+                if halves != [ids[i]] and cl.detokenize(halves) == piece:
+                    return i, halves
+            except Exception:
+                continue
+    return None
+
+
 # ---------------------------------------------------------------------------------------------
 # a session
 # ---------------------------------------------------------------------------------------------
