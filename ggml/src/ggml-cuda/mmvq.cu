@@ -1743,11 +1743,14 @@ __global__ void __launch_bounds__(256) rdna_kq_moe_kernel(
         if (c >= cnt) {
             break;
         }
-        const float v = kq_wsum32(acc[c]);
+        // both reductions involve every lane: kq_wsum32 is a DPP warp reduction, so it must
+        // not sit inside the lane==0 guard (doing so reduces over a warp of one active lane)
+        const float v  = kq_wsum32(acc[c]);
+        const float gv = wg ? kq_wsum32(gacc[c]) : 0.0f;
         if (lane == 0) {
             float result = v;
             if (wg) {
-                const float gate_value = kq_wsum32(gacc[c]);
+                const float gate_value = gv;
                 switch (fusion.glu_op) {
                     case GGML_GLU_OP_SWIGLU:
                         result *= ggml_cuda_op_silu_single(gate_value);
