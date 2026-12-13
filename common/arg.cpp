@@ -3506,10 +3506,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 "copied out when the pool takes a running generation's cells (the `sequence copies` figure of [mem]).\n"
                 "Neither --cache-ram nor --host-ram-budget-mib counts these - a copy is a vector, not a state buffer -\n"
                 "and production holds 30-44 GiB of them. Over it the oldest copy is written down to a record of its own\n"
-                "and given back, which costs a read at its resume; if nothing can be written down the copy is not made\n"
-                "and the asking slot waits for a generation to finish. One copy alone is always taken - a ceiling\n"
-                "cannot refuse the only one there is - so set it above one full-depth state. The write-down is\n"
-                "synchronous: one record's write on the pool's own path.\n"
+                "and given back, which costs a read at its resume. If nothing can be written down (no disk tier, or the\n"
+                "write fails) the copy is taken over the ceiling with a warning: nothing waits and nothing is refused.\n"
+                "Set it above one full-depth state. The write-down is synchronous: one record's write on the pool's path.\n"
                 "(default: %d, 0 = off, which is no ceiling at all)", params.pool_suspend_host_max_mib
             ),
             [](common_params & params, int value) {
