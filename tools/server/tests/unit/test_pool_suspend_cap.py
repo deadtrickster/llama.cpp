@@ -43,10 +43,10 @@ OFFLOAD = re.compile(r"offloaded sequence \d+ mid-flight \(task (\d+), \d+ token
                      r"([0-9.]+) MiB target \+ ([0-9.]+) MiB draft state")
 RESUME  = re.compile(r"resumed (?:prefill )?at ")
 SLOT    = re.compile(r"id\s+\d+ \| task (\d+) \|")
-# what the cap did instead of copying past it: the oldest copy written down to a record (the rung
-# --host-ram-budget-mib sheds a suspended generation with), and the copy it refuses to make at all
+# what the cap did: the oldest copy written down to a record (the rung --host-ram-budget-mib sheds a suspended
+# generation with), or, with nothing to write down, the copy taken over the ceiling
 WROTE_DOWN = re.compile(r"\[host-ram\] wrote task (\d+)'s ([0-9.]+) MiB")
-REFUSED    = re.compile(r"\[pool-suspend\].*waits for a generation to finish")
+OVER_CAP   = re.compile(r"\[pool-suspend\] over the (\d+) MiB ceiling")
 
 
 def supports_flag(flag: str) -> bool:
@@ -191,19 +191,26 @@ def _run(tmp_path, with_disk: bool):
         sp.stop()
 
 
-def _check(log: str, contended: dict[int, dict], what: str) -> None:
+def _check(log: str, contended: dict[int, dict], what: str, bounded: bool = True) -> None:
+    """`bounded`: the run has somewhere to write a copy down, so the ceiling holds. Without that the ceiling is paid
+    for by taking the copy over it, and what must hold instead is that every request still finishes."""
     peak, trace = copy_peak_mib(log)
     offloads = [t[2] for t in trace if t[0] == "offload"]
-    assert len(offloads) >= 2, (
-        "fewer than two generations were suspended at once: this run created no host pressure to cap\n" + what)
+    assert offloads, "no generation was ever suspended: this run proves nothing about the cap\n" + what
     one_copy = max(offloads)
     assert one_copy <= CAP_MIB, (
         f"a single copy is {one_copy:.1f} MiB, over the {CAP_MIB} MiB cap: the fixture can no longer tell one copy "
         f"from two, and a server is right to take the one copy it needs\n" + what)
-    assert peak <= CAP_MIB, (
-        f"the suspended generations held {peak:.1f} MiB on the host under a {CAP_MIB} MiB cap, in copies of up to "
-        f"{one_copy:.1f} MiB; trace: {trace[:40]}\n" + what)
-    assert len(contended) == N_CONV, f"{len(contended)} of {N_CONV} requests came back"
+    # the pressure has to be real: a second copy was taken, or the cap acted on one - wrote it down or took it over
+    assert len(offloads) >= 2 or WROTE_DOWN.search(log) or OVER_CAP.search(log), (
+        f"only one generation was suspended and the cap never acted on a second: this run created no host pressure\n"
+        + what)
+    if bounded:
+        assert peak <= CAP_MIB, (
+            f"the suspended generations held {peak:.1f} MiB on the host under a {CAP_MIB} MiB cap, in copies of up "
+            f"to {one_copy:.1f} MiB; trace: {trace[:40]}\n" + what)
+    assert len(contended) == N_CONV, (
+        f"{len(contended)} of {N_CONV} requests came back: nothing may be refused room on the host\n" + what)
     for i, body in contended.items():
         assert body["timings"]["predicted_n"] == GEN_TOKENS, (
             f"conversation {i} stopped after {body['timings']['predicted_n']} of {GEN_TOKENS} tokens")
@@ -224,13 +231,16 @@ def test_the_copies_of_suspended_generations_stay_under_the_cap(tmp_path):
             f"conversation {i} diverged after being suspended and resumed from a record")
 
 
-def test_without_a_record_the_newcomer_waits_instead(tmp_path):
-    """No disk tier to write a copy down to: the cap has nothing to give back, so it does not copy and the asking
-    slot waits for a generation to finish. The bytes stay under the cap and no conversation is lost."""
+def test_without_a_record_the_copy_is_taken_over_the_cap(tmp_path):
+    """No disk tier to write a copy down to, which is a full or a slow disk in production: the ceiling has nothing
+    to give back, so the copy is taken over it and the line says which of the two it was. Nothing waits and nothing
+    is refused - every generation finishes, and the ones that were suspended still resume."""
     alone, contended, log = _run(tmp_path, with_disk=False)
-    _check(log, contended, _pool_lines(log))
-    assert REFUSED.search(log) or WROTE_DOWN.search(log), (
-        "the cap was never reached: no refusal and no write-down in the run\n" + _pool_lines(log))
+    _check(log, contended, _pool_lines(log), bounded=False)
+    assert OVER_CAP.search(log), (
+        "the ceiling was never exceeded with nothing to write down: this arm proved nothing\n" + _pool_lines(log))
+    assert "no disk tier to write a copy to" in log, (
+        "the line that says the ceiling was taken over does not say why\n" + _pool_lines(log))
 
 
 def _pool_lines(log: str) -> str:
