@@ -2305,7 +2305,7 @@ private:
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
-    int64_t t_last_suspend_refused_ms = 0; // [pool-suspend] a slot at the wall asks every tick; say so once a second
+    int64_t t_last_suspend_over_ms = 0; // [pool-suspend] a slot at the wall asks every tick; say so once a second
     int64_t t_last_wear_log_ms    = 0; // [l2-wear] the once-a-minute line of what the disk tier wrote
 
     // [pool] a refused grow, remembered so the wall is not priced again on every tick. Keyed on the pool size,
@@ -3940,13 +3940,12 @@ private:
         return n;
     }
 
-    // [pool-suspend] --pool-suspend-host-max-mib: is there room on the host for one more suspended copy? Over the
-    // ceiling the oldest copy already in RAM is written down to a record and given back, which costs a read at its
-    // resume and no conversation; when nothing can be written down the copy is refused, and the caller leaves the
-    // slots where they are so the asker waits for a generation to finish instead
-    bool pool_suspend_fits(server_sequence & s, const char * why) {
+    // [pool-suspend] --pool-suspend-host-max-mib: over the ceiling the oldest RAM copy is written down to a record.
+    // When nothing can be written down the copy is taken over the ceiling: a refusal here has no end and 500s the
+    // waiter, so the ceiling may cost disk reads but never a generation
+    void pool_suspend_admit(server_sequence & s, const char * why) {
         if (params_base.pool_suspend_host_max_mib <= 0) {
-            return true;
+            return;
         }
 
         const size_t cap  = (size_t) params_base.pool_suspend_host_max_mib << 20;
@@ -3966,26 +3965,19 @@ private:
             }
 
             if (oldest == nullptr || seq_write_down(*oldest) == 0) {
-                // one copy alone is always allowed: a state larger than the ceiling must still be suspendable, or a
-                // pool could never move the only generation holding it. The ceiling bounds the copies, and the one
-                // conversation that cannot fit under it is the one whose resume would strand the pool
-                if (held == 0) {
-                    SRV_WRN("[pool-suspend] %.1f MiB copy for %s is over the %d MiB ceiling with nothing held: taking "
-                            "it, a ceiling cannot refuse the only copy there is\n",
-                            need / 1048576.0, why, params_base.pool_suspend_host_max_mib);
-                    return true;
-                }
-
-                // a slot refused at the wall asks again on every tick, and the line per tick is what made the pool's
-                // own wait line once-per-wait: the ceiling is a state, not an event
+                // a slot at the wall asks on every tick, so the line is once a second
+                const bool disk_tier = prompt_cache != nullptr && !prompt_cache->disk_dir.empty();
+                const char * reason  = !disk_tier         ? "there is no disk tier to write a copy to"
+                                     : oldest == nullptr  ? "there is no older copy in RAM to write down"
+                                                          : "the write-down did not land";
                 const int64_t now = ggml_time_ms();
-                if (t_last_suspend_refused_ms == 0 || now - t_last_suspend_refused_ms >= 1000) {
-                    t_last_suspend_refused_ms = now;
-                    SRV_WRN("[pool-suspend] %.1f MiB held of a %d MiB ceiling and this copy needs %.1f: %s waits for a "
-                            "generation to finish\n",
-                            held / 1048576.0, params_base.pool_suspend_host_max_mib, need / 1048576.0, why);
+                if (t_last_suspend_over_ms == 0 || now - t_last_suspend_over_ms >= 1000) {
+                    t_last_suspend_over_ms = now;
+                    SRV_WRN("[pool-suspend] over the %d MiB ceiling (%.1f held + %.1f for %s): taking the copy anyway, "
+                            "%s\n",
+                            params_base.pool_suspend_host_max_mib, held / 1048576.0, need / 1048576.0, why, reason);
                 }
-                return false;
+                return;
             }
             wrote = true;
             held = seq_copies_bytes();
@@ -3995,7 +3987,6 @@ private:
             SRV_INF("[pool-suspend] a copy of %.1f MiB fits %.1f MiB of a %d MiB ceiling: the oldest was written down\n",
                     need / 1048576.0, held / 1048576.0, params_base.pool_suspend_host_max_mib);
         }
-        return true;
     }
 
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
@@ -5040,11 +5031,8 @@ private:
         if (allow_offload) {
             auto cands = seq_mid_flight(/*resident_only*/ true);
             if (!cands.empty()) {
-                // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over. Refused,
-                // no id is handed out and the launch waits - nothing of the candidate's was touched
-                if (!pool_suspend_fits(*cands.front(), "a sequence id for another conversation")) {
-                    return -1;
-                }
+                // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over
+                pool_suspend_admit(*cands.front(), "a sequence id for another conversation");
                 id = cands.front()->seq_id;
                 seq_offload(*cands.front());
                 return id;
@@ -5312,10 +5300,8 @@ private:
             return false;
         }
         // [pool-suspend] this rung copies a yielded generation out for another job's cells, so it is one of the
-        // places --pool-suspend-host-max-mib applies; refused, the ladder moves on to the next rung
-        if (!pool_suspend_fits(*cands.front(), "a yielded generation giving its cells up")) {
-            return false;
-        }
+        // places --pool-suspend-host-max-mib applies
+        pool_suspend_admit(*cands.front(), "a yielded generation giving its cells up");
 
         seq_offload(*cands.front());
 
@@ -5764,10 +5750,10 @@ private:
     // [park] the one tail that moves a computing slot's cells out with a copy, shared by both ladders so a
     // restore frees exactly what the same request's prefill would
     bool pool_move_victim(server_slot & slot, bool parking, size_t n_more, const char * why) {
-        // [pool-suspend] the copy this would make is what the host ceiling caps: asked before anything is dropped,
-        // because a refusal has to leave the slot exactly as it was - the caller then leaves the asker waiting
-        if (slot.seq != nullptr && !pool_suspend_fits(*slot.seq, why)) {
-            return false;
+        // [pool-suspend] the copy this would make is what the host ceiling pays for: it writes an older one down
+        // first, or takes this one over the ceiling, and never refuses - so nothing below is skipped
+        if (slot.seq != nullptr) {
+            pool_suspend_admit(*slot.seq, why);
         }
 
         // its tokens in the batch built so far were never decoded: cut the prompt back to the KV
