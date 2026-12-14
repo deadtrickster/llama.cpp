@@ -2614,6 +2614,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
         case GGML_OP_TOP_K_MASK:
+            // GGML_CUDA_QSA_SPARSE_IDS: the consumer builds its sparse list from this selection's ids,
+            // so the rows are dead bytes. The debug mode compares against the scan and needs them.
+            if ((dst->flags & GGML_TENSOR_FLAG_IDS_ONLY) && getenv("GGML_CUDA_QSA_SPARSE_IDS_DEBUG") == nullptr) {
+                break;
+            }
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
         case GGML_OP_CUSTOM:
