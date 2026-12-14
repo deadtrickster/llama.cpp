@@ -155,6 +155,29 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
 #endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
+// src0 is a weight no kernel of the graph writes, so a kernel that starts early under PDL may read it
+// before its dependency wait: no preceding kernel is still producing those bytes.
+static inline bool ggml_cuda_src0_is_constant(const ggml_tensor * src0) {
+    const ggml_tensor * root = src0->view_src ? src0->view_src : src0;
+    return root->buffer && ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        !(root->flags & GGML_TENSOR_FLAG_PARAM);
+}
+
+// GGML_CUDA_MMVQ_PDL_STAGE: chunks of weights an MMVQ or few-row MMQ block prefetches before its PDL
+// wait and the dependents it triggers right after the last weight read. unset or 0 = off, 1-4 = chunks.
+static inline int ggml_cuda_mmvq_pdl_stage_chunks() {
+#if defined(GGML_CUDA_USE_PDL)
+    static const int chunks = []() {
+        const char * env = getenv("GGML_CUDA_MMVQ_PDL_STAGE");
+        const int      n   = env != nullptr ? atoi(env) : 0;
+        return n <= 0 ? 0 : std::min(n, 4);
+    }();
+    return chunks;
+#else
+    return 0;
+#endif // defined(GGML_CUDA_USE_PDL)
+}
+
 #ifdef __CUDA_ARCH_LIST__
 constexpr bool ggml_cuda_has_arch_impl(int) {
     return false;
