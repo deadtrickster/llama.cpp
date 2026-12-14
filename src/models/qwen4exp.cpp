@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -1362,10 +1363,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cb(sel, "kq_mask_qsa", il);
 
         // GGML_CUDA_QSA_SPARSE_IDS: a decode tile builds its sparse list from the selection's ids, so the
-        // rows are never read. Marked only where the tile is one query per list, which is what the backend
-        // needs; every other tile writes the rows back before it reads them.
+        // rows are never read. Marked only where the tile is one query per list; every other tile writes
+        // the rows back before it reads them.
         const char * qsa_ids = getenv("GGML_CUDA_QSA_SPARSE_IDS");
-        if (qsa_ids != nullptr && atoi(qsa_ids) != 0 && sel->ne[1] <= 4) {
+        if (qsa_ids != nullptr && atoi(qsa_ids) != 0 && sel->ne[1] <= 4 &&
+                sel->src[0]->op == GGML_OP_TOP_K_MASK) {
             sel->src[0]->flags |= GGML_TENSOR_FLAG_IDS_ONLY;
         }
 
