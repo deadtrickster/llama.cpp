@@ -556,6 +556,18 @@ void ggml_cuda_flash_attn_ext_compact_mask_chunked(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t * chunk_counts,
         int32_t n_queries, int32_t ncols1, int32_t n_kv_max, int32_t n_chunks, cudaStream_t stream);
 
+// GGML_CUDA_QSA_SPARSE_IDS: builds the list from the ids the mask's selection was made from instead of
+// scanning the mask rows. Returns false, having written neither list, when the mask is not a selection
+// this can stand in for; the caller then scans as usual.
+bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t ncols1,
+        int32_t n_queries, int32_t n_kv_max, cudaStream_t stream);
+
+// a mask a selection's ids were used for, so any dispatch that does not build its list from them has
+// to write the rows back before it reads them
+bool ggml_cuda_qsa_mask_pending(const ggml_tensor * mask);
+void ggml_cuda_qsa_mask_materialize(ggml_backend_cuda_context & ctx, const ggml_tensor * mask);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -832,7 +844,17 @@ void launch_fattn(
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists*(1 + (n_chunks - 1)));
         int32_t * counts = KV_max.ptr + size_t(n_kv_max)*n_lists;
-        if (n_chunks > 1) {
+        // a one-query tile of a top-k selection has its list in the selection's own ids, and the mask
+        // rows then hold nothing the attention needs: swap them for a null row, so it reads no mask
+        const bool from_ids = ggml_cuda_flash_attn_ext_qsa_sparse_ids(mask, KV_max.ptr, counts, ncols1,
+                Q->ne[1], n_kv_max, main_stream);
+        ggml_tensor mask_no_bias;
+        if (from_ids) {
+            mask_no_bias     = *mask;
+            mask_no_bias.data = nullptr;
+            mask_no_bias.nb[1] = mask_no_bias.nb[2] = mask_no_bias.nb[3] = 0;
+            mask = &mask_no_bias;
+        } else if (n_chunks > 1) {
             ggml_cuda_flash_attn_ext_compact_mask_chunked(mask, KV_max.ptr, counts, counts + n_lists, Q->ne[1], ncols1, n_kv_max, n_chunks, main_stream);
         } else {
             ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts, Q->ne[1], ncols1, n_kv_max, main_stream);
