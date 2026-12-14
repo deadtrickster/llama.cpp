@@ -11631,9 +11631,10 @@ struct test_flash_attn_ext_top_k : public test_case {
     const int64_t n_top;    // picks per query
     const int64_t n_extra;  // cells every query also sees
     const bool    mask_inf; // the base mask hides some cells of its own
+    const bool    ids;      // mark the rows as dead bytes, so the CUDA path has to take the ids
 
     std::string vars() override {
-        return VARS_TO_STR11(hsk, hsv, nh, nh_kv, nb, n_kv, n_blk, n_pick, n_top, n_extra, mask_inf);
+        return VARS_TO_STR12(hsk, hsv, nh, nh_kv, nb, n_kv, n_blk, n_pick, n_top, n_extra, mask_inf, ids);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -11643,9 +11644,9 @@ struct test_flash_attn_ext_top_k : public test_case {
 
     test_flash_attn_ext_top_k(int64_t hsk = 256, int64_t hsv = 256, int64_t nh = 8, int64_t nh_kv = 1,
             int64_t nb = 1, int64_t n_kv = 8192, int64_t n_blk = 4, int64_t n_pick = 2048,
-            int64_t n_top = 64, int64_t n_extra = 3, bool mask_inf = false)
+            int64_t n_top = 64, int64_t n_extra = 3, bool mask_inf = false, bool ids = false)
         : hsk(hsk), hsv(hsv), nh(nh), nh_kv(nh_kv), nb(nb), n_kv(n_kv), n_blk(n_blk), n_pick(n_pick),
-          n_top(n_top), n_extra(n_extra), mask_inf(mask_inf) {}
+          n_top(n_top), n_extra(n_extra), mask_inf(mask_inf), ids(ids) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // the model builds the base row as a fill of zeros, and that is what lets the CUDA ids path
@@ -11670,6 +11671,11 @@ struct test_flash_attn_ext_top_k : public test_case {
 
         ggml_tensor * sel = ggml_top_k_mask(ctx, keep, top_k, score, blocks, extra);
         ggml_set_name(sel, "sel");
+        // the rows are never written on the CUDA side then, so a wrong list cannot hide behind them;
+        // the CPU arm still writes them and is the reference either way
+        if (ids) {
+            sel->flags |= GGML_TENSOR_FLAG_IDS_ONLY;
+        }
 
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh, 1);
         ggml_set_name(q, "q");
@@ -12625,6 +12631,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             // FATTN_KQ_STRIDE, and darwin's 115207-token cache sits inside a 115200-wide padded pool.
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115200, 4, 2048, 64, 3));
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115200, 4, 2048, 64, 3));
+            // the same shapes with the rows marked as dead bytes: the CUDA arm builds its list from the
+            // ids alone, the CPU arm writes and reads the rows, and the two still have to agree
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 8192, 4, 2048, 64, 3, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 8192, 4, 2048, 64, 3, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115200, 4, 2048, 64, 3, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115200, 4, 2048, 64, 3, false, true));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 8192, 1, 64, 4, 1, false, true));
         }
         // cells without scores (DSA)
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));
