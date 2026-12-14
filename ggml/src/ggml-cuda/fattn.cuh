@@ -8,3 +8,4 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 // GGML_CUDA_QSA_SPARSE_IDS, read per call so a test can run both arms in one process
 bool ggml_cuda_qsa_sparse_ids_flag();
+bool ggml_cuda_qsa_sparse_ids_debug_flag();

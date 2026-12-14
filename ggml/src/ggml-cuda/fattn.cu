@@ -340,18 +340,22 @@ static void launch_mask_to_sparse_indices(
 
 // GGML_CUDA_QSA_SPARSE_IDS: the selection that built a mask row already names every column a scan of
 // it would find, so a one-query tile can gather from those ids and never touch the mask at all.
-#define GGML_CUDA_QSA_IDS_MAX_CAND 4096
+// One bit per mask column of shared memory: setting the bits of the selection's cells and reading
+// them out in order sorts and drops the repeats, so the list is the scan's by construction.
+#define GGML_CUDA_QSA_IDS_BLOCK 256
+#define GGML_CUDA_QSA_IDS_MAX_SHMEM (64*1024)
 
 // The mask kernel writes the cells of every live pick and the extra cells into a dense row; this
-// collects the same cells into a list, sorts it and drops the repeats, which is exactly the set the
-// scan emits (each selected column once, ascending).
+// sets the same cells in a bitmap and emits them ascending, which is exactly what the scan of that
+// row produces (each selected column once). At n_kv 122368 the bitmap is 15 KB and the emit is one
+// pass over it, where the scan walks the same columns as half values on one block.
 template <int block_size>
 __launch_bounds__(block_size, 1)
 static __global__ void flash_attn_top_k_to_sparse_indices(
         const int32_t * __restrict__ top_k, const float * __restrict__ score,
         const int32_t * __restrict__ blocks, const int32_t * __restrict__ extra,
         int32_t * __restrict__ indices_ptr, int32_t * __restrict__ counts_ptr,
-        const int n_top, const int n_pick, const int n_blk, const int n_extra, const int n_sort,
+        const int n_top, const int n_pick, const int n_blk, const int n_extra,
         const int n_kv, const int n_kv_max, const int ne1, const int ne2,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
@@ -359,11 +363,18 @@ static __global__ void flash_attn_top_k_to_sparse_indices(
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
     ggml_cuda_pdl_sync();
 
-    extern __shared__ int32_t cand[];
-    __shared__ int count;
+    extern __shared__ int32_t shmem[];
+    const int n_words = (n_kv + 31)/32;
+    uint32_t * bits = (uint32_t *) shmem;
+    int      * sums = shmem + n_words;   // one per thread, for the block-wide prefix
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    __shared__ int warp_sums[block_size/warp_size];
     __shared__ int total;
 
-    const int tid = threadIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
 
     // the mask rows are the selection's own rows, flattened in the same order
     const int64_t row = int64_t(blockIdx.y)*gridDim.x + blockIdx.x;
@@ -375,8 +386,8 @@ static __global__ void flash_attn_top_k_to_sparse_indices(
     const float   * score_row = score ? score + i1*ss1 + i2*ss2 + i3*ss3 : nullptr;
     const int32_t * extra_row = extra ? extra + i1*se1 + i2*se2 + i3*se3 : nullptr;
 
-    if (tid == 0) {
-        count = 0;
+    for (int i = tid; i < n_words; i += block_size) {
+        bits[i] = 0;
     }
     __syncthreads();
 
@@ -390,75 +401,82 @@ static __global__ void flash_attn_top_k_to_sparse_indices(
         if (score_row && !(score_row[p*ss0] > -INFINITY)) {
             continue;
         }
-        if (blocks == nullptr) {
+        if (n_blk <= 0) {
             if (p < n_kv) {
-                cand[atomicAdd(&count, 1)] = p;
+                atomicOr(&bits[p >> 5], 1u << (p & 31));
             }
             continue;
         }
         for (int k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k*sb0 + int64_t(p)*sb1];
             if (c >= 0 && c < n_kv) {
-                cand[atomicAdd(&count, 1)] = c;
+                atomicOr(&bits[c >> 5], 1u << (c & 31));
             }
         }
     }
     for (int j = tid; j < n_extra; j += block_size) {
         const int32_t c = extra_row[j*se0];
         if (c >= 0 && c < n_kv) {
-            cand[atomicAdd(&count, 1)] = c;
+            atomicOr(&bits[c >> 5], 1u << (c & 31));
         }
     }
     __syncthreads();
 
-    for (int i = count + tid; i < n_sort; i += block_size) {
-        cand[i] = INT32_MAX;
+    // each thread owns a run of whole words, so its entries come out in ascending order and its
+    // neighbours' runs are disjoint: no atomics on the write side either
+    const int words_per_thread = (n_words + block_size - 1)/block_size;    const int w0 = tid*words_per_thread;
+    const int w1 = min(n_words, w0 + words_per_thread);
+
+    int mine = 0;
+    for (int w = w0; w < w1; ++w) {
+        mine += ggml_cuda_popc((ggml_cuda_thread_mask_t) bits[w]);
+    }
+    sums[tid] = mine;
+    __syncthreads();
+
+    // the threads of a warp are consecutive, so the warp's exclusive prefix is a shfl scan over the
+    // per-thread counts: each thread's run comes out at the sum of the runs before it
+    for (int off = 1; off < warp_size; off <<= 1) {
+        const int v = ggml_cuda_shfl_up(mine, off, warp_size);
+        if (lane >= off) {
+            mine += v;
+        }
+    }
+    if (lane == warp_size - 1) {
+        warp_sums[warp] = mine;
     }
     __syncthreads();
 
-    // bitonic sort: the list has to come out ascending like the scan's, or the attention sums the
-    // same rows in another order
-    for (int k = 2; k <= n_sort; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = tid; i < n_sort; i += block_size) {
-                const int ixj = i ^ j;
-                if (ixj > i) {
-                    const int32_t a = cand[i];
-                    const int32_t b = cand[ixj];
-                    if (((i & k) == 0) == (a > b)) {
-                        cand[i]   = b;
-                        cand[ixj] = a;
-                    }
-                }
-            }
-            __syncthreads();
-        }
+    int base = 0;
+    for (int w = 0; w < warp; ++w) {
+        base += warp_sums[w];
     }
-
-    // one thread compacts: dropping a repeat needs the sorted predecessor, and the list is n_sel long
-    // where the scan walked n_kv columns
     if (tid == 0) {
-        int32_t * indices = indices_ptr + row*n_kv_max;
-        int       n       = 0;
-        int32_t   prev    = -1;
-        for (int i = 0; i < n_sort && cand[i] != INT32_MAX; ++i) {
-            const int32_t c = cand[i];
-            if (c == prev) {
-                continue;
-            }
-            if (n < n_kv_max) {
-                indices[n] = c;
-            }
-            prev = c;
-            ++n;
+        int t = 0;
+        for (int w = 0; w < block_size/warp_size; ++w) {
+            t += warp_sums[w];
         }
-        total = min(n, n_kv_max);
+        total = min(t, n_kv_max);
         counts_ptr[row] = total;
+    }
+
+    int32_t * indices = indices_ptr + row*n_kv_max;
+    int dst = base + (mine - sums[tid]);   // exclusive prefix of this thread's run
+    for (int w = w0; w < w1; ++w) {
+        uint32_t x = bits[w];
+        while (x != 0) {
+            const int b = __ffs(x) - 1;
+            if (dst < n_kv_max) {
+                indices[dst] = w*32 + b;
+            }
+            ++dst;
+            x &= x - 1;
+        }
     }
     __syncthreads();
 
     for (int i = total + tid; i < n_kv_max; i += block_size) {
-        indices_ptr[row*n_kv_max + i] = -1;
+        indices[i] = -1;
     }
     __syncthreads();
 
@@ -473,8 +491,9 @@ bool ggml_cuda_qsa_sparse_ids_flag() {
     return env != nullptr && atoi(env) != 0;
 }
 
-static bool ggml_cuda_qsa_sparse_ids_debug() {
-    return getenv("GGML_CUDA_QSA_SPARSE_IDS_DEBUG") != nullptr;
+bool ggml_cuda_qsa_sparse_ids_debug_flag() {
+    const char * env = getenv("GGML_CUDA_QSA_SPARSE_IDS_DEBUG");
+    return env != nullptr && atoi(env) != 0;
 }
 
 // the selection node behind a mask, or null: only a reshape chain leaves the rows as the selection
@@ -526,11 +545,9 @@ static const ggml_tensor * ggml_cuda_qsa_ids_selection(const ggml_tensor * mask,
     const int n_extra = sel->src[4] ? int(sel->src[4]->ne[0])  : 0;
     const int n_cand  = (n_blk > 0 ? n_blk : 1)*n_top + n_extra;
 
-    int n_sort = 1;
-    while (n_sort < n_cand) {
-        n_sort <<= 1;
-    }
-    return n_cand >= 1 && n_sort <= GGML_CUDA_QSA_IDS_MAX_CAND ? sel : nullptr;
+    // the bitmap of the mask's columns plus one count per thread has to fit in shared memory
+    const size_t shmem = size_t((int(mask->ne[0]) + 31)/32 + GGML_CUDA_QSA_IDS_BLOCK)*sizeof(int32_t);
+    return n_cand >= 1 && shmem <= GGML_CUDA_QSA_IDS_MAX_SHMEM ? sel : nullptr;
 }
 
 // builds the sparse list of a one-query tile from the selection's ids; false leaves the caller on the
@@ -558,31 +575,39 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     const int n_top   = int(top_k->ne[0]);
     const int n_blk   = blocks ? int(blocks->ne[0]) : 0;
     const int n_extra = extra  ? int(extra->ne[0])  : 0;
-    const int n_cand  = (n_blk > 0 ? n_blk : 1)*n_top + n_extra;
 
-    int n_sort = 1;
-    while (n_sort < n_cand) {
-        n_sort <<= 1;
-    }
-    if (n_cand < 1 || n_sort > GGML_CUDA_QSA_IDS_MAX_CAND) {
+    // the bitmap of the mask's columns plus one count per thread: past the default dynamic limit the
+    // kernel needs the opt-in, which is once per process per device
+    const int    n_words = (int(mask->ne[0]) + 31)/32;
+    const size_t shmem   = size_t(n_words + GGML_CUDA_QSA_IDS_BLOCK)*sizeof(int32_t);
+    if (shmem > GGML_CUDA_QSA_IDS_MAX_SHMEM) {
         return false;
+    }
+    if (shmem > 48*1024) {
+        static const bool opted_in = [] {
+            return cudaFuncSetAttribute(flash_attn_top_k_to_sparse_indices<GGML_CUDA_QSA_IDS_BLOCK>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, GGML_CUDA_QSA_IDS_MAX_SHMEM) == cudaSuccess;
+        }();
+        if (!opted_in) {
+            return false;
+        }
     }
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
     const dim3 blocks_num((unsigned) n_queries, (unsigned) mask->ne[3], 1);
-    const dim3 block_dim(256, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, n_sort*sizeof(int32_t), stream);
+    const dim3 block_dim(GGML_CUDA_QSA_IDS_BLOCK, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, shmem, stream);
 
-    ggml_cuda_kernel_launch(flash_attn_top_k_to_sparse_indices<256>, launch_params,
+    ggml_cuda_kernel_launch(flash_attn_top_k_to_sparse_indices<GGML_CUDA_QSA_IDS_BLOCK>, launch_params,
             (const int32_t *) top_k->data,
             score  ? (const float   *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
             indices, counts,
             n_top, blocks ? int(blocks->ne[1]) : score ? int(score->ne[0]) : int(mask->ne[0]),
-            n_blk, n_extra, n_sort,
+            n_blk, n_extra,
             int(mask->ne[0]), n_kv_max, int(top_k->ne[1]), int(top_k->ne[2]),
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
@@ -591,8 +616,19 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     CUDA_CHECK(cudaGetLastError());
 
     // GGML_CUDA_QSA_SPARSE_IDS_DEBUG=1: run the scan of the mask into a second buffer and compare the
-    // two lists element by element. The claim is exact identity, so this is how it is checked.
-    if (ggml_cuda_qsa_sparse_ids_debug()) {
+    // two lists element by element. The claim is exact identity, so this is how it is checked. The
+    // compare syncs and allocates on the host, which a capturing stream forbids.
+    if (ggml_cuda_qsa_sparse_ids_debug_flag()) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        if (capture != cudaStreamCaptureStatusNone) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                GGML_LOG_WARN("%s: ids list not compared while the stream is capturing, run with GGML_CUDA_DISABLE_GRAPHS=1\n", __func__);
+            }
+            return true;
+        }
         const size_t n_lists = size_t(n_queries)*mask->ne[3];
         const size_t n_ints  = size_t(n_kv_max)*n_lists;
         int32_t *    ref     = (int32_t *) malloc((n_ints + n_lists)*sizeof(int32_t));
@@ -612,8 +648,8 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
                 ++bad;
             }
         }
-        GGML_LOG_ERROR("qsa ids: ne30 %lld n_queries %d n_kv_max %d n_cand %d -> %s\n",
-            (long long) mask->ne[0], n_queries, n_kv_max, n_cand, bad == 0 ? "IDENTICAL" : "DIFFERENT");
+        GGML_LOG_ERROR("qsa ids: ne30 %lld n_queries %d n_kv_max %d n_top %d n_blk %d -> %s\n",
+            (long long) mask->ne[0], n_queries, n_kv_max, n_top, n_blk, bad == 0 ? "IDENTICAL" : "DIFFERENT");
         CUDA_CHECK(cudaFree(ref_dev));
         free(ref);
         free(mine);
