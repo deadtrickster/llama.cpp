@@ -468,7 +468,7 @@ static __global__ void flash_attn_top_k_to_sparse_indices(
 #endif // !defined(GGML_USE_MUSA)
 
 // read per call, not once: the equivalence test runs both arms in one process
-static bool ggml_cuda_qsa_sparse_ids_enabled() {
+bool ggml_cuda_qsa_sparse_ids_flag() {
     const char * env = getenv("GGML_CUDA_QSA_SPARSE_IDS");
     return env != nullptr && atoi(env) != 0;
 }
@@ -542,7 +542,7 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     GGML_UNUSED_VARS(mask, indices, counts, ncols1, n_queries, n_kv_max, stream);
     return false;
 #else
-    if (!ggml_cuda_qsa_sparse_ids_enabled() || ncols1 != 1 || n_kv_max < 1) {
+    if (!ggml_cuda_qsa_sparse_ids_flag() || ncols1 != 1 || n_kv_max < 1) {
         return false;
     }
     const ggml_tensor * sel = ggml_cuda_qsa_ids_selection(mask, n_queries);
@@ -1832,7 +1832,8 @@ bool ggml_cuda_qsa_mask_pending(const ggml_tensor * mask) {
 // Everything else reads the rows, so a marked mask has to be written back first - the question is put
 // to the same functions the dispatch itself puts it to.
 static bool ggml_cuda_qsa_ids_will_run(const int device, const ggml_tensor * dst) {
-    if (ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_MMA_F16) {
+    if (!ggml_cuda_qsa_sparse_ids_flag() ||
+        ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_MMA_F16) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;

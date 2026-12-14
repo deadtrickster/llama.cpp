@@ -4509,6 +4509,7 @@ struct test_flash_attn_ext_top_k : public test_case {
     const int64_t n_extra;  // cells every query also sees
     const bool    mask_inf; // the base mask hides some cells of its own
     const bool    ids;      // mark the rows as dead bytes, so the CUDA path has to take the ids
+    ggml_tensor * out = nullptr;
 
     std::string vars() override {
         return VARS_TO_STR12(hsk, hsv, nh, nh_kv, nb, n_kv, n_blk, n_pick, n_top, n_extra, mask_inf, ids);
@@ -4517,6 +4518,16 @@ struct test_flash_attn_ext_top_k : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "FLASH_ATTN_EXT_TOP_K";
+    }
+
+    // a marked selection's rows are dead bytes on the CUDA side, so only the attention output is a
+    // value both arms owe: the CPU arm writes the rows and reads them, the CUDA arm must not care
+    bool run_whole_graph() override {
+        return ids;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return ids ? std::vector<ggml_tensor *>{out} : std::vector<ggml_tensor *>{};
     }
 
     test_flash_attn_ext_top_k(int64_t hsk = 256, int64_t hsv = 256, int64_t nh = 8, int64_t nh_kv = 1,
@@ -4563,7 +4574,7 @@ struct test_flash_attn_ext_top_k : public test_case {
         ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hsv, n_kv, nh_kv, 1);
         ggml_set_name(v, "v");
 
-        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/sqrtf((float) hsk), 0.0f, 0.0f);
+        out = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/sqrtf((float) hsk), 0.0f, 0.0f);
         ggml_flash_attn_ext_set_n_kv_max(out, int32_t(n_blk*n_top + n_extra));
         ggml_set_name(out, "out");
 
