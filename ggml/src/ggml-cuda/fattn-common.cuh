@@ -1466,6 +1466,8 @@ void launch_fattn(
 
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
+    // lives as long as the launch: a null row stands in for a mask the ids made redundant
+    ggml_tensor mask_no_bias;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -1481,12 +1483,11 @@ void launch_fattn(
         int32_t * counts = KV_max.ptr + size_t(n_kv_max)*n_lists;
         // a one-query tile of a top-k selection has its list in the selection's own ids, and the mask
         // rows then hold nothing the attention needs: swap them for a null row, so it reads no mask
-        ggml_tensor mask_no_bias;
         const bool from_ids = ggml_cuda_flash_attn_ext_qsa_sparse_ids(mask, KV_max.ptr, counts, ncols1,
                 Q->ne[1], n_kv_max, main_stream);
         if (from_ids) {
-            mask_no_bias     = *mask;
-            mask_no_bias.data = nullptr;
+            mask_no_bias       = *mask;
+            mask_no_bias.data  = nullptr;
             mask_no_bias.nb[1] = mask_no_bias.nb[2] = mask_no_bias.nb[3] = 0;
             mask = &mask_no_bias;
         } else if (n_chunks > 1) {

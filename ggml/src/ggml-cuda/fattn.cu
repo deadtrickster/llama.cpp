@@ -273,6 +273,36 @@ static bool ggml_cuda_qsa_selection_zero_base(const ggml_tensor * sel) {
     return base != nullptr && base->op == GGML_OP_FILL && ggml_get_op_params_f32(base, 0) == 0.0f;
 }
 
+// the selection whose ids stand in for this mask, or null when they cannot: this is the one place that
+// decides it, so a marked mask is written back whenever the answer is null
+static const ggml_tensor * ggml_cuda_qsa_ids_selection(const ggml_tensor * mask, const int64_t n_queries) {
+    if (mask == nullptr || mask->ne[2] != 1 || n_queries < 1) {
+        return nullptr;
+    }
+    const ggml_tensor * sel = ggml_cuda_qsa_selection(mask);
+    if (sel == nullptr || !ggml_cuda_qsa_selection_zero_base(sel)) {
+        return nullptr;
+    }
+    const ggml_tensor * top_k = sel->src[1];
+    if (top_k == nullptr || top_k->type != GGML_TYPE_I32) {
+        return nullptr;
+    }
+    // one list per query: the mask's rows have to be the selection's rows, flattened
+    if (n_queries*mask->ne[3] != ggml_nrows(top_k)) {
+        return nullptr;
+    }
+    const int n_top   = int(top_k->ne[0]);
+    const int n_blk   = sel->src[3] ? int(sel->src[3]->ne[0]) : 0;
+    const int n_extra = sel->src[4] ? int(sel->src[4]->ne[0])  : 0;
+    const int n_cand  = (n_blk > 0 ? n_blk : 1)*n_top + n_extra;
+
+    int n_sort = 1;
+    while (n_sort < n_cand) {
+        n_sort <<= 1;
+    }
+    return n_cand >= 1 && n_sort <= GGML_CUDA_QSA_IDS_MAX_CAND ? sel : nullptr;
+}
+
 // builds the sparse list of a one-query tile from the selection's ids; false leaves the caller on the
 // scan, so a shape this does not cover costs nothing but the check
 bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
@@ -282,11 +312,11 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     GGML_UNUSED_VARS(mask, indices, counts, ncols1, n_queries, n_kv_max, stream);
     return false;
 #else
-    if (!ggml_cuda_qsa_sparse_ids_enabled() || ncols1 != 1 || n_queries < 1 || n_kv_max < 1) {
+    if (!ggml_cuda_qsa_sparse_ids_enabled() || ncols1 != 1 || n_kv_max < 1) {
         return false;
     }
-    const ggml_tensor * sel = ggml_cuda_qsa_selection(mask);
-    if (sel == nullptr || !ggml_cuda_qsa_selection_zero_base(sel) || mask->ne[2] != 1) {
+    const ggml_tensor * sel = ggml_cuda_qsa_ids_selection(mask, n_queries);
+    if (sel == nullptr) {
         return false;
     }
 
@@ -295,18 +325,10 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     const ggml_tensor * blocks = sel->src[3];
     const ggml_tensor * extra  = sel->src[4];
 
-    if (top_k == nullptr || top_k->type != GGML_TYPE_I32) {
-        return false;
-    }
-    // one list per query: the mask's rows have to be the selection's rows, flattened
-    if (int64_t(n_queries)*mask->ne[3] != ggml_nrows(top_k)) {
-        return false;
-    }
-
     const int n_top   = int(top_k->ne[0]);
     const int n_blk   = blocks ? int(blocks->ne[0]) : 0;
     const int n_extra = extra  ? int(extra->ne[0])  : 0;
-    const int n_cand  = (blocks ? n_blk : 1)*n_top + n_extra;
+    const int n_cand  = (n_blk > 0 ? n_blk : 1)*n_top + n_extra;
 
     int n_sort = 1;
     while (n_sort < n_cand) {
@@ -1470,6 +1492,10 @@ static bool ggml_cuda_qsa_ids_will_run(const int device, const ggml_tensor * dst
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * V = dst->src[2];
+
+    if (ggml_cuda_qsa_ids_selection(dst->src[3], Q->ne[1]) == nullptr) {
+        return false;
+    }
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
     const bool wide  = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(Q->ne[0], V->ne[0], 64/ncols2, ncols2);
