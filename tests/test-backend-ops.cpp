@@ -18733,6 +18733,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // GGML_CUDA_QSA_SPARSE_IDS at darwin's decode shape: the same graph with and without the marked
+    // rows, so the two arms differ only in the mask round-trip
+    for (int64_t nb : {1, 3}) {
+        test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, nb, 115200, 4, 2048, 64, 3));
+        test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, nb, 115200, 4, 2048, 64, 3, false, true));
+    }
 
     return test_cases;
 }
