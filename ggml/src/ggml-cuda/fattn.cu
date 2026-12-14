@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "top-k-mask.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -104,6 +105,271 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     ggml_cuda_pdl_lc();
 }
 #endif // !defined(GGML_USE_MUSA)
+
+#if !defined(GGML_USE_MUSA)
+
+// GGML_CUDA_QSA_SPARSE_IDS: the selection that built a mask row already names every column a scan of
+// it would find, so a one-query tile can gather from those ids and never touch the mask at all.
+#define GGML_CUDA_QSA_IDS_MAX_CAND 4096
+
+// The mask kernel writes the cells of every live pick and the extra cells into a dense row; this
+// collects the same cells into a list, sorts it and drops the repeats, which is exactly the set the
+// scan emits (each selected column once, ascending).
+template <int block_size>
+__launch_bounds__(block_size, 1)
+static __global__ void flash_attn_top_k_to_sparse_indices(
+        const int32_t * __restrict__ top_k, const float * __restrict__ score,
+        const int32_t * __restrict__ blocks, const int32_t * __restrict__ extra,
+        int32_t * __restrict__ indices_ptr, int32_t * __restrict__ counts_ptr,
+        const int n_top, const int n_pick, const int n_blk, const int n_extra, const int n_sort,
+        const int n_kv, const int n_kv_max, const int ne1, const int ne2,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    ggml_cuda_pdl_sync();
+
+    extern __shared__ int32_t cand[];
+    __shared__ int count;
+    __shared__ int total;
+
+    const int tid = threadIdx.x;
+
+    // the mask rows are the selection's own rows, flattened in the same order
+    const int64_t row = int64_t(blockIdx.y)*gridDim.x + blockIdx.x;
+    const int64_t i1  = row % ne1;
+    const int64_t i2  = (row/ne1) % ne2;
+    const int64_t i3  = row/(int64_t(ne1)*ne2);
+
+    const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+    const float   * score_row = score ? score + i1*ss1 + i2*ss2 + i3*ss3 : nullptr;
+    const int32_t * extra_row = extra ? extra + i1*se1 + i2*se2 + i3*se3 : nullptr;
+
+    if (tid == 0) {
+        count = 0;
+    }
+    __syncthreads();
+
+    // the mask kernel's predicate, cell for cell: a pick is live when its score clears -inf, and a
+    // cell outside the row is skipped
+    for (int j = tid; j < n_top; j += block_size) {
+        const int32_t p = top_k_row[j*sk0];
+        if (p < 0 || p >= n_pick) {
+            continue;
+        }
+        if (score_row && !(score_row[p*ss0] > -INFINITY)) {
+            continue;
+        }
+        if (blocks == nullptr) {
+            if (p < n_kv) {
+                cand[atomicAdd(&count, 1)] = p;
+            }
+            continue;
+        }
+        for (int k = 0; k < n_blk; ++k) {
+            const int32_t c = blocks[k*sb0 + int64_t(p)*sb1];
+            if (c >= 0 && c < n_kv) {
+                cand[atomicAdd(&count, 1)] = c;
+            }
+        }
+    }
+    for (int j = tid; j < n_extra; j += block_size) {
+        const int32_t c = extra_row[j*se0];
+        if (c >= 0 && c < n_kv) {
+            cand[atomicAdd(&count, 1)] = c;
+        }
+    }
+    __syncthreads();
+
+    for (int i = count + tid; i < n_sort; i += block_size) {
+        cand[i] = INT32_MAX;
+    }
+    __syncthreads();
+
+    // bitonic sort: the list has to come out ascending like the scan's, or the attention sums the
+    // same rows in another order
+    for (int k = 2; k <= n_sort; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n_sort; i += block_size) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int32_t a = cand[i];
+                    const int32_t b = cand[ixj];
+                    if (((i & k) == 0) == (a > b)) {
+                        cand[i]   = b;
+                        cand[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // one thread compacts: dropping a repeat needs the sorted predecessor, and the list is n_sel long
+    // where the scan walked n_kv columns
+    if (tid == 0) {
+        int32_t * indices = indices_ptr + row*n_kv_max;
+        int       n       = 0;
+        int32_t   prev    = -1;
+        for (int i = 0; i < n_sort && cand[i] != INT32_MAX; ++i) {
+            const int32_t c = cand[i];
+            if (c == prev) {
+                continue;
+            }
+            if (n < n_kv_max) {
+                indices[n] = c;
+            }
+            prev = c;
+            ++n;
+        }
+        total = min(n, n_kv_max);
+        counts_ptr[row] = total;
+    }
+    __syncthreads();
+
+    for (int i = total + tid; i < n_kv_max; i += block_size) {
+        indices_ptr[row*n_kv_max + i] = -1;
+    }
+    __syncthreads();
+
+    // the dependent grid reads indices, signal once the row is complete
+    ggml_cuda_pdl_lc();
+}
+#endif // !defined(GGML_USE_MUSA)
+
+// read per call, not once: the equivalence test runs both arms in one process
+static bool ggml_cuda_qsa_sparse_ids_enabled() {
+    const char * env = getenv("GGML_CUDA_QSA_SPARSE_IDS");
+    return env != nullptr && atoi(env) != 0;
+}
+
+static bool ggml_cuda_qsa_sparse_ids_debug() {
+    return getenv("GGML_CUDA_QSA_SPARSE_IDS_DEBUG") != nullptr;
+}
+
+// the selection node behind a mask, or null: only a reshape chain leaves the rows as the selection
+// wrote them
+static const ggml_tensor * ggml_cuda_qsa_selection(const ggml_tensor * mask) {
+    const ggml_tensor * t = mask;
+    for (int hop = 0; t != nullptr && hop < 4; ++hop) {
+        if (t->op == GGML_OP_TOP_K_MASK) {
+            return t;
+        }
+        if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW) {
+            return nullptr;
+        }
+        if (t->src[0] == nullptr || t->src[0]->ne[0] != t->ne[0]) {
+            return nullptr;
+        }
+        t = t->src[0];
+    }
+    return nullptr;
+}
+
+// A zero base row is what lets the ids stand in for the mask: a cell the base row hides is not in the
+// scan's list even when the selection picks it, so anything but a zero fill needs the scan.
+static bool ggml_cuda_qsa_selection_zero_base(const ggml_tensor * sel) {
+    const ggml_tensor * base = sel->src[0];
+    return base != nullptr && base->op == GGML_OP_FILL && ggml_get_op_params_f32(base, 0) == 0.0f;
+}
+
+// builds the sparse list of a one-query tile from the selection's ids; false leaves the caller on the
+// scan, so a shape this does not cover costs nothing but the check
+bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, const int32_t ncols1,
+        const int32_t n_queries, const int32_t n_kv_max, cudaStream_t stream) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(mask, indices, counts, ncols1, n_queries, n_kv_max, stream);
+    return false;
+#else
+    if (!ggml_cuda_qsa_sparse_ids_enabled() || ncols1 != 1 || n_queries < 1 || n_kv_max < 1) {
+        return false;
+    }
+    const ggml_tensor * sel = ggml_cuda_qsa_selection(mask);
+    if (sel == nullptr || !ggml_cuda_qsa_selection_zero_base(sel) || mask->ne[2] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * top_k  = sel->src[1];
+    const ggml_tensor * score  = sel->src[2];
+    const ggml_tensor * blocks = sel->src[3];
+    const ggml_tensor * extra  = sel->src[4];
+
+    if (top_k == nullptr || top_k->type != GGML_TYPE_I32) {
+        return false;
+    }
+    // one list per query: the mask's rows have to be the selection's rows, flattened
+    if (int64_t(n_queries)*mask->ne[3] != ggml_nrows(top_k)) {
+        return false;
+    }
+
+    const int n_top   = int(top_k->ne[0]);
+    const int n_blk   = blocks ? int(blocks->ne[0]) : 0;
+    const int n_extra = extra  ? int(extra->ne[0])  : 0;
+    const int n_cand  = (blocks ? n_blk : 1)*n_top + n_extra;
+
+    int n_sort = 1;
+    while (n_sort < n_cand) {
+        n_sort <<= 1;
+    }
+    if (n_cand < 1 || n_sort > GGML_CUDA_QSA_IDS_MAX_CAND) {
+        return false;
+    }
+
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+
+    const dim3 blocks_num((unsigned) n_queries, (unsigned) mask->ne[3], 1);
+    const dim3 block_dim(256, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, n_sort*sizeof(int32_t), stream);
+
+    ggml_cuda_kernel_launch(flash_attn_top_k_to_sparse_indices<256>, launch_params,
+            (const int32_t *) top_k->data,
+            score  ? (const float   *) score->data  : nullptr,
+            blocks ? (const int32_t *) blocks->data : nullptr,
+            extra  ? (const int32_t *) extra->data  : nullptr,
+            indices, counts,
+            n_top, blocks ? int(blocks->ne[1]) : score ? int(score->ne[0]) : int(mask->ne[0]),
+            n_blk, n_extra, n_sort,
+            int(mask->ne[0]), n_kv_max, int(top_k->ne[1]), int(top_k->ne[2]),
+            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+    CUDA_CHECK(cudaGetLastError());
+
+    // GGML_CUDA_QSA_SPARSE_IDS_DEBUG=1: run the scan of the mask into a second buffer and compare the
+    // two lists element by element. The claim is exact identity, so this is how it is checked.
+    if (ggml_cuda_qsa_sparse_ids_debug()) {
+        const size_t n_lists = size_t(n_queries)*mask->ne[3];
+        const size_t n_ints  = size_t(n_kv_max)*n_lists;
+        int32_t *    ref     = (int32_t *) malloc((n_ints + n_lists)*sizeof(int32_t));
+        int32_t *    mine    = (int32_t *) malloc((n_ints + n_lists)*sizeof(int32_t));
+
+        int32_t * ref_dev = nullptr;
+        CUDA_CHECK(cudaMalloc(&ref_dev, (n_ints + n_lists)*sizeof(int32_t)));
+        ggml_cuda_flash_attn_ext_compact_mask(mask, ref_dev, ref_dev + n_ints, n_queries, ncols1, n_kv_max, stream);
+        CUDA_CHECK(cudaMemcpyAsync(ref,  ref_dev,  (n_ints + n_lists)*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(mine, indices,  (n_ints + n_lists)*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        int bad = 0;
+        for (size_t i = 0; i < n_ints + n_lists && bad < 8; ++i) {
+            if (ref[i] != mine[i]) {
+                GGML_LOG_ERROR("qsa ids: mismatch at %zu: scan %d ids %d\n", i, ref[i], mine[i]);
+                ++bad;
+            }
+        }
+        GGML_LOG_ERROR("qsa ids: ne30 %lld n_queries %d n_kv_max %d n_cand %d -> %s\n",
+            (long long) mask->ne[0], n_queries, n_kv_max, n_cand, bad == 0 ? "IDENTICAL" : "DIFFERENT");
+        CUDA_CHECK(cudaFree(ref_dev));
+        free(ref);
+        free(mine);
+    }
+
+    return true;
+#endif // GGML_USE_MUSA
+}
 
 #if !defined(GGML_USE_MUSA)
 
@@ -1186,8 +1452,52 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// true when a mask carries the ids marker: its rows were never written, so only a dispatch that builds
+// its list from the selection's ids may go without them
+bool ggml_cuda_qsa_mask_pending(const ggml_tensor * mask) {
+    const ggml_tensor * sel = mask ? ggml_cuda_qsa_selection(mask) : nullptr;
+    return sel != nullptr && (sel->flags & GGML_TENSOR_FLAG_IDS_ONLY);
+}
+
+// The dispatches that build the list from the ids are the sparse MMA gathers of one query per tile.
+// Everything else reads the rows, so a marked mask has to be written back first - the question is put
+// to the same functions the dispatch itself puts it to.
+static bool ggml_cuda_qsa_ids_will_run(const int device, const ggml_tensor * dst) {
+    if (ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_MMA_F16) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * V = dst->src[2];
+
+    const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    const bool wide  = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(Q->ne[0], V->ne[0], 64/ncols2, ncols2);
+
+    // ncols1 == 1 is what gives every query its own list, and the wide sparse gather takes the others
+    return !(wide && Q->ne[1] > 32/ncols2) &&
+        ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(Q->ne[0], V->ne[0], 1, ncols2) &&
+        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2);
+}
+
+void ggml_cuda_qsa_mask_materialize(ggml_backend_cuda_context & ctx, const ggml_tensor * mask) {
+    const ggml_tensor * sel = mask ? ggml_cuda_qsa_selection(mask) : nullptr;
+    if (sel == nullptr || !(sel->flags & GGML_TENSOR_FLAG_IDS_ONLY)) {
+        return;
+    }
+    GGML_LOG_DEBUG("%s: the dispatch does not build its list from the ids, writing the selection's rows back\n", __func__);
+    ggml_cuda_op_top_k_mask(ctx, const_cast<ggml_tensor *>(sel));
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+
+    // a marked selection mask was never written: whatever reads its rows needs them first
+    const ggml_tensor * mask = dst->src[3];
+    if (ggml_cuda_qsa_mask_pending(mask) && !ggml_cuda_qsa_ids_will_run(ggml_cuda_get_device(), dst)) {
+        ggml_cuda_qsa_mask_materialize(ctx, mask);
+    }
+
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");

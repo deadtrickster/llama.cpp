@@ -367,8 +367,30 @@ The fix is in the backend, not the graph: at the FA node, when the mask is a `TO
 tile is one query wide (`ncols1 == 1`), build the index list from that node's own `top_k` / `score` /
 `blocks` / `extra` instead of scanning its row. The candidates, the visibility test and the ascending
 order are the same, so the list is identical to the scan's; only the number of bytes touched changes
-(`n_sel` ids and one bit per mask column of shared memory instead of 230 KB of mask). `GGML_CUDA_QSA_SPARSE_IDS=1`
-enables it; off by default until it is measured end to end.
+(`n_sel` ids instead of 230 KB of mask). `GGML_CUDA_QSA_SPARSE_IDS=1` enables it; off by default until
+it is measured end to end.
+
+What is in the tree (branch `pk/basalt-qsa-ids`):
+
+- The list comes from `flash_attn_top_k_to_sparse_indices` (`ggml/src/ggml-cuda/fattn.cu`): one block per
+  query, every cell of a live pick and every extra cell into shared memory, a bitonic sort, then one
+  thread drops the repeats, so each selected column is written once, ascending, capped at `n_kv_max` and
+  padded with -1 exactly as the scan does. The predicate is the mask kernel's, line for line.
+- It is only taken when the base row the selection starts from is a `FILL` of 0: a cell that row hides is
+  absent from the scan's list yet still a pick, so any other base row needs the scan.
+- The attention then reads no mask bytes at all. A listed cell adds the base row's value, 0.0, so the
+  sparse mask load writes a zero for a listed cell instead of reading one, and -inf for a padded entry
+  (`fattn-mma-f16.cuh`). The output is bit-identical: the same list, the same adds, the same zeros.
+- With the tree's own graph, `qwen4exp.cpp` marks a decode ubatch's selection `GGML_TENSOR_FLAG_IDS_ONLY`
+  (one query per list: `sel->ne[1] <= 4`), and the backend then skips the mask write entirely
+  (`top_k_mask_kernel`, 0.23 ms/step). Any dispatch that does not build its list from the ids writes the
+  rows back before it reads them (`ggml_cuda_flash_attn_ext`), so a marked mask can never be read unwritten.
+- `GGML_CUDA_QSA_SPARSE_IDS_DEBUG=1` builds both lists for every dispatch that takes the ids and compares
+  them element by element, printing `IDENTICAL` or the first mismatch, like `GGML_CUDA_SPARSE_SCAN_DEBUG`.
+  The sweep of shapes it is run over is `test_flash_attn_ext_top_k` in `tests/test-backend-ops.cpp`.
+
+The step-saving is owed a measurement on a card-1 window: card 2 cannot run darwin, and the scan's cost
+is latency rather than bandwidth, so only the share of the step transfers to sm_120.
 
 ### The GDN bucket
 

@@ -1049,6 +1049,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
+    // GGML_CUDA_QSA_SPARSE_IDS: a decode tile builds its sparse list from the selection's ids, so the
+    // rows are never read. Marked only where the tile is one query per list, which is what the backend
+    // needs; every other tile writes the rows back before it reads them.
+    const char * qsa_ids = getenv("GGML_CUDA_QSA_SPARSE_IDS");
+    if (qsa_ids != nullptr && atoi(qsa_ids) != 0 && sel->ne[1] <= 4) {
+        sel->src[0]->flags |= GGML_TENSOR_FLAG_IDS_ONLY;
+    }
+
     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
 
