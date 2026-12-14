@@ -12649,6 +12649,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 115200, 4, 2048, 64, 3, false, true));
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3, 115200, 4, 2048, 64, 3, false, true));
             test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 1, 8192, 1, 64, 4, 1, false, true));
+            // the shape the real model produces: 24 query heads over 2 kv heads, indexer.top_k 2048
+            // at kpool 4 (2051 candidates), at the 122368-wide pool a 122k prompt fills
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 24, 2, 1, 122368, 4, 30592, 512, 3));
+            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 24, 2, 1, 122368, 4, 30592, 512, 3, false, true));
         }
         // cells without scores (DSA)
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));
@@ -16863,11 +16867,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     // GGML_CUDA_QSA_SPARSE_IDS at darwin's decode shape: the same graph with and without the marked
-    // rows, so the two arms differ only in the mask round-trip
+    // rows, so the two arms differ only in the mask round-trip. Two candidate counts: the 259 of the
+    // card-1 trace's bench and the 2051 the real model's indexer.top_k 2048 at kpool 4 produces.
     for (int64_t nb : {1, 3}) {
         test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, nb, 115200, 4, 2048, 64, 3));
         test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, nb, 115200, 4, 2048, 64, 3, false, true));
     }
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 24, 2, 1, 122368, 4, 30592, 512, 3));
+    test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 24, 2, 1, 122368, 4, 30592, 512, 3, false, true));
 
     return test_cases;
 }
