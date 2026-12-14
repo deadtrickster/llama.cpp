@@ -30,7 +30,7 @@ PROMPT_TOKENS = 600    # ~10 MiB of state copied per suspension on this model
 GEN_TOKENS = 120
 N_CONV = 4             # four arrivals: one runs, three are suspended for each other
 CAP_MIB = 16           # one copy fits, two do not
-ARRIVE_S = 0.15
+ARRIVE_S = 0.02              # the box is idle now: 0.15 s let each generation finish before the next arrived
 
 SENTENCE = (
     "Once upon a time in a land far away, there lived a brave knight "
@@ -48,6 +48,20 @@ SLOT    = re.compile(r"id\s+\d+ \| task (\d+) \|")
 WROTE_DOWN = re.compile(r"\[host-ram\] wrote task (\d+)'s ([0-9.]+) MiB")
 OVER_CAP   = re.compile(r"\[pool-suspend\] over the (\d+) MiB ceiling")
 
+# the other half of the write-down contract: spill() refused to name an entry (the disk already holds this
+# conversation under covered_release), so nothing was written and the copy stays in RAM
+COVERED_BY_DISK = re.compile(r"(\d+) tokens of this conversation are already on disk")
+DID_NOT_LAND    = re.compile(r"\[pool-suspend\] over the \d+ MiB ceiling .*the write-down did not land")
+# the written-down record a suspended generation named was gone when it came back to the pool: the prompt is
+# processed again instead of the waiter being answered with an error
+STATE_GONE      = re.compile(r"restore: task (\d+)'s state is gone \(\d+\)")
+REPREFILLED     = re.compile(r"prefilling the prompt again for sequence \d+")
+RESTORE_FAILED  = re.compile(r"failed to restore (?:target|draft) KV state|error loading state|"
+                             r"invalid seq_id-agnostic kv cell|cannot restore")
+# what a record of a model with row groups logged when the write-down split it: the rows went to the packs
+ROW_GROUPS      = re.compile(r"\+ (\d+) of (\d+) row groups new")
+GROUPED_RESTORE = re.compile(r"restored task (\d+) under sequence \d+ .* (\d+) row groups and [0-9.]+ MiB read from its record")
+
 
 def supports_flag(flag: str) -> bool:
     """a release without the flag must still be measurable: the test drops it and the assertion does the talking"""
@@ -57,7 +71,7 @@ def supports_flag(flag: str) -> bool:
     return re.search(re.escape(flag) + r"(?![\w-])", out) is not None
 
 
-def _mk(log_path: str, kv_dir: str | None) -> ServerProcess:
+def _mk(log_path: str, kv_dir: str | None, **kw) -> ServerProcess:
     sp = ServerPreset.tinygemma3()
     sp.n_slots = N_CONV
     sp.n_ctx = POOL
@@ -77,6 +91,8 @@ def _mk(log_path: str, kv_dir: str | None) -> ServerProcess:
     sp.pool_suspend_host_max_mib = CAP_MIB if supports_flag("--pool-suspend-host-max-mib") else None
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS}
     sp.log_path = log_path
+    for k, v in kw.items():
+        setattr(sp, k, v)
     return sp
 
 
@@ -247,3 +263,228 @@ def _pool_lines(log: str) -> str:
     """the lines that say what the pool did, so a failed assertion says why"""
     return "\n".join(ln[:220] for ln in log.splitlines()
                      if any(k in ln for k in ("suspend", "offload", "resum", "pool-suspend", "KV pool full")))
+
+
+def _contended(sp: ServerProcess, prompts: list[str], n_conv: int) -> dict[int, dict]:
+    """one request per slot, arriving ARRIVE_S apart: each arrival suspends the generation holding the pool"""
+    out: dict[int, dict] = {}
+    lock = threading.Lock()
+
+    def go(i: int) -> None:
+        body = _complete(sp, prompts[i], i)
+        with lock:
+            out[i] = body
+
+    threads = []
+    for i in range(n_conv):
+        th = threading.Thread(target=go, args=(i,))
+        th.start()
+        threads.append(th)
+        time.sleep(ARRIVE_S)
+    for th in threads:
+        th.join(timeout=600)
+    assert not any(th.is_alive() for th in threads), "a request never came back: the pool stranded it"
+    return out
+
+
+# --cache-wt-tokens past the prompt: nothing is written during the prefill chunks, and the forced write at the
+# reply's end is the one record the conversation leaves on the disk
+WT_PAST_PROMPT = 700
+
+
+def test_a_write_down_the_disk_already_covers_keeps_the_copy(tmp_path):
+    """The second lifetime of a cache directory holds its records as unnamed index entries (uid 0, spilled and not
+    resident). The cap then asks the write-down for a copy of the very conversation the disk already covers, and
+    spill() refuses under covered_release - returns 0 without naming an entry. A write-down must not read that as
+    a landed write: the search by uid 0 found the first indexed record, the sequence gave its bytes back for
+    nothing and the resume of it logged 'failed to restore target KV state (0 bytes)' (soak 20261214-005627,
+    lifetime 1, six tasks). It keeps the copy instead, the ceiling is taken over, and the waiter is served."""
+    kv = str(tmp_path / "kv")
+    os.makedirs(kv)
+    log0 = str(tmp_path / "covered-0.log")
+    log1 = str(tmp_path / "covered-1.log")
+
+    # lifetime 0: the conversation's reply end writes its one record, with --cache-wt-tokens past the prompt so no
+    # chunk boundary writes a record of its own
+    sp = _mk(log0, kv, cache_wt_tokens=WT_PAST_PROMPT)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompts = [_prompt_of(sp, PROMPT_TOKENS) for _ in range(N_CONV)]
+        alone = [_complete(sp, prompts[i], i) for i in range(N_CONV)]
+    finally:
+        sp.stop()
+    assert any(f.endswith(".spill") for f in os.listdir(kv)), (
+        "the first lifetime wrote no record the second one could find covered: " + _pool_lines(_log(log0)))
+
+    # lifetime 1 over the same cache dir
+    sp = _mk(log1, kv, cache_wt_tokens=WT_PAST_PROMPT)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompts = [_prompt_of(sp, PROMPT_TOKENS) for _ in range(N_CONV)]
+        contended = _contended(sp, prompts, N_CONV)
+        log = _log(log1)
+    finally:
+        sp.stop()
+
+    assert "indexed " in log and "cache entries from disk" in log, (
+        "the restart indexed nothing, so there was no unnamed record for a refused write-down to land on\n" + _pool_lines(log))
+    assert COVERED_BY_DISK.search(log), (
+        "no write-down met the record the disk already holds: the covered path was not reached\n" + _pool_lines(log))
+    assert DID_NOT_LAND.search(log), (
+        "the cap refused a write-down without saying so: the copy should have been taken over the ceiling\n"
+        + _pool_lines(log))
+    assert not RESTORE_FAILED.search(log), (
+        "a written-down generation failed to come back\n" + _pool_lines(log))
+    for i, body in contended.items():
+        assert body["content"] == alone[i]["content"], (
+            f"conversation {i} diverged after a write-down was refused and its copy kept")
+
+
+def test_a_state_whose_record_is_gone_is_prefilled_again(tmp_path):
+    """--cache-disk 1 drops the record the write-down just wrote, so the sequence's uid names an entry that is no
+    longer in the tier when the pool has room for it again. Nothing can be installed under the id: the prompt is
+    processed again (the answer is the one an uninterrupted turn gives) rather than the restore failing into a
+    500 for the waiter."""
+    kv = str(tmp_path / "kv")
+    os.makedirs(kv)
+    log = str(tmp_path / "gone.log")
+    sp = _mk(log, kv)
+    sp.cache_disk = 1   # an 11 MiB record is over this budget, and the next trim pass drops it
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompts = [_prompt_of(sp, PROMPT_TOKENS) for _ in range(N_CONV)]
+        alone = [_complete(sp, prompts[i], i) for i in range(N_CONV)]
+        contended = _contended(sp, prompts, N_CONV)
+        text = _log(log)
+    finally:
+        sp.stop()
+
+    assert WROTE_DOWN.search(text), (
+        "no write-down landed, so no record could go missing: " + _pool_lines(text))
+    assert STATE_GONE.search(text), (
+        "the dropped record was not reported gone on the resume: the path proved nothing\n" + _pool_lines(text))
+    assert REPREFILLED.search(text), (
+        "a state whose record is gone was not prefilled again\n" + _pool_lines(text))
+    assert not RESTORE_FAILED.search(text), (
+        "a state whose record is gone still went through a failing restore\n" + _pool_lines(text))
+    for i, body in contended.items():
+        assert body["timings"]["predicted_n"] == GEN_TOKENS, (
+            f"conversation {i} stopped at {body['timings']['predicted_n']} of {GEN_TOKENS} tokens after its record went missing")
+        assert body["content"] == alone[i]["content"], (
+            f"conversation {i} diverged after its record went missing and was prefilled again")
+
+
+# ---- the write-down of a model whose KV has row groups --------------------------------------------------
+# spill() splits such a state into windows: the rows go to the packs and the record keeps only what a span cannot
+# carry (25.1 MiB against a 221.7 MiB state in the 4B soak). The resume of that record must install it through the
+# row groups - install_groups() - the way a cached prompt's restore does. Handing the partial to the whole-state
+# reader is what failed in soak 20261214-005627 lifetime 0 with 'invalid seq_id-agnostic kv cell' and
+# 'failed to restore target KV state (26346076 bytes)' (the partial's size, 25.126 MiB), twice each.
+GROUPED_MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
+GROUPED_POOL    = 2048   # cells: one conversation fits, a second finds the pool full and takes a copy
+GROUPED_PROMPT  = 1500   # tokens: a copy is a few tenths of a MiB
+GROUPED_N_CONV  = 5
+GROUPED_CAP_MIB = 1      # below the sum of the copies the arrivals hold, so the oldest is written down
+
+
+def _mk_grouped(log_path: str, kv_dir: str) -> ServerProcess:
+    if not os.path.exists(GROUPED_MODEL):
+        pytest.skip(f"test model with row groups not available: {GROUPED_MODEL}")
+    sp = ServerProcess()
+    sp.model_file = GROUPED_MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "qwen4exp"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 2
+    sp.n_slots = GROUPED_N_CONV
+    sp.n_ctx = GROUPED_POOL
+    # the dummy is trained at 256 tokens and the server caps a seat there; a conversation cannot oversubscribe
+    # the pool inside that, and the cap's rung needs one that does
+    sp.override_kv = f"qwen4exp.context_length=int:{GROUPED_POOL}"
+    sp.n_batch = 32
+    sp.n_ubatch = 32
+    sp.n_predict = 0
+    sp.temperature = 0.0
+    sp.kv_unified = True
+    sp.pool_static = True
+    sp.cache_ram = 64
+    sp.cache_disk = 512
+    sp.slot_save_path = kv_dir
+    sp.cache_group_tokens = 32
+    # no write-through at a reply's end: the alone runs below would put a record of the whole conversation on
+    # the disk, and the write-down of the suspended generation would be refused as covered instead of landing
+    sp.cache_write_at_reply_end = "off"
+    sp.pool_admit = "quantum"
+    sp.pool_turn_tokens = 0
+    sp.pool_suspend_host_max_mib = GROUPED_CAP_MIB if supports_flag("--pool-suspend-host-max-mib") else None
+    sp.env = {"CUDA_VISIBLE_DEVICES": ""}
+    sp.log_path = log_path
+    return sp
+
+
+def _grouped_prompt(sp: ServerProcess, i: int, n_tokens: int) -> str:
+    # a distinct head per conversation: identical prompts would let one write-down's record supersede another's
+    r = sp.make_request("POST", "/tokenize", data={"content": SENTENCE})
+    assert r.status_code == 200
+    per = len(r.body["tokens"])
+    assert per > 0
+    return f"Conversation {i}: " + SENTENCE * (n_tokens // per + 1)
+
+
+def test_a_written_down_record_split_into_row_groups_comes_back_through_its_rows(tmp_path):
+    """The write-down of a generation on a model whose KV has row groups lands as a grouped record: its rows are
+    in the packs, its payload is the part a span cannot carry. The resume must install that record through its
+    row groups, not read the partial payload as a whole state - which the whole-state reader refused with
+    'invalid seq_id-agnostic kv cell' and threw the conversation away. Every request comes back with the answer
+    it gave on an idle pool."""
+    kv = str(tmp_path / "kv")
+    os.makedirs(kv)
+    log = str(tmp_path / "grouped.log")
+
+    # the reference answers on an idle pool, from a cache dir of their own so no record written here can answer
+    # for the contended run
+    ref_kv = str(tmp_path / "ref-kv")
+    os.makedirs(ref_kv)
+    ref_log = str(tmp_path / "grouped-ref.log")
+    sp = _mk_grouped(ref_log, ref_kv)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompts = [_grouped_prompt(sp, i, GROUPED_PROMPT) for i in range(GROUPED_N_CONV)]
+        alone = [_complete(sp, prompts[i], i) for i in range(GROUPED_N_CONV)]
+    finally:
+        sp.stop()
+
+    # the contended run has no record of these conversations on its disk, so the cap's write-down of the oldest
+    # copy is the first write of one - and on this model that write is the grouped shape
+    sp = _mk_grouped(log, kv)
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompts = [_grouped_prompt(sp, i, GROUPED_PROMPT) for i in range(GROUPED_N_CONV)]
+        contended = _contended(sp, prompts, GROUPED_N_CONV)
+        text = _log(log)
+    finally:
+        sp.stop()
+
+    assert WROTE_DOWN.search(text), (
+        "no write-down landed, so no grouped record was ever written: " + _pool_lines(text))
+    assert ROW_GROUPS.search(text), (
+        "the write-down landed as a whole state: the grouped shape was not reached\n" + _pool_lines(text))
+    assert GROUPED_RESTORE.search(text), (
+        "a written-down record was not installed through its row groups\n" + _pool_lines(text))
+    assert not RESTORE_FAILED.search(text), (
+        "a grouped record's partial payload reached the whole-state reader\n" + _pool_lines(text))
+    assert not COVERED_BY_DISK.search(text) and not STATE_GONE.search(text), (
+        "another write-down path answered here: the grouped install proved nothing\n" + _pool_lines(text))
+    for i, body in contended.items():
+        assert body["timings"]["predicted_n"] == GEN_TOKENS, (
+            f"conversation {i} stopped at {body['timings']['predicted_n']} of {GEN_TOKENS} tokens")
+        assert body["content"] == alone[i]["content"], (
+            f"conversation {i} diverged after its grouped record was restored")
