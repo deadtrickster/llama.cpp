@@ -4055,10 +4055,26 @@ private:
 
         const size_t held = s.data_tgt.size() + s.data_dft.size();
 
-        prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_EVICT);
+        const size_t staged = prompt_cache->spill(*cur, /*release_ram*/ true, L2_WEAR_EVICT);
 
-        // spill() is what names the entry, so the uid to find it by afterwards is the one it left
+        // spill() names the entry only once it has a job to submit: it returns 0 without naming anything when the
+        // disk already covers this conversation, when what the entry holds cannot be written whole, when its tokens
+        // would not serialize. The uid is then 0 - and an entry with no uid is not this sequence's record, it is
+        // the first unnamed entry in the list (every one index_disk() built is unnamed), so searching the list by
+        // that uid found a record some other conversation had written and cleared the bytes behind it. A write-down
+        // is accepted only for the entry spill() named and wrote; anything else keeps the host copy, as it always
+        // did, and the entry adopt() just added goes with it: it shares the sequence's buffers by reference, so an
+        // entry no write ever names would hold them mapped past the give-back the write-down was about
         const uint64_t uid = cur->uid;
+        if (staged == 0 || uid == 0) {
+            for (auto it = prompt_cache->states.begin(); it != prompt_cache->states.end(); ++it) {
+                if (&*it == cur) {
+                    prompt_cache->erase(it);
+                    break;
+                }
+            }
+            return 0;
+        }
 
         prompt_cache->wait_write(*cur);   // cur is dead after the release, and nothing below reads it
 
@@ -4072,7 +4088,7 @@ private:
         }
 
         if (!landed) {
-            return 0;
+            return 0;   // the write did not land: the sequence keeps the bytes it has
         }
 
         s.cache_uid = uid;
@@ -4087,20 +4103,50 @@ private:
         return held;
     }
 
-    // [host-ram] the state a budget pass wrote down, read back into the vectors the resume installs from: the entry
-    // is the one the shed named, and what it costs is the record's own read
-    bool seq_restore_from_cache(server_sequence & s) {
-        if (prompt_cache == nullptr) {
-            return false;
+    // [host-ram] what the record a write-down named has for the resume
+    enum seq_cache_restore {
+        SEQ_CACHE_TRANSIENT,   // the read failed and the record is still there: the resume pass retries
+        SEQ_CACHE_WHOLE,       // the bytes are in the sequence's vectors, for the whole-state install the caller does
+        SEQ_CACHE_GROUPED,     // the grouped shape: install_groups() has put the state under the sequence id already
+        SEQ_CACHE_LOST,        // the entry is gone, holds no state, or would not install: the prompt is prefilled again
+    };
+
+    // [host-ram] the state a budget pass wrote down, read back into the resume: the entry is the one the write-down
+    // named, and what it costs is the record's own read. The prompt cache is read by uid only - a uid of 0 is no
+    // entry (the write-down is not accepted without one), never the first unnamed record in the list
+    seq_cache_restore seq_restore_from_cache(server_sequence & s, llama_seq_id id, size_t & bytes_in, size_t & groups_in) {
+        if (prompt_cache == nullptr || s.cache_uid == 0) {
+            return SEQ_CACHE_LOST;
         }
 
-        for (auto & st : prompt_cache->states) {
+        for (auto it = prompt_cache->states.begin(); it != prompt_cache->states.end(); ++it) {
+            server_prompt_cache_state & st = *it;
             if (st.uid != s.cache_uid) {
                 continue;
             }
 
-            if (prompt_cache->unspill(st) != server_prompt_cache::L2_READ_OK) {
-                return false;   // transient: the resume pass retries and the record is still there
+            const auto read = prompt_cache->unspill(st);
+            if (read == server_prompt_cache::L2_READ_TRANSIENT) {
+                return SEQ_CACHE_TRANSIENT;   // the resume pass retries and the record is still there
+            }
+            if (read != server_prompt_cache::L2_READ_OK) {
+                return SEQ_CACHE_LOST;        // corrupt or gone: nothing here will ever install
+            }
+
+            // [wear] a grouped record keeps its rows in the packs and `data.main` is only what a span cannot carry.
+            // That blob is not a state: read as one its section table names cells that are not there (production:
+            // "invalid seq_id-agnostic kv cell", then 1090 failed restores of the same 68777192 bytes), so the
+            // resume takes the row-group install a cached prompt's restore takes and the conversation comes back
+            if (st.main_is_partial || !st.groups.empty()) {
+                if (!prompt_cache->install_groups(it, ctx_tgt, ctx_dft, id, nullptr)) {
+                    SRV_WRN("[host-ram] task %d's record would not install from its %zu row groups under sequence %d\n",
+                            s.task->id, st.groups.size(), id);
+                    return SEQ_CACHE_LOST;
+                }
+
+                bytes_in  = st.spill_bytes;
+                groups_in = st.groups.size();
+                return SEQ_CACHE_GROUPED;
             }
 
             if (st.data.main.size() > 0) {
@@ -4112,10 +4158,71 @@ private:
                 std::memcpy(s.data_dft.data(), st.data.drft.data(), st.data.drft.size());
             }
 
-            return !s.data_tgt.empty();
+            bytes_in = s.data_tgt.size() + s.data_dft.size();
+            return s.data_tgt.empty() ? SEQ_CACHE_LOST : SEQ_CACHE_WHOLE;
         }
 
-        return false;
+        return SEQ_CACHE_LOST;   // the record the write-down named is no longer in the tier
+    }
+
+    // [host-ram] the state a generation was written down to is gone - its record was released under a newer one,
+    // evicted, read back corrupt, or never held a whole state. The waiter is not answered with an error and the
+    // conversation is not lost: nothing is in the KV under the id any more, so the prompt is processed again, the
+    // way a prompt-cache miss is served, and the generation continues from that state. Costs a prefill; the answer
+    // is the one the uninterrupted turn gives
+    void seq_reprefill(server_sequence & s) {
+        s.cache_uid = 0;
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+
+        // the cells the prompt's tokens and the checkpoints stood for are gone with the id: the prompt loop has to
+        // find nothing cached and evaluate the whole prompt from position 0 (a kept prefix would be read as in the
+        // KV and never computed)
+        s.prompt.clear();
+        s.prompt.pinned_n_tokens.clear();
+        s.prompt.turn_start_n_tokens.clear();
+        s.prompt.deep_reuse = false;
+        s.wt_n_tokens       = 0;
+        s.wt_n_whole        = 0;
+        s.wt_n_recorded     = 0;
+        s.wt_ckpt_depth     = 0;
+        s.wt_pending_tokens = 0;
+        s.wt_pending_due_ms = 0;
+        s.wt_groups.clear();
+        s.wt_draft_groups.clear();
+
+        // a turn that was generating starts again from its prompt: what it had generated is not continued across a
+        // state that is not there, so its text, its sampler and its counts start from the prompt as a new launch's
+        s.generated = {};
+        s.generated_tokens.clear();
+        s.generated_token_probs.clear();
+        s.has_new_line           = false;
+        s.truncated              = false;
+        s.stop                   = STOP_TYPE_NONE;
+        s.stopping_word.clear();
+        s.n_sent_text            = 0;
+        s.last_nl_pos            = 0;
+        s.sampled                = LLAMA_TOKEN_NULL;
+        s.spec_draft.clear();
+        s.spec_prompt.clear();
+        s.spec_i_batch.clear();
+        s.spec_ckpt.clear();
+        s.spec_off               = false;
+        s.spec_is_replay         = false;
+        s.json_schema            = json();
+        s.stats                  = {};
+        s.n_accepted_per_pos.clear();
+        s.n_draft_pos_attempt.clear();
+        s.n_decoded_at_suspend   = 0;
+        s.n_cells_dft            = 0;
+        s.next_yield_at          = 0;
+        s.n_resume_failures      = 0;
+        s.t_next_resume_ms       = 0;
+
+        // back through the prompt loop, not the generation one: seat_acquire() puts the seat in STARTED
+        s.in_prefill = true;
     }
 
     // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
@@ -4198,24 +4305,52 @@ private:
         GGML_ASSERT(s.offloaded() && s.mid_flight());
 
         // a budget pass wrote this state down and gave its bytes back: it comes back out of the entry it named,
-        // which is the record's own read and never a second sampling of anything. A miss is the resume pass's
-        // retry, and the state it wants is still on disk
-        if (s.data_tgt.empty() && s.cache_uid != 0 && !seq_restore_from_cache(s)) {
-            SRV_WRN("restore: task %d's state is not in the entry the host budget wrote it to (%llu)\n",
+        // which is the record's own read and never a second sampling of anything. A read that failed while the
+        // record is still there is the resume pass's retry; a record that is gone, holds no state or would not
+        // install has nothing to install under the id, and the prompt is processed again from the start
+        size_t shed_bytes  = 0;
+        size_t shed_groups = 0;
+        seq_cache_restore shed = SEQ_CACHE_WHOLE;
+        if (s.data_tgt.empty()) {
+            shed = s.cache_uid != 0 ? seq_restore_from_cache(s, id, shed_bytes, shed_groups) : SEQ_CACHE_LOST;
+        }
+        if (shed == SEQ_CACHE_TRANSIENT) {
+            SRV_WRN("restore: task %d's state is not in the entry the host budget wrote it to (%llu) yet\n",
                     s.task->id, (unsigned long long) s.cache_uid);
             return false;
         }
-
-        if (llama_state_seq_set_data_ext(ctx_tgt, s.data_tgt.data(), s.data_tgt.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
-            SRV_ERR("restore: failed to restore target KV state (%zu bytes) for task %d\n", s.data_tgt.size(), s.task->id);
-            // an id past the ceiling (the restore failed for that very reason) has nothing to clear, and
-            // common_memory::seq_rm aborts on it
-            if ((uint32_t) id < seq_ceiling()) {
-                seq_mem.seq_rm(id, -1, -1);
-            }
-            return false;
+        if (shed == SEQ_CACHE_LOST) {
+            // a write-down is accepted only for a record that landed, so this is the state itself gone (released,
+            // evicted, unreadable) and never a uid of 0 taken for one: nothing is installed, and the id the pool
+            // was asked for is given the prompt the normal way instead of the waiter being answered with an error
+            SRV_WRN("restore: task %d's state is gone (%llu) - prefilling the prompt again for sequence %d\n",
+                    s.task->id, (unsigned long long) s.cache_uid, id);
+            seq_reprefill(s);
+            s.seq_id = id;
+            return true;
         }
-        if (ctx_dft && !s.data_dft.empty()) {
+
+        // a grouped install put the target's rows, the state a span cannot carry and the draft's half under `id`
+        // already. Handing that record's partial blob to the whole-state reader is what refused it and threw the
+        // conversation away, so both installs below are skipped for it
+        if (shed != SEQ_CACHE_GROUPED) {
+            if (s.data_tgt.empty() ||
+                llama_state_seq_set_data_ext(ctx_tgt, s.data_tgt.data(), s.data_tgt.size(), id,
+                        LLAMA_STATE_SEQ_FLAGS_NONE) == 0) {
+                SRV_ERR("restore: failed to restore target KV state (%zu bytes) for task %d\n", s.data_tgt.size(), s.task->id);
+                // an id past the ceiling (the restore failed for that very reason) has nothing to clear, and
+                // common_memory::seq_rm aborts on it
+                if ((uint32_t) id < seq_ceiling()) {
+                    seq_mem.seq_rm(id, -1, -1);
+                }
+                // the bytes are in hand and do not install: nothing a retry would change, so the prompt is
+                // processed again rather than the waiter failing on a state that never will
+                seq_reprefill(s);
+                s.seq_id = id;
+                return true;
+            }
+        }
+        if (shed != SEQ_CACHE_GROUPED && ctx_dft && !s.data_dft.empty()) {
             // [draft-price] test hook: every CPU model here has one geometry, so a draft half that does not fit
             // while the target's does cannot be produced from outside the process any other way
             static const bool test_dft_fail = getenv("LLAMA_SERVER_DRAFT_RESTORE_TEST") != nullptr;
@@ -4242,8 +4377,10 @@ private:
             }
         }
 
-        SRV_INF("restored task %d under sequence %d (%.1f MiB target + %.1f MiB draft state)\n",
-                s.task->id, id, s.data_tgt.size() / 1048576.0, s.data_dft.size() / 1048576.0);
+        SRV_INF("restored task %d under sequence %d (%.1f MiB target + %.1f MiB draft state%s)\n",
+                s.task->id, id, s.data_tgt.size() / 1048576.0, s.data_dft.size() / 1048576.0,
+                shed == SEQ_CACHE_GROUPED ? string_format(", %zu row groups and %.1f MiB read from its record",
+                        shed_groups, shed_bytes / 1048576.0).c_str() : "");
 
         s.seq_id = id;
         s.cache_uid = 0;   // the state is in the pool now, so nothing has to read that entry again
