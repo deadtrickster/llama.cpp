@@ -14218,6 +14218,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    // Darwin Q8_0 R3 projection in a weights buffer: decode and verify windows
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, 1, 2560, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, 3, 2560, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
@@ -16122,6 +16125,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int m : {24, 128}) {
         for (int n : {1, 3}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, m == 24 ? 16384 : 4096, {1, 1}, {1, 1}));
+        }
+    }
+    // Darwin R3 Q8_0 dense GEMV (weights buffer), the decode (n=1) and verify (n=2, 3) windows
+    for (const auto & mk : { std::pair<int64_t, int64_t>{ 10240, 2560 },  // attn_qkv
+                             std::pair<int64_t, int64_t>{ 12288, 2560 },  // attn_q
+                             std::pair<int64_t, int64_t>{  6144, 2560 },  // attn_gate
+                             std::pair<int64_t, int64_t>{  2560, 6144 },  // attn_output, ssm_out
+                             std::pair<int64_t, int64_t>{   640, 2560 },  // ffn_gate_shexp, ffn_up_shexp
+                             std::pair<int64_t, int64_t>{  2560,  640 },  // ffn_down_shexp
+                             std::pair<int64_t, int64_t>{ 320, 10240 },  // hc_attn_up, hc_ffn_up
+                             std::pair<int64_t, int64_t>{ 10240,  320 },  // hc_attn_down, hc_ffn_down
+                             std::pair<int64_t, int64_t>{ 248320, 2560 } }) { // output.weight, the LM head
+        for (int64_t n : {1, 2, 3}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
         }
     }
 
