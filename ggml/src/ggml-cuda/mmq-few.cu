@@ -498,7 +498,8 @@ static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
-        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs) {
+        const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
+        const bool pdl_early) {
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -662,9 +663,15 @@ static __global__ void mul_mat_q_few(
 
         ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
     }
-    cp_async_wait_all();
+    if (!pdl_early) {
+        cp_async_wait_all();
+    }
 
     ggml_cuda_pdl_lc();
+
+    if (pdl_early) {
+        cp_async_wait_all();
+    }
 
     // reduce the sums over the warps as one flat array
     if (ksplit) {
@@ -714,7 +721,7 @@ static __global__ void mul_mat_q_few(
 #else
     GGML_UNUSED_VARS(x, y_ptr, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_dst,
-        sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs);
+        sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, pdl_early);
     NO_DEVICE_CODE;
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
@@ -1066,13 +1073,6 @@ static __global__ void mul_mat_q_few_wmma(
 #endif // defined(AMD_WMMA_AVAILABLE)
 }
 
-// ggml_is_constant (static in ggml.c) on the tensor that a view points to
-static bool mmq_few_is_constant(const ggml_tensor * src0) {
-    const ggml_tensor * x_root = src0->view_src ? src0->view_src : src0;
-    return x_root->buffer && ggml_backend_buffer_get_usage(x_root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        !(x_root->flags & GGML_TENSOR_FLAG_PARAM);
-}
-
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
 template <ggml_type type, int ncg, int nmt, bool has_ids = false>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
@@ -1086,7 +1086,9 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids>), nbytes_shared);
 
-    const bool x_is_constant = mmq_few_is_constant(src0);
+    const bool x_is_constant = ggml_cuda_src0_is_constant(src0);
+    const bool pdl_early = ggml_cuda_mmvq_pdl_stage_chunks() > 0 &&
+        ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_HOPPER;
 
     const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
@@ -1096,7 +1098,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
-        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)), x_is_constant, pairs);
+        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)), x_is_constant, pairs, pdl_early);
 }
 
 static int mmq_few_ncg(const int64_t ncols) {
