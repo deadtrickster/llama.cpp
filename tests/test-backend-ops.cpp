@@ -1332,6 +1332,11 @@ struct test_case {
         GGML_UNUSED(ctx);
     }
 
+    // false: build_graph already holds the launches to repeat, so eval_perf must not append out again
+    virtual bool perf_repeat_out() {
+        return true;
+    }
+
     virtual size_t op_size(ggml_tensor * t) {
         size_t size = ggml_nbytes(t);
         // add source tensors
@@ -1735,22 +1740,24 @@ struct test_case {
         }
 
         // determine number of runs
-        int n_runs;
+        int n_runs = 1;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (op_flops(out) > 0) {
-            // based on flops
-            const uint64_t GFLOP = 1000 * 1000 * 1000;
-            const uint64_t target_flops_cpu =   8ULL * GFLOP;
-            const uint64_t target_flops_gpu = 100ULL * GFLOP;
-            uint64_t target_flops = is_cpu ? target_flops_cpu : target_flops_gpu;
-            n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_flops / op_flops(out)) + 1;
-        } else {
-            // based on memory size
-            const size_t GB = 1ULL << 30;
-            const size_t target_size_cpu =  8 * GB;
-            const size_t target_size_gpu = 32 * GB;
-            size_t target_size = is_cpu ? target_size_cpu : target_size_gpu;
-            n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
+        if (perf_repeat_out()) {
+            if (op_flops(out) > 0) {
+                // based on flops
+                const uint64_t GFLOP = 1000 * 1000 * 1000;
+                const uint64_t target_flops_cpu =   8ULL * GFLOP;
+                const uint64_t target_flops_gpu = 100ULL * GFLOP;
+                uint64_t target_flops = is_cpu ? target_flops_cpu : target_flops_gpu;
+                n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_flops / op_flops(out)) + 1;
+            } else {
+                // based on memory size
+                const size_t GB = 1ULL << 30;
+                const size_t target_size_cpu =  8 * GB;
+                const size_t target_size_gpu = 32 * GB;
+                size_t target_size = is_cpu ? target_size_cpu : target_size_gpu;
+                n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
+            }
         }
 
         // duplicate the op
@@ -16069,6 +16076,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #pragma optimize("", on)
 #endif
 
+// Two different dense GEMVs chained in one graph, as consecutive launches: PDL overlaps the second
+// kernel's ramp with the first kernel's tail. w1 is [k1, m1] and w2 is [m1, m2] with m2 == k1, so a
+// pair maps k1 -> m1 -> k1 and the chain repeats. attn_gate (k 2560, m 6144) then attn_output
+// (k 6144, m 2560) are such a pair at the darwin R3 shapes.
+struct test_mul_mat_chain : public test_case {
+    const ggml_type type_a;
+    const int64_t m1, k1, m2, n;
+    const int pairs;
+
+    test_mul_mat_chain(ggml_type type_a, int64_t m1, int64_t k1, int64_t m2, int64_t n, int pairs)
+        : type_a(type_a), m1(m1), k1(k1), m2(m2), n(n), pairs(pairs) {
+        GGML_ASSERT(m2 == k1);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, m1, k1, m2, n, pairs) + ",chain=1";
+    }
+
+    bool use_weight_context() override { return true; }
+    bool perf_repeat_out() override { return false; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return (uint64_t) pairs * 2 * n * (m1*k1 + m2*m1);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx_weights, type_a, k1, m1);
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx_weights, type_a, m1, m2);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k1, n);
+        for (int i = 0; i < pairs; ++i) {
+            cur = ggml_mul_mat(ctx, w1, cur);
+            cur = ggml_mul_mat(ctx, w2, cur);
+        }
+        return cur;
+    }
+};
+
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
@@ -16141,6 +16190,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
         }
     }
+    // two different R3 GEMVs chained per pair (attn_gate 6144x2560 then attn_output 2560x6144):
+    // consecutive different kernels, which the single-op cases cannot show
+    test_cases.emplace_back(new test_mul_mat_chain(GGML_TYPE_Q8_0, 6144, 2560, 2560, 1, 16));
+    test_cases.emplace_back(new test_mul_mat_chain(GGML_TYPE_Q8_0, 6144, 2560, 2560, 3, 16));
+    // attn_qkv 10240x2560 then a 2560x10240 projection: the qkv output width does not chain into
+    // attn_output's k of 6144, so the second weight keeps the attn_output row count with k = 10240
+    test_cases.emplace_back(new test_mul_mat_chain(GGML_TYPE_Q8_0, 10240, 2560, 2560, 1, 8));
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
