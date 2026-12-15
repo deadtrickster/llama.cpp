@@ -3390,6 +3390,11 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
 
+    // the window belongs to the draft context alone: the target's attention sees its whole KV
+    if (params.speculative.draft.window > 0) {
+        cparams.spec_draft_window = (uint32_t) params.speculative.draft.window;
+    }
+
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
 

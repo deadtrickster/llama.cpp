@@ -349,6 +349,9 @@ struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
+    // attention window of a draft context in cells, 0 = full, see --spec-draft-window
+    int32_t window = 0;
+
     bool adaptive_n_max = false; // shorten a sequence's draft length from its recent acceptance, see --spec-adaptive-n-max
 
     // Choose each round's draft depth by measured tokens per ms, over 1..min(this, n_max). 0 = off, see
