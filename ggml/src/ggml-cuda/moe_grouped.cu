@@ -10,34 +10,27 @@
 #include <algorithm>
 #include <cstdlib>
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 namespace {
 
 constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
 constexpr int kStageBlocks = 16;   // one warp pass over the K blocks
 constexpr int kBlockBytes = 36;    // sizeof(block_nvfp4)
-constexpr int kStageRowBytes = kStageBlocks * kBlockBytes;
+constexpr int kStageRowBytes = ((kStageBlocks * kBlockBytes + 8 + 15) / 16) * 16;
 constexpr int kMaxExperts = 1024;
 constexpr int kMaxEntries = 256;
 constexpr int kMaxGroups = kMaxEntries + 1;
 constexpr int kNC = 8;             // entries per weight pass on the bit-identical path
 constexpr int kUsedWords = kMaxExperts / 32;
+constexpr int kRowsPerItem = kWarps;
 
 struct W4 {
     int2 v0[2];
     int2 v1[2];
     float sf[2];
 };
-
-__device__ __forceinline__ bool row_valid(int row, int n_rows) {
-    return row >= 0 && row < n_rows;
-}
-
-}  // namespace
-
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-
-namespace {
 
 __device__ __forceinline__ void cp_async_w(void * dst, const void * src, int width) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -71,25 +64,6 @@ __device__ __forceinline__ void cp_async_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
 #endif
-}
-
-// One row-block chunk of one weight matrix (or the shared expert's) into shared memory.
-__device__ __forceinline__ void stage_chunk(uint8_t (*stage)[kStageRowBytes], const uint8_t * wbase, int row_base,
-                                            int nrows_valid, uint32_t s01, int b0, int bytes_row, int width,
-                                            int tid, int nt) {
-    if (bytes_row <= 0 || nrows_valid <= 0) {
-        return;
-    }
-    const int units = bytes_row / width;
-    const int total = nrows_valid * units;
-    const size_t row_stride = (size_t) s01 * kBlockBytes;
-    for (int u = tid; u < total; u += nt) {
-        const int r = u / units;
-        const int k = u - r * units;
-        const uint8_t * src = wbase + (size_t) (row_base + r) * row_stride + (size_t) b0 * kBlockBytes + (size_t) k * width;
-        uint8_t * dst = stage[r] + (size_t) k * width;
-        cp_async_w(dst, src, width);
-    }
 }
 
 __device__ __forceinline__ void load_w4(const block_nvfp4 * bq4, int kqs, W4 & w) {
@@ -157,7 +131,7 @@ __device__ __forceinline__ int block_excl_scan(int val, int * s_warp, int * s_to
     return s_warp[tid >> 5] + inc - val;
 }
 
-template <bool HAS_GATE>
+template <bool HAS_GATE, int STAGES>
 __global__ void __launch_bounds__(kThreads, 2)
 moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     __shared__ uint32_t s_used[kUsedWords];
@@ -173,7 +147,7 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     __shared__ int      s_any_invalid;
     __shared__ int      s_scan_total;
     __shared__ float    s_gacc[kWarps][HAS_GATE ? 2 : 1][kMaxEntries];
-    __shared__ __align__(16) uint8_t s_stage[2][HAS_GATE ? 2 : 1][kWarps][kStageRowBytes];
+    __shared__ __align__(16) uint8_t s_stage[kWarps][STAGES][HAS_GATE ? 2 : 1][kStageRowBytes];
 
     ggml_cuda_pdl_sync();
     const int tid = threadIdx.x;
@@ -254,7 +228,6 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         s_goff[ng] = s_scan_total;
     }
     __syncthreads();
-    const int n_groups = ng;
     for (int i = tid; i < n_entries; i += kThreads) {
         const int tok = i / n_used;
         const int slot = i - tok * n_used;
@@ -291,8 +264,8 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         }
     }
 
-    const int n_row_blocks = ((int) a.n_rows + kWarps - 1) / kWarps;
-    const int items = n_row_blocks * n_groups;
+    const int n_row_blocks = ((int) a.n_rows + kRowsPerItem - 1) / kRowsPerItem;
+    const int items = n_row_blocks * ng;
     const int nchunks = ((int) a.n_blocks + kStageBlocks - 1) / kStageBlocks;
     const int width = a.copy_width;
     const int kqs = 4 * (lane & 1);
@@ -300,11 +273,9 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     const float * x_bias = (const float *) a.fusion.x_bias;
     const float * gate_scale = (const float *) a.fusion.gate_scale;
     const float * gate_bias = (const float *) a.fusion.gate_bias;
+    const size_t row_stride_b = (size_t) a.s01 * kBlockBytes;
 
-    auto epilogue = [&](int idx, int row, bool row_ok, bool is_shared, int e, float result, float gate_value) {
-        if (!row_ok) {
-            return;
-        }
+    auto epilogue = [&](int idx, int row, bool is_shared, int e, float result, float gate_value) {
         const int tok = s_ent_tok[idx];
         const int slot = s_ent_slot[idx];
         if (!is_shared) {
@@ -332,160 +303,294 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         }
     };
 
-    for (int it = (int) blockIdx.x; it < items; it += (int) gridDim.x) {
+    const int wid = (int) blockIdx.x * kWarps + warp;
+    const int total_warps = (int) gridDim.x * kWarps;
+
+    // One chunk of one row of one item into this warp's stage buffer.
+    auto copy_chunk = [&](uint8_t * dst, const uint8_t * src, int bytes) {
+        const uintptr_t sa = (uintptr_t) src;
+        if (width == 16) {
+            const int pad = (sa & 15) == 8 ? 8 : 0;
+            int x = 0;
+            if (pad == 8) {
+                if (lane == 0) {
+                    cp_async_w(dst + 8, src, 8);
+                }
+                x = 8;
+            }
+            const int n16 = (bytes - x) / 16;
+            for (int u = lane; u < n16; u += 32) {
+                cp_async_w(dst + pad + x + (size_t) u * 16, src + x + (size_t) u * 16, 16);
+            }
+            x += n16 * 16;
+            if (bytes - x >= 8) {
+                if (lane == 0) {
+                    cp_async_w(dst + pad + x, src + x, 8);
+                }
+                x += 8;
+            }
+            if (bytes - x >= 4) {
+                if (lane == 0) {
+                    cp_async_w(dst + pad + x, src + x, 4);
+                }
+            }
+        } else {
+            const int units = bytes / width;
+            for (int u = lane; u < units; u += 32) {
+                cp_async_w(dst + (size_t) u * width, src + (size_t) u * width, width);
+            }
+            const int x = units * width;
+            if (bytes - x >= 4) {
+                if (lane == 0) {
+                    cp_async_w(dst + x, src + x, 4);
+                }
+            }
+        }
+    };
+
+    int pf_it = wid;
+    int pf_grp = 0;
+    int pf_rb = 0;
+    int pf_rows = 0;
+    int pf_r = 0;
+    int pf_c = 0;
+    const uint8_t * pf_up = nullptr;
+    const uint8_t * pf_g = nullptr;
+    bool pf_active = false;
+    auto pf_load_item = [&]() {
+        pf_active = pf_it < items;
+        if (!pf_active) {
+            return;
+        }
+        pf_grp = pf_it / n_row_blocks;
+        pf_rb = pf_it - pf_grp * n_row_blocks;
+        pf_rows = min(kRowsPerItem, (int) a.n_rows - pf_rb * kRowsPerItem);
+        const bool sh = s_gexp[pf_grp] < 0;
+        const int e2 = s_gexp[pf_grp];
+        pf_up = sh ? (const uint8_t *) a.fusion.shared_up
+                   : (const uint8_t *) a.src0 + (size_t) e2 * a.s02 * kBlockBytes;
+        if constexpr (HAS_GATE) {
+            pf_g = sh ? (const uint8_t *) a.fusion.shared_gate
+                      : (const uint8_t *) a.fusion.gate + (size_t) e2 * a.s02 * kBlockBytes;
+        }
+    };
+    auto advance_pf = [&]() {
+        ++pf_c;
+        if (pf_c >= nchunks) {
+            pf_c = 0;
+            ++pf_r;
+            if (pf_r >= pf_rows) {
+                pf_r = 0;
+                pf_it += total_warps;
+                pf_load_item();
+            }
+        }
+    };
+    auto prefetch_unit = [&](int st2) {
+        const int row2 = pf_rb * kRowsPerItem + pf_r;
+        const int b0 = pf_c * kStageBlocks;
+        const int bytes_row = min(kStageBlocks, (int) a.n_blocks - b0) * kBlockBytes;
+        const size_t off = (size_t) row2 * row_stride_b + (size_t) b0 * kBlockBytes;
+        copy_chunk(s_stage[warp][st2][0], pf_up + off, bytes_row);
+        if constexpr (HAS_GATE) {
+            copy_chunk(s_stage[warp][st2][1], pf_g + off, bytes_row);
+        }
+        cp_async_commit();
+    };
+
+    pf_load_item();
+    if (wid < items) {
+        for (int i = 0; i < STAGES - 1; ++i) {
+            if (pf_active) {
+                prefetch_unit(i);
+                advance_pf();
+            } else {
+                cp_async_commit();
+            }
+        }
+    }
+    int st = 0;
+    int pf_st = STAGES - 1;
+
+    for (int it = wid; it < items; it += total_warps) {
         const int grp = it / n_row_blocks;
         const int rb = it - grp * n_row_blocks;
         const int e0 = s_goff[grp];
         const int e1 = s_goff[grp + 1];
+        const int n_grp = e1 - e0;
         const bool is_shared = s_gexp[grp] < 0;
         const int e = s_gexp[grp];
-        const uint8_t * w_up = is_shared ? (const uint8_t *) a.fusion.shared_up
-                                         : (const uint8_t *) a.src0 + (size_t) e * a.s02 * kBlockBytes;
-        const uint8_t * w_gate = nullptr;
-        if constexpr (HAS_GATE) {
-            w_gate = is_shared ? (const uint8_t *) a.fusion.shared_gate
-                               : (const uint8_t *) a.fusion.gate + (size_t) e * a.s02 * kBlockBytes;
-        }
-        const int row_base = rb * kWarps;
-        const int row = row_base + warp;
-        const int nrows_valid = max(0, min(kWarps, (int) a.n_rows - row_base));
-        const bool row_ok = row_valid(row, (int) a.n_rows);
-        const int n_grp = e1 - e0;
+        const int rows_valid = min(kRowsPerItem, (int) a.n_rows - rb * kRowsPerItem);
+        const bool fast = n_grp <= kNC;
 
-        auto issue = [&](int c, int st) {
-            const int b0 = c * kStageBlocks;
-            const int bytes_row = min(kStageBlocks, (int) a.n_blocks - b0) * kBlockBytes;
-            stage_chunk(s_stage[st][0], w_up, row_base, nrows_valid, a.s01, b0, bytes_row, width, tid, kThreads);
-            if constexpr (HAS_GATE) {
-                stage_chunk(s_stage[st][1], w_gate, row_base, nrows_valid, a.s01, b0, bytes_row, width, tid, kThreads);
-            }
-            cp_async_commit();
-        };
-
-        if (n_grp <= kNC) {
-            for (int eb = e0; eb < e1; eb += kNC) {
-                const int n = min(kNC, e1 - eb);
-                const block_q8_1 * yrow[kNC];
+        const block_q8_1 * yrow[kNC];
+        if (fast) {
+            if (n_grp == 1) {
+                yrow[0] = a.xq + (size_t) s_ent_srcrow[e0] * a.y_row_blocks;
+            } else if (n_grp == 2) {
+                yrow[0] = a.xq + (size_t) s_ent_srcrow[e0] * a.y_row_blocks;
+                yrow[1] = a.xq + (size_t) s_ent_srcrow[e0 + 1] * a.y_row_blocks;
+            } else {
 #pragma unroll
                 for (int c = 0; c < kNC; ++c) {
-                    const int cc = eb + min(c, n - 1);
+                    const int cc = e0 + min(c, n_grp - 1);
                     yrow[c] = a.xq + (size_t) s_ent_srcrow[cc] * a.y_row_blocks;
                 }
-                float acc[kNC] = {0.0f};
-                float accg[kNC] = {0.0f};
+            }
+        }
 
-                issue(0, 0);
-                for (int c = 0; c < nchunks; ++c) {
-                    const int st = c & 1;
-                    if (c + 1 < nchunks) {
-                        issue(c + 1, (c + 1) & 1);
-                        cp_async_wait<1>();
-                    } else {
-                        cp_async_wait<0>();
-                    }
-                    __syncthreads();
-
-                    const int b0 = c * kStageBlocks;
-                    const int b = b0 + (lane >> 1);
-                    if (row_ok && b < (int) a.n_blocks) {
-                        const uint8_t * sp = s_stage[st][0][warp] + (size_t) (b - b0) * kBlockBytes;
-                        W4 wu;
-                        load_w4((const block_nvfp4 *) sp, kqs, wu);
-                        W4 wg;
-                        if constexpr (HAS_GATE) {
-                            const uint8_t * spg = s_stage[st][1][warp] + (size_t) (b - b0) * kBlockBytes;
-                            load_w4((const block_nvfp4 *) spg, kqs, wg);
-                        }
+        const uint8_t * base_up_grp = is_shared ? (const uint8_t *) a.fusion.shared_up
+                                                : (const uint8_t *) a.src0 + (size_t) e * a.s02 * kBlockBytes;
+        for (int r = 0; r < rows_valid; ++r) {
+            const int row = rb * kRowsPerItem + r;
+            const int pad = width == 16 && ((((uintptr_t) (base_up_grp + (size_t) row * row_stride_b)) & 15) == 8) ? 8 : 0;
+            float acc[kNC];
+            float accg[kNC];
+            if (n_grp == 1) {
+                acc[0] = 0.0f;
+                if constexpr (HAS_GATE) accg[0] = 0.0f;
+            } else if (n_grp == 2) {
+                acc[0] = 0.0f;
+                acc[1] = 0.0f;
+                if constexpr (HAS_GATE) { accg[0] = 0.0f; accg[1] = 0.0f; }
+            } else {
 #pragma unroll
-                        for (int c2 = 0; c2 < kNC; ++c2) {
-                            if (c2 < n) {
-                                acc[c2] += dot_w4(wu, kqs, yrow[c2], b);
-                                if constexpr (HAS_GATE) {
-                                    accg[c2] += dot_w4(wg, kqs, yrow[c2], b);
+                for (int c = 0; c < kNC; ++c) {
+                    acc[c] = 0.0f;
+                    if constexpr (HAS_GATE) accg[c] = 0.0f;
+                }
+            }
+            if (!fast) {
+                for (int c = lane; c < n_grp; c += 32) {
+                    s_gacc[warp][0][c] = 0.0f;
+                    if constexpr (HAS_GATE) {
+                        s_gacc[warp][1][c] = 0.0f;
+                    }
+                }
+            }
+
+            for (int c = 0; c < nchunks; ++c) {
+                if (pf_active) {
+                    prefetch_unit(pf_st);
+                    advance_pf();
+                    if (++pf_st == STAGES) {
+                        pf_st = 0;
+                    }
+                } else {
+                    cp_async_commit();
+                }
+                cp_async_wait<STAGES - 1>();
+                __syncwarp();
+
+                const int b0 = c * kStageBlocks;
+                const int b = b0 + (lane >> 1);
+                const bool active = b < (int) a.n_blocks;
+                W4 wu;
+                W4 wg;
+                if (active) {
+                    const uint8_t * sp = s_stage[warp][st][0] + pad + (size_t) (b - b0) * kBlockBytes;
+                    load_w4((const block_nvfp4 *) sp, kqs, wu);
+                    if constexpr (HAS_GATE) {
+                        const uint8_t * spg = s_stage[warp][st][1] + pad + (size_t) (b - b0) * kBlockBytes;
+                        load_w4((const block_nvfp4 *) spg, kqs, wg);
+                    }
+                }
+                if (fast) {
+                    if (active) {
+                        if (n_grp == 1) {
+                            acc[0] += dot_w4(wu, kqs, yrow[0], b);
+                            if constexpr (HAS_GATE) {
+                                accg[0] += dot_w4(wg, kqs, yrow[0], b);
+                            }
+                        } else if (n_grp == 2) {
+                            acc[0] += dot_w4(wu, kqs, yrow[0], b);
+                            acc[1] += dot_w4(wu, kqs, yrow[1], b);
+                            if constexpr (HAS_GATE) {
+                                accg[0] += dot_w4(wg, kqs, yrow[0], b);
+                                accg[1] += dot_w4(wg, kqs, yrow[1], b);
+                            }
+                        } else {
+#pragma unroll
+                            for (int c2 = 0; c2 < kNC; ++c2) {
+                                if (c2 < n_grp) {
+                                    acc[c2] += dot_w4(wu, kqs, yrow[c2], b);
+                                    if constexpr (HAS_GATE) {
+                                        accg[c2] += dot_w4(wg, kqs, yrow[c2], b);
+                                    }
                                 }
                             }
                         }
                     }
-                    __syncthreads();
-                }
-
-#pragma unroll
-                for (int c = 0; c < kNC; ++c) {
-                    acc[c] = warp_reduce_sum<32, true>(acc[c]);
-                    if constexpr (HAS_GATE) {
-                        accg[c] = warp_reduce_sum<32, true>(accg[c]);
-                    }
-                }
-
-                if (lane < n) {
-                    float gv = 0.0f;
-                    if constexpr (HAS_GATE) {
-                        gv = accg[lane];
-                    }
-                    epilogue(eb + lane, row, row_ok, is_shared, e, acc[lane], gv);
-                }
-            }
-        } else {
-            // More entries than registers: keep the per-entry sums in shared memory so each
-            // staged chunk is read once for every entry of the group.
-            for (int c = lane; c < n_grp; c += 32) {
-                s_gacc[warp][0][c] = 0.0f;
-                if constexpr (HAS_GATE) {
-                    s_gacc[warp][1][c] = 0.0f;
-                }
-            }
-            __syncwarp();
-            issue(0, 0);
-            for (int c = 0; c < nchunks; ++c) {
-                const int st = c & 1;
-                if (c + 1 < nchunks) {
-                    issue(c + 1, (c + 1) & 1);
-                    cp_async_wait<1>();
                 } else {
-                    cp_async_wait<0>();
-                }
-                __syncthreads();
-
-                const int b0 = c * kStageBlocks;
-                const int b = b0 + (lane >> 1);
-                const bool active = row_ok && b < (int) a.n_blocks;
-                W4 wu;
-                W4 wg;
-                if (active) {
-                    const uint8_t * sp = s_stage[st][0][warp] + (size_t) (b - b0) * kBlockBytes;
-                    load_w4((const block_nvfp4 *) sp, kqs, wu);
-                    if constexpr (HAS_GATE) {
-                        const uint8_t * spg = s_stage[st][1][warp] + (size_t) (b - b0) * kBlockBytes;
-                        load_w4((const block_nvfp4 *) spg, kqs, wg);
-                    }
-                }
-                for (int c2 = 0; c2 < n_grp; ++c2) {
-                    const block_q8_1 * yr = a.xq + (size_t) s_ent_srcrow[e0 + c2] * a.y_row_blocks;
-                    float vu = active ? dot_w4(wu, kqs, yr, b) : 0.0f;
-                    vu = warp_reduce_sum<32, true>(vu);
-                    if (lane == 0) {
-                        s_gacc[warp][0][c2] += vu;
-                    }
-                    if constexpr (HAS_GATE) {
-                        float vg = active ? dot_w4(wg, kqs, yr, b) : 0.0f;
-                        vg = warp_reduce_sum<32, true>(vg);
+                    for (int c2 = 0; c2 < n_grp; ++c2) {
+                        const block_q8_1 * yr = a.xq + (size_t) s_ent_srcrow[e0 + c2] * a.y_row_blocks;
+                        float vu = active ? dot_w4(wu, kqs, yr, b) : 0.0f;
+                        vu = warp_reduce_sum<32, true>(vu);
                         if (lane == 0) {
-                            s_gacc[warp][1][c2] += vg;
+                            s_gacc[warp][0][c2] += vu;
+                        }
+                        if constexpr (HAS_GATE) {
+                            float vg = active ? dot_w4(wg, kqs, yr, b) : 0.0f;
+                            vg = warp_reduce_sum<32, true>(vg);
+                            if (lane == 0) {
+                                s_gacc[warp][1][c2] += vg;
+                            }
                         }
                     }
                 }
-                __syncthreads();
-            }
-            for (int c = lane; c < n_grp; c += 32) {
-                float gv = 0.0f;
-                if constexpr (HAS_GATE) {
-                    gv = s_gacc[warp][1][c];
+                __syncwarp();
+                if (++st == STAGES) {
+                    st = 0;
                 }
-                epilogue(e0 + c, row, row_ok, is_shared, e, s_gacc[warp][0][c], gv);
+            }
+
+            if (fast) {
+                if (n_grp == 1) {
+                    const float r0 = warp_reduce_sum<32, true>(acc[0]);
+                    if constexpr (HAS_GATE) {
+                        const float g0 = warp_reduce_sum<32, true>(accg[0]);
+                        if (lane == 0) epilogue(e0, row, is_shared, e, r0, g0);
+                    } else if (lane == 0) {
+                        epilogue(e0, row, is_shared, e, r0, 0.0f);
+                    }
+                } else if (n_grp == 2) {
+                    acc[0] = warp_reduce_sum<32, true>(acc[0]);
+                    acc[1] = warp_reduce_sum<32, true>(acc[1]);
+                    if constexpr (HAS_GATE) {
+                        accg[0] = warp_reduce_sum<32, true>(accg[0]);
+                        accg[1] = warp_reduce_sum<32, true>(accg[1]);
+                    }
+                    if (lane < 2) {
+                        float gv = 0.0f;
+                        if constexpr (HAS_GATE) gv = accg[lane];
+                        epilogue(e0 + lane, row, is_shared, e, acc[lane], gv);
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < kNC; ++c) {
+                        acc[c] = warp_reduce_sum<32, true>(acc[c]);
+                        if constexpr (HAS_GATE) {
+                            accg[c] = warp_reduce_sum<32, true>(accg[c]);
+                        }
+                    }
+                    if (lane < n_grp) {
+                        float gv = 0.0f;
+                        if constexpr (HAS_GATE) {
+                            gv = accg[lane];
+                        }
+                        epilogue(e0 + lane, row, is_shared, e, acc[lane], gv);
+                    }
+                }
+            } else {
+                for (int c = lane; c < n_grp; c += 32) {
+                    float gv = 0.0f;
+                    if constexpr (HAS_GATE) {
+                        gv = s_gacc[warp][1][c];
+                    }
+                    epilogue(e0 + c, row, is_shared, e, s_gacc[warp][0][c], gv);
+                }
             }
         }
-
-        __syncthreads();
     }
 }
 
@@ -618,6 +723,10 @@ bool ggml_cuda_moe_grouped_launch(const ggml_cuda_moe_grouped_args & in, cudaStr
     const size_t row_b = (size_t) a.s01 * kBlockBytes;
     const size_t exp_b = (size_t) a.s02 * kBlockBytes;
     auto aligned = [&](int w) {
+        if (w == 16) {
+            return base % 16 == 0 && gbase % 16 == 0 && sbase % 16 == 0 && sgbase % 16 == 0 &&
+                   row_b % 8 == 0 && exp_b % 16 == 0;
+        }
         return base % w == 0 && gbase % w == 0 && sbase % w == 0 && sgbase % w == 0 &&
                row_b % w == 0 && exp_b % w == 0 && (size_t) a.n_blocks * kBlockBytes % w == 0;
     };
@@ -630,8 +739,8 @@ bool ggml_cuda_moe_grouped_launch(const ggml_cuda_moe_grouped_args & in, cudaStr
     int occ = (device >= 0 && device < 64) ? occ_cache[device][gate] : 0;
     if (occ == 0) {
         int blocks = 0;
-        const cudaError_t err = gate ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<true>, kThreads, 0)
-                                     : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<false>, kThreads, 0);
+        const cudaError_t err = gate ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<true, 2>, kThreads, 0)
+                                     : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<false, 2>, kThreads, 0);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
             blocks = 2;
@@ -641,7 +750,7 @@ bool ggml_cuda_moe_grouped_launch(const ggml_cuda_moe_grouped_args & in, cudaStr
             occ_cache[device][gate] = occ;
         }
     }
-    const int n_row_blocks = ((int) a.n_rows + kWarps - 1) / kWarps;
+    const int n_row_blocks = ((int) a.n_rows + kRowsPerItem - 1) / kRowsPerItem;
     const int n_entries = (int) a.n_tokens * (int) a.n_used;
     const int n_groups_max = std::min<int>((int) a.n_experts, n_entries) + (a.fusion.shared_up != nullptr ? 1 : 0);
     const int items_max = n_row_blocks * n_groups_max;
@@ -649,9 +758,9 @@ bool ggml_cuda_moe_grouped_launch(const ggml_cuda_moe_grouped_args & in, cudaStr
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(grid), dim3(kThreads), 0, stream);
     if (gate) {
-        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<true>, launch_params, a);
+        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<true, 2>, launch_params, a);
     } else {
-        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<false>, launch_params, a);
+        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<false, 2>, launch_params, a);
     }
     return true;
 }
