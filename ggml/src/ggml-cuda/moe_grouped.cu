@@ -16,13 +16,13 @@ namespace {
 
 constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
-constexpr int kStageBlocks = 16;   // one warp pass over the K blocks
+constexpr int kStageBlocks = 16;
 constexpr int kBlockBytes = 36;    // sizeof(block_nvfp4)
 constexpr int kStageRowBytes = ((kStageBlocks * kBlockBytes + 8 + 15) / 16) * 16;
 constexpr int kMaxExperts = 1024;
 constexpr int kMaxEntries = 256;
 constexpr int kMaxGroups = kMaxEntries + 1;
-constexpr int kNC = 8;             // entries per weight pass on the bit-identical path
+constexpr int kFastNC = 2;         // scalar-accumulator entries; larger groups use shared sums
 constexpr int kUsedWords = kMaxExperts / 32;
 constexpr int kRowsPerItem = kWarps;
 
@@ -30,6 +30,11 @@ struct W4 {
     int2 v0[2];
     int2 v1[2];
     float sf[2];
+};
+
+struct Q8 {
+    int w[8];
+    float ds;
 };
 
 __device__ __forceinline__ void cp_async_w(void * dst, const void * src, int width) {
@@ -97,6 +102,32 @@ __device__ __forceinline__ float dot_w4(const W4 & w, int kqs, const block_q8_1 
     return sum;
 }
 
+// The same dot with the q8 words loaded once for several weight rows.
+__device__ __forceinline__ Q8 load_q8(const block_q8_1 * bq8) {
+    Q8 q;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        q.w[k] = get_int_b4(bq8->qs, k);
+    }
+    q.ds = __low2float(bq8->ds);
+    return q;
+}
+
+__device__ __forceinline__ float dot_w4_q(const W4 & w, const Q8 & q) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int * qw = q.w + 4 * i;
+        int sumi = ggml_cuda_dp4a(w.v0[i].x, qw[0], 0);
+        sumi = ggml_cuda_dp4a(w.v0[i].y, qw[2], sumi);
+        sumi = ggml_cuda_dp4a(w.v1[i].x, qw[1], sumi);
+        sumi = ggml_cuda_dp4a(w.v1[i].y, qw[3], sumi);
+        const float d = w.sf[i] * q.ds;
+        sum += d * float(sumi);
+    }
+    return sum;
+}
+
 __device__ __forceinline__ int block_excl_scan(int val, int * s_warp, int * s_total, int tid) {
     int inc = val;
 #pragma unroll
@@ -131,23 +162,23 @@ __device__ __forceinline__ int block_excl_scan(int val, int * s_warp, int * s_to
     return s_warp[tid >> 5] + inc - val;
 }
 
-template <bool HAS_GATE, int STAGES>
-__global__ void __launch_bounds__(kThreads, 2)
+template <bool HAS_GATE, int STAGES, int RPU>
+__global__ void __launch_bounds__(kThreads, HAS_GATE ? 2 : 4)
 moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     __shared__ uint32_t s_used[kUsedWords];
-    __shared__ int16_t  s_gid[kMaxExperts];
-    __shared__ int      s_gexp[kMaxGroups];
-    __shared__ int      s_goff[kMaxGroups + 1];
+    __shared__ uint16_t s_wpref[kUsedWords + 1];
+    __shared__ int16_t  s_gexp[kMaxGroups];
+    __shared__ int16_t  s_goff[kMaxGroups + 1];
     __shared__ int      s_gcnt[kMaxGroups];
     __shared__ int      s_gcur[kMaxGroups];
-    __shared__ int      s_ent_tok[kMaxEntries];
-    __shared__ int      s_ent_slot[kMaxEntries];
-    __shared__ int      s_ent_srcrow[kMaxEntries];
+    __shared__ uint8_t  s_ent_tok[kMaxEntries];
+    __shared__ uint8_t  s_ent_slot[kMaxEntries];
+    __shared__ uint8_t  s_ent_srcrow[kMaxEntries];
     __shared__ int      s_wsum[kThreads];
     __shared__ int      s_any_invalid;
     __shared__ int      s_scan_total;
-    __shared__ float    s_gacc[kWarps][HAS_GATE ? 2 : 1][kMaxEntries];
-    __shared__ __align__(16) uint8_t s_stage[kWarps][STAGES][HAS_GATE ? 2 : 1][kStageRowBytes];
+    __shared__ float    s_gacc[HAS_GATE ? kWarps : 1][HAS_GATE ? 2 : 1][HAS_GATE ? kMaxEntries : 1];
+    __shared__ __align__(16) uint8_t s_stage[kWarps][STAGES][HAS_GATE ? 2 : 1][RPU * kStageRowBytes];
 
     ggml_cuda_pdl_sync();
     const int tid = threadIdx.x;
@@ -160,9 +191,6 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
 
     for (int i = tid; i < kUsedWords; i += kThreads) {
         s_used[i] = 0u;
-    }
-    for (int i = tid; i < (int) a.n_experts; i += kThreads) {
-        s_gid[i] = -1;
     }
     if (tid == 0) {
         s_any_invalid = 0;
@@ -181,6 +209,22 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     }
     __syncthreads();
 
+    if (warp == 0) {
+        const int v = __popc(s_used[lane]);
+        int x = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int t = __shfl_up_sync(0xffffffffu, x, off);
+            if (lane >= off) {
+                x += t;
+            }
+        }
+        s_wpref[lane] = (uint16_t) (x - v);
+        if (lane == 31) {
+            s_wpref[32] = (uint16_t) x;
+        }
+    }
+
     const int per = ((int) a.n_experts + kThreads - 1) / kThreads;
     const int e0c = tid * per;
     const int e1c = min(e0c + per, (int) a.n_experts);
@@ -192,8 +236,7 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     const int ng_routed = s_scan_total;
     for (int e = e0c; e < e1c; ++e) {
         if ((s_used[e >> 5] >> (e & 31)) & 1u) {
-            s_gid[e] = (int16_t) g;
-            s_gexp[g] = e;
+            s_gexp[g] = (int16_t) e;
             ++g;
         }
     }
@@ -212,7 +255,9 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         const int slot = i - tok * n_used;
         const int e = a.ids[slot + tok * (int) a.ids_stride];
         if (e >= 0 && e < (int) a.n_experts) {
-            atomicAdd(&s_gcnt[s_gid[e]], 1);
+            const int ew = e >> 5;
+            const int grp = (int) s_wpref[ew] + __popc(s_used[ew] & ((1u << (e & 31)) - 1u));
+            atomicAdd(&s_gcnt[grp], 1);
         }
     }
     if (shared && tid == 0) {
@@ -233,7 +278,8 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         const int slot = i - tok * n_used;
         const int e = a.ids[slot + tok * (int) a.ids_stride];
         if (e >= 0 && e < (int) a.n_experts) {
-            const int grp = s_gid[e];
+            const int ew = e >> 5;
+            const int grp = (int) s_wpref[ew] + __popc(s_used[ew] & ((1u << (e & 31)) - 1u));
             const int pos = atomicAdd(&s_gcur[grp], 1);
             s_ent_tok[pos] = tok;
             s_ent_slot[pos] = slot;
@@ -267,6 +313,8 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     const int n_row_blocks = ((int) a.n_rows + kRowsPerItem - 1) / kRowsPerItem;
     const int items = n_row_blocks * ng;
     const int nchunks = ((int) a.n_blocks + kStageBlocks - 1) / kStageBlocks;
+    const int rg_per_item = (kRowsPerItem + RPU - 1) / RPU;
+    const int total_units = items * rg_per_item;
     const int width = a.copy_width;
     const int kqs = 4 * (lane & 1);
     const float * x_scale = (const float *) a.fusion.x_scale;
@@ -301,6 +349,15 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
             }
             a.fusion.shared_dst[(size_t) tok * a.fusion.shared_stride_col_dst + row] = result;
         }
+    };
+
+    auto out_ptr = [&](int idx, int row, bool is_shared) -> float * {
+        const int tok = s_ent_tok[idx];
+        const int slot = s_ent_slot[idx];
+        if (is_shared) {
+            return &a.fusion.shared_dst[(size_t) tok * a.fusion.shared_stride_col_dst + row];
+        }
+        return &a.dst[(size_t) slot * a.stride_channel_dst + (size_t) tok * a.stride_col_dst + row];
     };
 
     const int wid = (int) blockIdx.x * kWarps + warp;
@@ -348,20 +405,23 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         }
     };
 
-    int pf_it = wid;
+    int pf_unit = wid;
+    int pf_it = 0;
     int pf_grp = 0;
     int pf_rb = 0;
     int pf_rows = 0;
-    int pf_r = 0;
+    int pf_rg = 0;
     int pf_c = 0;
     const uint8_t * pf_up = nullptr;
     const uint8_t * pf_g = nullptr;
     bool pf_active = false;
-    auto pf_load_item = [&]() {
-        pf_active = pf_it < items;
+    auto pf_load_unit = [&]() {
+        pf_active = pf_unit < total_units;
         if (!pf_active) {
             return;
         }
+        pf_it = pf_unit / rg_per_item;
+        pf_rg = pf_unit - pf_it * rg_per_item;
         pf_grp = pf_it / n_row_blocks;
         pf_rb = pf_it - pf_grp * n_row_blocks;
         pf_rows = min(kRowsPerItem, (int) a.n_rows - pf_rb * kRowsPerItem);
@@ -378,28 +438,30 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         ++pf_c;
         if (pf_c >= nchunks) {
             pf_c = 0;
-            ++pf_r;
-            if (pf_r >= pf_rows) {
-                pf_r = 0;
-                pf_it += total_warps;
-                pf_load_item();
-            }
+            pf_unit += total_warps;
+            pf_load_unit();
         }
     };
     auto prefetch_unit = [&](int st2) {
-        const int row2 = pf_rb * kRowsPerItem + pf_r;
+        const int rowbase = pf_rb * kRowsPerItem + pf_rg * RPU;
+        const int rows_in = max(0, min(RPU, pf_rows - pf_rg * RPU));
         const int b0 = pf_c * kStageBlocks;
         const int bytes_row = min(kStageBlocks, (int) a.n_blocks - b0) * kBlockBytes;
-        const size_t off = (size_t) row2 * row_stride_b + (size_t) b0 * kBlockBytes;
-        copy_chunk(s_stage[warp][st2][0], pf_up + off, bytes_row);
-        if constexpr (HAS_GATE) {
-            copy_chunk(s_stage[warp][st2][1], pf_g + off, bytes_row);
+#pragma unroll
+        for (int r2 = 0; r2 < RPU; ++r2) {
+            if (r2 < rows_in) {
+                const size_t off = (size_t) (rowbase + r2) * row_stride_b + (size_t) b0 * kBlockBytes;
+                copy_chunk(s_stage[warp][st2][0] + r2 * kStageRowBytes, pf_up + off, bytes_row);
+                if constexpr (HAS_GATE) {
+                    copy_chunk(s_stage[warp][st2][1] + r2 * kStageRowBytes, pf_g + off, bytes_row);
+                }
+            }
         }
         cp_async_commit();
     };
 
-    pf_load_item();
-    if (wid < items) {
+    pf_load_unit();
+    if (wid < total_units) {
         for (int i = 0; i < STAGES - 1; ++i) {
             if (pf_active) {
                 prefetch_unit(i);
@@ -412,7 +474,9 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
     int st = 0;
     int pf_st = STAGES - 1;
 
-    for (int it = wid; it < items; it += total_warps) {
+    for (int unit = wid; unit < total_units; unit += total_warps) {
+        const int it = unit / rg_per_item;
+        const int rg = unit - it * rg_per_item;
         const int grp = it / n_row_blocks;
         const int rb = it - grp * n_row_blocks;
         const int e0 = s_goff[grp];
@@ -421,49 +485,44 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
         const bool is_shared = s_gexp[grp] < 0;
         const int e = s_gexp[grp];
         const int rows_valid = min(kRowsPerItem, (int) a.n_rows - rb * kRowsPerItem);
-        const bool fast = n_grp <= kNC;
+        const bool fast = n_grp <= kFastNC;
 
-        const block_q8_1 * yrow[kNC];
+        const block_q8_1 * y0 = nullptr;
+        const block_q8_1 * y1 = nullptr;
         if (fast) {
-            if (n_grp == 1) {
-                yrow[0] = a.xq + (size_t) s_ent_srcrow[e0] * a.y_row_blocks;
-            } else if (n_grp == 2) {
-                yrow[0] = a.xq + (size_t) s_ent_srcrow[e0] * a.y_row_blocks;
-                yrow[1] = a.xq + (size_t) s_ent_srcrow[e0 + 1] * a.y_row_blocks;
-            } else {
-#pragma unroll
-                for (int c = 0; c < kNC; ++c) {
-                    const int cc = e0 + min(c, n_grp - 1);
-                    yrow[c] = a.xq + (size_t) s_ent_srcrow[cc] * a.y_row_blocks;
-                }
+            y0 = a.xq + (size_t) s_ent_srcrow[e0] * a.y_row_blocks;
+            if (n_grp > 1) {
+                y1 = a.xq + (size_t) s_ent_srcrow[e0 + 1] * a.y_row_blocks;
             }
         }
 
         const uint8_t * base_up_grp = is_shared ? (const uint8_t *) a.fusion.shared_up
                                                 : (const uint8_t *) a.src0 + (size_t) e * a.s02 * kBlockBytes;
-        for (int r = 0; r < rows_valid; ++r) {
-            const int row = rb * kRowsPerItem + r;
-            const int pad = width == 16 && ((((uintptr_t) (base_up_grp + (size_t) row * row_stride_b)) & 15) == 8) ? 8 : 0;
-            float acc[kNC];
-            float accg[kNC];
-            if (n_grp == 1) {
-                acc[0] = 0.0f;
-                if constexpr (HAS_GATE) accg[0] = 0.0f;
-            } else if (n_grp == 2) {
-                acc[0] = 0.0f;
-                acc[1] = 0.0f;
-                if constexpr (HAS_GATE) { accg[0] = 0.0f; accg[1] = 0.0f; }
-            } else {
+        {
+            const int rowbase = rb * kRowsPerItem + rg * RPU;
+            const int rows_in = max(0, min(RPU, rows_valid - rg * RPU));
+            int pad_r[RPU];
 #pragma unroll
-                for (int c = 0; c < kNC; ++c) {
-                    acc[c] = 0.0f;
-                    if constexpr (HAS_GATE) accg[c] = 0.0f;
+            for (int r2 = 0; r2 < RPU; ++r2) {
+                pad_r[r2] = (r2 < rows_in && width == 16 &&
+                        ((((uintptr_t) (base_up_grp + (size_t) (rowbase + r2) * row_stride_b)) & 15) == 8)) ? 8 : 0;
+            }
+            float acc[RPU][kFastNC];
+            float accg[RPU][kFastNC];
+#pragma unroll
+            for (int r2 = 0; r2 < RPU; ++r2) {
+#pragma unroll
+                for (int c2 = 0; c2 < kFastNC; ++c2) {
+                    acc[r2][c2] = 0.0f;
+                    if constexpr (HAS_GATE) {
+                        accg[r2][c2] = 0.0f;
+                    }
                 }
             }
             if (!fast) {
-                for (int c = lane; c < n_grp; c += 32) {
-                    s_gacc[warp][0][c] = 0.0f;
-                    if constexpr (HAS_GATE) {
+                if constexpr (HAS_GATE) {
+                    for (int c = lane; c < n_grp; c += 32) {
+                        s_gacc[warp][0][c] = 0.0f;
                         s_gacc[warp][1][c] = 0.0f;
                     }
                 }
@@ -485,43 +544,42 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
                 const int b0 = c * kStageBlocks;
                 const int b = b0 + (lane >> 1);
                 const bool active = b < (int) a.n_blocks;
-                W4 wu;
-                W4 wg;
-                if (active) {
-                    const uint8_t * sp = s_stage[warp][st][0] + pad + (size_t) (b - b0) * kBlockBytes;
-                    load_w4((const block_nvfp4 *) sp, kqs, wu);
-                    if constexpr (HAS_GATE) {
-                        const uint8_t * spg = s_stage[warp][st][1] + pad + (size_t) (b - b0) * kBlockBytes;
-                        load_w4((const block_nvfp4 *) spg, kqs, wg);
-                    }
-                }
                 if (fast) {
                     if (active) {
-                        if (n_grp == 1) {
-                            acc[0] += dot_w4(wu, kqs, yrow[0], b);
-                            if constexpr (HAS_GATE) {
-                                accg[0] += dot_w4(wg, kqs, yrow[0], b);
-                            }
-                        } else if (n_grp == 2) {
-                            acc[0] += dot_w4(wu, kqs, yrow[0], b);
-                            acc[1] += dot_w4(wu, kqs, yrow[1], b);
-                            if constexpr (HAS_GATE) {
-                                accg[0] += dot_w4(wg, kqs, yrow[0], b);
-                                accg[1] += dot_w4(wg, kqs, yrow[1], b);
-                            }
-                        } else {
 #pragma unroll
-                            for (int c2 = 0; c2 < kNC; ++c2) {
-                                if (c2 < n_grp) {
-                                    acc[c2] += dot_w4(wu, kqs, yrow[c2], b);
-                                    if constexpr (HAS_GATE) {
-                                        accg[c2] += dot_w4(wg, kqs, yrow[c2], b);
+                        for (int c2 = 0; c2 < kFastNC; ++c2) {
+                            if (c2 < n_grp) {
+                                const block_q8_1 * yr = c2 == 0 ? y0 : y1;
+                                const Q8 q = load_q8(yr + (size_t) b * 2 + (lane & 1));
+#pragma unroll
+                                for (int r2 = 0; r2 < RPU; ++r2) {
+                                    if (r2 < rows_in) {
+                                        const uint8_t * sp = s_stage[warp][st][0] + r2 * kStageRowBytes + pad_r[r2] +
+                                                            (size_t) (b - b0) * kBlockBytes;
+                                        W4 wu;
+                                        load_w4((const block_nvfp4 *) sp, kqs, wu);
+                                        acc[r2][c2] += dot_w4_q(wu, q);
+                                        if constexpr (HAS_GATE) {
+                                            const uint8_t * spg = s_stage[warp][st][1] + r2 * kStageRowBytes + pad_r[r2] +
+                                                                  (size_t) (b - b0) * kBlockBytes;
+                                            W4 wg;
+                                            load_w4((const block_nvfp4 *) spg, kqs, wg);
+                                            accg[r2][c2] += dot_w4_q(wg, q);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                } else {
+                } else if constexpr (HAS_GATE) {
+                    W4 wu;
+                    W4 wg;
+                    if (active) {
+                        const uint8_t * sp = s_stage[warp][st][0] + pad_r[0] + (size_t) (b - b0) * kBlockBytes;
+                        load_w4((const block_nvfp4 *) sp, kqs, wu);
+                        const uint8_t * spg = s_stage[warp][st][1] + pad_r[0] + (size_t) (b - b0) * kBlockBytes;
+                        load_w4((const block_nvfp4 *) spg, kqs, wg);
+                    }
                     for (int c2 = 0; c2 < n_grp; ++c2) {
                         const block_q8_1 * yr = a.xq + (size_t) s_ent_srcrow[e0 + c2] * a.y_row_blocks;
                         float vu = active ? dot_w4(wu, kqs, yr, b) : 0.0f;
@@ -529,11 +587,34 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
                         if (lane == 0) {
                             s_gacc[warp][0][c2] += vu;
                         }
-                        if constexpr (HAS_GATE) {
-                            float vg = active ? dot_w4(wg, kqs, yr, b) : 0.0f;
-                            vg = warp_reduce_sum<32, true>(vg);
-                            if (lane == 0) {
-                                s_gacc[warp][1][c2] += vg;
+                        float vg = active ? dot_w4(wg, kqs, yr, b) : 0.0f;
+                        vg = warp_reduce_sum<32, true>(vg);
+                        if (lane == 0) {
+                            s_gacc[warp][1][c2] += vg;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int r2 = 0; r2 < RPU; ++r2) {
+                        if (r2 < rows_in) {
+                            W4 wu;
+                            if (active) {
+                                const uint8_t * sp = s_stage[warp][st][0] + r2 * kStageRowBytes + pad_r[r2] +
+                                                    (size_t) (b - b0) * kBlockBytes;
+                                load_w4((const block_nvfp4 *) sp, kqs, wu);
+                            }
+                            for (int c2 = 0; c2 < n_grp; ++c2) {
+                                const block_q8_1 * yr = a.xq + (size_t) s_ent_srcrow[e0 + c2] * a.y_row_blocks;
+                                float vu = active ? dot_w4(wu, kqs, yr, b) : 0.0f;
+                                vu = warp_reduce_sum<32, true>(vu);
+                                if (lane == 0) {
+                                    float * p = out_ptr(e0 + c2, rowbase + r2, is_shared);
+                                    if (c == 0) {
+                                        *p = vu;
+                                    } else {
+                                        *p += vu;
+                                    }
+                                }
                             }
                         }
                     }
@@ -545,49 +626,63 @@ moe_grouped_nvfp4_kernel(const ggml_cuda_moe_grouped_args a) {
             }
 
             if (fast) {
-                if (n_grp == 1) {
-                    const float r0 = warp_reduce_sum<32, true>(acc[0]);
-                    if constexpr (HAS_GATE) {
-                        const float g0 = warp_reduce_sum<32, true>(accg[0]);
-                        if (lane == 0) epilogue(e0, row, is_shared, e, r0, g0);
-                    } else if (lane == 0) {
-                        epilogue(e0, row, is_shared, e, r0, 0.0f);
-                    }
-                } else if (n_grp == 2) {
-                    acc[0] = warp_reduce_sum<32, true>(acc[0]);
-                    acc[1] = warp_reduce_sum<32, true>(acc[1]);
-                    if constexpr (HAS_GATE) {
-                        accg[0] = warp_reduce_sum<32, true>(accg[0]);
-                        accg[1] = warp_reduce_sum<32, true>(accg[1]);
-                    }
-                    if (lane < 2) {
-                        float gv = 0.0f;
-                        if constexpr (HAS_GATE) gv = accg[lane];
-                        epilogue(e0 + lane, row, is_shared, e, acc[lane], gv);
-                    }
-                } else {
 #pragma unroll
-                    for (int c = 0; c < kNC; ++c) {
-                        acc[c] = warp_reduce_sum<32, true>(acc[c]);
-                        if constexpr (HAS_GATE) {
-                            accg[c] = warp_reduce_sum<32, true>(accg[c]);
+                for (int r2 = 0; r2 < RPU; ++r2) {
+                    if (r2 < rows_in) {
+#pragma unroll
+                        for (int c2 = 0; c2 < kFastNC; ++c2) {
+                            if (c2 < n_grp) {
+                                acc[r2][c2] = warp_reduce_sum<32, true>(acc[r2][c2]);
+                                if constexpr (HAS_GATE) {
+                                    accg[r2][c2] = warp_reduce_sum<32, true>(accg[r2][c2]);
+                                }
+                            }
                         }
-                    }
-                    if (lane < n_grp) {
-                        float gv = 0.0f;
-                        if constexpr (HAS_GATE) {
-                            gv = accg[lane];
-                        }
-                        epilogue(e0 + lane, row, is_shared, e, acc[lane], gv);
                     }
                 }
-            } else {
-                for (int c = lane; c < n_grp; c += 32) {
+                const int r2 = lane & (RPU - 1);
+                const int c2 = lane / RPU;
+                if (r2 < rows_in && c2 < n_grp) {
+                    float rv;
                     float gv = 0.0f;
-                    if constexpr (HAS_GATE) {
-                        gv = s_gacc[warp][1][c];
+                    if constexpr (RPU == 1) {
+                        rv = c2 == 0 ? acc[0][0] : acc[0][1];
+                        if constexpr (HAS_GATE) {
+                            gv = c2 == 0 ? accg[0][0] : accg[0][1];
+                        }
+                    } else {
+                        rv = c2 == 0 ? (r2 == 0 ? acc[0][0] : acc[1][0]) : (r2 == 0 ? acc[0][1] : acc[1][1]);
+                        if constexpr (HAS_GATE) {
+                            gv = c2 == 0 ? (r2 == 0 ? accg[0][0] : accg[1][0]) : (r2 == 0 ? accg[0][1] : accg[1][1]);
+                        }
                     }
-                    epilogue(e0 + c, row, is_shared, e, s_gacc[warp][0][c], gv);
+                    epilogue(e0 + c2, rowbase + r2, is_shared, e, rv, gv);
+                }
+            } else {
+#pragma unroll
+                for (int r2 = 0; r2 < RPU; ++r2) {
+                    if (r2 < rows_in) {
+                        const int row = rowbase + r2;
+                        if constexpr (HAS_GATE) {
+                            for (int c = lane; c < n_grp; c += 32) {
+                                epilogue(e0 + c, row, is_shared, e, s_gacc[warp][0][c], s_gacc[warp][1][c]);
+                            }
+                        } else if (lane == 0) {
+                            for (int c2 = 0; c2 < n_grp; ++c2) {
+                                float * p = out_ptr(e0 + c2, row, is_shared);
+                                float res = *p;
+                                if (!is_shared) {
+                                    if (x_scale != nullptr) {
+                                        res *= x_scale[e];
+                                    }
+                                    if (x_bias != nullptr) {
+                                        res += x_bias[(size_t) e * a.stride_channel_dst + row];
+                                    }
+                                }
+                                *p = res;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -739,8 +834,8 @@ bool ggml_cuda_moe_grouped_launch(const ggml_cuda_moe_grouped_args & in, cudaStr
     int occ = (device >= 0 && device < 64) ? occ_cache[device][gate] : 0;
     if (occ == 0) {
         int blocks = 0;
-        const cudaError_t err = gate ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<true, 2>, kThreads, 0)
-                                     : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<false, 2>, kThreads, 0);
+        const cudaError_t err = gate ? cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<true, 2, 1>, kThreads, 0)
+                                     : cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, moe_grouped_nvfp4_kernel<false, 2, 2>, kThreads, 0);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
             blocks = 2;
@@ -753,14 +848,15 @@ bool ggml_cuda_moe_grouped_launch(const ggml_cuda_moe_grouped_args & in, cudaStr
     const int n_row_blocks = ((int) a.n_rows + kRowsPerItem - 1) / kRowsPerItem;
     const int n_entries = (int) a.n_tokens * (int) a.n_used;
     const int n_groups_max = std::min<int>((int) a.n_experts, n_entries) + (a.fusion.shared_up != nullptr ? 1 : 0);
-    const int items_max = n_row_blocks * n_groups_max;
-    const int grid = std::max(1, std::min(items_max, nsm * occ));
+    const int rg_per_item = gate ? kRowsPerItem : (kRowsPerItem + 1) / 2;
+    const int units_max = n_row_blocks * n_groups_max * rg_per_item;
+    const int grid = std::max(1, std::min(units_max, nsm * occ));
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(grid), dim3(kThreads), 0, stream);
     if (gate) {
-        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<true, 2>, launch_params, a);
+        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<true, 2, 1>, launch_params, a);
     } else {
-        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<false, 2>, launch_params, a);
+        ggml_cuda_kernel_launch(moe_grouped_nvfp4_kernel<false, 2, 2>, launch_params, a);
     }
     return true;
 }
