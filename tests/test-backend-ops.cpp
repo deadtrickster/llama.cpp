@@ -1734,10 +1734,17 @@ struct test_case {
             return false;
         }
 
+        // TEST_ARG_COLD_L2=1: evict L2 before every timed call (a 256 MB scratch write by
+        // default, TEST_ARG_COLD_L2_MB overrides) and time one op per call, for cache-cold shapes.
+        const char * cold_env = getenv("TEST_ARG_COLD_L2");
+        const bool cold_l2 = cold_env != nullptr && atoi(cold_env) != 0;
+
         // determine number of runs
         int n_runs;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (op_flops(out) > 0) {
+        if (cold_l2) {
+            n_runs = 1;
+        } else if (op_flops(out) > 0) {
             // based on flops
             const uint64_t GFLOP = 1000 * 1000 * 1000;
             const uint64_t target_flops_cpu =   8ULL * GFLOP;
@@ -1754,8 +1761,10 @@ struct test_case {
         }
 
         // duplicate the op
-        for (int i = 1; i < n_runs; i++) {
-            ggml_graph_add_node(gf, out);
+        if (!cold_l2) {
+            for (int i = 1; i < n_runs; i++) {
+                ggml_graph_add_node(gf, out);
+            }
         }
 
         // calculate memory
@@ -1777,11 +1786,34 @@ struct test_case {
             mem += tensor_op_size(ggml_graph_node(gf, i));
         }
 
+        int cold_runs = 2000;
+        if (cold_l2) {
+            if (const char * runs_env = getenv("TEST_ARG_COLD_L2_RUNS")) {
+                cold_runs = std::max(1, atoi(runs_env));
+            }
+        }
+        ggml_backend_buffer_ptr evict_buf(nullptr);
+        if (cold_l2) {
+            size_t evict_mb = 256;
+            if (const char * mb_env = getenv("TEST_ARG_COLD_L2_MB")) {
+                evict_mb = std::max<size_t>(1, (size_t) atoi(mb_env));
+            }
+            evict_buf.reset(ggml_backend_alloc_buffer(backend, evict_mb * 1024 * 1024));
+            if (!evict_buf) {
+                fprintf(stderr, "failed to allocate the cold-L2 scratch buffer\n");
+                return false;
+            }
+        }
+
         // run
         int64_t total_time_us = 0;
         int64_t total_mem = 0;
         int total_runs = 0;
         do {
+            if (cold_l2) {
+                ggml_backend_buffer_clear(evict_buf.get(), 0);
+                ggml_backend_synchronize(backend);
+            }
             int64_t start_time = ggml_time_us();
             ggml_status status = ggml_backend_graph_compute(backend, gf);
             if (status != GGML_STATUS_SUCCESS) {
@@ -1796,7 +1828,7 @@ struct test_case {
 
             // re-draw any data-dependent inputs (expert ids) outside the timed region
             reinit_perf_iter(ctx.get());
-        } while (total_time_us < 1000*1000); // run for at least 1 second
+        } while (total_time_us < 1000*1000 && (!cold_l2 || total_runs < cold_runs)); // 1 s, or cold_runs calls
 
         // Create test result
         double avg_time_us      = (double) total_time_us / total_runs;
