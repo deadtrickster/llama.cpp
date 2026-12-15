@@ -7224,6 +7224,85 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// NVFP4 routed experts at darwin shapes, for the grouped decode path (GGML_CUDA_MOE_GROUPED).
+struct test_mul_mat_id_moe_grouped : public test_mul_mat_id {
+    const int route; // 0 random, 1 all entries expert 0, 2 all entries distinct
+    mutable uint32_t perf_iter = 0;
+
+    test_mul_mat_id_moe_grouped(int n_mats, int n_used, bool b, int64_t m, int64_t k, int64_t n, int route)
+        : test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, n_mats, n_used, b, m, n, k), route(route) {}
+
+    std::string vars() override {
+        static const char * route_name[] = {"route=random", "route=one", "route=distinct"};
+        return test_mul_mat_id::vars() + ",moe_grouped=1," + route_name[route];
+    }
+
+    void init_ids(ggml_context * ctx, uint32_t seed) {
+        std::default_random_engine rng(seed);
+        std::vector<int32_t> perm(n_mats);
+        for (int i = 0; i < n_mats; ++i) {
+            perm[i] = i;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            std::vector<int32_t> data((size_t) t->ne[0] * t->ne[1]);
+            for (int64_t row = 0; row < t->ne[1]; ++row) {
+                int32_t * d = data.data() + row * t->ne[0];
+                if (route == 1) {
+                    for (int64_t i = 0; i < t->ne[0]; ++i) {
+                        d[i] = 0;
+                    }
+                } else if (route == 2) {
+                    for (int64_t i = 0; i < t->ne[0]; ++i) {
+                        d[i] = (int32_t) ((row * n_used + i) % n_mats);
+                    }
+                } else {
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    for (int64_t i = 0; i < t->ne[0]; ++i) {
+                        d[i] = perm[i];
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+        }
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        uint32_t seed = 1234;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op) || t->type == GGML_TYPE_I32) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_NVFP4) {
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                uint32_t s = seed++ * 2654435761u + 1u;
+                for (size_t i = 0; i < bytes.size(); ++i) {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    bytes[i] = (uint8_t) s;
+                }
+                // UE4M3 scale 0x38 (0.5) keeps every block finite
+                for (size_t i = 0; i + 36 <= bytes.size(); i += 36) {
+                    bytes[i + 0] = bytes[i + 1] = bytes[i + 2] = bytes[i + 3] = 0x38;
+                }
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+        init_ids(ctx, 1234);
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        if (route == 0) {
+            init_ids(ctx, 1234 + ++perf_iter);
+        }
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -14065,6 +14144,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
     }
 
+    // darwin's routed experts: 512 experts, top-10, hidden 2560, ff 640, gate/up and down shapes
+    for (int64_t n_tok : {1, 2, 3, 4, 6, 9, 12, 16, 24}) {
+        for (int route : {0, 1, 2}) {
+            test_cases.emplace_back(new test_mul_mat_id_moe_grouped(512, 10, true,  640, 2560, n_tok, route));
+            test_cases.emplace_back(new test_mul_mat_id_moe_grouped(512, 10, false, 2560, 640, n_tok, route));
+        }
+    }
+
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.
@@ -16114,6 +16201,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     test_cases.emplace_back(new test_roll(4, 0, 0, 0, false, {42, 512, 1, 1}));
     test_cases.emplace_back(new test_roll(4, 0, 0, 0, false, {380, 512, 1, 1}));
+
+    // darwin routed experts (512, top-10, hidden 2560, ff 640): the conc-1 and conc-3 decode points
+    for (int64_t n_tok : {3, 9}) {
+        test_cases.emplace_back(new test_mul_mat_id_moe_grouped(512, 10, true,  640, 2560, n_tok, 0));
+        test_cases.emplace_back(new test_mul_mat_id_moe_grouped(512, 10, false, 2560, 640, n_tok, 0));
+    }
 
     // embedding lookups: one token (decode) and one batch of 2048 tokens (prefill)
     for (int r : {16, 32768}) {

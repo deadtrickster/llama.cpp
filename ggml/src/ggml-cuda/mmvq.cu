@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "moe_grouped.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1652,7 +1653,8 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    const bool moe_grouped = ids != nullptr && ggml_cuda_moe_grouped_eligible(src0, src1, ids, dst, fusion);
+    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE || moe_grouped);
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
@@ -1661,7 +1663,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) || moe_grouped);
         GGML_ASSERT(  ids || dst->ne[1] <= MMVQ_MAX_BATCH_SIZE);
         // the kernel's bias prologue indexes per output column, which only MUL_MAT_ID's per-expert
         // biases have; a batched plain MUL_MAT fuses the gate only
@@ -1793,6 +1795,29 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    if (moe_grouped) {
+        ggml_cuda_moe_grouped_args ga = {};
+        ga.fusion = fusion_local;
+        ga.src0 = src0->data;
+        ga.ids = ids_d;
+        ga.xq = (const block_q8_1 *) src1_q8_1_d;
+        ga.dst = dst_d;
+        ga.n_experts = (uint32_t) ne02;
+        ga.n_rows = (uint32_t) ne01;
+        ga.n_blocks = (uint32_t) (ne00 / QK_NVFP4);
+        ga.s01 = (uint32_t) s01;
+        ga.s02 = (uint32_t) s02;
+        ga.n_tokens = (uint32_t) ncols_dst;
+        ga.n_used = (uint32_t) nchannels_dst;
+        ga.n11 = (uint32_t) nchannels_y;
+        ga.ids_stride = (uint32_t) ids_stride;
+        ga.y_row_blocks = (uint32_t) s11;
+        ga.stride_col_dst = (uint32_t) stride_col_dst;
+        ga.stride_channel_dst = (uint32_t) stride_channel_dst;
+        GGML_ASSERT(ggml_cuda_moe_grouped_launch(ga, stream));
+        return;
+    }
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,

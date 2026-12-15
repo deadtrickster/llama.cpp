@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "moe_grouped.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -2588,6 +2589,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            if (op == GGML_OP_MUL_MAT_ID) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate       = gate->src[0];
+                fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+                fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
+                fusion_data.glu_op     = ggml_get_glu_op(glu);
+                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+                if (ggml_cuda_moe_grouped_eligible(src0, src1, ids, glu, &fusion_data)) {
+                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
