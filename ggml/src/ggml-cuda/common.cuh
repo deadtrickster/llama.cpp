@@ -163,18 +163,33 @@ static inline bool ggml_cuda_src0_is_constant(const ggml_tensor * src0) {
         !(root->flags & GGML_TENSOR_FLAG_PARAM);
 }
 
-// GGML_CUDA_MMVQ_PDL_STAGE: chunks of weights an MMVQ or few-row MMQ block prefetches before its PDL
-// wait and the dependents it triggers right after the last weight read. unset or 0 = off, 1-4 = chunks.
-static inline int ggml_cuda_mmvq_pdl_stage_chunks() {
+struct ggml_cuda_mmvq_pdl_stage {
+    bool trigger; // trigger the dependents right after the last weight read
+    int  chunks;  // prefetched before the PDL wait: 0 none, -1 one chunk of row 0, 1..4 chunks of every row
+};
+
+// GGML_CUDA_MMVQ_PDL_STAGE, for the MMVQ and few-row MMQ kernels: unset or 0 = off, "t" = trigger
+// only, "b" = trigger and one chunk of row 0 of each block, 1..4 = trigger and that many chunks of
+// every row. Only weights may be read before the wait.
+static inline ggml_cuda_mmvq_pdl_stage ggml_cuda_mmvq_pdl_stage_mode() {
 #if defined(GGML_CUDA_USE_PDL)
-    static const int chunks = []() {
+    static const ggml_cuda_mmvq_pdl_stage mode = []() {
         const char * env = getenv("GGML_CUDA_MMVQ_PDL_STAGE");
-        const int      n   = env != nullptr ? atoi(env) : 0;
-        return n <= 0 ? 0 : std::min(n, 4);
+        if (env == nullptr) {
+            return ggml_cuda_mmvq_pdl_stage{false, 0};
+        }
+        if (env[0] == 't') {
+            return ggml_cuda_mmvq_pdl_stage{true, 0};
+        }
+        if (env[0] == 'b') {
+            return ggml_cuda_mmvq_pdl_stage{true, -1};
+        }
+        const int n = atoi(env);
+        return n <= 0 ? ggml_cuda_mmvq_pdl_stage{false, 0} : ggml_cuda_mmvq_pdl_stage{true, std::min(n, 4)};
     }();
-    return chunks;
+    return mode;
 #else
-    return 0;
+    return ggml_cuda_mmvq_pdl_stage{false, 0};
 #endif // defined(GGML_CUDA_USE_PDL)
 }
 

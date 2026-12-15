@@ -1087,7 +1087,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids>), nbytes_shared);
 
     const bool x_is_constant = ggml_cuda_src0_is_constant(src0);
-    const bool pdl_early = ggml_cuda_mmvq_pdl_stage_chunks() > 0 &&
+    const bool pdl_early = ggml_cuda_mmvq_pdl_stage_mode().trigger &&
         ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_HOPPER;
 
     const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;

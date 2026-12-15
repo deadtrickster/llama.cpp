@@ -749,20 +749,22 @@ static __global__ void mul_mat_vec_q(
 #if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     // vx is a weight: no kernel of the graph writes it, so its lines may be pulled in while the previous
     // kernel still writes its outputs. Only the dense path knows its row before the wait.
-    if (pdl_stage > 0 && ids == nullptr) {
+    if (pdl_stage != 0 && ids == nullptr) {
         const uint32_t stage_channel_x = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
         const uint32_t stage_sample_x  = split_k ? 0 : fastdiv((uint32_t) blockIdx.z, sample_ratio);
         const int      stage_kbx_begin = split_k ? (int) blockIdx.z*split_len : 0;
         const int      stage_kbx_end   = split_k ? min(stage_kbx_begin + (int) split_len, blocks_per_row_x) : blocks_per_row_x;
         const int      stage_kbx_off   = stage_sample_x*stride_sample_x + stage_channel_x*stride_channel_x + row0*stride_row_x;
         const int      kbx0            = stage_kbx_begin + tid / (qi/vdr);
-        for (int d = 0; d < pdl_stage; ++d) {
+        // a negative pdl_stage is one chunk of row 0 of the block, not every row
+        const int      stage_chunks    = pdl_stage > 0 ? pdl_stage : 1;
+        const int      stage_rows      = pdl_stage > 0 ? rows_per_cuda_block : 1;
+        for (int d = 0; d < stage_chunks; ++d) {
             const int kbx = kbx0 + d*blocks_per_iter;
             if (kbx >= stage_kbx_end) {
                 break;
             }
-#pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
+            for (int i = 0; i < stage_rows; ++i) {
                 const size_t off = (size_t)(stage_kbx_off + i*stride_row_x + kbx) * ggml_cuda_type_traits<type>::bs;
                 ggml_cuda_prefetch_l2((const char *) vx + off);
                 if constexpr (has_fusion) {
@@ -1222,10 +1224,10 @@ static void mul_mat_vec_q_switch_fusion(
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
     // only a constant src0 may be read early, and MUL_MAT_ID only learns its expert row after the wait
-    const int  pdl_chunks = ggml_cuda_mmvq_pdl_stage_chunks();
-    const bool pdl_ok     = pdl_chunks > 0 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_HOPPER;
-    const int  pdl_stage  = pdl_ok && x_is_constant && ids == nullptr ? pdl_chunks : 0;
-    const bool pdl_early  = pdl_ok;
+    const ggml_cuda_mmvq_pdl_stage pdl = ggml_cuda_mmvq_pdl_stage_mode();
+    const bool pdl_ok    = pdl.trigger && ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_HOPPER;
+    const int  pdl_stage = pdl_ok && x_is_constant && ids == nullptr ? pdl.chunks : 0;
+    const bool pdl_early = pdl_ok;
 
     // narrow output, long K: split K across blocks so the launch covers the GPU.
     // plain MUL_MAT only (no ids, no fusion, one sample) - those paths write dst directly.
