@@ -512,7 +512,7 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     }
     if (shmem > 48*1024) {
         static const bool opted_in = [] {
-            return cudaFuncSetAttribute(flash_attn_top_k_to_sparse_indices<GGML_CUDA_QSA_IDS_BLOCK>,
+            return cudaFuncSetAttribute((const void *) flash_attn_top_k_to_sparse_indices<GGML_CUDA_QSA_IDS_BLOCK>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, GGML_CUDA_QSA_IDS_MAX_SHMEM) == cudaSuccess;
         }();
         if (!opted_in) {
