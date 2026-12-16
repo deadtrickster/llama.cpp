@@ -40,6 +40,10 @@
 #define DENSE_F16_GFX11_HOST 0
 #endif
 
+// The kernels below use the HIP _Float16 vector types and are reached only from the HIP launchers;
+// nvcc rejects _Float16 in device code, so leave the whole block out of CUDA builds.
+#if DENSE_F16_GFX11_HOST
+
 typedef _Float16 h16 __attribute__((ext_vector_type(16)));
 typedef float f8 __attribute__((ext_vector_type(8)));
 
@@ -293,6 +297,8 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
         }
     }
 }
+
+#endif // DENSE_F16_GFX11_HOST
 
 // a flag that reads its env once and treats "0" and the empty string as off
 static bool env_flag_on(const char * name) {
