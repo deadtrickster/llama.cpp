@@ -14003,6 +14003,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
+    // qwen4exp prefill shapes: the HC_VEC paths
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
@@ -18226,6 +18231,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // qwen4exp prefill hyper-connection ops at -ub 2048
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
     // hyper-connection coefficient chain (mul, add, sigmoid, scale on a [4, n_tokens] view): fused into one launch on CUDA
     test_cases.emplace_back(new test_affine_sigmoid(GGML_TYPE_F32, {4, 3, 1, 1}, {1, 1, 1, 1}, {4, 1, 1, 1}, 1.0f, 1e-6f, true));
     // SSM conv state concat, the non-contiguous dim-0 case (transposed tokens) from GLM-5.3-Flash KDA layers
