@@ -601,6 +601,97 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
 #endif  // !DENSE_F16_GFX11_HOST
 }
 
+// GGML_HIP_F32_SPLIT (off by default): an F32 x F32 MUL_MAT (the MoE router N 512, the GDN beta/alpha
+// N 48) as one f16 WMMA GEMM over K' = 3K: x = xh + xl and w = wh + wl split into f16 pairs, and
+// [xh | xh | xl] . [wh | wl | wh] = xh.wh + xh.wl + xl.wh, accumulated in F32. The dropped xl.wl term
+// is ~2^-22 relative, so the result stays near F32 where a plain f16 GEMM would round to 2^-11.
+static __global__ void split_f32_to_f16x3(const float * __restrict__ src, int64_t lds, _Float16 * __restrict__ dst,
+                                          int K, int64_t ldd, int64_t n4, int w_order) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int k4 = K / 4;
+    const int64_t r = i / k4;
+    const int     k = 4 * (int) (i - r * k4);
+    const float4 v = *reinterpret_cast<const float4 *>(src + r * lds + k);
+    const float f[4] = {v.x, v.y, v.z, v.w};
+    _Float16 hi[4], lo[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        hi[j] = (_Float16) f[j];
+        lo[j] = (_Float16) (f[j] - (float) hi[j]);
+    }
+    _Float16 * d = dst + r * ldd + k;
+    const uint2 h = __builtin_bit_cast(uint2, hi), l = __builtin_bit_cast(uint2, lo);
+    // activations [hi | hi | lo], weights [hi | lo | hi]
+    *reinterpret_cast<uint2 *>(d)         = h;
+    *reinterpret_cast<uint2 *>(d + K)     = w_order ? l : h;
+    *reinterpret_cast<uint2 *>(d + 2 * K) = w_order ? h : l;
+}
+
+bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    return false;
+#else
+    static const bool on = env_flag_on("GGML_HIP_F32_SPLIT");
+    if (!on || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t N = src0->ne[1];
+    const int64_t M = src1->ne[1];
+    static const int64_t min_n = getenv("GGML_HIP_F32_SPLIT_MIN_N") ? atoll(getenv("GGML_HIP_F32_SPLIT_MIN_N")) : 16;
+    if (M < 64 || N < min_n || K % 32 != 0 || K > (1 << 20)) {
+        return false;
+    }
+    if (src0->nb[0] != sizeof(float) || src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0) {
+        return false;
+    }
+    if (src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || ((uintptr_t) src1->data) % 16 != 0) {
+        return false;
+    }
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 || (int64_t) (dst->nb[1] / sizeof(float)) < N) {
+        return false;
+    }
+    const int64_t K3  = 3 * K;
+    const int64_t ld  = K3 + 64;
+    const int64_t ldw = src0->nb[1] / sizeof(float);
+    const int64_t ldx = src1->nb[1] / sizeof(float);
+    const int64_t ldy = dst->nb[1] / sizeof(float);
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<_Float16> w16(ctx.pool(), N * ld);
+    ggml_cuda_pool_alloc<_Float16> x16(ctx.pool(), M * ld);
+    const int64_t nw4 = N * K / 4, nx4 = M * K / 4;
+    split_f32_to_f16x3<<<(unsigned) ((nw4 + 255) / 256), 256, 0, stream>>>((const float *) src0->data, ldw, w16.get(), (int) K, ld, nw4, 1);
+    split_f32_to_f16x3<<<(unsigned) ((nx4 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, ldx, x16.get(), (int) K, ld, nx4, 0);
+
+    const int64_t mt = (M + 127) / 128;
+    if (N >= 1024) {
+        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        dense_log("f32-split", N, K, M, "bk32w", grid);
+        pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(x16.get(), w16.get(), (float *) dst->data,
+                (int) M, (int) N, (int) K3, (int) ldy, 0, (int) ld, (int) ld);
+    } else {
+        const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
+        dense_log("f32-split", N, K, M, "bk32n", grid);
+        pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(x16.get(), w16.get(), (float *) dst->data,
+                (int) M, (int) N, (int) K3, (int) ldy, 0, (int) ld, (int) ld);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif  // !DENSE_F16_GFX11_HOST
+}
+
 // GGML_HIP_DENSE_DOT (off by default): a tiny-N F32 MUL_MAT goes to the dot kernel above. The
 // kernel is plain FMA with no matrix instruction, so any HIP device takes it.
 bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
