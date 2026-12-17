@@ -2861,12 +2861,22 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    const uint64_t first = (uint64_t) (uintptr_t) cgraph->nodes[0];
-    const uint64_t last  = (uint64_t) (uintptr_t) cgraph->nodes[cgraph->n_nodes - 1];
+    const ggml_tensor * first = cgraph->nodes[0];
+    const ggml_tensor * last  = cgraph->nodes[cgraph->n_nodes - 1];
     // FNV-1a style mix of the three
     uint64_t h = 1469598103934665603ull;
-    for (uint64_t v : { first, last, (uint64_t) cgraph->n_nodes }) {
+    for (uint64_t v : { (uint64_t) (uintptr_t) first, (uint64_t) (uintptr_t) last, (uint64_t) cgraph->n_nodes }) {
         h = (h ^ v) * 1099511628211ull;
+    }
+    // GGML_CUDA_GRAPH_KEY_SHAPE=1: a graph rebuilt at another batch size reuses the same node structs, so
+    // the shapes tell the batch sizes apart and each keeps its own captured graph (e.g. a varying verify width)
+    static const bool key_shape = ggml_cuda_env_flag("GGML_CUDA_GRAPH_KEY_SHAPE");
+    if (key_shape) {
+        for (const ggml_tensor * t : { first, last }) {
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                h = (h ^ (uint64_t) t->ne[d]) * 1099511628211ull;
+            }
+        }
     }
     return h;
 }
