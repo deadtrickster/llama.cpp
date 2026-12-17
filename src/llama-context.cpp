@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <map>
+#include <set>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -2541,6 +2543,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+
+        // LLAMA_GRAPH_OPS=1: op histogram of each newly built graph, once per (graph type, n_tokens)
+        static const bool graph_ops = getenv("LLAMA_GRAPH_OPS") != nullptr;
+        if (graph_ops) {
+            static std::set<std::pair<int, uint32_t>> seen;
+            if (seen.insert({ (int) cparams.ctx_type * 16 + (int) gtype, ubatch.n_tokens }).second) {
+                std::map<std::string, int> hist;
+                int n_real = 0;
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    const ggml_tensor * t = ggml_graph_node(gf, i);
+                    if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+                        t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                        continue;
+                    }
+                    hist[ggml_op_desc(t)]++;
+                    n_real++;
+                }
+                std::string line;
+                for (const auto & [op, n] : hist) {
+                    line += " " + op + "=" + std::to_string(n);
+                }
+                LLAMA_LOG_INFO("graph-ops: ctx_type %d gtype %d n_tokens %u nodes %d real %d:%s\n",
+                        (int) cparams.ctx_type, (int) gtype, ubatch.n_tokens, ggml_graph_n_nodes(gf), n_real, line.c_str());
+            }
+        }
     }
 
     // set the input data for the input tensors
