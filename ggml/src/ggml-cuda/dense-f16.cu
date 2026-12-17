@@ -724,22 +724,40 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t ldy = dst->nb[1] / sizeof(float);
 
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_pool_alloc<_Float16> w16(ctx.pool(), N * ld);
-    ggml_cuda_pool_alloc<_Float16> x16(ctx.pool(), M * ld);
+    // persistent scratch, not the pool: pool churn from these 40 MB requests moved the other GEMMs'
+    // buffers onto freshly mapped memory (measured +8% on the dense Q8_0 GEMMs)
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    static _Float16 * scratch[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t     scratch_cap[GGML_CUDA_MAX_DEVICES] = {};
+    const size_t need = (size_t) (N + M) * (size_t) ld * sizeof(_Float16);
+    if (scratch_cap[ctx.device] < need) {
+        if (status != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+        if (scratch[ctx.device]) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(scratch[ctx.device]));
+        }
+        CUDA_CHECK(cudaMalloc((void **) &scratch[ctx.device], need));
+        scratch_cap[ctx.device] = need;
+    }
+    _Float16 * w16 = scratch[ctx.device];
+    _Float16 * x16 = w16 + N * ld;
     const int64_t nw4 = N * K / 4, nx4 = M * K / 4;
-    split_f32_to_f16x3<<<(unsigned) ((nw4 + 255) / 256), 256, 0, stream>>>((const float *) src0->data, ldw, w16.get(), (int) K, ld, nw4, 1);
-    split_f32_to_f16x3<<<(unsigned) ((nx4 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, ldx, x16.get(), (int) K, ld, nx4, 0);
+    split_f32_to_f16x3<<<(unsigned) ((nw4 + 255) / 256), 256, 0, stream>>>((const float *) src0->data, ldw, w16, (int) K, ld, nw4, 1);
+    split_f32_to_f16x3<<<(unsigned) ((nx4 + 255) / 256), 256, 0, stream>>>((const float *) src1->data, ldx, x16, (int) K, ld, nx4, 0);
 
     const int64_t mt = (M + 127) / 128;
     if (N >= 1024) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         dense_log("f32-split", N, K, M, "bk32w", grid);
-        pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(x16.get(), w16.get(), (float *) dst->data,
+        pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(x16, w16, (float *) dst->data,
                 (int) M, (int) N, (int) K3, (int) ldy, 0, (int) ld, (int) ld);
     } else {
         const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
         dense_log("f32-split", N, K, M, "bk32n", grid);
-        pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(x16.get(), w16.get(), (float *) dst->data,
+        pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(x16, w16, (float *) dst->data,
                 (int) M, (int) N, (int) K3, (int) ldy, 0, (int) ld, (int) ld);
     }
     CUDA_CHECK(cudaGetLastError());
