@@ -1491,11 +1491,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     // GGML_HIP_STRATA_DENSE adds the K 6144 projections (ssm_out, attn_output: the padded stride is
-    // what makes them pay) and mid-N shapes; 2560 x 6144 is the 4 KiB-multiple stride case.
+    // what makes them pay) and darwin's narrow ones (shexp gate/up 640, attn_k/v 512, hc_down 320).
     for (int n : {64, 192}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, n, 6144, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 2560, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 640,  n, 2560, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320,  n, 10240, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512,  n, 2560, {1, 1}, {1, 1}));
     }
 
     // the tiny-N F32 dot path (GGML_HIP_DENSE_DOT): the HC inject shape (4 x 10240) and a wider
@@ -2237,7 +2239,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     if (getenv("GGML_TEST_DARWIN_DENSE")) {
         const int64_t shapes[][2] = { {10240, 2560}, {12288, 2560}, {6144, 2560}, {4096, 2560}, {2560, 2560},
                                       {1024, 2560}, {640, 2560}, {512, 2560}, {256, 2560}, {10240, 320},
-                                      {2560, 640}, {2560, 6144}, {2560, 4096}, {2560, 10240} };
+                                      {2560, 640}, {2560, 6144}, {320, 10240} };
         for (const auto & nk : shapes) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, nk[0], 2048, nk[1], {1, 1}, {1, 1}));
         }
