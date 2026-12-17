@@ -290,38 +290,49 @@ __global__ void __launch_bounds__(256) kernel_bk64_hcpre(const _Float16 * __rest
             __syncthreads();
         }
     }
-    // HC_PRE epilogue: W rows are permuted to n = 4*e + s, so the 4 lanes l16 = 4g..4g+3 hold the 4 streams
-    // of one embedding column e; Y[m, e] = scale * sum_s xn[m, s, e] * sigmoid(gate[m, s, e]), summed in s order
+    // HC_PRE epilogue: W rows are permuted so that a 256-column tile holds 64 embedding columns of all 4
+    // streams, wave wn = stream s. Per 32-row quarter the sigmoids go to LDS (over sB), then every thread
+    // reads xn coalesced and sums the streams in order, as dsv4_hc_pre does: Y[m, e] = scale * sum_s x*w.
     GGML_UNUSED(accumulate);
+    __syncthreads();
+    float * sw = reinterpret_cast<float *>(&sB[0][0]); // [4][32][64]
+    const int e0 = n0 / 4;
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int q = 0; q < 4; ++q) {
+        if (wm == q / 2) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int n  = n0 + WN * wn + 16 * j + l16;
-            const int sh = n & 3, ec = n >> 2;
-            const int base = lane & ~3;
+            for (int ii = 0; ii < 2; ++ii) {
+                const int i = 2 * (q % 2) + ii;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
-                const bool ok = m < M && n < N;
-                const float xv = ok ? XN[(size_t) m * ldxn + (size_t) sh * n_embd + ec] : 0.0f;
-                const float wv = 1.0f / (1.0f + expf(-acc[i][j][e]));
-                float xs[4], ws[4];
+                for (int j = 0; j < 4; ++j) {
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    xs[q] = __shfl(xv, base + q, 32);
-                    ws[q] = __shfl(wv, base + q, 32);
-                }
-                if (ok && sh == 0) {
-                    float sum = 0.0f;
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        sum += xs[q] * ws[q];
+                    for (int e = 0; e < 8; ++e) {
+                        const int ml = 16 * ii + 2 * e + hi;
+                        sw[(wn * 32 + ml) * 64 + 16 * j + l16] = 1.0f / (1.0f + expf(-acc[i][j][e]));
                     }
-                    Y[(size_t) m * ldy + ec] = scale * sum;
                 }
             }
         }
+        __syncthreads();
+        const int ec = tid & 63;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int ml = (tid >> 6) + 4 * k;
+            const int m  = m0 + 32 * q + ml;
+            if (m < M && e0 + ec < n_embd) {
+                const float * xr = XN + (size_t) m * ldxn + e0 + ec;
+                float sum = 0.0f;
+#pragma unroll
+                for (int sidx = 0; sidx < 4; ++sidx) {
+                    const float xv = xr[(size_t) sidx * n_embd];
+                    const float wv = sw[(sidx * 32 + ml) * 64 + ec];
+                    sum += xv * wv;
+                }
+                Y[(size_t) m * ldy + e0 + ec] = scale * sum;
+            }
+        }
+        __syncthreads();
+    }
 #else
     GGML_UNUSED(X); GGML_UNUSED(W); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K);
     GGML_UNUSED(ldy); GGML_UNUSED(accumulate); GGML_UNUSED(ldx); GGML_UNUSED(ldw);
@@ -375,14 +386,15 @@ static __global__ void dequant_q8_0_to_f16_ld(const block_q8_0 * __restrict__ wq
     }
 }
 
-// dequant_q8_0_to_f16_ld with the rows reordered from s*n_embd + e to 4*e + s (HC_PRE_GEMM, hc = 4)
+// dequant_q8_0_to_f16_ld with the rows reordered from s*n_embd + e to (e/64)*256 + s*64 + e%64 (HC_PRE_GEMM, hc = 4)
 static __global__ void dequant_q8_0_to_f16_ld_hcperm(const block_q8_0 * __restrict__ wq, _Float16 * __restrict__ wf,
                                                      int64_t nblk, int bpr, int64_t ldw, int n_embd) {
     const int64_t j = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
     if (j >= nblk) return;
     const int64_t row = j / bpr;
     const int     cb  = (int) (j - row * bpr);
-    const int64_t prow = (row % n_embd) * 4 + row / n_embd;
+    const int64_t e = row % n_embd, sidx = row / n_embd;
+    const int64_t prow = (e / 64) * 256 + sidx * 64 + (e % 64);
     const block_q8_0 blk = wq[j];
     const float d = blk.d;
     uint4 * out = reinterpret_cast<uint4 *>(wf + prow * ldw + 32 * cb);
@@ -909,7 +921,7 @@ bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_t
     }
     const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
     const int64_t n_embd = xn->ne[0], hc = xn->ne[1];
-    if (hc != 4 || N != hc * n_embd || N % 256 != 0 || K % 64 != 0 || M < 64 || xn->ne[2] != M || pre->ne[0] != n_embd ||
+    if (hc != 4 || N != hc * n_embd || n_embd % 64 != 0 || K % 64 != 0 || M < 64 || xn->ne[2] != M || pre->ne[0] != n_embd ||
             pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return false;
     }
