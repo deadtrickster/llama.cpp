@@ -264,8 +264,9 @@ llama_context::llama_context(
             cparams.ctx_other = params.ctx_other;
         }
 
-        // draft reads the concatenated target layer features
-        if (params.ctx_other) {
+        // draft reads the concatenated target layer features; qwen4exp MTP does not use
+        // target_layer_ids (never loaded for it), so the width check does not apply
+        if (params.ctx_other && model.arch != LLM_ARCH_QWEN4EXP) {
             const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
 
             for (const auto id : model.target_layer_ids) {
