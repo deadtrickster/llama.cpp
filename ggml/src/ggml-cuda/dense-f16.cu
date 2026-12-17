@@ -284,6 +284,35 @@ static __global__ void cvt_f32_to_f16_ld(const float * __restrict__ xf, int64_t 
     *reinterpret_cast<uint4 *>(wf + m * ldo + k) = __builtin_bit_cast(uint4, h);
 }
 
+// The same conversion with MMQ's activation rounding: each 32-value block is quantized like q8_1
+// (d = amax / 127, q = round(x / d)) and stored as f16(d * q), so the GEMM sees the values MMQ sees.
+// Four consecutive threads hold one block (K % 32 == 0), so the block max is a 4-lane reduction.
+static __global__ void cvt_f32_to_f16_q8_ld(const float * __restrict__ xf, int64_t ldx, _Float16 * __restrict__ wf,
+                                            int K, int64_t ldo, int64_t n8) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    const bool in = i < n8;
+    const int k8 = K / 8;
+    const int64_t m = in ? i / k8 : 0;
+    const int     k = in ? 8 * (int) (i - m * k8) : 0;
+    float v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (in) {
+        const float4 a = *reinterpret_cast<const float4 *>(xf + m * ldx + k);
+        const float4 b = *reinterpret_cast<const float4 *>(xf + m * ldx + k + 4);
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    }
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[j]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffull, amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffull, amax, 2, 4));
+    if (!in) return;
+    const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    _Float16 h[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) h[j] = (_Float16) (d * roundf(v[j] * id));
+    *reinterpret_cast<uint4 *>(wf + m * ldo + k) = __builtin_bit_cast(uint4, h);
+}
+
 // A tiny-N F32 MUL_MAT (the HC inject: N 4, K 10240) is a GEMV, and rocBLAS runs it as a GEMM
 // whose four columns each re-read the whole activation row: 69 GB/s, 1.21 ms at M 2048. Here the N
 // weight rows are staged in LDS once per K chunk, so the activation stream is read exactly once.
@@ -350,6 +379,13 @@ static bool dense_f16_enabled() {
 
 static bool strata_dense_enabled() {
     static const bool on = env_flag_on("GGML_HIP_STRATA_DENSE");
+    return on;
+}
+
+// GGML_HIP_STRATA_DENSE_Q8ACT=1: activations rounded like MMQ's q8_1 before the f16 GEMM, and F32
+// weights (the MoE router) left on their own path, so the outputs track MMQ's numerics
+static bool strata_dense_q8act() {
+    static const bool on = env_flag_on("GGML_HIP_STRATA_DENSE_Q8ACT");
     return on;
 }
 
@@ -441,6 +477,9 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     // F32 weights (the MoE router, K 2560 N 512) are converted per call; the conversion is the
     // weight's own bytes once, against a BLAS GEMM that measured 2.5 TFLOPS on that shape.
     const bool w_f32 = src0->type == GGML_TYPE_F32;
+    if (w_f32 && strata && strata_dense_q8act()) {
+        return false;
+    }
     if ((src0->type != GGML_TYPE_Q8_0 && !w_f32) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
@@ -504,8 +543,13 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
         dequant_q8_0_to_f16_ld<<<(unsigned) ((nblk + 255) / 256), 256, 0, stream>>>(
                 (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk, (int) (K / 32), ld);
         const int64_t n8 = M * K / 8;
-        cvt_f32_to_f16_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
-                (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+        if (strata_dense_q8act()) {
+            cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                    (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+        } else {
+            cvt_f32_to_f16_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                    (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+        }
     } else if (w_f32) {
         cvt_f32_to_f16<<<(unsigned) ((N * K + 255) / 256), 256, 0, stream>>>(
                 (const float *) src0->data, K, (_Float16 *) w_f16.get(), (int) K, N * K);
