@@ -389,6 +389,56 @@ static bool strata_dense_q8act() {
     return on;
 }
 
+// GGML_HIP_HC_NORM_XF16: a producer that already holds the activations (the fused HC norm) writes the
+// q8-rounded f16 copy the STRATA_DENSE GEMM would convert, and leaves it here for the next matmul over
+// the same src1. One slot per device; the matmul consumes it or a newer producer replaces it.
+#if DENSE_F16_GFX11_HOST
+struct dense_x_slot {
+    const void * src = nullptr;
+    int64_t      M   = 0;
+    int64_t      K   = 0;
+    _Float16 *   buf = nullptr;
+    size_t       cap = 0;
+};
+
+static dense_x_slot & dense_x_slot_for(int device) {
+    static dense_x_slot slots[GGML_CUDA_MAX_DEVICES];
+    return slots[device];
+}
+#endif  // DENSE_F16_GFX11_HOST
+
+void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * src, int64_t M, int64_t K, int64_t * ld) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx); GGML_UNUSED(src); GGML_UNUSED(M); GGML_UNUSED(K); GGML_UNUSED(ld);
+    return nullptr;
+#else
+    static const bool on = env_flag_on("GGML_HIP_HC_NORM_XF16");
+    if (!on || !strata_dense_enabled() || !strata_dense_q8act() || M < 64 || K % 32 != 0) {
+        return nullptr;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &status));
+    if (status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    *ld = K + 64;
+    const size_t need = (size_t) M * (size_t) *ld * sizeof(_Float16);
+    if (sl.cap < need) {
+        if (sl.buf) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(sl.buf));
+        }
+        CUDA_CHECK(cudaMalloc((void **) &sl.buf, need));
+        sl.cap = need;
+    }
+    sl.src = src;
+    sl.M   = M;
+    sl.K   = K;
+    return sl.buf;
+#endif
+}
+
 // GGML_HIP_DENSE_F16_DEBUG=1: log every dispatch instead of once per shape.
 static bool dense_f16_debug() {
     static const bool on = env_flag_on("GGML_HIP_DENSE_F16_DEBUG");
@@ -539,11 +589,16 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     ggml_cuda_pool_alloc<char> w_f16(ctx.pool(), N * ld * (int64_t) sizeof(_Float16));
     ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
 
+    const _Float16 * x_use = (const _Float16 *) x_f16.get();
     if (ld != K) {
         dequant_q8_0_to_f16_ld<<<(unsigned) ((nblk + 255) / 256), 256, 0, stream>>>(
                 (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk, (int) (K / 32), ld);
         const int64_t n8 = M * K / 8;
-        if (strata_dense_q8act()) {
+        dense_x_slot & sl = dense_x_slot_for(ctx.device);
+        if (strata_dense_q8act() && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K) {
+            x_use  = sl.buf;
+            sl.src = nullptr;
+        } else if (strata_dense_q8act()) {
             cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
                     (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
         } else {
@@ -571,7 +626,7 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
         dense_log("strata-dense", N, K, M, "bk32n-splitk", grid * split);
         for (int sk = 0; sk < split; ++sk) {
             pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(
-                    (const _Float16 *) x_f16.get() + sk * ks, (const _Float16 *) w_f16.get() + sk * ks,
+                    x_use + sk * ks, (const _Float16 *) w_f16.get() + sk * ks,
                     part.get() + sk * M * N, (int) M, (int) N, (int) ks, (int) N, 0, (int) ld, (int) ld);
         }
         strata_dense_reduce<<<(unsigned) ((M * N + 255) / 256), 256, 0, stream>>>(
@@ -580,19 +635,19 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk64", grid);
         pfg::kernel_bk64<<<grid, 256, 0, stream>>>(
-                (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
+                x_use, (const _Float16 *) w_f16.get(), (float *) dst->data,
                 (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld);
     } else if (N >= 1024) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk32w", grid);
         pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(
-                (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
+                x_use, (const _Float16 *) w_f16.get(), (float *) dst->data,
                 (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld);
     } else {
         const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
         dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk32n", grid);
         pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(
-                (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
+                x_use, (const _Float16 *) w_f16.get(), (float *) dst->data,
                 (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld);
     }
 

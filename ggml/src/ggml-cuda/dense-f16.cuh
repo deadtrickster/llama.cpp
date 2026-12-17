@@ -16,3 +16,8 @@ bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_ten
 // GGML_HIP_F32_SPLIT (RDNA3, off by default): an F32 x F32 MUL_MAT with N >= 128 (the MoE router) as one f16 WMMA GEMM over
 // hi/lo f16 splits of both operands (near-F32 accuracy). True when it took the path.
 bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+// GGML_HIP_HC_NORM_XF16 (with STRATA_DENSE + Q8ACT): a buffer for the q8-rounded f16 copy of an F32
+// activation [M, K] at row stride *ld, which the next STRATA_DENSE matmul over src takes instead of
+// converting. nullptr when off or not applicable. Returns void * so CUDA builds see no _Float16.
+void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * src, int64_t M, int64_t K, int64_t * ld);
