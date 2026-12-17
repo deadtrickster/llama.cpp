@@ -274,19 +274,22 @@ template <> struct moe_w_raw<GGML_TYPE_Q5_K> {
 
 // Q5_1: a whole 32-value block per thread (24 bytes, 8-byte aligned)
 template <> struct moe_w_raw<GGML_TYPE_Q5_1> {
-    static constexpr int NS = 1;
-    moe_u2 a, b, c;
+    static constexpr int NS = 2;
+    moe_u2 a[NS], b[NS], c[NS];
     static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int g, int hh) {
-        const moe_u2 * p = reinterpret_cast<const moe_u2 *>(row + (2 * g + hh) * sizeof(block_q5_1));
-        r.a = p[0];
-        r.b = p[1];
-        r.c = p[2];
+#pragma unroll
+        for (int j = 0; j < NS; ++j) {
+            const moe_u2 * p = reinterpret_cast<const moe_u2 *>(row + (2 * (NS * g + j) + hh) * sizeof(block_q5_1));
+            r.a[j] = p[0];
+            r.b[j] = p[1];
+            r.c[j] = p[2];
+        }
     }
     template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
-        const moe_h2   dm = __builtin_bit_cast(moe_h2, r.a.x);
+        const moe_h2   dm = __builtin_bit_cast(moe_h2, r.a[j].x);
         const float    d = (float) dm[0], m = (float) dm[1];
-        const uint32_t qh   = r.a.y;
-        const uint32_t w[4] = { r.b.x, r.b.y, r.c.x, r.c.y };
+        const uint32_t qh   = r.a[j].y;
+        const uint32_t w[4] = { r.b[j].x, r.b[j].y, r.c[j].x, r.c[j].y };
         uint32_t       lo[8], hi[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -307,23 +310,26 @@ template <> struct moe_w_raw<GGML_TYPE_Q5_1> {
 
 // Q8_0: a whole 32-value block per thread (34 bytes, 2-byte aligned)
 template <> struct moe_w_raw<GGML_TYPE_Q8_0> {
-    static constexpr int NS = 1;
-    uint32_t w[8];
-    uint32_t d;
+    static constexpr int NS = 2;
+    uint32_t w[NS][8];
+    uint32_t d[NS];
     static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int g, int hh) {
-        const uint16_t * p = reinterpret_cast<const uint16_t *>(row + (2 * g + hh) * sizeof(block_q8_0));
-        r.d                = p[0];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            r.w[i] = (uint32_t) p[1 + 2 * i] | ((uint32_t) p[2 + 2 * i] << 16);
+        for (int j = 0; j < NS; ++j) {
+            const uint16_t * p = reinterpret_cast<const uint16_t *>(row + (2 * (NS * g + j) + hh) * sizeof(block_q8_0));
+            r.d[j]             = p[0];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                r.w[j][i] = (uint32_t) p[1 + 2 * i] | ((uint32_t) p[2 + 2 * i] << 16);
+            }
         }
     }
     template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
-        const float d = (float) __builtin_bit_cast(moe_h2, r.d)[0];
+        const float d = (float) __builtin_bit_cast(moe_h2, r.d[j])[0];
         uint32_t    o[16];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int32_t v = (int32_t) r.w[i];
+            const int32_t v = (int32_t) r.w[j][i];
             o[2 * i]     = moe_pack(d * (float) ((v << 24) >> 24), d * (float) ((v << 16) >> 24));
             o[2 * i + 1] = moe_pack(d * (float) ((v << 8) >> 24), d * (float) (v >> 24));
         }
@@ -387,8 +393,10 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
             __syncthreads();
         };
         stage(std::integral_constant<int, 0>{});
-        if constexpr (NS == 4) {
+        if constexpr (NS >= 2) {
             stage(std::integral_constant<int, 1>{});
+        }
+        if constexpr (NS == 4) {
             stage(std::integral_constant<int, 2>{});
             stage(std::integral_constant<int, 3>{});
         }
@@ -517,7 +525,7 @@ static bool moe_f16_takes(ggml_type t, int64_t K) {
             return K % 256 == 0;
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
-            return K % MOE_F16_BK == 0;
+            return K % (2 * MOE_F16_BK) == 0; // a load group is two stages
         default:
             return false;
     }
@@ -600,7 +608,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     static bool said[2] = { false, false };
     if (!said[gu]) {
         said[gu] = true;
-        GGML_LOG_INFO("moe-f16: %s on the f16 WMMA path (first: %s, K %d, M %d, %d experts, %d tokens)\n",
+        fprintf(stderr, "moe-f16: %s on the f16 WMMA path (first: %s, K %d, M %d, %d experts, %d tokens)\n",
                       gu ? "gate/up/SwiGLU" : "MUL_MAT_ID", ggml_type_name(src0->type), K, M, E, n_tokens);
     }
 
