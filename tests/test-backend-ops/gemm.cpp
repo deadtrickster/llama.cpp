@@ -1490,6 +1490,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560,  n, 640, {1, 1}, {1, 1}));
     }
 
+    // GGML_HIP_STRATA_DENSE adds the K 6144 projections (ssm_out, attn_output: the padded stride is
+    // what makes them pay) and mid-N shapes; 2560 x 6144 is the 4 KiB-multiple stride case.
+    for (int n : {64, 192}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, n, 6144, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 2560, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 640,  n, 2560, {1, 1}, {1, 1}));
+    }
+
     // the tiny-N F32 dot path (GGML_HIP_DENSE_DOT): the HC inject shape (4 x 10240) and a wider
     // N, at a token count that fills one 32-row block and one that leaves a partial block.
     for (int m : {4, 8}) {
@@ -2224,6 +2232,17 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // MUL_MAT_IDs and the SwiGLU, not a single GEMM, so the fused-vs-unfused A/B is measured on the
     // chain. Those cases allocate 1.5 GB of weights each and only make sense against the fused port,
     // so they are opt-in.
+    // darwin's dense Q8_0 projection shapes at a 2048-token ubatch, for the MMQ vs f16 WMMA
+    // boundary (GGML_HIP_DENSE_F16 / GGML_HIP_STRATA_DENSE). Opt-in: they are minutes of perf work.
+    if (getenv("GGML_TEST_DARWIN_DENSE")) {
+        const int64_t shapes[][2] = { {10240, 2560}, {12288, 2560}, {6144, 2560}, {4096, 2560}, {2560, 2560},
+                                      {1024, 2560}, {640, 2560}, {512, 2560}, {256, 2560}, {10240, 320},
+                                      {2560, 640}, {2560, 6144}, {2560, 4096}, {2560, 10240} };
+        for (const auto & nk : shapes) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, nk[0], 2048, nk[1], {1, 1}, {1, 1}));
+        }
+    }
+
     if (getenv("GGML_TEST_MOE_DARWIN")) {
         for (const int64_t n_tok : { 2048, 3072, 4096, 6144, 8192 }) {
             test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, 0));
