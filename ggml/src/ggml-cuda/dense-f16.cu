@@ -223,6 +223,112 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16 * __restrict__
     NO_DEVICE_CODE;
 #endif
 }
+// kernel_bk64 with the qwen4exp HC_PRE (gated mean over the hc streams) as its epilogue: the gate
+// [M, N = hc*n_embd] is never written (GGML_HIP_HC_PRE_GEMM).
+__global__ void __launch_bounds__(256) kernel_bk64_hcpre(const _Float16 * __restrict__ X, const _Float16 * __restrict__ W,
+                                                   float * __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
+                                                   int ldx, int ldw, const float * __restrict__ XN, int ldxn, int n_embd, float scale) {
+#if DENSE_F16_GFX11
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4 *>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4 *>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4 *>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4 *>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4 *>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4 *>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4 *>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4 *>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4 *>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4 *>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4 *>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4 *>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    f8 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = d16_frag(&sA[ar][ks]), a1 = d16_frag(&sA[ar + 16][ks]), a2 = d16_frag(&sA[ar + 32][ks]),
+                      a3 = d16_frag(&sA[ar + 48][ks]);
+            const h16 b0 = d16_frag(&sB[br][ks]), b1 = d16_frag(&sB[br + 16][ks]), b2 = d16_frag(&sB[br + 32][ks]),
+                      b3 = d16_frag(&sB[br + 48][ks]);
+#define PFG_ROW(i, a) \
+    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]); \
+    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]); \
+    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]); \
+    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
+            PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
+#undef PFG_ROW
+        }
+        if (more) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+    // HC_PRE epilogue: W rows are permuted to n = 4*e + s, so the 4 lanes l16 = 4g..4g+3 hold the 4 streams
+    // of one embedding column e; Y[m, e] = scale * sum_s xn[m, s, e] * sigmoid(gate[m, s, e]), summed in s order
+    GGML_UNUSED(accumulate);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n  = n0 + WN * wn + 16 * j + l16;
+            const int sh = n & 3, ec = n >> 2;
+            const int base = lane & ~3;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                const bool ok = m < M && n < N;
+                const float xv = ok ? XN[(size_t) m * ldxn + (size_t) sh * n_embd + ec] : 0.0f;
+                const float wv = 1.0f / (1.0f + expf(-acc[i][j][e]));
+                float xs[4], ws[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    xs[q] = __shfl(xv, base + q, 32);
+                    ws[q] = __shfl(wv, base + q, 32);
+                }
+                if (ok && sh == 0) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        sum += xs[q] * ws[q];
+                    }
+                    Y[(size_t) m * ldy + ec] = scale * sum;
+                }
+            }
+        }
+#else
+    GGML_UNUSED(X); GGML_UNUSED(W); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K);
+    GGML_UNUSED(ldy); GGML_UNUSED(accumulate); GGML_UNUSED(ldx); GGML_UNUSED(ldw);
+    GGML_UNUSED(XN); GGML_UNUSED(ldxn); GGML_UNUSED(n_embd); GGML_UNUSED(scale);
+    NO_DEVICE_CODE;
+#endif
+}
 }  // namespace pfg
 
 // Q8_0 weight rows -> F16 rows, one 32-value block per thread.
@@ -260,6 +366,26 @@ static __global__ void dequant_q8_0_to_f16_ld(const block_q8_0 * __restrict__ wq
     const block_q8_0 blk = wq[j];
     const float d = blk.d;
     uint4 * out = reinterpret_cast<uint4 *>(wf + row * ldw + 32 * cb);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        _Float16 h[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) h[i] = (_Float16) (d * blk.qs[8 * q + i]);
+        out[q] = __builtin_bit_cast(uint4, h);
+    }
+}
+
+// dequant_q8_0_to_f16_ld with the rows reordered from s*n_embd + e to 4*e + s (HC_PRE_GEMM, hc = 4)
+static __global__ void dequant_q8_0_to_f16_ld_hcperm(const block_q8_0 * __restrict__ wq, _Float16 * __restrict__ wf,
+                                                     int64_t nblk, int bpr, int64_t ldw, int n_embd) {
+    const int64_t j = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (j >= nblk) return;
+    const int64_t row = j / bpr;
+    const int     cb  = (int) (j - row * bpr);
+    const int64_t prow = (row % n_embd) * 4 + row / n_embd;
+    const block_q8_0 blk = wq[j];
+    const float d = blk.d;
+    uint4 * out = reinterpret_cast<uint4 *>(wf + prow * ldw + 32 * cb);
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         _Float16 h[8];
@@ -763,6 +889,58 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
     CUDA_CHECK(cudaGetLastError());
     return true;
 #endif  // !DENSE_F16_GFX11_HOST
+}
+
+bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * pre) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx); GGML_UNUSED(mm); GGML_UNUSED(pre);
+    return false;
+#else
+    static const bool on = env_flag_on("GGML_HIP_HC_PRE_GEMM");
+    if (!on || !strata_dense_enabled() || !strata_dense_q8act() || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * xn   = pre->src[0];
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
+            xn->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
+    const int64_t n_embd = xn->ne[0], hc = xn->ne[1];
+    if (hc != 4 || N != hc * n_embd || N % 256 != 0 || K % 64 != 0 || M < 64 || xn->ne[2] != M || pre->ne[0] != n_embd ||
+            pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 32 != 0 ||
+            xn->nb[0] != sizeof(float) || xn->nb[1] != n_embd * sizeof(float) || pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t ldx  = src1->nb[1] / sizeof(float);
+    const int64_t ldxn = xn->nb[2] / sizeof(float);
+    const int64_t ldy  = pre->nb[1] / sizeof(float);
+    const int64_t ld   = K + 64;
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> w_f16(ctx.pool(), N * ld * (int64_t) sizeof(_Float16));
+    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
+    const int64_t nblk = N * K / 32;
+    dequant_q8_0_to_f16_ld_hcperm<<<(unsigned) ((nblk + 255) / 256), 256, 0, stream>>>(
+            (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk, (int) (K / 32), ld, (int) n_embd);
+    const int64_t n8 = M * K / 8;
+    cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+            (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+    const int64_t mt = (M + 127) / 128;
+    const unsigned grid = (unsigned) (mt * (N / 256));
+    dense_log("strata-dense-hcpre", N, K, M, "bk64", grid);
+    pfg::kernel_bk64_hcpre<<<grid, 256, 0, stream>>>(
+            (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) pre->data,
+            (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld, (const float *) xn->data, (int) ldxn, (int) n_embd,
+            ggml_get_op_params_f32(pre, 0));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
 }
 
 // GGML_HIP_DENSE_DOT (off by default): a tiny-N F32 MUL_MAT goes to the dot kernel above. The
