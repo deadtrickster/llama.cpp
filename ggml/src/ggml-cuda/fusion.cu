@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "graph.cuh"
 #include "dsv4-hc.cuh"
+#include "dense-f16.cuh"
 #include "binbcast.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
@@ -2581,6 +2582,44 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     return idxs[n_ops - 1] - i;
 }
 
+// MUL_MAT(hc_up) -> (views) -> DSV4_HC_PRE gated over its output: one GEMM with the stream mean as epilogue
+static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * pre = cgraph->nodes[j];
+    if (pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || !(pre->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return 0;
+    }
+    const ggml_tensor * g = pre->src[1];
+    if (!(g == mm || (g->view_src == mm && g->view_offs == 0 && ggml_is_contiguous(g)))) {
+        return 0;
+    }
+    if (!ggml_node_has_n_uses(cgraph, i, 1) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    for (int q = i + 1; q < j; ++q) {
+        if (cgraph->nodes[q] == g && !ggml_node_has_n_uses(cgraph, q, 1)) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(pre, pre->src[0]) || ggml_cuda_tensors_overlap(pre, mm->src[1])) {
+        return 0;
+    }
+    if (!ggml_cuda_mul_mat_hc_pre_gemm(*cuda_ctx, mm, pre)) {
+        return 0;
+    }
+    return j - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2588,6 +2627,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_hc_norm_inject(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_hc_pre_gemm(cuda_ctx, cgraph, i)) {
         return n;
     }
 
