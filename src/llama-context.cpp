@@ -2566,6 +2566,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
                 LLAMA_LOG_INFO("graph-ops: ctx_type %d gtype %d n_tokens %u nodes %d real %d:%s\n",
                         (int) cparams.ctx_type, (int) gtype, ubatch.n_tokens, ggml_graph_n_nodes(gf), n_real, line.c_str());
+
+                // LLAMA_GRAPH_OPS_DIR=<dir>: also every node, one line each, to <dir>/graph-<ctx>-<gtype>-<n_tokens>.txt
+                const char * dir = getenv("LLAMA_GRAPH_OPS_DIR");
+                if (dir != nullptr) {
+                    const std::string path = std::string(dir) + "/graph-" + std::to_string((int) cparams.ctx_type) + "-" +
+                        std::to_string((int) gtype) + "-" + std::to_string(ubatch.n_tokens) + ".txt";
+                    if (FILE * f = fopen(path.c_str(), "w")) {
+                        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                            const ggml_tensor * t = ggml_graph_node(gf, i);
+                            fprintf(f, "%d %s %s %s [%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "] <- %s %s\n", i, ggml_op_desc(t),
+                                    t->name, ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                                    t->src[0] ? t->src[0]->name : "-", t->src[1] ? t->src[1]->name : "-");
+                        }
+                        fclose(f);
+                    }
+                }
             }
         }
     }
