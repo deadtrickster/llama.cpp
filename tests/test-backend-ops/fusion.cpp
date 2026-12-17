@@ -1591,6 +1591,42 @@ struct test_hc_norm_inject : public test_case {
     }
 };
 
+// qwen4exp hc_up projection feeding the gated HC_PRE: GGML_HIP_HC_PRE_GEMM runs both as one GEMM
+struct test_hc_pre_gemm : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_PRE_GEMM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_hc_pre_gemm(int64_t n_embd = 2560, int64_t n_tokens = 2048) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * xn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 320, n_tokens);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 320, n_embd*hc);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, xn, ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
@@ -5876,6 +5912,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 2, true));
     }
 
+    test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
+    test_cases.emplace_back(new test_hc_pre_gemm(2560, 100));
+    test_cases.emplace_back(new test_hc_pre_gemm(512, 77));
     for (bool wp : { true, false }) {
         test_cases.emplace_back(new test_hc_norm_inject(2560, 33, wp));
         test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, wp));
@@ -5965,6 +6004,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+    test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
