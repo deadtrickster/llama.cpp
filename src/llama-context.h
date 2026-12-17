@@ -42,6 +42,13 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// a graph kept for reuse by batch shape (LLAMA_GRAPH_WIDTH_CACHE), allocated by its own child scheduler in the
+// shared compute buffers, so switching shapes neither builds nor allocates
+struct llama_graph_kept {
+    llm_graph_result_ptr   res;
+    ggml_backend_sched_ptr sched;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -543,6 +550,19 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // LLAMA_GRAPH_WIDTH_CACHE: one built graph per small batch shape (gtype, n_outputs, n_tokens), so a
+    // speculative verify whose width varies re-allocates a kept graph instead of building a new one
+    std::map<uint32_t, llama_graph_kept> gf_res_width;
+    uint32_t gf_res_width_max = 0;
+
+    // the scheduler of the last process_ubatch graph: sched, or the one of a kept graph
+    ggml_backend_sched_t sched_active = nullptr;
+    ggml_backend_sched_t sched_cur() const { return sched_active ? sched_active : sched.get(); }
+    void graph_width_clear() {
+        sched_active = nullptr;
+        gf_res_width.clear();
+    }
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
