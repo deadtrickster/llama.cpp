@@ -4057,6 +4057,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
+    // qwen4exp prefill shapes: the HC_VEC paths
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
@@ -5089,6 +5094,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // qwen4exp prefill hyper-connection ops at -ub 2048
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
