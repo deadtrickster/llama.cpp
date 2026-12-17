@@ -63,6 +63,17 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 // [hint] the harness's private hint, out of the completion body (docs/HARNESS-HINTS.md). Every field is
 // optional and anything this server does not recognise is ignored, so a request without one, or with a
 // newer shape, is served exactly as it was before the hint existed.
+struct spec_round_prof_t {
+    bool    on = getenv("LLAMA_SPEC_ROUND_PROF") != nullptr;
+    int64_t n = 0, loop = 0, draft = 0, tgt_launch = 0, tgt_sync = 0, proc = 0;
+    int64_t cur_draft = 0, cur_tgt_launch = 0, cur_tgt_sync = 0, cur_proc = 0;
+};
+
+static spec_round_prof_t & spec_round_prof() {
+    static spec_round_prof_t p;
+    return p;
+}
+
 static void read_hint(const json & body, server_task & task) {
     if (!body.contains("x_hint") || !body.at("x_hint").is_object()) {
         return;
@@ -9384,6 +9395,25 @@ private:
             }
         } busy_guard(metrics, this, ggml_time_us());
 
+        // LLAMA_SPEC_ROUND_PROF=1: where a speculative round's wall time goes, printed every 64 rounds
+        struct round_prof_guard {
+            int64_t t0 = ggml_time_us();
+            ~round_prof_guard() {
+                auto & p = spec_round_prof();
+                if (p.on && p.cur_draft > 0) {
+                    p.loop += ggml_time_us() - t0;
+                    p.draft += p.cur_draft; p.tgt_launch += p.cur_tgt_launch; p.tgt_sync += p.cur_tgt_sync; p.proc += p.cur_proc;
+                    if (++p.n % 64 == 0) {
+                        const double n = (double) p.n * 1e3;
+                        fprintf(stderr, "round-prof: rounds %" PRId64 " | loop %.2f ms | draft %.2f | target launch %.2f sync %.2f | draft catch-up %.2f | rest %.2f\n",
+                                p.n, p.loop / n, p.draft / n, p.tgt_launch / n, p.tgt_sync / n, p.proc / n,
+                                (p.loop - p.draft - p.tgt_launch - p.tgt_sync - p.proc) / n);
+                    }
+                }
+                p.cur_draft = p.cur_tgt_launch = p.cur_tgt_sync = p.cur_proc = 0;
+            }
+        } round_guard;
+
         // [l2-async] apply the disk writes that landed since the last tick (paths, RAM releases, log lines)
         if (prompt_cache) {
             prompt_cache->poll_writes();
@@ -10255,6 +10285,7 @@ private:
 
             // a deeper draft is one more pass like this one, so it belongs in the round's price
             t_draft_ms = (float) (ggml_time_us() - t_draft_us) / 1000.0f;
+            spec_round_prof().cur_draft += ggml_time_us() - t_draft_us;
         }
 
         // make checkpoints if needed
@@ -11803,10 +11834,14 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const int64_t t_l0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            const int64_t t_l1 = ggml_time_us();
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
+            spec_round_prof().cur_tgt_launch += t_l1 - t_l0;
+            spec_round_prof().cur_tgt_sync   += ggml_time_us() - t_l1;
         });
 
         if (ret != 0) {
@@ -11875,7 +11910,12 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                const int64_t t_p0 = ggml_time_us();
                 ok = common_speculative_process(spec.get(), batch.view);
+                if (spec_round_prof().on) {
+                    llama_synchronize(ctx_dft);
+                }
+                spec_round_prof().cur_proc += ggml_time_us() - t_p0;
             });
 
             if (!ok) {
