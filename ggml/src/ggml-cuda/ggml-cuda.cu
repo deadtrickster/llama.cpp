@@ -85,6 +85,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <cstdarg>
@@ -3018,6 +3019,7 @@ struct ggml_cuda_node_timing_state {
     std::map<std::string, std::pair<double, long>> acc; // tag -> (gpu ms, count)
     double last_print_ms = 0.0;
     double last_eval_ms  = 0.0;
+    long long last_wall_ms = 0;
 };
 
 static ggml_cuda_node_timing_state & ggml_cuda_node_timing() {
@@ -3053,7 +3055,8 @@ static void ggml_cuda_node_timing_print(const char * why) {
     for (const auto & e : v) {
         total += e.second.first;
     }
-    fprintf(stderr, "[node-timing %s] top ops by GPU ms, total %.1f ms\n", why, total);
+    // wall clock of the last graph accumulated, so a log reader can assign segments to requests
+    fprintf(stderr, "[node-timing %s] top ops by GPU ms, total %.1f ms, wall_end %lld\n", why, total, s.last_wall_ms);
     const size_t n_print = ggml_cuda_node_timing_level() >= 2 ? 160 : 64;
     for (size_t i = 0; i < v.size() && i < n_print; ++i) {
         fprintf(stderr, "  %-44s %10.1f ms %8ld x  %7.4f ms/ea\n", v[i].first.c_str(),
@@ -3316,7 +3319,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (ggml_cuda_node_timing_on() && !use_cuda_graph) {
             auto & s = ggml_cuda_node_timing();
             // level 3: an idle gap ends a segment (one request), printed and cleared
-            if (ggml_cuda_node_timing_level() >= 3 && !s.acc.empty() && ggml_time_ms() - s.last_eval_ms > 1500.0) {
+            static const double gap_ms = getenv("GGML_HIP_NODE_TIMING_GAP_MS") ? atof(getenv("GGML_HIP_NODE_TIMING_GAP_MS")) : 1500.0;
+            if (ggml_cuda_node_timing_level() >= 3 && !s.acc.empty() && ggml_time_ms() - s.last_eval_ms > gap_ms) {
                 ggml_cuda_node_timing_print("segment");
                 s.acc.clear();
             }
@@ -3367,6 +3371,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             const double now = ggml_time_ms();
             s.last_eval_ms = now;
+            s.last_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch()).count();
             if (ggml_cuda_node_timing_level() < 3 && now - s.last_print_ms > 3000.0) {
                 s.last_print_ms = now;
                 ggml_cuda_node_timing_print("periodic");
