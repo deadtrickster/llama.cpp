@@ -602,6 +602,15 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
     }
 }
 
+static bool hc_ni_reject(int why) {
+    static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
+    static int counts[32] = {};
+    if (dbg && why < 32 && counts[why]++ < 3) {
+        GGML_LOG_INFO("hc_norm_inject: kernel rejects, reason %d\n", why);
+    }
+    return false;
+}
+
 bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
         const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
         const ggml_tensor * scale_node) {
@@ -615,24 +624,24 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     const int64_t hc     = res->ne[1];
     const int64_t nt     = res->ne[2];
     if (hc != DSV4_HC || n_embd % 4 != 0 || n_embd / 4 <= 512 || n_embd / 4 > 1024 || res->ne[3] != 1) {
-        return false;
+        return hc_ni_reject(1);
     }
     if (w_norm->ne[0] != n_embd || w_norm->ne[1] != hc || !ggml_is_contiguous(w_norm) ||
             w_inj->ne[0] != n_embd*hc || w_inj->ne[1] != hc || !ggml_is_contiguous(w_inj) ||
             mm->ne[0] != hc || mm->ne[1] != nt || scale_node->nb[0] != sizeof(float)) {
-        return false;
+        return hc_ni_reject(2);
     }
     if (ggml_get_op_params_f32(scale_node, 1) != 0.0f) {
-        return false;
+        return hc_ni_reject(3);
     }
     for (const ggml_tensor * t : { res, mul, (const ggml_tensor *) w_norm, w_inj, scale_node }) {
         if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || ((uintptr_t) t->data) % 16 != 0) {
-            return false;
+            return hc_ni_reject(4);
         }
     }
     if (res->nb[1] % 16 != 0 || res->nb[2] % 16 != 0 || mul->nb[1] % 16 != 0 || mul->nb[2] % 16 != 0 ||
             !ggml_are_same_shape(res, mul)) {
-        return false;
+        return hc_ni_reject(5);
     }
     float gate_in = 1.0f, gate_out = 1.0f;
     if (post_node) {
@@ -640,7 +649,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
                 post_node->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
                 ((uintptr_t) x->data) % 16 != 0 || post_node->nb[1] % 16 != 0 || post_node->nb[2] % 16 != 0 ||
                 ((uintptr_t) post_node->data) % 16 != 0 || !ggml_are_same_shape(post_node, res)) {
-            return false;
+            return hc_ni_reject(6);
         }
         gate_out = ggml_get_op_params_f32(gate_scale_out, 0);
     }

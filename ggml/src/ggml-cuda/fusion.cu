@@ -2480,16 +2480,25 @@ static bool ggml_cuda_hc_norm_inject_on() {
 
 // [UNARY sigmoid -> SCALE -> DSV4_HC_POST ->] RMS_NORM -> MUL -> (views) -> MUL_MAT -> SCALE, the hyper-connection
 // norm with the inject projection next to it (qwen4exp builds it there when GGML_HIP_HC_NORM_INJECT is set)
+static int hc_ni_fail(int why, bool with_post) {
+    static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
+    static int counts[64] = {};
+    if (dbg && why >= 4 && why < 64 && counts[why]++ < 3) {
+        GGML_LOG_INFO("hc_norm_inject: no fuse, reason %d with_post %d\n", why, (int) with_post);
+    }
+    return 0;
+}
+
 static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_hc_norm_inject_on()) {
-        return 0;
+        return hc_ni_fail(1, with_post);
     }
     const bool with_post = cgraph->nodes[i]->op == GGML_OP_UNARY;
     const ggml_op ops_post[8] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE };
     const ggml_op * ops = with_post ? ops_post : ops_post + 3;
     const int n_ops = with_post ? 7 : 4;
     if (ops[0] != cgraph->nodes[i]->op) {
-        return 0;
+        return hc_ni_fail(2, with_post);
     }
     int idxs[8];
     int j = i;
@@ -2498,7 +2507,7 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
             ++j;
         }
         if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
-            return 0;
+            return hc_ni_fail(3, with_post);
         }
         idxs[k] = j;
     }
@@ -2514,21 +2523,21 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     if (with_post) {
         if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || gsc->src[0] != sig || post->src[2] != gsc ||
                 ggml_get_op_params_f32(gsc, 1) != 0.0f || rms->src[0] != post) {
-            return 0;
+            return hc_ni_fail(4, with_post);
         }
     }
     if (mul->src[0] != rms || mm->src[0]->type != GGML_TYPE_F32 || sc->src[0] != mm) {
-        return 0;
+        return hc_ni_fail(5, with_post);
     }
     // MUL_MAT reads a reshape of the MUL output
     const ggml_tensor * x1 = mm->src[1];
     if (x1 != mul && !(x1->view_src == mul && x1->view_offs == 0 && ggml_is_contiguous(x1) && ggml_is_contiguous(mul))) {
-        return 0;
+        return hc_ni_fail(6, with_post);
     }
     int outs_post[3] = { idxs[2], idxs[b + 1], idxs[b + 3] };
     int outs_nopost[2] = { idxs[b + 1], idxs[b + 3] };
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_ops, ops, with_post ? outs_post : outs_nopost, with_post ? 3 : 2)) {
-        return 0;
+        return hc_ni_fail(7, with_post);
     }
     // inputs read while the outputs are written
     const ggml_tensor * res_in = with_post ? post->src[1] : rms->src[0];
@@ -2536,22 +2545,22 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
         if (ggml_cuda_tensors_overlap(out, res_in) || ggml_cuda_tensors_overlap(out, mul->src[1]) ||
                 ggml_cuda_tensors_overlap(out, mm->src[0]) || (with_post && (ggml_cuda_tensors_overlap(out, post->src[0]) ||
                 ggml_cuda_tensors_overlap(out, sig->src[0]) || ggml_cuda_tensors_overlap(out, post)))) {
-            return 0;
+            return hc_ni_fail(8, with_post);
         }
     }
     if (ggml_cuda_tensors_overlap(mul, sc)) {
-        return 0;
+        return hc_ni_fail(9, with_post);
     }
     if (with_post) {
         // the residual may be updated in place, anything else must not alias it
         const bool in_place = post->data == res_in->data && post->nb[1] == res_in->nb[1] && post->nb[2] == res_in->nb[2];
         if ((!in_place && ggml_cuda_tensors_overlap(post, res_in)) || ggml_cuda_tensors_overlap(post, post->src[0]) ||
                 ggml_cuda_tensors_overlap(post, sig->src[0])) {
-            return 0;
+            return hc_ni_fail(10, with_post);
         }
     }
     if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc)) {
-        return 0;
+        return hc_ni_fail(11, with_post);
     }
     return idxs[n_ops - 1] - i;
 }
