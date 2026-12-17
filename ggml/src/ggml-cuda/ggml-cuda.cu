@@ -3305,6 +3305,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                // a fusion must not run past the end of a stream segment
+                ggml_cgraph * fuse_graph = cgraph;
+                ggml_cgraph   fuse_view;
+                if (!stream_ctx.fusion_barriers.empty()) {
+                    for (int k = i; k < std::min(cgraph->n_nodes, i + 64); ++k) {
+                        if (stream_ctx.fusion_barriers.count(cgraph->nodes[k]) != 0) {
+                            fuse_view  = ggml_graph_view(cgraph, 0, k + 1);
+                            fuse_graph = &fuse_view;
+                            break;
+                        }
+                    }
+                }
+
                 int nodes_to_skip;
                 const bool fuse_timing = ggml_cuda_node_timing_on() && !use_cuda_graph;
                 auto & s0 = ggml_cuda_node_timing();
@@ -3321,7 +3334,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         CUDA_CHECK(cudaEventCreateWithFlags(&s0.fev[2 * fused_pair + 1], 0));
                     }
                     CUDA_CHECK(cudaEventRecord(s0.fev[2 * fused_pair], cuda_ctx->stream()));
-                    nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, fuse_graph, i);
                     CUDA_CHECK(cudaEventRecord(s0.fev[2 * fused_pair + 1], cuda_ctx->stream()));
                     if (nodes_to_skip != 0) {
                         std::string ft = ggml_cuda_node_timing_level() >= 3 ? "FUSED " + ggml_cuda_node_timing_tag3(cgraph, i, nodes_to_skip)
@@ -3329,7 +3342,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         s0.pending_fused.emplace_back(fused_pair, std::move(ft));
                     }
                 } else {
-                    nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, fuse_graph, i);
                 }
 
                 // only the first node of a fused group can join
@@ -3610,7 +3623,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef USE_CUDA_GRAPH
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     // the multi-stream graph optimization keys its regions on the whole graph; leave such graphs alone
-    const bool chunkable = chunk > 0 && cgraph->n_nodes >= 2*chunk && cuda_ctx->stream_context().concurrent_events.empty();
+    const bool chunkable = chunk > 0 && cgraph->n_nodes >= 2*chunk &&
+                           (cuda_ctx->stream_context().concurrent_events.empty() || cuda_ctx->stream_context().chunk_safe);
 #else
     const bool chunkable = false;
 #endif
@@ -3677,6 +3691,115 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// GGML_CUDA_SHEXP_STREAM=1: in a small batch, the shared expert of a MoE FFN runs on a second stream beside
+// the routed experts. The FFN must be ffn_out = ADD(moe_out, ffn_shexp_gated*) with the shared expert's
+// nodes between the two in graph order. Every tensor of a region lives until its join, so the allocator
+// cannot hand one stream's memory to the other.
+static void ggml_cuda_shexp_stream_regions(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
+                                           ggml_backend_graph_optimize_params * params) {
+    static const int64_t max_rows = [] {
+        const char * env = getenv("GGML_CUDA_SHEXP_STREAM_MAX_ROWS");
+        return env ? (int64_t) atoll(env) : (int64_t) 8;
+    }();
+
+    ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+
+    std::unordered_map<const ggml_tensor *, int> idx;
+    idx.reserve(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        idx[cgraph->nodes[i]] = i;
+    }
+    const auto index_of = [&](const ggml_tensor * t) -> int {
+        if (t == nullptr) {
+            return -1;
+        }
+        auto it = idx.find(t);
+        return it == idx.end() ? -1 : it->second;
+    };
+    const auto is_norm = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_NORM || t->op == GGML_OP_GROUP_NORM || t->op == GGML_OP_L2_NORM;
+    };
+
+    int last_join = -1;
+    int n_regions = 0;
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        ggml_tensor * join = cgraph->nodes[j];
+        if (join->op != GGML_OP_ADD || join->src[0] == nullptr || join->src[1] == nullptr ||
+                strncmp(join->src[1]->name, "ffn_shexp_gated", 15) != 0 || ggml_nrows(join) > max_rows) {
+            continue;
+        }
+        const int m = index_of(join->src[0]);
+        if (m < 0 || m + 1 >= j) {
+            continue;
+        }
+
+        // stream 2 is (m, j); f is the newest node before it that stream 2 reads
+        int  f  = -1;
+        bool ok = true;
+        for (int k = m + 1; k < j && ok; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            ok = !is_norm(n);
+            for (int s = 0; s <= GGML_MAX_SRC && ok; ++s) {
+                const int si = index_of(s < GGML_MAX_SRC ? n->src[s] : n->view_src);
+                if (si > m) {
+                    ok = si < k;
+                } else if (si > f) {
+                    f = si;
+                }
+            }
+        }
+        // the fork is recorded after a computed node
+        while (ok && f > last_join && ggml_cuda_is_view_or_noop(cgraph->nodes[f])) {
+            f--;
+        }
+        if (!ok || f <= last_join || f >= m) {
+            continue;
+        }
+        for (int k = f + 1; k <= m && ok; ++k) {
+            ok = !is_norm(cgraph->nodes[k]);
+        }
+        if (!ok) {
+            continue;
+        }
+
+        ggml_cuda_concurrent_event event(2);
+        event.join_node = join;
+        event.original_order.reserve(j - f - 1);
+        for (int k = f + 1; k < j; ++k) {
+            ggml_tensor * n = cgraph->nodes[k];
+            event.stream_mapping[n] = k <= m ? 1 : 2;
+            event.original_order.push_back(n);
+
+            params->add_alloc_dep(params->user_data, n, join);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                ggml_tensor * src = n->src[s];
+                if (src == nullptr) {
+                    continue;
+                }
+                params->add_alloc_dep(params->user_data, src, join);
+                if (ggml_tensor * scratch = ggml_cuda_convert_scratch(src)) {
+                    params->add_alloc_dep(params->user_data, scratch, join);
+                }
+            }
+        }
+
+        stream_ctx.fusion_barriers.insert(cgraph->nodes[f]);
+        stream_ctx.fusion_barriers.insert(cgraph->nodes[m]);
+        stream_ctx.fusion_barriers.insert(cgraph->nodes[j - 1]);
+        GGML_ASSERT(stream_ctx.concurrent_events.find(cgraph->nodes[f]) == stream_ctx.concurrent_events.end());
+        stream_ctx.concurrent_events.emplace(cgraph->nodes[f], std::move(event));
+        last_join = j;
+        n_regions++;
+    }
+    stream_ctx.chunk_safe = n_regions > 0;
+
+    static bool logged = false;
+    if (!logged && n_regions > 0) {
+        GGML_LOG_INFO("%s: shared expert on a second stream in %d FFNs\n", __func__, n_regions);
+        logged = true;
+    }
+}
+
 // GGML_CUDA_GRAPH_OPT=1 turns on the concurrent stream interleave of graph_optimize
 static bool ggml_cuda_graph_opt_enabled() {
     static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_OPT", 0) == 1;
@@ -3709,6 +3832,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 #endif
 
     if (!ggml_cuda_graph_opt_enabled()) {
+        static const bool shexp_stream = ggml_cuda_env_flag("GGML_CUDA_SHEXP_STREAM");
+        if (shexp_stream) {
+            cuda_ctx->stream_context().reset();
+            ggml_cuda_shexp_stream_regions(cuda_ctx, cgraph, params);
+        }
         return;
     }
 
