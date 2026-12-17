@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -216,7 +217,14 @@ struct ggml_cuda_concurrent_event {
 struct ggml_cuda_stream_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
 
+    // last node of each stream segment: no fusion may run past one into the next segment
+    std::unordered_set<const ggml_tensor *> fusion_barriers;
+    // no region holds a normalization, so the graph can still be cut in front of one
+    bool chunk_safe = false;
+
     void reset() {
         concurrent_events.clear();
+        fusion_barriers.clear();
+        chunk_safe = false;
     }
 };
