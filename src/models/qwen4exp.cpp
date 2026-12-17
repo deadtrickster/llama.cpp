@@ -32,23 +32,45 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
 // a draft head may ship without the embeddings and the LM head and borrow the target's instead.
 // the target is only reachable at graph build, through the context the draft is speculating for.
 // LLAMA_MTP_DRAFT_VOCAB=<file of int32 token ids>: the MTP draft head reads only those rows of the
-// LM head (Strata's draft vocabulary). A token outside the subset is never drafted; the verify
-// still decides every emitted token. Built once per head tensor, beside it on the same buffer type.
+// LM head (Strata's draft vocabulary). A token outside the subset is never drafted.
+// LLAMA_MTP_DRAFT_HEAD_TYPE=<ggml type, e.g. q4_0>: the draft head reads a copy of the LM head in that type
+// (Strata's --mtp-q4). The verify still decides every emitted token, so neither changes the output.
+// Built once per head tensor, beside it on the same buffer type.
 struct qwen4exp_draft_vocab {
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
-    ggml_tensor *         w   = nullptr;   // the subset rows, the head's type
-    ggml_tensor *         ids = nullptr;   // I32 token id of each subset row
+    ggml_tensor *         w   = nullptr;   // the subset rows
+    ggml_tensor *         ids = nullptr;   // I32 token id of each subset row, nullptr for the full vocab
     ggml_tensor *         neg = nullptr;   // F32 [n_vocab] of -1e30, the logits the subset leaves out
 };
+
+static ggml_type qwen4exp_draft_head_type(const ggml_tensor * head) {
+    const char * name = getenv("LLAMA_MTP_DRAFT_HEAD_TYPE");
+    if (name == nullptr || name[0] == '\0') {
+        return head->type;
+    }
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * tn = ggml_type_name((ggml_type) t);
+        if (tn != nullptr && strcmp(tn, name) == 0 && ggml_get_type_traits((ggml_type) t)->from_float_ref != nullptr &&
+            head->ne[0] % ggml_blck_size((ggml_type) t) == 0) {
+            return (ggml_type) t;
+        }
+    }
+    LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_HEAD_TYPE=%s is not a usable type, keeping %s\n", __func__, name, ggml_type_name(head->type));
+    return head->type;
+}
 
 static const qwen4exp_draft_vocab * qwen4exp_draft_vocab_for(const ggml_tensor * head) {
     static std::mutex mtx;
     static std::map<const ggml_tensor *, qwen4exp_draft_vocab> cache;
     const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    const bool has_path = path != nullptr && path[0] != '\0';
     // a memory-fit dry run builds graphs over unallocated weights: no subset then, and nothing cached
-    if (path == nullptr || path[0] == '\0' || head == nullptr || head->buffer == nullptr || head->data == nullptr ||
-        ggml_is_transposed(head)) {
+    if (head == nullptr || head->buffer == nullptr || head->data == nullptr || ggml_is_transposed(head)) {
+        return nullptr;
+    }
+    const ggml_type type = qwen4exp_draft_head_type(head);
+    if (!has_path && type == head->type) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(mtx);
@@ -57,44 +79,79 @@ static const qwen4exp_draft_vocab * qwen4exp_draft_vocab_for(const ggml_tensor *
         return it->second.w ? &it->second : nullptr;
     }
     qwen4exp_draft_vocab & dv = cache[head];
+    const int64_t n_vocab = head->ne[1], n_embd = head->ne[0];
     std::vector<int32_t> ids;
-    if (FILE * f = fopen(path, "rb")) {
-        int32_t v;
-        while (fread(&v, sizeof(v), 1, f) == 1) {
-            if (v >= 0 && v < head->ne[1]) {
-                ids.push_back(v);
+    if (has_path) {
+        if (FILE * f = fopen(path, "rb")) {
+            int32_t v;
+            while (fread(&v, sizeof(v), 1, f) == 1) {
+                if (v >= 0 && v < n_vocab) {
+                    ids.push_back(v);
+                }
             }
+            fclose(f);
         }
-        fclose(f);
+        if (ids.empty()) {
+            LLAMA_LOG_WARN("%s: no token ids read from %s, drafting over the full vocab\n", __func__, path);
+        }
     }
-    if (ids.empty()) {
-        LLAMA_LOG_WARN("%s: no token ids read from %s, drafting over the full head\n", __func__, path);
+    const bool subset = !ids.empty();
+    if (!subset && type == head->type) {
         return nullptr;
     }
-    const int64_t n_sub = (int64_t) ids.size(), n_vocab = head->ne[1];
+    const int64_t n_sub = subset ? (int64_t) ids.size() : n_vocab;
     ggml_init_params ip = { 3 * ggml_tensor_overhead(), nullptr, true };
     dv.ctx = ggml_init(ip);
-    dv.w   = ggml_new_tensor_2d(dv.ctx, head->type, head->ne[0], n_sub);
-    dv.ids = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_I32, n_sub);
-    dv.neg = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_F32, n_vocab);
-    ggml_set_name(dv.w, "output_draft_vocab.weight");
+    dv.w   = ggml_new_tensor_2d(dv.ctx, type, n_embd, n_sub);
+    if (subset) {
+        dv.ids = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_I32, n_sub);
+        dv.neg = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_F32, n_vocab);
+    }
+    ggml_set_name(dv.w, "output_draft.weight");
     dv.buf = ggml_backend_alloc_ctx_tensors_from_buft(dv.ctx, ggml_backend_buffer_get_type(head->buffer));
     if (dv.buf == nullptr) {
-        LLAMA_LOG_WARN("%s: could not allocate the draft head subset, drafting over the full head\n", __func__);
+        LLAMA_LOG_WARN("%s: could not allocate the draft head, drafting over the LM head\n", __func__);
         dv.w = nullptr;
         return nullptr;
     }
-    const size_t row = head->nb[1];
-    std::vector<uint8_t> rows(row * n_sub);
-    for (int64_t i = 0; i < n_sub; ++i) {
-        ggml_backend_tensor_get(head, rows.data() + i * row, ids[i] * row, row);
+    // a chunk of rows at a time: read in the head's type, requantize if asked, write
+    const size_t  row_src = head->nb[1];
+    const size_t  row_dst = ggml_row_size(type, n_embd);
+    const int64_t chunk   = 4096;
+    const ggml_to_float_t to_f32 = ggml_get_type_traits(head->type)->to_float;
+    std::vector<uint8_t> src(row_src * chunk), dst(row_dst * chunk);
+    std::vector<float>   f32(type != head->type ? (size_t) n_embd * chunk : 0);
+    for (int64_t r0 = 0; r0 < n_sub; r0 += chunk) {
+        const int64_t nr = std::min(chunk, n_sub - r0);
+        if (subset) {
+            for (int64_t i = 0; i < nr; ++i) {
+                ggml_backend_tensor_get(head, src.data() + i * row_src, ids[r0 + i] * row_src, row_src);
+            }
+        } else {
+            ggml_backend_tensor_get(head, src.data(), r0 * row_src, nr * row_src);
+        }
+        if (type == head->type) {
+            ggml_backend_tensor_set(dv.w, src.data(), r0 * row_dst, nr * row_dst);
+            continue;
+        }
+        if (head->type == GGML_TYPE_F32) {
+            std::memcpy(f32.data(), src.data(), nr * row_src);
+        } else {
+            GGML_ASSERT(to_f32 != nullptr);
+            for (int64_t i = 0; i < nr; ++i) {
+                to_f32(src.data() + i * row_src, f32.data() + i * n_embd, n_embd);
+            }
+        }
+        ggml_quantize_chunk(type, f32.data(), dst.data(), 0, nr, n_embd, nullptr);
+        ggml_backend_tensor_set(dv.w, dst.data(), r0 * row_dst, nr * row_dst);
     }
-    ggml_backend_tensor_set(dv.w, rows.data(), 0, rows.size());
-    ggml_backend_tensor_set(dv.ids, ids.data(), 0, ids.size() * sizeof(int32_t));
-    std::vector<float> neg(n_vocab, -1e30f);
-    ggml_backend_tensor_set(dv.neg, neg.data(), 0, neg.size() * sizeof(float));
-    LLAMA_LOG_INFO("%s: MTP draft head over %" PRId64 " of %" PRId64 " tokens (%.1f MiB per step, was %.1f)\n", __func__,
-                   n_sub, n_vocab, ggml_nbytes(dv.w) / 1048576.0, ggml_nbytes(head) / 1048576.0);
+    if (subset) {
+        ggml_backend_tensor_set(dv.ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        std::vector<float> neg(n_vocab, -1e30f);
+        ggml_backend_tensor_set(dv.neg, neg.data(), 0, neg.size() * sizeof(float));
+    }
+    LLAMA_LOG_INFO("%s: MTP draft head over %" PRId64 " of %" PRId64 " tokens, %s (%.1f MiB per step, was %.1f)\n", __func__,
+                   n_sub, n_vocab, ggml_type_name(type), ggml_nbytes(dv.w) / 1048576.0, ggml_nbytes(head) / 1048576.0);
     return &dv;
 }
 
@@ -854,7 +911,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
     // one draft row: the subset's logits scattered into a full row of -1e30, so the sampler is unchanged
     const qwen4exp_draft_vocab * dv = cur->ne[1] == 1 ? qwen4exp_draft_vocab_for(head_w) : nullptr;
-    if (dv != nullptr) {
+    if (dv != nullptr && dv->ids == nullptr) {
+        cur = build_lora_mm(dv->w, cur);
+    } else if (dv != nullptr) {
         ggml_tensor * sub  = build_lora_mm(dv->w, cur);
         ggml_tensor * full = ggml_reshape_2d(ctx0, ggml_dup(ctx0, dv->neg), 1, dv->neg->ne[0]);
         full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]), dv->ids);
