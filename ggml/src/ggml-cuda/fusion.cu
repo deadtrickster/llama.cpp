@@ -2607,7 +2607,7 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
         return 0;
     }
     for (int q = i + 1; q < j; ++q) {
-        if (cgraph->nodes[q] == g && !ggml_node_has_n_uses(cgraph, q, 1)) {
+        if (cgraph->nodes[q] == g && (ggml_node_get_use_count(cgraph, q) != 1 || (g->flags & GGML_TENSOR_FLAG_OUTPUT))) {
             return 0;
         }
     }
