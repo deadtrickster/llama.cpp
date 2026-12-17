@@ -14060,6 +14060,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     // qwen4exp prefill shapes: the HC_VEC paths
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 2048, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 333, 2560, {1, 1}, {1, 1}));
     for (bool wp : { true, false }) {
         test_cases.emplace_back(new test_hc_norm_inject(2560, 33, wp));
         test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, wp));
@@ -18070,6 +18072,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
+    test_cases.emplace_back(new test_moe_reduce(2560, 10, 33, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
@@ -18293,6 +18297,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     // qwen4exp prefill hyper-connection ops at -ub 2048
+    test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 2048, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 2048, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));

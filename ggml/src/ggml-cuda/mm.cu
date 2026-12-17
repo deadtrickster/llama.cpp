@@ -511,6 +511,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // GGML_HIP_DENSE_F16: the compute-bound dense Q8_0 shapes run as dequantize + f16 WMMA
     // (measured 1.33-2.08x over MMQ on gfx1151, see dense-f16.cu); everything else falls through.
+    if (ggml_cuda_mul_mat_f32_split(ctx, src0, src1, dst)) {
+        return false;
+    }
     if (ggml_cuda_mul_mat_dense_f16(ctx, src0, src1, dst)) {
         return false;
     }
