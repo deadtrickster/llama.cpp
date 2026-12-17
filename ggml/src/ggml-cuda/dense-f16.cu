@@ -247,6 +247,43 @@ static __global__ void cvt_f32_to_f16(const float * __restrict__ xf, int64_t ldx
     wf[i] = (_Float16) xf[m * ldx + k];
 }
 
+// GGML_HIP_STRATA_DENSE: the same conversions with a padded row stride. A row stride that is a
+// multiple of 4 KiB (K 6144 in F16 is 12 KiB) puts every row of a tile on the same memory channels;
+// Strata's STRATA_PF_PAD (prefill/gemm.cu:1493) pads by 64 halves for that. One thread per block,
+// 16-byte stores.
+static __global__ void dequant_q8_0_to_f16_ld(const block_q8_0 * __restrict__ wq, _Float16 * __restrict__ wf,
+                                              int64_t nblk, int bpr, int64_t ldw) {
+    const int64_t j = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (j >= nblk) return;
+    const int64_t row = j / bpr;
+    const int     cb  = (int) (j - row * bpr);
+    const block_q8_0 blk = wq[j];
+    const float d = blk.d;
+    uint4 * out = reinterpret_cast<uint4 *>(wf + row * ldw + 32 * cb);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        _Float16 h[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) h[i] = (_Float16) (d * blk.qs[8 * q + i]);
+        out[q] = __builtin_bit_cast(uint4, h);
+    }
+}
+
+// F32 activations [M, ldx] -> F16 [M, ldo], eight values per thread (K % 8 == 0).
+static __global__ void cvt_f32_to_f16_ld(const float * __restrict__ xf, int64_t ldx, _Float16 * __restrict__ wf,
+                                         int K, int64_t ldo, int64_t n8) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const int k8 = K / 8;
+    const int64_t m = i / k8;
+    const int     k = 8 * (int) (i - m * k8);
+    const float4 a = *reinterpret_cast<const float4 *>(xf + m * ldx + k);
+    const float4 b = *reinterpret_cast<const float4 *>(xf + m * ldx + k + 4);
+    const _Float16 h[8] = {(_Float16) a.x, (_Float16) a.y, (_Float16) a.z, (_Float16) a.w,
+                           (_Float16) b.x, (_Float16) b.y, (_Float16) b.z, (_Float16) b.w};
+    *reinterpret_cast<uint4 *>(wf + m * ldo + k) = __builtin_bit_cast(uint4, h);
+}
+
 // A tiny-N F32 MUL_MAT (the HC inject: N 4, K 10240) is a GEMV, and rocBLAS runs it as a GEMM
 // whose four columns each re-read the whole activation row: 69 GB/s, 1.21 ms at M 2048. Here the N
 // weight rows are staged in LDS once per K chunk, so the activation stream is read exactly once.
@@ -311,6 +348,11 @@ static bool dense_f16_enabled() {
     return on;
 }
 
+static bool strata_dense_enabled() {
+    static const bool on = env_flag_on("GGML_HIP_STRATA_DENSE");
+    return on;
+}
+
 // GGML_HIP_DENSE_F16_DEBUG=1: log every dispatch instead of once per shape.
 static bool dense_f16_debug() {
     static const bool on = env_flag_on("GGML_HIP_DENSE_F16_DEBUG");
@@ -337,6 +379,20 @@ static void dense_log(const char * kind, int64_t N, int64_t K, int64_t M, const 
     fprintf(stderr, "%s %s: N=%lld K=%lld M=%lld grid=%u\n", kind, which, (long long) N, (long long) K, (long long) M, grid);
 }
 
+// The Q8_0 weight shapes GGML_HIP_STRATA_DENSE takes. GGML_HIP_STRATA_DENSE_ALL=1 takes every
+// shape the kernels can run, on either path, for measuring the boundary.
+static bool strata_dense_all() {
+    static const bool all = env_flag_on("GGML_HIP_STRATA_DENSE_ALL");
+    return all;
+}
+
+static bool strata_dense_route(int64_t N, int64_t K) {
+    if (strata_dense_all()) {
+        return true;
+    }
+    return N >= 2048 || (N >= 512 && K >= 2048);
+}
+
 bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !DENSE_F16_GFX11_HOST
     GGML_UNUSED(ctx);
@@ -345,7 +401,8 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     GGML_UNUSED(dst);
     return false;
 #else
-    if (!dense_f16_enabled()) {
+    const bool strata = strata_dense_enabled();
+    if (!dense_f16_enabled() && !strata) {
         return false;
     }
     if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
@@ -371,7 +428,10 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     if (M < 64 || K % 32 != 0 || N < 512) {
         return false;
     }
-    if (!w_f32 && !(N >= 6144 || (N >= 2048 && K <= 1024))) {
+    if (!w_f32 && !strata && !strata_dense_all() && !(N >= 6144 || (N >= 2048 && K <= 1024))) {
+        return false;
+    }
+    if (!w_f32 && strata && !strata_dense_route(N, K)) {
         return false;
     }
 
@@ -394,38 +454,49 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     cudaStream_t stream = ctx.stream();
 
     const int64_t nblk = N * K / 32;
-    ggml_cuda_pool_alloc<char> w_f16(ctx.pool(), N * K * (int64_t) sizeof(_Float16));
-    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * K * (int64_t) sizeof(_Float16));
+    // the padded stride (strata path only, and only when the weight is Q8_0: an F32 weight keeps
+    // the DENSE_F16 conversion and stride)
+    const int64_t ld = strata && !w_f32 ? K + 64 : K;
+    ggml_cuda_pool_alloc<char> w_f16(ctx.pool(), N * ld * (int64_t) sizeof(_Float16));
+    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
 
-    if (w_f32) {
+    if (ld != K) {
+        dequant_q8_0_to_f16_ld<<<(unsigned) ((nblk + 255) / 256), 256, 0, stream>>>(
+                (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk, (int) (K / 32), ld);
+        const int64_t n8 = M * K / 8;
+        cvt_f32_to_f16_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+    } else if (w_f32) {
         cvt_f32_to_f16<<<(unsigned) ((N * K + 255) / 256), 256, 0, stream>>>(
                 (const float *) src0->data, K, (_Float16 *) w_f16.get(), (int) K, N * K);
     } else {
         dequant_q8_0_to_f16<<<(unsigned) ((nblk + 127) / 128), 128, 0, stream>>>(
                 (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk);
     }
-    cvt_f32_to_f16<<<(unsigned) ((M * K + 255) / 256), 256, 0, stream>>>(
-            (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, M * K);
+    if (ld == K) {
+        cvt_f32_to_f16<<<(unsigned) ((M * K + 255) / 256), 256, 0, stream>>>(
+                (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, M * K);
+    }
 
     const int64_t mt = (M + 127) / 128;
     if (N >= 1024 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
-        dense_log("dense-f16", N, K, M, "bk64", grid);
+        dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk64", grid);
         pfg::kernel_bk64<<<grid, 256, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
-                (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
+                (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld);
     } else if (N >= 1024) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
-        dense_log("dense-f16", N, K, M, "bk32w", grid);
+        dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk32w", grid);
         pfg::kernel<256, 64><<<grid, 256, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
-                (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
+                (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld);
     } else {
         const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
-        dense_log("dense-f16", N, K, M, "bk32n", grid);
+        dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk32n", grid);
         pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (const _Float16 *) w_f16.get(), (float *) dst->data,
-                (int) M, (int) N, (int) K, (int) ldy, 0, (int) K, (int) K);
+                (int) M, (int) N, (int) K, (int) ldy, 0, (int) ld, (int) ld);
     }
 
     CUDA_CHECK(cudaGetLastError());
