@@ -3032,12 +3032,16 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 // GGML_HIP_NODE_TIMING=1: per-node GPU timing via events recorded on the compute stream and
 // aggregated per op, printed to stderr every 3 s. In-process replacement for external
 // profilers on the full model (rocprofv3 around the 114 GB server hung lubuntu1 2026-12-10).
-static bool ggml_cuda_node_timing_on() {
-    static const bool on = []() {
+static int ggml_cuda_node_timing_level() {
+    static const int level = []() {
         const char * env = getenv("GGML_HIP_NODE_TIMING");
-        return env != nullptr && atoi(env) != 0;
+        return env != nullptr ? atoi(env) : 0;
     }();
-    return on;
+    return level;
+}
+
+static bool ggml_cuda_node_timing_on() {
+    return ggml_cuda_node_timing_level() != 0;
 }
 
 struct ggml_cuda_node_timing_state {
@@ -3064,6 +3068,10 @@ static std::string ggml_cuda_node_timing_tag(const ggml_tensor * node) {
         t += "/t" + std::to_string(node->src[2]->ne[1]); // routed token rows (verify 5, draft 1)
     } else if (node->op == GGML_OP_MUL_MAT && node->src[1] != nullptr) {
         t += "/r" + std::to_string(node->src[1]->ne[1]);
+        // level 2 splits the dense matmuls by weight shape, which is what a kernel route keys on
+        if (ggml_cuda_node_timing_level() >= 2) {
+            t += "/n" + std::to_string(node->src[0]->ne[1]) + "k" + std::to_string(node->src[0]->ne[0]);
+        }
     }
     return t;
 }
@@ -3073,8 +3081,9 @@ static void ggml_cuda_node_timing_print(const char * why) {
     std::vector<std::pair<std::string, std::pair<double, long>>> v(s.acc.begin(), s.acc.end());
     std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
     fprintf(stderr, "[node-timing %s] top ops by GPU ms\n", why);
-    for (size_t i = 0; i < v.size() && i < 64; ++i) {
-        fprintf(stderr, "  %-30s %10.1f ms %8ld x  %7.4f ms/ea\n", v[i].first.c_str(),
+    const size_t n_print = ggml_cuda_node_timing_level() >= 2 ? 160 : 64;
+    for (size_t i = 0; i < v.size() && i < n_print; ++i) {
+        fprintf(stderr, "  %-44s %10.1f ms %8ld x  %7.4f ms/ea\n", v[i].first.c_str(),
                 v[i].second.first, v[i].second.second, v[i].second.first / (double) std::max(1L, v[i].second.second));
     }
 }
