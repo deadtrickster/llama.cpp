@@ -12,6 +12,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "strata-moe.cuh"
+#include "moe-f16.cuh"
 #include "mm-small-k.cuh"
 
 #include <cctype>
@@ -694,6 +695,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
+        }
+
+        if (ggml_cuda_moe_f16_ok(dst, cc)) {
+            ggml_cuda_mul_mat_id_moe_f16(ctx, dst);
+            return false;
         }
 
         if (ggml_cuda_strata_moe_ok(dst, cc)) {

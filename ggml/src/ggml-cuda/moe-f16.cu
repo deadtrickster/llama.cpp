@@ -1,0 +1,596 @@
+// Prefill MUL_MAT_ID on the gfx11 f16 WMMA (GGML_HIP_MOE_F16=1, RDNA3 only, off by default).
+//
+// MMQ's int8 WMMA path rescales every 32-value block into f32, which caps it near 16 TFLOPS on
+// gfx1151 at darwin's expert shapes. Here each tile dequantizes its weight slice to f16 in LDS and
+// accumulates the whole K in f32 on the f16 WMMA, the dense path's arithmetic (dense-f16.cu).
+// Activations are rounded per 32 values exactly like q8_1 before the f16 conversion, so the GEMM
+// sees the values MMQ sees (see cvt_f32_to_f16_q8_ld in dense-f16.cu).
+//
+// A tile is 128 weight rows of one expert against up to 64 of its token rows; token frags past the
+// expert's count are skipped, so a 40-token expert costs 3 of 4 WMMA columns.
+#include "moe-f16.cuh"
+
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common.cuh"
+
+#include <cstdio>
+#include <cstdlib>
+
+#if defined(GGML_USE_HIP)
+
+#if defined(RDNA3)
+#define MOE_F16_GFX11 1
+#else
+#define MOE_F16_GFX11 0
+#endif
+
+#define MOE_F16_BM  128 // weight rows per tile
+#define MOE_F16_BN  64  // token rows per tile
+#define MOE_F16_BK  64  // K per stage
+#define MOE_F16_LDK (MOE_F16_BK + 8)
+
+typedef _Float16 moe_h16 __attribute__((ext_vector_type(16)));
+typedef float    moe_f8 __attribute__((ext_vector_type(8)));
+
+static __device__ __forceinline__ moe_h16 moe_frag(const _Float16 * p) {
+    const uint4    a = *reinterpret_cast<const uint4 *>(p), b = *reinterpret_cast<const uint4 *>(p + 8);
+    const uint32_t w[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+    return __builtin_bit_cast(moe_h16, w);
+}
+
+struct moe_f16_tables {
+    int  * cnt;   // [E] slots per expert
+    int  * off;   // [E + 1] first sorted slot of each expert
+    int  * fill;  // [E] placement cursor
+    int2 * tiles; // [max_tiles] (expert, first sorted slot)
+    int  * ntile; // [1]
+};
+
+static __global__ void moe_f16_count(const int32_t * __restrict__ ids, int n_used, int n_tokens, int64_t si1, int E,
+                                     int * __restrict__ cnt) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_used * n_tokens) {
+        return;
+    }
+    const int e = ids[(i % n_used) + (i / n_used) * si1];
+    if ((unsigned) e < (unsigned) E) {
+        atomicAdd(&cnt[e], 1);
+    }
+}
+
+// one block of 1024 threads, a thread per expert
+static __global__ void moe_f16_scan(moe_f16_tables tb, int E) {
+    __shared__ int sc[1024];
+    __shared__ int st[1024];
+    const int e  = threadIdx.x;
+    const int c  = e < E ? tb.cnt[e] : 0;
+    const int nt = (c + MOE_F16_BN - 1) / MOE_F16_BN;
+    sc[e] = c;
+    st[e] = nt;
+    __syncthreads();
+    for (int o = 1; o < 1024; o <<= 1) {
+        const int a = e >= o ? sc[e - o] : 0;
+        const int b = e >= o ? st[e - o] : 0;
+        __syncthreads();
+        sc[e] += a;
+        st[e] += b;
+        __syncthreads();
+    }
+    const int o  = sc[e] - c;
+    const int to = st[e] - nt;
+    if (e < E) {
+        tb.off[e]  = o;
+        tb.fill[e] = o;
+        for (int i = 0; i < nt; ++i) {
+            tb.tiles[to + i] = make_int2(e, o + i * MOE_F16_BN);
+        }
+    }
+    if (e == E - 1) {
+        tb.off[E]   = sc[e];
+        tb.ntile[0] = st[e];
+    }
+}
+
+// Sorted slot p of expert e gets its activation row and its output column. Slots of one expert land in
+// atomic order; each output column is written by exactly one slot, so the result does not depend on it.
+static __global__ void moe_f16_place(const int32_t * __restrict__ ids, int n_used, int n_tokens, int64_t si1, int E,
+                                     moe_f16_tables tb, int act_e, int act_t, int32_t * __restrict__ sact,
+                                     int32_t * __restrict__ sdst) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_used * n_tokens) {
+        return;
+    }
+    const int es = (int) (i % n_used), t = (int) (i / n_used);
+    const int e  = ids[es + t * si1];
+    if ((unsigned) e >= (unsigned) E) {
+        return;
+    }
+    const int p = atomicAdd(&tb.fill[e], 1);
+    sact[p]     = es * act_e + t * act_t;
+    sdst[p]     = es + t * n_used;
+}
+
+// a slot without an expert (negative id) reads as zeros, as the other MUL_MAT_ID paths leave it
+static __global__ void moe_f16_zero_skipped(const int32_t * __restrict__ ids, int n_used, int n_tokens, int64_t si1,
+                                            int E, int M, float * __restrict__ dst) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_used * n_tokens) {
+        return;
+    }
+    const int e = ids[(i % n_used) + (i / n_used) * si1];
+    if ((unsigned) e < (unsigned) E) {
+        return;
+    }
+    for (int j = 0; j < M; ++j) {
+        dst[i * M + j] = 0.0f;
+    }
+}
+
+// f32 rows -> f16 rows rounded like q8_1 per 32 values; four threads hold one block
+static __global__ void moe_f16_cvt_q8(const float * __restrict__ x, int64_t s_row, int K, _Float16 * __restrict__ y,
+                                      int64_t n8) {
+    const int64_t i  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const bool    in = i < n8;
+    const int     k8 = K / 8;
+    const int64_t m  = in ? i / k8 : 0;
+    const int     k  = in ? 8 * (int) (i - m * k8) : 0;
+    float         v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (in) {
+        const float4 a = *reinterpret_cast<const float4 *>(x + m * s_row + k);
+        const float4 b = *reinterpret_cast<const float4 *>(x + m * s_row + k + 4);
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    }
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffull, amax, 1, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffull, amax, 2, 4));
+    if (!in) {
+        return;
+    }
+    const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    _Float16    h[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        h[j] = (_Float16) (d * roundf(v[j] * id));
+    }
+    *reinterpret_cast<uint4 *>(y + m * K + k) = __builtin_bit_cast(uint4, h);
+}
+
+// ---- weight stages: 128 rows x 64 values, thread t owns row t/2, half t%2 ----
+// Everything is shifts on 32-bit words: a byte array indexed by a run-time value spills to scratch.
+
+typedef _Float16 moe_h2 __attribute__((ext_vector_type(2)));
+typedef uint32_t moe_u4 __attribute__((ext_vector_type(4)));
+typedef uint32_t moe_u2 __attribute__((ext_vector_type(2)));
+
+static __device__ __forceinline__ uint32_t moe_pack(float a, float b) {
+    const moe_h2 v = { (_Float16) a, (_Float16) b };
+    return __builtin_bit_cast(uint32_t, v);
+}
+
+static __device__ __forceinline__ uint32_t moe_byte(moe_u4 v, int n) {
+    const uint32_t w = n < 4 ? v.x : n < 8 ? v.y : n < 12 ? v.z : v.w;
+    return (w >> (8 * (n & 3))) & 0xFF;
+}
+
+// scale and min of sub-block j (0..7) from the 12 scale bytes, which sit at bytes 4..15 of the head
+template <int j> static __device__ __forceinline__ void moe_sm_k4(moe_u4 head, int & sc, int & mn) {
+    if constexpr (j < 4) {
+        sc = moe_byte(head, 4 + j) & 63;
+        mn = moe_byte(head, 8 + j) & 63;
+    } else {
+        sc = (moe_byte(head, 8 + j) & 0xF) | ((moe_byte(head, j) >> 6) << 4);
+        mn = (moe_byte(head, 8 + j) >> 4) | ((moe_byte(head, 4 + j) >> 6) << 4);
+    }
+}
+
+static __device__ __forceinline__ void moe_st8(_Float16 * dst, const uint32_t * o) {
+    reinterpret_cast<moe_u4 *>(dst)[0] = moe_u4{ o[0], o[1], o[2], o[3] };
+    reinterpret_cast<moe_u4 *>(dst)[1] = moe_u4{ o[4], o[5], o[6], o[7] };
+}
+
+template <ggml_type type> struct moe_w_raw;
+
+// Q4_K: the 16-byte head (d, dmin, scales) and 16 bytes of qs for 16 values of each of the chunk's two sub-blocks
+template <> struct moe_w_raw<GGML_TYPE_Q4_K> {
+    moe_u4 head, qs;
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
+        const char * b = row + (k0 / 256) * sizeof(block_q4_K);
+        const int    j = (k0 % 256) / 64;
+        r.head = *reinterpret_cast<const moe_u4 *>(b);
+        r.qs   = *reinterpret_cast<const moe_u4 *>(b + 16 + 32 * j + 16 * hh);
+    }
+    template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
+        const moe_h2 dd = __builtin_bit_cast(moe_h2, r.head.x);
+        const float  d = (float) dd[0], dm = (float) dd[1];
+        int          sc0, m0, sc1, m1;
+        moe_sm_k4<2 * j>(r.head, sc0, m0);
+        moe_sm_k4<2 * j + 1>(r.head, sc1, m1);
+        const float    a0 = d * sc0, b0 = dm * m0, a1 = d * sc1, b1 = dm * m1;
+        const uint32_t w[4] = { r.qs.x, r.qs.y, r.qs.z, r.qs.w };
+        uint32_t       lo[8], hi[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v = w[i];
+            lo[2 * i]     = moe_pack(a0 * (float) (v & 0xF) - b0, a0 * (float) ((v >> 8) & 0xF) - b0);
+            lo[2 * i + 1] = moe_pack(a0 * (float) ((v >> 16) & 0xF) - b0, a0 * (float) ((v >> 24) & 0xF) - b0);
+            hi[2 * i]     = moe_pack(a1 * (float) ((v >> 4) & 0xF) - b1, a1 * (float) ((v >> 12) & 0xF) - b1);
+            hi[2 * i + 1] = moe_pack(a1 * (float) ((v >> 20) & 0xF) - b1, a1 * (float) (v >> 28) - b1);
+        }
+        moe_st8(srow + 16 * hh, lo);
+        moe_st8(srow + 32 + 16 * hh, hi);
+    }
+};
+
+// Q5_K: as Q4_K plus 16 bytes of qh (bits 2j and 2j+1 of qh[l] are the fifth bits)
+template <> struct moe_w_raw<GGML_TYPE_Q5_K> {
+    moe_u4 head, qh, qs;
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
+        const char * b = row + (k0 / 256) * sizeof(block_q5_K);
+        const int    j = (k0 % 256) / 64;
+        r.head = *reinterpret_cast<const moe_u4 *>(b);
+        r.qh   = *reinterpret_cast<const moe_u4 *>(b + 16 + 16 * hh);
+        r.qs   = *reinterpret_cast<const moe_u4 *>(b + 48 + 32 * j + 16 * hh);
+    }
+    template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
+        const moe_h2 dd = __builtin_bit_cast(moe_h2, r.head.x);
+        const float  d = (float) dd[0], dm = (float) dd[1];
+        int          sc0, m0, sc1, m1;
+        moe_sm_k4<2 * j>(r.head, sc0, m0);
+        moe_sm_k4<2 * j + 1>(r.head, sc1, m1);
+        const float    a0 = d * sc0, b0 = dm * m0, a1 = d * sc1, b1 = dm * m1;
+        const uint32_t w[4] = { r.qs.x, r.qs.y, r.qs.z, r.qs.w };
+        const uint32_t h[4] = { r.qh.x, r.qh.y, r.qh.z, r.qh.w };
+        uint32_t       lo[8], hi[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v  = w[i];
+            const uint32_t hl = (h[i] >> (2 * j)) & 0x01010101u; // fifth bit of each byte, low nibble
+            const uint32_t hh2 = (h[i] >> (2 * j + 1)) & 0x01010101u;
+            const uint32_t ql = (v & 0x0F0F0F0Fu) | (hl << 4);
+            const uint32_t qu = ((v >> 4) & 0x0F0F0F0Fu) | (hh2 << 4);
+            lo[2 * i]     = moe_pack(a0 * (float) (ql & 0xFF) - b0, a0 * (float) ((ql >> 8) & 0xFF) - b0);
+            lo[2 * i + 1] = moe_pack(a0 * (float) ((ql >> 16) & 0xFF) - b0, a0 * (float) (ql >> 24) - b0);
+            hi[2 * i]     = moe_pack(a1 * (float) (qu & 0xFF) - b1, a1 * (float) ((qu >> 8) & 0xFF) - b1);
+            hi[2 * i + 1] = moe_pack(a1 * (float) ((qu >> 16) & 0xFF) - b1, a1 * (float) (qu >> 24) - b1);
+        }
+        moe_st8(srow + 16 * hh, lo);
+        moe_st8(srow + 32 + 16 * hh, hi);
+    }
+};
+
+// Q5_1: a whole 32-value block per thread (24 bytes, 8-byte aligned)
+template <> struct moe_w_raw<GGML_TYPE_Q5_1> {
+    moe_u2 a, b, c;
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
+        const moe_u2 * p = reinterpret_cast<const moe_u2 *>(row + (k0 / 32 + hh) * sizeof(block_q5_1));
+        r.a = p[0];
+        r.b = p[1];
+        r.c = p[2];
+    }
+    template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
+        const moe_h2   dm = __builtin_bit_cast(moe_h2, r.a.x);
+        const float    d = (float) dm[0], m = (float) dm[1];
+        const uint32_t qh   = r.a.y;
+        const uint32_t w[4] = { r.b.x, r.b.y, r.c.x, r.c.y };
+        uint32_t       lo[8], hi[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t v  = w[i];
+            // value l = 4i + byte: low nibble + qh bit l, high nibble + qh bit l + 16
+            const uint32_t hl = qh >> (4 * i), hu = qh >> (4 * i + 16);
+            const uint32_t ql = (v & 0x0F0F0F0Fu) | ((hl & 1) << 4) | ((hl & 2) << 11) | ((hl & 4) << 18) | ((hl & 8) << 25);
+            const uint32_t qu = ((v >> 4) & 0x0F0F0F0Fu) | ((hu & 1) << 4) | ((hu & 2) << 11) | ((hu & 4) << 18) | ((hu & 8) << 25);
+            lo[2 * i]     = moe_pack(d * (float) (ql & 0xFF) + m, d * (float) ((ql >> 8) & 0xFF) + m);
+            lo[2 * i + 1] = moe_pack(d * (float) ((ql >> 16) & 0xFF) + m, d * (float) (ql >> 24) + m);
+            hi[2 * i]     = moe_pack(d * (float) (qu & 0xFF) + m, d * (float) ((qu >> 8) & 0xFF) + m);
+            hi[2 * i + 1] = moe_pack(d * (float) ((qu >> 16) & 0xFF) + m, d * (float) (qu >> 24) + m);
+        }
+        moe_st8(srow + 32 * hh, lo);
+        moe_st8(srow + 32 * hh + 16, hi);
+    }
+};
+
+// Q8_0: a whole 32-value block per thread (34 bytes, 2-byte aligned)
+template <> struct moe_w_raw<GGML_TYPE_Q8_0> {
+    uint32_t w[8];
+    uint32_t d;
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
+        const uint16_t * p = reinterpret_cast<const uint16_t *>(row + (k0 / 32 + hh) * sizeof(block_q8_0));
+        r.d                = p[0];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            r.w[i] = (uint32_t) p[1 + 2 * i] | ((uint32_t) p[2 + 2 * i] << 16);
+        }
+    }
+    template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
+        const float d = (float) __builtin_bit_cast(moe_h2, r.d)[0];
+        uint32_t    o[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int32_t v = (int32_t) r.w[i];
+            o[2 * i]     = moe_pack(d * (float) ((v << 24) >> 24), d * (float) ((v << 16) >> 24));
+            o[2 * i + 1] = moe_pack(d * (float) ((v << 8) >> 24), d * (float) (v >> 24));
+        }
+        moe_st8(srow + 32 * hh, o);
+        moe_st8(srow + 32 * hh + 16, o + 8);
+    }
+};
+
+template <ggml_type type>
+static __device__ __forceinline__ void moe_w_store(const moe_w_raw<type> & r, _Float16 * srow, int k0, int hh) {
+    switch ((k0 % 256) / 64) {
+        case 0: moe_w_raw<type>::template store_j<0>(r, srow, hh); break;
+        case 1: moe_w_raw<type>::template store_j<1>(r, srow, hh); break;
+        case 2: moe_w_raw<type>::template store_j<2>(r, srow, hh); break;
+        default: moe_w_raw<type>::template store_j<3>(r, srow, hh); break;
+    }
+}
+
+// one tile's K loop with NI token frags: NI is a template argument so the WMMAs carry no condition
+// (a run-time guard around them made the compiler shuffle every accumulator through moves)
+template <ggml_type type, int NI>
+static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK], _Float16 (*sX)[MOE_F16_LDK],
+                                                    const int * s_dst, const char * wrow, const _Float16 * x0,
+                                                    const _Float16 * x1, float * __restrict__ dst, int K, int M,
+                                                    int m0) {
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wr = tid >> 1, wh = tid & 1, xr = tid >> 3, xq = tid & 7;
+
+    moe_w_raw<type> rw;
+    moe_w_raw<type>::load(rw, wrow, 0, wh);
+    moe_u4 rx0 = *reinterpret_cast<const moe_u4 *>(x0);
+    moe_u4 rx1 = *reinterpret_cast<const moe_u4 *>(x1);
+
+    moe_f8 acc[NI];
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        acc[i] = moe_f8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    }
+
+    for (int k0 = 0; k0 < K; k0 += MOE_F16_BK) {
+        moe_w_store<type>(rw, &sW[wr][0], k0, wh);
+        *reinterpret_cast<moe_u4 *>(&sX[xr][8 * xq])      = rx0;
+        *reinterpret_cast<moe_u4 *>(&sX[xr + 32][8 * xq]) = rx1;
+        __syncthreads();
+        if (k0 + MOE_F16_BK < K) {
+            moe_w_raw<type>::load(rw, wrow, k0 + MOE_F16_BK, wh);
+            rx0 = *reinterpret_cast<const moe_u4 *>(x0 + k0 + MOE_F16_BK);
+            rx1 = *reinterpret_cast<const moe_u4 *>(x1 + k0 + MOE_F16_BK);
+        }
+#pragma unroll 1
+        for (int ks = 0; ks < MOE_F16_BK; ks += 16) {
+            const moe_h16 b = moe_frag(&sW[16 * wave + l16][ks]);
+#pragma unroll
+            for (int i = 0; i < NI; ++i) {
+                acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(moe_frag(&sX[16 * i + l16][ks]), b, acc[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int n = m0 + 16 * wave + l16;
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int c = s_dst[16 * i + 2 * r + hi];
+            if (c >= 0) {
+                dst[(int64_t) c * M + n] = acc[i][r];
+            }
+        }
+    }
+}
+
+template <ggml_type type>
+static __global__ void __launch_bounds__(256) moe_f16_gemm(const char * __restrict__ w, int64_t w_row, int64_t w_expert,
+                                                           const _Float16 * __restrict__ x, const int2 * __restrict__ tiles,
+                                                           const int * __restrict__ ntile, const int * __restrict__ off,
+                                                           const int32_t * __restrict__ sact,
+                                                           const int32_t * __restrict__ sdst, float * __restrict__ dst,
+                                                           int K, int M) {
+#if MOE_F16_GFX11
+    const int tile = blockIdx.y;
+    if (tile >= ntile[0]) {
+        return;
+    }
+    __shared__ __align__(16) _Float16 sW[MOE_F16_BM][MOE_F16_LDK];
+    __shared__ __align__(16) _Float16 sX[MOE_F16_BN][MOE_F16_LDK];
+    __shared__ int                    s_act[MOE_F16_BN];
+    __shared__ int                    s_dst[MOE_F16_BN];
+
+    const int2 tl = tiles[tile];
+    const int  e = tl.x, p0 = tl.y, nrows = min(MOE_F16_BN, off[e + 1] - p0);
+    const int  m0  = blockIdx.x * MOE_F16_BM;
+    const int  tid = threadIdx.x;
+
+    if (tid < MOE_F16_BN) {
+        const int r = min(tid, nrows - 1);
+        s_act[tid]  = sact[p0 + r];
+        s_dst[tid]  = tid < nrows ? sdst[p0 + r] : -1;
+    }
+    __syncthreads();
+
+    const char *     wrow = w + (int64_t) e * w_expert + (int64_t) (m0 + (tid >> 1)) * w_row;
+    const int        xr = tid >> 3, xq = tid & 7;
+    const _Float16 * x0 = x + (int64_t) s_act[xr] * K + 8 * xq;
+    const _Float16 * x1 = x + (int64_t) s_act[xr + 32] * K + 8 * xq;
+    switch ((nrows + 15) / 16) {
+        case 1: moe_f16_tile<type, 1>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0); break;
+        case 2: moe_f16_tile<type, 2>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0); break;
+        case 3: moe_f16_tile<type, 3>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0); break;
+        default: moe_f16_tile<type, 4>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0); break;
+    }
+#else
+    GGML_UNUSED(w); GGML_UNUSED(w_row); GGML_UNUSED(w_expert); GGML_UNUSED(x); GGML_UNUSED(tiles);
+    GGML_UNUSED(ntile); GGML_UNUSED(off); GGML_UNUSED(sact); GGML_UNUSED(sdst); GGML_UNUSED(dst);
+    GGML_UNUSED(K); GGML_UNUSED(M);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// ---- host ----
+
+static bool moe_f16_flag() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_F16");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// below this many routed rows (n_used * n_tokens) MMQ / MMVQ keep the node: decode and verify widths
+static int64_t moe_f16_min_rows() {
+    static const int64_t v = []() {
+        const char * e = getenv("GGML_HIP_MOE_F16_MIN_ROWS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 2048;
+    }();
+    return v;
+}
+
+static bool moe_f16_takes(ggml_type t, int64_t K) {
+    switch (t) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return K % 256 == 0;
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return K % MOE_F16_BK == 0;
+        default:
+            return false;
+    }
+}
+
+bool ggml_cuda_moe_f16_ok(const ggml_tensor * dst, int cc) {
+    if (!moe_f16_flag() || !GGML_CUDA_CC_IS_RDNA3(cc) || dst->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    if (dst->src[3] != nullptr || dst->src[4] != nullptr) {
+        return false; // no weight or activation scale in this epilogue
+    }
+    if (dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    const int64_t K = src0->ne[0], M = src0->ne[1], E = src0->ne[2];
+    const int64_t n_used = ids->ne[0], n_tokens = src1->ne[2];
+    if (!moe_f16_takes(src0->type, K) || M % MOE_F16_BM != 0 || E < 1 || E > 1024 || src0->ne[3] != 1 ||
+        src1->ne[3] != 1) {
+        return false;
+    }
+    if (src1->ne[0] != K || ids->ne[1] != n_tokens || (src1->ne[1] != 1 && src1->ne[1] != n_used)) {
+        return false;
+    }
+    if (src1->nb[0] != 4 || src1->nb[1] % 16 != 0 || src1->nb[2] != src1->ne[1] * src1->nb[1] || ids->nb[0] != 4) {
+        return false;
+    }
+    if (dst->nb[0] != 4 || dst->nb[1] != M * 4 || dst->nb[2] != dst->ne[1] * dst->nb[1]) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) || src0->nb[1] != ggml_row_size(src0->type, K) ||
+        src0->nb[1] % 8 != 0) {
+        return false;
+    }
+    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) && (src0->nb[1] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+        return false;
+    }
+    const ggml_prec psrc1 = ggml_prec_get_src(dst, 1);
+    if (psrc1 != GGML_PREC_UNDEFINED && psrc1 != GGML_PREC_F16) {
+        return false; // a BF16 or F32 request expects values beyond f16's range
+    }
+    return n_used * n_tokens >= moe_f16_min_rows();
+}
+
+void ggml_cuda_mul_mat_id_moe_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    cudaStream_t        stream = ctx.stream();
+
+    const int     K = (int) src0->ne[0], M = (int) src0->ne[1], E = (int) src0->ne[2];
+    const int     n_used = (int) ids->ne[0], n_tokens = (int) src1->ne[2];
+    const int64_t si1    = ids->nb[1] / 4;
+    const int64_t n_act  = src1->ne[1] * src1->ne[2];
+    const int64_t n_slot = (int64_t) n_used * n_tokens;
+    const int     max_tiles = (int) ((n_slot + MOE_F16_BN - 1) / MOE_F16_BN + E);
+
+    static bool said = false;
+    if (!said) {
+        said = true;
+        GGML_LOG_INFO("moe-f16: MUL_MAT_ID on the f16 WMMA path (first: %s, K %d, M %d, %d experts, %d tokens)\n",
+                      ggml_type_name(src0->type), K, M, E, n_tokens);
+    }
+
+    ggml_cuda_pool_alloc<_Float16> x16(ctx.pool(), n_act * K);
+    ggml_cuda_pool_alloc<int>      ibuf(ctx.pool(), 3 * (size_t) E + 2 + 2 * (size_t) max_tiles + 2 * (size_t) n_slot);
+    moe_f16_tables                 tb;
+    tb.cnt   = ibuf.get();
+    tb.off   = tb.cnt + E;
+    tb.fill  = tb.off + E + 1;
+    tb.ntile = tb.fill + E;
+    tb.tiles = reinterpret_cast<int2 *>(tb.ntile + 1);
+    int32_t * sact = reinterpret_cast<int32_t *>(tb.tiles + max_tiles);
+    int32_t * sdst = sact + n_slot;
+
+    {
+        const int64_t n8 = n_act * K / 8;
+        moe_f16_cvt_q8<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+            (const float *) src1->data, src1->nb[1] / 4, K, x16.get(), n8);
+    }
+    CUDA_CHECK(cudaMemsetAsync(tb.cnt, 0, E * sizeof(int), stream));
+    const unsigned gs = (unsigned) ((n_slot + 255) / 256);
+    moe_f16_count<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, tb.cnt);
+    moe_f16_scan<<<1, 1024, 0, stream>>>(tb, E);
+    const int act_e = src1->ne[1] == 1 ? 0 : 1;
+    const int act_t = (int) src1->ne[1];
+    moe_f16_place<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, tb, act_e, act_t, sact,
+                                          sdst);
+    moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M,
+                                                 (float *) dst->data);
+
+    const dim3 grid((unsigned) (M / MOE_F16_BM), (unsigned) max_tiles, 1);
+    const char * w = (const char *) src0->data;
+    switch (src0->type) {
+        case GGML_TYPE_Q4_K:
+            moe_f16_gemm<GGML_TYPE_Q4_K><<<grid, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], x16.get(), tb.tiles, tb.ntile,
+                                                                 tb.off, sact, sdst, (float *) dst->data, K, M);
+            break;
+        case GGML_TYPE_Q5_K:
+            moe_f16_gemm<GGML_TYPE_Q5_K><<<grid, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], x16.get(), tb.tiles, tb.ntile,
+                                                                 tb.off, sact, sdst, (float *) dst->data, K, M);
+            break;
+        case GGML_TYPE_Q5_1:
+            moe_f16_gemm<GGML_TYPE_Q5_1><<<grid, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], x16.get(), tb.tiles, tb.ntile,
+                                                                 tb.off, sact, sdst, (float *) dst->data, K, M);
+            break;
+        case GGML_TYPE_Q8_0:
+            moe_f16_gemm<GGML_TYPE_Q8_0><<<grid, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], x16.get(), tb.tiles, tb.ntile,
+                                                                 tb.off, sact, sdst, (float *) dst->data, K, M);
+            break;
+        default:
+            GGML_ABORT("moe-f16: type %s", ggml_type_name(src0->type));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+#else // GGML_USE_HIP
+
+bool ggml_cuda_moe_f16_ok(const ggml_tensor * dst, int cc) {
+    GGML_UNUSED(dst);
+    GGML_UNUSED(cc);
+    return false;
+}
+
+void ggml_cuda_mul_mat_id_moe_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("moe-f16 is HIP only");
+}
+
+#endif // GGML_USE_HIP
