@@ -2491,7 +2491,7 @@ static int hc_ni_fail(int why, bool with_post) {
 
 static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_hc_norm_inject_on()) {
-        return hc_ni_fail(1, with_post);
+        return 0;
     }
     const bool with_post = cgraph->nodes[i]->op == GGML_OP_UNARY;
     const ggml_op ops_post[8] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE };
