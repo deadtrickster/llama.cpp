@@ -3581,10 +3581,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         // a normalization opens a sub-block and no fusion pattern reaches back across it: cut in front of
         // the next one (a cut that merely avoids "next reads last" still split gate/up mat-mul pairs, and
         // their fused kernel does not sum like the separate ones)
+        // GGML_HIP_HC_NORM_POST: the hyper-connection norm fuses back over the HC_POST in front of it, so do
+        // not cut between them
+        static const bool hc_norm_post = [] {
+            const char * e = getenv("GGML_HIP_HC_NORM_POST");
+            return e != nullptr && atoi(e) != 0;
+        }();
         while (i1 < cgraph->n_nodes) {
             const ggml_op op = cgraph->nodes[i1]->op;
             if (op == GGML_OP_RMS_NORM || op == GGML_OP_NORM || op == GGML_OP_GROUP_NORM || op == GGML_OP_L2_NORM) {
-                break;
+                if (!(hc_norm_post && op == GGML_OP_RMS_NORM && cgraph->nodes[i1]->src[0]->op == GGML_OP_DSV4_HC_POST)) {
+                    break;
+                }
             }
             i1++;
         }
