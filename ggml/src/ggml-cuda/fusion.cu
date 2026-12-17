@@ -2563,6 +2563,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes) {
+        ggml_cuda_moe_weighted_reduction_match match;
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == node &&
+                match.expert_scale == nullptr &&
+                ggml_cuda_moe_f16_reduce_ok(node, match.weights, match.dst, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            const int output_idx = i + match.node_count;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 1, &output_idx, 1)) {
+                ggml_cuda_moe_f16_reduce(*cuda_ctx, node, match.weights, match.dst);
+                return match.node_count;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
@@ -2889,8 +2902,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
 
+            int glu_idx = i + 2;
             if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
-                ggml_cuda_moe_f16_gu_ok(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                ggml_cuda_moe_f16_gu_ok(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &glu_idx, 1)) {
                 ggml_cuda_moe_f16_gu(*cuda_ctx, up, gate, glu);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
@@ -3189,7 +3204,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                       ggml_cuda_moe_f16_gu_ok(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
@@ -3197,6 +3213,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
         ggml_cuda_moe_weighted_reduction_match match;
+        // the fused down + weighted sum reads the down's inputs while it writes the sum
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes &&
+                ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == cgraph->nodes[i] &&
+                match.expert_scale == nullptr &&
+                ggml_cuda_moe_f16_reduce_ok(cgraph->nodes[i], match.weights, match.dst,
+                                            ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            for (int j = 0; j < 3; ++j) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[j], match.dst);
+            }
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
+            i += match.node_count;
+            continue;
+        }
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
