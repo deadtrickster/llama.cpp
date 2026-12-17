@@ -454,7 +454,13 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
 
     // the shape boundary measured on gfx1151 (file comment): compute-bound shapes only. Every F32
     // weight that clears N 512 is worth the conversion; the Q8_0 shapes also have to be wide.
-    if (M < 64 || K % 32 != 0 || N < (strata ? 128 : 512)) {
+    if (M < 64 || K % 32 != 0 || N < (strata && !w_f32 ? 128 : 512)) {
+        return false;
+    }
+    // F16 operands only where the graph allows them: a plain MUL_MAT whose src1 precision is
+    // unset or F16 (a BF16 or F32 request means values beyond F16's range are expected)
+    const ggml_prec psrc1 = ggml_prec_get_src(dst, 1);
+    if (dst->op != GGML_OP_MUL_MAT || (psrc1 != GGML_PREC_UNDEFINED && psrc1 != GGML_PREC_F16)) {
         return false;
     }
     if (!w_f32 && !strata && !strata_dense_all() && !(N >= 6144 || (N >= 2048 && K <= 1024))) {
