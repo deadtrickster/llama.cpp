@@ -24,6 +24,7 @@
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
 #include "strata-moe.cuh"
+#include "moe-f16.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
@@ -2887,6 +2888,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                ggml_cuda_moe_f16_gu_ok(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                ggml_cuda_moe_f16_gu(*cuda_ctx, up, gate, glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
