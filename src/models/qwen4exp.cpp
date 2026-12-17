@@ -8,6 +8,9 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <vector>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -28,6 +31,71 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
 
 // a draft head may ship without the embeddings and the LM head and borrow the target's instead.
 // the target is only reachable at graph build, through the context the draft is speculating for.
+// LLAMA_MTP_DRAFT_VOCAB=<file of int32 token ids>: the MTP draft head reads only those rows of the
+// LM head (Strata's draft vocabulary). A token outside the subset is never drafted; the verify
+// still decides every emitted token. Built once per head tensor, beside it on the same buffer type.
+struct qwen4exp_draft_vocab {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_tensor *         w   = nullptr;   // the subset rows, the head's type
+    ggml_tensor *         ids = nullptr;   // I32 token id of each subset row
+    ggml_tensor *         neg = nullptr;   // F32 [n_vocab] of -1e30, the logits the subset leaves out
+};
+
+static const qwen4exp_draft_vocab * qwen4exp_draft_vocab_for(const ggml_tensor * head) {
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, qwen4exp_draft_vocab> cache;
+    const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    if (path == nullptr || path[0] == '\0' || head == nullptr || head->buffer == nullptr || ggml_is_transposed(head)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(head);
+    if (it != cache.end()) {
+        return it->second.w ? &it->second : nullptr;
+    }
+    qwen4exp_draft_vocab & dv = cache[head];
+    std::vector<int32_t> ids;
+    if (FILE * f = fopen(path, "rb")) {
+        int32_t v;
+        while (fread(&v, sizeof(v), 1, f) == 1) {
+            if (v >= 0 && v < head->ne[1]) {
+                ids.push_back(v);
+            }
+        }
+        fclose(f);
+    }
+    if (ids.empty()) {
+        LLAMA_LOG_WARN("%s: no token ids read from %s, drafting over the full head\n", __func__, path);
+        return nullptr;
+    }
+    const int64_t n_sub = (int64_t) ids.size(), n_vocab = head->ne[1];
+    ggml_init_params ip = { 3 * ggml_tensor_overhead(), nullptr, true };
+    dv.ctx = ggml_init(ip);
+    dv.w   = ggml_new_tensor_2d(dv.ctx, head->type, head->ne[0], n_sub);
+    dv.ids = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_I32, n_sub);
+    dv.neg = ggml_new_tensor_1d(dv.ctx, GGML_TYPE_F32, n_vocab);
+    ggml_set_name(dv.w, "output_draft_vocab.weight");
+    dv.buf = ggml_backend_alloc_ctx_tensors_from_buft(dv.ctx, ggml_backend_buffer_get_type(head->buffer));
+    if (dv.buf == nullptr) {
+        LLAMA_LOG_WARN("%s: could not allocate the draft head subset, drafting over the full head\n", __func__);
+        dv.w = nullptr;
+        return nullptr;
+    }
+    const size_t row = head->nb[1];
+    std::vector<uint8_t> rows(row * n_sub);
+    for (int64_t i = 0; i < n_sub; ++i) {
+        ggml_backend_tensor_get(head, rows.data() + i * row, ids[i] * row, row);
+    }
+    ggml_backend_tensor_set(dv.w, rows.data(), 0, rows.size());
+    ggml_backend_tensor_set(dv.ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+    std::vector<float> neg(n_vocab, -1e30f);
+    ggml_backend_tensor_set(dv.neg, neg.data(), 0, neg.size() * sizeof(float));
+    LLAMA_LOG_INFO("%s: MTP draft head over %" PRId64 " of %" PRId64 " tokens (%.1f MiB per step, was %.1f)\n", __func__,
+                   n_sub, n_vocab, ggml_nbytes(dv.w) / 1048576.0, ggml_nbytes(head) / 1048576.0);
+    return &dv;
+}
+
 static const llama_model & qwen4exp_shared_model(const llama_cparams & cparams, const llama_model & model, const char * name) {
     if (cparams.ctx_other == nullptr) {
         throw std::runtime_error(format("QWEN4EXP MTP: this draft head has no '%s' of its own; "
@@ -738,7 +806,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         head_w = qwen4exp_shared_model(cparams, model, "output.weight").output;
         GGML_ASSERT(head_w && "QWEN4EXP MTP: the target model has no LM head to borrow");
     }
-    cur = build_lora_mm(head_w, cur);
+    // one draft row: the subset's logits scattered into a full row of -1e30, so the sampler is unchanged
+    const qwen4exp_draft_vocab * dv = cur->ne[1] == 1 ? qwen4exp_draft_vocab_for(head_w) : nullptr;
+    if (dv != nullptr) {
+        ggml_tensor * sub  = build_lora_mm(dv->w, cur);
+        ggml_tensor * full = ggml_reshape_2d(ctx0, ggml_dup(ctx0, dv->neg), 1, dv->neg->ne[0]);
+        full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]), dv->ids);
+        cur  = ggml_reshape_2d(ctx0, full, dv->neg->ne[0], 1);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
