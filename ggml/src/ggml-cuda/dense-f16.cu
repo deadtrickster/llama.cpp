@@ -454,10 +454,9 @@ static __global__ void cvt_f32_to_f16_q8_ld(const float * __restrict__ xf, int64
 // A tiny-N F32 MUL_MAT (the HC inject: N 4, K 10240) is a GEMV, and rocBLAS runs it as a GEMM
 // whose four columns each re-read the whole activation row: 69 GB/s, 1.21 ms at M 2048. Here the N
 // weight rows are staged in LDS once per K chunk, so the activation stream is read exactly once.
-template <int N, int MT>
+template <int N, int MT, int KC = 1024>  // KC 1024: 16 KiB of LDS at N 4, so every block of a prefill batch is resident
 __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W, const float * __restrict__ X,
         float * __restrict__ Y, int M, int K, int ldx, int ldw, int ldy) {
-    constexpr int KC = 1024;  // 16 KiB of LDS at N 4, so every block of a prefill batch is resident
     __shared__ float sw[N * KC];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int m0 = blockIdx.x * MT;
@@ -979,7 +978,7 @@ bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
-    if (N < 1 || N > 8 || M < 32 || M > (1 << 20) || K < 256 || K > (1 << 20)) {
+    if (N < 1 || N > 64 || M < 32 || M > (1 << 20) || K < 256 || K > (1 << 20)) {
         return false;
     }
 
@@ -1007,6 +1006,27 @@ bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_ten
         kernel_dotn<n, 32><<<grid, 256, 0, stream>>>(w, x, y, (int) M, (int) K, (int) ldx, (int) K, \
                 (int) ldy);                                                                        \
         break;
+    // GGML_HIP_DOT_WIDE: N 9..64 (the GDN beta/alpha N 48) on the same kernel, 8 rows per block, K chunks of 256
+    if (N > 8) {
+        static const bool wide = env_flag_on("GGML_HIP_DOT_WIDE");
+        if (!wide || N > 64) {
+            return false;
+        }
+        const unsigned grid8 = (unsigned) ((M + 7) / 8);
+        switch (N) {
+            case 48:
+                kernel_dotn<48, 8, 256><<<grid8, 256, 0, stream>>>(w, x, y, (int) M, (int) K, (int) ldx, (int) K, (int) ldy);
+                break;
+            case 64:
+                kernel_dotn<64, 8, 128><<<grid8, 256, 0, stream>>>(w, x, y, (int) M, (int) K, (int) ldx, (int) K, (int) ldy);
+                break;
+            default:
+                return false;
+        }
+        dense_log("dense-dot-wide", N, K, M, "n", grid8);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     switch (N) {
         DENSE_DOT_CASE(1)
         DENSE_DOT_CASE(2)
