@@ -649,7 +649,7 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
-    static const int64_t min_n = getenv("GGML_HIP_F32_SPLIT_MIN_N") ? atoll(getenv("GGML_HIP_F32_SPLIT_MIN_N")) : 16;
+    static const int64_t min_n = getenv("GGML_HIP_F32_SPLIT_MIN_N") ? atoll(getenv("GGML_HIP_F32_SPLIT_MIN_N")) : 128;
     if (M < 64 || N < min_n || K % 32 != 0 || K > (1 << 20)) {
         return false;
     }
