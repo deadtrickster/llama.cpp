@@ -2996,8 +2996,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 #endif // USE_CUDA_GRAPH
 
 // GGML_HIP_NODE_TIMING=1: per-node GPU timing via events recorded on the compute stream and
-// aggregated per op, printed to stderr every 3 s. In-process replacement for external
-// profilers on the full model (rocprofv3 around the 114 GB server hung lubuntu1 2026-12-10).
+// aggregated per op, printed to stderr every 3 s (level 3: once per busy segment, then cleared).
+// In-process replacement for external profilers on the full model (rocprofv3 around it hangs the box).
 static int ggml_cuda_node_timing_level() {
     static const int level = []() {
         const char * env = getenv("GGML_HIP_NODE_TIMING");
@@ -3017,6 +3017,7 @@ struct ggml_cuda_node_timing_state {
     std::vector<std::pair<size_t, std::string>> pending_fused; // (fev pair idx, tag)
     std::map<std::string, std::pair<double, long>> acc; // tag -> (gpu ms, count)
     double last_print_ms = 0.0;
+    double last_eval_ms  = 0.0;
 };
 
 static ggml_cuda_node_timing_state & ggml_cuda_node_timing() {
@@ -3032,6 +3033,8 @@ static std::string ggml_cuda_node_timing_tag(const ggml_tensor * node) {
     }
     if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != nullptr) {
         t += "/t" + std::to_string(node->src[2]->ne[1]); // routed token rows (verify 5, draft 1)
+    } else if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1] != nullptr && ggml_cuda_node_timing_level() >= 2) {
+        t += "/q" + std::to_string(node->src[0]->ne[1]) + "kv" + std::to_string(node->src[1]->ne[1]);
     } else if (node->op == GGML_OP_MUL_MAT && node->src[1] != nullptr) {
         t += "/r" + std::to_string(node->src[1]->ne[1]);
         // level 2 splits the dense matmuls by weight shape, which is what a kernel route keys on
@@ -3046,7 +3049,11 @@ static void ggml_cuda_node_timing_print(const char * why) {
     auto & s = ggml_cuda_node_timing();
     std::vector<std::pair<std::string, std::pair<double, long>>> v(s.acc.begin(), s.acc.end());
     std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
-    fprintf(stderr, "[node-timing %s] top ops by GPU ms\n", why);
+    double total = 0.0;
+    for (const auto & e : v) {
+        total += e.second.first;
+    }
+    fprintf(stderr, "[node-timing %s] top ops by GPU ms, total %.1f ms\n", why, total);
     const size_t n_print = ggml_cuda_node_timing_level() >= 2 ? 160 : 64;
     for (size_t i = 0; i < v.size() && i < n_print; ++i) {
         fprintf(stderr, "  %-44s %10.1f ms %8ld x  %7.4f ms/ea\n", v[i].first.c_str(),
@@ -3308,6 +3315,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
         if (ggml_cuda_node_timing_on() && !use_cuda_graph) {
             auto & s = ggml_cuda_node_timing();
+            // level 3: an idle gap ends a segment (one request), printed and cleared
+            if (ggml_cuda_node_timing_level() >= 3 && !s.acc.empty() && ggml_time_ms() - s.last_eval_ms > 1500.0) {
+                ggml_cuda_node_timing_print("segment");
+                s.acc.clear();
+            }
             CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
             for (auto & pf : s.pending_fused) {
                 float ms = 0.0f;
@@ -3354,7 +3366,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 s.computed[i] = 0;
             }
             const double now = ggml_time_ms();
-            if (now - s.last_print_ms > 3000.0) {
+            s.last_eval_ms = now;
+            if (ggml_cuda_node_timing_level() < 3 && now - s.last_print_ms > 3000.0) {
                 s.last_print_ms = now;
                 ggml_cuda_node_timing_print("periodic");
             }
