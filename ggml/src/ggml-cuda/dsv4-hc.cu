@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "common-reduce.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -529,4 +530,135 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+// GGML_HIP_HC_NORM_INJECT: [HC_POST ->] grouped RMS_NORM -> MUL -> inject MUL_MAT -> SCALE for one token
+// per block. The norm reduces exactly like rms_norm_f32<1024, vpt 1>, so the residual and xn are
+// bit-identical; only the inject dot sums in another order.
+template <bool with_post>
+static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
+        const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
+        float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
+        float * __restrict__ xn, float * __restrict__ inj,
+        int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
+        int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
+    constexpr int HC = DSV4_HC;
+    __shared__ float s_sum[32];
+    const int     tid    = threadIdx.x;
+    const int64_t it     = blockIdx.x;
+    const int     n4     = n_embd / 4;
+    const bool    active = tid < n4;
+
+    float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (with_post && active) {
+        xv = ((const float4 *) (x + it*sx1))[tid];
+    }
+
+    float acc[HC] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (active) {
+            r = ((const float4 *) (residual + s*sr1 + it*sr2))[tid];
+            if constexpr (with_post) {
+                float p = post[s*sp0 + it*sp1];
+                p = gate_out * (1.0f / (1.0f + expf(-(gate_in * p))));
+                r.x = xv.x * p + r.x;
+                r.y = xv.y * p + r.y;
+                r.z = xv.z * p + r.z;
+                r.w = xv.w * p + r.w;
+                ((float4 *) (res_out + s*so1 + it*so2))[tid] = r;
+            }
+        }
+        float tmp = 0.0f;
+        if (active) {
+            tmp += r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
+        __syncthreads();
+        const float scale = rsqrtf(tmp / n_embd + eps);
+        if (active) {
+            const float4 m = ((const float4 *) (w_norm + s*n_embd))[tid];
+            float4 o = make_float4(scale*r.x, scale*r.y, scale*r.z, scale*r.w);
+            o.x *= m.x;
+            o.y *= m.y;
+            o.z *= m.z;
+            o.w *= m.w;
+            ((float4 *) (xn + s*sn1 + it*sn2))[tid] = o;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) {
+                const float4 w = ((const float4 *) (w_inj + (int64_t) j*HC*n_embd + s*n_embd))[tid];
+                acc[j] += o.x*w.x + o.y*w.y + o.z*w.z + o.w*w.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < HC; ++j) {
+        const float v = block_reduce<block_reduce_method::SUM, 1024>(acc[j], s_sum);
+        __syncthreads();
+        if (tid == 0) {
+            inj[j + it*si1] = v * inj_scale;
+        }
+    }
+}
+
+bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
+        const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
+        const ggml_tensor * scale_node) {
+    const ggml_tensor * res    = post_node ? post_node->src[1] : rms->src[0];
+    const ggml_tensor * x      = post_node ? post_node->src[0] : nullptr;
+    const ggml_tensor * post   = post_node ? gate_scale_out->src[0]->src[0] : nullptr;
+    const ggml_tensor * w_norm = mul->src[1];
+    const ggml_tensor * w_inj  = mm->src[0];
+
+    const int64_t n_embd = res->ne[0];
+    const int64_t hc     = res->ne[1];
+    const int64_t nt     = res->ne[2];
+    if (hc != DSV4_HC || n_embd % 4 != 0 || n_embd / 4 <= 512 || n_embd / 4 > 1024 || res->ne[3] != 1) {
+        return false;
+    }
+    if (w_norm->ne[0] != n_embd || w_norm->ne[1] != hc || !ggml_is_contiguous(w_norm) ||
+            w_inj->ne[0] != n_embd*hc || w_inj->ne[1] != hc || !ggml_is_contiguous(w_inj) ||
+            mm->ne[0] != hc || mm->ne[1] != nt || scale_node->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(scale_node, 1) != 0.0f) {
+        return false;
+    }
+    for (const ggml_tensor * t : { res, mul, (const ggml_tensor *) w_norm, w_inj, scale_node }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || ((uintptr_t) t->data) % 16 != 0) {
+            return false;
+        }
+    }
+    if (res->nb[1] % 16 != 0 || res->nb[2] % 16 != 0 || mul->nb[1] % 16 != 0 || mul->nb[2] % 16 != 0 ||
+            !ggml_are_same_shape(res, mul)) {
+        return false;
+    }
+    float gate_in = 1.0f, gate_out = 1.0f;
+    if (post_node) {
+        if (post_node->src[3] != nullptr || x->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+                post_node->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
+                ((uintptr_t) x->data) % 16 != 0 || post_node->nb[1] % 16 != 0 || post_node->nb[2] % 16 != 0 ||
+                ((uintptr_t) post_node->data) % 16 != 0 || !ggml_are_same_shape(post_node, res)) {
+            return false;
+        }
+        gate_out = ggml_get_op_params_f32(gate_scale_out, 0);
+    }
+
+    const float eps       = ggml_get_op_params_f32(rms, 0);
+    const float inj_scale = ggml_get_op_params_f32(scale_node, 0);
+
+    const dim3 grid((unsigned) nt, 1, 1);
+    auto k = post_node ? dsv4_hc_norm_inject<true> : dsv4_hc_norm_inject<false>;
+    k<<<grid, 1024, 0, ctx.stream()>>>(
+            x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
+            post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
+            (float *) mul->data, (float *) scale_node->data, (int) n_embd,
+            x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
+            post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
+            post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,
+            (int64_t) (mul->nb[1]/4), (int64_t) (mul->nb[2]/4), (int64_t) (scale_node->nb[1]/4),
+            eps, gate_in, gate_out, inj_scale);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
