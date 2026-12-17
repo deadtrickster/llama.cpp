@@ -1611,6 +1611,9 @@ __global__ void moe_kq_prep(
     int nu = 0;
     for (int p = 0; p < P; ++p) {
         const int e = ids[(p % nch_dst) + (p / nch_dst) * ids_stride];
+        if (e < 0) {
+            continue;
+        }
         int u = 0;
         while (u < nu && used_expert[u] != e) ++u;
         if (u == nu) {
@@ -1630,6 +1633,9 @@ __global__ void moe_kq_prep(
     for (int ch = 0; ch < nch_dst; ++ch) {
         for (int t = 0; t < ncols_dst; ++t) {
             const int e = ids[ch + t * ids_stride];
+            if (e < 0) {
+                continue;
+            }
             int u = 0;
             while (u < nu && used_expert[u] != e) ++u;
             const int pos = cursor[u]++;
@@ -1638,6 +1644,24 @@ __global__ void moe_kq_prep(
         }
     }
     *n_used = nu;
+}
+
+// A skipped MUL_MAT_ID slot (negative id) writes zeros into its rows, as the reference
+// mul_mat_vec_q_moe kernel does; moe_kq_prep leaves those slots out of the buckets.
+__global__ void moe_kq_zero_skipped(
+    const int32_t* __restrict__ ids, const int nch_dst, const int ids_stride,
+    const uint32_t stride_channel_dst, const uint32_t stride_col_dst, const uint32_t nrows_x,
+    float* __restrict__ dst) {
+    const int p  = blockIdx.y;
+    const int ch = p % nch_dst;
+    const int t  = p / nch_dst;
+    if (ids[ch + t * ids_stride] >= 0) {
+        return;
+    }
+    const size_t base = (size_t) ch * stride_channel_dst + (size_t) t * stride_col_dst;
+    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < nrows_x; row += gridDim.x * blockDim.x) {
+        dst[base + row] = 0.0f;
+    }
 }
 
 template <ggml_type type, bool has_fusion, int NC_MAX = 8>
@@ -1850,6 +1874,9 @@ static bool rdna_kq_moe_launch(ggml_cuda_pool & pool,
     moe_kq_prep<<<1, 32, 0, stream>>>(ids, nchannels_dst, (int) ncols_dst, (int) ids_stride,
         nch_y, stride_channel_y, stride_col_y, stride_channel_dst, stride_col_dst,
         n_used, used_expert, pair_base, pair_y, pair_dst, tmp);
+    const dim3 zero_grid((nrows_x + 255) / 256, P);
+    moe_kq_zero_skipped<<<zero_grid, 256, 0, stream>>>(ids, nchannels_dst, (int) ids_stride,
+        stride_channel_dst, stride_col_dst, nrows_x, dst);
     const dim3 grid((nrows_x + 7) / 8, P);
     const bool use_gate = fusion.gate != nullptr;
     if (use_gate) {
