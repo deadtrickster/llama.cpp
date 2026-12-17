@@ -5766,6 +5766,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
+    test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
+    test_cases.emplace_back(new test_moe_reduce(2560, 10, 33, false, true));
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
@@ -5952,6 +5954,7 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+    test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
     // GGML_CUDA_QSA_SPARSE_IDS at darwin's decode shape: the same graph with and without the marked

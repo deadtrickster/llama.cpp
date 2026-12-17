@@ -2131,6 +2131,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 2048, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 333, 2560, {1, 1}, {1, 1}));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2268,6 +2270,9 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 2048, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 2048, 2560, {1, 1}, {1, 1}));
+
     // narrow-output mat-vec shapes from GLM-5.3-Flash (mHC projections 16384->24, ssm gates 4096->128)
     for (int m : {24, 128}) {
         for (int n : {1, 3}) {

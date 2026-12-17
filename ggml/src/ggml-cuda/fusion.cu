@@ -2507,6 +2507,15 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
             ++j;
         }
         if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
+            static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
+            static int n_dbg = 0;
+            if (dbg && with_post && k >= 3 && n_dbg++ < 4) {
+                std::string seq;
+                for (int q = i; q < std::min(cgraph->n_nodes, i + 10); ++q) {
+                    seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
+                }
+                GGML_LOG_INFO("hc_norm_inject: op %d mismatch: %s\n", k, seq.c_str());
+            }
             return hc_ni_fail(3, with_post);
         }
         idxs[k] = j;
@@ -2561,6 +2570,13 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     }
     if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc)) {
         return hc_ni_fail(11, with_post);
+    }
+    {
+        static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
+        static int n_ok[2] = {};
+        if (dbg && n_ok[with_post]++ < 2) {
+            GGML_LOG_INFO("hc_norm_inject: fused, with_post %d, T %d\n", (int) with_post, (int) mul->ne[2]);
+        }
     }
     return idxs[n_ops - 1] - i;
 }
