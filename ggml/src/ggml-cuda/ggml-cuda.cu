@@ -3086,12 +3086,61 @@ static std::string ggml_cuda_node_timing_tag(const ggml_tensor * node) {
     return t;
 }
 
+// level 3 tags carry the node name without its layer suffix, so one tensor of the layer is one row
+static std::string ggml_cuda_node_timing_name(const ggml_tensor * node) {
+    std::string n = node->name;
+    const size_t dash = n.rfind('-');
+    if (dash != std::string::npos && dash + 1 < n.size() &&
+            n.find_first_not_of("0123456789", dash + 1) == std::string::npos) {
+        n.resize(dash);
+    }
+    return n;
+}
+
+static std::string ggml_cuda_node_timing_tag3(const ggml_cgraph * cgraph, int i, int n_fused) {
+    std::string t;
+    for (int j = i; j <= i + n_fused; ++j) {
+        if (j > i) {
+            t += "+";
+        }
+        t += ggml_op_name(cgraph->nodes[j]->op);
+        if (cgraph->nodes[j]->op == GGML_OP_UNARY) {
+            t += std::string(":") + ggml_unary_op_name(ggml_get_unary_op(cgraph->nodes[j]));
+        }
+    }
+    const ggml_tensor * last = cgraph->nodes[i + n_fused];
+    t += " " + ggml_cuda_node_timing_name(cgraph->nodes[i]);
+    if (n_fused > 0) {
+        t += ".." + ggml_cuda_node_timing_name(last);
+    }
+    t += " [" + std::to_string(last->ne[0]) + "," + std::to_string(last->ne[1]) + "," + std::to_string(last->ne[2]) + "]";
+    return t;
+}
+
+// GGML_HIP_NODE_TIMING_MIN_ROWS: account only graphs with a matmul of at least this many rows
+static bool ggml_cuda_node_timing_graph_wanted(const ggml_cgraph * cgraph) {
+    static const int min_rows = [] {
+        const char * e = getenv("GGML_HIP_NODE_TIMING_MIN_ROWS");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (min_rows <= 0) {
+        return true;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT && n->src[1] != nullptr && n->src[1]->ne[1] >= min_rows) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ggml_cuda_node_timing_print(const char * why) {
     auto & s = ggml_cuda_node_timing();
     std::vector<std::pair<std::string, std::pair<double, long>>> v(s.acc.begin(), s.acc.end());
     std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
     fprintf(stderr, "[node-timing %s] top ops by GPU ms\n", why);
-    const size_t n_print = ggml_cuda_node_timing_level() >= 2 ? 160 : 64;
+    const size_t n_print = ggml_cuda_node_timing_level() >= 3 ? 400 : ggml_cuda_node_timing_level() >= 2 ? 160 : 64;
     for (size_t i = 0; i < v.size() && i < n_print; ++i) {
         fprintf(stderr, "  %-44s %10.1f ms %8ld x  %7.4f ms/ea\n", v[i].first.c_str(),
                 v[i].second.first, v[i].second.second, v[i].second.first / (double) std::max(1L, v[i].second.second));
@@ -3275,7 +3324,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                     CUDA_CHECK(cudaEventRecord(s0.fev[2 * fused_pair + 1], cuda_ctx->stream()));
                     if (nodes_to_skip != 0) {
-                        std::string ft = "FUSED/" + ggml_cuda_node_timing_tag(node);
+                        std::string ft = ggml_cuda_node_timing_level() >= 3 ? "FUSED " + ggml_cuda_node_timing_tag3(cgraph, i, nodes_to_skip)
+                                                                         : "FUSED/" + ggml_cuda_node_timing_tag(node);
                         s0.pending_fused.emplace_back(fused_pair, std::move(ft));
                     }
                 } else {
@@ -3353,7 +3403,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (ggml_cuda_node_timing_on() && !use_cuda_graph) {
             auto & s = ggml_cuda_node_timing();
             CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            const bool wanted = ggml_cuda_node_timing_graph_wanted(cgraph);
             for (auto & pf : s.pending_fused) {
+                if (!wanted) {
+                    break;
+                }
                 float ms = 0.0f;
 #if defined(__HIP_PLATFORM_AMD__)
                 const bool ok_ms = hipEventElapsedTime(&ms, s.fev[2 * pf.first], s.fev[2 * pf.first + 1]) == cudaSuccess;
@@ -3392,7 +3446,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     s.computed[i] = 0;
                     continue;
                 }
-                auto & a = s.acc[ggml_cuda_node_timing_tag(cgraph->nodes[i])];
+                if (!wanted) {
+                    s.computed[i] = 0;
+                    continue;
+                }
+                auto & a = s.acc[ggml_cuda_node_timing_level() >= 3 && cgraph->nodes[i]->op != GGML_OP_MUL_MAT &&
+                                         cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID
+                                     ? ggml_cuda_node_timing_tag3(cgraph, i, 0)
+                                     : ggml_cuda_node_timing_tag(cgraph->nodes[i])];
                 a.first += ms;
                 a.second += 1;
                 s.computed[i] = 0;
