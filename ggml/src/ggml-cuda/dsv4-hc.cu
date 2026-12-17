@@ -3,6 +3,7 @@
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #include "common-reduce.cuh"
+#include "dense-f16.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -539,7 +540,7 @@ template <bool with_post>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
-        float * __restrict__ xn, float * __restrict__ inj,
+        float * __restrict__ xn, float * __restrict__ inj, half * __restrict__ xh, int64_t ldh,
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
         int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
     constexpr int HC = DSV4_HC;
@@ -585,6 +586,17 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
             o.z *= m.z;
             o.w *= m.w;
             ((float4 *) (xn + s*sn1 + it*sn2))[tid] = o;
+            if (xh != nullptr) {
+                // the STRATA_DENSE_Q8ACT conversion of xn: per 32 values (8 lanes) d = amax/127, f16(d*round(x/d))
+                float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+                amax = warp_reduce_max<8>(amax);
+                const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+                half2 h01 = __halves2half2(__float2half(d * roundf(o.x * id)), __float2half(d * roundf(o.y * id)));
+                half2 h23 = __halves2half2(__float2half(d * roundf(o.z * id)), __float2half(d * roundf(o.w * id)));
+                half2 * dsth = (half2 *) (xh + it*ldh + (int64_t) s*n_embd + 4*tid);
+                dsth[0] = h01;
+                dsth[1] = h23;
+            }
 #pragma unroll
             for (int j = 0; j < HC; ++j) {
                 const float4 w = ((const float4 *) (w_inj + (int64_t) j*HC*n_embd + s*n_embd))[tid];
@@ -657,12 +669,19 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     const float eps       = ggml_get_op_params_f32(rms, 0);
     const float inj_scale = ggml_get_op_params_f32(scale_node, 0);
 
+    // the hc_down GEMM's f16 copy of xn, when STRATA_DENSE_Q8ACT will take that matmul
+    int64_t ldh = 0;
+    void * xh = ggml_cuda_dense_x_prepare(ctx, mul->data, nt, n_embd*hc, &ldh);
+    if (xh != nullptr && (mul->nb[2] != (size_t) (n_embd*hc*sizeof(float)) || (n_embd % 32) != 0)) {
+        xh = nullptr;
+    }
+
     const dim3 grid((unsigned) nt, 1, 1);
     auto k = post_node ? dsv4_hc_norm_inject<true> : dsv4_hc_norm_inject<false>;
     k<<<grid, 1024, 0, ctx.stream()>>>(
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
             post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
-            (float *) mul->data, (float *) scale_node->data, (int) n_embd,
+            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, (int) n_embd,
             x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
             post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
             post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,
