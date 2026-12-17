@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 #if defined(GGML_USE_HIP)
 
@@ -196,13 +197,18 @@ static __device__ __forceinline__ void moe_st8(_Float16 * dst, const uint32_t * 
 template <ggml_type type> struct moe_w_raw;
 
 // Q4_K: the 16-byte head (d, dmin, scales) and 16 bytes of qs for 16 values of each of the chunk's two sub-blocks
+// A load group is a whole super-block (4 stages): the two threads of a row fetch its 144 bytes at once, so
+// every cache line is used by the request that brought it in.
 template <> struct moe_w_raw<GGML_TYPE_Q4_K> {
-    moe_u4 head, qs;
-    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
-        const char * b = row + (k0 / 256) * sizeof(block_q4_K);
-        const int    j = (k0 % 256) / 64;
+    static constexpr int NS = 4;
+    moe_u4 head, q[4];
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int g, int hh) {
+        const char * b = row + g * sizeof(block_q4_K);
         r.head = *reinterpret_cast<const moe_u4 *>(b);
-        r.qs   = *reinterpret_cast<const moe_u4 *>(b + 16 + 32 * j + 16 * hh);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r.q[j] = *reinterpret_cast<const moe_u4 *>(b + 16 + 32 * j + 16 * hh);
+        }
     }
     template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
         const moe_h2 dd = __builtin_bit_cast(moe_h2, r.head.x);
@@ -211,7 +217,7 @@ template <> struct moe_w_raw<GGML_TYPE_Q4_K> {
         moe_sm_k4<2 * j>(r.head, sc0, m0);
         moe_sm_k4<2 * j + 1>(r.head, sc1, m1);
         const float    a0 = d * sc0, b0 = dm * m0, a1 = d * sc1, b1 = dm * m1;
-        const uint32_t w[4] = { r.qs.x, r.qs.y, r.qs.z, r.qs.w };
+        const uint32_t w[4] = { r.q[j].x, r.q[j].y, r.q[j].z, r.q[j].w };
         uint32_t       lo[8], hi[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -228,13 +234,16 @@ template <> struct moe_w_raw<GGML_TYPE_Q4_K> {
 
 // Q5_K: as Q4_K plus 16 bytes of qh (bits 2j and 2j+1 of qh[l] are the fifth bits)
 template <> struct moe_w_raw<GGML_TYPE_Q5_K> {
-    moe_u4 head, qh, qs;
-    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
-        const char * b = row + (k0 / 256) * sizeof(block_q5_K);
-        const int    j = (k0 % 256) / 64;
+    static constexpr int NS = 4;
+    moe_u4 head, qh, q[4];
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int g, int hh) {
+        const char * b = row + g * sizeof(block_q5_K);
         r.head = *reinterpret_cast<const moe_u4 *>(b);
         r.qh   = *reinterpret_cast<const moe_u4 *>(b + 16 + 16 * hh);
-        r.qs   = *reinterpret_cast<const moe_u4 *>(b + 48 + 32 * j + 16 * hh);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r.q[j] = *reinterpret_cast<const moe_u4 *>(b + 48 + 32 * j + 16 * hh);
+        }
     }
     template <int j> static __device__ __forceinline__ void store_j(const moe_w_raw & r, _Float16 * srow, int hh) {
         const moe_h2 dd = __builtin_bit_cast(moe_h2, r.head.x);
@@ -243,7 +252,7 @@ template <> struct moe_w_raw<GGML_TYPE_Q5_K> {
         moe_sm_k4<2 * j>(r.head, sc0, m0);
         moe_sm_k4<2 * j + 1>(r.head, sc1, m1);
         const float    a0 = d * sc0, b0 = dm * m0, a1 = d * sc1, b1 = dm * m1;
-        const uint32_t w[4] = { r.qs.x, r.qs.y, r.qs.z, r.qs.w };
+        const uint32_t w[4] = { r.q[j].x, r.q[j].y, r.q[j].z, r.q[j].w };
         const uint32_t h[4] = { r.qh.x, r.qh.y, r.qh.z, r.qh.w };
         uint32_t       lo[8], hi[8];
 #pragma unroll
@@ -265,9 +274,10 @@ template <> struct moe_w_raw<GGML_TYPE_Q5_K> {
 
 // Q5_1: a whole 32-value block per thread (24 bytes, 8-byte aligned)
 template <> struct moe_w_raw<GGML_TYPE_Q5_1> {
+    static constexpr int NS = 1;
     moe_u2 a, b, c;
-    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
-        const moe_u2 * p = reinterpret_cast<const moe_u2 *>(row + (k0 / 32 + hh) * sizeof(block_q5_1));
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int g, int hh) {
+        const moe_u2 * p = reinterpret_cast<const moe_u2 *>(row + (2 * g + hh) * sizeof(block_q5_1));
         r.a = p[0];
         r.b = p[1];
         r.c = p[2];
@@ -297,10 +307,11 @@ template <> struct moe_w_raw<GGML_TYPE_Q5_1> {
 
 // Q8_0: a whole 32-value block per thread (34 bytes, 2-byte aligned)
 template <> struct moe_w_raw<GGML_TYPE_Q8_0> {
+    static constexpr int NS = 1;
     uint32_t w[8];
     uint32_t d;
-    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int k0, int hh) {
-        const uint16_t * p = reinterpret_cast<const uint16_t *>(row + (k0 / 32 + hh) * sizeof(block_q8_0));
+    static __device__ __forceinline__ void load(moe_w_raw & r, const char * row, int g, int hh) {
+        const uint16_t * p = reinterpret_cast<const uint16_t *>(row + (2 * g + hh) * sizeof(block_q8_0));
         r.d                = p[0];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -321,15 +332,6 @@ template <> struct moe_w_raw<GGML_TYPE_Q8_0> {
     }
 };
 
-template <ggml_type type>
-static __device__ __forceinline__ void moe_w_store(const moe_w_raw<type> & r, _Float16 * srow, int k0, int hh) {
-    switch ((k0 % 256) / 64) {
-        case 0: moe_w_raw<type>::template store_j<0>(r, srow, hh); break;
-        case 1: moe_w_raw<type>::template store_j<1>(r, srow, hh); break;
-        case 2: moe_w_raw<type>::template store_j<2>(r, srow, hh); break;
-        default: moe_w_raw<type>::template store_j<3>(r, srow, hh); break;
-    }
-}
 
 // one tile's K loop with NI token frags: NI is a template argument so the WMMAs carry no condition
 // (a run-time guard around them made the compiler shuffle every accumulator through moves)
@@ -343,8 +345,12 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wr = tid >> 1, wh = tid & 1, xr = tid >> 3, xq = tid & 7;
 
-    moe_w_raw<type> rw;
-    moe_w_raw<type>::load(rw, wrow, 0, wh);
+    // weights arrive a load group (NS stages) at a time, issued at the group's start, so a group's loads
+    // have NS stages of compute to land in; activations are fetched one stage ahead
+    using raw          = moe_w_raw<type>;
+    constexpr int   NS = raw::NS;
+    raw             rw, rn;
+    raw::load(rw, wrow, 0, wh);
     moe_u4 rx0 = *reinterpret_cast<const moe_u4 *>(x0);
     moe_u4 rx1 = *reinterpret_cast<const moe_u4 *>(x1);
 
@@ -354,25 +360,39 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
         acc[i] = moe_f8{ 0, 0, 0, 0, 0, 0, 0, 0 };
     }
 
-    for (int k0 = 0; k0 < K; k0 += MOE_F16_BK) {
-        moe_w_store<type>(rw, &sW[wr][0], k0, wh);
-        *reinterpret_cast<moe_u4 *>(&sX[xr][8 * xq])      = rx0;
-        *reinterpret_cast<moe_u4 *>(&sX[xr + 32][8 * xq]) = rx1;
-        __syncthreads();
-        if (k0 + MOE_F16_BK < K) {
-            moe_w_raw<type>::load(rw, wrow, k0 + MOE_F16_BK, wh);
-            rx0 = *reinterpret_cast<const moe_u4 *>(x0 + k0 + MOE_F16_BK);
-            rx1 = *reinterpret_cast<const moe_u4 *>(x1 + k0 + MOE_F16_BK);
+    const int G = K / (MOE_F16_BK * NS);
+    for (int g = 0; g < G; ++g) {
+        if (g + 1 < G) {
+            raw::load(rn, wrow, g + 1, wh);
         }
-#pragma unroll 1
-        for (int ks = 0; ks < MOE_F16_BK; ks += 16) {
-            const moe_h16 b = moe_frag(&sW[16 * wave + l16][ks]);
-#pragma unroll
-            for (int i = 0; i < NI; ++i) {
-                acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(moe_frag(&sX[16 * i + l16][ks]), b, acc[i]);
+        const auto stage = [&](auto jc) {
+            constexpr int j  = decltype(jc)::value;
+            const int     k0 = (g * NS + j) * MOE_F16_BK;
+            raw::template store_j<j>(rw, &sW[wr][0], wh);
+            *reinterpret_cast<moe_u4 *>(&sX[xr][8 * xq])      = rx0;
+            *reinterpret_cast<moe_u4 *>(&sX[xr + 32][8 * xq]) = rx1;
+            __syncthreads();
+            if (k0 + MOE_F16_BK < K) {
+                rx0 = *reinterpret_cast<const moe_u4 *>(x0 + k0 + MOE_F16_BK);
+                rx1 = *reinterpret_cast<const moe_u4 *>(x1 + k0 + MOE_F16_BK);
             }
+#pragma unroll 1
+            for (int ks = 0; ks < MOE_F16_BK; ks += 16) {
+                const moe_h16 b = moe_frag(&sW[16 * wave + l16][ks]);
+#pragma unroll
+                for (int i = 0; i < NI; ++i) {
+                    acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(moe_frag(&sX[16 * i + l16][ks]), b, acc[i]);
+                }
+            }
+            __syncthreads();
+        };
+        stage(std::integral_constant<int, 0>{});
+        if constexpr (NS == 4) {
+            stage(std::integral_constant<int, 1>{});
+            stage(std::integral_constant<int, 2>{});
+            stage(std::integral_constant<int, 3>{});
         }
-        __syncthreads();
+        rw = rn;
     }
 
     if constexpr (GU) {
