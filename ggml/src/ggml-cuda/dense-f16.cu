@@ -379,6 +379,18 @@ static void dense_log(const char * kind, int64_t N, int64_t K, int64_t M, const 
     fprintf(stderr, "%s %s: N=%lld K=%lld M=%lld grid=%u\n", kind, which, (long long) N, (long long) K, (long long) M, grid);
 }
 
+#if DENSE_F16_GFX11_HOST
+// sums the split-K partials [S][M][N] into dst rows of stride ldy
+static __global__ void strata_dense_reduce(const float * __restrict__ part, float * __restrict__ y, int S, int64_t M,
+                                           int64_t N, int64_t ldy) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i >= M * N) return;
+    float acc = 0.0f;
+    for (int s = 0; s < S; ++s) acc += part[s * M * N + i];
+    const int64_t m = i / N;
+    y[m * ldy + (i - m * N)] = acc;
+}
+
 // The Q8_0 weight shapes GGML_HIP_STRATA_DENSE takes. GGML_HIP_STRATA_DENSE_ALL=1 takes every
 // shape the kernels can run, on either path, for measuring the boundary.
 static bool strata_dense_all() {
@@ -390,8 +402,25 @@ static bool strata_dense_route(int64_t N, int64_t K) {
     if (strata_dense_all()) {
         return true;
     }
-    return N >= 2048 || (N >= 512 && K >= 2048);
+    // measured at M 2048 (NOTES.md): the wide shapes 1.3-1.5x over MMQ, K 6144 1.47x only with the
+    // padded stride; N 512-640 at K 2560 tie MMQ and stay there; N 320 K 10240 takes the split-K form
+    return N >= 2048 || (N >= 1024 && K >= 2048) || (N >= 128 && N < 1024 && K >= 8192);
 }
+
+// split-K slices for a narrow, long-K product (hc_down: N 320, K 10240): its 128x128 tiles number
+// only (M/128)*(N/128), too few blocks for the WGPs, and every block walks all of K
+static int strata_dense_split(int64_t N, int64_t K) {
+    if (N >= 1024 || K < 8192) {
+        return 1;
+    }
+    for (int s = 8; s > 1; s /= 2) {
+        if (K % (32 * s) == 0) {
+            return s;
+        }
+    }
+    return 1;
+}
+#endif // DENSE_F16_GFX11_HOST
 
 bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !DENSE_F16_GFX11_HOST
@@ -425,7 +454,7 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
 
     // the shape boundary measured on gfx1151 (file comment): compute-bound shapes only. Every F32
     // weight that clears N 512 is worth the conversion; the Q8_0 shapes also have to be wide.
-    if (M < 64 || K % 32 != 0 || N < 512) {
+    if (M < 64 || K % 32 != 0 || N < (strata ? 128 : 512)) {
         return false;
     }
     if (!w_f32 && !strata && !strata_dense_all() && !(N >= 6144 || (N >= 2048 && K <= 1024))) {
@@ -479,7 +508,20 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     }
 
     const int64_t mt = (M + 127) / 128;
-    if (N >= 1024 && K % 64 == 0) {
+    const int split = strata && !w_f32 ? strata_dense_split(N, K) : 1;
+    if (split > 1) {
+        const int64_t ks = K / split;
+        ggml_cuda_pool_alloc<float> part(ctx.pool(), split * M * N);
+        const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
+        dense_log("strata-dense", N, K, M, "bk32n-splitk", grid * split);
+        for (int sk = 0; sk < split; ++sk) {
+            pfg::kernel<128, 32><<<grid, 256, 0, stream>>>(
+                    (const _Float16 *) x_f16.get() + sk * ks, (const _Float16 *) w_f16.get() + sk * ks,
+                    part.get() + sk * M * N, (int) M, (int) N, (int) ks, (int) N, 0, (int) ld, (int) ld);
+        }
+        strata_dense_reduce<<<(unsigned) ((M * N + 255) / 256), 256, 0, stream>>>(
+                part.get(), (float *) dst->data, split, M, N, ldy);
+    } else if (N >= 1024 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk64", grid);
         pfg::kernel_bk64<<<grid, 256, 0, stream>>>(
