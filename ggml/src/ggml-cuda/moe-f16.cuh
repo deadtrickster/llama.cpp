@@ -13,3 +13,9 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 
 void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
                           ggml_tensor * glu);
+
+// the down MUL_MAT_ID plus the router-weighted expert sum (fusion.cu, GGML_HIP_MOE_F16_REDUCE=1)
+bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * weights, const ggml_tensor * out, int cc);
+
+void ggml_cuda_moe_f16_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                              ggml_tensor * out);
