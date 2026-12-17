@@ -2449,8 +2449,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // LLAMA_MTP_STEP_PROF=1: host/device split of the draft loop, printed every 64 rounds
+    struct step_prof {
+        bool    on = getenv("LLAMA_MTP_STEP_PROF") != nullptr;
+        int64_t n_rounds = 0, n_steps = 0;
+        int64_t t_round = 0, t_proc = 0, t_sync = 0, t_sample = 0, t_gap = 0, t_last_end = 0;
+    } prof;
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        const int64_t t_round0 = prof.on ? ggml_time_us() : 0;
+        if (prof.on && prof.t_last_end) {
+            prof.t_gap += t_round0 - prof.t_last_end;
+        }
 
         batch.clear();
 
@@ -2511,10 +2523,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            const int64_t t_p0 = prof.on ? ggml_time_us() : 0;
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
+            }
+            int64_t t_p1 = 0;
+            if (prof.on) {
+                t_p1 = ggml_time_us();
+                llama_synchronize(ctx_dft);
+                const int64_t t_p2 = ggml_time_us();
+                prof.t_proc += t_p1 - t_p0;
+                prof.t_sync += t_p2 - t_p1;
+                prof.n_steps++;
+                t_p1 = t_p2;
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
@@ -2594,11 +2617,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            if (prof.on) {
+                prof.t_sample += ggml_time_us() - t_p1;
+            }
+
             if (batch.size() == 0) {
                 break;
             }
 
             ++i;
+        }
+
+        if (prof.on) {
+            prof.t_last_end = ggml_time_us();
+            prof.t_round += prof.t_last_end - t_round0;
+            if (++prof.n_rounds % 64 == 0) {
+                const double ns = std::max<int64_t>(1, prof.n_steps), nr = prof.n_rounds;
+                fprintf(stderr, "mtp-prof: rounds %" PRId64 " steps/round %.2f | draft %.2f ms/round, between %.2f ms/round | per step: process %.2f sync %.2f sample+h %.2f ms\n",
+                        prof.n_rounds, ns / nr, prof.t_round / nr / 1e3, prof.t_gap / std::max(1.0, nr - 1) / 1e3,
+                        prof.t_proc / ns / 1e3, prof.t_sync / ns / 1e3, prof.t_sample / ns / 1e3);
+            }
         }
 
         if (chain_heads) {
