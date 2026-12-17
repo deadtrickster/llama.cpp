@@ -8457,20 +8457,28 @@ struct test_moe_ffn_chain : public test_case {
         }
         ggml_set_name(out, "experts");
 
-        // the node order build_moe_ffn produces: the weighting, every view, then the adds
+        // the node order build_moe_ffn produces (the weighting, every view, then the adds) needs gf, which
+        // only the test mode provides here; perf mode gets the views interleaved with the adds
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
         ggml_set_name(weights, "weights");
         ggml_tensor * weighted = ggml_mul(ctx, out, weights);
-        ggml_build_forward_expand(gf, weighted);
+        const bool    ordered  = mode == MODE_TEST && gf != nullptr;
+        if (ordered) {
+            ggml_build_forward_expand(gf, weighted);
+        }
         std::vector<ggml_tensor *> views(n_used);
         for (int64_t e = 0; e < n_used; ++e) {
             views[e] = ggml_view_2d(ctx, weighted, n_embd, n, weighted->nb[2], e * weighted->nb[1]);
-            ggml_build_forward_expand(gf, views[e]);
+            if (ordered) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
         }
         ggml_tensor * sum = views[0];
         for (int64_t e = 1; e < n_used; ++e) {
             sum = ggml_add(ctx, sum, views[e]);
-            ggml_build_forward_expand(gf, sum);
+            if (ordered) {
+                ggml_build_forward_expand(gf, sum);
+            }
         }
         ggml_set_name(sum, "out");
         return sum;
