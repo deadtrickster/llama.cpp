@@ -8306,10 +8306,11 @@ struct test_moe_ffn_chain : public test_case {
     const int64_t   n_mats;
     const int64_t   n_used;
     const int64_t   n;
-    const bool      skip; // set some ids to a negative value
+    const bool      skip;   // set some ids to a negative value
+    const bool      reduce; // end in the router-weighted sum over the experts, as build_moe_ffn does
 
     std::string vars() override {
-        return VARS_TO_STR8(type_gu, type_down, n_embd, n_ff, n_mats, n_used, n, skip);
+        return VARS_TO_STR8(type_gu, type_down, n_embd, n_ff, n_mats, n_used, n, skip) + (reduce ? ",reduce=1" : "");
     }
 
     std::string op_desc(ggml_tensor *) override { return "MOE_FFN_CHAIN"; }
@@ -8324,9 +8325,9 @@ struct test_moe_ffn_chain : public test_case {
     }
 
     test_moe_ffn_chain(ggml_type type_gu, ggml_type type_down, int64_t n_embd, int64_t n_ff,
-                       int64_t n_mats, int64_t n_used, int64_t n, bool skip = false)
+                       int64_t n_mats, int64_t n_used, int64_t n, bool skip = false, bool reduce = false)
         : type_gu(type_gu), type_down(type_down), n_embd(n_embd), n_ff(n_ff),
-          n_mats(n_mats), n_used(n_used), n(n), skip(skip) {
+          n_mats(n_mats), n_used(n_used), n(n), skip(skip), reduce(reduce) {
         GGML_ASSERT(n_used <= n_mats);
     }
 
@@ -8352,9 +8353,29 @@ struct test_moe_ffn_chain : public test_case {
         ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, x, ids);
         ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
         ggml_tensor * out  = ggml_mul_mat_id(ctx, down_w, glu, ids);
-        ggml_set_name(out, "out");
+        if (!reduce) {
+            ggml_set_name(out, "out");
+            return out;
+        }
+        ggml_set_name(out, "experts");
 
-        return out;
+        // the node order build_moe_ffn produces: the weighting, every view, then the adds
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        ggml_set_name(weights, "weights");
+        ggml_tensor * weighted = ggml_mul(ctx, out, weights);
+        ggml_build_forward_expand(gf, weighted);
+        std::vector<ggml_tensor *> views(n_used);
+        for (int64_t e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, weighted, n_embd, n, weighted->nb[2], e * weighted->nb[1]);
+            ggml_build_forward_expand(gf, views[e]);
+        }
+        ggml_tensor * sum = views[0];
+        for (int64_t e = 1; e < n_used; ++e) {
+            sum = ggml_add(ctx, sum, views[e]);
+            ggml_build_forward_expand(gf, sum);
+        }
+        ggml_set_name(sum, "out");
+        return sum;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -16499,6 +16520,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool skip : {false, true}) {
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 256, 128, 16, 4, 1024, skip));
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 256, 128, 16, 4, 1024, skip));
+        test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 256, 256, 16, 4, 1024, skip, true));
     }
 
     for (int bs : {1, 4, 512}) {
@@ -18670,6 +18692,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
         for (const int64_t n_tok : { 2048, 3072, 4096, 6144, 8192 }) {
             test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, 0));
+        }
+        for (const int64_t n_tok : { 2048, 8192 }) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, 0, true));
         }
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, 8192, 0));
     }
