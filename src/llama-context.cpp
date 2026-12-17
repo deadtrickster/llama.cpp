@@ -2651,9 +2651,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
+    // LLAMA_GRAPH_TIMING=1: host time of the small-batch graphs (n_tokens <= 8) by phase, every 256 graphs
+    static const bool graph_timing = getenv("LLAMA_GRAPH_TIMING") != nullptr;
+    struct graph_timing_acc {
+        int64_t n = 0, n_built = 0, t_params = 0, t_build = 0, t_alloc = 0, t_inputs = 0, t_compute = 0;
+    };
+    static graph_timing_acc gt[2];
+    const bool timed = graph_timing && ubatch.n_tokens <= 8;
+    graph_timing_acc & acc = gt[cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP];
+    int64_t t_ph = timed ? ggml_time_us() : 0;
+    auto phase = [&](int64_t & dst) {
+        if (timed) {
+            const int64_t t = ggml_time_us();
+            dst += t - t_ph;
+            t_ph = t;
+        }
+    };
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    phase(acc.t_params);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
@@ -2675,6 +2693,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
             gf = nullptr;
         }
+        phase(acc.t_build);
+        acc.n_built += timed;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2695,6 +2715,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        phase(acc.t_alloc);
 
         // LLAMA_GRAPH_OPS=1: op histogram of each newly built graph, once per (graph type, n_tokens)
         static const bool graph_ops = getenv("LLAMA_GRAPH_OPS") != nullptr;
@@ -2748,11 +2769,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
         }
         res->set_inputs(&ubatch);
+        phase(acc.t_inputs);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    phase(acc.t_compute);
+    if (timed && ++acc.n % 256 == 0) {
+        const double n = (double) acc.n * 1e3;
+        LLAMA_LOG_INFO("graph-timing: ctx_type %d graphs %" PRId64 " built %" PRId64 " | per graph ms: params %.2f build %.2f alloc %.2f inputs %.2f compute-enqueue %.2f\n",
+                (int) cparams.ctx_type, acc.n, acc.n_built, acc.t_params / n, acc.t_build / n, acc.t_alloc / n, acc.t_inputs / n, acc.t_compute / n);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
