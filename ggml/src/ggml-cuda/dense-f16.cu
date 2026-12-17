@@ -459,6 +459,11 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     }
     // F16 operands only where the graph allows them: a plain MUL_MAT whose src1 precision is
     // unset or F16 (a BF16 or F32 request means values beyond F16's range are expected)
+    // GGML_HIP_STRATA_DENSE_ONLY_N=<N>: route only weights with that many rows, to attribute a divergence to a shape
+    static const int64_t only_n = getenv("GGML_HIP_STRATA_DENSE_ONLY_N") ? atoll(getenv("GGML_HIP_STRATA_DENSE_ONLY_N")) : 0;
+    if (only_n > 0 && N != only_n) {
+        return false;
+    }
     const ggml_prec psrc1 = ggml_prec_get_src(dst, 1);
     if (dst->op != GGML_OP_MUL_MAT || (psrc1 != GGML_PREC_UNDEFINED && psrc1 != GGML_PREC_F16)) {
         return false;
