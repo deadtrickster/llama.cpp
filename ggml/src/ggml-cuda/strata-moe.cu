@@ -229,7 +229,7 @@ __global__ void strata_moe_zero_skipped_kernel(const int32_t * __restrict__ ids,
         return;
     }
     float * d = dst + i * m;   // i is the flat slot index, which is the output column of a contiguous dst
-    for (int64_t j = threadIdx.x; j < m; j += blockDim.x) {
+    for (int64_t j = 0; j < m; ++j) {   // one thread owns the whole skipped slot
         d[j] = 0.0f;
     }
 }
