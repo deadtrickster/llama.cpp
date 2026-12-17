@@ -633,6 +633,8 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         return "FLASH_ATTN_EXT";
     }
 
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
     std::string vars() override {
         if (n_gated > 0) {
             return VARS_TO_STR13(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa, n_gated);
@@ -1785,6 +1787,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext( 48,  48, 3, {1, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(144, 144, 3, {1, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
 
+    // GQA 6 padded to 8 columns on RDNA3.5 (8 K/V heads, at least 32768 K/V cells, up to 8 tokens, no sinks) and the cases next to it.
+    for (int nb : {2, 3, 8, 9}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 32768, 2, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    for (int hs : {64, 256}) {
+        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {6, 1}, 32768, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    }
+
     // bidirectional (unmasked) square self-attention (n_q == n_kv > 1, mask == nullptr)
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {1, 1}, 64, 64, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 64, 64, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -2348,7 +2359,6 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     if (getenv("GGML_TEST_DARWIN_FA")) {
         for (const int64_t nq : { 2048, 4096, 8192 }) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, nq, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, nq));
-            test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 24, 2, nq, nq, 4, nq/4, std::min<int64_t>(512, nq/4), 3));
         }
         // the same 8192-token KV with fewer queries: separates "the KV is longer" (mask and K/V traffic,
         // which every arm pays in proportion) from "the query block is longer" (the tiling and the grid)
@@ -2438,6 +2448,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,     0));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
+
+    // GQA 6 with the K/V cache layout: decode and speculative verification at short and long context.
+    for (int kv : {4096, 32768, 131072}) {
+        for (int nb : {1, 2, 3, 4, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        }
+    }
 
     // GLM 4.7 Flash gqa20
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
@@ -2605,4 +2622,5 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
         }
     }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 4*2304, 4, 1024, GGML_TYPE_F16, false, false, false, 512, 4096));
 }
