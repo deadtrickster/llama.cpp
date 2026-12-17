@@ -1529,6 +1529,62 @@ struct test_snake_fuse : public test_case {
     }
 };
 
+// qwen4exp hyper-connection mix input: [sigmoid -> scale -> HC_POST ->] RMS_NORM -> MUL -> inject MUL_MAT -> SCALE,
+// fused into one kernel by GGML_HIP_HC_NORM_INJECT
+struct test_hc_norm_inject : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    with_post;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_NORM_INJECT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, with_post);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    test_hc_norm_inject(int64_t n_embd = 2560, int64_t n_tokens = 33, bool with_post = true)
+        : n_embd(n_embd), n_tokens(n_tokens), with_post(with_post) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(res, "residual");
+        if (with_post) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(x, "x");
+            ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(post, "post");
+            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, post), 2.0f);
+            res = ggml_dsv4_hc_post(ctx, x, res, w, nullptr);
+            ggml_set_name(res, "res_out");
+            ggml_set_output(res);
+        }
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * w_inj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc);
+        ggml_set_name(w_inj, "w_inj");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+        ggml_set_name(xn, "xn");
+        ggml_set_output(xn);
+        ggml_tensor * inj = ggml_scale(ctx, ggml_mul_mat(ctx, w_inj, ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens)), 1.0f/hc);
+        ggml_set_name(inj, "inj");
+        // one output for the comparison: inject plus a reduction of xn and the residual
+        ggml_tensor * out = ggml_concat(ctx, inj, ggml_sum_rows(ctx, ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens)), 0);
+        if (with_post) {
+            out = ggml_concat(ctx, out, ggml_sum_rows(ctx, ggml_reshape_2d(ctx, res, n_embd*hc, n_tokens)), 0);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
@@ -5809,6 +5865,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 2, true));
     }
 
+    for (bool wp : { true, false }) {
+        test_cases.emplace_back(new test_hc_norm_inject(2560, 33, wp));
+        test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, wp));
+        test_cases.emplace_back(new test_hc_norm_inject(2048 + 4, 5, wp));
+    }
     // the top-k mask selection feeding flash attention, whose sparse index list may come from the selection
     test_cases.emplace_back(new test_flash_attn_ext_top_k());
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3));
@@ -5891,6 +5952,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+    test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
+    test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
     // GGML_CUDA_QSA_SPARSE_IDS at darwin's decode shape: the same graph with and without the marked
     // rows, so the two arms differ only in the mask round-trip. Two candidate counts: the 259 of the
     // card-1 trace's bench and the 2051 the real model's indexer.top_k 2048 at kpool 4 produces.

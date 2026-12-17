@@ -12,3 +12,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);
+// [UNARY sigmoid -> SCALE -> HC_POST ->] RMS_NORM -> MUL -> MUL_MAT(f32 inject) -> SCALE in one kernel;
+// post_node/gate_scale_out null for the form without HC_POST. False when the shapes do not fit.
+bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
+        const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
+        const ggml_tensor * scale_node);
