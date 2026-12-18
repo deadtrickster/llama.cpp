@@ -2359,9 +2359,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
-        // rows deferred by the previous call that no draft consumed go in first
-        if (defer_catchup && !flush_deferred()) {
-            return false;
+        // rows deferred by the previous call that no draft consumed go in first when this batch continues them;
+        // otherwise the sequence moved on (a new prompt, a cleared slot) and they are stale
+        if (defer_catchup) {
+            std::vector<bool> flush(n_seq, false);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & d = deferred[seq_id];
+                if (d.ids.empty() || i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                if (batch_in.tokens[i_batch_beg[seq_id]].pos[0] == d.pos.back() + 1) {
+                    flush[seq_id] = true;
+                } else {
+                    d = {};
+                }
+            }
+            if (!flush_deferred(&flush)) {
+                return false;
+            }
         }
 
         // a verify window: at most 8 rows per sequence
