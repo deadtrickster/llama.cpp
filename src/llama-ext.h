@@ -251,3 +251,7 @@ LLAMA_API bool llama_snapshot_taken(struct llama_context * ctx, int32_t i);
 
 // the partial state calls read snapshot i instead of the live state of the requested sequence; -1 = live again
 LLAMA_API void llama_snapshot_select(struct llama_context * ctx, int32_t i);
+
+// for a context whose memory keeps no recurrent rows (an MTP draft): its partial state names its cells at pos, the
+// depth of a snapshot of the target; -1 = live. false if the context has recurrent rows
+LLAMA_API bool llama_snapshot_pos(struct llama_context * ctx, llama_pos pos);

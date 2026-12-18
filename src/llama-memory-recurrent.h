@@ -159,6 +159,10 @@ public:
     // allocates n slots on first use, next to each layer's state; false if they cannot be allocated
     bool snap_alloc(int32_t n);
 
+    // a memory with no recurrent layer (an MTP draft) holds only cell positions: >= 0 writes them as this
+    llama_pos pos_override = -1;
+    bool has_layers() const { return !is_empty(); }
+
 private:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> snap_bufs;
 

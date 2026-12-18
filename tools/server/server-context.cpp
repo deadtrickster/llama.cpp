@@ -2256,12 +2256,14 @@ private:
         snap_max_n = 0;
         // one ubatch per decode keeps every snapshot of a batch in one graph; the draft's own partial state must
         // be empty (an MTP layer keeps only rows) and its per-seq state readable at a batch row
-        const bool dft_ok = ctx_dft == nullptr ||
-            llama_state_seq_get_size_ext(ctx_dft, 0, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) == 0;
-        if (llama_n_batch(ctx_tgt) <= llama_n_ubatch(ctx_tgt) && dft_ok && common_speculative_state_by_row(spec.get())) {
+        const bool dft_rows = ctx_dft == nullptr || llama_snapshot_pos(ctx_dft, -1);
+        const bool one_ub = llama_n_batch(ctx_tgt) <= llama_n_ubatch(ctx_tgt);
+        const bool by_row = common_speculative_state_by_row(spec.get());
+        if (one_ub && dft_rows && by_row) {
             snap_max_n = std::max(0, llama_snapshot_max(ctx_tgt));
         }
-        SRV_INF("in-pass checkpoints: %d snapshot(s) per decode%s\n", snap_max_n, snap_max_n == 0 ? " (off: checkpoints break the batch)" : "");
+        SRV_INF("in-pass checkpoints: %d snapshot(s) per decode%s (one ubatch %d, draft rows only %d, draft state by row %d)\n",
+                snap_max_n, snap_max_n == 0 ? ", off: checkpoints break the batch" : "", one_ub, dft_rows, by_row);
         return snap_max_n;
     }
 
@@ -2298,7 +2300,11 @@ private:
                     llama_snapshot_select(ctx_tgt, i - 1);
                     cur.update_tgt(ctx_tgt, slot.seq_id, flags);
                     llama_snapshot_select(ctx_tgt, -1);
-                    cur.update_dft(ctx_dft, slot.seq_id, flags);
+                    if (ctx_dft != nullptr) {
+                        llama_snapshot_pos(ctx_dft, it->pos);
+                        cur.update_dft(ctx_dft, slot.seq_id, flags);
+                        llama_snapshot_pos(ctx_dft, -1);
+                    }
                     common_speculative_get_state_row(spec.get(), slot.seq_id, it->row - off, cur.data_spec);
                     SLT_TRC(slot, "filled context checkpoint at n_tokens = %" PRId64 " from an in-pass snapshot (%.3f MiB)\n",
                             cur.n_tokens, (float) cur.size() / 1024 / 1024);
