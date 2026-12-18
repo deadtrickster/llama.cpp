@@ -3131,7 +3131,42 @@ static void ggml_cuda_node_timing_print(const char * why) {
     }
 }
 
+// GGML_HIP_DUMP_GRAPH=<rows>: print the nodes (op, name, sources) of the first two graphs whose widest matmul has
+// that many rows, as the backend sees them after graph_optimize; for writing fusion matchers
+static void ggml_cuda_dump_graph_once(const ggml_cgraph * cgraph) {
+    static const int want = [] {
+        const char * e = getenv("GGML_HIP_DUMP_GRAPH");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    static int dumped = 0;
+    if (want <= 0 || dumped >= 2) {
+        return;
+    }
+    int64_t widest = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT && n->src[1] != nullptr) {
+            widest = std::max(widest, n->src[1]->ne[1]);
+        }
+    }
+    if (widest != want) {
+        return;
+    }
+    ++dumped;
+    fprintf(stderr, "[dump-graph] %d nodes\n", cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        fprintf(stderr, "[dump-graph] %5d %-14s %-36s [%lld,%lld,%lld] <-", i, ggml_op_desc(n), n->name,
+                (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2]);
+        for (int k = 0; k < GGML_MAX_SRC && n->src[k] != nullptr; ++k) {
+            fprintf(stderr, " %s", n->src[k]->name);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph_key graph_key) {
+    ggml_cuda_dump_graph_once(cgraph);
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
