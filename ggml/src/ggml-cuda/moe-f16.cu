@@ -113,8 +113,9 @@ static __global__ void moe_f16_place(const int32_t * __restrict__ ids, int n_use
 }
 
 // a slot without an expert (negative id) reads as zeros, as the other MUL_MAT_ID paths leave it
+template <typename T>
 static __global__ void moe_f16_zero_skipped(const int32_t * __restrict__ ids, int n_used, int n_tokens, int64_t si1,
-                                            int E, int M, float * __restrict__ dst) {
+                                            int E, int M, T * __restrict__ dst) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) n_used * n_tokens) {
         return;
@@ -124,8 +125,37 @@ static __global__ void moe_f16_zero_skipped(const int32_t * __restrict__ ids, in
         return;
     }
     for (int j = 0; j < M; ++j) {
-        dst[i * M + j] = 0.0f;
+        dst[i * M + j] = (T) 0.0f;
     }
+}
+
+// GGML_HIP_MOE_F16_D16: the router-weighted sum of a token's NE expert rows held in f16, four columns a thread,
+// in the products and order of moe_weighted_reduction_vec
+template <int NE>
+static __global__ void moe_f16_reduce_h(const _Float16 * __restrict__ h, const float * __restrict__ w,
+                                        float * __restrict__ dst, int M4) {
+    const int64_t t = blockIdx.y;
+    const int     col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= M4) {
+        return;
+    }
+    typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+    h4 v[NE];
+#pragma unroll
+    for (int e = 0; e < NE; ++e) {
+        v[e] = reinterpret_cast<const h4 *>(h + (t * NE + e) * (int64_t) M4 * 4)[col];
+    }
+    const float w0 = w[t * NE];
+    float4 sum = make_float4((float) v[0][0] * w0, (float) v[0][1] * w0, (float) v[0][2] * w0, (float) v[0][3] * w0);
+#pragma unroll
+    for (int e = 1; e < NE; ++e) {
+        const float we = w[t * NE + e];
+        sum.x += (float) v[e][0] * we;
+        sum.y += (float) v[e][1] * we;
+        sum.z += (float) v[e][2] * we;
+        sum.w += (float) v[e][3] * we;
+    }
+    reinterpret_cast<float4 *>(dst + t * (int64_t) M4 * 4)[col] = sum;
 }
 
 // f32 rows -> f16 rows rounded like q8_1 per 32 values; four threads hold one block
@@ -343,7 +373,7 @@ template <> struct moe_w_raw<GGML_TYPE_Q8_0> {
 // (a run-time guard around them made the compiler shuffle every accumulator through moves)
 // GU: rows 0..63 of the tile are gate rows, 64..127 the up rows of the same 64 features, and the
 // epilogue writes silu(gate) * up through LDS (waves 0-3 hold the gate, 4-7 the up).
-template <ggml_type type, int NI, bool GU, int BN>
+template <ggml_type type, int NI, bool GU, int BN, bool D16>
 static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK], _Float16 (*sX)[MOE_F16_LDK],
                                                     const int * s_dst, const char * wrow, const _Float16 * const * xs,
                                                     float * __restrict__ dst, int K, int M,
@@ -462,7 +492,11 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
             for (int r = 0; r < 8; ++r) {
                 const int c = s_dst[16 * i + 2 * r + hi];
                 if (c >= 0) {
-                    dst[(int64_t) c * M + n] = acc[i][r];
+                    if constexpr (D16) {
+                        reinterpret_cast<_Float16 *>(dst)[(int64_t) c * M + n] = (_Float16) acc[i][r];
+                    } else {
+                        dst[(int64_t) c * M + n] = acc[i][r];
+                    }
                 }
             }
         }
@@ -470,7 +504,7 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
 }
 
 // GU: w is the gate, w_up the up weight, M the feature count and the tile covers 64 features
-template <ggml_type type, bool GU, int BN>
+template <ggml_type type, bool GU, int BN, bool D16 = false>
 static __global__ void __launch_bounds__(256) moe_f16_gemm(const char * __restrict__ w, const char * __restrict__ w_up,
                                                            int64_t w_row, int64_t w_expert,
                                                            const _Float16 * __restrict__ x, const int2 * __restrict__ tiles,
@@ -511,7 +545,7 @@ static __global__ void __launch_bounds__(256) moe_f16_gemm(const char * __restri
     for (int r = 0; r < BN / 32; ++r) {
         xs[r] = x + (int64_t) s_act[xr + 32 * r] * K + 8 * xq;
     }
-#define MOE_F16_TILE(ni) moe_f16_tile<type, ni, GU, BN>(sW, sX, s_dst, wrow, xs, dst, K, M, m0, wts, n_used)
+#define MOE_F16_TILE(ni) moe_f16_tile<type, ni, GU, BN, D16>(sW, sX, s_dst, wrow, xs, dst, K, M, m0, wts, n_used)
     if constexpr (BN == 64) {
         switch ((nrows + 15) / 16) {
             case 1: MOE_F16_TILE(1); break;
@@ -644,7 +678,7 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 // wts: the router weights [1, n_used, n_tokens]; with them dst is the weighted sum [M, n_tokens]
 static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
                         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                        const ggml_tensor * wts = nullptr) {
+                        const ggml_tensor * wts = nullptr, bool d16 = false) {
     cudaStream_t stream = ctx.stream();
     const bool   gu     = src0_up != nullptr;
 
@@ -688,13 +722,18 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     const int act_t = (int) src1->ne[1];
     moe_f16_place<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, tb, act_e, act_t, sact,
                                           sdst);
-    if (wts != nullptr) {
+    ggml_cuda_pool_alloc<_Float16> h16(ctx.pool());
+    if (d16) {
+        h16.alloc(n_slot * M);
+        moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M, h16.get());
+    } else if (wts != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
     } else {
         moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M,
                                                      (float *) dst->data);
     }
-    const float * wp = wts != nullptr ? (const float *) wts->data : nullptr;
+    const float * wp = wts != nullptr && !d16 ? (const float *) wts->data : nullptr;
+    float * gdst = d16 ? reinterpret_cast<float *>(h16.get()) : (float *) dst->data;
 
     const dim3   grid((unsigned) (M / (gu ? MOE_F16_BM / 2 : MOE_F16_BM)), (unsigned) max_tiles, 1);
     const char * w    = (const char *) src0->data;
@@ -702,10 +741,13 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 #define MOE_F16_LAUNCH_BN(T, B)                                                                                      \
     if (gu) {                                                                                                        \
         moe_f16_gemm<T, true, B><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(), tb.tiles,   \
-                                                        tb.ntile, tb.off, sact, sdst, (float *) dst->data, K, M, wp, n_used);    \
+                                                        tb.ntile, tb.off, sact, sdst, gdst, K, M, wp, n_used);   \
+    } else if (d16) {                                                                                                \
+        moe_f16_gemm<T, false, B, true><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(),      \
+                                                         tb.tiles, tb.ntile, tb.off, sact, sdst, gdst, K, M, wp, n_used); \
     } else {                                                                                                         \
         moe_f16_gemm<T, false, B><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(), tb.tiles,  \
-                                                         tb.ntile, tb.off, sact, sdst, (float *) dst->data, K, M, wp, n_used);   \
+                                                         tb.ntile, tb.off, sact, sdst, gdst, K, M, wp, n_used);   \
     }
 #define MOE_F16_LAUNCH(T)                                                                                            \
     if (bn == 2 * MOE_F16_BN) {                                                                                      \
@@ -722,6 +764,11 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     }
 #undef MOE_F16_LAUNCH
 #undef MOE_F16_LAUNCH_BN
+    if (d16) {
+        const int  M4 = M / 4;
+        const dim3 rg((unsigned) ((M4 + 127) / 128), (unsigned) n_tokens, 1);
+        moe_f16_reduce_h<10><<<rg, 128, 0, stream>>>(h16.get(), (const float *) wts->data, (float *) dst->data, M4);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -734,6 +781,16 @@ void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * u
     moe_f16_run(ctx, gate->src[0], up->src[0], up->src[1], up->src[2], glu);
 }
 
+// GGML_HIP_MOE_F16_D16=1: the down MUL_MAT_ID writes its expert rows in f16 to a scratch and the router-weighted sum
+// reads them from there (half the bytes of the f32 rows both ways), in the fixed order of the unfused sum.
+static bool moe_f16_d16() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_F16_D16");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // GGML_HIP_MOE_F16_REDUCE=1: the down MUL_MAT_ID and the router-weighted expert sum after it as one pass,
 // accumulated with float atomics (the summation order of a token's experts varies run to run)
 bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * weights, const ggml_tensor * out, int cc) {
@@ -741,10 +798,13 @@ bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * w
         const char * e = getenv("GGML_HIP_MOE_F16_REDUCE");
         return e != nullptr && atoi(e) != 0;
     }();
-    if (!on || !ggml_cuda_moe_f16_ok(down, cc) || down->src[1]->ne[1] == 1) {
+    if ((!on && !moe_f16_d16()) || !ggml_cuda_moe_f16_ok(down, cc) || down->src[1]->ne[1] == 1) {
         return false;
     }
     const int64_t n_used = down->src[2]->ne[0], n_tokens = down->src[1]->ne[2];
+    if (!on && (n_used != 10 || n_tokens > 65535 || down->ne[0] % 4 != 0)) {
+        return false;
+    }
     return weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) && ggml_nelements(weights) == n_used * n_tokens &&
            out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && out->ne[0] == down->ne[0] && out->ne[1] == n_tokens &&
            ggml_nelements(out) == down->ne[0] * n_tokens;
@@ -752,7 +812,7 @@ bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * w
 
 void ggml_cuda_moe_f16_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
                               ggml_tensor * out) {
-    moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights);
+    moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, moe_f16_d16());
 }
 
 #else // GGML_USE_HIP
