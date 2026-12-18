@@ -504,6 +504,17 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
+// GGML_HIP_INDEXER_TILE_MIN: tokens from which the 4-head indexer takes the tile kernel, which reads each key once
+// for up to 8 tokens; the vector kernel reads all keys once per token (a verify window of 5 reads them 5 times)
+static int lightning_indexer_tile_min() {
+    static const int n = [] {
+        const char * e = getenv("GGML_HIP_INDEXER_TILE_MIN");
+        const int v = e != nullptr ? atoi(e) : LIGHTNING_INDEXER_TILE_TOKENS;
+        return v >= 1 ? v : LIGHTNING_INDEXER_TILE_TOKENS;
+    }();
+    return n;
+}
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -667,7 +678,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
-    } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
+    } else if (n_embd == 128 && n_head == 4 && n_batch >= lightning_indexer_tile_min()) {
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
