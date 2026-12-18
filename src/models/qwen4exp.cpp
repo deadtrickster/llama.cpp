@@ -2017,7 +2017,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_direct(
         if (!snap_at.empty() && n_dst == state_cols) {
             ggml_tensor * win = ggml_get_rows(ctx0, hist, inp->rep_cols_r);
             build_snap_window_split(ggml_reshape_2d(ctx0, win, channels, state_cols),
-                    ggml_reshape_2d(ctx0, x, channels, n_seq_tokens), state_cols, mctx_cur->get_snap_r_l(il), false);
+                    ggml_view_2d(ctx0, x, channels, n_seq_tokens, x->nb[1], 0), state_cols, mctx_cur->get_snap_r_l(il), false);
         }
 
         return ggml_ssm_conv_state(ctx0, x, conv_kernel, hist, inp->rep_cols_r, cell);
@@ -2047,7 +2047,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_direct(
     // [in-pass checkpoint] read before the op writes the cell in place
     if (!snap_at.empty()) {
         build_snap_window_split(ggml_reshape_2d(ctx0, state, state_cols, channels),
-                ggml_reshape_2d(ctx0, x, channels, n_seq_tokens), state_cols, mctx_cur->get_snap_r_l(il), true);
+                ggml_view_2d(ctx0, x, channels, n_seq_tokens, x->nb[1], 0), state_cols, mctx_cur->get_snap_r_l(il), true);
     }
 
     return ggml_ssm_conv_state(ctx0, x, conv_kernel, state, nullptr, cell);
