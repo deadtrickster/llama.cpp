@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
@@ -76,6 +78,21 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              n_seq_tokens,
             int64_t              n_seqs,
             int                  il);
+
+    // [in-pass checkpoint] the gdn op in segments split at snap_at, each split's state copied to its slot of
+    // snap_s; seg0 runs the first segment (it may replay pending tokens). Returns the output and the final state
+    std::pair<ggml_tensor *, ggml_tensor *> build_gdn_snap(
+            ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g, ggml_tensor * b, ggml_tensor * s,
+            const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *)> & seg0,
+            ggml_tensor * snap_s);
+
+    // the conv window at each split into its slot of snap: cols holds n_win columns of history, then the
+    // tokens, channel-major [ch, n_win + n_tok]; time_major: [n_win + n_tok, ch] and rows written that way
+    void build_snap_window(ggml_tensor * cols, int64_t n_win, ggml_tensor * snap, bool time_major);
+
+    // the same from the history window and the tokens apart, for the convs that never build the concat:
+    // win [ch, n_win] (time_major [n_win, ch]), x [ch, n_tok]
+    void build_snap_window_split(ggml_tensor * win, ggml_tensor * x, int64_t n_win, ggml_tensor * snap, bool time_major);
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
