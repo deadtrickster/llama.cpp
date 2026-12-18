@@ -2006,21 +2006,21 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
 
         if (seq < 0) {
-            model.ple_pread->gather_f32(idx.data(), idx.size(), host.data());
+            model.ple_pread->gather_f32_par(idx.data(), idx.size(), host.data());
             ggml_backend_tensor_set(emb, host.data(), 0, host.size()*sizeof(float));
         } else {
             const float * direct = nullptr;
             int64_t t_wait = 0;
             const std::vector<int32_t> miss = pf->take(seq, ubatch->pos, n_tokens, idx.data(), host.data(), &direct, &t_wait);
             if ((int64_t) miss.size() == n_tokens) {
-                model.ple_pread->gather_f32(idx.data(), idx.size(), host.data());
+                model.ple_pread->gather_f32_par(idx.data(), idx.size(), host.data());
             } else if (!miss.empty()) {
                 std::vector<int32_t> mids(miss.size() * n_heads);
                 std::vector<float>   mrows(mids.size() * ple->ne[0]);
                 for (size_t m = 0; m < miss.size(); ++m) {
                     std::copy_n(idx.data() + (size_t) miss[m] * n_heads, n_heads, mids.data() + m * n_heads);
                 }
-                model.ple_pread->gather_f32(mids.data(), mids.size(), mrows.data());
+                model.ple_pread->gather_f32_par(mids.data(), mids.size(), mrows.data());
                 for (size_t m = 0; m < miss.size(); ++m) {
                     std::copy_n(mrows.data() + m * row_f, row_f, host.data() + (size_t) miss[m] * row_f);
                 }
