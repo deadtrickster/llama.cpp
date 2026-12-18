@@ -3095,6 +3095,14 @@ static bool ggml_cuda_node_timing_graph_wanted(const ggml_cgraph * cgraph) {
         }
         return std::make_pair(lo, hi);
     }();
+    // GGML_HIP_NODE_TIMING_MAX_NODES=<n>: only graphs of at most n nodes (an MTP draft step, not the target splits)
+    static const int max_nodes = [] {
+        const char * e = getenv("GGML_HIP_NODE_TIMING_MAX_NODES");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (max_nodes > 0 && cgraph->n_nodes > max_nodes) {
+        return false;
+    }
     if (rows_range.second > 0) {
         int64_t widest = 0;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
