@@ -1739,6 +1739,42 @@ struct test_indexer_gather : public test_case {
     }
 };
 
+// the darwin shared expert's gate and up Q8_0 projections and their SwiGLU (GGML_HIP_DENSE_GU runs them as one GEMM)
+struct test_shexp_gu : public test_case {
+    const int64_t n_embd, n_ff, n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHEXP_GU";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_ff, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_shexp_gu(int64_t n_embd = 2560, int64_t n_ff = 640, int64_t n_tokens = 2048) : n_embd(n_embd), n_ff(n_ff), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_set_name(wu, "w_up");
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, n_ff);
+        ggml_set_name(wg, "w_gate");
+        ggml_tensor * up = ggml_mul_mat(ctx, wu, x);
+        ggml_set_name(up, "up");
+        ggml_tensor * gate = ggml_mul_mat(ctx, wg, x);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a whole qwen4exp hyper-connection read: norm + inject, hc_down, silu, hc_up, gated HC_PRE (xn read by nothing else),
 // the chain GGML_HIP_HC_XN_SKIP runs without writing xn
 struct test_hc_mix : public test_case {
@@ -6166,6 +6202,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_hc_mix(2560, 2048));
     test_cases.emplace_back(new test_hc_mix(2560, 100));
+    test_cases.emplace_back(new test_shexp_gu(2560, 640, 2048));
+    test_cases.emplace_back(new test_shexp_gu(2560, 640, 77));
+    test_cases.emplace_back(new test_shexp_gu(512, 256, 300));
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 100));
     test_cases.emplace_back(new test_hc_pre_gemm(512, 77));
     for (bool wp : { true, false }) {
