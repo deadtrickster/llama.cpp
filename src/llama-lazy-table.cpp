@@ -103,8 +103,9 @@ bool llama_lazy_table_fill(const ggml_tensor * tensor, const int32_t * rows, siz
 
 namespace {
 
-// resident pages of a table, least recently used first. a page touched by the current fill is never evicted by
-// it: the budget is at least twice what one fill touches, so the pages of another context's last fill survive too
+// resident pages of a table, least recently used first. a fill never evicts its own pages, nor those of the fill
+// before it when that came from another thread: a context's gathers run on the thread that filled, so a fill
+// from the same thread means the previous graph is done with its rows
 struct page_lru {
     struct ent {
         uint64_t mask;  // valid blocks of the page
@@ -114,6 +115,18 @@ struct page_lru {
     std::unordered_map<uint64_t, ent>          pages;
     std::deque<std::pair<uint64_t, uint64_t>> order; // (page, epoch), stale when the page was touched again
     uint64_t epoch = 0;
+
+    std::thread::id last_thread;
+    size_t          last_touched = 0;
+
+    // how many of the newest pages the fill that touched n_touched must keep
+    size_t keep(size_t n_touched) {
+        const auto self = std::this_thread::get_id();
+        const size_t n = n_touched + (last_thread != self ? last_touched : 0);
+        last_thread  = self;
+        last_touched = n_touched;
+        return n;
+    }
 
     ent & touch(uint64_t page, size_t & n_touched) {
         auto & e = pages.try_emplace(page, ent { 0, 0 }).first->second;
@@ -276,7 +289,7 @@ struct lazy_table_direct : lazy_table_base {
         // a huge page would back 2 MiB for a 272-byte row, and evicting one 4 KiB page would split it
         madvise(base, len, MADV_NOHUGEPAGE);
 
-        const int n_threads = (int) std::max<size_t>(1, env_size("LLAMA_LAZY_DIRECT_THREADS", 16));
+        const int n_threads = (int) std::max<size_t>(1, env_size("LLAMA_LAZY_DIRECT_THREADS", 64));
         for (int i = 0; i < n_threads; ++i) {
             workers.emplace_back([this]() { work(); });
         }
@@ -427,7 +440,7 @@ struct lazy_table_direct : lazy_table_base {
         }
 
         std::vector<uint64_t> evicted;
-        lru.evict(std::max(budget, 2*n_touched), evicted);
+        lru.evict(std::max(budget, lru.keep(n_touched)), evicted);
         for (const auto & [p0, p1] : page_runs(evicted)) {
             madvise(base + p0*page_size, (p1 - p0)*page_size, MADV_DONTNEED);
         }
@@ -499,7 +512,7 @@ struct lazy_table_drop : lazy_table_base {
 
         // a mapped page is skipped by FADV_DONTNEED, so unmap it first; a reader that still wants it faults it back
         std::vector<uint64_t> evicted;
-        lru.evict(std::max(budget, 2*n_touched), evicted);
+        lru.evict(std::max(budget, lru.keep(n_touched)), evicted);
         for (const auto & [p0, p1] : page_runs(evicted)) {
             madvise(page0 + p0*page_size, (p1 - p0)*page_size, MADV_DONTNEED);
             posix_fadvise(fd, (off_t) (first + p0*page_size), (off_t) ((p1 - p0)*page_size), POSIX_FADV_DONTNEED);

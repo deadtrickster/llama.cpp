@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef __linux__
@@ -136,6 +138,36 @@ static void check_direct(testing & t, size_t mib) {
     t.assert_true("a dropped table leaves the registry", !llama_lazy_table_fill(f.t, std::vector<int32_t>{ 1 }.data(), 1));
 }
 
+static bool row_zero(const fixture & f, int32_t r) {
+    const auto * p = (const uint8_t *) f.t->data + (size_t) r*f.t->nb[1];
+    return std::all_of(p, p + ggml_row_size(f.t->type, n_embd), [](uint8_t b) { return b == 0; });
+}
+
+// with no cache, a fill evicts the previous fill of its own thread, but keeps the last fill of another thread
+static void check_direct_threads(testing & t) {
+    fixture f;
+    setenv("LLAMA_LAZY_DIRECT_MIB", "0", 1);
+    auto table = llama_lazy_table::create_direct(f.path, t_offs, f.size, "test");
+    if (!table) {
+        t.skip("no direct I/O on " + f.path);
+        return;
+    }
+    f.t->data = table->mirror();
+    table->attach(f.t, f.t->data);
+
+    // rows far apart, so no two share a page
+    const std::vector<int32_t> a1 = { 1000, 21000 }, a2 = { 41000, 61000 }, b = { 81000, 101000 };
+    table->fill(a1.data(), a1.size());
+    table->fill(a2.data(), a2.size());
+    t.assert_true("a fill evicts its own thread's previous rows", row_zero(f, a1[0]) && row_zero(f, a1[1]));
+    t.assert_true("and reads its own", f.row_ok(a2[0]) && f.row_ok(a2[1]));
+
+    std::thread([&]() { table->fill(b.data(), b.size()); }).join();
+    table->fill(a1.data(), a1.size());
+    t.assert_true("a fill keeps another thread's last rows", f.row_ok(b[0]) && f.row_ok(b[1]));
+    t.assert_true("and reads its own again after eviction", f.row_ok(a1[0]) && f.row_ok(a1[1]));
+}
+
 static void check_drop(testing & t, size_t mib) {
     fixture f;
     setenv("LLAMA_LAZY_DIRECT_MIB", std::to_string(mib).c_str(), 1);
@@ -151,9 +183,9 @@ static void check_drop(testing & t, size_t mib) {
     table->attach(f.t, f.t->data);
 
     fill_and_check(t, f, *table, 200, 7);
-    // the last fill touched at most ~3000 rows of one or two pages each; the budget is twice what one fill touches
+    // the last fill touched at most ~3000 rows of one or two pages each, and only those stay
     const size_t cached = f.cached_pages();
-    const size_t limit  = std::max<size_t>(mib*256, 2*2*3003) + 64;
+    const size_t limit  = std::max<size_t>(mib*256, 2*3003) + 64;
     t.out << t.indent() << "table pages in the page cache: " << cached << " (limit " << limit << ")\n";
     t.assert_true("the page cache holds no more than the budget", cached <= limit);
     table.reset();
@@ -166,6 +198,7 @@ int main() {
 #ifdef __linux__
     t.test("direct, 256 MiB cache", [](testing & t) { check_direct(t, 256); });
     t.test("direct, evicting every fill", [](testing & t) { check_direct(t, 0); });
+    t.test("direct, eviction across threads", [](testing & t) { check_direct_threads(t); });
     t.test("drop, 4 MiB budget", [](testing & t) { check_drop(t, 4); });
     t.test("drop, evicting every fill", [](testing & t) { check_drop(t, 0); });
 #endif
