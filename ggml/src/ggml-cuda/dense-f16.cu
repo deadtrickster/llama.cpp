@@ -720,7 +720,7 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
 // never written. A lane ends with all 4 streams of its (token, column); same f16 operands and k order as bk64.
 constexpr int UM_T = 256, UM_D = 16, UM_HC = 4;
 
-template <int K, bool SKIP>
+template <int K, bool SKIP, bool PF = false>
 __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restrict__ X, int ldx,
         const block_q8_0 * __restrict__ W, int n_embd, const float * __restrict__ XN, int64_t sxn1, int64_t sxn2,
         float * __restrict__ Y, int64_t ldy, int M, float scale, const float * __restrict__ rs,
@@ -730,6 +730,17 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
     __shared__ __align__(16) _Float16 sB[UM_HC * UM_D][LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int d0 = blockIdx.x * UM_D;
+    // PF (GGML_HIP_HC_UPMIX_PREFETCH): the epilogue's XN values are loaded before the weight fill; measured slower
+    float xp[PF ? 8 : 1][PF ? UM_HC : 1];
+    if constexpr (PF) {
+        const int tp0 = blockIdx.y * UM_T + 16 * wave;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int t = min(tp0 + 2 * e + hi, M - 1);
+#pragma unroll
+            for (int c = 0; c < UM_HC; ++c) xp[e][c] = XN[(int64_t) t * sxn2 + c * sxn1 + d0 + l16];
+        }
+    }
     for (int i = tid; i < UM_HC * UM_D * BPR; i += 512) {
         const int r = i / BPR, cb = i - r * BPR;
         const int c = r / UM_D, dd = r - c * UM_D;
@@ -768,7 +779,8 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
 #pragma unroll
         for (int c = 0; c < UM_HC; ++c) {
             // SKIP: XN is the residual R, and xn = (rs * R) * w_norm as the fused norm computes it
-            const float xv = SKIP ? (rs[(int64_t) t * UM_HC + c] * xr[c * sxn1]) * wn[(int64_t) c * n_embd + d] : xr[c * sxn1];
+            const float xs = PF ? xp[e][c] : xr[c * sxn1];
+            const float xv = SKIP ? (rs[(int64_t) t * UM_HC + c] * xs) * wn[(int64_t) c * n_embd + d] : xs;
             sum += xv * (1.0f / (1.0f + expf(-acc[c][e])));
         }
         Y[(int64_t) t * ldy + d] = scale * sum;
@@ -1343,13 +1355,17 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
     dense_log("strata-dense-upmix", N, K, M, sk ? "upmix-rs" : "upmix", grid.x * grid.y);
     if (sk) {
         GGML_ASSERT(sk->nt == M && sk->n_embd == n_embd);
-        kernel_hc_upmix<320, true><<<grid, 512, 0, stream>>>(
+        static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
+        auto k = pf ? kernel_hc_upmix<320, true, true> : kernel_hc_upmix<320, true, false>;
+        k<<<grid, 512, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 sk->R, sk->sr1, sk->sr2, (float *) pre->data, pre->nb[1] / sizeof(float), (int) M,
                 ggml_get_op_params_f32(pre, 0), sk->rs, sk->w);
         ggml_cuda_hc_xn_set(ctx.device, {});
     } else {
-        kernel_hc_upmix<320, false><<<grid, 512, 0, stream>>>(
+        static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
+        auto k = pf ? kernel_hc_upmix<320, false, true> : kernel_hc_upmix<320, false, false>;
+        k<<<grid, 512, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 (const float *) xn->data, xn->nb[1] / sizeof(float), xn->nb[2] / sizeof(float),
                 (float *) pre->data, pre->nb[1] / sizeof(float), (int) M, ggml_get_op_params_f32(pre, 0), nullptr, nullptr);
