@@ -1688,6 +1688,57 @@ struct test_shexp_tail : public test_case {
     }
 };
 
+// qwen4exp QSA: the pooled keys gathered by cell feed the lightning indexer; GGML_HIP_INDEXER_GATHER reads them in place
+struct test_indexer_gather : public test_case {
+    const int64_t n_tokens;
+    const int64_t n_pool;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "INDEXER_GATHER";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_tokens, n_pool);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_indexer_gather(int64_t n_tokens = 5, int64_t n_pool = 300) : n_tokens(n_tokens), n_pool(n_pool) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    ids[i] = (int32_t) ((i*7919 + 13) % (n_pool*2));
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, n_tokens);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_pool*2);
+        ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
+        ggml_tensor * mask  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);
+        ggml_set_name(q, "q");
+        ggml_set_name(cache, "cache");
+        ggml_set_name(ids, "ids");
+        ggml_set_name(w, "w");
+        ggml_set_name(mask, "mask");
+        ggml_tensor * view   = ggml_view_2d(ctx, cache, 128, n_pool*2, cache->nb[1], 128*sizeof(float));
+        ggml_tensor * pooled = ggml_reshape_3d(ctx, ggml_get_rows(ctx, view, ids), 128, 1, n_pool);
+        ggml_tensor * out    = ggml_lightning_indexer(ctx, q, pooled, w, mask);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp hc_up projection feeding the gated HC_PRE: GGML_HIP_HC_PRE_GEMM runs both as one GEMM
 struct test_hc_pre_gemm : public test_case {
     const int64_t n_embd;
@@ -6056,6 +6107,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hc_dec(2560, nt, false));
         test_cases.emplace_back(new test_hc_dec(2560, nt, true));
         test_cases.emplace_back(new test_shexp_tail(2560, nt));
+        test_cases.emplace_back(new test_indexer_gather(nt, 300));
+        test_cases.emplace_back(new test_indexer_gather(nt, 2176));
     }
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 100));
