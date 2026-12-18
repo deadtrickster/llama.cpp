@@ -1208,7 +1208,21 @@ public:
             const int g = e != nullptr ? atoi(e) : 8;
             return (uint32_t) (g == 1 || g == 2 || g == 4 || g == 8 ? g : 8);
         }();
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : prompt_group;
+        // LLAMA_QSA_DECODE_GROUP: a verify window shares one list (the union of its tokens' picks) per up to this many
+        // tokens; the neighbouring tokens of one sequence pick nearly the same blocks, so the union reads ~1 list
+        static const uint32_t decode_group = [] {
+            const char * e = getenv("LLAMA_QSA_DECODE_GROUP");
+            const int g = e != nullptr ? atoi(e) : 1;
+            return (uint32_t) (g == 1 || g == 2 || g == 4 || g == 8 ? g : 1);
+        }();
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            uint32_t g = 1;
+            while (g < decode_group && g < ubatch.n_seq_tokens) {
+                g *= 2;
+            }
+            return g;
+        }
+        return prompt_group;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
