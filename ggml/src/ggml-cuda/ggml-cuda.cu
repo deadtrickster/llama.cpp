@@ -3123,6 +3123,27 @@ static bool ggml_cuda_node_timing_graph_wanted(const ggml_cgraph * cgraph) {
         const char * e = getenv("GGML_HIP_NODE_TIMING_MIN_ROWS");
         return e != nullptr ? atoi(e) : 0;
     }();
+    // GGML_HIP_NODE_TIMING_ROWS=<lo>-<hi>: only graphs whose widest matmul has lo..hi rows (a verify width)
+    static const std::pair<int, int> rows_range = [] {
+        const char * e = getenv("GGML_HIP_NODE_TIMING_ROWS");
+        int lo = 0, hi = 0;
+        if (e == nullptr || sscanf(e, "%d-%d", &lo, &hi) != 2) {
+            return std::make_pair(0, 0);
+        }
+        return std::make_pair(lo, hi);
+    }();
+    if (rows_range.second > 0) {
+        int64_t widest = 0;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT && n->src[1] != nullptr) {
+                widest = std::max(widest, n->src[1]->ne[1]);
+            }
+        }
+        if (widest < rows_range.first || widest > rows_range.second) {
+            return false;
+        }
+    }
     if (min_rows <= 0) {
         return true;
     }
