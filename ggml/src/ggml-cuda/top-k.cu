@@ -3,6 +3,8 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
 
+#include <climits>
+
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
 #    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -319,6 +321,162 @@ static void top_k_argsort_cuda(
     }
 }
 
+// GGML_HIP_TOPK_SMALL=1: k <= 16 over long rows (an MTP draft's vocabulary) in two passes: blocks keep the top k of
+// their slice, one block merges the candidates. Descending, ties to the lower index, like the argsort paths.
+#define TOPK_SMALL_MAX 16
+
+struct topk_small_entry {
+    float v;
+    int   i;
+};
+
+static __device__ __forceinline__ bool topk_small_better(float va, int ia, float vb, int ib) {
+    return va > vb || (va == vb && ia < ib);
+}
+
+// each thread's sorted list, then k rounds of a block argmax over the list heads
+template <int K>
+static __device__ void topk_small_block(float (&lv)[K], int (&li)[K], int k, topk_small_entry * out) {
+    __shared__ float s_v[32];
+    __shared__ int   s_i[32];
+    __shared__ int   s_t[32];
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int nw   = blockDim.x / 32;
+    int head = 0;
+    for (int r = 0; r < k; ++r) {
+        float v = head < k ? lv[0] : -INFINITY;
+        int   i = head < k ? li[0] : INT_MAX;
+        int   t = tid;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(v, off, 32);
+            const int   oi = __shfl_xor(i, off, 32);
+            const int   ot = __shfl_xor(t, off, 32);
+            if (topk_small_better(ov, oi, v, i)) {
+                v = ov; i = oi; t = ot;
+            }
+        }
+        if (lane == 0) {
+            s_v[warp] = v; s_i[warp] = i; s_t[warp] = t;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            v = lane < nw ? s_v[lane] : -INFINITY;
+            i = lane < nw ? s_i[lane] : INT_MAX;
+            t = lane < nw ? s_t[lane] : -1;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(v, off, 32);
+                const int   oi = __shfl_xor(i, off, 32);
+                const int   ot = __shfl_xor(t, off, 32);
+                if (topk_small_better(ov, oi, v, i)) {
+                    v = ov; i = oi; t = ot;
+                }
+            }
+            if (lane == 0) {
+                out[r].v = v;
+                out[r].i = i;
+                s_t[0] = t;
+            }
+        }
+        __syncthreads();
+        if (tid == s_t[0]) {
+            // pop the head
+#pragma unroll
+            for (int j = 0; j < K - 1; ++j) {
+                lv[j] = lv[j + 1];
+                li[j] = li[j + 1];
+            }
+            lv[K - 1] = -INFINITY;
+            li[K - 1] = INT_MAX;
+            ++head;
+        }
+        __syncthreads();
+    }
+}
+
+template <int K>
+static __device__ __forceinline__ void topk_small_insert(float (&lv)[K], int (&li)[K], int k, float v, int i) {
+    if (!topk_small_better(v, i, lv[k - 1], li[k - 1])) {
+        return;
+    }
+    int j = k - 1;
+    while (j > 0 && topk_small_better(v, i, lv[j - 1], li[j - 1])) {
+        lv[j] = lv[j - 1];
+        li[j] = li[j - 1];
+        --j;
+    }
+    lv[j] = v;
+    li[j] = i;
+}
+
+template <int K>
+static __global__ void __launch_bounds__(256) topk_small_pass1(const float * __restrict__ x, int64_t ncols, int k,
+        topk_small_entry * __restrict__ cand) {
+    const int64_t row = blockIdx.y;
+    const float * xr = x + row*ncols;
+    float lv[K];
+    int   li[K];
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        lv[j] = -INFINITY;
+        li[j] = INT_MAX;
+    }
+    const int64_t per = (ncols + gridDim.x - 1) / gridDim.x;
+    const int64_t c0  = blockIdx.x*per;
+    const int64_t c1  = min(ncols, c0 + per);
+    for (int64_t c = c0 + threadIdx.x; c < c1; c += blockDim.x) {
+        topk_small_insert<K>(lv, li, k, xr[c], (int) c);
+    }
+    topk_small_block<K>(lv, li, k, cand + (row*gridDim.x + blockIdx.x)*k);
+}
+
+template <int K>
+static __global__ void __launch_bounds__(256) topk_small_pass2(const topk_small_entry * __restrict__ cand, int ncand,
+        int k, int * __restrict__ dst) {
+    const int64_t row = blockIdx.x;
+    const topk_small_entry * cr = cand + row*ncand;
+    __shared__ topk_small_entry s_out[TOPK_SMALL_MAX];
+    float lv[K];
+    int   li[K];
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        lv[j] = -INFINITY;
+        li[j] = INT_MAX;
+    }
+    for (int c = threadIdx.x; c < ncand; c += blockDim.x) {
+        topk_small_insert<K>(lv, li, k, cr[c].v, cr[c].i);
+    }
+    topk_small_block<K>(lv, li, k, s_out);
+    if (threadIdx.x < k) {
+        dst[row*k + threadIdx.x] = s_out[threadIdx.x].i;
+    }
+}
+
+static bool top_k_small_cuda(ggml_cuda_pool & pool, const float * src, int * dst, int64_t ncols, int64_t nrows, int k,
+        cudaStream_t stream) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_TOPK_SMALL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!on || k < 1 || k > TOPK_SMALL_MAX || ncols < 4096 || ncols > INT_MAX || nrows > 65535) {
+        return false;
+    }
+    const int nblk = (int) std::min<int64_t>(128, ncols / 1024);
+    ggml_cuda_pool_alloc<topk_small_entry> cand(pool, (size_t) nrows*nblk*k);
+    if (k <= 8) {
+        topk_small_pass1<8><<<dim3(nblk, (unsigned) nrows), 256, 0, stream>>>(src, ncols, k, cand.get());
+        topk_small_pass2<8><<<(unsigned) nrows, 256, 0, stream>>>(cand.get(), nblk*k, k, dst);
+    } else {
+        topk_small_pass1<16><<<dim3(nblk, (unsigned) nrows), 256, 0, stream>>>(src, ncols, k, cand.get());
+        topk_small_pass2<16><<<(unsigned) nrows, 256, 0, stream>>>(cand.get(), nblk*k, k, dst);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -334,6 +492,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    if (top_k_small_cuda(pool, src0_d, dst_d, ncols, nrows, (int) k, stream)) {
+        return;
+    }
 
     const int device = ggml_cuda_get_device();
 
