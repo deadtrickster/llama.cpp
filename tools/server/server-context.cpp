@@ -2336,6 +2336,19 @@ private:
         return snap_max_n;
     }
 
+    // LLAMA_CKPT_DUMP_DIR=<dir>: every target checkpoint state as <dir>/ckpt-<n_tokens>.bin, to compare states
+    static void ckpt_dump(const common_prompt_checkpoint & c) {
+        static const char * dir = getenv("LLAMA_CKPT_DUMP_DIR");
+        if (dir == nullptr) {
+            return;
+        }
+        const std::string path = std::string(dir) + "/ckpt-" + std::to_string(c.n_tokens) + ".bin";
+        if (FILE * f = fopen(path.c_str(), "wb")) {
+            fwrite(c.data_tgt.data(), 1, c.data_tgt.size(), f);
+            fclose(f);
+        }
+    }
+
     // ask the decode of [off, off + n) for the snapshots its checkpoints need
     void request_snap_checkpoints(int32_t off, int32_t n) {
         std::vector<llama_pos> pos;
@@ -2375,6 +2388,7 @@ private:
                         llama_snapshot_pos(ctx_dft, -1);
                     }
                     common_speculative_get_state_row(spec.get(), slot.seq_id, it->row - off, cur.data_spec);
+                    ckpt_dump(cur);
                     SLT_TRC(slot, "filled context checkpoint at n_tokens = %" PRId64 " from an in-pass snapshot (%.3f MiB)\n",
                             cur.n_tokens, (float) cur.size() / 1024 / 1024);
                 } else {
@@ -8289,6 +8303,7 @@ private:
             cur.update_dft(ctx_dft, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
             // stash the draft's speculative state with the checkpoint
             common_speculative_get_state(spec.get(), slot.seq_id, cur.data_spec);
+            ckpt_dump(cur);
         }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
