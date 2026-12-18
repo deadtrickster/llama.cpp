@@ -1858,6 +1858,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
+    snap_at          (params.snap_at),
+    snap_base        (params.snap_base),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);

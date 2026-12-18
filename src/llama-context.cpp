@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2527,6 +2529,89 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+llama_memory_recurrent * llama_context::snap_mem() const {
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        return h->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(memory.get());
+}
+
+int32_t llama_context::snapshot_max() const {
+    // LLAMA_SNAPSHOT_MAX=0 turns in-pass checkpoints off
+    static const int32_t n_max = [] {
+        const char * e = getenv("LLAMA_SNAPSHOT_MAX");
+        return e ? std::max(0, atoi(e)) : 4;
+    }();
+    if (n_max == 0 || model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return 0;
+    }
+    auto * mem = snap_mem();
+    if (mem == nullptr || (cparams.n_rs_seq > 0 && !cparams.rs_replay)) {
+        return 0;
+    }
+    if (!mem->snap_alloc(n_max)) {
+        return 0;
+    }
+    return n_max;
+}
+
+void llama_context::snapshot_request(llama_seq_id seq_id, const llama_pos * pos, int32_t n) {
+    snap_seq = -1;
+    snap_req.clear();
+    snap_ok.clear();
+    if (n <= 0 || n > snapshot_max()) {
+        return;
+    }
+    snap_seq = seq_id;
+    snap_req.assign(pos, pos + n);
+    snap_ok.assign(n, false);
+}
+
+bool llama_context::snapshot_taken(int32_t i) const {
+    return i >= 0 && i < (int32_t) snap_ok.size() && snap_ok[i];
+}
+
+void llama_context::snapshot_select(int32_t i) {
+    if (auto * mem = snap_mem()) {
+        mem->snap_sel = snapshot_taken(i) ? i : -1;
+    }
+}
+
+void llama_context::snapshot_plan(const llama_ubatch & ubatch) {
+    snap_cur_at.clear();
+    snap_cur_base = 0;
+    if (snap_seq >= 0 && getenv("LLAMA_SNAPSHOT_DEBUG")) {
+        LLAMA_LOG_WARN("%s: seq %d req %zu | ubatch n_tokens %u n_seqs %u unq %u seq0 %d n_pos %u pos0 %d\n", __func__,
+                snap_seq, snap_req.size(), ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq,
+                ubatch.n_seqs_unq ? ubatch.seq_id_unq[0] : -1, ubatch.n_pos, ubatch.n_tokens ? ubatch.pos[0] : -1);
+    }
+    // pos[0..n_tokens) is the first position dimension, the one the memory keys on
+    if (snap_seq < 0 || ubatch.n_seqs_unq != 1 || ubatch.n_seqs != 1 || ubatch.seq_id_unq[0] != snap_seq ||
+            ubatch.n_tokens == 0) {
+        return;
+    }
+    // a ubatch short enough to stay pending is rolled back as a whole, its states are not computed in order
+    const int64_t n = ubatch.n_tokens;
+    if (cparams.rs_replay && n >= 2 && n <= (int64_t) cparams.n_rs_seq + 1) {
+        return;
+    }
+    auto * mem = snap_mem();
+    const llama_pos p0 = ubatch.pos[0];
+    for (int32_t i = 0; i < (int32_t) snap_req.size(); ++i) {
+        const int64_t k = (int64_t) snap_req[i] - p0 + 1;
+        if (snap_ok[i] || k < 1 || k > n || (!snap_cur_at.empty() && k <= snap_cur_at.back())) {
+            continue;
+        }
+        if (snap_cur_at.empty()) {
+            snap_cur_base = i;
+        } else if (i != snap_cur_base + (int32_t) snap_cur_at.size()) {
+            break; // the slots of one ubatch are consecutive
+        }
+        snap_cur_at.push_back((int32_t) k);
+        mem->snap_pos[i] = snap_req[i];
+    }
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -3115,6 +3200,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // a snapshot request is for this decode only, whatever way it leaves
+    struct snap_reset {
+        llama_context * ctx;
+        ~snap_reset() { ctx->snap_seq = -1; ctx->snap_cur_at.clear(); }
+    } snap_guard { this };
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3368,7 +3459,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        snapshot_plan(ubatch);
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (res) {
+            for (size_t i = 0; i < snap_cur_at.size(); ++i) {
+                snap_ok[snap_cur_base + i] = true;
+            }
+        }
+        snap_cur_at.clear();
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -4106,6 +4204,8 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.snap_at     =*/ snap_cur_at,
+        /*.snap_base   =*/ snap_cur_base,
     };
 }
 
@@ -6583,4 +6683,21 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+int32_t llama_snapshot_max(llama_context * ctx) {
+    return ctx->snapshot_max();
+}
+
+void llama_snapshot_request(llama_context * ctx, llama_seq_id seq_id, const llama_pos * pos, int32_t n) {
+    ctx->snapshot_request(seq_id, pos, n);
+}
+
+bool llama_snapshot_taken(llama_context * ctx, int32_t i) {
+    return ctx->snapshot_taken(i);
+}
+
+void llama_snapshot_select(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+    ctx->snapshot_select(i);
 }

@@ -1288,6 +1288,14 @@ struct server_slot {
     // -1: none pending
     int64_t divergence_n = -1;
 
+    // [in-pass checkpoint] checkpoints taken at a depth inside the batch being decoded, filled from its snapshots
+    struct snap_pending_t {
+        std::shared_ptr<common_prompt_checkpoint> ckpt;
+        llama_pos pos; // the position of the checkpoint's last token
+        int32_t   row; // that token's index in the batch
+    };
+    std::vector<snap_pending_t> snap_pending;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -2304,6 +2312,74 @@ private:
     bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
+
+    // [in-pass checkpoint] snapshots per decode (0 = checkpoints break the batch, as before), and whether the batch
+    // being built holds a slot that takes them
+    int32_t snap_max_n = -1;
+    bool    snap_locked = false;
+
+    int32_t snap_max() {
+        if (snap_max_n >= 0) {
+            return snap_max_n;
+        }
+        snap_max_n = 0;
+        // one ubatch per decode keeps every snapshot of a batch in one graph; the draft's own partial state must
+        // be empty (an MTP layer keeps only rows) and its per-seq state readable at a batch row
+        const bool dft_ok = ctx_dft == nullptr ||
+            llama_state_seq_get_size_ext(ctx_dft, 0, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) == 0;
+        if (llama_n_batch(ctx_tgt) <= llama_n_ubatch(ctx_tgt) && dft_ok && common_speculative_state_by_row(spec.get())) {
+            snap_max_n = std::max(0, llama_snapshot_max(ctx_tgt));
+        }
+        SRV_INF("in-pass checkpoints: %d snapshot(s) per decode%s\n", snap_max_n, snap_max_n == 0 ? " (off: checkpoints break the batch)" : "");
+        return snap_max_n;
+    }
+
+    // ask the decode of [off, off + n) for the snapshots its checkpoints need
+    void request_snap_checkpoints(int32_t off, int32_t n) {
+        std::vector<llama_pos> pos;
+        llama_seq_id seq = -1;
+        for (auto & slot : slots) {
+            for (const auto & e : slot.snap_pending) {
+                if (e.row >= off && e.row < off + n) {
+                    pos.push_back(e.pos);
+                    seq = slot.seq_id;
+                }
+            }
+        }
+        if (!pos.empty()) {
+            llama_snapshot_request(ctx_tgt, seq, pos.data(), (int32_t) pos.size());
+        }
+    }
+
+    // after the decode of [off, off + n): fill the checkpoints from its snapshots; one it did not take is dropped
+    void fill_snap_checkpoints(int32_t off, int32_t n, bool ok) {
+        const auto flags = state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        for (auto & slot : slots) {
+            int32_t i = 0;
+            for (auto it = slot.snap_pending.begin(); it != slot.snap_pending.end(); ) {
+                if (ok && (it->row < off || it->row >= off + n)) {
+                    ++it;
+                    continue; // a later view
+                }
+                auto & cur = *it->ckpt;
+                const bool taken = ok && llama_snapshot_taken(ctx_tgt, i++);
+                if (taken) {
+                    llama_snapshot_select(ctx_tgt, i - 1);
+                    cur.update_tgt(ctx_tgt, slot.seq_id, flags);
+                    llama_snapshot_select(ctx_tgt, -1);
+                    cur.update_dft(ctx_dft, slot.seq_id, flags);
+                    common_speculative_get_state_row(spec.get(), slot.seq_id, it->row - off, cur.data_spec);
+                    SLT_TRC(slot, "filled context checkpoint at n_tokens = %" PRId64 " from an in-pass snapshot (%.3f MiB)\n",
+                            cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                } else {
+                    auto & cks = slot.prompt.checkpoints;
+                    cks.remove_if([&](const auto & c) { return c.get() == it->ckpt.get(); });
+                    SLT_WRN(slot, "dropped the context checkpoint at n_tokens = %" PRId64 ": the decode took no snapshot there\n", cur.n_tokens);
+                }
+                it = slot.snap_pending.erase(it);
+            }
+        }
+    }
 
     bool add_bos_token = true;
 
@@ -8069,7 +8145,9 @@ private:
     static constexpr int64_t CHECKPOINT_EXP_FACTOR = 2;
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    // snap_row >= 0: the depth is inside the batch about to be decoded; the state is filled from the decode's
+    // snapshot of the token at that batch row (fill_snap_checkpoints)
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int32_t snap_row = -1) {
         const int id_task = slot.task->id;
 
         // thin checkpoints exponentially by distance from the tip rather than spacing them uniformly.
@@ -8198,10 +8276,14 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        cur.update_dft(ctx_dft, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.seq_id, cur.data_spec);
+        if (snap_row >= 0) {
+            slot.snap_pending.push_back({ ckpt, pos_max, snap_row });
+        } else {
+            cur.update_tgt(ctx_tgt, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            cur.update_dft(ctx_dft, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.seq_id, cur.data_spec);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -10494,6 +10576,7 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        snap_locked = false;
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
@@ -10929,6 +11012,10 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    if (snap_locked) {
+                        return; // the batch takes in-pass snapshots of another slot's sequence
+                    }
+
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot
@@ -11670,6 +11757,179 @@ private:
                             && n_tokens % params_base.checkpoint_grid == 0;
                     };
 
+                    // [in-pass checkpoint] a checkpoint break inside the prompt ends a segment instead of the batch:
+                    // the decode snapshots the recurrent state there and the checkpoint is filled from it. Only a
+                    // batch of this slot alone, one ubatch wide, and only while there are snapshot slots left
+                    const int64_t   batch_start  = slot.prompt.n_tokens();
+                    const llama_pos live_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
+                    const bool snap_mode = do_checkpoint && !has_mtmd && !wait_shared && alora_scale <= 0.0f &&
+                        n_tokens_prev == 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION && snap_max() > 0;
+                    int64_t seg_start = batch_start;
+
+                    // the checkpoint decision for a batch starting at seg_start, taken when that batch's tokens are in:
+                    // a segment of this batch when the in-pass checkpoints split it (virt), else the batch itself
+                    const auto decide = [&](int64_t seg_start, int64_t seg_len, bool virt) {
+                        GGML_ASSERT(seg_start + seg_len == slot.prompt.n_tokens());
+                        // the number of tokens of the segment
+                        const auto n_tokens_cur = seg_len;
+
+                        const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+
+                        const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+
+                        const bool is_user_start = spans.is_user_start(n_tokens_start);
+                        // a turn's boundary comes from the template's render (chat.cpp), which tokenizes the prefix on
+                        // its own: a BOS either way must not cost the checkpoint, so a couple of tokens of slack
+                        const auto near_turn = [](int64_t at, int64_t turn) {
+                            return turn >= 0 && std::llabs(at - turn) <= 2;
+                        };
+                        const bool is_last_user_message = near_turn(n_tokens_start, last_user_pos);
+                        const bool is_first_user_message = near_turn(n_tokens_start, first_user_pos);
+                        // the preamble's end is not a user start, so nothing else lets a checkpoint be taken there
+                        const bool is_preamble_start = near_turn(n_tokens_start, preamble_pos);
+                        const bool is_reprefill_start = slot.reprefill_from > 0 && near_turn(n_tokens_start, slot.reprefill_from);
+                        // and the end of each message inside the leading block: a fold keeps the prefix before its
+                        // first summary, and that boundary is not a user start either
+                        bool is_lead_end = false;
+                        for (const auto at : spans.lead_ends) {
+                            is_lead_end = is_lead_end || near_turn(n_tokens_start, at);
+                        }
+                        const bool is_sched_start = is_checkpoint_due(n_tokens_start);
+                        const bool is_grid_start = is_grid_point(n_tokens_start);
+                        const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
+
+                        bool do_ck = do_checkpoint;
+
+                        if (slot.prompt.n_tokens() != slot.task->n_tokens()) {
+                            // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+                            // message, is due on the checkpoint_min_step schedule, sits on the grid, or we are near the
+                            // end of the prompt
+                            // [turn-start] or the last user message falls inside this chunk: nothing breaks there unless
+                            // checkpointing is on for the chunk that holds it, and --prefill-chunk cuts a long prefill into
+                            // chunks that start nowhere in particular
+                            const bool reaches_last_user = last_user_pos >= n_tokens_start && last_user_pos < n_tokens_start + n_batch;
+                            // [preamble] and the chunk that holds the end of the preamble, so its break can fire
+                            const bool reaches_preamble_end = preamble_pos >= n_tokens_start && preamble_pos < n_tokens_start + n_batch;
+
+                            // [fold] and the two boundaries that are not a user start and not the preamble's end: the
+                            // break lands the NEXT batch on them, and this gate - which runs before the too-close one
+                            // below that does accept them - dropped the checkpoint before it was taken. Production hit
+                            // exactly this (darwin-1 on rel-27, task 98: `full re-prefill: shared prefix 26038`, and
+                            // the only pin was 54628, the moving end of the leading block): the state at the prefix
+                            // the next fold shares was never created, so the next fold re-prefilled it again
+                            if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
+                                !reaches_last_user && !reaches_preamble_end && !is_reprefill_start && !is_lead_end) {
+                                do_ck = false;
+                            }
+                        }
+
+                        // [in-pass checkpoint] a segment inside the batch: the memory will be where the old batch
+                        // break left it, its last token's position, once the decode has passed it
+                        const auto pos_min = virt ? live_pos_max + (llama_pos) (n_tokens_start - batch_start)
+                                                  : llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.seq_id);
+                        const auto pos_max = virt ? pos_min
+                                                  : llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
+
+                        // nothing to checkpoint yet
+                        // TODO: is this check needed?
+                        if (do_ck && pos_min < 0) {
+                            do_ck = false;
+                        }
+
+                        // do not checkpoint after mtmd chunks
+                        do_ck = do_ck && !has_mtmd;
+
+                        // no need to create checkpoints that are too close together, unless it's the last user message.
+                        // a grid point is exactly checkpoint_min_step past the previous grid point when the two are set
+                        // equal (the default), so it passes on >=: requiring strictly more would drop every other one
+                        do_ck = do_ck && (
+                                slot.prompt.checkpoints.empty() ||
+                                is_last_user_message || is_first_user_message || is_preamble_start || is_reprefill_start ||
+                                is_lead_end || near_prompt_end || is_divergence_start ||
+                                n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
+                                (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
+                        SLT_DBG(slot, "main/do_ck = %s, pos_min = %d, pos_max = %d\n", do_ck ? "yes" : "no", pos_min, pos_max);
+
+                        // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                        //       yet processed and therefore it is not part of the checkpoint.
+                        if (do_ck) {
+                            create_checkpoint(slot, n_tokens_cur, pos_min, pos_max,
+                                    virt ? (int32_t) (n_tokens_prev + n_tokens_start - 1 - batch_start) : -1);
+
+                            if (is_divergence_start && !slot.prompt.checkpoints.empty()) {
+                                // checkpoints are shared and immutable, so the pin lives on the prompt
+                                const auto & cur = slot.prompt.checkpoints.back();
+                                slot.prompt.pinned_n_tokens.push_back(cur->n_tokens);
+                                SLT_INF(slot, "pinned a context checkpoint at the divergence point (n_tokens = %" PRId64 ")\n", cur->n_tokens);
+                            }
+
+                            // [turn-start] the checkpoint at the start of the last user message is where a retry,
+                            // an edit or a regeneration of that turn lands. It belongs to this task, which protects
+                            // it for the reply; the next task's thinning pass used to be free to drop it. Measured
+                            // 2026-09-17: a client that got a 500 recorded nothing and re-sent the conversation
+                            // without its previous reply, so its prompt diverged one exchange back, at 103,866; the
+                            // nearest checkpoint left was 101,544 and 12.3k tokens were re-prefilled. The last two
+                            // turn starts are kept: the current turn's for a retry of it, the previous one's for a
+                            // retry that drops the last exchange.
+                            // keyed on the depth the checkpoint was actually taken at, not on the batch's start: the
+                            // break lands the NEXT batch on the boundary, and a tolerance of a token or two otherwise
+                            // misses it for good
+                            const int64_t made = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
+
+                            // every depth worth pinning: the end of the leading block, the end of each leading
+                            // message (a fold keeps the prefix before its first summary), and the prefix this prompt
+                            // shared with the cached one when the reuse was refused
+                            std::vector<int64_t> pin_want;
+                            for (const auto at : spans.lead_ends) {
+                                pin_want.push_back(at);
+                            }
+                            if (preamble_pos >= 0) {
+                                pin_want.push_back(preamble_pos);
+                            }
+                            if (slot.reprefill_from > 0) {
+                                pin_want.push_back(slot.reprefill_from);
+                            }
+
+                            if (!pin_want.empty() && !slot.prompt.checkpoints.empty() &&
+                                std::find(pin_want.begin(), pin_want.end(), made) != pin_want.end()) {
+                                // the preamble's checkpoint is the deepest state a conversation has, and the one a
+                                // compaction resumes from: pin it so neither the thinning nor the cap takes it. ONE of
+                                // them, replaced only by a strictly lower depth: a pin per turn is a full state per
+                                // turn, and a bound that grows with the conversation is not a bound
+                                auto & pinned = slot.prompt.pinned_n_tokens;
+                                if (std::find(pinned.begin(), pinned.end(), made) == pinned.end()) {
+                                    pinned.push_back(made);
+                                    slot.prompt.preamble_pin = made;
+                                    // two is what a fold and a retry need; more is a state the thinning may never take
+                                    // for every turn of a long session
+                                    std::sort(pinned.begin(), pinned.end());
+                                    while (pinned.size() > 2) {
+                                        pinned.pop_back();
+                                    }
+                                }
+                                SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", made);
+                            }
+
+                            if (near_turn(made, last_user_pos) && !slot.prompt.checkpoints.empty()) {
+                                // checkpoints are shared and immutable, so the mark lives on the prompt
+                                auto & turns = slot.prompt.turn_start_n_tokens;
+                                const int64_t turn_at = slot.prompt.checkpoints.back()->n_tokens;
+                                turns.push_back(turn_at);
+                                SLT_INF(slot, "kept a context checkpoint at the start of the last user turn (n_tokens = %" PRId64 ")\n", turn_at);
+                                if (turns.size() > 2) {
+                                    turns.erase(turns.begin(), turns.end() - 2);
+                                }
+                            }
+                        }
+
+                        if (is_divergence_start || slot.prompt.n_tokens() > slot.divergence_n) {
+                            slot.divergence_n = -1;
+                        }
+                        if (slot.reprefill_from > 0 && slot.prompt.n_tokens() > slot.reprefill_from) {
+                            slot.reprefill_from = -1;
+                        }
+                    };
+
                     // add prompt tokens for processing in the current batch
                     // [scheduler] the chunk this prefill may add: what the batch has left, capped by what the
                     // pool can seat - made room for if it can be, else the prefill waits this tick
@@ -11735,6 +11995,21 @@ private:
                         SRV_DBG("seat %d takes a %d-token chunk: pass %" PRId64 " of a base %" PRId64 "\n",
                                 slot.id, (int) n_chunk, n_prefill_passes, slot.p_prompt_wait_base);
                     }
+                    // true: end the batch here, as before. false: the segment ended and the batch goes on. A batch
+                    // short enough to stay pending in the recurrent state takes no snapshot, so it breaks as before
+                    int32_t n_virt = 0;
+                    const auto seg_break = [&]() -> bool {
+                        const int64_t cur  = slot.prompt.n_tokens();
+                        const int64_t room = std::min<int64_t>({ (int64_t) n_chunk, (int64_t) slot.task->n_tokens() - cur,
+                                (int64_t) n_batch - (int64_t) batch.size() });
+                        if (!snap_mode || n_virt >= snap_max() || cur - batch_start + room <= 16 || room <= 0) {
+                            return true;
+                        }
+                        decide(seg_start, cur - seg_start, seg_start != batch_start);
+                        seg_start = cur;
+                        n_virt++;
+                        return false;
+                    };
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -11780,13 +12055,19 @@ private:
                         // the checkpoint is taken there: the pin's depth is not a user start, so the break below
                         // (keyed on those) never reached it
                         if (do_checkpoint && preamble_pos > 0 && slot.prompt.n_tokens() == preamble_pos) {
-                            break;
+                            if (seg_break()) {
+                                break;
+                            }
+                            continue;
                         }
 
                         // [fold] and where the next variant of this prompt diverges: the prefix this one shared
                         // with what was cached
                         if (do_checkpoint && slot.reprefill_from > 0 && slot.prompt.n_tokens() == slot.reprefill_from) {
-                            break;
+                            if (seg_break()) {
+                                break;
+                            }
+                            continue;
                         }
 
                         if (do_checkpoint) {
@@ -11795,7 +12076,10 @@ private:
                                 at_lead_end = at_lead_end || slot.prompt.n_tokens() == at;
                             }
                             if (at_lead_end) {
-                                break;
+                                if (seg_break()) {
+                                    break;
+                                }
+                                continue;
                             }
                         }
 
@@ -11806,24 +12090,36 @@ private:
 
                             if (pos == last_user_pos || pos == first_user_pos || checkpoints.empty() ||
                                 pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
+                                if (seg_break()) {
+                                    break;
+                                }
+                                continue;
                             }
                         }
 
                         // break on the schedule fallback so that the next batch starts on a checkpoint
                         if (do_checkpoint && is_checkpoint_due(slot.prompt.n_tokens())) {
-                            break;
+                            if (seg_break()) {
+                                break;
+                            }
+                            continue;
                         }
 
                         // break on the grid, for the same reason: the checkpoint is taken at the start of the
                         // next batch, so the batch has to end on the multiple for the checkpoint to land on it
                         if (do_checkpoint && is_grid_point(slot.prompt.n_tokens())) {
-                            break;
+                            if (seg_break()) {
+                                break;
+                            }
+                            continue;
                         }
 
                         // [divergence-checkpoint] break where the prompt diverged from the cached one
                         if (do_checkpoint && slot.divergence_n > 0 && slot.prompt.n_tokens() == slot.divergence_n) {
-                            break;
+                            if (seg_break()) {
+                                break;
+                            }
+                            continue;
                         }
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
@@ -11855,14 +12151,11 @@ private:
                                     break;
                                 }
                             }
-                            if (should_break) {
+                            if (should_break && seg_break()) {
                                 break;
                             }
                         }
                     }
-
-                    // the number of tokens added to the batch for the current slot
-                    const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
                     // the next chunk of this prompt, so a lazily read embedding table can gather its rows while
                     // this batch runs; 16 tokens before it carry the n-gram predecessors
@@ -11877,31 +12170,6 @@ private:
                         }
                         llama_ple_hint(ctx_tgt, slot.seq_id, p_lead, ahead.data(), (int32_t) ahead.size(), p_next - p_lead);
                     }
-
-                    const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
-
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
-                    // a turn's boundary comes from the template's render (chat.cpp), which tokenizes the prefix on
-                    // its own: a BOS either way must not cost the checkpoint, so a couple of tokens of slack
-                    const auto near_turn = [](int64_t at, int64_t turn) {
-                        return turn >= 0 && std::llabs(at - turn) <= 2;
-                    };
-                    const bool is_last_user_message = near_turn(n_tokens_start, last_user_pos);
-                    const bool is_first_user_message = near_turn(n_tokens_start, first_user_pos);
-                    // the preamble's end is not a user start, so nothing else lets a checkpoint be taken there
-                    const bool is_preamble_start = near_turn(n_tokens_start, preamble_pos);
-                    const bool is_reprefill_start = slot.reprefill_from > 0 && near_turn(n_tokens_start, slot.reprefill_from);
-                    // and the end of each message inside the leading block: a fold keeps the prefix before its
-                    // first summary, and that boundary is not a user start either
-                    bool is_lead_end = false;
-                    for (const auto at : spans.lead_ends) {
-                        is_lead_end = is_lead_end || near_turn(n_tokens_start, at);
-                    }
-                    const bool is_sched_start = is_checkpoint_due(n_tokens_start);
-                    const bool is_grid_start = is_grid_point(n_tokens_start);
-                    const bool is_divergence_start = slot.divergence_n > 0 && n_tokens_start == slot.divergence_n;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -11922,128 +12190,11 @@ private:
                         slot.i_batch     = batch.size() - 1;
 
                         slot.init_sampler();
-                    } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message, is due on the checkpoint_min_step schedule, sits on the grid, or we are near the
-                        // end of the prompt
-                        // [turn-start] or the last user message falls inside this chunk: nothing breaks there unless
-                        // checkpointing is on for the chunk that holds it, and --prefill-chunk cuts a long prefill into
-                        // chunks that start nowhere in particular
-                        const bool reaches_last_user = last_user_pos >= n_tokens_start && last_user_pos < n_tokens_start + n_batch;
-                        // [preamble] and the chunk that holds the end of the preamble, so its break can fire
-                        const bool reaches_preamble_end = preamble_pos >= n_tokens_start && preamble_pos < n_tokens_start + n_batch;
-
-                        // [fold] and the two boundaries that are not a user start and not the preamble's end: the
-                        // break lands the NEXT batch on them, and this gate - which runs before the too-close one
-                        // below that does accept them - dropped the checkpoint before it was taken. Production hit
-                        // exactly this (darwin-1 on rel-27, task 98: `full re-prefill: shared prefix 26038`, and
-                        // the only pin was 54628, the moving end of the leading block): the state at the prefix
-                        // the next fold shares was never created, so the next fold re-prefilled it again
-                        if (!is_user_start && !near_prompt_end && !is_sched_start && !is_divergence_start && !is_grid_start &&
-                            !reaches_last_user && !reaches_preamble_end && !is_reprefill_start && !is_lead_end) {
-                            do_checkpoint = false;
-                        }
                     }
 
-                    const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.seq_id);
-                    const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.seq_id);
-
-                    // nothing to checkpoint yet
-                    // TODO: is this check needed?
-                    if (do_checkpoint && pos_min < 0) {
-                        do_checkpoint = false;
-                    }
-
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
-
-                    // no need to create checkpoints that are too close together, unless it's the last user message.
-                    // a grid point is exactly checkpoint_min_step past the previous grid point when the two are set
-                    // equal (the default), so it passes on >=: requiring strictly more would drop every other one
-                    do_checkpoint = do_checkpoint && (
-                            slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || is_first_user_message || is_preamble_start || is_reprefill_start ||
-                            is_lead_end || near_prompt_end || is_divergence_start ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step ||
-                            (is_grid_start && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step));
-                    SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
-
-                    // note: we create the checkpoint before calling llama_decode(), so the current batch is not
-                    //       yet processed and therefore it is not part of the checkpoint.
-                    if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
-
-                        if (is_divergence_start && !slot.prompt.checkpoints.empty()) {
-                            // checkpoints are shared and immutable, so the pin lives on the prompt
-                            const auto & cur = slot.prompt.checkpoints.back();
-                            slot.prompt.pinned_n_tokens.push_back(cur->n_tokens);
-                            SLT_INF(slot, "pinned a context checkpoint at the divergence point (n_tokens = %" PRId64 ")\n", cur->n_tokens);
-                        }
-
-                        // [turn-start] the checkpoint at the start of the last user message is where a retry,
-                        // an edit or a regeneration of that turn lands. It belongs to this task, which protects
-                        // it for the reply; the next task's thinning pass used to be free to drop it. Measured
-                        // 2026-09-17: a client that got a 500 recorded nothing and re-sent the conversation
-                        // without its previous reply, so its prompt diverged one exchange back, at 103,866; the
-                        // nearest checkpoint left was 101,544 and 12.3k tokens were re-prefilled. The last two
-                        // turn starts are kept: the current turn's for a retry of it, the previous one's for a
-                        // retry that drops the last exchange.
-                        // keyed on the depth the checkpoint was actually taken at, not on the batch's start: the
-                        // break lands the NEXT batch on the boundary, and a tolerance of a token or two otherwise
-                        // misses it for good
-                        const int64_t made = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens;
-
-                        // every depth worth pinning: the end of the leading block, the end of each leading
-                        // message (a fold keeps the prefix before its first summary), and the prefix this prompt
-                        // shared with the cached one when the reuse was refused
-                        std::vector<int64_t> pin_want;
-                        for (const auto at : spans.lead_ends) {
-                            pin_want.push_back(at);
-                        }
-                        if (preamble_pos >= 0) {
-                            pin_want.push_back(preamble_pos);
-                        }
-                        if (slot.reprefill_from > 0) {
-                            pin_want.push_back(slot.reprefill_from);
-                        }
-
-                        if (!pin_want.empty() && !slot.prompt.checkpoints.empty() &&
-                            std::find(pin_want.begin(), pin_want.end(), made) != pin_want.end()) {
-                            // the preamble's checkpoint is the deepest state a conversation has, and the one a
-                            // compaction resumes from: pin it so neither the thinning nor the cap takes it. ONE of
-                            // them, replaced only by a strictly lower depth: a pin per turn is a full state per
-                            // turn, and a bound that grows with the conversation is not a bound
-                            auto & pinned = slot.prompt.pinned_n_tokens;
-                            if (std::find(pinned.begin(), pinned.end(), made) == pinned.end()) {
-                                pinned.push_back(made);
-                                slot.prompt.preamble_pin = made;
-                                // two is what a fold and a retry need; more is a state the thinning may never take
-                                // for every turn of a long session
-                                std::sort(pinned.begin(), pinned.end());
-                                while (pinned.size() > 2) {
-                                    pinned.pop_back();
-                                }
-                            }
-                            SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", made);
-                        }
-
-                        if (near_turn(made, last_user_pos) && !slot.prompt.checkpoints.empty()) {
-                            // checkpoints are shared and immutable, so the mark lives on the prompt
-                            auto & turns = slot.prompt.turn_start_n_tokens;
-                            const int64_t turn_at = slot.prompt.checkpoints.back()->n_tokens;
-                            turns.push_back(turn_at);
-                            SLT_INF(slot, "kept a context checkpoint at the start of the last user turn (n_tokens = %" PRId64 ")\n", turn_at);
-                            if (turns.size() > 2) {
-                                turns.erase(turns.begin(), turns.end() - 2);
-                            }
-                        }
-                    }
-
-                    if (is_divergence_start || slot.prompt.n_tokens() > slot.divergence_n) {
-                        slot.divergence_n = -1;
-                    }
-                    if (slot.reprefill_from > 0 && slot.prompt.n_tokens() > slot.reprefill_from) {
-                        slot.reprefill_from = -1;
+                    decide(seg_start, slot.prompt.n_tokens() - seg_start, seg_start != batch_start);
+                    if (!slot.snap_pending.empty()) {
+                        snap_locked = true; // the snapshots are of one sequence, so the batch is this slot's alone
                     }
                 }
 
@@ -12206,6 +12357,7 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        request_snap_checkpoints(off, batch.view.size());
         queue_tasks.yield_to_queue([&]() {
             const int64_t t_l0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
@@ -12218,6 +12370,7 @@ private:
         });
 
         if (ret != 0) {
+            fill_snap_checkpoints(off, batch.view.size(), false);
             if (ret == 1) {
                 // [scheduler] the batch was admitted against the memory's own count of free cells (pool_admit);
                 // the KV refusing it anyway is a bug in that accounting, not a signal to repair the batch.
@@ -12303,6 +12456,9 @@ private:
                 SRV_WRN("%s", "failed to process speculative batch - continuing without speculation for this batch\n");
             }
         }
+
+        // the draft read its rows of this batch above; the checkpoints inside it read theirs before the next decode
+        fill_snap_checkpoints(off, batch.view.size(), true);
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {

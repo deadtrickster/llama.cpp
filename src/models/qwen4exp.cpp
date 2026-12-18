@@ -2145,6 +2145,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_direct(
         ggml_tensor * cell = ggml_view_3d(ctx0, hist_all, channels, n_dst, n_seqs,
                 hist_all->nb[1], hist_all->nb[2], mctx_cur->get_head()*hist_all->nb[2]);
 
+        // [in-pass checkpoint] read before the op writes the cell in place
+        if (!snap_at.empty() && n_dst == state_cols) {
+            ggml_tensor * win = ggml_get_rows(ctx0, hist, inp->rep_cols_r);
+            build_snap_window_split(ggml_reshape_2d(ctx0, win, channels, state_cols),
+                    ggml_reshape_2d(ctx0, x, channels, n_seq_tokens), state_cols, mctx_cur->get_snap_r_l(il), false);
+        }
+
         return ggml_ssm_conv_state(ctx0, x, conv_kernel, hist, inp->rep_cols_r, cell);
     }
 
@@ -2168,6 +2175,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_direct(
     ggml_tensor * cell = ggml_view_3d(ctx0, conv_states_all, state_cols, channels, n_seqs,
             state_cols*esz, conv_states_all->nb[1], mctx_cur->get_head()*conv_states_all->nb[1]);
     GGML_ASSERT(cell->nb[1] == state->nb[1] && cell->nb[2] == state->nb[2]);   // the op wants past's layout
+
+    // [in-pass checkpoint] read before the op writes the cell in place
+    if (!snap_at.empty()) {
+        build_snap_window_split(ggml_reshape_2d(ctx0, state, state_cols, channels),
+                ggml_reshape_2d(ctx0, x, channels, n_seq_tokens), state_cols, mctx_cur->get_snap_r_l(il), true);
+    }
 
     return ggml_ssm_conv_state(ctx0, x, conv_kernel, state, nullptr, cell);
 }
@@ -2205,6 +2218,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     cb(state, "conv_state_at", il);
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
+
+    if (!snap_at.empty()) {
+        const auto * m = inp->mctx;
+        ggml_tensor * snap = conv_states_all == m->get_r_l(il) ? m->get_snap_r_l(il)
+                           : conv_states_all == m->get_p_l(il) ? m->get_snap_p_l(il) : nullptr;
+        build_snap_window(conv_input, state_cols, snap, true);
+    }
 
     build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
 
