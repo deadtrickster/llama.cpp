@@ -3032,6 +3032,13 @@ static std::string ggml_cuda_node_timing_tag(const ggml_tensor * node) {
     }
     if (node->op == GGML_OP_MUL_MAT_ID && node->src[2] != nullptr) {
         t += "/t" + std::to_string(node->src[2]->ne[1]); // routed token rows (verify 5, draft 1)
+    } else if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_cuda_node_timing_level() >= 2 && node->src[1] != nullptr) {
+        // KV cells rounded up to a power of two, so the cost per context depth is one row
+        int64_t kv = 1;
+        while (kv < node->src[1]->ne[1]) {
+            kv *= 2;
+        }
+        t += "/q" + std::to_string(node->src[0]->ne[1]) + "/kv" + std::to_string(kv);
     } else if (node->op == GGML_OP_MUL_MAT && node->src[1] != nullptr) {
         t += "/r" + std::to_string(node->src[1]->ne[1]);
         // level 2 splits the dense matmuls by weight shape, which is what a kernel route keys on
