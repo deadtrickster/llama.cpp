@@ -12135,15 +12135,16 @@ private:
                         //  - 30, with the grid on: the tip checkpoint sits above a request that diverges inside
                         //    the last few tokens, which then cannot use it and falls back to the last grid point
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        // with the grid on, the n_ubatch-deep one is a whole extra weight-bound pass per prompt for a
-                        // depth the grid already bounds; LLAMA_SERVER_CKPT_UB_TAIL=1 keeps it
+                        // with the grid on and no in-pass checkpoints, the n_ubatch-deep one is a whole extra
+                        // weight-bound pass per prompt for a depth the grid already bounds; LLAMA_SERVER_CKPT_UB_TAIL=1
+                        // keeps it
                         if (do_checkpoint) {
                             static const bool ub_tail = getenv("LLAMA_SERVER_CKPT_UB_TAIL") != nullptr;
                             int checkpoint_offsets[3] = { 4 + n_ubatch, 4, 0 };
                             int n_offsets = 2;
                             if (params_base.checkpoint_grid > 0) {
                                 checkpoint_offsets[n_offsets++] = 30;
-                                if (!ub_tail) {
+                                if (!ub_tail && snap_max() == 0) {
                                     checkpoint_offsets[0] = 30;
                                     n_offsets--;
                                 }
