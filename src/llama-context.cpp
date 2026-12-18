@@ -6003,10 +6003,10 @@ bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
 }
 
-void llama_ple_hint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, const llama_token * tokens, int32_t n_tokens) {
+void llama_ple_hint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, const llama_token * tokens, int32_t n_tokens, int32_t n_lead) {
     const llama_model & model = ctx->get_model();
     if (model.ple_prefetch && model.arch == LLM_ARCH_QWEN4EXP) {
-        llama_qwen4exp_ple_hint(model, seq_id, pos0, tokens, n_tokens);
+        llama_qwen4exp_ple_hint(model, seq_id, pos0, tokens, n_tokens, n_lead);
     }
 }
 

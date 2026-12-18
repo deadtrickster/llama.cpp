@@ -313,29 +313,23 @@ llama_pread_prefetch::~llama_pread_prefetch() {
 }
 
 void llama_pread_prefetch::finish(job & j) {
-    if (!j.started) {
-        j.rows.resize(j.ids.size() * ne0);
-        src.gather_f32(j.ids.data(), j.ids.size(), j.rows.data());
-        j.started = true;
-    }
     if (j.th.joinable()) {
         j.th.join();
     }
 }
 
 void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t> && ids, int64_t n) {
+    GGML_ASSERT(ids.size() == (size_t) n * n_per_pos);
     const int32_t p1 = p0 + (int32_t) n;
 
-    // a queued range of seq that starts later, or disagrees with these ids where they overlap, is stale
+    // a queued range of seq that disagrees with these ids where they overlap is stale
     for (size_t i = 0; i < jobs.size();) {
         job & j = *jobs[i];
         bool stale = false;
-        if (j.seq == seq && j.p1 > p0) {
-            stale = j.p0 > p0;
-            if (!stale) {
-                const size_t len = (size_t) (std::min(j.p1, p1) - p0) * n_per_pos;
-                stale = std::memcmp(j.ids.data() + (size_t) (p0 - j.p0) * n_per_pos, ids.data(), len * sizeof(int32_t)) != 0;
-            }
+        const int32_t o0 = std::max(j.p0, p0), o1 = std::min(j.p1, p1);
+        if (j.seq == seq && o0 < o1) {
+            stale = std::memcmp(j.ids.data() + (size_t) (o0 - j.p0) * n_per_pos, ids.data() + (size_t) (o0 - p0) * n_per_pos,
+                                (size_t) (o1 - o0) * n_per_pos * sizeof(int32_t)) != 0;
         }
         if (stale) {
             finish(j);
@@ -356,7 +350,14 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t
             }
         }
     }
-    if (start >= p1) {
+    // and the new job stops where a queued one starts
+    int32_t end = p1;
+    for (const auto & j : jobs) {
+        if (j->seq == seq && j->p0 > start && j->p0 < end) {
+            end = j->p0;
+        }
+    }
+    if (start >= end) {
         return;
     }
 
@@ -369,8 +370,8 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t
     auto j = std::make_unique<job>();
     j->seq = seq;
     j->p0  = start;
-    j->p1  = p1;
-    j->ids.assign(ids.begin() + (size_t) (start - p0) * n_per_pos, ids.end());
+    j->p1  = end;
+    j->ids.assign(ids.begin() + (size_t) (start - p0) * n_per_pos, ids.begin() + (size_t) (end - p0) * n_per_pos);
     jobs.push_back(std::move(j));
 }
 
@@ -399,9 +400,10 @@ std::vector<int32_t> llama_pread_prefetch::take(int32_t seq, const int32_t * pos
     for (int64_t k = 0; k < n; ++k) {
         const int32_t p = pos[k];
         if (!cur || p < cur->p0 || p >= cur->p1) {
+            // a job not started yet is not run here: its whole range would be read inline
             cur = nullptr;
             for (auto & j : jobs) {
-                if (j->seq == seq && p >= j->p0 && p < j->p1) {
+                if (j->seq == seq && j->started && p >= j->p0 && p < j->p1) {
                     cur = j.get();
                     break;
                 }
@@ -441,7 +443,7 @@ std::vector<int32_t> llama_pread_prefetch::take(int32_t seq, const int32_t * pos
         const int32_t p = pos[k];
         if (!cur || p < cur->p0 || p >= cur->p1) {
             for (auto & j : jobs) {
-                if (j->seq == seq && p >= j->p0 && p < j->p1) {
+                if (j->seq == seq && j->started && p >= j->p0 && p < j->p1) {
                     cur = j.get();
                     break;
                 }

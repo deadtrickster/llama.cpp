@@ -1969,7 +1969,7 @@ static void qwen4exp_ple_ids(const llama_hparams & hparams, llama_token tok, con
     }
 }
 
-void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n) {
+void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead) {
     auto * pf = model.ple_prefetch.get();
     if (!pf || n <= 0) {
         return;
@@ -1979,7 +1979,7 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
     const int64_t n_heads = hparams.ple_n_heads;
 
     // a position needs its predecessors in the hint, unless they fall before the sequence start
-    const int64_t first = pos0 == 0 ? 0 : n_prev;
+    const int64_t first = std::max<int64_t>(n_lead, pos0 == 0 ? 0 : n_prev);
     if (first >= n) {
         return;
     }
