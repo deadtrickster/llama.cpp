@@ -2846,39 +2846,53 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
 }
 
 // MUL_MAT(hc_up) -> (views) -> DSV4_HC_PRE gated over its output: one GEMM with the stream mean as epilogue
+static int hc_pg_fail(int why, const ggml_cgraph * cgraph, int i) {
+    static const bool dbg = getenv("GGML_HIP_HC_PRE_GEMM_DEBUG") != nullptr;
+    static int counts[16] = {};
+    if (dbg && why < 16 && counts[why]++ < 3) {
+        std::string seq;
+        for (int q = i; q < std::min(cgraph->n_nodes, i + 6); ++q) {
+            seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
+        }
+        GGML_LOG_INFO("hc_pre_gemm: no fuse, reason %d: %s\n", why, seq.c_str());
+    }
+    return 0;
+}
+
 static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * mm = cgraph->nodes[i];
     if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0) {
         return 0;
     }
+    const bool is_hc_up = mm->src[0]->ne[0] == 320 && strncmp(mm->name, "hc_gate", 7) == 0;
     int j = i + 1;
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
         ++j;
     }
     if (j >= cgraph->n_nodes) {
-        return 0;
+        return is_hc_up ? hc_pg_fail(1, cgraph, i) : 0;
     }
     ggml_tensor * pre = cgraph->nodes[j];
     if (pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || !(pre->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-        return 0;
+        return is_hc_up ? hc_pg_fail(2, cgraph, i) : 0;
     }
     const ggml_tensor * g = pre->src[1];
     if (!(g == mm || (g->view_src == mm && g->view_offs == 0 && ggml_is_contiguous(g)))) {
-        return 0;
+        return is_hc_up ? hc_pg_fail(3, cgraph, i) : 0;
     }
     if (!ggml_node_has_n_uses(cgraph, i, 1) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-        return 0;
+        return is_hc_up ? hc_pg_fail(4, cgraph, i) : 0;
     }
     for (int q = i + 1; q < j; ++q) {
         if (cgraph->nodes[q] == g && (ggml_node_get_use_count(cgraph, q) != 1 || (g->flags & GGML_TENSOR_FLAG_OUTPUT))) {
-            return 0;
+            return is_hc_up ? hc_pg_fail(5, cgraph, i) : 0;
         }
     }
     if (ggml_cuda_tensors_overlap(pre, pre->src[0]) || ggml_cuda_tensors_overlap(pre, mm->src[1])) {
-        return 0;
+        return is_hc_up ? hc_pg_fail(6, cgraph, i) : 0;
     }
     if (!ggml_cuda_mul_mat_hc_pre_gemm(*cuda_ctx, mm, pre)) {
-        return 0;
+        return is_hc_up ? hc_pg_fail(7, cgraph, i) : 0;
     }
     return j - i;
 }
