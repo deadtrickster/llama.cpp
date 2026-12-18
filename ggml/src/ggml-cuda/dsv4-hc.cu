@@ -436,6 +436,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+    if (ggml_cuda_hc_xn_find(ctx.device, dst->src[0]->data) != nullptr) {
+        GGML_ABORT("HC_XN_SKIP: HC_PRE reads an xn the fused norm did not write (the upmix declined)");
+    }
     // the fused weights chain is F32 only
     GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {
@@ -543,7 +546,7 @@ template <bool with_post>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
-        float * __restrict__ xn, float * __restrict__ inj, half * __restrict__ xh, int64_t ldh,
+        float * __restrict__ xn, float * __restrict__ inj, half * __restrict__ xh, int64_t ldh, float * __restrict__ rs,
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
         int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
     constexpr int HC = DSV4_HC;
@@ -581,6 +584,9 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
         __syncthreads();
         const float scale = rsqrtf(tmp / n_embd + eps);
+        if (rs != nullptr && tid == 0) {
+            rs[it*HC + s] = scale;
+        }
         if (active) {
             const float4 m = ((const float4 *) (w_norm + s*n_embd))[tid];
             float4 o = make_float4(scale*r.x, scale*r.y, scale*r.z, scale*r.w);
@@ -588,7 +594,9 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
             o.y *= m.y;
             o.z *= m.z;
             o.w *= m.w;
-            ((float4 *) (xn + s*sn1 + it*sn2))[tid] = o;
+            if (rs == nullptr) {
+                ((float4 *) (xn + s*sn1 + it*sn2))[tid] = o;
+            }
             if (xh != nullptr) {
                 // the STRATA_DENSE_Q8ACT conversion of xn: per 32 values (8 lanes) d = amax/127, f16(d*round(x/d))
                 float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
@@ -628,7 +636,7 @@ static bool hc_ni_reject(int why) {
 
 bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
         const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
-        const ggml_tensor * scale_node) {
+        const ggml_tensor * scale_node, bool skip_xn) {
     const ggml_tensor * res    = post_node ? post_node->src[1] : rms->src[0];
     const ggml_tensor * x      = post_node ? post_node->src[0] : nullptr;
     const ggml_tensor * post   = post_node ? gate_scale_out->src[0]->src[0] : nullptr;
@@ -679,12 +687,30 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
         xh = nullptr;
     }
 
+    // GGML_HIP_HC_XN_SKIP: xn stays unwritten, its readers recompute it from the residual and the rsqrt scales
+    float * rs = nullptr;
+    if (skip_xn && xh != nullptr) {
+        rs = ggml_cuda_hc_xn_rs(ctx, nt);
+        ggml_cuda_hc_xn_skip sk;
+        sk.xn     = mul->data;
+        sk.R      = post_node ? (const float *) post_node->data : (const float *) res->data;
+        sk.sr1    = post_node ? (int64_t) (post_node->nb[1]/4) : (int64_t) (res->nb[1]/4);
+        sk.sr2    = post_node ? (int64_t) (post_node->nb[2]/4) : (int64_t) (res->nb[2]/4);
+        sk.rs     = rs;
+        sk.w      = (const float *) w_norm->data;
+        sk.n_embd = n_embd;
+        sk.nt     = nt;
+        ggml_cuda_hc_xn_set(ctx.device, sk);
+    } else {
+        ggml_cuda_hc_xn_set(ctx.device, {});
+    }
+
     const dim3 grid((unsigned) nt, 1, 1);
     auto k = post_node ? dsv4_hc_norm_inject<true> : dsv4_hc_norm_inject<false>;
     k<<<grid, 1024, 0, ctx.stream()>>>(
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
             post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
-            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, (int) n_embd,
+            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, (int) n_embd,
             x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
             post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
             post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,

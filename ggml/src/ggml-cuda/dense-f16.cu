@@ -603,10 +603,11 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
 // never written. A lane ends with all 4 streams of its (token, column); same f16 operands and k order as bk64.
 constexpr int UM_T = 256, UM_D = 16, UM_HC = 4;
 
-template <int K>
+template <int K, bool SKIP>
 __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restrict__ X, int ldx,
         const block_q8_0 * __restrict__ W, int n_embd, const float * __restrict__ XN, int64_t sxn1, int64_t sxn2,
-        float * __restrict__ Y, int64_t ldy, int M, float scale) {
+        float * __restrict__ Y, int64_t ldy, int M, float scale, const float * __restrict__ rs,
+        const float * __restrict__ wn) {
 #if DENSE_F16_GFX11
     constexpr int LD = K + 8, BPR = K / 32;
     __shared__ __align__(16) _Float16 sB[UM_HC * UM_D][LD];
@@ -649,13 +650,16 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < UM_HC; ++c) {
-            sum += xr[c * sxn1] * (1.0f / (1.0f + expf(-acc[c][e])));
+            // SKIP: XN is the residual R, and xn = (rs * R) * w_norm as the fused norm computes it
+            const float xv = SKIP ? (rs[(int64_t) t * UM_HC + c] * xr[c * sxn1]) * wn[(int64_t) c * n_embd + d] : xr[c * sxn1];
+            sum += xv * (1.0f / (1.0f + expf(-acc[c][e])));
         }
         Y[(int64_t) t * ldy + d] = scale * sum;
     }
 #else
     GGML_UNUSED(X); GGML_UNUSED(ldx); GGML_UNUSED(W); GGML_UNUSED(n_embd); GGML_UNUSED(XN); GGML_UNUSED(sxn1);
     GGML_UNUSED(sxn2); GGML_UNUSED(Y); GGML_UNUSED(ldy); GGML_UNUSED(M); GGML_UNUSED(scale);
+    GGML_UNUSED(rs); GGML_UNUSED(wn);
     NO_DEVICE_CODE;
 #endif
 }
@@ -733,6 +737,41 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
     sl.K   = K;
     return sl.buf;
 #endif
+}
+
+bool ggml_cuda_hc_xn_skip_on() {
+    static const bool on = env_flag_on("GGML_HIP_HC_XN_SKIP") && env_flag_on("GGML_HIP_HC_UPMIX") &&
+                           env_flag_on("GGML_HIP_HC_NORM_XF16") && strata_dense_enabled() && strata_dense_q8act();
+    return on;
+}
+
+static ggml_cuda_hc_xn_skip & hc_xn_slot(int device) {
+    static ggml_cuda_hc_xn_skip slots[GGML_CUDA_MAX_DEVICES];
+    return slots[device];
+}
+
+float * ggml_cuda_hc_xn_rs(ggml_backend_cuda_context & ctx, int64_t nt) {
+    static float * buf[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t  cap[GGML_CUDA_MAX_DEVICES] = {};
+    const size_t need = (size_t) nt * 4 * sizeof(float);
+    if (cap[ctx.device] < need) {
+        if (buf[ctx.device]) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(buf[ctx.device]));
+        }
+        CUDA_CHECK(cudaMalloc((void **) &buf[ctx.device], need));
+        cap[ctx.device] = need;
+    }
+    return buf[ctx.device];
+}
+
+void ggml_cuda_hc_xn_set(int device, const ggml_cuda_hc_xn_skip & s) {
+    hc_xn_slot(device) = s;
+}
+
+const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(int device, const void * xn) {
+    const ggml_cuda_hc_xn_skip & s = hc_xn_slot(device);
+    return s.xn != nullptr && s.xn == xn ? &s : nullptr;
 }
 
 // GGML_HIP_DENSE_F16_DEBUG=1: log every dispatch instead of once per shape.
@@ -902,6 +941,8 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
         if (strata_dense_q8act() && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K) {
             x_use  = sl.buf;
             sl.src = nullptr;
+        } else if (ggml_cuda_hc_xn_find(ctx.device, src1->data) != nullptr) {
+            GGML_ABORT("HC_XN_SKIP: the GEMM over xn did not get the f16 copy");
         } else if (strata_dense_q8act()) {
             cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
                     (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
@@ -1139,6 +1180,24 @@ bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_t
 
 #if DENSE_F16_GFX11_HOST
 // GGML_HIP_HC_UPMIX: kernel_hc_upmix for the darwin shape (hc 4, K 320); everything else keeps its path
+static bool hc_upmix_shape_ok(const ggml_tensor * mm, const ggml_tensor * pre) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * xn   = pre->src[0];
+    const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
+    const int64_t n_embd = xn->ne[0], hc = xn->ne[1];
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
+            xn->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (K != 320 || hc != UM_HC || N != hc * n_embd || n_embd % 64 != 0 || M < 64 || M > 65535 * UM_T || xn->ne[2] != M ||
+            pre->ne[0] != n_embd || pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    return src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, K) && src1->nb[0] == sizeof(float) && src1->nb[1] % 32 == 0 &&
+           xn->nb[0] == sizeof(float) && xn->nb[1] == n_embd * sizeof(float) && pre->nb[0] == sizeof(float);
+}
+
 static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * pre) {
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
@@ -1161,15 +1220,35 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
     cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
             (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
     const dim3 grid((unsigned) (n_embd / UM_D), (unsigned) ((M + UM_T - 1) / UM_T));
-    dense_log("strata-dense-upmix", N, K, M, "upmix", grid.x * grid.y);
-    kernel_hc_upmix<320><<<grid, 512, 0, stream>>>(
-            (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
-            (const float *) xn->data, xn->nb[1] / sizeof(float), xn->nb[2] / sizeof(float),
-            (float *) pre->data, pre->nb[1] / sizeof(float), (int) M, ggml_get_op_params_f32(pre, 0));
+    const ggml_cuda_hc_xn_skip * sk = ggml_cuda_hc_xn_find(ctx.device, xn->data);
+    dense_log("strata-dense-upmix", N, K, M, sk ? "upmix-rs" : "upmix", grid.x * grid.y);
+    if (sk) {
+        GGML_ASSERT(sk->nt == M && sk->n_embd == n_embd);
+        kernel_hc_upmix<320, true><<<grid, 512, 0, stream>>>(
+                (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
+                sk->R, sk->sr1, sk->sr2, (float *) pre->data, pre->nb[1] / sizeof(float), (int) M,
+                ggml_get_op_params_f32(pre, 0), sk->rs, sk->w);
+        ggml_cuda_hc_xn_set(ctx.device, {});
+    } else {
+        kernel_hc_upmix<320, false><<<grid, 512, 0, stream>>>(
+                (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
+                (const float *) xn->data, xn->nb[1] / sizeof(float), xn->nb[2] / sizeof(float),
+                (float *) pre->data, pre->nb[1] / sizeof(float), (int) M, ggml_get_op_params_f32(pre, 0), nullptr, nullptr);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
 #endif // DENSE_F16_GFX11_HOST
+
+bool ggml_cuda_hc_upmix_takes(const ggml_tensor * mm, const ggml_tensor * pre, int cc) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(mm); GGML_UNUSED(pre); GGML_UNUSED(cc);
+    return false;
+#else
+    return env_flag_on("GGML_HIP_HC_UPMIX") && strata_dense_enabled() && strata_dense_q8act() && GGML_CUDA_CC_IS_RDNA3(cc) &&
+           ggml_get_op_params_i32(pre, 1) != 0 && hc_upmix_shape_ok(mm, pre);
+#endif
+}
 
 // GGML_HIP_DENSE_DOT (off by default): a tiny-N F32 MUL_MAT goes to the dot kernel above. The
 // kernel is plain FMA with no matrix instruction, so any HIP device takes it.
