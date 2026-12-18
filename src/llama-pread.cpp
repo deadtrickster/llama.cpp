@@ -40,6 +40,16 @@ constexpr size_t LAZY_PREAD_DIRECT_MIN = 64ull * 1024;
 // the aligned bounce grows to this; a span larger than it is served buffered instead
 constexpr size_t LAZY_PREAD_BOUNCE_MAX = 32ull * 1024 * 1024;
 
+// LLAMA_PREAD_WILLNEED=1: before a gather reads its rows one by one, every buffered run is announced with
+// POSIX_FADV_WILLNEED, so a cold page cache is filled by many reads in flight instead of one at a time
+bool lazy_pread_willneed() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_PREAD_WILLNEED");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 } // namespace
 
 #ifdef _WIN32
@@ -141,6 +151,30 @@ void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
     std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return ids[a] < ids[b]; });
 
     const lazy_pread_io io_mode = lazy_pread_io_mode();
+
+    if (lazy_pread_willneed() && io_mode != lazy_pread_io::direct) {
+        const size_t page = 4096;
+        size_t       hint_lo = 0, hint_hi = 0; // the pending page span, merged while runs touch it
+        for (size_t k = 0; k < n; ++k) {
+            if (k > 0 && ids[ord[k]] == ids[ord[k - 1]]) {
+                continue;
+            }
+            const size_t offs = base_offs + (size_t) ids[ord[k]] * row_bytes;
+            const size_t lo = offs & ~(page - 1), hi = (offs + row_bytes + page - 1) & ~(page - 1);
+            if (hint_hi != 0 && lo <= hint_hi) {
+                hint_hi = std::max(hint_hi, hi);
+                continue;
+            }
+            if (hint_hi != 0) {
+                posix_fadvise(fd, (off_t) hint_lo, (off_t) (hint_hi - hint_lo), POSIX_FADV_WILLNEED);
+            }
+            hint_lo = lo;
+            hint_hi = hi;
+        }
+        if (hint_hi != 0) {
+            posix_fadvise(fd, (off_t) hint_lo, (off_t) (hint_hi - hint_lo), POSIX_FADV_WILLNEED);
+        }
+    }
 
     size_t i = 0;
     while (i < n) {
