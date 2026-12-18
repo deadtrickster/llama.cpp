@@ -138,8 +138,15 @@ void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
     // per-thread scratch: the ids' order, staging for merged runs, and the aligned O_DIRECT bounce
     thread_local std::vector<int32_t> ord;
     thread_local std::vector<uint8_t> runbuf;
-    thread_local uint8_t * bounce     = nullptr;
-    thread_local size_t    bounce_cap = 0;
+    // freed at thread exit: the prefetch and split gathers run on short-lived threads
+    struct bounce_buf {
+        uint8_t * p   = nullptr;
+        size_t    cap = 0;
+        ~bounce_buf() { free(p); }
+    };
+    thread_local bounce_buf bb;
+    uint8_t * & bounce     = bb.p;
+    size_t    & bounce_cap = bb.cap;
 
     ord.resize(n);
     for (size_t i = 0; i < n; ++i) {
@@ -265,6 +272,29 @@ void llama_pread_rows::gather(const int32_t * /*ids*/, size_t /*n*/, void * /*ds
 }
 
 #endif
+
+void llama_pread_rows::gather_f32_par(const int32_t * ids, size_t n, float * dst) {
+    static const int n_threads = [] {
+        const char * e = std::getenv("LLAMA_PLE_GATHER_THREADS");
+        return e ? std::max(1, std::atoi(e)) : 1;
+    }();
+    if (n_threads == 1 || n < 1024) {
+        gather_f32(ids, n, dst);
+        return;
+    }
+    std::vector<std::thread> th;
+    const size_t per = (n + n_threads - 1) / n_threads;
+    for (int t = 1; t < n_threads; ++t) {
+        const size_t a = t * per, b = std::min(n, a + per);
+        if (a < b) {
+            th.emplace_back([this, ids, dst, a, b] { gather_f32(ids + a, b - a, dst + a * ne0); });
+        }
+    }
+    gather_f32(ids, std::min(n, per), dst);
+    for (auto & t : th) {
+        t.join();
+    }
+}
 
 int llama_pread_prefetch::mode() {
     static const int m = [] {
