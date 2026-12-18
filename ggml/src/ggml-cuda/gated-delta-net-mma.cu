@@ -463,8 +463,15 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
+        // GGML_HIP_GDN_MMA_MIN: the chunked kernel from this many tokens (default 2048);
+        // GGML_HIP_GDN_V32=1: 32-column value slices, four blocks per head instead of two
+        static const int  min_tokens = getenv("GGML_HIP_GDN_MMA_MIN") ? atoi(getenv("GGML_HIP_GDN_MMA_MIN")) : 2048;
+        static const bool v32        = getenv("GGML_HIP_GDN_V32") != nullptr && atoi(getenv("GGML_HIP_GDN_V32")) != 0;
+        if (a.n_tokens < min_tokens) {
             return gdn_path::ar;
+        }
+        if (v32) {
+            return init<T, 16, 32>(device) ? gdn_path::slice32_one_block : gdn_path::ar;
         }
         return init<T, 16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
     }
@@ -536,7 +543,11 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
     }
 #ifdef GGML_USE_HIP
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    if (path == gdn_path::slice32_one_block) {
+        gdn_single<T, 16, 32><<<a.H * a.n_seqs * 4, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 32>), stream>>>(a);
+    } else {
+        gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    }
 #else
     if (path == gdn_path::slice32_two_blocks) {
         gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
