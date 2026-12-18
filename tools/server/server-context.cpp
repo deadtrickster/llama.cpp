@@ -8484,6 +8484,68 @@ private:
     // from the tip than the one after it. 2 gives 8k/16k/32k/64k/128k on min-step 8192.
     static constexpr int64_t CHECKPOINT_EXP_FACTOR = 2;
 
+    // [preamble] the seat's whole state at the end of the shared head, as a prompt-cache entry of its own. A pin
+    // lives in one conversation and goes with it; this outlives the seat, so a new conversation of the same
+    // client resumes here from any seat, after an eviction or from disk. Taken before the batch at n_tokens runs
+    void save_preamble_entry(server_slot & slot, int64_t n_tokens, llama_pos pos_max) {
+        // a head shorter than this prefills faster than its state is copied out and back
+        static constexpr int64_t n_preamble_min = 1024;
+
+        if (!prompt_cache || n_tokens < n_preamble_min || pos_max != (llama_pos) n_tokens - 1
+                || slot.prompt.tokens.has_media() || slot.prompt.n_tokens() < n_tokens) {
+            return;
+        }
+
+        server_prompt head;
+        head.tokens = slot.prompt.tokens.clone();
+        head.tokens.keep_first(n_tokens);
+        head.lora = slot.prompt.lora;
+
+        if (prompt_cache->has_preamble(head.tokens)) {
+            return;
+        }
+
+        // only a head some other conversation also starts with: a system message of one conversation's own is
+        // that conversation's checkpoint, and an entry per conversation would push the shared ones out
+        bool shared = false;
+        for (const auto & other : slots) {
+            shared = shared || (&other != &slot && (int64_t) other.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+        }
+        for (const auto & st : prompt_cache->states) {
+            shared = shared || (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+        }
+        if (!shared) {
+            return;
+        }
+
+        // a draft that has not reached the same depth cannot go into the entry, and an entry without one turns
+        // drafting off for every conversation installed from it
+        llama_context * dft = slot.spec_off ? nullptr : slot.ctx_dft;
+        if (dft != nullptr && llama_memory_seq_pos_max(llama_get_memory(dft), slot.seq_id) != pos_max) {
+            SLT_INF(slot, "no preamble entry at n_tokens = %" PRId64 ": the draft is not at the same depth\n", n_tokens);
+            return;
+        }
+
+        const auto flags = prompt_cache->state_flags();
+        const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, slot.seq_id, flags);
+        const size_t n_dft = dft ? llama_state_seq_get_size_ext(dft, slot.seq_id, flags) : 0;
+
+        auto * cur = prompt_cache->alloc(head, n_tgt, n_dft, /*refuse_when_full*/ true, /*preamble*/ true);
+        if (cur == nullptr) {
+            SLT_WRN(slot, "no preamble entry at n_tokens = %" PRId64 ": the prompt cache refused %.3f MiB\n",
+                    n_tokens, (n_tgt + n_dft) / (1024.0 * 1024.0));
+            return;
+        }
+
+        llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), n_tgt, slot.seq_id, flags);
+        if (dft) {
+            llama_state_seq_get_data_ext(dft, cur->data.drft.data(), n_dft, slot.seq_id, flags);
+        }
+
+        SLT_INF(slot, "saved the preamble state as a prompt-cache entry (n_tokens = %" PRId64 ", %.3f MiB)\n",
+                n_tokens, (n_tgt + n_dft) / (1024.0 * 1024.0));
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // snap_row >= 0: the depth is inside the batch about to be decoded; the state is filled from the decode's
     // snapshot of the token at that batch row (fill_snap_checkpoints)
@@ -12550,6 +12612,12 @@ private:
                                     }
                                 }
                                 SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", made);
+
+                                // the first system message is the head the client's other conversations send too; an
+                                // in-pass checkpoint has no state in the context yet
+                                if (!virt && !spans.lead_ends.empty() && made == spans.lead_ends.front()) {
+                                    save_preamble_entry(slot, made, pos_max);
+                                }
                             }
 
                             if (near_turn(made, last_user_pos) && !slot.prompt.checkpoints.empty()) {
