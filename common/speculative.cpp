@@ -216,6 +216,11 @@ struct common_speculative_impl {
     virtual bool get_state(llama_seq_id /*seq_id*/, common_state_buf & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const common_state_buf & /*data*/) {}
 
+    // [in-pass checkpoint] the state get_state would return had the last target batch ended at batch row `row`.
+    // state_by_row: 0 = no state at all, 1 = get_state_row gives it, 2 = a state get_state_row cannot give
+    virtual int  state_by_row() const { return 0; }
+    virtual bool get_state_row(llama_seq_id /*seq_id*/, int32_t /*row*/, common_state_buf & /*data*/) const { return false; }
+
     // [seq-max] resize the per-seq state. The default keeps the arrays and only lowers the bound, so
     // an implementation without a grow path refuses growth and nothing is left half-resized.
     virtual bool set_n_seq(uint32_t n_seq_new) {
@@ -1019,6 +1024,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         const llama_model * model_tgt = llama_get_model(params.ctx_tgt);
         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
     }
+
+    int state_by_row() const override { return need_boundary_stash() ? 2 : 0; }
 
     bool get_state(llama_seq_id seq_id, common_state_buf & data) const override {
         if (!need_boundary_stash()) {
@@ -2664,6 +2671,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // pending_h is the h_nextn row of the last token of a batch, so mid-batch it is that token's row; a shared
+    // memory keeps only the output rows
+    int state_by_row() const override { return is_mem_shared ? 2 : 1; }
+
+    bool get_state_row(llama_seq_id seq_id, int32_t row, common_state_buf & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || row < 0) {
+            return false;
+        }
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        data.resize(row_bytes);
+        if (dev_rows) {
+            llama_get_embeddings_nextn_rows(params.ctx_tgt, row, 1, (float *) data.data());
+            return true;
+        }
+        const float * h = llama_get_embeddings_nextn_ith(params.ctx_tgt, row);
+        if (h == nullptr) {
+            return false;
+        }
+        std::memcpy(data.data(), h, row_bytes);
+        return true;
+    }
+
     void set_state(llama_seq_id seq_id, const common_state_buf & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -3955,6 +3985,30 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
         }
     }
 
+    return false;
+}
+
+bool common_speculative_state_by_row(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return true;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->state_by_row() == 2) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_speculative_get_state_row(common_speculative * spec, llama_seq_id seq_id, int32_t row, common_state_buf & data) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->state_by_row() == 1) {
+            return impl->get_state_row(seq_id, row, data);
+        }
+    }
     return false;
 }
 

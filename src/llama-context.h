@@ -328,7 +328,24 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // [in-pass checkpoint] see llama_snapshot_request
+    int32_t snapshot_max() const;
+    void    snapshot_request(llama_seq_id seq_id, const llama_pos * pos, int32_t n);
+    bool    snapshot_taken(int32_t i) const;
+    void    snapshot_select(int32_t i);
+
 private:
+    class llama_memory_recurrent * snap_mem() const;
+
+    llama_seq_id           snap_seq = -1;
+    std::vector<llama_pos> snap_req;
+    std::vector<bool>      snap_ok;
+    std::vector<int32_t>   snap_cur_at;   // the ubatch being built: its split points, and the slot of the first
+    int32_t                snap_cur_base = 0;
+
+    // the split points of ubatch for the request, and which requests they serve; empty if none applies
+    void snapshot_plan(const llama_ubatch & ubatch);
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
