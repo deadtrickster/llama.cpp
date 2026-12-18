@@ -2248,6 +2248,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, kv, 8, 256));
         }
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 2304, 1, 1)); // decode
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 2304, 1, 2048)); // prompt, a list per token
     }
 
     // QSA gather on RDNA WMMA (GGML_HIP_SPARSE_FA): the (8, 8) tile at 128k depth, and a production-like
