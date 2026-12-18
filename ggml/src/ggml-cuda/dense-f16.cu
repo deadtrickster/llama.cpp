@@ -834,7 +834,9 @@ static int strata_dense_split(int64_t N, int64_t K) {
     if (N >= 1024 || K < 8192) {
         return 1;
     }
-    for (int s = 8; s > 1; s /= 2) {
+    // GGML_HIP_DENSE_SPLIT=<s>: the largest split tried (a power of two, default 8), for measuring
+    static const int s_max = getenv("GGML_HIP_DENSE_SPLIT") ? atoi(getenv("GGML_HIP_DENSE_SPLIT")) : 8;
+    for (int s = s_max; s > 1; s /= 2) {
         if (K % (32 * s) == 0) {
             return s;
         }
