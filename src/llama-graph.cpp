@@ -1684,6 +1684,20 @@ static bool llm_graph_input_timing_on() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    static const bool pp_timing = getenv("LLAMA_PREFILL_HOST_TIMING") != nullptr;
+    if (pp_timing && ubatch->n_tokens >= 256) {
+        std::string line;
+        for (auto & input : inputs) {
+            const int64_t t0 = ggml_time_us();
+            input->set_input(ubatch);
+            const int64_t dt = ggml_time_us() - t0;
+            if (dt >= 100) {
+                line += std::string(" | ") + typeid(*input).name() + " " + std::to_string(dt / 1000.0).substr(0, 6);
+            }
+        }
+        LLAMA_LOG_INFO("pp-input-timing: n_tokens %u ms%s\n", ubatch->n_tokens, line.c_str());
+        return;
+    }
     if (!llm_graph_input_timing_on() || ubatch->n_tokens > 8) {
         for (auto & input : inputs) {
             input->set_input(ubatch);

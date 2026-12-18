@@ -2540,9 +2540,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     struct graph_timing_acc {
         int64_t n = 0, n_built = 0, t_params = 0, t_build = 0, t_alloc = 0, t_inputs = 0, t_compute = 0;
     };
-    static graph_timing_acc gt[2];
-    const bool timed = graph_timing && ubatch.n_tokens <= 8;
-    graph_timing_acc & acc = gt[cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP];
+    // LLAMA_PREFILL_HOST_TIMING=1: the same phases for ubatches of >= 256 tokens, one line per graph,
+    // with compute synced so host phases and GPU time separate
+    static const bool prefill_timing = getenv("LLAMA_PREFILL_HOST_TIMING") != nullptr;
+    static graph_timing_acc gt[3];
+    const bool timed_pp = prefill_timing && ubatch.n_tokens >= 256;
+    const bool timed = (graph_timing && ubatch.n_tokens <= 8) || timed_pp;
+    graph_timing_acc & acc = timed_pp ? gt[2] : gt[cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP];
+    const graph_timing_acc acc0 = acc;
     int64_t t_ph = timed ? ggml_time_us() : 0;
     auto phase = [&](int64_t & dst) {
         if (timed) {
@@ -2661,7 +2666,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     phase(acc.t_compute);
-    if (timed && ++acc.n % 256 == 0) {
+    if (timed_pp) {
+        ggml_backend_sched_synchronize(sched.get());
+        int64_t t_gpu = 0;
+        phase(t_gpu);
+        LLAMA_LOG_INFO("pp-host-timing: ctx_type %d n_tokens %u built %d | ms: params %.2f build %.2f alloc %.2f inputs %.2f enqueue %.2f sync %.2f\n",
+                (int) cparams.ctx_type, ubatch.n_tokens, (int) (acc.n_built != acc0.n_built),
+                (acc.t_params - acc0.t_params) / 1e3, (acc.t_build - acc0.t_build) / 1e3, (acc.t_alloc - acc0.t_alloc) / 1e3,
+                (acc.t_inputs - acc0.t_inputs) / 1e3, (acc.t_compute - acc0.t_compute) / 1e3, t_gpu / 1e3);
+    } else if (timed && ++acc.n % 256 == 0) {
         const double n = (double) acc.n * 1e3;
         LLAMA_LOG_INFO("graph-timing: ctx_type %d graphs %" PRId64 " built %" PRId64 " | per graph ms: params %.2f build %.2f alloc %.2f inputs %.2f compute-enqueue %.2f\n",
                 (int) cparams.ctx_type, acc.n, acc.n_built, acc.t_params / n, acc.t_build / n, acc.t_alloc / n, acc.t_inputs / n, acc.t_compute / n);
