@@ -27,7 +27,7 @@
 #endif
 
 #define MOE_F16_BM  128 // weight rows per tile
-#define MOE_F16_BN  64  // token rows per tile
+#define MOE_F16_BN  64  // token rows per tile (GGML_HIP_MOE_F16_WIDE: 128 when experts average a full tile)
 #define MOE_F16_BK  64  // K per stage
 #define MOE_F16_LDK (MOE_F16_BK + 8)
 
@@ -61,12 +61,12 @@ static __global__ void moe_f16_count(const int32_t * __restrict__ ids, int n_use
 }
 
 // one block of 1024 threads, a thread per expert
-static __global__ void moe_f16_scan(moe_f16_tables tb, int E) {
+static __global__ void moe_f16_scan(moe_f16_tables tb, int E, int bn) {
     __shared__ int sc[1024];
     __shared__ int st[1024];
     const int e  = threadIdx.x;
     const int c  = e < E ? tb.cnt[e] : 0;
-    const int nt = (c + MOE_F16_BN - 1) / MOE_F16_BN;
+    const int nt = (c + bn - 1) / bn;
     sc[e] = c;
     st[e] = nt;
     __syncthreads();
@@ -84,7 +84,7 @@ static __global__ void moe_f16_scan(moe_f16_tables tb, int E) {
         tb.off[e]  = o;
         tb.fill[e] = o;
         for (int i = 0; i < nt; ++i) {
-            tb.tiles[to + i] = make_int2(e, o + i * MOE_F16_BN);
+            tb.tiles[to + i] = make_int2(e, o + i * bn);
         }
     }
     if (e == E - 1) {
@@ -343,11 +343,12 @@ template <> struct moe_w_raw<GGML_TYPE_Q8_0> {
 // (a run-time guard around them made the compiler shuffle every accumulator through moves)
 // GU: rows 0..63 of the tile are gate rows, 64..127 the up rows of the same 64 features, and the
 // epilogue writes silu(gate) * up through LDS (waves 0-3 hold the gate, 4-7 the up).
-template <ggml_type type, int NI, bool GU>
+template <ggml_type type, int NI, bool GU, int BN>
 static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK], _Float16 (*sX)[MOE_F16_LDK],
-                                                    const int * s_dst, const char * wrow, const _Float16 * x0,
-                                                    const _Float16 * x1, float * __restrict__ dst, int K, int M,
+                                                    const int * s_dst, const char * wrow, const _Float16 * const * xs,
+                                                    float * __restrict__ dst, int K, int M,
                                                     int m0, const float * __restrict__ wts, int n_used) {
+    constexpr int XR = BN / 32; // activation rows each thread stages per k step
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wr = tid >> 1, wh = tid & 1, xr = tid >> 3, xq = tid & 7;
 
@@ -357,8 +358,11 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
     constexpr int   NS = raw::NS;
     raw             rw, rn;
     raw::load(rw, wrow, 0, wh);
-    moe_u4 rx0 = *reinterpret_cast<const moe_u4 *>(x0);
-    moe_u4 rx1 = *reinterpret_cast<const moe_u4 *>(x1);
+    moe_u4 rx[XR];
+#pragma unroll
+    for (int r = 0; r < XR; ++r) {
+        rx[r] = *reinterpret_cast<const moe_u4 *>(xs[r]);
+    }
 
     moe_f8 acc[NI];
 #pragma unroll
@@ -375,12 +379,16 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
             constexpr int j  = decltype(jc)::value;
             const int     k0 = (g * NS + j) * MOE_F16_BK;
             raw::template store_j<j>(rw, &sW[wr][0], wh);
-            *reinterpret_cast<moe_u4 *>(&sX[xr][8 * xq])      = rx0;
-            *reinterpret_cast<moe_u4 *>(&sX[xr + 32][8 * xq]) = rx1;
+#pragma unroll
+            for (int r = 0; r < XR; ++r) {
+                *reinterpret_cast<moe_u4 *>(&sX[xr + 32 * r][8 * xq]) = rx[r];
+            }
             __syncthreads();
             if (k0 + MOE_F16_BK < K) {
-                rx0 = *reinterpret_cast<const moe_u4 *>(x0 + k0 + MOE_F16_BK);
-                rx1 = *reinterpret_cast<const moe_u4 *>(x1 + k0 + MOE_F16_BK);
+#pragma unroll
+                for (int r = 0; r < XR; ++r) {
+                    rx[r] = *reinterpret_cast<const moe_u4 *>(xs[r] + k0 + MOE_F16_BK);
+                }
             }
 #pragma unroll 1
             for (int ks = 0; ks < MOE_F16_BK; ks += 16) {
@@ -406,7 +414,8 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
     if constexpr (GU) {
         // the K loop ended on a barrier, so sW is free: the gate waves park their sums there
         float (*sG)[MOE_F16_BM / 2 + 1] = reinterpret_cast<float (*)[MOE_F16_BM / 2 + 1]>(&sW[0][0]);
-        static_assert(MOE_F16_BN * (MOE_F16_BM / 2 + 1) * sizeof(float) <= sizeof(_Float16) * MOE_F16_BM * MOE_F16_LDK);
+        // sW and sX are one LDS array, so the gate sums may run past sW into sX
+        static_assert(BN * (MOE_F16_BM / 2 + 1) * sizeof(float) <= sizeof(_Float16) * (MOE_F16_BM + BN) * MOE_F16_LDK);
         if (wave < 4) {
 #pragma unroll
             for (int i = 0; i < NI; ++i) {
@@ -461,7 +470,7 @@ static __device__ __forceinline__ void moe_f16_tile(_Float16 (*sW)[MOE_F16_LDK],
 }
 
 // GU: w is the gate, w_up the up weight, M the feature count and the tile covers 64 features
-template <ggml_type type, bool GU>
+template <ggml_type type, bool GU, int BN>
 static __global__ void __launch_bounds__(256) moe_f16_gemm(const char * __restrict__ w, const char * __restrict__ w_up,
                                                            int64_t w_row, int64_t w_expert,
                                                            const _Float16 * __restrict__ x, const int2 * __restrict__ tiles,
@@ -474,17 +483,18 @@ static __global__ void __launch_bounds__(256) moe_f16_gemm(const char * __restri
     if (tile >= ntile[0]) {
         return;
     }
-    __shared__ __align__(16) _Float16 sW[MOE_F16_BM][MOE_F16_LDK];
-    __shared__ __align__(16) _Float16 sX[MOE_F16_BN][MOE_F16_LDK];
-    __shared__ int                    s_act[MOE_F16_BN];
-    __shared__ int                    s_dst[MOE_F16_BN];
+    __shared__ __align__(16) _Float16 lds[MOE_F16_BM + BN][MOE_F16_LDK];
+    __shared__ int                    s_act[BN];
+    __shared__ int                    s_dst[BN];
+    _Float16 (*sW)[MOE_F16_LDK] = lds;
+    _Float16 (*sX)[MOE_F16_LDK] = lds + MOE_F16_BM;
 
     const int2 tl = tiles[tile];
-    const int  e = tl.x, p0 = tl.y, nrows = min(MOE_F16_BN, off[e + 1] - p0);
+    const int  e = tl.x, p0 = tl.y, nrows = min(BN, off[e + 1] - p0);
     const int  m0  = blockIdx.x * (GU ? MOE_F16_BM / 2 : MOE_F16_BM);
     const int  tid = threadIdx.x;
 
-    if (tid < MOE_F16_BN) {
+    if (tid < BN) {
         const int r = min(tid, nrows - 1);
         s_act[tid]  = sact[p0 + r];
         s_dst[tid]  = tid < nrows ? sdst[p0 + r] : -1;
@@ -496,14 +506,29 @@ static __global__ void __launch_bounds__(256) moe_f16_gemm(const char * __restri
                                  (int64_t) (m0 + (wr % (MOE_F16_BM / 2))) * w_row
                            : w + (int64_t) e * w_expert + (int64_t) (m0 + wr) * w_row;
     const int        xr = tid >> 3, xq = tid & 7;
-    const _Float16 * x0 = x + (int64_t) s_act[xr] * K + 8 * xq;
-    const _Float16 * x1 = x + (int64_t) s_act[xr + 32] * K + 8 * xq;
-    switch ((nrows + 15) / 16) {
-        case 1: moe_f16_tile<type, 1, GU>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0, wts, n_used); break;
-        case 2: moe_f16_tile<type, 2, GU>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0, wts, n_used); break;
-        case 3: moe_f16_tile<type, 3, GU>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0, wts, n_used); break;
-        default: moe_f16_tile<type, 4, GU>(sW, sX, s_dst, wrow, x0, x1, dst, K, M, m0, wts, n_used); break;
+    const _Float16 * xs[BN / 32];
+#pragma unroll
+    for (int r = 0; r < BN / 32; ++r) {
+        xs[r] = x + (int64_t) s_act[xr + 32 * r] * K + 8 * xq;
     }
+#define MOE_F16_TILE(ni) moe_f16_tile<type, ni, GU, BN>(sW, sX, s_dst, wrow, xs, dst, K, M, m0, wts, n_used)
+    if constexpr (BN == 64) {
+        switch ((nrows + 15) / 16) {
+            case 1: MOE_F16_TILE(1); break;
+            case 2: MOE_F16_TILE(2); break;
+            case 3: MOE_F16_TILE(3); break;
+            default: MOE_F16_TILE(4); break;
+        }
+    } else {
+        // the narrow counts of a wide tile are an expert's last tile: two token frags per case keep the code size down
+        switch ((nrows + 31) / 32) {
+            case 1: MOE_F16_TILE(2); break;
+            case 2: MOE_F16_TILE(4); break;
+            case 3: MOE_F16_TILE(6); break;
+            default: MOE_F16_TILE(8); break;
+        }
+    }
+#undef MOE_F16_TILE
 #else
     GGML_UNUSED(w); GGML_UNUSED(w_up); GGML_UNUSED(w_row); GGML_UNUSED(w_expert); GGML_UNUSED(x); GGML_UNUSED(tiles);
     GGML_UNUSED(ntile); GGML_UNUSED(off); GGML_UNUSED(sact); GGML_UNUSED(sdst); GGML_UNUSED(dst);
@@ -529,6 +554,16 @@ static int64_t moe_f16_min_rows() {
         return e != nullptr ? (int64_t) atoll(e) : (int64_t) 2048;
     }();
     return v;
+}
+
+// GGML_HIP_MOE_F16_WIDE=1: 128-token tiles when the experts average 64 routed rows or more (ub 4096 and up),
+// so an expert's weights are read once per 128 of its rows instead of once per 64
+static bool moe_f16_wide() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_F16_WIDE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
 }
 
 static bool moe_f16_takes(ggml_type t, int64_t K) {
@@ -618,7 +653,8 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     const int64_t si1    = ids->nb[1] / 4;
     const int64_t n_act  = src1->ne[1] * src1->ne[2];
     const int64_t n_slot = (int64_t) n_used * n_tokens;
-    const int     max_tiles = (int) ((n_slot + MOE_F16_BN - 1) / MOE_F16_BN + E);
+    const int     bn     = moe_f16_wide() && n_slot >= (int64_t) MOE_F16_BN * E ? 2 * MOE_F16_BN : MOE_F16_BN;
+    const int     max_tiles = (int) ((n_slot + bn - 1) / bn + E);
 
     static bool said[3] = { false, false, false };
     const int   kind    = gu ? 1 : wts ? 2 : 0;
@@ -647,7 +683,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     CUDA_CHECK(cudaMemsetAsync(tb.cnt, 0, E * sizeof(int), stream));
     const unsigned gs = (unsigned) ((n_slot + 255) / 256);
     moe_f16_count<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, tb.cnt);
-    moe_f16_scan<<<1, 1024, 0, stream>>>(tb, E);
+    moe_f16_scan<<<1, 1024, 0, stream>>>(tb, E, bn);
     const int act_e = src1->ne[1] == 1 ? 0 : 1;
     const int act_t = (int) src1->ne[1];
     moe_f16_place<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, tb, act_e, act_t, sact,
@@ -663,13 +699,19 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     const dim3   grid((unsigned) (M / (gu ? MOE_F16_BM / 2 : MOE_F16_BM)), (unsigned) max_tiles, 1);
     const char * w    = (const char *) src0->data;
     const char * w_up = gu ? (const char *) src0_up->data : nullptr;
-#define MOE_F16_LAUNCH(T)                                                                                            \
+#define MOE_F16_LAUNCH_BN(T, B)                                                                                      \
     if (gu) {                                                                                                        \
-        moe_f16_gemm<T, true><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(), tb.tiles,      \
+        moe_f16_gemm<T, true, B><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(), tb.tiles,   \
                                                         tb.ntile, tb.off, sact, sdst, (float *) dst->data, K, M, wp, n_used);    \
     } else {                                                                                                         \
-        moe_f16_gemm<T, false><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(), tb.tiles,     \
+        moe_f16_gemm<T, false, B><<<grid, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], x16.get(), tb.tiles,  \
                                                          tb.ntile, tb.off, sact, sdst, (float *) dst->data, K, M, wp, n_used);   \
+    }
+#define MOE_F16_LAUNCH(T)                                                                                            \
+    if (bn == 2 * MOE_F16_BN) {                                                                                      \
+        MOE_F16_LAUNCH_BN(T, 2 * MOE_F16_BN)                                                                         \
+    } else {                                                                                                         \
+        MOE_F16_LAUNCH_BN(T, MOE_F16_BN)                                                                             \
     }
     switch (src0->type) {
         case GGML_TYPE_Q4_K: MOE_F16_LAUNCH(GGML_TYPE_Q4_K) break;
@@ -679,6 +721,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         default: GGML_ABORT("moe-f16: type %s", ggml_type_name(src0->type));
     }
 #undef MOE_F16_LAUNCH
+#undef MOE_F16_LAUNCH_BN
     CUDA_CHECK(cudaGetLastError());
 }
 
