@@ -17629,6 +17629,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t n_slices : {1, 3, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 2, n_slices, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4608, 4, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
     }
@@ -18938,6 +18940,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 2304, 1, 1)); // decode
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 2304, 1, 2048)); // prompt, a list per token
+        for (const int64_t kv : { 2304, 4608 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, kv, 2, 1024));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, kv, 4, 512));
+        }
     }
 
     // QSA gather on RDNA WMMA (GGML_HIP_SPARSE_FA): the (8, 8) tile at 128k depth, and a production-like
