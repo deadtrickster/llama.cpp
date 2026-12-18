@@ -27,6 +27,10 @@ struct llama_pread_rows {
     // served any other way either.
     void gather_f32(const int32_t * ids, size_t n, float * dst);
 
+    // the same gather split over LLAMA_PLE_GATHER_THREADS threads (default 1): more reads in flight on a
+    // cold page cache; each row is still dequantized alone, so the floats are the same
+    void gather_f32_par(const int32_t * ids, size_t n, float * dst);
+
 private:
     int    fd        = -1; // buffered
     int    fd_direct = -1; // O_DIRECT, -1 when the platform or the filesystem refuses
