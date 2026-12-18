@@ -2280,6 +2280,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         w.offs, per_layer_tok_embd->ne[1])) {
             throw std::runtime_error(format("failed to open '%s' for lazy PLE reads", fname.c_str()));
         }
+        if (llama_pread_prefetch::mode() != 0) {
+            ple_prefetch = std::make_unique<llama_pread_prefetch>(*ple_pread, per_layer_tok_embd->ne[0], (int64_t) hparams.ple_n_heads);
+            LLAMA_LOG_INFO("%s: PLE rows of announced positions are gathered ahead (LLAMA_PLE_PREFETCH_NEXT=%d)\n",
+                    __func__, llama_pread_prefetch::mode());
+        }
     }
 
     load_tensors_hadamard();

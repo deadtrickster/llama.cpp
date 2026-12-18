@@ -1212,6 +1212,11 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Announce that tokens [pos0, pos0 + n_tokens) of seq_id are decoded next. A model whose embedding
+    // rows are read lazily may read them ahead (LLAMA_PLE_PREFETCH_NEXT); a wrong hint costs time, not
+    // correctness. The first n-gram positions of a hint only supply predecessors unless pos0 is 0.
+    LLAMA_API void llama_ple_hint(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, const llama_token * tokens, int32_t n_tokens);
+
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases

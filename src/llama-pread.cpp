@@ -265,3 +265,170 @@ void llama_pread_rows::gather(const int32_t * /*ids*/, size_t /*n*/, void * /*ds
 }
 
 #endif
+
+int llama_pread_prefetch::mode() {
+    static const int m = [] {
+        const char * e = std::getenv("LLAMA_PLE_PREFETCH_NEXT");
+        return e ? std::atoi(e) : 0;
+    }();
+    return m;
+}
+
+llama_pread_prefetch::~llama_pread_prefetch() {
+    for (auto & j : jobs) {
+        if (j->th.joinable()) {
+            j->th.join();
+        }
+    }
+}
+
+void llama_pread_prefetch::finish(job & j) {
+    if (!j.started) {
+        j.rows.resize(j.ids.size() * ne0);
+        src.gather_f32(j.ids.data(), j.ids.size(), j.rows.data());
+        j.started = true;
+    }
+    if (j.th.joinable()) {
+        j.th.join();
+    }
+}
+
+void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t> && ids, int64_t n) {
+    const int32_t p1 = p0 + (int32_t) n;
+
+    // a queued range of seq that starts later, or disagrees with these ids where they overlap, is stale
+    for (size_t i = 0; i < jobs.size();) {
+        job & j = *jobs[i];
+        bool stale = false;
+        if (j.seq == seq && j.p1 > p0) {
+            stale = j.p0 > p0;
+            if (!stale) {
+                const size_t len = (size_t) (std::min(j.p1, p1) - p0) * n_per_pos;
+                stale = std::memcmp(j.ids.data() + (size_t) (p0 - j.p0) * n_per_pos, ids.data(), len * sizeof(int32_t)) != 0;
+            }
+        }
+        if (stale) {
+            finish(j);
+            jobs.erase(jobs.begin() + i);
+            continue;
+        }
+        ++i;
+    }
+
+    // positions already queued are not read twice
+    int32_t start = p0;
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (const auto & j : jobs) {
+            if (j->seq == seq && j->p0 <= start && j->p1 > start) {
+                start = j->p1;
+                moved = true;
+            }
+        }
+    }
+    if (start >= p1) {
+        return;
+    }
+
+    // a bounded queue: the oldest job is finished and dropped
+    while (jobs.size() >= 4) {
+        finish(*jobs.front());
+        jobs.erase(jobs.begin());
+    }
+
+    auto j = std::make_unique<job>();
+    j->seq = seq;
+    j->p0  = start;
+    j->p1  = p1;
+    j->ids.assign(ids.begin() + (size_t) (start - p0) * n_per_pos, ids.end());
+    jobs.push_back(std::move(j));
+}
+
+void llama_pread_prefetch::launch() {
+    for (auto & jp : jobs) {
+        job & j = *jp;
+        if (j.started) {
+            continue;
+        }
+        j.started = true;
+        j.rows.resize(j.ids.size() * ne0);
+        j.th = std::thread([this, &j] { src.gather_f32(j.ids.data(), j.ids.size(), j.rows.data()); });
+    }
+}
+
+std::vector<int32_t> llama_pread_prefetch::take(int32_t seq, const int32_t * pos, int64_t n, const int32_t * ids,
+                                                float * dst, const float ** direct, int64_t * t_wait_us) {
+    std::vector<int32_t> miss;
+    *direct = nullptr;
+    *t_wait_us = 0;
+
+    const size_t row_f = (size_t) n_per_pos * ne0;
+    job * cur   = nullptr;
+    job * first = nullptr;
+    bool contiguous = true;
+    for (int64_t k = 0; k < n; ++k) {
+        const int32_t p = pos[k];
+        if (!cur || p < cur->p0 || p >= cur->p1) {
+            cur = nullptr;
+            for (auto & j : jobs) {
+                if (j->seq == seq && p >= j->p0 && p < j->p1) {
+                    cur = j.get();
+                    break;
+                }
+            }
+            if (cur) {
+                const int64_t t0 = ggml_time_us();
+                finish(*cur);
+                *t_wait_us += ggml_time_us() - t0;
+            }
+        }
+        const size_t off = cur ? (size_t) (p - cur->p0) * n_per_pos : 0;
+        if (!cur || std::memcmp(cur->ids.data() + off, ids + k * n_per_pos, n_per_pos * sizeof(int32_t)) != 0) {
+            miss.push_back((int32_t) k);
+            contiguous = false;
+            continue;
+        }
+        if (k == 0) {
+            first = cur;
+        } else if (cur != first || p != pos[k - 1] + 1) {
+            contiguous = false;
+        }
+    }
+
+    // one job holds every row in ubatch order: hand its buffer over without copying
+    if (contiguous && first) {
+        *direct = first->rows.data() + (size_t) (pos[0] - first->p0) * row_f;
+        return miss;
+    }
+
+    cur = nullptr;
+    size_t mi = 0;
+    for (int64_t k = 0; k < n; ++k) {
+        if (mi < miss.size() && miss[mi] == k) {
+            ++mi;
+            continue;
+        }
+        const int32_t p = pos[k];
+        if (!cur || p < cur->p0 || p >= cur->p1) {
+            for (auto & j : jobs) {
+                if (j->seq == seq && p >= j->p0 && p < j->p1) {
+                    cur = j.get();
+                    break;
+                }
+            }
+        }
+        std::memcpy(dst + k * row_f, cur->rows.data() + (size_t) (p - cur->p0) * row_f, row_f * sizeof(float));
+    }
+    return miss;
+}
+
+void llama_pread_prefetch::release(int32_t seq, int32_t pos_end) {
+    for (size_t i = 0; i < jobs.size();) {
+        if (jobs[i]->seq == seq && jobs[i]->p1 <= pos_end) {
+            finish(*jobs[i]);
+            jobs.erase(jobs.begin() + i);
+            continue;
+        }
+        ++i;
+    }
+}
