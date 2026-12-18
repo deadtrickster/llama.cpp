@@ -2275,6 +2275,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    // darwin MTP verify window: 512 experts (random routing, ~all distinct) and 64 (rows share experts)
+    for (const int n_mats : {512, 64}) {
+        for (const int64_t n_tok : {1, 2, 3, 5, 8}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, n_mats, 10, n_tok));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, n_mats, 10, false, 640, n_tok, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, n_mats, 10, false, 2560, n_tok, 640));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, 10, false, 2560, n_tok, 640));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, 2048, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 2048, 2560, {1, 1}, {1, 1}));
 

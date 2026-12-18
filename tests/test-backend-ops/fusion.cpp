@@ -5180,6 +5180,22 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+    // the MTP verify window (2-8 rows) of the darwin MoE: 64 experts so the rows share experts as
+    // drafted tokens do, gate/up types with their down types, skipped slots included
+    for (const int64_t n_tok : {2, 3, 5, 8}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 64, 10, n_tok, skip));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 640, 64, 10, n_tok, skip));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2560, 640, 64, 10, n_tok, skip, true));
+        }
+        for (ggml_type type : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 64, 10, false, 2560, n_tok, 640));
+        }
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 64, 10, false, 640, n_tok, 2560));
+        }
+    }
+
     // gate + up + Swiglu + down as one graph. Small enough for the default suite: the fused paths
     // need 256 routed rows to be worth their tile machinery, so n = 1024 with top-4 is the smallest
     // shape that reaches them.
