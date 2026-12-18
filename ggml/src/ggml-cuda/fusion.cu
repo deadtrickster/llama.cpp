@@ -2737,6 +2737,20 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // MUL_MAT(up), MUL_MAT(gate), GLU(swiglu): the shared expert's projections as one GEMM (GGML_HIP_DENSE_GU)
+    if (i + 2 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+        ggml_tensor * glu = cgraph->nodes[i + 2];
+        const ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+        int idxs[3] = { i, i + 1, i + 2 };
+        int outs[1] = { i + 2 };
+        if ((glu->src[0] == cgraph->nodes[i] || glu->src[0] == cgraph->nodes[i + 1]) &&
+                ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 1) &&
+                !ggml_cuda_tensors_overlap(glu, cgraph->nodes[i]->src[0]) && !ggml_cuda_tensors_overlap(glu, cgraph->nodes[i + 1]->src[0]) &&
+                ggml_cuda_mul_mat_dense_gu(*cuda_ctx, glu->src[0], glu->src[1], glu)) {
+            return 2;
+        }
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

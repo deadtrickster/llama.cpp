@@ -319,6 +319,123 @@ __global__ void __launch_bounds__(256) kernel_bk64_q8w(const _Float16 * __restri
     NO_DEVICE_CODE;
 #endif
 }
+
+// GGML_HIP_DENSE_GU: the shared expert's gate and up Q8_0 GEMMs and their SwiGLU as kernel_bk64_q8w over both weights
+__global__ void __launch_bounds__(256) kernel_bk64_q8w_gu(const _Float16 * __restrict__ X, const block_q8_0 * __restrict__ W,
+        const block_q8_0 * __restrict__ W2, float * __restrict__ Y, int M, int N, int K, int ldy, int ldx) {
+#if DENSE_F16_GFX11
+    constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
+    __shared__ __align__(16) _Float16 sA[BM][LDK64];
+    __shared__ __align__(16) _Float16 sB[BN][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (M + BM - 1) / BM, num_n = N / 128, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * 128;
+    const int sr = tid >> 3, sq = tid & 7;
+    auto ldA = [&](int k0, int r) -> uint4 {
+        return *reinterpret_cast<const uint4 *>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
+    };
+    // this thread's weight row: 17 words per stage, word 0 = d0 | q[0..1] << 16, word 8 = q[30..31] | d1 ...
+    const uint32_t * wrow = reinterpret_cast<const uint32_t *>((tid < 128 ? W : W2) + (size_t) (n0 + (tid & 127)) * (K / 32));
+    uint4 ra0, ra1, ra2, ra3;
+    uint32_t rw[17];
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        const uint32_t * p = wrow + (k0 / 64) * 17;
+#pragma unroll
+        for (int i = 0; i < 17; ++i) rw[i] = p[i];
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4 *>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4 *>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4 *>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4 *>(&sA[sr + 96][8 * sq]) = ra3;
+        // bytes of the 68-byte pair: block 0 = [0, 34), block 1 = [34, 68); byte i sits in rw[i / 4]
+        auto byte_at = [&](int i) -> int32_t { return (int32_t) (int8_t) ((rw[i >> 2] >> (8 * (i & 3))) & 0xFF); };
+        const float d0 = (float) __builtin_bit_cast(_Float16, (uint16_t) (rw[0] & 0xFFFF));
+        const float d1 = (float) __builtin_bit_cast(_Float16, (uint16_t) (rw[8] >> 16));
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int    blk = q >> 2;
+            const float  d   = blk ? d1 : d0;
+            const int    b0  = blk ? 36 + 8 * (q & 3) : 2 + 8 * q;
+            _Float16     h[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) h[j] = (_Float16) (d * byte_at(b0 + j));
+            *reinterpret_cast<uint4 *>(&sB[tid][8 * q]) = __builtin_bit_cast(uint4, h);
+        }
+    };
+    f8 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const h16 a0 = d16_frag(&sA[ar][ks]), a1 = d16_frag(&sA[ar + 16][ks]), a2 = d16_frag(&sA[ar + 32][ks]),
+                      a3 = d16_frag(&sA[ar + 48][ks]);
+            const h16 b0 = d16_frag(&sB[br][ks]), b1 = d16_frag(&sB[br + 16][ks]), b2 = d16_frag(&sB[br + 32][ks]),
+                      b3 = d16_frag(&sB[br + 48][ks]);
+#define PFG_ROW(i, a) \
+    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]); \
+    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]); \
+    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]); \
+    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
+            PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
+#undef PFG_ROW
+        }
+        if (more) {
+            __syncthreads();
+            store();
+            __syncthreads();
+        }
+    }
+    // rows 0..127 of the tile are gate features, 128..255 the up rows of the same features (waves wn 2, 3):
+    // each 64-row half parks its gate sums in LDS, then the up waves write silu(g) * u
+    float (*sG)[129] = reinterpret_cast<float (*)[129]>(&sB[0][0]);
+    static_assert(sizeof(float) * 64 * 129 <= sizeof(sB), "gate sums fit sB");
+    GGML_UNUSED(ldy);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        __syncthreads();
+        if (wm == h && wn < 2) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) sG[16 * i + 2 * e + hi][WN * wn + 16 * j + l16] = acc[i][j][e];
+        }
+        __syncthreads();
+        if (wm == h && wn >= 2) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int f = WN * (wn - 2) + 16 * j + l16;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int ml = 16 * i + 2 * e + hi, m = m0 + 64 * h + ml;
+                        if (m < M) {
+                            const float g = sG[ml][f];
+                            Y[(size_t) m * N + n0 + f] = g / (1.0f + expf(-g)) * acc[i][j][e];
+                        }
+                    }
+                }
+        }
+    }
+#else
+    GGML_UNUSED(X); GGML_UNUSED(W); GGML_UNUSED(W2); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K);
+    GGML_UNUSED(ldy); GGML_UNUSED(ldx);
+    NO_DEVICE_CODE;
+#endif
+}
 // kernel_bk64 with the qwen4exp HC_PRE (gated mean over the hc streams) as its epilogue: the gate
 // [M, N = hc*n_embd] is never written (GGML_HIP_HC_PRE_GEMM).
 __global__ void __launch_bounds__(256) kernel_bk64_hcpre(const _Float16 * __restrict__ X, const _Float16 * __restrict__ W,
@@ -1249,6 +1366,46 @@ bool ggml_cuda_hc_upmix_takes(const ggml_tensor * mm, const ggml_tensor * pre, i
 #else
     return env_flag_on("GGML_HIP_HC_UPMIX") && strata_dense_enabled() && strata_dense_q8act() && GGML_CUDA_CC_IS_RDNA3(cc) &&
            ggml_get_op_params_i32(pre, 1) != 0 && hc_upmix_shape_ok(mm, pre);
+#endif
+}
+
+bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx); GGML_UNUSED(gate); GGML_UNUSED(up); GGML_UNUSED(glu);
+    return false;
+#else
+    static const bool on = env_flag_on("GGML_HIP_DENSE_GU");
+    if (!on || !strata_dense_enabled() || !strata_dense_q8act() || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const ggml_tensor * wg = gate->src[0], * wu = up->src[0], * x = gate->src[1];
+    if (gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || up->src[1] != x || wg->type != GGML_TYPE_Q8_0 ||
+            wu->type != GGML_TYPE_Q8_0 || !ggml_are_same_shape(wg, wu) || x->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+            glu->src[0] != gate || glu->src[1] != up) {
+        return false;
+    }
+    const int64_t K = wg->ne[0], N = wg->ne[1], M = x->ne[1];
+    if (M < 64 || N % 128 != 0 || K % 64 != 0 || wg->ne[2] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            wg->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || wu->nb[1] != wg->nb[1] || x->nb[0] != sizeof(float) ||
+            x->nb[1] % 16 != 0 || !ggml_is_contiguous(glu) || glu->ne[0] != N || glu->ne[1] != M) {
+        return false;
+    }
+    const int64_t ldx = x->nb[1] / sizeof(float);
+    const int64_t ld  = K + 64;
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
+    const int64_t n8 = M * K / 8;
+    cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+            (const float *) x->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+    const unsigned grid = (unsigned) (((M + 127) / 128) * (N / 128));
+    dense_log("strata-dense-gu", N, K, M, "bk64-gu", grid);
+    pfg::kernel_bk64_q8w_gu<<<grid, 256, 0, stream>>>((const _Float16 *) x_f16.get(), (const block_q8_0 *) wg->data,
+            (const block_q8_0 *) wu->data, (float *) glu->data, (int) M, (int) N, (int) K, (int) N, (int) ld);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 #endif
 }
 
