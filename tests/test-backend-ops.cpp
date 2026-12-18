@@ -18930,6 +18930,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (const int64_t nq : { 2048, 4096 }) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 8192));
         }
+        // a 2048-token ubatch at 32k depth: the masked pass over the cache against the K/V row lists of 8-token
+        // groups (GGML_HIP_FA_KV_ROWS), from a shared selection (2304 rows) to disjoint ones (18432)
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 2048, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2055));
+        for (const int64_t kv : { 2304, 4608, 9216, 18432 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, kv, 8, 256));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 2304, 1, 1)); // decode
     }
 
     // QSA gather on RDNA WMMA (GGML_HIP_SPARSE_FA): the (8, 8) tile at 128k depth, and a production-like
