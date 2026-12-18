@@ -1,4 +1,6 @@
 #include "common-context.cuh"
 
-void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// k_rows/k_ids: the source and the I32 row ids of a GET_ROWS that would produce src[1], read in place
+void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * k_rows = nullptr,
+        const int32_t * k_ids = nullptr);
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst);

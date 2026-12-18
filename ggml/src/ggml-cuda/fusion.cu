@@ -9,6 +9,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2650,6 +2651,46 @@ static int ggml_cuda_try_fuse_shexp_tail(ggml_backend_cuda_context * cuda_ctx, g
     return 3;
 }
 
+// GGML_HIP_INDEXER_GATHER: GET_ROWS of the pooled keys -> (views) -> LIGHTNING_INDEXER reads the keys in place
+static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_INDEXER_GATHER");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * gr = cgraph->nodes[i];
+    if (!on || gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || gr->src[0]->type != GGML_TYPE_F32 ||
+            gr->src[1]->type != GGML_TYPE_I32 || gr->src[1]->ne[1] != 1 || gr->src[0]->ne[2] != 1 || gr->src[0]->ne[3] != 1 ||
+            gr->src[0]->nb[0] != sizeof(float) || gr->src[0]->nb[1] % 16 != 0 || ((uintptr_t) gr->src[0]->data) % 16 != 0 ||
+            !ggml_is_contiguous(gr->src[1])) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && j < i + 8 && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_LIGHTNING_INDEXER) {
+        return 0;
+    }
+    ggml_tensor * li = cgraph->nodes[j];
+    const ggml_tensor * k = li->src[1];
+    if (!(k->view_src == gr && k->view_offs == 0 && ggml_is_contiguous(k) && k->ne[0] == gr->ne[0] && k->ne[1] == 1 &&
+            k->ne[2] == gr->ne[1] && k->ne[3] == 1) || li->src[0]->ne[3] != 1) {
+        return 0;
+    }
+    int idxs[8];
+    ggml_op ops[8];
+    const int count = j - i + 1;
+    for (int q = 0; q < count; ++q) {
+        idxs[q] = i + q;
+        ops[q]  = cgraph->nodes[i + q]->op;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, &j, 1)) {
+        return 0;
+    }
+    ggml_cuda_lightning_indexer(*cuda_ctx, li, gr->src[0], (const int32_t *) gr->src[1]->data);
+    return j - i;
+}
+
 static bool ggml_cuda_hc_norm_inject_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_HC_NORM_INJECT");
@@ -2810,6 +2851,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_shexp_tail(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_indexer_gather(cuda_ctx, cgraph, i)) {
         return n;
     }
 
