@@ -2724,7 +2724,9 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
             return is_hc_up ? hc_pg_fail(5, cgraph, i) : 0;
         }
     }
-    if (ggml_cuda_tensors_overlap(pre, pre->src[0]) || ggml_cuda_tensors_overlap(pre, mm->src[1])) {
+    // lo is converted to f16 before the GEMM, so the output may reuse its buffer; xn is read in the epilogue
+    // unless HC_XN_SKIP left it unwritten (then the residual is read instead)
+    if (ggml_cuda_tensors_overlap(pre, pre->src[0]) && ggml_cuda_hc_xn_find(cuda_ctx->device, pre->src[0]->data) == nullptr) {
         return is_hc_up ? hc_pg_fail(6, cgraph, i) : 0;
     }
     if (!ggml_cuda_mul_mat_hc_pre_gemm(*cuda_ctx, mm, pre)) {
