@@ -9062,10 +9062,21 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp) / tokens_new.size();
 
-    // the depth the slot's own prompt can serve from: it is live, so as far as the request diverges from it.
-    // -1 for an empty slot, where an entry wins even holding nothing below the tip - load() still refuses those,
-    // and the refusal is the line that says why (see below)
+    // the depth the slot's own prompt can serve from. -1 for an empty slot, where an entry wins even holding
+    // nothing below the tip - load() still refuses those, and the refusal is the line that says why (see below).
+    // A recurrent state lives at one position: below its tip the seat resumes only at a checkpoint
     int restorable_best = is_empty ? -1 : lcp;
+    if (!is_empty && state_recurrent && lcp < (int) prompt.tokens.size()) {
+        restorable_best = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            if ((int) ckpt->n_tokens > restorable_best && (int) ckpt->n_tokens <= lcp) {
+                restorable_best = (int) ckpt->n_tokens;
+            }
+        }
+    }
+
+    // on equal depth the seat keeps its own state: a swap would save it and install the same depth back
+    bool best_is_seat = !is_empty;
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -9122,12 +9133,18 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             // rank by the depth the entry can serve from: the keep fraction asks how much of the *entry*
             // survives, which says nothing about how much of the *request* is already computed. On equal depth
             // the wider overlap wins, so two pure prefixes of different lengths still resolve to the longer one
+            // on equal depth among entries the smaller install wins: a 224k conversation with a checkpoint at the
+            // same depth as a short entry's tip resumes alike and reads many times the bytes
+            const bool smaller = it_best != states.cend() && it->prompt.tokens.size() < it_best->prompt.tokens.size();
+            const bool same    = it_best == states.cend() || it->prompt.tokens.size() == it_best->prompt.tokens.size();
+
             if (restorable_cur > restorable_best
-                    || (restorable_cur == restorable_best && f_sim_best < f_sim_cur)) {
+                    || (restorable_cur == restorable_best && !best_is_seat && (smaller || (same && f_sim_best < f_sim_cur)))) {
                 restorable_best = restorable_cur;
                 f_keep_best     = f_keep_cur;
                 f_sim_best      = f_sim_cur;
                 lcp             = lcp_cur;
+                best_is_seat    = false;
 
                 it_best = it;
             }
