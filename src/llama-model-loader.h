@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-lazy-table.h"
 
 #include "ggml-cpp.h"
 
@@ -116,9 +117,23 @@ struct llama_model_loader {
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
+        // LLAMA_LAZY_DIRECT: the tables that read the rows of each lazy tensor; the model takes them after load
+        llama_lazy_table_mode table_mode = LLAMA_LAZY_TABLE_MMAP;
+        std::map<std::string, std::unique_ptr<llama_lazy_table>> tables;
+
+        // the table of t when it is read into a mirror instead of the mapping, else nullptr
+        llama_lazy_table * mirrored(const ggml_tensor * t) const;
+
+        void create_tables(const llama_files & files);
+
     private:
+        struct weight_range {
+            uint32_t idx;
+            size_t   offs;
+            size_t   size;
+        };
         std::map<uint32_t, llama_mmap::ranges> ranges;
-        std::set<std::string>                  tensors;
+        std::map<std::string, weight_range>    tensors;
     } lazy;
 
     llama_files files;

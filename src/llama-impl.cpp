@@ -1,5 +1,6 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-lazy-table.h"
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -25,6 +26,10 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
     }
 
     GGML_ASSERT(ggml_is_matrix(tensor));
+
+    if (llama_lazy_table_fill(tensor, rows, n_rows)) {
+        return;
+    }
 
     const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
     const auto * base = (const char *) tensor->data;

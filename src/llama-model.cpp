@@ -1499,6 +1499,9 @@ struct llama_model::impl {
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
 
+    // LLAMA_LAZY_DIRECT readers of the lazy tensors; a mirror outlives the buffers that wrap it
+    std::map<std::string, std::unique_ptr<llama_lazy_table>> lazy_tables;
+
     // lazy-read tensors are pinned after load, in the background, so that a step never waits on a
     // page fault for a row (declared after mappings: joined before they are unmapped) [TAG_LAZY_PIN]
     std::atomic<bool> lazy_pin_stop{false};
@@ -2095,7 +2098,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
+            // a mirrored lazy tensor is its own buffer; the rest of the context comes from the mappings below
+            std::set<uint32_t> mirrored_files;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t && ctx_key.lazy; t = ggml_get_next_tensor(ctx, t)) {
+                if (llama_lazy_table * table = ml.lazy.mirrored(t)) {
+                    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, table->mirror(), ggml_nbytes(t), max_size);
+                    if (buf == nullptr) {
+                        throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+                    }
+                    bufs.emplace_back(buf);
+                    mirrored_files.insert(ml.get_weight(ggml_get_name(t))->idx);
+                }
+            }
+
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+                if (mirrored_files.count(idx)) {
+                    bool any = false;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                        const auto * w = ml.get_weight(ggml_get_name(t));
+                        any = any || (w && w->idx == idx && !ml.lazy.mirrored(t));
+                    }
+                    if (!any) {
+                        continue;
+                    }
+                }
                 // map the mmap regions that contain the tensors of this context
                 // this is important for metal with apple silicon: a backend buffer pins everything it
                 //     wraps, so the regions owned by the other contexts (lazy tensors read on demand
@@ -2220,7 +2246,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // faults per step on a 54 GB n-gram table, 1.2-2.6 ms of a 19 ms step), and the page cache will not keep
     // the table on its own: the just-uploaded GPU weights sit ahead of it in the LRU. so pin the lazy ranges
     // in the background, chunk by chunk, while the model already serves
-    if (use_mlock && use_mmap_buffer && ml.lazy.any()) {
+    pimpl->lazy_tables = std::move(ml.lazy.tables);
+
+    // a table reads its rows on its own terms, pinning them would undo it
+    if (use_mlock && use_mmap_buffer && ml.lazy.any() && pimpl->lazy_tables.empty()) {
         auto ranges = ml.lazy.all();
         auto * impl = pimpl.get();
         size_t total = 0;

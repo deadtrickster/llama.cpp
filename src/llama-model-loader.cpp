@@ -1203,13 +1203,35 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 
     if (w) {
         ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
-        tensors.insert(name);
+        tensors[name] = { w->idx, w->offs, ggml_nbytes(t) };
 
         LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
     }
 
     return true;
+}
+
+llama_lazy_table * llama_model_loader::lazy_read::mirrored(const ggml_tensor * t) const {
+    const auto it = tables.find(ggml_get_name(t));
+    return it != tables.end() && it->second->mirror() ? it->second.get() : nullptr;
+}
+
+void llama_model_loader::lazy_read::create_tables(const llama_files & files) {
+    if (table_mode == LLAMA_LAZY_TABLE_MMAP) {
+        return;
+    }
+    for (const auto & [name, w] : tensors) {
+        const std::string path = files.at(w.idx)->path();
+        auto table = table_mode == LLAMA_LAZY_TABLE_DIRECT
+            ? llama_lazy_table::create_direct(path, w.offs, w.size, name)
+            : llama_lazy_table::create_drop  (path, w.offs, w.size, name);
+        if (table) {
+            tables[name] = std::move(table);
+        } else {
+            LLAMA_LOG_WARN("%s: %s stays mmap'd\n", __func__, name.c_str());
+        }
+    }
 }
 
 struct ggml_tensor * llama_model_loader::create_tensor(
@@ -1623,6 +1645,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
         }
     }
 
+    if (lazy.any() && !no_alloc) {
+        lazy.create_tables(files);
+    }
+
     // compute the total size of all tensors for progress reporting
     for (const auto & it : weights_map) {
         size_data += ggml_nbytes(it.second.tensor);
@@ -1885,7 +1911,8 @@ bool llama_model_loader::load_all_data(
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
-            uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+            llama_lazy_table * mirrored = lazy.mirrored(cur);
+            uint8_t * data = mirrored ? (uint8_t *) mirrored->mirror() : (uint8_t *) mapping->addr() + weight->offs;
 
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
@@ -1897,7 +1924,8 @@ bool llama_model_loader::load_all_data(
                 }
             }
 
-            if (check_tensors) {
+            // a mirror holds no data until its rows are read
+            if (check_tensors && !mirrored) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
                     return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
                 }));
@@ -1913,11 +1941,18 @@ bool llama_model_loader::load_all_data(
                     lmlock->grow_to(weight->offs + n_size);
                 }
 
-                auto & mmap_used = mmaps_used[weight->idx];
-                mmap_used.first  = std::min(mmap_used.first,  weight->offs);
-                mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                // a mirrored tensor leaves its file range unused, so it is unmapped with the rest
+                if (!mirrored) {
+                    auto & mmap_used = mmaps_used[weight->idx];
+                    mmap_used.first  = std::min(mmap_used.first,  weight->offs);
+                    mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                }
             } else {
+                GGML_ASSERT(!mirrored);
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+            }
+            if (const auto it = lazy.tables.find(ggml_get_name(cur)); it != lazy.tables.end()) {
+                it->second->attach(cur, cur->data);
             }
         } else {
             const auto & file = files.at(weight->idx);
