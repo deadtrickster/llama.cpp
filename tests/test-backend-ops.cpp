@@ -18396,6 +18396,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (const int64_t n_tok : {2048, 4096}) {
         test_cases.emplace_back(new test_hc_pre_gemm(2560, n_tok));
     }
+    // darwin dense Q8_0 projections at prefill ubatches (N x K), opt-in like the MoE shapes
+    if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
+        const int64_t shapes[][2] = { {10240, 2560}, {12288, 2560}, {6144, 2560}, {2560, 6144}, {640, 2560},
+                                      {512, 2560}, {10240, 320}, {2560, 640}, {320, 10240} };
+        for (const int64_t n_tok : {2048, 4096}) {
+            for (const auto & nk : shapes) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, nk[0], n_tok, nk[1], {1, 1}, {1, 1}));
+            }
+        }
+    }
     // darwin MTP verify window: 512 experts (random routing, ~all distinct) and 64 (rows share experts)
     for (const int n_mats : {512, 64}) {
         for (const int64_t n_tok : {1, 2, 3, 5, 8}) {
