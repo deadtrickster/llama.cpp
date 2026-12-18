@@ -10904,32 +10904,31 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
-                                if (reuse.n_past == 0 && !reuse.ckpt && !input_tokens.has_media()) {
-                                    // nothing on this seat can resume at or below the divergence, but another seat
-                                    // may hold a state at a depth the new prompt shares with ITS cached prompt:
-                                    // darwin-0 task 3780 re-prefilled 25478 tokens from 0 while another seat of the
-                                    // same server held the preamble pin. checkpoints are shared and immutable, so
-                                    // the borrow is a reference and the restore below is the seat's own, unchanged
+                                // the seat's own resume point when it is a checkpoint below the divergence
+                                const int own_depth = reuse.ckpt ? (int) reuse.ckpt->n_tokens : 0;
+
+                                if (((reuse.n_past == 0 && !reuse.ckpt) || (reuse.ckpt && own_depth < n_prefix))
+                                        && !input_tokens.has_media()) {
+                                    // this seat cannot resume at the divergence, but another seat or a cached
+                                    // conversation may hold a deeper state the new prompt shares with ITS prompt.
+                                    // checkpoints are shared and immutable, so the borrow is a reference
                                     std::shared_ptr<const common_prompt_checkpoint> donor_ckpt;
 
                                     int donor_id  = -1;
                                     int donor_lcp = 0;
 
-                                    for (auto & other : slots) {
-                                        if (&other == &slot || other.prompt.tokens.empty() || other.prompt.tokens.has_media()) {
-                                            continue;
-                                        }
-                                        if (!are_lora_equal(other.prompt.lora, slot.lora)) {
-                                            continue;
+                                    // the donor's depth is bounded by what the request shares with the DONOR, and by
+                                    // what it shares with this seat, so keep_first(n_past) below keeps only tokens the
+                                    // request really has
+                                    const auto consider = [&](const server_prompt & other, int id) {
+                                        if (other.tokens.empty() || other.tokens.has_media() || !are_lora_equal(other.lora, slot.lora)) {
+                                            return;
                                         }
 
-                                        // the donor's depth is bounded by what the request shares with the DONOR, and
-                                        // by what it shares with this seat, so keep_first(n_past) below keeps only
-                                        // tokens the request really has
-                                        const int lcp_donor = other.prompt.tokens.get_common_prefix(input_tokens);
+                                        const int lcp_donor = other.tokens.get_common_prefix(input_tokens);
 
-                                        for (const auto & ckpt : other.prompt.checkpoints) {
-                                            if (ckpt->empty() || ckpt->n_tokens <= 0
+                                        for (const auto & ckpt : other.checkpoints) {
+                                            if (ckpt->empty() || ckpt->n_tokens <= own_depth
                                                     || ckpt->n_tokens > n_prefix || ckpt->n_tokens > lcp_donor) {
                                                 continue;
                                             }
@@ -10952,8 +10951,23 @@ private:
 
                                             if (donor_ckpt == nullptr || ckpt->n_tokens > donor_ckpt->n_tokens) {
                                                 donor_ckpt = ckpt;
-                                                donor_id   = other.id;
+                                                donor_id   = id;
                                                 donor_lcp  = lcp_donor;
+                                            }
+                                        }
+                                    };
+
+                                    for (const auto & other : slots) {
+                                        if (&other != &slot) {
+                                            consider(other.prompt, other.id);
+                                        }
+                                    }
+
+                                    // a resident entry's checkpoints are in RAM too; a stub's are metadata only
+                                    if (prompt_cache) {
+                                        for (const auto & st : prompt_cache->states) {
+                                            if (!st.dropped && !st.broken && st.resident) {
+                                                consider(st.prompt, -1);
                                             }
                                         }
                                     }
@@ -10973,8 +10987,9 @@ private:
                                         if (reuse_borrow.ckpt == donor_ckpt && reuse_borrow.n_past > 0) {
                                             reuse = reuse_borrow;
 
-                                            SLT_INF(slot, "borrowed context checkpoint from seat %d at n_tokens = %" PRId64 " (shared %d with the donor's prompt, %d with this seat's)\n",
-                                                    donor_id, donor_ckpt->n_tokens, donor_lcp, n_prefix);
+                                            SLT_INF(slot, "borrowed context checkpoint from %s at n_tokens = %" PRId64 " (shared %d with the donor's prompt, %d with this seat's, own resume point %d)\n",
+                                                    donor_id >= 0 ? string_format("seat %d", donor_id).c_str() : "a cached conversation",
+                                                    donor_ckpt->n_tokens, donor_lcp, n_prefix, own_depth);
                                         } else {
                                             slot.prompt.checkpoints.remove(donor_ckpt);
                                         }
