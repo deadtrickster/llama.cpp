@@ -2254,8 +2254,8 @@ private:
             return snap_max_n;
         }
         snap_max_n = 0;
-        // one ubatch per decode keeps every snapshot of a batch in one graph; the draft's own partial state must
-        // be empty (an MTP layer keeps only rows) and its per-seq state readable at a batch row
+        // one ubatch per decode keeps every snapshot of a batch in one graph; the draft must keep no recurrent
+        // rows (an MTP layer keeps only KV) and its per-seq state must be readable at a batch row
         const bool dft_rows = ctx_dft == nullptr || llama_snapshot_pos(ctx_dft, -1);
         const bool one_ub = llama_n_batch(ctx_tgt) <= llama_n_ubatch(ctx_tgt);
         const bool by_row = common_speculative_state_by_row(spec.get());
