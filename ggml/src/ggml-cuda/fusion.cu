@@ -2546,6 +2546,47 @@ static int hc_ni_fail(int why, bool with_post) {
     return 0;
 }
 
+// GGML_HIP_HC_XN_SKIP: xn (the norm's MUL output) may stay unwritten when, past the fused group, it is read only by
+// one Q8_0 hc_down GEMM (N 128..1023, K >= 8192, which takes the f16 copy) and one gated HC_PRE right after its hc_up
+// GEMM that the upmix takes. Anything else reading it keeps the write.
+static bool hc_xn_readers_ok(const ggml_cgraph * cgraph, int last, const ggml_tensor * mul, int cc) {
+    int n_down = 0, n_pre = 0;
+    for (int j = last + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * src = node->src[k];
+            if (src == nullptr || (src != mul && src->view_src != mul)) {
+                continue;
+            }
+            if (ggml_cuda_is_view_or_noop(node) && node->view_src == mul) {
+                continue;
+            }
+            if (node->op == GGML_OP_MUL_MAT && k == 1 && node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[1] >= 128 &&
+                    node->src[0]->ne[1] < 1024 && node->src[0]->ne[0] >= 8192 && ggml_is_contiguous(src) && src->data == mul->data) {
+                ++n_down;
+                continue;
+            }
+            if (node->op == GGML_OP_DSV4_HC_PRE && k == 0 && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                const ggml_tensor * g  = node->src[1];
+                const ggml_tensor * mm = g->view_src ? g->view_src : g;
+                // the hc_pre_gemm matcher: hc_up is the last non-view node before the HC_PRE and has one use
+                int q = j - 1;
+                while (q > last && ggml_cuda_is_view_or_noop(cgraph->nodes[q])) {
+                    --q;
+                }
+                if (mm->op == GGML_OP_MUL_MAT && cgraph->nodes[q] == mm && (g == mm || (g->view_offs == 0 && ggml_is_contiguous(g))) &&
+                        ggml_node_has_n_uses(cgraph, q, 1) && !(mm->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        ggml_cuda_hc_upmix_takes(mm, node, cc)) {
+                    ++n_pre;
+                    continue;
+                }
+            }
+            return false;
+        }
+    }
+    return n_down == 1 && n_pre == 1;
+}
+
 static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_hc_norm_inject_on()) {
         return 0;
@@ -2625,7 +2666,9 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
             return hc_ni_fail(10, with_post);
         }
     }
-    if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc)) {
+    const bool skip_xn = ggml_cuda_hc_xn_skip_on() && !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        hc_xn_readers_ok(cgraph, idxs[n_ops - 1], mul, ggml_cuda_info().devices[cuda_ctx->device].cc);
+    if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc, skip_xn)) {
         return hc_ni_fail(11, with_post);
     }
     {

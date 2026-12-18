@@ -518,6 +518,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_mul_mat_dense_f16(ctx, src0, src1, dst)) {
         return false;
     }
+    if (ggml_cuda_hc_xn_find(ctx.device, src1->data) != nullptr) {
+        GGML_ABORT("HC_XN_SKIP: a matmul reads an xn the fused norm did not write");
+    }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;

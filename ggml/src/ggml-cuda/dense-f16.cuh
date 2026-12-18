@@ -25,3 +25,22 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
 // GGML_HIP_HC_PRE_GEMM (with STRATA_DENSE + Q8ACT): the hc_up Q8_0 MUL_MAT and the gated DSV4_HC_PRE that
 // reads its output in one GEMM with the stream mean as epilogue. True when it ran (pre's output written).
 bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * pre);
+
+// GGML_HIP_HC_XN_SKIP (with HC_NORM_INJECT, HC_NORM_XF16 and HC_UPMIX): the fused HC norm leaves xn unwritten when its
+// only readers are the hc_down GEMM (which takes the f16 copy) and the upmix (which recomputes R * rs * w_norm).
+struct ggml_cuda_hc_xn_skip {
+    const void *  xn = nullptr;
+    const float * R  = nullptr;
+    int64_t       sr1 = 0, sr2 = 0;
+    float *       rs = nullptr; // [nt][hc] rsqrt scales
+    const float * w  = nullptr; // [hc][n_embd]
+    int64_t       n_embd = 0, nt = 0;
+};
+bool ggml_cuda_hc_xn_skip_on();
+// the per-device rs buffer for nt tokens (grown as needed, stream-ordered reuse)
+float * ggml_cuda_hc_xn_rs(ggml_backend_cuda_context & ctx, int64_t nt);
+void ggml_cuda_hc_xn_set(int device, const ggml_cuda_hc_xn_skip & s);
+// the record when xn is the skipped tensor's data, else nullptr
+const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(int device, const void * xn);
+// the hc_up MUL_MAT + gated HC_PRE pair that GGML_HIP_HC_UPMIX takes (same checks as the launcher)
+bool ggml_cuda_hc_upmix_takes(const ggml_tensor * mm, const ggml_tensor * pre, int cc);
