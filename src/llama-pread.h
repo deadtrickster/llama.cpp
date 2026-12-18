@@ -83,7 +83,7 @@ private:
         bool                 started = false;
     };
 
-    void finish(job & j);
+    void finish(job & j); // waits for a started gather
 
     llama_pread_rows & src;
     int64_t ne0;
