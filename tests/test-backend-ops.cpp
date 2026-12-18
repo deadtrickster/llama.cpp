@@ -5849,6 +5849,7 @@ struct test_hc_dec : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
     const bool    with_post;
+    const ggml_type type_inj;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5856,15 +5857,15 @@ struct test_hc_dec : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_tokens, with_post);
+        return VARS_TO_STR4(n_embd, n_tokens, with_post, type_inj);
     }
 
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override { return 5e-4; }
 
-    test_hc_dec(int64_t n_embd = 2560, int64_t n_tokens = 5, bool with_post = false)
-        : n_embd(n_embd), n_tokens(n_tokens), with_post(with_post) {}
+    test_hc_dec(int64_t n_embd = 2560, int64_t n_tokens = 5, bool with_post = false, ggml_type type_inj = GGML_TYPE_F32)
+        : n_embd(n_embd), n_tokens(n_tokens), with_post(with_post), type_inj(type_inj) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hc = 4;
@@ -5882,7 +5883,7 @@ struct test_hc_dec : public test_case {
         }
         ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_set_name(w_norm, "w_norm");
-        ggml_tensor * w_inj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc);
+        ggml_tensor * w_inj = ggml_new_tensor_2d(ctx, type_inj, n_embd*hc, hc);
         ggml_set_name(w_inj, "w_inj");
         ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, 320);
         ggml_set_name(w_down, "w_down");
@@ -14368,6 +14369,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
         test_cases.emplace_back(new test_hc_dec(2560, nt, false));
         test_cases.emplace_back(new test_hc_dec(2560, nt, true));
+        test_cases.emplace_back(new test_hc_dec(2560, nt, true, GGML_TYPE_Q8_0));
         test_cases.emplace_back(new test_shexp_tail(2560, nt));
         test_cases.emplace_back(new test_indexer_gather(nt, 300));
         test_cases.emplace_back(new test_indexer_gather(nt, 2176));

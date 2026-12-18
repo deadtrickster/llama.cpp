@@ -734,8 +734,9 @@ struct hcd_params {
     float       * Rout;    // post: the new residual
     int64_t       so1, so2;
     const float * w_norm;  // [n_embd, hc]
-    const float * w_inj;   // f32 [n_embd*hc, hc]
-    int64_t       s_inj;
+    const float * w_inj;   // f32 [n_embd*hc, hc], or q8_0 when w_inj_q8 is set
+    const char  * w_inj_q8;
+    int64_t       s_inj;   // row stride: floats for f32, bytes for q8_0
     float       * xn;      // the MUL node: [n_embd, hc, T] contiguous
     block_q8_1  * qx;      // [T][n_embd*hc padded] q8_1 rows of xn
     int64_t       sqx;     // q8_1 blocks per row
@@ -804,7 +805,16 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_dec_pre(const hcd_params 
     for (int j = 0; j < HC; ++j) {
         acc[j] = 0.0f;
         if (active) {
-            const float4 w = *(const float4 *) (a.w_inj + j*a.s_inj + (int64_t) s*a.n_embd + c);
+            float4 w;
+            if (a.w_inj_q8 != nullptr) {
+                const int64_t k = (int64_t) s*a.n_embd + c;
+                const block_q8_0 * b = (const block_q8_0 *) (a.w_inj_q8 + j*a.s_inj) + k/QK8_0;
+                const float d = __half2float(b->d);
+                const int8_t * q = b->qs + k % QK8_0;
+                w = make_float4(d*q[0], d*q[1], d*q[2], d*q[3]);
+            } else {
+                w = *(const float4 *) (a.w_inj + j*a.s_inj + (int64_t) s*a.n_embd + c);
+            }
             acc[j] = o.x*w.x + o.y*w.y + o.z*w.z + o.w*w.w;
         }
     }
@@ -986,8 +996,10 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
             down_mm->ne[0] != n_lo || up_mm->ne[0] != n_embd*hc) {
         return hc_dec_reject(4);
     }
-    if (w_inj->type != GGML_TYPE_F32 || w_inj->ne[0] != n_embd*hc || w_inj->ne[1] != hc || w_inj->nb[0] != sizeof(float) ||
-            w_inj->nb[1] % 16 != 0 || ((uintptr_t) w_inj->data) % 16 != 0) {
+    const bool inj_q8 = w_inj->type == GGML_TYPE_Q8_0;
+    if ((w_inj->type != GGML_TYPE_F32 && !inj_q8) || w_inj->ne[0] != n_embd*hc || w_inj->ne[1] != hc ||
+            (!inj_q8 && (w_inj->nb[0] != sizeof(float) || w_inj->nb[1] % 16 != 0 || ((uintptr_t) w_inj->data) % 16 != 0)) ||
+            (inj_q8 && !ggml_is_contiguous(w_inj))) {
         return hc_dec_reject(5);
     }
     if (ggml_get_op_params_f32(inj_sc, 1) != 0.0f || ggml_get_op_params_f32(down_sc, 1) != 0.0f ||
@@ -1026,7 +1038,9 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
     a.gout = post ? ggml_get_op_params_f32(post_scale, 0) : 1.0f;
     a.Rout = post ? (float *) post->data : nullptr; a.so1 = post ? post->nb[1]/4 : 0; a.so2 = post ? post->nb[2]/4 : 0;
     a.w_norm = (const float *) w_norm->data;
-    a.w_inj = (const float *) w_inj->data; a.s_inj = w_inj->nb[1]/4;
+    a.w_inj    = inj_q8 ? nullptr : (const float *) w_inj->data;
+    a.w_inj_q8 = inj_q8 ? (const char *) w_inj->data : nullptr;
+    a.s_inj    = inj_q8 ? (int64_t) w_inj->nb[1] : (int64_t) (w_inj->nb[1]/4);
     a.xn = (float *) mul->data;
     a.qx = qx.get(); a.sqx = k_pad/QK8_1;
     a.ipart = ipart.get();

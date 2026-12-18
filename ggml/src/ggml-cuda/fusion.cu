@@ -2400,7 +2400,8 @@ static int ggml_cuda_try_fuse_hc_dec(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
         if (!mul && n->op == GGML_OP_MUL && n->src[0] == rms) {
             mul = n;
-        } else if (mul && n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_F32 && !inj_mm && is_of(n->src[1], mul)) {
+        } else if (mul && n->op == GGML_OP_MUL_MAT && !inj_mm && n->src[0]->ne[1] == 4 &&
+                (n->src[0]->type == GGML_TYPE_F32 || n->src[0]->type == GGML_TYPE_Q8_0) && is_of(n->src[1], mul)) {
             inj_mm = n;
         } else if (inj_mm && !inj_sc && n->op == GGML_OP_SCALE && n->src[0] == inj_mm) {
             inj_sc = n;
