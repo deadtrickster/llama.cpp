@@ -155,6 +155,57 @@ static const qwen4exp_draft_vocab * qwen4exp_draft_vocab_for(const ggml_tensor *
     return &dv;
 }
 
+// LLAMA_QWEN4EXP_ROUTER_TYPE=<f16|bf16>: graphs of up to 8 tokens (verify windows, drafts) read a copy of the f32
+// router in that type, half the bytes of a bandwidth-bound GEMV (Strata reads it as bf16). Prompts keep the f32
+// router. Built once per tensor, beside it on the same buffer type.
+static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
+    static const ggml_type type = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_ROUTER_TYPE");
+        if (e == nullptr) {
+            return GGML_TYPE_COUNT;
+        }
+        if (strcmp(e, "f16") == 0) {
+            return GGML_TYPE_F16;
+        }
+        if (strcmp(e, "bf16") == 0) {
+            return GGML_TYPE_BF16;
+        }
+        return GGML_TYPE_COUNT;
+    }();
+    if (type == GGML_TYPE_COUNT || n_tokens > 8 || w == nullptr || w->type != GGML_TYPE_F32 || w->buffer == nullptr ||
+            w->data == nullptr || !ggml_is_contiguous(w) || ggml_n_dims(w) != 2) {
+        return w;
+    }
+    struct copy_t {
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_tensor *         w   = nullptr;
+    };
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, copy_t> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(w);
+    if (it != cache.end()) {
+        return it->second.w ? it->second.w : w;
+    }
+    copy_t & c = cache[w];
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    c.ctx = ggml_init(ip);
+    ggml_tensor * t = ggml_new_tensor_2d(c.ctx, type, w->ne[0], w->ne[1]);
+    ggml_format_name(t, "%s.%s", w->name, ggml_type_name(type));
+    c.buf = ggml_backend_alloc_ctx_tensors_from_buft(c.ctx, ggml_backend_buffer_get_type(w->buffer));
+    if (c.buf == nullptr) {
+        return w;
+    }
+    std::vector<float> f32(ggml_nelements(w));
+    std::vector<uint8_t> dst(ggml_nbytes(t));
+    ggml_backend_tensor_get(w, f32.data(), 0, ggml_nbytes(w));
+    ggml_quantize_chunk(type, f32.data(), dst.data(), 0, w->ne[1], w->ne[0], nullptr);
+    ggml_backend_tensor_set(t, dst.data(), 0, dst.size());
+    c.w = t;
+    return t;
+}
+
 static const llama_model & qwen4exp_shared_model(const llama_cparams & cparams, const llama_model & model, const char * name) {
     if (cparams.ctx_other == nullptr) {
         throw std::runtime_error(format("QWEN4EXP MTP: this draft head has no '%s' of its own; "
@@ -1810,7 +1861,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
+            qwen4exp_router_copy(model.layers[il].ffn_gate_inp, cur->ne[1]),
             model.layers[il].ffn_up_exps,
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
