@@ -339,9 +339,18 @@ static bool ggml_cuda_rdna_kq() {
     return on;
 }
 
-// GGML_HIP_MOE_GROUPED=1: a multi-row MUL_MAT_ID of any MMVQ type (up to 8 token rows) runs as
+// GGML_HIP_MOE_GROUPED=1: a MUL_MAT_ID of GGML_HIP_MOE_GROUPED_MIN_COLS (5) to 8 token rows runs as
 // one block row per distinct expert, so an expert's weights are read once for all tokens routed
-// to it. RDNA3/3.5 only; GGML_HIP_RDNA_KQ keeps Q4_K/Q5_K when both are set.
+// to it. Below that the per-pair kernel is as fast (the shared experts hit the cache). RDNA3/3.5
+// only; GGML_HIP_RDNA_KQ keeps Q4_K/Q5_K when both are set.
+static int ggml_cuda_moe_grouped_min_cols() {
+    static const int n = []() {
+        const char * env = getenv("GGML_HIP_MOE_GROUPED_MIN_COLS");
+        return env != nullptr ? atoi(env) : 5;
+    }();
+    return n;
+}
+
 static bool ggml_cuda_moe_grouped() {
     static const bool on = []() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2246,7 +2255,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride, stream)) {
             return;
         }
-        if (ggml_cuda_moe_grouped() &&
+        if (ggml_cuda_moe_grouped() && (int) ncols_dst >= ggml_cuda_moe_grouped_min_cols() &&
             (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) &&
             type_dst == GGML_TYPE_F32 &&
             moe_grouped_launch<type>(*pool, vx, vy, ids, fusion, (float *) dst, ncols_x, nrows_x, ncols_dst,
