@@ -206,6 +206,14 @@ static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
     return t;
 }
 
+static bool qwen4exp_subset_logits() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MTP_SUBSET_LOGITS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static const llama_model & qwen4exp_shared_model(const llama_cparams & cparams, const llama_model & model, const char * name) {
     if (cparams.ctx_other == nullptr) {
         throw std::runtime_error(format("QWEN4EXP MTP: this draft head has no '%s' of its own; "
@@ -930,6 +938,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const qwen4exp_draft_vocab * dv = cur->ne[1] == 1 ? qwen4exp_draft_vocab_for(head_w) : nullptr;
     if (dv != nullptr && dv->ids == nullptr) {
         cur = build_lora_mm(dv->w, cur);
+    } else if (dv != nullptr && !samplers.empty() && qwen4exp_subset_logits()) {
+        // LLAMA_MTP_SUBSET_LOGITS: the backend sampler reads the subset's logits and maps its picks through the ids,
+        // no full row is built (only with backend sampling: nothing copies these logits to the host)
+        cur = build_lora_mm(dv->w, cur);
+        res->t_logits_ids = dv->ids;
     } else if (dv != nullptr) {
         ggml_tensor * sub  = build_lora_mm(dv->w, cur);
         ggml_tensor * full = ggml_reshape_2d(ctx0, ggml_dup(ctx0, dv->neg), 1, dv->neg->ne[0]);
