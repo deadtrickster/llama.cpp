@@ -1883,6 +1883,64 @@ public:
     std::vector<float>       host;    // gathered rows dequantized to F32, handed to the graph in one copy
 };
 
+// the table rows of one position: tok and its n_gram - 1 predecessors (oldest first, LLAMA_TOKEN_NULL when missing)
+static void qwen4exp_ple_ids(const llama_hparams & hparams, llama_token tok, const llama_token * prev, int32_t * out) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+    const int64_t n_prev   = n_gram - 1;
+
+    // an EOS in the window resets everything at or before it
+    // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+    // the EOS of the token itself does not cut its own context, as in the reference
+    int64_t ctx[16];
+    GGML_ASSERT(n_gram <= 16);
+    ctx[0] = tok;
+    bool cut = false;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[n_prev - s];
+        cut = cut || t < 0 || t == eos;
+        ctx[s] = cut ? eos : t;
+    }
+
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n) {
+    auto * pf = model.ple_prefetch.get();
+    if (!pf || n <= 0) {
+        return;
+    }
+    const auto & hparams = model.hparams;
+    const int64_t n_prev  = hparams.ple_ngram_size - 1;
+    const int64_t n_heads = hparams.ple_n_heads;
+
+    // a position needs its predecessors in the hint, unless they fall before the sequence start
+    const int64_t first = pos0 == 0 ? 0 : n_prev;
+    if (first >= n) {
+        return;
+    }
+    std::vector<int32_t>     ids((size_t) (n - first) * n_heads);
+    std::vector<llama_token> prev(n_prev);
+    for (int64_t i = first; i < n; ++i) {
+        for (int64_t s = 1; s <= n_prev; ++s) {
+            prev[n_prev - s] = i - s >= 0 ? tokens[i - s] : LLAMA_TOKEN_NULL;
+        }
+        qwen4exp_ple_ids(hparams, tokens[i], prev.data(), ids.data() + (size_t) (i - first) * n_heads);
+    }
+    pf->announce(seq, pos0 + (int32_t) first, std::move(ids), n - first);
+}
+
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
 
@@ -1900,8 +1958,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
-    const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     idx.resize(n_heads * n_tokens);
@@ -1929,42 +1985,65 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an EOS in the window resets everything at or before it
-        // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
-        // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
-        ctx[0] = tok_of(i);
-        bool cut = false;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
-            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
-            cut = cut || t < 0 || t == eos;
-            ctx[s] = cut ? eos : t;
-        }
-
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_ids(hparams, tok_of(i), prev.data() + i*n_prev, idx.data() + i*n_heads);
     }
 
     if (model.ple_pread) {
         // the table is neither resident nor mapped: read the rows this ubatch needs from the file and
         // hand them over dequantized, exactly the F32 values ggml_get_rows would have produced
         const ggml_tensor * ple = model.per_layer_tok_embd;
+        const size_t row_f = (size_t) n_heads * ple->ne[0];
 
         host.resize(idx.size() * ple->ne[0]);
-        model.ple_pread->gather_f32(idx.data(), idx.size(), host.data());
 
-        ggml_backend_tensor_set(emb, host.data(), 0, host.size()*sizeof(float));
+        auto * pf = model.ple_prefetch.get();
+        llama_seq_id seq = -1;
+        if (pf && ubatch->token && !ubatch->is_mixed()) {
+            seq = ubatch->seq_id[0][0];
+            for (int64_t i = 1; i < n_tokens && seq >= 0; ++i) {
+                seq = ubatch->seq_id[i][0] == seq ? seq : -1;
+            }
+        }
+
+        if (seq < 0) {
+            model.ple_pread->gather_f32(idx.data(), idx.size(), host.data());
+            ggml_backend_tensor_set(emb, host.data(), 0, host.size()*sizeof(float));
+        } else {
+            const float * direct = nullptr;
+            int64_t t_wait = 0;
+            const std::vector<int32_t> miss = pf->take(seq, ubatch->pos, n_tokens, idx.data(), host.data(), &direct, &t_wait);
+            if ((int64_t) miss.size() == n_tokens) {
+                model.ple_pread->gather_f32(idx.data(), idx.size(), host.data());
+            } else if (!miss.empty()) {
+                std::vector<int32_t> mids(miss.size() * n_heads);
+                std::vector<float>   mrows(mids.size() * ple->ne[0]);
+                for (size_t m = 0; m < miss.size(); ++m) {
+                    std::copy_n(idx.data() + (size_t) miss[m] * n_heads, n_heads, mids.data() + m * n_heads);
+                }
+                model.ple_pread->gather_f32(mids.data(), mids.size(), mrows.data());
+                for (size_t m = 0; m < miss.size(); ++m) {
+                    std::copy_n(mrows.data() + m * row_f, row_f, host.data() + (size_t) miss[m] * row_f);
+                }
+            }
+            const float * src = direct ? direct : host.data();
+            if (llama_pread_prefetch::mode() == 2) {
+                std::vector<float> ref(host.size());
+                model.ple_pread->gather_f32(idx.data(), idx.size(), ref.data());
+                const bool same = std::memcmp(ref.data(), src, ref.size()*sizeof(float)) == 0;
+                LLAMA_LOG_INFO("ple-prefetch check: seq %d pos %d n %" PRId64 " miss %zu direct %d wait %.2f ms %s\n",
+                        seq, ubatch->pos[0], n_tokens, miss.size(), direct != nullptr, t_wait / 1e3, same ? "same" : "DIFFERENT");
+                GGML_ASSERT(same && "prefetched PLE rows differ from a synchronous gather");
+            } else if (n_tokens >= 256) {
+                LLAMA_LOG_DEBUG("ple-prefetch: seq %d pos %d n %" PRId64 " miss %zu direct %d wait %.2f ms\n",
+                        seq, ubatch->pos[0], n_tokens, miss.size(), direct != nullptr, t_wait / 1e3);
+            }
+            ggml_backend_tensor_set(emb, src, 0, host.size()*sizeof(float));
+            pf->release(seq, ubatch->pos[n_tokens - 1] + 1);
+        }
+        if (pf) {
+            // the next ubatch's rows, announced by llama_ple_hint, are read while this one's graph runs
+            pf->launch();
+        }
     } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 

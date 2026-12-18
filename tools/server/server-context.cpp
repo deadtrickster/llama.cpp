@@ -11510,6 +11510,20 @@ private:
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
+                    // the next chunk of this prompt, so a lazily read embedding table can gather its rows while
+                    // this batch runs; 16 tokens before it carry the n-gram predecessors
+                    if (!input_tokens.has_mtmd && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        const int32_t p_next = slot.prompt.n_tokens();
+                        const int32_t p_lead = std::max<int32_t>(0, p_next - 16);
+                        const int32_t p_end  = std::min<int32_t>(slot.task->n_tokens(), p_next + n_batch);
+                        std::vector<llama_token> ahead;
+                        ahead.reserve(p_end - p_lead);
+                        for (int32_t p = p_lead; p < p_end && input_tokens[p] != LLAMA_TOKEN_NULL; ++p) {
+                            ahead.push_back(input_tokens[p]);
+                        }
+                        llama_ple_hint(ctx_tgt, slot.seq_id, p_lead, ahead.data(), (int32_t) ahead.size());
+                    }
+
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
