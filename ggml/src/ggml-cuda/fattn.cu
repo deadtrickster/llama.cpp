@@ -1119,6 +1119,11 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
 #ifdef GGML_USE_HIP
+    // GGML_HIP_FA_KV_ROWS: a one-query list takes all the Q heads of its K/V head in one tile, padded to 16,
+    // so each K/V row is read once per query instead of once per 4 heads
+    if (kv_rows && ggml_cuda_hip_fa_kv_rows(cc) && Q->ne[1] == 1 && Q->ne[0] == 256 && gqa_ratio > 8 && gqa_ratio <= 16) {
+        return 16;
+    }
     // GGML_HIP_SPARSE_FA: the sparse gather is only compiled as the (8, 8) tile at DK=256, override the
     // waste-minimizing pick below (which lands on ncols2=4 for gqa 12) when the gather will be used.
     if (ggml_cuda_hip_sparse_fa(cc) && Q->ne[0] == 256 && gqa_ratio > 8 &&
@@ -1152,6 +1157,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
     switch (ncols2) {
+        case 16:
+            if constexpr (DKQ == 256 && DV == 256) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 8:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
             break;
