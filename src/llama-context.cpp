@@ -2592,11 +2592,6 @@ bool llama_context::snapshot_pos(llama_pos pos) {
 void llama_context::snapshot_plan(const llama_ubatch & ubatch) {
     snap_cur_at.clear();
     snap_cur_base = 0;
-    if (snap_seq >= 0 && getenv("LLAMA_SNAPSHOT_DEBUG")) {
-        LLAMA_LOG_WARN("%s: seq %d req %zu | ubatch n_tokens %u n_seqs %u unq %u seq0 %d n_pos %u pos0 %d\n", __func__,
-                snap_seq, snap_req.size(), ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seqs_unq,
-                ubatch.n_seqs_unq ? ubatch.seq_id_unq[0] : -1, ubatch.n_pos, ubatch.n_tokens ? ubatch.pos[0] : -1);
-    }
     // pos[0..n_tokens) is the first position dimension, the one the memory keys on
     if (snap_seq < 0 || ubatch.n_seqs_unq != 1 || ubatch.n_seqs != 1 || ubatch.seq_id_unq[0] != snap_seq ||
             ubatch.n_tokens == 0) {
