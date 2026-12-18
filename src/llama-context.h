@@ -341,6 +341,7 @@ public:
     void    snapshot_request(llama_seq_id seq_id, const llama_pos * pos, int32_t n);
     bool    snapshot_taken(int32_t i) const;
     void    snapshot_select(int32_t i);
+    bool    snapshot_pos(llama_pos pos);
 
 private:
     class llama_memory_recurrent * snap_mem() const;
