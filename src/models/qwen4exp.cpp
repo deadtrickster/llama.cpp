@@ -206,6 +206,87 @@ static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
     return t;
 }
 
+// LLAMA_MTP_LAYER_TYPE=<ggml type, e.g. q4_0>: the MTP block's q8_0 matrices (not the hyper-connection ones) are
+// requantized once, in place, before the first draft graph: a draft step streams fewer bytes (Strata drafts with a
+// Q2_0 layer). The target never reads blk.<n_layer>, and the verify decides every token, so outputs do not change.
+static void qwen4exp_mtp_requant(const llama_model & model, int il) {
+    static std::once_flag once;
+    const char * name = getenv("LLAMA_MTP_LAYER_TYPE");
+    if (name == nullptr || name[0] == '\0') {
+        return;
+    }
+    ggml_type type = GGML_TYPE_COUNT;
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * tn = ggml_type_name((ggml_type) t);
+        if (tn != nullptr && strcmp(tn, name) == 0 && ggml_get_type_traits((ggml_type) t)->from_float_ref != nullptr) {
+            type = (ggml_type) t;
+        }
+    }
+    if (type == GGML_TYPE_COUNT) {
+        return;
+    }
+    const std::string prefix = "blk." + std::to_string(il) + ".";
+    // a memory-fit dry run builds graphs over unallocated weights: wait for the loaded ones
+    for (const auto & [tname, w] : model.tensors_by_name) {
+        if (tname.rfind(prefix, 0) == 0 && (w->buffer == nullptr || w->data == nullptr)) {
+            return;
+        }
+    }
+    std::call_once(once, [&] {
+        size_t n_from = 0, n_to = 0;
+        int n_conv = 0;
+        for (const auto & [tname, w0] : model.tensors_by_name) {
+            ggml_tensor * w = w0;
+            if (tname.rfind(prefix, 0) != 0 || w->type != GGML_TYPE_Q8_0 || tname.find("hc_") != std::string::npos ||
+                    !ggml_is_contiguous(w) || w->ne[0] % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            const int64_t n_per_row = w->ne[0];
+            const int64_t nrows     = ggml_nrows(w);
+            const size_t  row_src   = ggml_row_size(w->type, n_per_row);
+            const size_t  row_dst   = ggml_row_size(type, n_per_row);
+            // the copy lives for the life of the process, like the weights
+            ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+            ggml_context * cctx = ggml_init(ip);
+            ggml_tensor * t = ggml_new_tensor(cctx, type, GGML_MAX_DIMS, w->ne);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(cctx, ggml_backend_buffer_get_type(w->buffer));
+            if (buf == nullptr) {
+                LLAMA_LOG_WARN("%s: no buffer for %s, keeping q8_0\n", __func__, tname.c_str());
+                ggml_free(cctx);
+                continue;
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            const ggml_to_float_t to_f32 = ggml_get_type_traits(w->type)->to_float;
+            const int64_t chunk = 1024;
+            std::vector<uint8_t> src(row_src*chunk), dst(row_dst*chunk);
+            std::vector<float>   f32((size_t) n_per_row*chunk);
+            for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
+                const int64_t nr = std::min(chunk, nrows - r0);
+                ggml_backend_tensor_get(w, src.data(), r0*row_src, nr*row_src);
+                for (int64_t i = 0; i < nr; ++i) {
+                    to_f32(src.data() + i*row_src, f32.data() + i*n_per_row, n_per_row);
+                }
+                ggml_quantize_chunk(type, f32.data(), dst.data(), 0, nr, n_per_row, nullptr);
+                ggml_backend_tensor_set(t, dst.data(), r0*row_dst, nr*row_dst);
+            }
+            n_from += row_src*nrows;
+            n_to   += row_dst*nrows;
+            // the old bytes stay where they are; the tensor now describes the copy
+            w->type   = type;
+            w->nb[0]  = ggml_type_size(type);
+            w->nb[1]  = row_dst;
+            for (int d = 2; d < GGML_MAX_DIMS; ++d) {
+                w->nb[d] = w->nb[d - 1]*w->ne[d - 1];
+            }
+            w->data   = t->data;
+            w->buffer = buf;
+            ++n_conv;
+        }
+        LLAMA_LOG_INFO("%s: MTP block %d: %d matrices q8_0 -> %s, %.1f -> %.1f MiB per full read\n", __func__, il, n_conv,
+                       ggml_type_name(type), n_from/1048576.0, n_to/1048576.0);
+    });
+}
+
 static bool qwen4exp_subset_logits() {
     static const bool on = [] {
         const char * e = getenv("LLAMA_MTP_SUBSET_LOGITS");
@@ -843,6 +924,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
+
+    qwen4exp_mtp_requant(model, il);
 
     GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
             "MTP block missing, load the model with MTP enabled");
