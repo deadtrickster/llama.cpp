@@ -1236,10 +1236,10 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
 #ifdef GGML_USE_HIP
-    // GGML_HIP_FA_KV_ROWS: a one-query list takes all the Q heads of its K/V head in one tile, padded to 16,
-    // so each K/V row is read once per query instead of once per 4 heads
-    if (kv_rows && ggml_cuda_hip_fa_kv_rows(cc) && Q->ne[1] == 1 && Q->ne[0] == 256 && gqa_ratio > 8 && gqa_ratio <= 16) {
-        return 16;
+    // GGML_HIP_FA_KV_ROWS: the gathered rows are read once per tile from memory, so a tile takes as many Q heads
+    // of its K/V head as fit: all of them (padded to 16) for lists of up to 4 queries, 8 per tile for 8
+    if (kv_rows && ggml_cuda_hip_fa_kv_rows(cc) && Q->ne[0] == 256 && gqa_ratio > 8 && gqa_ratio <= 16) {
+        return Q->ne[1] <= 4 ? 16 : 8;
     }
     // GGML_HIP_SPARSE_FA: the sparse gather is only compiled as the (8, 8) tile at DK=256, override the
     // waste-minimizing pick below (which lands on ncols2=4 for gqa 12) when the gather will be used.
