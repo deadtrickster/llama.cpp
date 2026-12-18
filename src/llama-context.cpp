@@ -2577,6 +2577,18 @@ void llama_context::snapshot_select(int32_t i) {
     }
 }
 
+bool llama_context::snapshot_pos(llama_pos pos) {
+    auto * mem = snap_mem();
+    if (mem == nullptr) {
+        return true;
+    }
+    if (mem->has_layers()) {
+        return false;
+    }
+    mem->pos_override = pos;
+    return true;
+}
+
 void llama_context::snapshot_plan(const llama_ubatch & ubatch) {
     snap_cur_at.clear();
     snap_cur_base = 0;
@@ -6700,4 +6712,9 @@ bool llama_snapshot_taken(llama_context * ctx, int32_t i) {
 void llama_snapshot_select(llama_context * ctx, int32_t i) {
     ctx->synchronize();
     ctx->snapshot_select(i);
+}
+
+bool llama_snapshot_pos(llama_context * ctx, llama_pos pos) {
+    ctx->synchronize();
+    return ctx->snapshot_pos(pos);
 }
