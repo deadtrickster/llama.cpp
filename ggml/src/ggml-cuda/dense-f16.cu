@@ -1144,7 +1144,7 @@ bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_t
             pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return false;
     }
-    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 32 != 0 ||
+    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 ||
             xn->nb[0] != sizeof(float) || xn->nb[1] != n_embd * sizeof(float) || pre->nb[0] != sizeof(float)) {
         return false;
     }
@@ -1196,7 +1196,7 @@ static bool hc_upmix_shape_ok(const ggml_tensor * mm, const ggml_tensor * pre) {
             pre->ne[0] != n_embd || pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return false;
     }
-    return src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, K) && src1->nb[0] == sizeof(float) && src1->nb[1] % 32 == 0 &&
+    return src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, K) && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 &&
            xn->nb[0] == sizeof(float) && xn->nb[1] == n_embd * sizeof(float) && pre->nb[0] == sizeof(float);
 }
 
@@ -1210,7 +1210,7 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
             pre->ne[0] != n_embd || pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
         return false;
     }
-    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 32 != 0 ||
+    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 ||
             xn->nb[0] != sizeof(float) || pre->nb[0] != sizeof(float)) {
         return false;
     }
