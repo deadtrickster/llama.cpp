@@ -6050,6 +6050,10 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
+    // qwen4exp hc_up + gated HC_PRE at prefill ubatches (GGML_HIP_HC_PRE_GEMM / GGML_HIP_HC_UPMIX)
+    for (const int64_t n_tok : {2048, 4096}) {
+        test_cases.emplace_back(new test_hc_pre_gemm(2560, n_tok));
+    }
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));

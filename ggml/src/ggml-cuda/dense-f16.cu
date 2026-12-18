@@ -502,6 +502,68 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
     }
 }
 
+
+// GGML_HIP_HC_UPMIX: hc_up with the gated HC_PRE as epilogue (Strata's gr_upmix), so the [M, hc*n_embd] gate is
+// never written. A lane ends with all 4 streams of its (token, column); same f16 operands and k order as bk64.
+constexpr int UM_T = 256, UM_D = 16, UM_HC = 4;
+
+template <int K>
+__global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restrict__ X, int ldx,
+        const block_q8_0 * __restrict__ W, int n_embd, const float * __restrict__ XN, int64_t sxn1, int64_t sxn2,
+        float * __restrict__ Y, int64_t ldy, int M, float scale) {
+#if DENSE_F16_GFX11
+    constexpr int LD = K + 8, BPR = K / 32;
+    __shared__ __align__(16) _Float16 sB[UM_HC * UM_D][LD];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int d0 = blockIdx.x * UM_D;
+    for (int i = tid; i < UM_HC * UM_D * BPR; i += 512) {
+        const int r = i / BPR, cb = i - r * BPR;
+        const int c = r / UM_D, dd = r - c * UM_D;
+        const block_q8_0 blk = W[(int64_t) (c * n_embd + d0 + dd) * BPR + cb];
+        const float d = blk.d;
+        uint4 * out = reinterpret_cast<uint4 *>(&sB[r][32 * cb]);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            _Float16 h[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) h[j] = (_Float16) (d * blk.qs[8 * q + j]);
+            out[q] = __builtin_bit_cast(uint4, h);
+        }
+    }
+    __syncthreads();
+    const int t0 = blockIdx.y * UM_T + 16 * wave;
+    if (t0 >= M) return;
+    const int ta = min(t0 + l16, M - 1);
+    const _Float16 * arow = X + (int64_t) ta * ldx;
+    f8 acc[UM_HC];
+#pragma unroll
+    for (int c = 0; c < UM_HC; ++c) acc[c] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int ks = 0; ks < K; ks += 16) {
+        const h16 a = d16_frag(arow + ks);
+#pragma unroll
+        for (int c = 0; c < UM_HC; ++c) acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, d16_frag(&sB[c * UM_D + l16][ks]), acc[c]);
+    }
+    const int d = d0 + l16;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int t = t0 + 2 * e + hi;
+        if (t >= M) continue;
+        const float * xr = XN + (int64_t) t * sxn2 + d;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < UM_HC; ++c) {
+            sum += xr[c * sxn1] * (1.0f / (1.0f + expf(-acc[c][e])));
+        }
+        Y[(int64_t) t * ldy + d] = scale * sum;
+    }
+#else
+    GGML_UNUSED(X); GGML_UNUSED(ldx); GGML_UNUSED(W); GGML_UNUSED(n_embd); GGML_UNUSED(XN); GGML_UNUSED(sxn1);
+    GGML_UNUSED(sxn2); GGML_UNUSED(Y); GGML_UNUSED(ldy); GGML_UNUSED(M); GGML_UNUSED(scale);
+    NO_DEVICE_CODE;
+#endif
+}
+
 #endif // DENSE_F16_GFX11_HOST
 
 // a flag that reads its env once and treats "0" and the empty string as off
@@ -903,13 +965,18 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
 #endif  // !DENSE_F16_GFX11_HOST
 }
 
+#if DENSE_F16_GFX11_HOST
+static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * pre);
+#endif
+
 bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * pre) {
 #if !DENSE_F16_GFX11_HOST
     GGML_UNUSED(ctx); GGML_UNUSED(mm); GGML_UNUSED(pre);
     return false;
 #else
     static const bool on = env_flag_on("GGML_HIP_HC_PRE_GEMM");
-    if (!on || !strata_dense_enabled() || !strata_dense_q8act() || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+    static const bool upmix = env_flag_on("GGML_HIP_HC_UPMIX");
+    if ((!on && !upmix) || !strata_dense_enabled() || !strata_dense_q8act() || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
     const ggml_tensor * src0 = mm->src[0];
@@ -927,6 +994,12 @@ bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_t
     }
     if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 32 != 0 ||
             xn->nb[0] != sizeof(float) || xn->nb[1] != n_embd * sizeof(float) || pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (upmix && ggml_cuda_mul_mat_hc_upmix(ctx, mm, pre)) {
+        return true;
+    }
+    if (!on) {
         return false;
     }
     const int64_t ldx  = src1->nb[1] / sizeof(float);
@@ -954,6 +1027,40 @@ bool ggml_cuda_mul_mat_hc_pre_gemm(ggml_backend_cuda_context & ctx, const ggml_t
     return true;
 #endif
 }
+
+#if DENSE_F16_GFX11_HOST
+// GGML_HIP_HC_UPMIX: kernel_hc_upmix for the darwin shape (hc 4, K 320); everything else keeps its path
+static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * pre) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * xn   = pre->src[0];
+    const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
+    const int64_t n_embd = xn->ne[0], hc = xn->ne[1];
+    if (K != 320 || hc != UM_HC || N != hc * n_embd || n_embd % UM_D != 0 || M < 1 || M > 65535 * UM_T || xn->ne[2] != M ||
+            pre->ne[0] != n_embd || pre->ne[1] != M || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % 32 != 0 ||
+            xn->nb[0] != sizeof(float) || pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t ldx = src1->nb[1] / sizeof(float);
+    const int64_t ld  = K + 64;
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
+    const int64_t n8 = M * K / 8;
+    cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+            (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
+    const dim3 grid((unsigned) (n_embd / UM_D), (unsigned) ((M + UM_T - 1) / UM_T));
+    dense_log("strata-dense-upmix", N, K, M, "upmix", grid.x * grid.y);
+    kernel_hc_upmix<320><<<grid, 512, 0, stream>>>(
+            (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
+            (const float *) xn->data, xn->nb[1] / sizeof(float), xn->nb[2] / sizeof(float),
+            (float *) pre->data, pre->nb[1] / sizeof(float), (int) M, ggml_get_op_params_f32(pre, 0));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif // DENSE_F16_GFX11_HOST
 
 // GGML_HIP_DENSE_DOT (off by default): a tiny-N F32 MUL_MAT goes to the dot kernel above. The
 // kernel is plain FMA with no matrix instruction, so any HIP device takes it.
