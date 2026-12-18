@@ -18391,6 +18391,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // qwen4exp hc_up + gated HC_PRE at prefill ubatches (GGML_HIP_HC_PRE_GEMM / GGML_HIP_HC_UPMIX)
+    for (const int64_t n_tok : {2048, 4096}) {
+        test_cases.emplace_back(new test_hc_pre_gemm(2560, n_tok));
+    }
     // darwin MTP verify window: 512 experts (random routing, ~all distinct) and 64 (rows share experts)
     for (const int n_mats : {512, 64}) {
         for (const int64_t n_tok : {1, 2, 3, 5, 8}) {
