@@ -44,3 +44,7 @@ void ggml_cuda_hc_xn_set(int device, const ggml_cuda_hc_xn_skip & s);
 const ggml_cuda_hc_xn_skip * ggml_cuda_hc_xn_find(int device, const void * xn);
 // the hc_up MUL_MAT + gated HC_PRE pair that GGML_HIP_HC_UPMIX takes (same checks as the launcher)
 bool ggml_cuda_hc_upmix_takes(const ggml_tensor * mm, const ggml_tensor * pre, int cc);
+
+// GGML_HIP_DENSE_GU (with STRATA_DENSE + Q8ACT): gate and up Q8_0 MUL_MATs over one src1 and their SwiGLU as one
+// GEMM over both weights. True when it ran (glu written).
+bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu);
