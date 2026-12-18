@@ -6,6 +6,17 @@
 
 #include <algorithm>
 
+// wv[k] with a run-time k, unrolled so the window stays in registers
+template <int N>
+static __device__ __forceinline__ float wv_at(const float (&wv)[N], const int k) {
+    float v = 0.0f;
+#pragma unroll
+    for (int m = 0; m < N; ++m) {
+        v = m == k ? wv[m] : v;
+    }
+    return v;
+}
+
 // State form of the conv (see ggml_ssm_conv_state): one thread owns one channel of one token chunk.
 // Register x[M-1] holds the input column ts+n_p, the K taps and the sliding window stay in registers,
 // and the sums keep the tap order of ssm_conv_f32. The window is columns 0..n_p-1 of [past; x]: past
@@ -51,27 +62,26 @@ static __global__ void ssm_conv_state_f32(
 
         // the window columns of [past; x], before anything is written: the cells of a short ubatch
         // keep them, and the cell may be the row past was read from
-        float wv[M];
+        // only the first chunk reads it
+        float wv[M] = {0.0f};
 #pragma unroll
         for (int m = 0; m < M - 1; ++m) {
-            if (m < n_p) {
+            if (z == 0 && m < n_p) {
                 wv[m] = hist
                     ? src2[c*src2_s0 + (int64_t) src3[m + s*src3_s1]*src2_s1 + s*src2_s2]
                     : src2[m*src2_s0 + c*src2_s1 + s*src2_s2];
             }
         }
 
-        if (z == 0 && n_d > n_t) {
-            // the leading cells are window columns, the trailing ones are tokens
-            const int j0 = n_d - n_t;
-#pragma unroll
-            for (int m = 0; m < M - 1; ++m) {
-                if (m < j0) {
-                    const int64_t off = hist
-                        ? c*cell_s0 + (int64_t) m*cell_s1
-                        : (int64_t) m*cell_s0 + c*cell_s1;
-                    cell[off + s*cell_s2] = wv[n_p - j0 + m];
-                }
+        // every cell is written by the thread that read the window: the cell may alias past, and the
+        // chunks of one sequence run in different blocks, so a later chunk writing its token cells would
+        // race the first chunk's window read. Cell j is column n_p + n_t - n_d + j of [past; x].
+        if (z == 0) {
+            for (int j = 0; j < n_d; ++j) {
+                const int k = n_p + n_t - n_d + j;
+                const float v = k < n_p ? wv_at(wv, k) : xc[(int64_t) (k - n_p)*src0_s1];
+                const int64_t off = hist ? c*cell_s0 + (int64_t) j*cell_s1 : (int64_t) j*cell_s0 + c*cell_s1;
+                cell[off + s*cell_s2] = v;
             }
         }
 
@@ -93,13 +103,6 @@ static __global__ void ssm_conv_state_f32(
             }
 
             yc[(int64_t) ts*C] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
-
-            if (ts >= n_t - n_d) {
-                // cell column j is input column n_p + n_t - n_d + j, i.e. token ts when j = ts + n_d - n_t
-                const int64_t j   = ts + n_d - n_t;
-                const int64_t off = hist ? c*cell_s0 + j*cell_s1 : j*cell_s0 + c*cell_s1;
-                cell[off + s*cell_s2] = xts;
-            }
 
 #pragma unroll
             for (int m = 0; m < M - 1; ++m) {
