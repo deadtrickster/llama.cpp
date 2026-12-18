@@ -11828,7 +11828,7 @@ private:
                         for (int32_t p = p_lead; p < p_end && input_tokens[p] != LLAMA_TOKEN_NULL; ++p) {
                             ahead.push_back(input_tokens[p]);
                         }
-                        llama_ple_hint(ctx_tgt, slot.seq_id, p_lead, ahead.data(), (int32_t) ahead.size());
+                        llama_ple_hint(ctx_tgt, slot.seq_id, p_lead, ahead.data(), (int32_t) ahead.size(), p_next - p_lead);
                     }
 
                     // entire prompt has been processed
