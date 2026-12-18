@@ -935,6 +935,11 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // [in-pass checkpoint] the recurrent state after snap_at[i] tokens of this ubatch goes to snapshot slot
+    // snap_base + i (llama_snapshot_request)
+    std::vector<int32_t> snap_at = {};
+    int32_t              snap_base = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -992,6 +997,10 @@ struct llm_graph_params {
                     return false;
                 }
             }
+        }
+
+        if (snap_at != other.snap_at || snap_base != other.snap_base) {
+            return false;
         }
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
@@ -1196,6 +1205,9 @@ struct llm_graph_context {
     const llm_graph_cb & cb_func;
 
     llm_graph_result * res;
+
+    const std::vector<int32_t> snap_at;
+    const int32_t              snap_base;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;

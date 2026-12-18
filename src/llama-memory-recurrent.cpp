@@ -2,6 +2,7 @@
 
 #include "llama-state-blob.h"
 #include "ggml-backend.h"
+#include "ggml-alloc.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-batch.h"
@@ -1370,8 +1371,89 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     io.write(&cell_count, sizeof(cell_count));
 
+    if (snap_sel >= 0) {
+        // the cell as it was at the snapshot: its position, nothing pending (a snapshot is never taken in a
+        // ubatch that keeps its tokens pending), the rows of the slot
+        GGML_ASSERT(seq_id >= 0 && cell_count == 1 && snap_sel < (int32_t) snap_pos.size());
+        const llama_pos pos      = snap_pos[snap_sel];
+        const uint32_t  n_seq_id = 0;
+        const uint32_t  rs_pend  = 0;
+        io.write(&pos,      sizeof(pos));
+        io.write(&n_seq_id, sizeof(n_seq_id));
+        if (rs_replay) {
+            io.write(&rs_pend, sizeof(rs_pend));
+        }
+        state_write_data(io, cell_ranges_data, store, snap_sel);
+        return;
+    }
+
     state_write_meta(io, cell_ranges, seq_id);
     state_write_data(io, cell_ranges_data, store);
+}
+
+bool llama_memory_recurrent::snap_alloc(int32_t n) {
+    if ((int32_t) snap_pos.size() >= n) {
+        return true;
+    }
+    if (!snap_bufs.empty()) {
+        return false; // allocated once, at the size of the first request
+    }
+
+    const int32_t n_layer = (int32_t) r_l.size();
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctxs;
+    std::vector<ggml_context_ptr> owned;
+
+    snap_r_l.assign(n_layer, nullptr);
+    snap_s_l.assign(n_layer, nullptr);
+    snap_p_l.assign(n_layer, nullptr);
+
+    for (int32_t il = 0; il < n_layer; ++il) {
+        if (r_l[il] == nullptr) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(r_l[il]->buffer);
+        auto it = ctxs.find(buft);
+        if (it == ctxs.end()) {
+            ggml_init_params params = { size_t(3*n_layer*ggml_tensor_overhead()), nullptr, true };
+            owned.emplace_back(ggml_init(params));
+            it = ctxs.emplace(buft, owned.back().get()).first;
+        }
+        ggml_context * ctx = it->second;
+        snap_r_l[il] = ggml_new_tensor_2d(ctx, r_l[il]->type, r_l[il]->ne[0], n);
+        snap_s_l[il] = ggml_new_tensor_2d(ctx, s_l[il]->type, s_l[il]->ne[0], n);
+        ggml_format_name(snap_r_l[il], "snap_r_l%d", il);
+        ggml_format_name(snap_s_l[il], "snap_s_l%d", il);
+        if (p_l[il] != nullptr) {
+            snap_p_l[il] = ggml_new_tensor_2d(ctx, p_l[il]->type, p_l[il]->ne[0], n);
+            ggml_format_name(snap_p_l[il], "snap_p_l%d", il);
+        }
+    }
+
+    size_t total = 0;
+    for (size_t i = 0; i < owned.size(); ++i) {
+        ggml_backend_buffer_type_t buft = nullptr;
+        for (const auto & [b, c] : ctxs) {
+            if (c == owned[i].get()) {
+                buft = b;
+            }
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(owned[i].get(), buft);
+        if (buf == nullptr) {
+            snap_bufs.clear();
+            snap_r_l.clear();
+            snap_s_l.clear();
+            snap_p_l.clear();
+            LLAMA_LOG_WARN("%s: could not allocate %d snapshot slots, in-pass checkpoints are off\n", __func__, n);
+            return false;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        total += ggml_backend_buffer_get_size(buf);
+        snap_bufs.emplace_back(std::move(owned[i]), ggml_backend_buffer_ptr(buf));
+    }
+
+    snap_pos.assign(n, -1);
+    LLAMA_LOG_INFO("%s: %d snapshot slots, %.2f MiB\n", __func__, n, total/1024.0/1024.0);
+    return true;
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1428,9 +1510,15 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, ggml_type store) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_live, ggml_type store, int32_t snap) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
+
+    const std::vector<std::pair<uint32_t, uint32_t>> snap_range = { { (uint32_t) std::max(snap, 0), (uint32_t) std::max(snap, 0) + 1 } };
+    const auto & cell_ranges = snap >= 0 ? snap_range : cell_ranges_live;
+    const auto & r_l = snap >= 0 ? snap_r_l : this->r_l;
+    const auto & s_l = snap >= 0 ? snap_s_l : this->s_l;
+    const auto & p_l = snap >= 0 ? snap_p_l : this->p_l;
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
@@ -1540,7 +1628,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                 const uint64_t size_row = t->nb[1];
                 io.write(&size_row, sizeof(size_row));
 
-                for (const auto & range : cell_ranges) {
+                for (const auto & range : cell_ranges_live) {
                     io.write_tensor(t, range.first * size_row, (range.second - range.first) * size_row);
                 }
             }
@@ -1956,6 +2044,18 @@ ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
     return mem->p_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_snap_r_l(int32_t il) const {
+    return mem->snap_r_l.empty() ? nullptr : mem->snap_r_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_snap_s_l(int32_t il) const {
+    return mem->snap_s_l.empty() ? nullptr : mem->snap_s_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_snap_p_l(int32_t il) const {
+    return mem->snap_p_l.empty() ? nullptr : mem->snap_p_l[il];
 }
 
 ggml_tensor * llama_memory_recurrent_context::get_spk_l(int32_t il) const {

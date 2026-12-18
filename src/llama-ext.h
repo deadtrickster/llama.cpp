@@ -233,3 +233,21 @@ LLAMA_API llama_pos llama_state_blob_pos_max(const struct llama_state_blob * blo
 
 LLAMA_API size_t llama_state_blob_get_size_partial(const struct llama_state_blob * blob);
 LLAMA_API size_t llama_state_blob_get_data_partial(const struct llama_state_blob * blob, uint8_t * dst, size_t size);
+
+//
+// [in-pass checkpoint] recurrent state snapshots taken inside a decode, so a checkpoint inside a prompt needs no
+// batch break (and no weight-bound pass for the few tokens after it)
+//
+
+// the most snapshots one decode can take, 0 if this model or configuration has none (LLAMA_SNAPSHOT_MAX)
+LLAMA_API int32_t llama_snapshot_max(struct llama_context * ctx);
+
+// for the next decode only: the state of seq_id just after the token at each pos (ascending). A ubatch of other
+// sequences, or one short enough to stay pending (<= n_rs_seq + 1 tokens), takes none of its snapshots
+LLAMA_API void llama_snapshot_request(struct llama_context * ctx, llama_seq_id seq_id, const llama_pos * pos, int32_t n);
+
+// after that decode: whether snapshot i was taken
+LLAMA_API bool llama_snapshot_taken(struct llama_context * ctx, int32_t i);
+
+// the partial state calls read snapshot i instead of the live state of the requested sequence; -1 = live again
+LLAMA_API void llama_snapshot_select(struct llama_context * ctx, int32_t i);
