@@ -2852,3 +2852,63 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+
+// a 2D matmul over src1 rows the caller already wrote as q8_1 (stride_col_y blocks per row), f32 dst
+void ggml_cuda_mul_mat_vec_q_preq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const void * y_q8_1,
+        int64_t ncols_dst, int64_t stride_col_y, float * dst, int64_t stride_col_dst) {
+    GGML_ASSERT(ncols_dst >= 1 && ncols_dst <= MMVQ_MAX_BATCH_SIZE && src0->ne[2] == 1 && src0->ne[3] == 1);
+    const int64_t s01 = src0->nb[1] / ggml_type_size(src0->type);
+    ggml_cuda_mm_fusion_args_device fusion_local{};
+    mul_mat_vec_q_switch_type(
+        src0->data, src0->type, y_q8_1, nullptr, fusion_local, dst, GGML_TYPE_F32, src0->ne[0],
+        src0->ne[1], ncols_dst, src0->ne[1], s01, stride_col_y, stride_col_dst,
+        1, 1, 1, 0, 0, 0,
+        1, 1, 0, 0, 0, 0, ctx.stream(), &ctx.pool());
+}
+
+// q8_0 x pre-quantized q8_1 rows split along K: partial sums of slice z go to
+// partial[z][ncols_dst][nrows] (f32), the caller sums the nsplit slabs
+template <int c_ncols_dst>
+static int mmvq_q8_0_splitk_launch(const ggml_tensor * src0, const void * y_q8_1, int64_t stride_col_y,
+        float * partial, int nsplit, cudaStream_t stream) {
+    constexpr ggml_type type = GGML_TYPE_Q8_0;
+    const int nrows_x = (int) src0->ne[1];
+    const int ncols_x = (int) src0->ne[0];
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const mmvq_parameter_table_id table_id = get_device_table_id(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+    const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, 1, 1, warp_size, table_id);
+    const int blocks_per_row  = ncols_x / QK8_0;
+    const int blocks_per_iter = get_vdr_mmvq(type) * (int) (dims.second.x*dims.second.y) / ggml_cuda_type_traits<type>::qi;
+    const int split_len = (((blocks_per_row + nsplit - 1) / nsplit + blocks_per_iter - 1) / blocks_per_iter) * blocks_per_iter;
+    nsplit = (blocks_per_row + split_len - 1) / split_len;
+    const dim3 grid(dims.first.x, 1, (unsigned) nsplit);
+    const uint3 one = init_fastdiv_values(1);
+    ggml_cuda_mm_fusion_args_device fusion{};
+    const int64_t s01 = src0->nb[1] / ggml_type_size(type);
+    mul_mat_vec_q<type, c_ncols_dst, false, false, false, true><<<grid, dims.second, 0, stream>>>(
+        src0->data, y_q8_1, nullptr, fusion, partial, GGML_TYPE_F32, (uint32_t) ncols_x, (uint32_t) nrows_x, one,
+        (uint32_t) s01, (uint32_t) stride_col_y,
+        /*stride_col_dst*/ (uint32_t) nrows_x, one, 0, 0,
+        /*stride_channel_dst*/ (uint32_t) (c_ncols_dst*nrows_x), one, 0, 0,
+        /*stride_sample_dst*/ (uint32_t) (c_ncols_dst*nrows_x), 0, (uint32_t) split_len);
+    return nsplit;
+}
+
+int ggml_cuda_mul_mat_vec_q8_0_preq_splitk(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const void * y_q8_1,
+        int64_t ncols_dst, int64_t stride_col_y, float * partial, int nsplit) {
+    GGML_ASSERT(src0->type == GGML_TYPE_Q8_0 && src0->ne[2] == 1 && src0->ne[3] == 1);
+    cudaStream_t stream = ctx.stream();
+    switch (ncols_dst) {
+        case 1: nsplit = mmvq_q8_0_splitk_launch<1>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 2: nsplit = mmvq_q8_0_splitk_launch<2>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 3: nsplit = mmvq_q8_0_splitk_launch<3>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 4: nsplit = mmvq_q8_0_splitk_launch<4>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 5: nsplit = mmvq_q8_0_splitk_launch<5>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 6: nsplit = mmvq_q8_0_splitk_launch<6>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 7: nsplit = mmvq_q8_0_splitk_launch<7>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        case 8: nsplit = mmvq_q8_0_splitk_launch<8>(src0, y_q8_1, stride_col_y, partial, nsplit, stream); break;
+        default: GGML_ABORT("ncols_dst %d", (int) ncols_dst);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return nsplit;
+}

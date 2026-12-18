@@ -2472,6 +2472,184 @@ static bool ggml_cuda_match_slice_mean(const ggml_cgraph * cgraph, int node_idx,
 
 
 
+static bool ggml_cuda_hc_dec_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_HC_DEC");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// GGML_HIP_HC_DEC_NO_POST=1 keeps the HC_POST in front of the read as its own kernel
+static bool ggml_cuda_hc_dec_no_post() {
+    static const bool off = [] {
+        const char * e = getenv("GGML_HIP_HC_DEC_NO_POST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return off;
+}
+
+static int hc_dec_fail(int why, const ggml_cgraph * cgraph = nullptr, int i = 0) {
+    static const bool dbg = getenv("GGML_HIP_HC_DEC_DEBUG") != nullptr;
+    static int counts[32] = {};
+    if (dbg && why < 32 && counts[why]++ < 3) {
+        std::string seq;
+        if (cgraph != nullptr) {
+            for (int q = i; q < std::min(cgraph->n_nodes, i + 16); ++q) {
+                seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
+            }
+        }
+        fprintf(stderr, "hc_dec: no fuse, reason %d %s\n", why, seq.c_str());
+    }
+    return 0;
+}
+
+// GGML_HIP_HC_DEC: RMS_NORM -> MUL -> {inject MUL_MAT -> SCALE, hc_down MUL_MAT -> SCALE -> SILU -> hc_up MUL_MAT}
+// -> DSV4_HC_PRE of a graph of up to 8 rows, see ggml_cuda_op_dsv4_hc_dec; views anywhere in between
+static int ggml_cuda_try_fuse_hc_dec(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_hc_dec_on()) {
+        return 0;
+    }
+    // optional SIGMOID -> SCALE -> DSV4_HC_POST in front of the norm
+    ggml_tensor * post = nullptr, * post_scale = nullptr;
+    int i_rms = i;
+    if (cgraph->nodes[i]->op == GGML_OP_UNARY) {
+        if (ggml_get_unary_op(cgraph->nodes[i]) != GGML_UNARY_OP_SIGMOID || ggml_cuda_hc_dec_no_post()) {
+            return 0;
+        }
+        ggml_tensor * seq[3] = {};
+        int k = 0;
+        int jj = i + 1;
+        for (; jj < cgraph->n_nodes && jj < i + 12 && k < 3; ++jj) {
+            if (ggml_cuda_is_view_or_noop(cgraph->nodes[jj])) {
+                continue;
+            }
+            seq[k++] = cgraph->nodes[jj];
+        }
+        if (k < 3 || seq[0]->op != GGML_OP_SCALE || seq[0]->src[0] != cgraph->nodes[i] ||
+                seq[1]->op != GGML_OP_DSV4_HC_POST || seq[1]->src[2] != seq[0] ||
+                seq[2]->op != GGML_OP_RMS_NORM || seq[2]->src[0] != seq[1]) {
+            return 0;
+        }
+        post_scale = seq[0];
+        post       = seq[1];
+        i_rms      = jj - 1;
+    } else if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+        return 0;
+    }
+    ggml_tensor * rms = cgraph->nodes[i_rms];
+    if (rms->src[0]->ne[2] > 8 || rms->src[0]->ne[1] != 4 || rms->src[0]->ne[3] != 1) {
+        return 0;
+    }
+    auto is_of = [](const ggml_tensor * t, const ggml_tensor * base) {
+        while (t != nullptr) {
+            if (t == base) {
+                return true;
+            }
+            if (!ggml_cuda_is_view_or_noop(t)) {
+                return false;
+            }
+            t = t->view_src != nullptr ? t->view_src : t->src[0];
+        }
+        return false;
+    };
+    ggml_tensor * mul = nullptr, * inj_mm = nullptr, * inj_sc = nullptr, * down_mm = nullptr, * down_sc = nullptr;
+    ggml_tensor * silu = nullptr, * up_mm = nullptr, * pre = nullptr;
+    int j = i_rms + 1;
+    for (; j < cgraph->n_nodes && j < i_rms + 32 && pre == nullptr; ++j) {
+        ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (!mul && n->op == GGML_OP_MUL && n->src[0] == rms) {
+            mul = n;
+        } else if (mul && n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_F32 && !inj_mm && is_of(n->src[1], mul)) {
+            inj_mm = n;
+        } else if (inj_mm && !inj_sc && n->op == GGML_OP_SCALE && n->src[0] == inj_mm) {
+            inj_sc = n;
+        } else if (mul && !down_mm && n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && is_of(n->src[1], mul)) {
+            down_mm = n;
+        } else if (down_mm && !down_sc && n->op == GGML_OP_SCALE && n->src[0] == down_mm) {
+            down_sc = n;
+        } else if (down_sc && !silu && n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SILU && n->src[0] == down_sc) {
+            silu = n;
+        } else if (silu && !up_mm && n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && is_of(n->src[1], silu)) {
+            up_mm = n;
+        } else if (up_mm && inj_sc && n->op == GGML_OP_DSV4_HC_PRE && is_of(n->src[0], mul) && is_of(n->src[1], up_mm)) {
+            pre = n;
+        } else {
+            return hc_dec_fail(2, cgraph, i);
+        }
+    }
+    if (pre == nullptr) {
+        return hc_dec_fail(3, cgraph, i);
+    }
+    const int last = j - 1;
+    const int count = last - i + 1;
+    if (count > 31) {
+        return hc_dec_fail(4);
+    }
+    int idxs[32];
+    ggml_op ops[32];
+    for (int k = 0; k < count; ++k) {
+        idxs[k] = i + k;
+        ops[k]  = cgraph->nodes[i + k]->op;
+    }
+    int outs[3];
+    int n_outs = 0;
+    for (int k = 0; k < count; ++k) {
+        const ggml_tensor * n = cgraph->nodes[i + k];
+        if (n == inj_sc || n == post) {
+            outs[n_outs++] = i + k;
+        }
+    }
+    outs[n_outs++] = last;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, outs, n_outs)) {
+        return hc_dec_fail(post ? 6 : 5, cgraph, i);
+    }
+    if (!ggml_cuda_op_dsv4_hc_dec(*cuda_ctx, post, post_scale, rms, mul, inj_mm, inj_sc, down_mm, down_sc, up_mm, pre)) {
+        return hc_dec_fail(8);
+    }
+    {
+        static const bool dbg = getenv("GGML_HIP_HC_DEC_DEBUG") != nullptr;
+        static int n_ok = 0;
+        if (dbg && n_ok++ < 4) {
+            fprintf(stderr, "hc_dec: fused %d nodes, T %d, post %d\n", count, (int) rms->src[0]->ne[2], post != nullptr);
+        }
+    }
+    return last - i;
+}
+
+// GGML_HIP_SHEXP_TAIL: MUL_MAT(f32 [n, 1] gate) -> SIGMOID -> MUL(shexp) -> ADD(moe) of a graph of up to 8 rows
+static int ggml_cuda_try_fuse_shexp_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_SHEXP_TAIL");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!on || mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_F32 || mm->src[0]->ne[1] != 1 ||
+            mm->ne[1] > 8 || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * sig = cgraph->nodes[i + 1];
+    ggml_tensor * mul = cgraph->nodes[i + 2];
+    ggml_tensor * add = cgraph->nodes[i + 3];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm ||
+            mul->op != GGML_OP_MUL || (mul->src[1] != sig && mul->src[0] != sig) ||
+            add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
+        return 0;
+    }
+    const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    const int out = i + 3;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, &out, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_shexp_tail(*cuda_ctx, mm, mul, add)) {
+        return 0;
+    }
+    return 3;
+}
+
 static bool ggml_cuda_hc_norm_inject_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_HC_NORM_INJECT");
@@ -2624,6 +2802,14 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_hc_dec(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_shexp_tail(cuda_ctx, cgraph, i)) {
         return n;
     }
 

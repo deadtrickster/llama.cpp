@@ -1591,6 +1591,103 @@ struct test_hc_norm_inject : public test_case {
     }
 };
 
+// qwen4exp hyper-connection read of a few-row graph, RMS_NORM .. DSV4_HC_PRE, two kernels under GGML_HIP_HC_DEC
+struct test_hc_dec : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    with_post;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_DEC";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, with_post);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_hc_dec(int64_t n_embd = 2560, int64_t n_tokens = 5, bool with_post = false)
+        : n_embd(n_embd), n_tokens(n_tokens), with_post(with_post) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(res, "residual");
+        if (with_post) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(x, "x");
+            ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(post, "post");
+            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, post), 2.0f);
+            res = ggml_dsv4_hc_post(ctx, x, res, w, nullptr);
+            ggml_set_name(res, "res_out");
+            ggml_set_output(res);
+        }
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * w_inj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc);
+        ggml_set_name(w_inj, "w_inj");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, 320);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 320, n_embd*hc);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens);
+        ggml_tensor * inj = ggml_scale(ctx, ggml_mul_mat(ctx, w_inj, xn), 1.0f/hc);
+        ggml_set_name(inj, "inj");
+        ggml_tensor * lo = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f/hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+        ggml_set_name(mixed, "mixed");
+        ggml_tensor * out = ggml_concat(ctx, inj, mixed, 0);
+        if (with_post) {
+            out = ggml_concat(ctx, out, ggml_sum_rows(ctx, ggml_reshape_2d(ctx, res, n_embd*hc, n_tokens)), 0);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// qwen3next-style shared-expert gate and FFN sum: MUL_MAT(f32 gate row) -> SIGMOID -> MUL -> ADD, one kernel under
+// GGML_HIP_SHEXP_TAIL
+struct test_shexp_tail : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHEXP_TAIL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_shexp_tail(int64_t n_embd = 2560, int64_t n_tokens = 5) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        ggml_tensor * sh  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * moe = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_set_name(wg, "wg");
+        ggml_set_name(sh, "sh");
+        ggml_set_name(moe, "moe");
+        ggml_tensor * g   = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wg, x));
+        ggml_tensor * out = ggml_add(ctx, moe, ggml_mul(ctx, sh, g));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp hc_up projection feeding the gated HC_PRE: GGML_HIP_HC_PRE_GEMM runs both as one GEMM
 struct test_hc_pre_gemm : public test_case {
     const int64_t n_embd;
@@ -5955,6 +6052,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_gdn_gate_row(GGML_TYPE_F32, 48, n_t, 2, true));
     }
 
+    for (int64_t nt : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
+        test_cases.emplace_back(new test_hc_dec(2560, nt, false));
+        test_cases.emplace_back(new test_hc_dec(2560, nt, true));
+        test_cases.emplace_back(new test_shexp_tail(2560, nt));
+    }
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 100));
     test_cases.emplace_back(new test_hc_pre_gemm(512, 77));
@@ -6050,6 +6152,10 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // qwen4exp hc_up + gated HC_PRE at prefill ubatches (GGML_HIP_HC_PRE_GEMM / GGML_HIP_HC_UPMIX)
     for (const int64_t n_tok : {2048, 4096}) {
         test_cases.emplace_back(new test_hc_pre_gemm(2560, n_tok));
+    }
+    for (int64_t nt : { 1, 5, 8 }) {
+        test_cases.emplace_back(new test_hc_dec(2560, nt, false));
+        test_cases.emplace_back(new test_hc_dec(2560, nt, true));
     }
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
