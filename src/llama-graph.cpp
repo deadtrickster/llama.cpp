@@ -1673,9 +1673,38 @@ void llm_graph_result::reset() {
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
 
+// LLAMA_INPUT_TIMING=1: host time per input type of set_inputs, summed over graphs of <= 8 tokens
+// and printed every 512 such graphs (where a verify step's set_inputs time goes)
+static bool llm_graph_input_timing_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INPUT_TIMING");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    if (!llm_graph_input_timing_on() || ubatch->n_tokens > 8) {
+        for (auto & input : inputs) {
+            input->set_input(ubatch);
+        }
+        return;
+    }
+    static std::map<std::string, std::pair<double, long>> acc;
+    static long n_graphs = 0;
     for (auto & input : inputs) {
+        const int64_t t0 = ggml_time_us();
         input->set_input(ubatch);
+        auto & a = acc[typeid(*input).name()];
+        a.first += (double) (ggml_time_us() - t0);
+        a.second++;
+    }
+    if (++n_graphs % 512 == 0) {
+        std::string line;
+        for (const auto & [name, v] : acc) {
+            line += " | " + name + " " + std::to_string(v.first / n_graphs / 1000.0).substr(0, 6) + " ms";
+        }
+        LLAMA_LOG_INFO("input-timing: graphs %ld%s\n", n_graphs, line.c_str());
     }
 }
 
