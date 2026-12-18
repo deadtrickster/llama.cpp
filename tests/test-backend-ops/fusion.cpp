@@ -1739,6 +1739,56 @@ struct test_indexer_gather : public test_case {
     }
 };
 
+// a whole qwen4exp hyper-connection read: norm + inject, hc_down, silu, hc_up, gated HC_PRE (xn read by nothing else),
+// the chain GGML_HIP_HC_XN_SKIP runs without writing xn
+struct test_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_hc_mix(int64_t n_embd = 2560, int64_t n_tokens = 2048) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(res, "residual");
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * w_inj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc);
+        ggml_set_name(w_inj, "w_inj");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, 320);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 320, n_embd*hc);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * x2 = ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens);
+        ggml_tensor * inj = ggml_scale(ctx, ggml_mul_mat(ctx, w_inj, x2), 1.0f/hc);
+        ggml_set_name(inj, "inj");
+        ggml_tensor * lo = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, w_down, x2), 1.0f/hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+        ggml_set_name(mixed, "mixed");
+        ggml_tensor * out = ggml_concat(ctx, inj, mixed, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp hc_up projection feeding the gated HC_PRE: GGML_HIP_HC_PRE_GEMM runs both as one GEMM
 struct test_hc_pre_gemm : public test_case {
     const int64_t n_embd;
@@ -6114,6 +6164,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_indexer_gather(nt, 2176));
     }
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
+    test_cases.emplace_back(new test_hc_mix(2560, 2048));
+    test_cases.emplace_back(new test_hc_mix(2560, 100));
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 100));
     test_cases.emplace_back(new test_hc_pre_gemm(512, 77));
     for (bool wp : { true, false }) {
