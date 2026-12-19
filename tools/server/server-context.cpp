@@ -11681,71 +11681,14 @@ private:
                     }
                     int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
 
-                    // [balanced ub] LLAMA_SERVER_BALANCED_UB=<granularity>, 1 = 256: a prompt that needs k passes runs
-                    // as k passes of near-equal size, not k-1 full ones and a short tail - a tail pass costs the
-                    // weight reads of a full one. Checkpoints keep the depths the unbalanced flow takes
-                    static const int32_t bal_gran = [] {
-                        const char * e = getenv("LLAMA_SERVER_BALANCED_UB");
-                        const int v = e ? atoi(e) : 0;
-                        return v == 1 ? 256 : std::max(0, v);
-                    }();
-                    // the k passes a prompt of n_rest needs at a cap of n_cap, near-equal, rounded up to the granularity
-                    const auto bal_size = [](int32_t n_rest, int32_t n_cap) -> int32_t {
-                        if (n_cap <= 0 || n_rest <= n_cap) {
-                            return std::min(n_rest, n_cap);
-                        }
-                        const int32_t k = (n_rest + n_cap - 1) / n_cap;
-                        const int32_t n_even = ((n_rest + k - 1) / k + bal_gran - 1) / bal_gran * bal_gran;
-                        return std::min(n_cap, n_even);
-                    };
-                    // passes are evened out only where a boundary inside one costs nothing: in-pass checkpoints, or
-                    // none at all. Otherwise every boundary ends the pass and the unbalanced flow runs as it is, except
-                    // that a segment decided early by the last balanced pass is finished first
-                    const bool bal_elig = bal_gran > 0 && slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                        !has_mtmd && !wait_shared && alora_scale <= 0.0f;
-                    const bool bal_even = bal_elig && (snap_mode || !do_checkpoint);
-                    const bool bal_pending = slot.bal.id_task == slot.task->id && slot.bal.at == batch_start && slot.bal.next >= 0;
-                    const bool bal_on = bal_elig && (bal_even || bal_pending);
-                    if (bal_on) {
-                        auto & b = slot.bal;
-                        if (b.id_task != slot.task->id || b.at != batch_start) {
-                            b = {};
-                            b.g_start = batch_start;
-                            b.g_fill  = batch_start + std::min<int64_t>(n_chunk_max, slot.task->n_tokens() - batch_start);
-                            b.g_seg   = batch_start;
-                        }
-                        if (bal_even) {
-                            n_chunk = bal_size(slot.task->n_tokens() - slot.prompt.n_tokens(), n_chunk_max);
-                        }
-                    } else {
-                        if (slot.bal.next >= 0 && slot.bal.id_task == slot.task->id) {
-                            SLT_WRN(slot, "balanced batches off mid-prompt at %d: the segment to %" PRId64 " was decided early\n",
-                                    slot.prompt.n_tokens(), slot.bal.next);
-                        }
-                        // a later balanced pass starts its own simulated batch here, as the unbalanced flow would
-                        slot.bal = {};
-                    }
-                    if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
-                        return;
-                    }
-                    if (capped) {
-                        // only a capped chunk spends the pass's budget: an embedding, a decision or a prompt that
-                        // cannot be split is not what the budget is protecting the generating slots from
-                        prefill_budget -= n_chunk;
-                        slot.t_last_chunk_ms = ggml_time_ms();
-                        // one pass served: it counts against every other waiting prompt and restarts this one's
-                        // ageing, so the pass bound holds whatever the length of a pass
-                        ++n_prefill_passes;
-                        slot.p_prompt_wait_base = n_prefill_passes;
-                        holder_served |= (&slot == prefill_holder);
-                        SRV_DBG("seat %d takes a %d-token chunk: pass %" PRId64 " of a base %" PRId64 "\n",
-                                slot.id, (int) n_chunk, n_prefill_passes, slot.p_prompt_wait_base);
-                    }
                     // every place the unbalanced flow ends a checkpoint segment, for a prompt at n tokens
-                    const auto is_break_at = [&](int64_t n) -> bool {
+                    // last_ck >= 0 stands in for the depth of the last checkpoint, for a plan that looks ahead
+                    const auto is_break_at = [&](int64_t n, int64_t last_ck = -1) -> bool {
                         if (!do_checkpoint) {
                             return false;
                         }
+                        const auto & cks = slot.prompt.checkpoints;
+                        const int64_t ck_last = last_ck >= 0 ? last_ck : (cks.empty() ? -1 : cks.back()->n_tokens);
                         // [preamble] break where the system/tools block ends, so the next batch starts on it and
                         // the checkpoint is taken there: the pin's depth is not a user start, so the break below
                         // (keyed on those) never reached it
@@ -11764,14 +11707,14 @@ private:
                         }
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (spans.is_user_start(n)) {
-                            const auto & checkpoints = slot.prompt.checkpoints;
-                            if (n == last_user_pos || n == first_user_pos || checkpoints.empty() ||
-                                n > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (n == last_user_pos || n == first_user_pos || ck_last < 0 ||
+                                n > ck_last + params_base.checkpoint_min_step) {
                                 return true;
                             }
                         }
                         // break on the schedule fallback so that the next batch starts on a checkpoint
-                        if (is_checkpoint_due(n)) {
+                        if (last_ck >= 0 ? (params_base.checkpoint_min_step > 0 && n > last_ck + params_base.checkpoint_min_step)
+                                         : is_checkpoint_due((int) n)) {
                             return true;
                         }
                         // break on the grid, for the same reason: the checkpoint is taken at the start of the
@@ -11812,6 +11755,183 @@ private:
                         return false;
                     };
 
+                    // [balanced ub] LLAMA_SERVER_BALANCED_UB=<granularity>, 1 = 256: a prompt that needs k passes runs
+                    // as k passes of near-equal size, not k-1 full ones and a short tail - a tail pass costs the
+                    // weight reads of a full one. Checkpoints keep the depths the unbalanced flow takes
+                    static const int32_t bal_gran = [] {
+                        const char * e = getenv("LLAMA_SERVER_BALANCED_UB");
+                        const int v = e ? atoi(e) : 0;
+                        return v == 1 ? 256 : std::max(0, v);
+                    }();
+                    // the k passes a prompt of n_rest needs at a cap of n_cap, near-equal, rounded up to the granularity
+                    const auto bal_size = [](int32_t n_rest, int32_t n_cap) -> int32_t {
+                        if (n_cap <= 0 || n_rest <= n_cap) {
+                            return std::min(n_rest, n_cap);
+                        }
+                        const int32_t k = (n_rest + n_cap - 1) / n_cap;
+                        const int32_t n_even = ((n_rest + k - 1) / k + bal_gran - 1) / bal_gran * bal_gran;
+                        return std::min(n_cap, n_even);
+                    };
+                    // passes are evened out only where a boundary inside one costs nothing: in-pass checkpoints, or
+                    // none at all. Otherwise every boundary ends the pass and the unbalanced flow runs as it is, except
+                    // that a segment decided early by the last balanced pass is finished first
+                    const bool bal_elig = bal_gran > 0 && slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        !has_mtmd && !wait_shared && alora_scale <= 0.0f;
+                    const bool bal_even = bal_elig && (snap_mode || !do_checkpoint);
+                    const bool bal_pending = slot.bal.id_task == slot.task->id && slot.bal.at == batch_start && slot.bal.next >= 0;
+                    const bool bal_on = bal_elig && (bal_even || bal_pending);
+
+                    // the unbalanced flow is simulated with the snapshots per decode it has (LLAMA_SERVER_BALANCED_FLOW_SNAP,
+                    // default 4, the llama default), while a balanced pass straddles more breaks and may use all of
+                    // LLAMA_SNAPSHOT_MAX
+                    static const int32_t snap_flow_env = [] {
+                        const char * e = getenv("LLAMA_SERVER_BALANCED_FLOW_SNAP");
+                        return e ? std::max(0, atoi(e)) : 4;
+                    }();
+                    const int32_t snap_flow = std::min(snap_max(), snap_flow_env);
+                    // the first pass of a plan for the rest of the prompt from cur: the fewest passes of at most n_cap,
+                    // each with no more boundaries inside than the decode has snapshots for, and of these the plan whose
+                    // shortest pass is longest. Pass ends are multiples of the granularity or boundaries. The boundaries
+                    // are the unbalanced flow's with the checkpoints as they are now; a checkpoint taken later only
+                    // removes breaks, so the real count is at most the planned one
+                    const auto bal_plan = [&](int64_t cur, int32_t n_cap) -> int32_t {
+                        const int64_t n_end = slot.task->n_tokens();
+                        const int64_t rest  = n_end - cur;
+                        const int32_t fallback = bal_size((int32_t) rest, n_cap);
+                        if (n_cap <= 0 || !do_checkpoint || !snap_mode) {
+                            return fallback;
+                        }
+                        // the simulated batch run forward: where it fills up depends on where it broke before
+                        const bool valid = slot.bal.id_task == slot.task->id && slot.bal.at == cur;
+                        int64_t gs = valid ? slot.bal.g_start : cur;
+                        int64_t gf = valid ? slot.bal.g_fill  : cur + std::min<int64_t>(n_chunk_max, rest);
+                        int32_t gv = valid ? slot.bal.g_virt  : 0;
+                        int64_t nx = valid ? slot.bal.next    : -1;
+                        const bool nx_phys = valid && slot.bal.next_phys;
+                        // and as if every segment it ends takes its checkpoint, for the breaks keyed on the last one
+                        int64_t seg  = valid ? slot.bal.g_seg : cur;
+                        int64_t last = -1;
+                        std::vector<int64_t> bnd;
+                        for (int64_t q = cur + 1; q < n_end; ++q) {
+                            bool b = false, ph = false;
+                            if (nx >= 0) {
+                                if (q != nx) {
+                                    continue;
+                                }
+                                b  = true;
+                                ph = nx_phys;
+                                nx = -1;
+                            } else if (q == gf) {
+                                b  = true;
+                                ph = true;
+                            } else if (is_break_at(q, last)) {
+                                const int64_t room = std::min(gf - q, n_end - q);
+                                b  = true;
+                                ph = gv >= snap_flow || q - gs + room <= 16 || room <= 0;
+                            }
+                            if (!b) {
+                                continue;
+                            }
+                            bnd.push_back(q);
+                            if (seg > 0) {
+                                last = std::max<int64_t>(last, seg);
+                            }
+                            seg = q;
+                            if (ph) {
+                                gs = q;
+                                gv = 0;
+                                gf = q + std::min<int64_t>(n_chunk_max, n_end - q);
+                            } else {
+                                gv++;
+                            }
+                        }
+                        std::vector<int64_t> cand;
+                        for (int64_t q = cur + bal_gran; q < n_end; q += bal_gran) {
+                            cand.push_back(q);
+                        }
+                        cand.insert(cand.end(), bnd.begin(), bnd.end());
+                        cand.push_back(n_end);
+                        std::sort(cand.begin(), cand.end());
+                        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+                        cand.insert(cand.begin(), cur);
+                        const int32_t smax = snap_max();
+                        const size_t  np   = cand.size();
+                        // boundaries strictly inside (s, e)
+                        const auto inside = [&](int64_t s, int64_t e) {
+                            return (int64_t) (std::lower_bound(bnd.begin(), bnd.end(), e) - std::upper_bound(bnd.begin(), bnd.end(), s));
+                        };
+                        const int32_t k_min = (int32_t) ((rest + n_cap - 1) / n_cap);
+                        for (int32_t k = k_min; k <= k_min + 2; ++k) {
+                            // f[j][i]: the longest shortest pass over j passes from cur to cand[i]; prev for the first pass
+                            std::vector<std::vector<int64_t>> f(k + 1, std::vector<int64_t>(np, -1));
+                            std::vector<std::vector<int32_t>> from(k + 1, std::vector<int32_t>(np, -1));
+                            f[0][0] = INT64_MAX;
+                            for (int32_t j = 1; j <= k; ++j) {
+                                for (size_t i = 1; i < np; ++i) {
+                                    for (size_t h = i; h-- > 0;) {
+                                        const int64_t len = cand[i] - cand[h];
+                                        if (len > n_cap) {
+                                            break;
+                                        }
+                                        if (f[j - 1][h] < 0 || inside(cand[h], cand[i]) > smax) {
+                                            continue;
+                                        }
+                                        const int64_t v = std::min(f[j - 1][h], len);
+                                        if (v > f[j][i]) {
+                                            f[j][i] = v;
+                                            from[j][i] = (int32_t) h;
+                                        }
+                                    }
+                                }
+                            }
+                            if (f[k][np - 1] > 0) {
+                                size_t i = np - 1;
+                                for (int32_t j = k; j > 1; --j) {
+                                    i = (size_t) from[j][i];
+                                }
+                                SLT_TRC(slot, "pass plan from %" PRId64 ": %d pass(es), the first %" PRId64 ", the shortest %" PRId64 ", %zu boundaries\n",
+                                        cur, k, cand[i] - cur, f[k][np - 1], bnd.size());
+                                return (int32_t) (cand[i] - cur);
+                            }
+                        }
+                        SLT_TRC(slot, "pass plan from %" PRId64 ": none within %d passes, %zu boundaries\n", cur, k_min + 2, bnd.size());
+                        return fallback;
+                    };
+                    if (bal_on) {
+                        auto & b = slot.bal;
+                        if (b.id_task != slot.task->id || b.at != batch_start) {
+                            b = {};
+                            b.g_start = batch_start;
+                            b.g_fill  = batch_start + std::min<int64_t>(n_chunk_max, slot.task->n_tokens() - batch_start);
+                            b.g_seg   = batch_start;
+                        }
+                        if (bal_even) {
+                            n_chunk = bal_plan(batch_start, n_chunk_max);
+                        }
+                    } else {
+                        if (slot.bal.next >= 0 && slot.bal.id_task == slot.task->id) {
+                            SLT_WRN(slot, "balanced batches off mid-prompt at %d: the segment to %" PRId64 " was decided early\n",
+                                    slot.prompt.n_tokens(), slot.bal.next);
+                        }
+                        // a later balanced pass starts its own simulated batch here, as the unbalanced flow would
+                        slot.bal = {};
+                    }
+                    if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
+                        return;
+                    }
+                    if (capped) {
+                        // only a capped chunk spends the pass's budget: an embedding, a decision or a prompt that
+                        // cannot be split is not what the budget is protecting the generating slots from
+                        prefill_budget -= n_chunk;
+                        slot.t_last_chunk_ms = ggml_time_ms();
+                        // one pass served: it counts against every other waiting prompt and restarts this one's
+                        // ageing, so the pass bound holds whatever the length of a pass
+                        ++n_prefill_passes;
+                        slot.p_prompt_wait_base = n_prefill_passes;
+                        holder_served |= (&slot == prefill_holder);
+                        SRV_DBG("seat %d takes a %d-token chunk: pass %" PRId64 " of a base %" PRId64 "\n",
+                                slot.id, (int) n_chunk, n_prefill_passes, slot.p_prompt_wait_base);
+                    }
                     // true: end the batch here, as before. false: the segment ended and the batch goes on. A batch
                     // short enough to stay pending in the recurrent state takes no snapshot, so it breaks as before
                     int32_t n_virt = 0;
@@ -11828,14 +11948,7 @@ private:
                         return false;
                     };
 
-                    // [balanced ub] the unbalanced flow's batch, simulated: would it end at a break at n. It runs with
-                    // the snapshots per decode the unbalanced flow has (LLAMA_SERVER_BALANCED_FLOW_SNAP, default 4, the
-                    // llama default), while a balanced pass straddles more breaks and may use all of LLAMA_SNAPSHOT_MAX
-                    static const int32_t snap_flow_env = [] {
-                        const char * e = getenv("LLAMA_SERVER_BALANCED_FLOW_SNAP");
-                        return e ? std::max(0, atoi(e)) : 4;
-                    }();
-                    const int32_t snap_flow = std::min(snap_max(), snap_flow_env);
+                    // [balanced ub] the unbalanced flow's batch, simulated: would it end at a break at n
                     auto & bs = slot.bal;
                     const int64_t n_prompt = slot.task->n_tokens();
                     const auto g_phys_at = [&](int64_t n) -> bool {
@@ -11976,7 +12089,7 @@ private:
                         const int32_t p_next = slot.prompt.n_tokens();
                         const int32_t p_lead = std::max<int32_t>(0, p_next - 16);
                         // [balanced ub] the next pass is shorter than n_batch: announce what it will read
-                        const int32_t n_ahead = bal_even ? bal_size(slot.task->n_tokens() - p_next, n_chunk_max) : n_batch;
+                        const int32_t n_ahead = bal_even ? bal_plan(p_next, n_chunk_max) : n_batch;
                         const int32_t p_end  = std::min<int32_t>(slot.task->n_tokens(), p_next + n_ahead);
                         std::vector<llama_token> ahead;
                         ahead.reserve(p_end - p_lead);
