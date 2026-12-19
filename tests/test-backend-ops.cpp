@@ -19685,6 +19685,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // QSA block scoring of a 4096-row prompt ubatch at 16k / 32k depth
     for (int kv : { 4160, 8256 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 4096, 1, 1, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 4096, 1, 1, GGML_TYPE_F32));
     }
     for (int kv : { 512, 2048, 4096, 8192, 16384, 26112 }) {
         for (int bs : { 1, 512, 1024 }) {
