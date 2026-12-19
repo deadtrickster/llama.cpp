@@ -2692,6 +2692,33 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
 }
 
 // GGML_HIP_HC_POST_XN_ALIAS: see ggml_cuda_try_fuse_hc_norm_inject. Default off.
+// GGML_HIP_MOE_GUFO_H16: the GLU at glu_idx may stay unwritten when its one reader is the next MUL_MAT_ID, a down
+// that the weighted-sum fusion hands to moe-f16's gufo D16 route (the same checks that fusion makes)
+static bool ggml_cuda_moe_gufo_h16_reader_ok(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int glu_idx) {
+    const ggml_tensor * glu = cgraph->nodes[glu_idx];
+    if ((glu->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, glu_idx) != 1) {
+        return false;
+    }
+    int d = glu_idx + 1;
+    while (d < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[d])) {
+        ++d;
+    }
+    if (d + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * down = cgraph->nodes[d];
+    if (down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu || !ggml_cuda_moe_gufo_h16_down_ok(down)) {
+        return false;
+    }
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, d + 1, match) || match.experts != down || match.expert_scale != nullptr ||
+            !ggml_cuda_moe_f16_reduce_ok(down, match.weights, match.dst, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        return false;
+    }
+    const int output_idx = d + match.node_count;
+    return ggml_cuda_check_fusion_memory_ranges(cgraph, d, match.node_count + 1, &output_idx, 1);
+}
+
 static bool ggml_cuda_hc_post_xn_alias_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_HC_POST_XN_ALIAS");
@@ -3394,7 +3421,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
                 ggml_cuda_moe_f16_gu_ok(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &glu_idx, 1)) {
-                ggml_cuda_moe_f16_gu(*cuda_ctx, up, gate, glu);
+                ggml_cuda_moe_f16_gu(*cuda_ctx, up, gate, glu, ggml_cuda_moe_gufo_h16_reader_ok(cuda_ctx, cgraph, glu_idx));
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;

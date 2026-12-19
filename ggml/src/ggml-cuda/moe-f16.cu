@@ -623,6 +623,31 @@ static bool moe_gufo_q8act() {
     return on;
 }
 
+// GGML_HIP_MOE_GUFO_H16=1: the paired gate/up writes its SwiGLU rows in f16 to a side buffer that the down reads as
+// its activations (Gufo keeps them f16 end to end), so the F32 GLU round trip and the down's conversion are gone.
+// Taken only where fusion.cu saw that the GLU's one reader is a down on the gufo D16 route. Default off.
+static bool moe_gufo_h16_flag() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_GUFO_H16");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// the f16 GLU rows of the last gate/up, keyed by the GLU tensor's data pointer until its down reads them
+struct moe_h16_stash {
+    void *       buf  = nullptr;
+    size_t       cap  = 0;
+    const void * key  = nullptr;
+    int64_t      rows = 0;
+    int64_t      m    = 0;
+};
+
+static moe_h16_stash & moe_h16_for(int device) {
+    static moe_h16_stash st[GGML_CUDA_MAX_DEVICES];
+    return st[device];
+}
+
 static bool moe_f16_takes(ggml_type t, int64_t K) {
     switch (t) {
         case GGML_TYPE_Q4_K:
@@ -701,7 +726,7 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 // wts: the router weights [1, n_used, n_tokens]; with them dst is the weighted sum [M, n_tokens]
 static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
                         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                        const ggml_tensor * wts = nullptr, bool d16 = false) {
+                        const ggml_tensor * wts = nullptr, bool d16 = false, bool h16 = false) {
     cudaStream_t stream = ctx.stream();
     const bool   gu     = src0_up != nullptr;
 
@@ -727,7 +752,38 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
                       gufo ? "gufo f16 WMMA" : "f16 WMMA", ggml_type_name(src0->type), K, M, E, n_tokens);
     }
 
-    ggml_cuda_pool_alloc<_Float16> x16(ctx.pool(), n_act * K);
+    moe_h16_stash & st = moe_h16_for(ctx.device);
+    bool h16_out = false;
+    if (gu && gufo && h16 && moe_gufo_h16_flag() && !moe_gufo_q8act()) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        h16_out = status == cudaStreamCaptureStatusNone;
+    }
+    if (h16_out) {
+        GGML_ASSERT(st.key == nullptr && "moe gufo h16: the previous GLU rows were never read by their down");
+        const size_t need = (size_t) n_slot * M * sizeof(__half);
+        if (st.cap < need) {
+            if (st.buf) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaFree(st.buf));
+            }
+            CUDA_CHECK(cudaMalloc(&st.buf, need));
+            st.cap = need;
+        }
+        st.key  = dst->data;
+        st.rows = n_slot;
+        st.m    = M;
+    }
+    // the down of a GLU written by h16_out reads those rows in place of a conversion of src1
+    const bool from_h16 = gufo && !gu && st.key != nullptr && st.key == src1->data && st.rows == n_act && st.m == K;
+    if (from_h16) {
+        st.key = nullptr;
+    }
+
+    ggml_cuda_pool_alloc<_Float16> x16(ctx.pool());
+    if (!from_h16) {
+        x16.alloc(n_act * K);
+    }
     ggml_cuda_pool_alloc<int>      ibuf(ctx.pool(), 3 * (size_t) E + 2 + 2 * (size_t) max_tiles + 2 * (size_t) n_slot);
     moe_f16_tables                 tb;
     tb.cnt   = ibuf.get();
@@ -738,7 +794,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     int32_t * sact = reinterpret_cast<int32_t *>(tb.tiles + max_tiles);
     int32_t * sdst = sact + n_slot;
 
-    {
+    if (!from_h16) {
         const int64_t n8 = n_act * K / 8;
         if (gufo && !moe_gufo_q8act()) {
             moe_f16_cvt_q8<false><<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
@@ -762,6 +818,8 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M, h16.get());
     } else if (wts != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+    } else if (h16_out) {
+        // the down's tiles hold the routed slots only, so a skipped slot's row is never read
     } else {
         moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M,
                                                      (float *) dst->data);
@@ -790,8 +848,17 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         MOE_F16_LAUNCH_BN(T, MOE_F16_BN)                                                                             \
     }
     if (gufo) {
-        const __half * xh = reinterpret_cast<const __half *>(x16.get());
-        if (gu) {
+        const __half * xh = from_h16 ? static_cast<const __half *>(st.buf) : reinterpret_cast<const __half *>(x16.get());
+        if (gu && h16_out) {
+            const dim3 g((unsigned) (M / 64), (unsigned) max_tiles, 1);
+            if (t0 == GGML_TYPE_Q5_K) {
+                moe_gufo::pair_kernel<true, true><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
+                                                                         tb.ntile, tb.off, sact, sdst, st.buf, M, K);
+            } else {
+                moe_gufo::pair_kernel<false, true><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
+                                                                          tb.ntile, tb.off, sact, sdst, st.buf, M, K);
+            }
+        } else if (gu) {
             const dim3 g((unsigned) (M / 64), (unsigned) max_tiles, 1);
             if (t0 == GGML_TYPE_Q5_K) {
                 moe_gufo::pair_kernel<true><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
@@ -833,8 +900,8 @@ void ggml_cuda_mul_mat_id_moe_f16(ggml_backend_cuda_context & ctx, ggml_tensor *
 }
 
 void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
-                          ggml_tensor * glu) {
-    moe_f16_run(ctx, gate->src[0], up->src[0], up->src[1], up->src[2], glu);
+                          ggml_tensor * glu, bool h16) {
+    moe_f16_run(ctx, gate->src[0], up->src[0], up->src[1], up->src[2], glu, nullptr, false, h16);
 }
 
 // GGML_HIP_MOE_F16_D16=1: the down MUL_MAT_ID writes its expert rows in f16 to a scratch and the router-weighted sum
@@ -869,6 +936,15 @@ bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * w
 void ggml_cuda_moe_f16_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
                               ggml_tensor * out) {
     moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, moe_f16_d16());
+}
+
+// the down's own route conditions in moe_f16_run: gufo D16 with a Q5_1 / Q8_0 weight
+bool ggml_cuda_moe_gufo_h16_down_ok(const ggml_tensor * down) {
+    if (!moe_gufo_h16_flag() || !moe_gufo_flag() || moe_gufo_q8act() || !moe_f16_d16()) {
+        return false;
+    }
+    const ggml_tensor * w = down->src[0];
+    return (w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_Q8_0) && w->ne[1] % 128 == 0 && w->ne[0] % 64 == 0;
 }
 
 #else // GGML_USE_HIP
@@ -911,12 +987,18 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 }
 
 void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
-                          ggml_tensor * glu) {
+                          ggml_tensor * glu, bool h16) {
     GGML_UNUSED(ctx);
     GGML_UNUSED(up);
     GGML_UNUSED(gate);
     GGML_UNUSED(glu);
+    GGML_UNUSED(h16);
     GGML_ABORT("moe-f16 is HIP only");
+}
+
+bool ggml_cuda_moe_gufo_h16_down_ok(const ggml_tensor * down) {
+    GGML_UNUSED(down);
+    return false;
 }
 
 #endif // GGML_USE_HIP
