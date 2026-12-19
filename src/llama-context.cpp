@@ -2781,6 +2781,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // LLAMA_GRAPH_TIMING=1: host time of the small-batch graphs (n_tokens <= 8) by phase, every 256 graphs
     static const bool graph_timing = getenv("LLAMA_GRAPH_TIMING") != nullptr;
+    // a value above 1 is the print period in graphs
+    static const int64_t graph_timing_every = [] {
+        const char * e = getenv("LLAMA_GRAPH_TIMING");
+        return e != nullptr && atoi(e) > 1 ? (int64_t) atoi(e) : (int64_t) 256;
+    }();
     struct graph_timing_acc {
         int64_t n = 0, n_built = 0, t_params = 0, t_build = 0, t_alloc = 0, t_inputs = 0, t_compute = 0;
     };
@@ -2922,7 +2927,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 (int) cparams.ctx_type, ubatch.n_tokens, (int) (acc.n_built != acc0.n_built),
                 (acc.t_params - acc0.t_params) / 1e3, (acc.t_build - acc0.t_build) / 1e3, (acc.t_alloc - acc0.t_alloc) / 1e3,
                 (acc.t_inputs - acc0.t_inputs) / 1e3, (acc.t_compute - acc0.t_compute) / 1e3, t_gpu / 1e3);
-    } else if (timed && ++acc.n % 256 == 0) {
+    } else if (timed && ++acc.n % graph_timing_every == 0) {
         const double n = (double) acc.n * 1e3;
         LLAMA_LOG_INFO("graph-timing: ctx_type %d graphs %" PRId64 " built %" PRId64 " | per graph ms: params %.2f build %.2f alloc %.2f inputs %.2f compute-enqueue %.2f\n",
                 (int) cparams.ctx_type, acc.n, acc.n_built, acc.t_params / n, acc.t_build / n, acc.t_alloc / n, acc.t_inputs / n, acc.t_compute / n);
@@ -3218,6 +3223,47 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return encode(batch_inp);
     }
 
+    // LLAMA_DECODE_TIMING=<n>: host time of decode() calls of <= 8 tokens by phase (prep: batch and memory slot,
+    // wait: the cross-context event waits, ubatch: process_ubatch and its copies, post), printed every n calls
+    static const int decode_timing = [] {
+        const char * e = getenv("LLAMA_DECODE_TIMING");
+        return e != nullptr ? std::max(1, atoi(e)) : 0;
+    }();
+    struct decode_timing_t {
+        int     every;
+        int     ctx_type;
+        bool    on   = false;
+        int64_t t[5] = {};
+        static int64_t (&acc(int ct))[6] {
+            static int64_t a[2][6] = {};
+            return a[ct];
+        }
+        void mark(int i) {
+            if (on) {
+                t[i] = ggml_time_us();
+            }
+        }
+        ~decode_timing_t() {
+            if (!on || t[3] == 0) {
+                return;
+            }
+            const int64_t t_end = ggml_time_us();
+            auto & a = acc(ctx_type);
+            a[0] += t[1] - t[0];
+            a[1] += t[2] - t[1];
+            a[2] += t[3] - t[2];
+            a[3] += t_end - t[3];
+            a[4] += t_end - t[0];
+            if (++a[5] % every == 0) {
+                const double n = (double) a[5] * 1e3;
+                LLAMA_LOG_INFO("decode-timing: ctx_type %d calls %" PRId64 " | per call ms: prep %.3f wait %.3f ubatch %.3f post %.3f total %.3f\n",
+                        ctx_type, a[5], a[0] / n, a[1] / n, a[2] / n, a[3] / n, a[4] / n);
+            }
+        }
+    } dtime { decode_timing, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 1 : 0 };
+    dtime.on = decode_timing > 0 && batch_inp.tokens.size() <= 8;
+    dtime.mark(0);
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -3397,6 +3443,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
+    dtime.mark(1);
+
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
@@ -3444,6 +3492,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
+
+    dtime.mark(2);
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -3642,6 +3692,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+    dtime.mark(3);
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
