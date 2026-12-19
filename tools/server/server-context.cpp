@@ -11374,6 +11374,22 @@ private:
                             && n_tokens % params_base.checkpoint_grid == 0;
                     };
 
+                    // [no-sliver] a checkpoint taken at this batch's start is the last one by the time the next
+                    // batch starts, so the fallback inside the batch counts from it. Otherwise a grid point is due
+                    // again one token later and that token gets a batch of its own
+                    const int32_t n_tokens_batch_start = slot.prompt.n_tokens();
+                    const bool ckpt_at_batch_start = params_base.checkpoint_no_sliver &&
+                        (is_grid_point(n_tokens_batch_start) || is_checkpoint_due(n_tokens_batch_start));
+                    const auto is_checkpoint_due_in_batch = [&](int n_tokens) {
+                        if (!ckpt_at_batch_start) {
+                            return is_checkpoint_due(n_tokens);
+                        }
+                        const auto & checkpoints = slot.prompt.checkpoints;
+                        const int64_t last = std::max<int64_t>(checkpoints.empty() ? 0 : checkpoints.back()->n_tokens,
+                                                               n_tokens_batch_start);
+                        return params_base.checkpoint_min_step > 0 && n_tokens > last + params_base.checkpoint_min_step;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     // [scheduler] the chunk this prefill may add: what the batch has left, capped by what the
                     // pool can seat - made room for if it can be, else the prefill waits this tick
@@ -11510,7 +11526,7 @@ private:
                         }
 
                         // break on the schedule fallback so that the next batch starts on a checkpoint
-                        if (do_checkpoint && is_checkpoint_due(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && is_checkpoint_due_in_batch(slot.prompt.n_tokens())) {
                             break;
                         }
 
@@ -11557,6 +11573,7 @@ private:
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+                    SLT_DBG(slot, "prompt batch: n_tokens_start = %d, n_tokens_cur = %d\n", (int) n_tokens_start, (int) n_tokens_cur);
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
