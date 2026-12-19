@@ -1082,7 +1082,7 @@ static bool ggml_cuda_hip_fa_kv_rows(const int cc) {
 }
 
 // GGML_HIP_QSA_UNION=1: prompt lists of 4 queries at head dim 256 and 12 Q heads per K/V head take Gufo's packed
-// kernel (fattn-qsa-union.cuh) on gfx11: 48 rows without padding, keys in 16-cell tiles of the compacted list
+// kernel (fattn-qsa-union.cuh) on gfx11: 48 rows without padding, keys in 16-cell tiles of the list
 static bool ggml_cuda_hip_qsa_union(const int cc, const ggml_tensor * dst) {
     static const bool on = [] {
         const char * env = getenv("GGML_HIP_QSA_UNION");
@@ -1108,7 +1108,7 @@ static bool ggml_cuda_hip_qsa_union(const int cc, const ggml_tensor * dst) {
         mask->type == GGML_TYPE_F16 && kv_rows->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
         Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] == 4 &&
         K->ne[2] == V->ne[2] && Q->ne[2] == 12*K->ne[2] && K->ne[3] == 1 && V->ne[3] == 1 &&
-        mask->ne[0] == kv_rows->ne[0] && mask->ne[1] >= 4 && mask->ne[2] == 1 && Q->ne[3] % mask->ne[3] == 0 &&
+        mask->ne[0] == kv_rows->ne[0] && kv_rows->ne[0] <= INT32_MAX && mask->ne[1] >= 4 && mask->ne[2] == 1 && Q->ne[3] % mask->ne[3] == 0 &&
         kv_rows->ne[1] == Q->ne[3] && kv_rows->nb[0] == sizeof(int32_t) && mask->nb[0] == sizeof(half) &&
         Q->nb[0] == sizeof(float) && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
         K->nb[0] == sizeof(half) && K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 &&
@@ -1136,20 +1136,12 @@ static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, 
         GGML_LOG_INFO("%s: GGML_HIP_QSA_UNION route, %lld lists of %lld cells\n", __func__, (long long) n_slices, (long long) n_res);
     }
 
-    ggml_cuda_pool_alloc<int32_t> ent_cell (ctx.pool(), n_slices*n_res);
-    ggml_cuda_pool_alloc<uint2>   ent_mask (ctx.pool(), n_slices*n_res);
-    ggml_cuda_pool_alloc<int32_t> ent_count(ctx.pool(), n_slices);
-
-    qsa_union::pack<<<n_slices, qsa_union::kThreads, 0, stream>>>(
-        (const int32_t *) kv_rows->data, (const half *) mask->data, ent_cell.get(), ent_mask.get(), ent_count.get(),
-        n_res, kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]));
-    CUDA_CHECK(cudaGetLastError());
-
     qsa_union::attn<<<n_slices*K->ne[2], qsa_union::kThreads, 0, stream>>>(
         (const float *) Q->data, (const half *) K->data, (const half *) V->data,
-        ent_cell.get(), ent_mask.get(), ent_count.get(), (float *) dst->data, scale, n_res, int(K->ne[2]),
+        (const int32_t *) kv_rows->data, (const half *) mask->data, (float *) dst->data, scale, int(n_res), int(K->ne[2]),
         Q->nb[1]/sizeof(float), Q->nb[2]/sizeof(float), Q->nb[3]/sizeof(float),
-        K->nb[1]/sizeof(half), K->nb[2]/sizeof(half), V->nb[1]/sizeof(half), V->nb[2]/sizeof(half));
+        K->nb[1]/sizeof(half), K->nb[2]/sizeof(half), V->nb[1]/sizeof(half), V->nb[2]/sizeof(half),
+        kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]));
     CUDA_CHECK(cudaGetLastError());
 }
 
