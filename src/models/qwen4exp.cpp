@@ -1519,6 +1519,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    // GGML_HIP_INDEXER_GATHER(_F16): the query and the weights go into the graph first, so the pooled-key gather is
+    // the last node before the indexer and the backend can fuse the two
+    static const bool gather_last = [] {
+        for (const char * name : { "GGML_HIP_INDEXER_GATHER", "GGML_HIP_INDEXER_GATHER_F16" }) {
+            const char * e = getenv(name);
+            if (e != nullptr && atoi(e) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    if (gather_last) {
+        ggml_build_forward_expand(gf, q);
+        ggml_build_forward_expand(gf, weights);
+    }
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
