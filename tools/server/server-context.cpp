@@ -3454,6 +3454,17 @@ private:
                 SRV_INF(" - L2: peer %s serves %d director%s\n", url.c_str(), n_dirs, n_dirs == 1 ? "y" : "ies");
             }
             prompt_cache->peer_forward = params_base.cache_peer_forward;
+            prompt_cache->tip_records       = params_base.cache_tip_records;
+            prompt_cache->tip_budget_bytes  = (size_t) params_base.cache_tip_budget_mib * 1024ull * 1024ull;
+            prompt_cache->tip_window_us     = (int64_t) params_base.cache_tip_window_s * 1000 * 1000;
+            prompt_cache->tip_mib_per_token = params_base.cache_tip_mib_per_token;
+            prompt_cache->tip_idle_us       = (int64_t) params_base.cache_tip_idle_s * 1000 * 1000;
+            if (prompt_cache->tip_records) {
+                SRV_INF(" - L2: tip records on: at most %d MiB per %d s%s, idle seats after %d s\n",
+                        params_base.cache_tip_budget_mib, params_base.cache_tip_window_s,
+                        params_base.cache_tip_mib_per_token > 0 ? string_format(", %.3f MiB/token", params_base.cache_tip_mib_per_token).c_str() : "",
+                        params_base.cache_tip_idle_s);
+            }
             prompt_cache->peer_refresh_ms = params_base.cache_peer_refresh_ms;
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
@@ -9317,7 +9328,10 @@ private:
         // rows and all, so the release that follows it a second later has a file to adopt instead of writing the same
         // state again. A boundary crossed mid-prefill keeps the window-aligned shape - a tail written there would be
         // rewritten at the next boundary, which is wear for nothing
-        const bool at_tip = prompt_cache->record_at_tip && force;
+        // [tip] --cache-tip-records: the reply's own record reaches the tip when the write budget has room
+        const bool tip_now = force && at_reply_end && !prompt_cache->record_at_tip && slot.wt_n_recorded < n &&
+                             prompt_cache->tip_allowed();
+        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now;
 
         const int n_snap = grouped && !at_tip
             ? (n / prompt_cache->group_tokens) * prompt_cache->group_tokens
@@ -9365,7 +9379,7 @@ private:
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, slot.spec_off ? nullptr : ctx_dft, slot.seq_id, groups,
                 /*tail*/ at_tip, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
-                L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
+                tip_now ? L2_WEAR_TIP : L2_WEAR_PER_TURN, prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
 
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;   // the interval counts from the state that went in
@@ -9457,7 +9471,101 @@ private:
     // touched for long enough is written down. Its home is a cache entry, not a sequence - once a seat is taken
     // from it the conversation lives in `states` - so that is what this walks. An eviction writes a conversation
     // that is pushed out; this covers the one that is never pushed out and never comes back either
+public:
+    // [tip] whether a pass would write an idle conversation's tip record now (the queue's periodic wake, loop thread)
+    bool tip_idle_due() {
+        if (!prompt_cache || !prompt_cache->tip_records) {
+            return false;
+        }
+        const int64_t now = ggml_time_us();
+        for (auto * s : seq_evictable()) {
+            if (s->seq_id < 0 || s->t_last_used <= 0 || now - s->t_last_used < prompt_cache->tip_idle_us) {
+                continue;
+            }
+            const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            if (recorded < seq_prompt(*s).n_tokens()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    // [tip] a conversation that sits in its sequence after its reply has its newest record below the tip (the
+    // reply-end record stops at a window, or --cache-record-tokens skipped it). Once it has been idle a while it
+    // gets a record at the tip, if the budget has room: another box can then continue it without a re-prefill
+    void prompt_tip_idle() {
+        if (!prompt_cache || !prompt_cache->tip_records || !prompt_cache->groups_enabled(ctx_tgt)) {
+            return;
+        }
+
+        const int64_t now = ggml_time_us();
+
+        for (auto * s : seq_evictable()) {
+            if (s->seq_id < 0 || s->t_last_used <= 0 || now - s->t_last_used < prompt_cache->tip_idle_us) {
+                continue;
+            }
+
+            auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
+            if (prompt.tokens.empty() || prompt.tokens.has_media()) {
+                continue;
+            }
+
+            int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
+            const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+
+            if (n <= 0 || recorded >= n || !prompt_cache->tip_allowed()) {
+                continue;
+            }
+
+            const int gt = prompt_cache->group_tokens;
+            auto & groups  = s->slot != nullptr ? s->slot->wt_groups : s->wt_groups;
+            auto & written = s->slot != nullptr ? s->slot->wt_n_tokens : s->wt_n_tokens;
+            auto & dgroups = s->slot != nullptr ? s->slot->wt_draft_groups : s->wt_draft_groups;
+            int  & depth   = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
+
+            if (groups.size() != (size_t) written / (size_t) gt) {
+                groups.clear();
+                dgroups.clear();
+            }
+
+            std::vector<cache_group_id> out;
+            std::vector<cache_group_id> out_draft;
+            server_prompt_cache::wt_record rec;
+            rec.n_recorded = recorded;
+            int chosen = 0;
+
+            const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s->seq_id,
+                    out, /*tail*/ true, 0, n / gt, dgroups, &out_draft, &rec, L2_WEAR_TIP, prompt_cache->ckpt_tokens,
+                    depth, &chosen);
+
+            // a refused write is asked again next pass; a written one moves the cursors and the record point
+            if (staged == 0) {
+                recorded = n; // nothing to write: the record is there, or cannot be
+                continue;
+            }
+            if (chosen > 0) {
+                depth = chosen;
+            }
+            groups  = std::move(out);
+            dgroups = std::move(out_draft);
+            written = (int) groups.size() * gt;
+            recorded = rec.written ? rec.n_recorded : recorded;
+            if (s->slot != nullptr) {
+                s->slot->wt_n_whole = n / gt;
+            } else {
+                s->wt_n_whole = n / gt;
+            }
+
+            SRV_INF(" - L2: tip record of an idle conversation, %d tokens (%.3f MiB staged)\n", n, staged / (1024.0 * 1024.0));
+            break; // one per pass
+        }
+    }
+
     void prompt_idle_write() {
+        prompt_tip_idle();
+
         if (!prompt_cache || prompt_cache->idle_write_ms <= 0) {
             return;
         }
@@ -12957,6 +13065,11 @@ private:
         // cumulative counters: the whole generation, added once here
         metrics.predict.add(n, n_steps, t_us);
 
+        // [tip] what the tip budget prices its MiB per token against
+        if (prompt_cache) {
+            prompt_cache->tokens_processed += n + (uint64_t) std::max<int64_t>(0, slot.stats.n_prompt_processed);
+        }
+
         // [metrics-live] the rate bucket already received each periodic window from
         // print_timings_tg()/metrics_on_prediction_window(); add only the tail since
         // the last one so the bucket holds the generation exactly once, not once in
@@ -13049,6 +13162,10 @@ void server_context::start_loop() {
     }
     if (host_budget_wake) {
         periodic_wake = [host_budget_wake, periodic_wake]() { return host_budget_wake() || periodic_wake(); };
+    }
+    // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
+    if (params.cache_tip_records) {
+        periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->tip_idle_due() || periodic_wake(); };
     }
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000, ram_pressure, periodic_wake);
 }

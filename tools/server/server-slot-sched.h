@@ -424,6 +424,31 @@ struct server_prompt_cache {
     std::atomic<uint64_t> wear_records{0};
     // [shard] bytes this box sent to a conversation's owner instead of writing them
     std::atomic<uint64_t> wear_forwarded{0};
+
+    //
+    // [tip] tip records under a disk-write budget (--cache-tip-records). The budget counts every byte the tier
+    // wrote or forwarded in the last tip_window_us, so a tip record only spends what the other triggers left
+    //
+    bool    tip_records       = false;
+    size_t  tip_budget_bytes  = 0;     // 0 = no cap on bytes
+    int64_t tip_window_us     = 600ll * 1000 * 1000;
+    double  tip_mib_per_token = 0.0;   // 0 = no cap per token
+    int64_t tip_idle_us       = 30ll * 1000 * 1000;
+    std::atomic<uint64_t> tokens_processed{0}; // prompt and generated tokens, fed by the server
+    std::deque<std::pair<int64_t, std::pair<uint64_t, uint64_t>>> tip_samples; // t, written, tokens
+    uint64_t tip_granted = 0;
+    uint64_t tip_refused = 0;
+
+    uint64_t written_total() const {
+        uint64_t res = wear_forwarded.load();
+        for (int i = 0; i < L2_WEAR_KIND_COUNT; i++) {
+            res += wear_kind[i].load();
+        }
+        return res;
+    }
+
+    // may a tip record be written now? Logs the first refusal of a run of them
+    bool tip_allowed();
     std::atomic<uint64_t> wear_records_never_read{0};
     std::atomic<uint64_t> wear_bytes_never_read{0};
 

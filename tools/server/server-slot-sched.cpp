@@ -9232,3 +9232,47 @@ void server_prompt_cache::poll_ingest() {
         }
     }
 }
+
+bool server_prompt_cache::tip_allowed() {
+    if (!tip_records) {
+        return false;
+    }
+
+    const int64_t  now     = ggml_time_us();
+    const uint64_t written = written_total();
+    const uint64_t tokens  = tokens_processed.load();
+
+    // one sample a second is enough to price a window of minutes
+    if (tip_samples.empty() || now - tip_samples.back().first >= 1000 * 1000) {
+        tip_samples.emplace_back(now, std::make_pair(written, tokens));
+    }
+
+    while (tip_samples.size() > 1 && now - tip_samples[1].first >= tip_window_us) {
+        tip_samples.pop_front();
+    }
+
+    const uint64_t w_win = written - tip_samples.front().second.first;
+    const uint64_t t_win = tokens  - tip_samples.front().second.second;
+
+    bool ok = true;
+    if (tip_budget_bytes > 0 && w_win >= tip_budget_bytes) {
+        ok = false;
+    }
+    if (ok && tip_mib_per_token > 0.0 && (double) w_win / (1024.0 * 1024.0) > tip_mib_per_token * (double) std::max<uint64_t>(t_win, 1)) {
+        ok = false;
+    }
+
+    if (ok) {
+        tip_granted++;
+    } else {
+        if (tip_refused == 0 || tip_granted > 0) {
+            SRV_INF(" - L2: tip record refused: %.1f MiB written over %zu tokens in the last %lld s (budget %.1f MiB, %.3f MiB/token)\n",
+                    w_win / (1024.0 * 1024.0), (size_t) t_win, (long long) (tip_window_us / 1000000),
+                    tip_budget_bytes / (1024.0 * 1024.0), tip_mib_per_token);
+        }
+        tip_refused++;
+        tip_granted = 0;
+    }
+
+    return ok;
+}
