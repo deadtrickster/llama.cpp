@@ -1033,7 +1033,7 @@ struct server_slot {
         // [wear] with --cache-record-at-tip the reply-end record already covers this conversation to its tip, so the
         // release offers the tier the depth that record reached rather than its own window-rounded cursor: that is
         // what makes the file adoptable, and the release then copies nothing a second time
-        const int n_written = prompt_cache.record_at_tip ? std::max(wt_n_tokens, wt_n_recorded) : wt_n_tokens;
+        const int n_written = (prompt_cache.record_at_tip || prompt_cache.tip_records) ? std::max(wt_n_tokens, wt_n_recorded) : wt_n_tokens;
 
         return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, n_written,
                 wt_groups.empty() ? nullptr : &wt_groups,
@@ -3990,7 +3990,7 @@ private:
 
         // [wear] --cache-record-at-tip: a reply-end record reaches the conversation's tip, past the last whole window
         // the cursor counts, so that file is the one the release should take instead of writing the state again
-        return prompt_cache != nullptr && prompt_cache->record_at_tip ? std::max(cursor, recorded) : cursor;
+        return prompt_cache != nullptr && (prompt_cache->record_at_tip || prompt_cache->tip_records) ? std::max(cursor, recorded) : cursor;
     }
 
     // the groups that written point was made of, or null when the conversation was written as whole states; the
