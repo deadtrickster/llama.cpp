@@ -26,6 +26,8 @@
 #define MOE_F16_GFX11 0
 #endif
 
+#include "moe-gufo.cuh"
+
 #define MOE_F16_BM  128 // weight rows per tile
 #define MOE_F16_BN  64  // token rows per tile (GGML_HIP_MOE_F16_WIDE: 128 when experts average a full tile)
 #define MOE_F16_BK  64  // K per stage
@@ -159,6 +161,8 @@ static __global__ void moe_f16_reduce_h(const _Float16 * __restrict__ h, const f
 }
 
 // f32 rows -> f16 rows rounded like q8_1 per 32 values; four threads hold one block
+// Q8 = false: plain round-to-nearest f16 (GGML_HIP_MOE_GUFO, Gufo's activation narrowing)
+template <bool Q8 = true>
 static __global__ void moe_f16_cvt_q8(const float * __restrict__ x, int64_t s_row, int K, _Float16 * __restrict__ y,
                                       int64_t n8) {
     const int64_t i  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -186,7 +190,7 @@ static __global__ void moe_f16_cvt_q8(const float * __restrict__ x, int64_t s_ro
     _Float16    h[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        h[j] = (_Float16) (d * roundf(v[j] * id));
+        h[j] = Q8 ? (_Float16) (d * roundf(v[j] * id)) : (_Float16) v[j];
     }
     *reinterpret_cast<uint4 *>(y + m * K + k) = __builtin_bit_cast(uint4, h);
 }
@@ -600,6 +604,16 @@ static bool moe_f16_wide() {
     return on;
 }
 
+// GGML_HIP_MOE_GUFO=1: Gufo's register-resident 128-token tiles for the paired Q4_K/Q5_K gate/up and the
+// Q5_1/Q8_0 down with f16 rows out (the D16 route), activations narrowed to f16 without q8 rounding
+static bool moe_gufo_flag() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_GUFO");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool moe_f16_takes(ggml_type t, int64_t K) {
     switch (t) {
         case GGML_TYPE_Q4_K:
@@ -687,15 +701,21 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     const int64_t si1    = ids->nb[1] / 4;
     const int64_t n_act  = src1->ne[1] * src1->ne[2];
     const int64_t n_slot = (int64_t) n_used * n_tokens;
-    const int     bn     = moe_f16_wide() && n_slot >= (int64_t) MOE_F16_BN * E ? 2 * MOE_F16_BN : MOE_F16_BN;
+    const ggml_type t0  = src0->type;
+    const bool    gufo   = moe_gufo_flag() &&
+                      (gu ? (t0 == GGML_TYPE_Q4_K || t0 == GGML_TYPE_Q5_K) && M % 64 == 0 && K % 256 == 0 &&
+                                src0->nb[1] % 16 == 0
+                          : d16 && (t0 == GGML_TYPE_Q5_1 || t0 == GGML_TYPE_Q8_0) && M % 128 == 0 && K % 64 == 0);
+    const int     bn     = gufo ? 128 : moe_f16_wide() && n_slot >= (int64_t) MOE_F16_BN * E ? 2 * MOE_F16_BN : MOE_F16_BN;
     const int     max_tiles = (int) ((n_slot + bn - 1) / bn + E);
 
-    static bool said[3] = { false, false, false };
-    const int   kind    = gu ? 1 : wts ? 2 : 0;
+    static bool said[6] = { false, false, false, false, false, false };
+    const int   kind    = (gu ? 1 : wts ? 2 : 0) + (gufo ? 3 : 0);
     if (!said[kind]) {
         said[kind] = true;
-        fprintf(stderr, "moe-f16: %s on the f16 WMMA path (first: %s, K %d, M %d, %d experts, %d tokens)\n",
-                      gu ? "gate/up/SwiGLU" : wts ? "MUL_MAT_ID + weighted expert sum" : "MUL_MAT_ID", ggml_type_name(src0->type), K, M, E, n_tokens);
+        fprintf(stderr, "moe-f16: %s on the %s path (first: %s, K %d, M %d, %d experts, %d tokens)\n",
+                      gu ? "gate/up/SwiGLU" : wts ? "MUL_MAT_ID + weighted expert sum" : "MUL_MAT_ID",
+                      gufo ? "gufo f16 WMMA" : "f16 WMMA", ggml_type_name(src0->type), K, M, E, n_tokens);
     }
 
     ggml_cuda_pool_alloc<_Float16> x16(ctx.pool(), n_act * K);
@@ -711,8 +731,13 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 
     {
         const int64_t n8 = n_act * K / 8;
-        moe_f16_cvt_q8<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
-            (const float *) src1->data, src1->nb[1] / 4, K, x16.get(), n8);
+        if (gufo) {
+            moe_f16_cvt_q8<false><<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                (const float *) src1->data, src1->nb[1] / 4, K, x16.get(), n8);
+        } else {
+            moe_f16_cvt_q8<true><<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                (const float *) src1->data, src1->nb[1] / 4, K, x16.get(), n8);
+        }
     }
     CUDA_CHECK(cudaMemsetAsync(tb.cnt, 0, E * sizeof(int), stream));
     const unsigned gs = (unsigned) ((n_slot + 255) / 256);
@@ -755,7 +780,29 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     } else {                                                                                                         \
         MOE_F16_LAUNCH_BN(T, MOE_F16_BN)                                                                             \
     }
-    switch (src0->type) {
+    if (gufo) {
+        const __half * xh = reinterpret_cast<const __half *>(x16.get());
+        if (gu) {
+            const dim3 g((unsigned) (M / 64), (unsigned) max_tiles, 1);
+            if (t0 == GGML_TYPE_Q5_K) {
+                moe_gufo::pair_kernel<true><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
+                                                                   tb.ntile, tb.off, sact, sdst, gdst, M, K);
+            } else {
+                moe_gufo::pair_kernel<false><<<g, 256, 0, stream>>>(w, w_up, src0->nb[1], src0->nb[2], xh, tb.tiles,
+                                                                    tb.ntile, tb.off, sact, sdst, gdst, M, K);
+            }
+        } else {
+            const dim3 g((unsigned) (M / 128), (unsigned) max_tiles, 1);
+            __half *   oh = reinterpret_cast<__half *>(h16.get());
+            if (t0 == GGML_TYPE_Q5_1) {
+                moe_gufo::down_kernel<true><<<g, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], xh, tb.tiles, tb.ntile,
+                                                                   tb.off, sact, sdst, oh, M, K);
+            } else {
+                moe_gufo::down_kernel<false><<<g, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], xh, tb.tiles,
+                                                                    tb.ntile, tb.off, sact, sdst, oh, M, K);
+            }
+        }
+    } else switch (src0->type) {
         case GGML_TYPE_Q4_K: MOE_F16_LAUNCH(GGML_TYPE_Q4_K) break;
         case GGML_TYPE_Q5_K: MOE_F16_LAUNCH(GGML_TYPE_Q5_K) break;
         case GGML_TYPE_Q5_1: MOE_F16_LAUNCH(GGML_TYPE_Q5_1) break;
