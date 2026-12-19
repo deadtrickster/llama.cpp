@@ -72,6 +72,8 @@ struct spec_round_prof_t {
     int64_t cur_draft = 0, cur_tgt_launch = 0, cur_tgt_sync = 0, cur_proc = 0;
     // between passes: the gap from one update_slots to the next, and publish_live inside it
     int64_t t_prev_end = 0, cur_gap = 0, gap = 0, cur_pub = 0, pub = 0;
+    // target launch + sync by batch width (1..8 tokens): the verify cost per row
+    int64_t w_us[9] = {}, w_n[9] = {};
 };
 
 static spec_round_prof_t & spec_round_prof() {
@@ -10071,6 +10073,13 @@ private:
                             laps += string_format(" %d:%.2f", k, v / n);
                         }
                         fprintf(stderr, "round-laps: ms/round by section end line:%s\n", laps.c_str());
+                        std::string ws;
+                        for (int w = 1; w <= 8; ++w) {
+                            if (p.w_n[w] > 0) {
+                                ws += string_format(" %d:%.2f(%" PRId64 ")", w, p.w_us[w] / (1e3 * p.w_n[w]), p.w_n[w]);
+                            }
+                        }
+                        fprintf(stderr, "round-width: target launch+sync ms by tokens (count):%s\n", ws.c_str());
                     }
                 }
                 p.cur_draft = p.cur_tgt_launch = p.cur_tgt_sync = p.cur_proc = 0;
@@ -12626,8 +12635,15 @@ private:
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
-            spec_round_prof().cur_tgt_launch += t_l1 - t_l0;
-            spec_round_prof().cur_tgt_sync   += ggml_time_us() - t_l1;
+            const int64_t t_l2 = ggml_time_us();
+            auto & rp = spec_round_prof();
+            rp.cur_tgt_launch += t_l1 - t_l0;
+            rp.cur_tgt_sync   += t_l2 - t_l1;
+            const size_t w = batch.view.size();
+            if (rp.on && has_output && w >= 1 && w <= 8) {
+                rp.w_us[w] += t_l2 - t_l0;
+                rp.w_n[w]++;
+            }
         });
 
         if (ret != 0) {
