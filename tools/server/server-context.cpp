@@ -11698,8 +11698,14 @@ private:
                         const int32_t n_even = ((n_rest + k - 1) / k + bal_gran - 1) / bal_gran * bal_gran;
                         return std::min(n_cap, n_even);
                     };
-                    const bool bal_on = bal_gran > 0 && slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    // passes are evened out only where a boundary inside one costs nothing: in-pass checkpoints, or
+                    // none at all. Otherwise every boundary ends the pass and the unbalanced flow runs as it is, except
+                    // that a segment decided early by the last balanced pass is finished first
+                    const bool bal_elig = bal_gran > 0 && slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                         !has_mtmd && !wait_shared && alora_scale <= 0.0f;
+                    const bool bal_even = bal_elig && (snap_mode || !do_checkpoint);
+                    const bool bal_pending = slot.bal.id_task == slot.task->id && slot.bal.at == batch_start && slot.bal.next >= 0;
+                    const bool bal_on = bal_elig && (bal_even || bal_pending);
                     if (bal_on) {
                         auto & b = slot.bal;
                         if (b.id_task != slot.task->id || b.at != batch_start) {
@@ -11708,10 +11714,15 @@ private:
                             b.g_fill  = batch_start + std::min<int64_t>(n_chunk_max, slot.task->n_tokens() - batch_start);
                             b.g_seg   = batch_start;
                         }
-                        n_chunk = bal_size(slot.task->n_tokens() - slot.prompt.n_tokens(), n_chunk_max);
-                    } else if (slot.bal.next >= 0) {
-                        SLT_WRN(slot, "balanced batches off mid-prompt at %d: the segment to %" PRId64 " was decided early\n",
-                                slot.prompt.n_tokens(), slot.bal.next);
+                        if (bal_even) {
+                            n_chunk = bal_size(slot.task->n_tokens() - slot.prompt.n_tokens(), n_chunk_max);
+                        }
+                    } else {
+                        if (slot.bal.next >= 0 && slot.bal.id_task == slot.task->id) {
+                            SLT_WRN(slot, "balanced batches off mid-prompt at %d: the segment to %" PRId64 " was decided early\n",
+                                    slot.prompt.n_tokens(), slot.bal.next);
+                        }
+                        // a later balanced pass starts its own simulated batch here, as the unbalanced flow would
                         slot.bal = {};
                     }
                     if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
@@ -11917,7 +11928,7 @@ private:
                         }
                         g_boundary(cur, phys, decided);
                         if (cur < n_prompt && n_chunk > 0) {
-                            if (!snap_mode || n_bal_virt >= snap_max() || cur - batch_start + n_chunk <= 16) {
+                            if (do_checkpoint && (!snap_mode || n_bal_virt >= snap_max() || cur - batch_start + n_chunk <= 16)) {
                                 break;
                             }
                             n_bal_virt++;
@@ -11957,7 +11968,7 @@ private:
                     }
                     SLT_TRC(slot, "prompt pass %" PRId64 " -> %d (%" PRId64 " tokens), %zu snapshot(s)%s\n", batch_start,
                             slot.prompt.n_tokens(), (int64_t) slot.prompt.n_tokens() - batch_start, slot.snap_pending.size(),
-                            bal_on ? ", balanced" : "");
+                            bal_even ? ", balanced" : bal_on ? ", finishing a balanced segment" : "");
 
                     // the next chunk of this prompt, so a lazily read embedding table can gather its rows while
                     // this batch runs; 16 tokens before it carry the n-gram predecessors
@@ -11965,7 +11976,7 @@ private:
                         const int32_t p_next = slot.prompt.n_tokens();
                         const int32_t p_lead = std::max<int32_t>(0, p_next - 16);
                         // [balanced ub] the next pass is shorter than n_batch: announce what it will read
-                        const int32_t n_ahead = bal_on ? bal_size(slot.task->n_tokens() - p_next, n_chunk_max) : n_batch;
+                        const int32_t n_ahead = bal_even ? bal_size(slot.task->n_tokens() - p_next, n_chunk_max) : n_batch;
                         const int32_t p_end  = std::min<int32_t>(slot.task->n_tokens(), p_next + n_ahead);
                         std::vector<llama_token> ahead;
                         ahead.reserve(p_end - p_lead);
