@@ -158,7 +158,7 @@ static __global__ void top_k_rows_kernel(
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
-        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3, const bool check_sorted) {
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3, const bool sort_ranks) {
     ggml_cuda_pdl_lc();
 
     const int64_t ir = blockIdx.x;
@@ -176,16 +176,38 @@ static __global__ void top_k_rows_kernel(
     for (int64_t j = threadIdx.x; j < n_top; j += blockDim.x) {
         picks[j] = top_k_row[j*sk0];
     }
-    __syncthreads();
 
-    // picks already in ascending order (a column-order top-k) are their own ranks
-    int ascending = 1;
-    if (check_sorted) {
-        for (int64_t j = threadIdx.x + 1; j < n_top; j += blockDim.x) {
-            ascending &= picks[j - 1] < picks[j];
+    // sort_ranks: (pick, index) pairs sorted in LDS, so a pick's rank is a lookup instead of a count over all picks.
+    // The order is (pick, then index), the rank the count below gives. n_top is a power of two
+    int64_t * pairs = (int64_t *) (picks + GGML_PAD(n_top, 2));
+    int32_t * ranks = (int32_t *) (pairs + n_top);
+    if (sort_ranks) {
+        for (int64_t j = threadIdx.x; j < n_top; j += blockDim.x) {
+            pairs[j] = ((int64_t) picks[j] << 32) | (uint32_t) j;
         }
-        ascending = __syncthreads_and(ascending);
+        __syncthreads();
+        for (int64_t size = 2; size <= n_top; size <<= 1) {
+            for (int64_t stride = size/2; stride > 0; stride >>= 1) {
+                for (int64_t j = threadIdx.x; j < n_top; j += blockDim.x) {
+                    const int64_t l = j ^ stride;
+                    if (l > j) {
+                        const bool    up = (j & size) == 0;
+                        const int64_t a  = pairs[j];
+                        const int64_t b  = pairs[l];
+                        if ((a > b) == up) {
+                            pairs[j] = b;
+                            pairs[l] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int64_t j = threadIdx.x; j < n_top; j += blockDim.x) {
+            ranks[(uint32_t) pairs[j]] = (int32_t) j;
+        }
     }
+    __syncthreads();
 
     const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
     if (e < n_res) {
@@ -195,8 +217,8 @@ static __global__ void top_k_rows_kernel(
             const int64_t k = e / n_blk;
             const int32_t p = picks[k];
             int64_t r = 0;
-            if (check_sorted && ascending) {
-                r = k;
+            if (sort_ranks) {
+                r = ranks[k];
             } else {
                 for (int64_t j = 0; j < n_top; ++j) {
                     r += picks[j] < p || (picks[j] == p && j < k);
@@ -411,8 +433,8 @@ static void top_k_rows_list_stats(ggml_backend_cuda_context & ctx, const ggml_te
             live > n_lists ? double(run)/(live - n_lists) : 0.0);
 }
 
-// GGML_HIP_TOPK_LDS_FEW also lets the list kernel take ascending picks as their ranks instead of counting them
-static bool top_k_rows_check_sorted() {
+// GGML_HIP_TOPK_LDS_FEW also lets the list kernel rank the picks by a sort in LDS instead of counting them
+static bool top_k_rows_sort_ranks() {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_TOPK_LDS_FEW");
         return e != nullptr && atoi(e) != 0;
@@ -449,7 +471,10 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     GGML_ASSERT((n_res + block_size - 1)/block_size <= 65535);
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims(ggml_nrows(dst), (n_res + block_size - 1)/block_size, 1);
-    const size_t smem = top_k->ne[0]*sizeof(int32_t);
+    const int64_t n_top = top_k->ne[0];
+    const bool sort_ranks = top_k_rows_sort_ranks() && n_top >= 2 && n_top <= 4096 && (n_top & (n_top - 1)) == 0;
+    const size_t smem = sort_ranks ? GGML_PAD(n_top, 2)*sizeof(int32_t) + n_top*(sizeof(int64_t) + sizeof(int32_t)) :
+                                     n_top*sizeof(int32_t);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_rows_kernel<T>, launch_params,
@@ -465,7 +490,7 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0,
-            top_k_rows_check_sorted());
+            sort_ranks);
 }
 
 void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
