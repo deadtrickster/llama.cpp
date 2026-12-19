@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -2442,6 +2443,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         bool  margin   = env_f("LLAMA_MTP_GATE_MARGIN", 0.0f) != 0.0f;
         float drop     = env_f("LLAMA_MTP_GATE_DROP", 0.0f);
         int   drop_min = (int) env_f("LLAMA_MTP_GATE_DROP_MIN", 2.0f);
+        // LLAMA_MTP_DEEP=<ctx>:<n>: from position ctx on, a draft is at most n long (a verify row costs more at depth)
+        int   deep_ctx = 0;
+        int   deep_n   = 0;
+
+        chain_gate() {
+            const char * v = getenv("LLAMA_MTP_DEEP");
+            if (v == nullptr || sscanf(v, "%d:%d", &deep_ctx, &deep_n) != 2) {
+                deep_ctx = deep_n = 0;
+            }
+        }
 
         static float env_f(const char * name, float def) {
             const char * v = getenv(name);
@@ -2598,6 +2609,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // the caller may cap this step's draft per sequence (--spec-adaptive-n-max); dp.n_max <= 0 is no cap
                 if (gate_stop || params.n_max <= (int) result.size() ||
+                    (gate.deep_n > 0 && dp.pos0 >= gate.deep_ctx && gate.deep_n <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
