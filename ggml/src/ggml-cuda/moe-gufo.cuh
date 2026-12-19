@@ -308,12 +308,13 @@ static __global__ void __launch_bounds__(256)
 // nibble group (K32 blocks 2g and 2g + 1). A superblock's codes and header load raw one stage ahead and are
 // decoded when their stage is committed. Output: F32 rows [rows_out][m] of the F16-rounded SwiGLU.
 // grid (m / 64, max tiles).
-template <bool kQ5K>
+// kOutH (GGML_HIP_MOE_GUFO_H16): F16 rows straight out, as Gufo's kernel writes them, for the down to read.
+template <bool kQ5K, bool kOutH = false>
 static __global__ void __launch_bounds__(256)
     pair_kernel(const char * __restrict__ w_gate, const char * __restrict__ w_up, int64_t w_row_bytes,
                 int64_t w_expert_bytes, const __half * __restrict__ x, const int2 * __restrict__ tiles,
                 const int * __restrict__ ntile, const int * __restrict__ off, const int32_t * __restrict__ rows_in,
-                const int32_t * __restrict__ rows_out, float * __restrict__ out, int m, int k) {
+                const int32_t * __restrict__ rows_out, void * __restrict__ out, int m, int k) {
 #if MOE_F16_GFX11
     if ((int) blockIdx.y >= ntile[0]) {
         return;
@@ -556,7 +557,11 @@ static __global__ void __launch_bounds__(256)
             const int32_t dst = rows_out[bucket_begin + t];
             if (dst >= 0) {
                 const __half2 v = *reinterpret_cast<const __half2 *>(scratch + (flat / kRows) * kPairStride + flat % kRows);
-                *reinterpret_cast<float2 *>(out + (int64_t) dst * m + r) = __half22float2(v);
+                if constexpr (kOutH) {
+                    *reinterpret_cast<__half2 *>(static_cast<__half *>(out) + (int64_t) dst * m + r) = v;
+                } else {
+                    *reinterpret_cast<float2 *>(static_cast<float *>(out) + (int64_t) dst * m + r) = __half22float2(v);
+                }
             }
         }
     }
