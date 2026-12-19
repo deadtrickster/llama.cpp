@@ -201,3 +201,15 @@ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t m
             return gguf_data_to_str(type, gguf_get_val_data(ctx_gguf, i), 0);
     }
 }
+
+thread_local bool        llama_hp_active = false;
+thread_local std::string llama_hp_detail;
+
+void llama_hp_lap(int64_t & t, const char * what) {
+    if (!llama_hp_active) {
+        return;
+    }
+    const int64_t now = ggml_time_us();
+    llama_hp_detail += format(" %s %.1f;", what, (now - t)/1e3);
+    t = now;
+}

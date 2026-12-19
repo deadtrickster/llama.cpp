@@ -102,6 +102,11 @@ void replace_all(std::string & s, const std::string & search, const std::string 
 LLAMA_ATTRIBUTE_FORMAT(1, 2)
 std::string format(const char * fmt, ...);
 
+// LLAMA_HOST_PROF: on while a profiled decode runs on this thread; inputs append their sub-phase times here
+extern thread_local bool          llama_hp_active;
+extern thread_local std::string   llama_hp_detail;
+void llama_hp_lap(int64_t & t, const char * what);
+
 std::string llama_format_tensor_shape(const std::vector<int64_t> & ne);
 std::string llama_format_tensor_shape(const struct ggml_tensor * t);
 

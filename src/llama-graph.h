@@ -1074,6 +1074,8 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    // LLAMA_HOST_PROF: the slowest input of the last set_inputs(prof = true)
+    void set_inputs(const llama_ubatch * ubatch, std::string & prof);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
