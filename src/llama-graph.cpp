@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 
+#include <thread>
 #include <typeinfo>
 
 #include "llama-impl.h"
@@ -1019,6 +1020,37 @@ static void dsv4_set_i32(ggml_tensor * dst, const std::vector<int32_t> & src) {
     ggml_backend_tensor_set(dst, src.data(), 0, src.size()*ggml_element_size(dst));
 }
 
+// LLAMA_INPUT_THREADS=N: host masks are filled by N threads, a row range each, with fill_n instead of a
+// per-element select. 0 (default) keeps the serial per-element loop. The result is the same bytes
+static int llama_input_threads() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_INPUT_THREADS");
+        return env ? std::max(0, atoi(env)) : 0;
+    }();
+    return n;
+}
+
+template <typename F>
+static void llama_parallel_rows(int64_t n_rows, int n_threads, F && fn) {
+    if (n_threads <= 1 || n_rows < 2*n_threads) {
+        fn(0, n_rows);
+        return;
+    }
+    std::vector<std::thread> workers;
+    const int64_t chunk = (n_rows + n_threads - 1)/n_threads;
+    for (int t = 1; t < n_threads; ++t) {
+        const int64_t r0 = t*chunk;
+        const int64_t r1 = std::min(n_rows, r0 + chunk);
+        if (r0 < r1) {
+            workers.emplace_back([&fn, r0, r1] { fn(r0, r1); });
+        }
+    }
+    fn(0, std::min(n_rows, chunk));
+    for (auto & w : workers) {
+        w.join();
+    }
+}
+
 static void dsv4_set_kq_mask(
         ggml_tensor * dst,
         const llama_kv_cache_dsv4_context::comp_plan & plan,
@@ -1037,6 +1069,32 @@ static void dsv4_set_kq_mask(
     GGML_ASSERT(dst->ne[3] == n_stream);
     GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    if (const int n_threads = llama_input_threads(); n_threads > 0) {
+        const int64_t n_kv = dst->ne[0];
+        if (dst->type == GGML_TYPE_F32) {
+            float * data = (float *) dst->data;
+            llama_parallel_rows(n_tokens, n_threads, [&](int64_t r0, int64_t r1) {
+                for (int64_t i = r0; i < r1; ++i) {
+                    const int64_t nv = std::clamp<int64_t>(plan.n_visible[i], 0, n_kv);
+                    std::fill_n(data + i*n_kv,      nv,        0.0f);
+                    std::fill_n(data + i*n_kv + nv, n_kv - nv, -INFINITY);
+                }
+            });
+        } else {
+            ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+            const ggml_fp16_t fp16_ninf = llama_cast<ggml_fp16_t>(-INFINITY);
+            const ggml_fp16_t fp16_zero = llama_cast<ggml_fp16_t>(0.0f);
+            llama_parallel_rows(n_tokens, n_threads, [&](int64_t r0, int64_t r1) {
+                for (int64_t i = r0; i < r1; ++i) {
+                    const int64_t nv = std::clamp<int64_t>(plan.n_visible[i], 0, n_kv);
+                    std::fill_n(data + i*n_kv,      nv,        fp16_zero);
+                    std::fill_n(data + i*n_kv + nv, n_kv - nv, fp16_ninf);
+                }
+            });
+        }
+        return;
+    }
 
     if (dst->type == GGML_TYPE_F32) {
         float * data = (float *) dst->data;
