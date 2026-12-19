@@ -1,0 +1,176 @@
+# DeepSeek V4.1 prefill with host experts (ik/ds-prefill-offload)
+
+Branch `ik/ds-prefill-offload` on `0ae5980d2` (preamble-reuse, the deepseek41 production build). Worktree
+`/build/tmp/ds-prefill/src`, build `/build/tmp/ds-prefill/build`, deploy copies `deploy-1` (first flags) and
+`deploy-2` (all flags). Nothing pushed.
+
+## Where prefill time goes
+
+lab2x1, deepseek41 Q2_K_XL with DSpark, 2 x 256k pool, `-ub 4096`. Production keeps layers 18, 38 and 39 experts
+in host RAM (about 5 GB each).
+
+The model prunes rows: from layer 21 on (after the last KV source, layer 20) a ubatch runs only the rows within
+`n_swa + n_rs_seq` of its end (`prune_layer_id` in `models/deepseek41.cpp`). So layers 38 and 39 see about 132 rows
+per ubatch, and only layer 18 sees all 4096. A 132-row MoE still selects most experts, so it still uploads most of
+the layer.
+
+`LLAMA_OFFLOAD_PROF` per full ubatch (36k prompt, 9 ubatches):
+
+| layout | uploaded per ubatch | upload time | link speed | graph time |
+|---|---|---|---|---|
+| production, pinned (`-lm none`) | 7.3-8.6 GB | 257-304 ms | 28.4 GB/s | 1.49-1.95 s |
+| layer 37 instead of 18, mmap | 5.0-7.1 GB | 262-420 ms | 15.9-19.3 GB/s | 1.53-1.97 s |
+| layer 37 instead of 18, pinned | 5.0-7.0 GB | 174-243 ms | 28.7 GB/s | 1.43-1.87 s |
+| layer 37 + `GGML_OP_OFFLOAD_MIN_BATCH=512` | 0 | 0 | - | - |
+
+Uploads were 13-20% of the graph time, not the 50% the 13.4 GB per ubatch estimate implied. The remaining
+time is GPU compute (about 1.3-1.5 s per 4096 rows) and server chunking. The checkpoint grid adds 1-token ubatches
+at 8193, 16385 and 24577, and a 443-token chunk before 32768. Together these cost about 1.5 s of an 18 s 36k
+prefill.
+
+H2D ceilings (`/build/tmp/ds-prefill/h2d/h2d.cu`, 64 MiB chunks, one link):
+
+| source memory | per link | both links at once |
+|---|---|---|
+| pageable malloc | 14.6-15.0 GB/s | 16.4 GB/s total |
+| mmap'd model file | 12.9-14.1 GB/s | - |
+| mlock'd malloc | 13.9-14.3 GB/s | - |
+| cudaHostRegister / cudaMallocHost | 28.6-28.9 GB/s | 43.0 GB/s total |
+
+`cudaHostRegister` of the read-only model mapping fails on the open kernel module ("operation not supported"), so
+pinning in place is not available on this driver. Pinned memory has to be a second copy (`-lm none` or `-lm mlock`
+both give `CUDA_Host` buffers).
+
+## Flags (all default off)
+
+- `LLAMA_OFFLOAD_PROF=<path>`: while the file exists, times the host expert uploads of each large graph and logs an
+  `offload-prof:` line. This synchronizes the backends. `1` turns it on for good.
+- `GGML_SCHED_PROF=<path>`: the same at the scheduler level, for every host weight copy (`sched-prof:`).
+- `LLAMA_OFFLOAD_SPLIT=1|2`: a large ubatch that a GPU computes from host experts computes half the experts on each
+  of two GPUs (`LLAMA_OFFLOAD_SPLIT_DEVS=a,b`, default the first two GPUs; `LLAMA_OFFLOAD_SPLIT_FRAC`, default
+  0.5). The upload then goes over both links.
+  - Mode 1 adds the expert rows. This is exact, because the other part's rows are zero, but it moves
+    `n_embd x n_used x n_tokens` F32 between GPUs.
+  - Mode 2 weights and sums each part on its own device and adds the two sums. The summation order changes, so it
+    differs from flag-off by rounding.
+  - Not used with pipeline parallelism.
+- Bug fix, not a flag: bound checks in the CUDA topk-moe fusion matcher (`fusion.cu`). It read past a split that ends
+  after the router norm, which the split graph produces.
+
+## Results (36k prefill, tok/s, two runs per load; decode set code/prose/ru, one run each)
+
+Same session, one load per row, idle-gated restarts. `zz-pf-*` drop-ins are kept as `.off` in
+`~/.config/systemd/user/deepseek41.service.d/`.
+
+| config | 36k prefill | decode code / prose / ru | gate |
+|---|---|---|---|
+| production (0ae5980d2) | 1915 / 2063, 1940 / 2067 | 121 / 83 / 88 | reference |
+| A: this build, production flags | 1906 / 2068 | 124 / 83 / 93 | identical |
+| earlier trial: `-lm mlock` | 1891 / 1840 | 124 / 86 / 94 | - |
+| B: pinned (`-lm none`) | 2105 / 2244 | 120 / 81 / 88 | identical |
+| C: pinned + split 1 | 2040 / 2165 | 129 / 78 / 92 | identical |
+| D: pinned + split 2 | 2180 / 2277 | 127 / 83 / 88 | rounding |
+| a2t: production layout + offload min batch 512 | 2020 / 2165 | 118 / 81 / 88 | CPU rows |
+| a37: layer 37 on CPU instead of 18, mmap | 1975 / 2168 | 130 / 88 / 94 | layout |
+| b37: layer 37, pinned | 2175 / 2309 | 135 / 88 / 97 | layout |
+| a37t: layer 37, mmap, min batch 512 | 2156 / 2282 | 128 / 90 / 91 | layout |
+| b37t: layer 37, pinned, min batch 512 | 2232 / 2279 | 134 / 89 / 97 | layout |
+
+Decode is one run per prompt at temperature 0.6, so differences under about 8% are noise.
+
+Gate: `bench/gate.py` and `bench/gate2.py` (7,464-token prompt, temperature 0, no prompt cache). `gate2` prints the
+first-token top-5 logprobs, which depend on the prefill alone.
+
+- A, B and C give the same reply hashes as production. Pinning and the exact split do not change the math.
+- D differs by rounding.
+- Moving layer 37's experts to the CPU changes the first-token logprob from -0.0209 to -0.0211/-0.0214. The decode
+  rows of a host layer run on the CPU. That shift is within the run-to-run spread of one load (-0.0209 / -0.0232).
+- DSpark acceptance stays at code 0.87-0.94, prose 0.38-0.49 and ru 0.46-0.52 in every row.
+
+## Decisions
+
+- Deployed: `zz-dsprefill.conf`, deploy-3. It sits above `zz-dspark-prod.conf`, which is untouched. Rollback: remove
+  `zz-dsprefill.conf`, daemon-reload, restart. What it changes:
+  - Layer 18 experts go to CUDA1 and layer 37 experts to the CPU. The host layers 37-39 then sit in the pruned range.
+  - `GGML_OP_OFFLOAD_MIN_BATCH=512`: their pruned rows run on the CPU, so prefill uploads no experts.
+  - Layer 20 experts go to CUDA1 and layer 23 experts to CUDA2, so the 4080 holds only pruned layers.
+  - `GGML_CUDA_FA_D512_NCOLS2=16`.
+  - Load mode stays mmap. With no uploads, pinning adds nothing (a37t vs b37t).
+- Split (idea 3): kept default-off.
+  - Split 1 is slower than pinned alone. Split 2 is +1-4% over pinned.
+  - GPU + CPU (trial G) moves about 3 GB per ubatch to CUDA1 while the CPU computes the rest. It lands within
+    noise of the deployed config, and it needs the 15 GB pinned copy.
+- Prefetch/overlap (idea 2): not built. After the layout change plus min batch 512, prefill uploads nothing.
+  - Before that, uploads were 13-20% of graph time.
+  - VRAM has no room to double-buffer a 2.3 GB tensor (CUDA0 2.3 GB free, CUDA1 2.4 GB).
+- `-ub 8192` (idea 4): does not fit. The CUDA1 compute buffer alone needs 17,309 MiB (`cudaMalloc failed: out of
+  memory`, load rolled back). At 4096 it is about half that. Dropped.
+
+## Second round (same rules, one load per row)
+
+| config | 36k prefill | decode code / prose / ru |
+|---|---|---|
+| a37t (first deploy), rerun | 2209 / 2350 | 135 / 89 / 93 |
+| F16: a37t + `GGML_CUDA_FA_D512_NCOLS2=16` | 2365 / 2571 | 133 / 95 / 90 |
+| F16L20: F16 + layer 20 on CUDA1, 23 on CUDA2 | 2457 / 2630, 2549 / 2701 | 131 / 79 / 100 |
+| G: F16L20 + pinned + split CUDA1/CPU | 2422 / 2679 | 136 / 85 / 95 |
+
+- F16L20 is deployed. At 142,508 tokens it does 2,264 tok/s; the reference reports 2,713 at 128K.
+- Gate:
+  - The 64-token greedy reply (`gate2`) is identical to production for F16/F16L20/G (sha `7dafc97b1cc7`).
+  - The first token's top-1 logprob is -0.0215 (production -0.0209).
+  - Lower ranks move by up to 0.35 (`'1'` -5.17 -> -4.82): the FA summation order changes once the sparse gather
+    starts at 5,120 instead of 10,240 keys.
+  - DSpark acceptance is unchanged.
+
+## nsys of the deployed layout (a37t, two 36k prefills, `nsys/prefill-a37t.nsys-rep`)
+
+Kernel time over the 36.2 s window was 22.6 s in total: CUDA0 19.1 s, CUDA1 3.0 s, CUDA2 0.5 s. Some GPU was busy for
+22.4 s. Layers 0-20 run every row and sit on CUDA0. CUDA1 holds the pruned layers 21-39, so it is idle for most
+of a prefill. Layer split runs one GPU at a time, so this idle time is not a cost by itself.
+
+Kernel shares of the total:
+
+| kernel group | share |
+|---|---|
+| MoE MMQ (IQ2_XXS/IQ2_S/IQ3_XXS/MXFP4) | about 33% |
+| FA D=512: dense `<8,8>` 13% plus sparse gather `<1,8>` 13% | 26% |
+| Q8_0 MMQ (attention projections) | 10% |
+| indexer | 3.8% |
+
+GPU-idle gaps over 2 ms total about 430 ms per 4096-row ubatch (about 28%):
+
+- 3 x 60-70 ms: the CPU computes the host experts of the pruned rows (layers 37-39, `GGML_OP_OFFLOAD_MIN_BATCH`).
+  `ggml_vec_dot_iq3_xxs_q8_K` takes 35% of CPU samples in perf.
+- 33 + 29 + 26 ms: around layers 20-22, whose experts are on the 4080 behind USB4. The 4096-row activations go to
+  and from it.
+- About 120 ms at each ubatch boundary (`k_set_rows` -> next ubatch). The host is between decode calls. The engram
+  gather is not the cause (`dequantize_row_q8_0` is 1.3% in perf).
+
+## Port from the two-Spark DeepSeek V4.1 setup (Mia, TensorFold)
+
+Survey: `/tmp/claude-1000/s/635762326915/scratchpad/mia-research/` (clones, nothing run). What each item means here:
+
+- CED replay (layers 21-39 only on the last rows). The fork already does this (`prune_layer_id`,
+  `n_swa + n_rs_seq` rows per ubatch), so there is nothing to port. The layout and offload changes above build on it.
+- Sparse attention, a flat cost per row. The fork already gathers window + top-k columns in FA (`n_kv_max`). What
+  was missing is Mia's 32 query heads per K tile. Ported as `GGML_CUDA_FA_D512_NCOLS2=16`: 16 of the 64 heads share
+  one gathered K=V tile instead of 8. The gather now pays off from K >= 5,120 instead of 10,240.
+  - test-backend-ops perf (nb=512, n_kv_max=640): 4,293 -> 777 us at kv=8192, 1,258 -> 793 us at kv=16384.
+  - Eval cases for the DS4.1 shape pass on CUDA.
+  - `<1,32>` would need the sparse device path checked for 32 columns. Not done.
+- The 4080 holds only pruned layers. With layer 20 (a KV source, all rows) on CUDA2, every ubatch sent its
+  4096-row activations over USB4. Layer 23 now sits there instead, and layer 20's experts are on CUDA1, where its
+  attention already runs. Config only.
+- Host expert rows split GPU + CPU (`LLAMA_OFFLOAD_SPLIT_DEVS=1,cpu`): see trial G below.
+- FP8 KV at 1,790 B/token. Ours is f16: 512-dim rows plus 128-dim index keys, about 3.2 KB/token. The 524,288-cell
+  pool is about 1.7 GB, so FP8 would save about 0.8 GB of VRAM and no prefill time. Not ported. The operator has
+  ruled against KV quantization on darwin.
+- FP8 dense projections and the EXL3 grouped GEMM are tied to EXL3 weights. Our experts are IQ2/IQ3/MXFP4 MMQ, so
+  not ported.
+- Engram read-ahead. perf shows the engram gather at about 1% of CPU time, not on the critical path. Not ported.
+- Two-batch overlap: unmeasured upstream, and layer split already serializes the GPUs. Not ported.
+- `EXPERT_TOPP=0.85` is decode-only in the reference and changes the math. Not ported:
+  - It needs pruned ids set to -1, which the MoE cache lookup (`get_rows` on the slot map) cannot take.
+  - It would need operator approval plus a KL check to turn on.
+- TP over RDMA (`PF_OVERLAP`, `KV_SPLIT`, patch 0020, RoCE patches): not applicable.
