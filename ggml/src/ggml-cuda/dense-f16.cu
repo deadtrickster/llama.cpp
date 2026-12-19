@@ -998,11 +998,11 @@ static int strata_dense_split(int64_t N, int64_t K) {
 #endif // DENSE_F16_GFX11_HOST
 
 #if DENSE_F16_GFX11_HOST
-// the Q8_0 shapes GGML_HIP_DENSE_W8A8 takes: narrow long-K (hc_down N 320 K 10240) and short-K (shared expert down
-// K 640); GGML_HIP_DENSE_W8A8_ALL=1 takes every Q8_0 shape, for measuring
+// the Q8_0 shapes GGML_HIP_DENSE_W8A8 takes: narrow long-K (hc_down N 320 K 10240). The shared expert down (K 640)
+// measured slower than the f16 GEMM (664 vs 602 us at M 4096). GGML_HIP_DENSE_W8A8_ALL=1 takes every Q8_0 shape.
 static bool dense_w8a8_route(int64_t N, int64_t K) {
     static const bool all = env_flag_on("GGML_HIP_DENSE_W8A8_ALL");
-    return all || (N <= 512 && K >= 8192) || K <= 1024;
+    return all || (N <= 512 && K >= 8192);
 }
 
 // a Q8_0 x F32 MUL_MAT on the W8A8 GEMM; activations from the producer's tiled slot or quantized here
@@ -1479,7 +1479,9 @@ bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tens
     const int64_t ldx = x->nb[1] / sizeof(float);
     const int64_t ld  = K + 64;
     cudaStream_t stream = ctx.stream();
-    if (dense_w8a8_enabled() && M >= 128 && K % 32 == 0 && ldx % 4 == 0) {
+    // GGML_HIP_DENSE_W8A8_GU=1 (with DENSE_W8A8): gate and up on the W8A8 GEMM, paired rows, SwiGLU in the epilogue
+    static const bool w8a8_gu = env_flag_on("GGML_HIP_DENSE_W8A8_GU");
+    if (w8a8_gu && dense_w8a8_enabled() && M >= 128 && K % 32 == 0 && ldx % 4 == 0) {
         ggml_cuda_pool_alloc<char> xq(ctx.pool(), w8a8_gufo::tiled_bytes(M, K));
         w8a8_gufo::quantize((const float *) x->data, ldx, xq.get(), M, K, stream);
         dense_log("strata-dense-gu", N, K, M, "w8a8-gu", (unsigned) ((M + 127) / 128));
@@ -1500,54 +1502,77 @@ bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tens
 #endif
 }
 
-// GGML_HIP_F32_SKINNY (off by default): an F32 x F32 MUL_MAT with 8 < N <= 64 (the GDN beta and alpha, N 48), which
-// the BLAS GEMM runs at ~1 TFLOPS. A block takes 32 tokens x all N rows; 64-wide K slices of both operands pass
-// through LDS, each thread keeps N/8 sums in F32 and adds the slice's products in K order.
+// GGML_HIP_F32_SKINNY (off by default): an F32 x F32 MUL_MAT with 8 < N <= 96 (the GDN beta and alpha, N 48 or 96
+// stacked), which the BLAS GEMM runs at ~1.5 TFLOPS. A block takes 64 tokens x all N rows; 32-wide K slices of both
+// operands pass through LDS one slice ahead, each thread keeps 2 x N/8 sums in F32 and adds in K order.
 template <int NR>
 static __global__ void __launch_bounds__(256) f32_skinny(const float * __restrict__ W, int64_t ldw, const float * __restrict__ X,
                                                          int64_t ldx, float * __restrict__ Y, int64_t ldy, int N, int K, int64_t M) {
-    constexpr int TM = 32, TK = 64;
+    // 64 tokens x 8*NR rows per block; lane t takes tokens t and t + 32, wave g rows g, g + 8, ...
+    constexpr int TM = 64, TK = 32;
+    constexpr int XV = TM * TK / 4 / 256;                     // x float4 per thread
+    constexpr int WV = (8 * NR * TK / 4 + 255) / 256;         // w float4 per thread
     __shared__ float xs[TM][TK + 1];
     __shared__ float ws[8 * NR][TK + 1];
-    const int tid = threadIdx.x;
-    const int tt  = tid % TM;
-    const int rg  = tid / TM;
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int rg   = tid / 32;
     const int64_t m0 = (int64_t) blockIdx.x * TM;
-    float acc[NR];
+    float4 xr[XV], wr[WV];
+    const auto fetch = [&](int k0) {
 #pragma unroll
-    for (int j = 0; j < NR; ++j) acc[j] = 0.0f;
-    for (int k0 = 0; k0 < K; k0 += TK) {
-        // x: 32 x 64 = 512 float4, two per thread; w: N x 64 rows, zero past N
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int e = tid + 256 * i;
-            const int r = e / (TK / 4), c = 4 * (e % (TK / 4));
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (m0 + r < M && k0 + c < K) v = *reinterpret_cast<const float4 *>(X + (m0 + r) * ldx + k0 + c);
-            xs[r][c] = v.x; xs[r][c + 1] = v.y; xs[r][c + 2] = v.z; xs[r][c + 3] = v.w;
+        for (int i = 0; i < XV; ++i) {
+            const int e = tid + 256 * i, r = e / (TK / 4), c = 4 * (e % (TK / 4));
+            xr[i] = m0 + r < M && k0 + c < K ? *reinterpret_cast<const float4 *>(X + (m0 + r) * ldx + k0 + c) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 #pragma unroll
-        for (int i = 0; i < 2 * NR; ++i) {
-            const int e = tid + 256 * i;
-            const int r = e / (TK / 4), c = 4 * (e % (TK / 4));
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (r < N && k0 + c < K) v = *reinterpret_cast<const float4 *>(W + (int64_t) r * ldw + k0 + c);
-            ws[r][c] = v.x; ws[r][c + 1] = v.y; ws[r][c + 2] = v.z; ws[r][c + 3] = v.w;
+        for (int i = 0; i < WV; ++i) {
+            const int e = tid + 256 * i, r = e / (TK / 4), c = 4 * (e % (TK / 4));
+            wr[i] = r < N && k0 + c < K ? *reinterpret_cast<const float4 *>(W + (int64_t) r * ldw + k0 + c) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    float acc[2][NR];
+#pragma unroll
+    for (int j = 0; j < NR; ++j) acc[0][j] = acc[1][j] = 0.0f;
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += TK) {
+#pragma unroll
+        for (int i = 0; i < XV; ++i) {
+            const int e = tid + 256 * i, r = e / (TK / 4), c = 4 * (e % (TK / 4));
+            xs[r][c] = xr[i].x; xs[r][c + 1] = xr[i].y; xs[r][c + 2] = xr[i].z; xs[r][c + 3] = xr[i].w;
+        }
+#pragma unroll
+        for (int i = 0; i < WV; ++i) {
+            const int e = tid + 256 * i, r = e / (TK / 4), c = 4 * (e % (TK / 4));
+            if (r < 8 * NR) {
+                ws[r][c] = wr[i].x; ws[r][c + 1] = wr[i].y; ws[r][c + 2] = wr[i].z; ws[r][c + 3] = wr[i].w;
+            }
         }
         __syncthreads();
-#pragma unroll 16
-        for (int k = 0; k < TK; ++k) {
-            const float xv = xs[tt][k];
+        if (k0 + TK < K) {
+            fetch(k0 + TK);
+        }
 #pragma unroll
-            for (int j = 0; j < NR; ++j) acc[j] = fmaf(xv, ws[rg + 8 * j][k], acc[j]);
+        for (int k = 0; k < TK; ++k) {
+            const float x0 = xs[lane][k], x1 = xs[lane + 32][k];
+#pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                const float w = ws[rg + 8 * j][k];
+                acc[0][j] = fmaf(x0, w, acc[0][j]);
+                acc[1][j] = fmaf(x1, w, acc[1][j]);
+            }
         }
         __syncthreads();
     }
-    if (m0 + tt < M) {
 #pragma unroll
-        for (int j = 0; j < NR; ++j) {
-            const int r = rg + 8 * j;
-            if (r < N) Y[(m0 + tt) * ldy + r] = acc[j];
+    for (int h = 0; h < 2; ++h) {
+        const int64_t m = m0 + lane + 32 * h;
+        if (m < M) {
+#pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                const int r = rg + 8 * j;
+                if (r < N) Y[m * ldy + r] = acc[h][j];
+            }
         }
     }
 }
@@ -1565,7 +1590,7 @@ bool ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, const ggml_te
         return false;
     }
     const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
-    if (N <= 8 || N > 64 || M < 64 || K % 4 != 0 || K > (1 << 24)) {
+    if (N <= 8 || N > 96 || M < 64 || K % 4 != 0 || K > (1 << 24)) {
         return false;
     }
     if (src0->nb[0] != sizeof(float) || src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0 ||
@@ -1574,7 +1599,7 @@ bool ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, const ggml_te
         return false;
     }
     const int64_t ldw = src0->nb[1] / sizeof(float), ldx = src1->nb[1] / sizeof(float), ldy = dst->nb[1] / sizeof(float);
-    const unsigned grid = (unsigned) ((M + 31) / 32);
+    const unsigned grid = (unsigned) ((M + 63) / 64);
     dense_log("f32-skinny", N, K, M, "skinny", grid);
     cudaStream_t stream = ctx.stream();
     const float * w = (const float *) src0->data;
@@ -1587,7 +1612,8 @@ bool ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, const ggml_te
         case 5: f32_skinny<5><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
         case 6: f32_skinny<6><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
         case 7: f32_skinny<7><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
-        default: f32_skinny<8><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        case 8: f32_skinny<8><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        default: f32_skinny<12><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
