@@ -614,6 +614,15 @@ static bool moe_gufo_flag() {
     return on;
 }
 
+// GGML_HIP_MOE_GUFO_Q8ACT=1: the Gufo kernels read activations rounded like q8_1, as the f16 WMMA route does
+static bool moe_gufo_q8act() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_GUFO_Q8ACT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool moe_f16_takes(ggml_type t, int64_t K) {
     switch (t) {
         case GGML_TYPE_Q4_K:
@@ -731,7 +740,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 
     {
         const int64_t n8 = n_act * K / 8;
-        if (gufo) {
+        if (gufo && !moe_gufo_q8act()) {
             moe_f16_cvt_q8<false><<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
                 (const float *) src1->data, src1->nb[1] / 4, K, x16.get(), n8);
         } else {
