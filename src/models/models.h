@@ -3328,6 +3328,22 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor ** sel_rows,
                             int   il);
 
+        // the indexer cache writes of build_qsa_sel: raw keys, then the pooled keys of the completed blocks
+        void build_qsa_kstore(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                            int   il);
+
+        // the cache writes of build_layer_attn alone: K, V and the indexer keys, no query, selection or attention
+        void build_layer_attn_kv_only(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
         ggml_tensor * build_qsa_sel_no_mem(
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
