@@ -2353,6 +2353,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-peer-mbps"}, "N",
+        "[shard] the MB/s this box's fetches and forwards may use between boxes, so a transfer leaves the link and "
+        "the disks to the requests being served. 0 = no cap (default: 0)",
+        [](common_params & params, int value) {
+            params.cache_peer_mbps = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tip-records"},
         "[tip] write a record at the conversation's tip at the end of a reply and once a seated conversation is "
         "idle, while the disk writes of the last --cache-tip-window-s stay under --cache-tip-budget-mib "

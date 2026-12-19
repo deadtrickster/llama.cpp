@@ -32,6 +32,38 @@ static int64_t vfs_now_us() {
             std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+static std::mutex          g_rate_mtx;
+static double              g_rate_bytes_per_us = 0.0;
+static int64_t             g_rate_next_us      = 0;
+
+void cache_vfs_set_rate(double mb_per_s) {
+    std::lock_guard<std::mutex> lk(g_rate_mtx);
+    g_rate_bytes_per_us = mb_per_s > 0.0 ? mb_per_s : 0.0; // 1 MB/s = 1 byte/us
+}
+
+// one bucket for every transfer of the process: the slot it reserves starts when the ones before it end
+static void vfs_rate_wait(size_t n) {
+    if (n < (1u << 20)) {
+        return;
+    }
+
+    int64_t wait_us = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_rate_mtx);
+        if (g_rate_bytes_per_us <= 0.0) {
+            return;
+        }
+        const int64_t now   = vfs_now_us();
+        const int64_t start = std::max(now, g_rate_next_us);
+        g_rate_next_us = start + (int64_t) ((double) n / g_rate_bytes_per_us);
+        wait_us = start - now;
+    }
+
+    if (wait_us > 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(wait_us));
+    }
+}
+
 bool cache_vfs_remote(const std::string & path) {
     return path.rfind(VFS_SCHEME, 0) == 0;
 }
@@ -307,6 +339,8 @@ bool cache_vfs_pread(const std::string & path, uint64_t off, size_t n, void * ds
         return false;
     }
 
+    vfs_rate_wait(n);
+
     const int64_t t0 = vfs_now_us();
 
     const std::string route = "/cache/v1/file/" + std::to_string(d) + "/" + name + "?off=" + std::to_string(off) +
@@ -535,6 +569,8 @@ bool cache_vfs_post(const std::string & base, const std::string & route,
         return false;
     };
 
+    vfs_rate_wait(total);
+
     const int64_t t0 = vfs_now_us();
 
     auto res = vfs_client(base).Post(route, total, provider, "application/octet-stream");
@@ -748,6 +784,8 @@ bool cache_vfs_server::start(const std::string & host_port, std::string & err) {
     s->set_read_timeout(30, 0);
     s->set_write_timeout(30, 0);
     s->set_tcp_nodelay(true);
+    // a forwarded record carries the windows the owner lacks: a first forward is the whole conversation
+    s->set_payload_max_length(16ull << 30);
 
     p->routes(*s);
 
