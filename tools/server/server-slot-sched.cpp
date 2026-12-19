@@ -6039,7 +6039,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             std::string       why;
 
             // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
-            if (deadline_us != nullptr && !job.rows->ready()) {
+            if (deadline_us != nullptr && !job.rows->wait_ready(200)) {
                 return false;
             }
 
@@ -6202,7 +6202,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     cache_group_bytes buf;
                     std::string       why;
 
-                    if (deadline_us != nullptr && !job.rows_dft->ready()) {
+                    if (deadline_us != nullptr && !job.rows_dft->wait_ready(200)) {
                         return false;
                     }
 
