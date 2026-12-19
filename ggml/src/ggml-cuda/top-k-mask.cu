@@ -4,6 +4,9 @@
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 
+#include <algorithm>
+#include <vector>
+
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
@@ -353,6 +356,48 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
 }
 
+// GGML_QSA_LIST_STATS=1: per call, the live entries of each group's cell list, how many follow the previous entry in
+// ascending cell order, and how many continue a run of consecutive cells. Diagnostic only: it syncs the stream.
+static void top_k_rows_list_stats(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int32_t n_kv, int n_group) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_QSA_LIST_STATS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (!on || dst->type != GGML_TYPE_I32 || cudaStreamIsCapturing(ctx.stream(), &capture) != cudaSuccess ||
+            capture != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    std::vector<int32_t> h(ggml_nelements(dst));
+    CUDA_CHECK(cudaMemcpyAsync(h.data(), dst->data, h.size()*sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    const int64_t n_res = dst->ne[0];
+    const int64_t n_lists = ggml_nrows(dst);
+    int64_t live = 0, asc = 0, run = 0, lmin = INT64_MAX, lmax = 0, last = 0;
+    for (int64_t l = 0; l < n_lists; ++l) {
+        const int32_t * r = h.data() + l*n_res;
+        int64_t n = 0;
+        int32_t prev = -1;
+        for (int64_t i = 0; i < n_res; ++i) {
+            if (r[i] < 0) {
+                continue;
+            }
+            n++;
+            last = std::max<int64_t>(last, i + 1);
+            asc += prev >= 0 && r[i] > prev;
+            run += prev >= 0 && r[i] == prev + 1;
+            prev = r[i];
+        }
+        live += n;
+        lmin = std::min(lmin, n);
+        lmax = std::max(lmax, n);
+    }
+    GGML_LOG_INFO("qsa_list_stats %s n_kv %d group %d lists %lld n_res %lld live mean %.1f min %lld max %lld last %lld asc %.4f run %.4f\n",
+            dst->name, n_kv, n_group, (long long) n_lists, (long long) n_res, double(live)/n_lists, (long long) lmin,
+            (long long) lmax, (long long) last, live > n_lists ? double(asc)/(live - n_lists) : 0.0,
+            live > n_lists ? double(run)/(live - n_lists) : 0.0);
+}
+
 template <typename T>
 static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * top_k  = dst->src[0];
@@ -362,6 +407,8 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     if (ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) > 1) {
         top_k_rows_grouped_cuda<T>(ctx, dst);
+        top_k_rows_list_stats(ctx, dst, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0),
+                ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1));
         return;
     }
 
