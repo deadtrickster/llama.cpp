@@ -2243,6 +2243,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
     }
 
+    // the 4-head WMMA kernel of a prompt (GGML_HIP_INDEXER_WMMA): token, key and chunk tails, streams
+    for (auto [kv, bs, ns] : { std::tuple{4097, 129, 1}, std::tuple{1025, 100, 2}, std::tuple{2049, 64, 1}, std::tuple{8256, 96, 1} }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, ns, GGML_TYPE_F16));
+    }
+
     // Aligned strided views use the fast kernels; unaligned views use the fallback.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));
     for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
@@ -2532,6 +2537,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // QSA block scoring of a 4096-row prompt ubatch at 16k / 32k depth
+    for (int kv : { 4160, 8256 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 4096, 1, 1, GGML_TYPE_F16));
+    }
     for (int kv : { 512, 2048, 4096, 8192, 16384, 26112 }) {
         for (int bs : { 1, 512, 1024 }) {
             for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
