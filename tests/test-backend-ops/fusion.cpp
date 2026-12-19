@@ -5414,6 +5414,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const int64_t n_tok : {4096, 8192}) {
             test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok));
         }
+        // ending in the weighted sum, so the down runs the D16 route a model graph takes
+        for (const int64_t n_tok : {2048, 4096}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, false, true));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, n_tok, false, true));
+        }
     }
 
     // the MTP verify window (2-8 rows) of the darwin MoE: 64 experts so the rows share experts as
