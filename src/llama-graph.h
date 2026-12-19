@@ -288,6 +288,24 @@ public:
     const int64_t n_expert;
 };
 
+int     llama_offload_split_mode();
+int64_t llama_offload_split_at(int64_t n_expert);
+
+// LLAMA_OFFLOAD_SPLIT: maps from an expert to its index in the part of the experts that a device computes, -1 for the others
+class llm_graph_input_moe_split : public llm_graph_input_i {
+public:
+    llm_graph_input_moe_split(int64_t n_expert, int64_t split) : n_expert(n_expert), split(split) {}
+    virtual ~llm_graph_input_moe_split() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
+
+    ggml_tensor * map[2] = { nullptr, nullptr }; // I32 [1, n_expert]
+
+    const int64_t n_expert;
+    const int64_t split; // part 0 is [0, split), part 1 is [split, n_expert)
+};
 // max number of spans (questions and options) read by a decision head in one ubatch
 // the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
 #define LLAMA_MAX_DECISION_SPANS 1024
@@ -1097,6 +1115,7 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+    ggml_tensor * t_moe_split[2] = { nullptr, nullptr };
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
@@ -1380,6 +1399,10 @@ struct llm_graph_context {
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
+
+    // LLAMA_OFFLOAD_SPLIT: the two GPUs that compute the parts of the host experts of a large ubatch, none if not split
+    void offload_split_backends(int il, const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down,
+            const ggml_tensor * gate_up, bool other, int64_t n_tokens, ggml_backend_t * out) const;
 
     ggml_tensor * build_inp_cross_embd() const;
     ggml_tensor * build_inp_pos_bucket_enc() const;
