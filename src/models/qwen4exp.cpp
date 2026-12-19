@@ -945,6 +945,24 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
+    // LLAMA_QWEN4EXP_MTP_KV_ONLY: a pass with no output rows (the prompt catch-up and the accepted-token catch-up)
+    // only fills the MTP layer's caches: no query, selection, attention, FFN or head (Gufo's KV-only catch-up,
+    // executor_passes.cpp:424-431, 2421-2464). Default off.
+    static const bool kv_only_on = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_MTP_KV_ONLY");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (kv_only_on && n_outputs == 0) {
+        // the merged down|inject weight gives the inject rows for free; a separate one is skipped
+        hc_mix kv_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
+                layer.hc_attn_down_inject ? layer.hc_attn_inject : nullptr, layer.hc_attn_down_inject, il);
+        build_layer_attn_kv_only(inp_hyb->get_attn(), mctx_hyb, inp_kpool, kv_mix.cur, inp_pos, il);
+        if (inp_out_ids) {
+            ggml_build_forward_expand(gf, inp_out_ids);
+        }
+        return;
+    }
+
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -1295,11 +1313,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           inp_pos,
         ggml_tensor **                          sel_rows,
         int                                     il) {
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+
+    build_qsa_kstore(mctx_hyb, inp_kpool, cur, il);
+
+    // gather all n_pool pooled keys by cell: the fresh ones build_qsa_kstore just wrote, the older ones from the
+    // rows earlier ubatches wrote
+    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
+    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    cb(pooled, "indexer_k", il);
+
+    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
+}
+
+// the indexer half that writes the cache: raw keys of the ubatch, then the pooled keys of the blocks it completes
+void llama_model_qwen4exp::graph::build_qsa_kstore(
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *                 inp_kpool,
+        ggml_tensor *                           cur,
+        int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
@@ -1333,14 +1371,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // scatter the fresh pooled keys into their rep rows
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-    cb(pooled, "indexer_k", il);
-
-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
 }
 
 // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
@@ -1674,6 +1706,56 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_output", il);
 
     return cur;
+}
+
+void llama_model_qwen4exp::graph::build_layer_attn_kv_only(
+        llm_graph_input_attn_kv * inp,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *   inp_kpool,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        int                       il) {
+    const auto & layer = model.layers[il];
+    const int64_t n_embd_head = hparams.n_embd_head_k();
+
+    GGML_ASSERT(inp != nullptr && mctx_hyb != nullptr);
+    if (inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0) {
+        build_qsa_kstore(mctx_hyb, inp_kpool, cur, il);
+    }
+
+    // only the K and V rows of the projection; Q and its gate are never read
+    ggml_tensor * Kcur = nullptr;
+    ggml_tensor * Vcur = nullptr;
+    if (layer.wqkv) {
+        GGML_ASSERT(!layer.wqkv_b && !layer.wk_b && !layer.wv_b);
+        const int64_t n_q  = n_embd_head * 2 * n_head;
+        const int64_t n_kv = n_embd_head * n_head_kv;
+        ggml_tensor * w_kv = ggml_view_2d(ctx0, layer.wqkv, layer.wqkv->ne[0], 2*n_kv, layer.wqkv->nb[1], n_q*layer.wqkv->nb[1]);
+        ggml_tensor * kv = build_lora_mm(w_kv, cur);
+        Kcur = ggml_cont_3d(ctx0, ggml_view_2d(ctx0, kv, n_kv, n_tokens, kv->nb[1], 0), n_embd_head, n_head_kv, n_tokens);
+        Vcur = ggml_cont_3d(ctx0, ggml_view_2d(ctx0, kv, n_kv, n_tokens, kv->nb[1], ggml_row_size(kv->type, n_kv)),
+                n_embd_head, n_head_kv, n_tokens);
+    } else {
+        GGML_ASSERT(!layer.wk_b && !layer.wv_b);
+        Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, cur), n_embd_head, n_head_kv, n_tokens);
+        Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, cur), n_embd_head, n_head_kv, n_tokens);
+    }
+
+    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    Kcur = build_rope(Kcur, inp_pos, il);
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    if (inp->self_k_rot[il]) {
+        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
 }
 
 // GGML_HIP_GDN_CONV_DIRECT: the conv reads the gathered state and x in place and writes the cells
