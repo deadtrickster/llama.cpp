@@ -17430,6 +17430,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // the QSA indexer's block selection in a prompt (GGML_HIP_TOPK_LDS): 512 of n_pool per row, rows >= 64
+    for (int64_t ncols : {1089, 4160, 8256, 12288}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 64, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 130, 1, 1}, 512, true));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8256, 64, 2, 1}, 1));
+
     // a sparse-attention indexer during prefill: a microbatch of rows each selecting 2048 of n_kv keys
     for (int nrows : {32, 512}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {33024, nrows, 1, 1}, 2048));
@@ -19524,6 +19531,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_conv_transpose_1d({4096, 192,  1, 1}, {4,  96,  192,  1}, 2, 0, 1));
 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
+    // QSA block selection of a 4096-row prompt ubatch at 16k / 32k / 48k depth
+    for (int64_t cols : {4160, 8256, 12288}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 4096, 1, 1}, 512));
+    }
     // widths around the tiling threshold
     for (auto cols : {4096, 8192, 12288, 16384, 24576, 32768, 65536, 131072}) {
         for (auto nrows : {1, 16}) {
