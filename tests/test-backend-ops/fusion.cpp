@@ -6207,6 +6207,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_shexp_gu(2560, 640, 2048));
     test_cases.emplace_back(new test_shexp_gu(2560, 640, 77));
     test_cases.emplace_back(new test_shexp_gu(512, 256, 300));
+    // GGML_HIP_DENSE_W8A8: hc_down, the shared expert down and gate/up with partial 128-token tiles
+    test_cases.emplace_back(new test_shexp_gu(2560, 640, 4096));
+    test_cases.emplace_back(new test_shexp_gu(2560, 640, 200));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 333, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 4096, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, 333, 10240, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_hc_norm_inject(2560, 300, true, true));
+    test_cases.emplace_back(new test_hc_mix(2560, 4096));
+    test_cases.emplace_back(new test_hc_mix(2560, 300));
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 100));
     test_cases.emplace_back(new test_hc_pre_gemm(512, 77));
     for (bool wp : { true, false }) {
@@ -6301,6 +6310,12 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // qwen4exp hc_up + gated HC_PRE at prefill ubatches (GGML_HIP_HC_PRE_GEMM / GGML_HIP_HC_UPMIX)
     for (const int64_t n_tok : {2048, 4096}) {
         test_cases.emplace_back(new test_hc_pre_gemm(2560, n_tok));
+    }
+    if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
+        for (const int64_t n_tok : {2048, 4096}) {
+            test_cases.emplace_back(new test_shexp_gu(2560, 640, n_tok));
+            test_cases.emplace_back(new test_hc_mix(2560, n_tok));
+        }
     }
     for (int64_t nt : { 1, 5, 8 }) {
         test_cases.emplace_back(new test_hc_dec(2560, nt, false));

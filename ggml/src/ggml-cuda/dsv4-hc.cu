@@ -542,7 +542,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // GGML_HIP_HC_NORM_INJECT: [HC_POST ->] grouped RMS_NORM -> MUL -> inject MUL_MAT -> SCALE for one token
 // per block. The norm reduces exactly like rms_norm_f32<1024, vpt 1>, so the residual and xn are
 // bit-identical; only the inject dot sums in another order.
-template <bool with_post>
+template <bool with_post, bool tiled>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
@@ -602,11 +602,28 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
                 float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
                 amax = warp_reduce_max<8>(amax);
                 const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-                half2 h01 = __halves2half2(__float2half(d * roundf(o.x * id)), __float2half(d * roundf(o.y * id)));
-                half2 h23 = __halves2half2(__float2half(d * roundf(o.z * id)), __float2half(d * roundf(o.w * id)));
-                half2 * dsth = (half2 *) (xh + it*ldh + (int64_t) s*n_embd + 4*tid);
-                dsth[0] = h01;
-                dsth[1] = h23;
+                if constexpr (tiled) {
+                    // GGML_HIP_DENSE_W8A8: the same codes in Gufo's tiled Q8 layout (w8a8-gufo.cuh): tile (token/16,
+                    // K block), two 256-byte halves of 16 tokens x 16 codes, then 16 F32 scales
+                    const int64_t e    = (int64_t) s*n_embd + 4*tid;
+                    const int64_t nblk = (int64_t) HC*n_embd/32;
+                    int8_t * t = (int8_t *) xh + ((it/16)*nblk + e/32)*576;
+                    const int pos = (int) (e % 32);
+                    const uint32_t q = (uint32_t) (uint8_t) (int8_t) roundf(o.x * id) |
+                                       ((uint32_t) (uint8_t) (int8_t) roundf(o.y * id) << 8) |
+                                       ((uint32_t) (uint8_t) (int8_t) roundf(o.z * id) << 16) |
+                                       ((uint32_t) (uint8_t) (int8_t) roundf(o.w * id) << 24);
+                    *(uint32_t *) (t + (pos >> 4)*256 + (it % 16)*16 + (pos & 15)) = q;
+                    if (pos == 0) {
+                        *(float *) (t + 512 + (it % 16)*4) = d;
+                    }
+                } else {
+                    half2 h01 = __halves2half2(__float2half(d * roundf(o.x * id)), __float2half(d * roundf(o.y * id)));
+                    half2 h23 = __halves2half2(__float2half(d * roundf(o.z * id)), __float2half(d * roundf(o.w * id)));
+                    half2 * dsth = (half2 *) (xh + it*ldh + (int64_t) s*n_embd + 4*tid);
+                    dsth[0] = h01;
+                    dsth[1] = h23;
+                }
             }
 #pragma unroll
             for (int j = 0; j < HC; ++j) {
@@ -706,7 +723,9 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     }
 
     const dim3 grid((unsigned) nt, 1, 1);
-    auto k = post_node ? dsv4_hc_norm_inject<true> : dsv4_hc_norm_inject<false>;
+    const bool tiled = xh != nullptr && ggml_cuda_dense_x_tiled(ctx.device);
+    auto k = post_node ? (tiled ? dsv4_hc_norm_inject<true, true> : dsv4_hc_norm_inject<true, false>)
+                       : (tiled ? dsv4_hc_norm_inject<false, true> : dsv4_hc_norm_inject<false, false>);
     k<<<grid, 1024, 0, ctx.stream()>>>(
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
             post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
