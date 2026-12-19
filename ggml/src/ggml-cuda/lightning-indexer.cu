@@ -828,6 +828,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             (nbq1 % 16) == 0 && (nbq2 % 16) == 0 && (nbq3 % 16) == 0) {
         const dim3 grid((n_kv + LI_WMMA_CHUNK*LI_WMMA_CHUNKS - 1) / (LI_WMMA_CHUNK*LI_WMMA_CHUNKS),
                         (n_batch + LI_WMMA_TOKENS - 1) / LI_WMMA_TOKENS, n_stream);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("%s: GGML_HIP_INDEXER_WMMA route, %d tokens x %d keys\n", __func__, n_batch, n_kv);
+        }
         lightning_indexer_kernel_wmma4<<<grid, 256, 0, ctx.stream()>>>(q_d, k_d, k_ids, w_d, m_d, dst_d,
             n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, kb2, kb3, nbw1, nbw3, nbm1, nbm3, nem3);
         CUDA_CHECK(cudaGetLastError());
