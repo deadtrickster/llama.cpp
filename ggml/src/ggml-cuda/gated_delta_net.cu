@@ -620,7 +620,7 @@ static void ggml_cuda_op_gated_delta_net_t(
                 ga.sb1 = sb1; ga.sb2 = sb2; ga.sb3 = sb3;
                 ga.n_tokens = (int) n_tokens; ga.H = (int) H; ga.k_heads = (int) neqk1; ga.rq3 = (int) rq3;
                 ga.eps = pro->eps; ga.qk_scale = pro->qk_scale; ga.scale = scale;
-                gdn_gufo::launch(ga, (int) n_seqs, stream);
+                gdn_gufo::launch(ga, (int) n_seqs, false, stream);
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
@@ -637,6 +637,38 @@ static void ggml_cuda_op_gated_delta_net_t(
         }
         return;
     }
+
+#if defined(GGML_USE_HIP)
+    // GGML_HIP_GDN_GUFO on the op's own inputs: pending tokens replayed into the state output first, then the prompt
+    if constexpr (std::is_same_v<T, float>) {
+        const int gufo_min = gdn_gufo_min_tokens(ctx.device);
+        if (gufo_min > 0 && n_tokens >= gufo_min && S_v == 128 && !kda && !keep_rs && (!src_pend || (!rep.keep && rep.st[0] == nullptr))) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("GGML_HIP_GDN_GUFO route (op inputs%s), %lld tokens x %lld heads\n", src_pend ? ", replay" : "",
+                              (long long) n_tokens, (long long) H);
+            }
+            const float * s_in = s_d;
+            if (src_pend) {
+                gdn_replay_args rep_only = rep;
+                rep_only.keep = true;
+                GDN_LAUNCH_N(false, false, true, 0, rep_only);
+                s_in = state_d;
+            }
+            gdn_gufo::args ga;
+            ga.q = q_d; ga.k = k_d; ga.v = v_d; ga.alpha = g_d; ga.beta = b_d; ga.dt = nullptr; ga.a = nullptr;
+            ga.state_in = s_in; ga.state_out = state_d; ga.out = dst_d;
+            ga.sq1 = sq1; ga.sq2 = sq2; ga.sq3 = sq3; ga.sv1 = sv1; ga.sv2 = sv2; ga.sv3 = sv3;
+            ga.sb1 = sb1; ga.sb2 = sb2; ga.sb3 = sb3;
+            ga.n_tokens = (int) n_tokens; ga.H = (int) H; ga.k_heads = (int) neqk1; ga.rq3 = (int) rq3;
+            ga.eps = 0.0f; ga.qk_scale = 1.0f; ga.scale = scale;
+            gdn_gufo::launch(ga, (int) n_seqs, true, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+#endif
 
     if (!src_pend) {
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);

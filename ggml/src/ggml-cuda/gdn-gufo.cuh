@@ -28,9 +28,10 @@
 //
 // The wave layout, window staging through LDS, three-windows-ahead loads, per-row FMA order and DPP reductions
 // are Gufo's. Changed for ggml: q, k, v, alpha and beta come from the GATED_DELTA_NET op's tensors with their
-// strides (the prologue fusion's raw q/k rows and gate logits), the q/k norms and gates are the graph's
-// (rms_norm + scale, softplus(alpha + dt) * a, sigmoid), the output is the op's unnormalized rows (the gated
-// RMS norm stays a graph op), sequences go on grid.y, and in-pass checkpoints are left out.
+// strides, either the op's own inputs (normed q/k, log gate, beta) or the prologue fusion's raw rows and logits
+// with the graph's norms and gates (rms_norm + scale, softplus(alpha + dt) * a, sigmoid); the output is the op's
+// unnormalized rows (the gated RMS norm stays a graph op), sequences go on grid.y, pending tokens are replayed
+// by the op's sequential kernel first, and in-pass checkpoints are left out.
 #pragma once
 
 #include <cstdint>
@@ -75,6 +76,8 @@ static __device__ __forceinline__ float xor_add_dpp(float x) {
 // windows ahead. Waves 0-3 load a token's q and k and reduce their norms and q.k at commit; waves 4-7 its v row
 // and gate logits. The finished rows wait in LDS for the store, which waves 0-3 run after even windows and 4-7
 // after odd ones.
+// PRENORM: q and k are already normed and scaled, alpha is the log gate and beta the sigmoid (the plain op's inputs)
+template <bool PRENORM>
 __launch_bounds__(kWaves * 32) static __global__ void prefill(const args p) {
 #if defined(RDNA3)
     constexpr int d             = kDim;
@@ -127,8 +130,8 @@ __launch_bounds__(kWaves * 32) static __global__ void prefill(const args p) {
     const int64_t stride0 = qk_wave ? p.sq2 : p.sv2;
     // lane 1 of a v wave loads beta, the others alpha
     const float * gate_src = (lane == 1 ? p.beta : p.alpha) + seq * p.sb3 + h * p.sb1;
-    const float a_h  = p.a[h];
-    const float dt_h = p.dt[h];
+    const float a_h  = PRENORM ? 0.0f : p.a[h];
+    const float dt_h = PRENORM ? 0.0f : p.dt[h];
     // a token's 32 q/k float4 are stored [i][segment] so the four segments of a row read adjacent chunks
     const int qk_slot = (lane % kVec) * kLanesPerRow + lane / kVec;
 
@@ -165,18 +168,22 @@ __launch_bounds__(kWaves * 32) static __global__ void prefill(const args p) {
             }
             if (lane == 0) {
                 // the graph's rms_norm (mean over the 128 values) and the scale after it
-                s_misc[lds][load_token][0] = rsqrtf(ks / d + p.eps) * p.qk_scale;
-                s_misc[lds][load_token][1] = rsqrtf(qs / d + p.eps) * p.qk_scale * p.scale;
+                s_misc[lds][load_token][0] = PRENORM ? 1.0f : rsqrtf(ks / d + p.eps) * p.qk_scale;
+                s_misc[lds][load_token][1] = PRENORM ? p.scale : rsqrtf(qs / d + p.eps) * p.qk_scale * p.scale;
                 s_misc[lds][load_token][2] = kq;
             }
         } else {
             s_v[lds][load_token][lane] = r.x0;
             if (lane == 0) {
-                const float x  = r.gate + dt_h;
-                const float sp = x > 20.0f ? x : log1pf(expf(x));
-                s_misc[lds][load_token][3] = expf(sp * a_h);
+                if constexpr (PRENORM) {
+                    s_misc[lds][load_token][3] = expf(r.gate);
+                } else {
+                    const float x  = r.gate + dt_h;
+                    const float sp = x > 20.0f ? x : log1pf(expf(x));
+                    s_misc[lds][load_token][3] = expf(sp * a_h);
+                }
             } else if (lane == 1) {
-                s_misc[lds][load_token][4] = 1.0f / (1.0f + expf(-r.gate));
+                s_misc[lds][load_token][4] = PRENORM ? r.gate : 1.0f / (1.0f + expf(-r.gate));
             }
         }
     };
@@ -301,8 +308,12 @@ __launch_bounds__(kWaves * 32) static __global__ void prefill(const args p) {
 #endif
 }
 
-static inline void launch(const args & p, int n_seqs, cudaStream_t stream) {
-    prefill<<<dim3((unsigned) p.H, (unsigned) n_seqs), kWaves * 32, 0, stream>>>(p);
+static inline void launch(const args & p, int n_seqs, bool prenorm, cudaStream_t stream) {
+    if (prenorm) {
+        prefill<true><<<dim3((unsigned) p.H, (unsigned) n_seqs), kWaves * 32, 0, stream>>>(p);
+    } else {
+        prefill<false><<<dim3((unsigned) p.H, (unsigned) n_seqs), kWaves * 32, 0, stream>>>(p);
+    }
 }
 
 } // namespace gdn_gufo
