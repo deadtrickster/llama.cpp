@@ -21,6 +21,9 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// padding of n_kv for a ubatch of n_tokens tokens (256, or LLAMA_DECODE_PAD for <= 8 tokens)
+uint32_t llama_kv_pad_cells(uint32_t n_tokens);
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
