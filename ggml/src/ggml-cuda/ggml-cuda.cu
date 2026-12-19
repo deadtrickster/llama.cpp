@@ -3714,9 +3714,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
             stats_path = properties_changed ? 1 : 0;
 
+            // GGML_CUDA_GRAPH_NO_WARMUP=1: capture on the first call of a graph instead of running it eagerly once
+            // first; for graphs that change rarely and then stay (a rebuilt verify graph), not for ones that change
+            // every call
+            static const bool no_warmup = ggml_cuda_env_flag("GGML_CUDA_GRAPH_NO_WARMUP");
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
+                if (!properties_changed || no_warmup) {
                     graph->warmup_complete = true;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
@@ -3727,7 +3731,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
             } else {
                 // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
+                if (properties_changed && no_warmup) {
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = true;
+                } else if (properties_changed) {
                     // Properties changed - reset warmup, execute directly until stable again
                     graph->warmup_complete = false;
                     if (ggml_cuda_graph_debug_enabled()) {
