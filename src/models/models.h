@@ -3412,7 +3412,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        // cache_only: the graph only writes the indexer cache, the selection inputs stay unallocated
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool cache_only = false);
 
         // without memory: the ubatch holds the whole sequence, the cells are its tokens
         llm_graph_input_kpool * build_inp_kpool_no_mem();

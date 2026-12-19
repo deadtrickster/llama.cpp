@@ -964,12 +964,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
+    // LLAMA_QWEN4EXP_MTP_KV_ONLY: a pass with no output rows (the prompt catch-up and the accepted-token catch-up)
+    // only fills the MTP layer's caches: no query, selection, attention, FFN or head (Gufo's KV-only catch-up,
+    // executor_passes.cpp:424-431, 2421-2464). Default off.
+    static const bool kv_only_on = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_MTP_KV_ONLY");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool kv_only = kv_only_on && n_outputs == 0;
+
     // only a QSA layer reads the k-pool inputs; built unread, the allocator reuses their memory under other inputs
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        inp_kpool = build_inp_kpool(mctx_hyb, kv_only);
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -989,21 +998,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
     cb(res_hc, "mtp_eh_proj", il);
 
-    // LLAMA_QWEN4EXP_MTP_KV_ONLY: a pass with no output rows (the prompt catch-up and the accepted-token catch-up)
-    // only fills the MTP layer's caches: no query, selection, attention, FFN or head (Gufo's KV-only catch-up,
-    // executor_passes.cpp:424-431, 2421-2464). Default off.
-    static const bool kv_only_on = [] {
-        const char * e = getenv("LLAMA_QWEN4EXP_MTP_KV_ONLY");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    if (kv_only_on && n_outputs == 0) {
+    if (kv_only) {
         // the merged down|inject weight gives the inject rows for free; a separate one is skipped
         hc_mix kv_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
                 layer.hc_attn_down_inject ? layer.hc_attn_inject : nullptr, layer.hc_attn_down_inject, il);
         build_layer_attn_kv_only(inp_hyb->get_attn(), mctx_hyb, inp_kpool, kv_mix.cur, inp_pos, il);
-        if (inp_out_ids) {
-            ggml_build_forward_expand(gf, inp_out_ids);
-        }
+        // no output rows: out_ids is empty, set_input still wants it allocated
+        ggml_build_forward_expand(gf, inp_out_ids);
         return;
     }
 
@@ -1235,7 +1236,8 @@ public:
     uint32_t n_group = 0; // see sel_group
 };
 
-llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb,
+        bool cache_only) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
@@ -1254,11 +1256,14 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
-    // set_input fills them all, so keep them allocated even when no op reads them
-    ggml_build_forward_expand(gf, inp->pool_cells);
-    ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
-    ggml_build_forward_expand(gf, inp->tail_idxs);
+    // set_input fills them all, so keep them allocated even when no op reads them; a graph that only writes the
+    // cache leaves them out, unallocated, which set_input_kpool reads as "no selection inputs"
+    if (!cache_only) {
+        ggml_build_forward_expand(gf, inp->pool_cells);
+        ggml_build_forward_expand(gf, inp->pool_idxs);
+        ggml_build_forward_expand(gf, inp->pool_mask);
+        ggml_build_forward_expand(gf, inp->tail_idxs);
+    }
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();

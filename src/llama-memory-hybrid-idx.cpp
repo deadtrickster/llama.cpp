@@ -966,10 +966,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
+    // a graph that only writes the cache (LLAMA_QWEN4EXP_MTP_KV_ONLY) leaves the selection inputs unallocated
+    const bool sel_inputs = pool_cells->buffer != nullptr;
+    GGML_ASSERT(sel_inputs == (pool_idxs->buffer != nullptr) && sel_inputs == (pool_mask->buffer != nullptr) &&
+            sel_inputs == (tail_idxs->buffer != nullptr) && (sel_inputs || sel_mask == nullptr));
+    GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(pool_cells->buffer));
+    GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(pool_idxs->buffer));
+    GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(pool_mask->buffer));
+    GGML_ASSERT(!sel_inputs || ggml_backend_buffer_is_host(tail_idxs->buffer));
 
     const uint32_t kpool = mem->get_kpool();
     const uint32_t n_kv  = get_idx()->get_n_kv();
@@ -1060,8 +1064,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     std::vector<llama_pos> pool_end;
     pool_end.reserve(n_pool);
 
-    int32_t * pcell = (int32_t *) pool_cells->data;
-    int32_t * pidx  = (int32_t *) pool_idxs->data;
+    std::vector<int32_t> pcell_tmp, pidx_tmp;
+    if (!sel_inputs) {
+        pcell_tmp.resize(n_pool);
+        pidx_tmp.resize((size_t) n_pool*kpool);
+    }
+    int32_t * pcell = sel_inputs ? (int32_t *) pool_cells->data : pcell_tmp.data();
+    int32_t * pidx  = sel_inputs ? (int32_t *) pool_idxs->data  : pidx_tmp.data();
     int32_t * nidx  = (int32_t *) new_pool_idxs->data;
     int64_t * nrep  = (int64_t *) new_pool_rep->data;
     int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
@@ -1220,6 +1229,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
+    if (!sel_inputs) {
+        return;
+    }
     if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
