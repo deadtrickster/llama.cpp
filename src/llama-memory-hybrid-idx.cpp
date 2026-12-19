@@ -906,14 +906,14 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
     GGML_ASSERT(ip == st.is_new.size());
 
-    // LLAMA_DECODE_PAD: small ubatches pad the pool count like n_kv, so the graph keeps its shape as long
-    st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens) / std::max<uint32_t>(1u, kpool));
-
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
     }
+
+    // LLAMA_DECODE_PAD: small ubatches pad the pool count like n_kv, so the graph keeps its shape as long
+    st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, st.n_pool_ub*kpool) / std::max<uint32_t>(1u, kpool));
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();

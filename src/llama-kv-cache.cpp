@@ -2575,7 +2575,7 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-uint32_t llama_kv_pad_cells(uint32_t n_tokens) {
+uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used) {
     // LLAMA_DECODE_PAD=<cells>: n_kv of ubatches of <= 8 tokens (decode, verify, draft) is padded to this multiple of 256,
     // so their graphs keep their shapes, and their captured device graphs, for that many cells instead of 256
     static const uint32_t pad = [] {
@@ -2583,7 +2583,14 @@ uint32_t llama_kv_pad_cells(uint32_t n_tokens) {
         const int v = e != nullptr ? atoi(e) : 0;
         return v > 256 ? (uint32_t) GGML_PAD(v, 256) : 256u;
     }();
-    return n_tokens <= 8 ? pad : 256u;
+    // LLAMA_DECODE_PAD_FROM=<cells>: below this many used cells the pad stays 256, a short context would
+    // otherwise attend and select over mostly padding
+    static const uint32_t pad_from = [] {
+        const char * e = getenv("LLAMA_DECODE_PAD_FROM");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return v > 0 ? (uint32_t) v : 0u;
+    }();
+    return n_tokens <= 8 && n_used >= pad_from ? pad : 256u;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -2591,10 +2598,10 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = llama_kv_pad_cells((uint32_t) sinfo.size());
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
+
+        const uint32_t n_pad = llama_kv_pad_cells((uint32_t) sinfo.size(), cells.used_max_p1());
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
@@ -2674,8 +2681,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = llama_kv_pad_cells(ubatch.n_tokens);
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -2689,6 +2694,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
+
+    const uint32_t n_pad_cur = llama_kv_pad_cells(ubatch.n_tokens, n_max);
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
