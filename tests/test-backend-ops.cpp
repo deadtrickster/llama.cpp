@@ -14446,6 +14446,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 333, 640, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 4096, 640, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, 333, 10240, {1, 1}, {1, 1}));
+    // GGML_HIP_F32_SKINNY: the GDN beta / alpha projections (F32, N 48)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 4096, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 333, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 20, 100, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 300, true, true));
     test_cases.emplace_back(new test_hc_mix(2560, 4096));
     test_cases.emplace_back(new test_hc_mix(2560, 300));
@@ -18652,6 +18656,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  8, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
+    // GGML_HIP_GDN_GUFO: darwin's 16 k / 48 v heads over prompt ubatches, partial windows, two sequences, merged gates
+    test_cases.emplace_back(new test_gdn_prologue(16, 3, 301, 1, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue(16, 3, 2048, 1, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue(4,  3, 130, 2, false, false, true));
     // BF16 q, k, v: the prologue is not fused, the stores are
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
 
@@ -18753,6 +18761,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
         for (const int64_t n_tok : {2048, 4096}) {
+            test_cases.emplace_back(new test_gdn_prologue(16, 3, n_tok, 1, false, false, false));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, n_tok, 2560, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_shexp_gu(2560, 640, n_tok));
             test_cases.emplace_back(new test_hc_mix(2560, n_tok));
         }

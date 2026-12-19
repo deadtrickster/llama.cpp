@@ -537,6 +537,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_mul_mat_dense_dot(ctx, src0, src1, dst)) {
         return false;
     }
+    if (ggml_cuda_mul_mat_f32_skinny(ctx, src0, src1, dst)) {
+        return false;
+    }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
