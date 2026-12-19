@@ -11794,9 +11794,15 @@ private:
                     // shortest pass is longest. Pass ends are multiples of the granularity or boundaries. The boundaries
                     // are the unbalanced flow's with the checkpoints as they are now; a checkpoint taken later only
                     // removes breaks, so the real count is at most the planned one
+                    static constexpr int32_t BAL_PLAN_PASSES = 3;
                     const auto bal_plan = [&](int64_t cur, int32_t n_cap) -> int32_t {
                         const int64_t n_end = slot.task->n_tokens();
                         const int64_t rest  = n_end - cur;
+                        // only the last few passes are planned: earlier ones run full, as unbalanced, and the scan
+                        // below stays a few passes long however deep the prompt is
+                        if (n_cap > 0 && rest > (int64_t) BAL_PLAN_PASSES * n_cap) {
+                            return n_cap;
+                        }
                         const int32_t fallback = bal_size((int32_t) rest, n_cap);
                         if (n_cap <= 0 || !do_checkpoint || !snap_mode) {
                             return fallback;
