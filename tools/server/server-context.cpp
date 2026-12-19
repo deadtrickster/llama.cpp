@@ -1018,6 +1018,10 @@ struct server_slot {
     // tokens the conversation's newest record names, which is where the next one starts counting from
     int wt_n_recorded = 0;
 
+    // [shard] a takeover in progress: the old owner's directory and the record this seat was restored from
+    std::string takeover_owner;
+    std::string takeover_record;
+
     // the whole windows seen at the last write-through pass, the line between the backlog and this pass's own windows
     int wt_n_whole = 0;
 
@@ -2874,7 +2878,12 @@ private:
             };
         }
 
-        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest);
+        cache_vfs_server::release_fn release;
+        if (params_base.cache_serve_ingest) {
+            release = [this](const std::string & name, std::string & reply) { return prompt_cache->release(name, reply); };
+        }
+
+        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest, release);
 
         for (const auto & addr : params_base.cache_serve) {
             std::string err;
@@ -3580,6 +3589,7 @@ private:
                 SRV_INF(" - L2: peer %s serves %d director%s\n", url.c_str(), n_dirs, n_dirs == 1 ? "y" : "ies");
             }
             prompt_cache->peer_forward = params_base.cache_peer_forward;
+            prompt_cache->peer_ckpt_max = params_base.cache_peer_ckpt;
             prompt_cache->tip_records       = params_base.cache_tip_records;
             prompt_cache->tip_budget_bytes  = (size_t) params_base.cache_tip_budget_mib * 1024ull * 1024ull;
             prompt_cache->tip_window_us     = (int64_t) params_base.cache_tip_window_s * 1000 * 1000;
@@ -7285,6 +7295,8 @@ private:
                 slot.seq->installing = false;
             }
 
+            take_over(slot, task);
+
             return true;
         }
 
@@ -7391,7 +7403,29 @@ private:
             }
         }
 
+        take_over(slot, task);
+
         return true;
+    }
+
+    // [shard] X-Cache-Takeover: this box becomes the writer of a conversation it just restored from another box.
+    // The seat writes its own rows from here, its reply ends in a record at the tip, and once that record lands
+    // the old owner is told to drop its copy - the wear of the move lands once, here
+    void take_over(server_slot & slot, const server_task & task) {
+        if (!task.cache_takeover || !prompt_cache || slot.prompt.owner.empty()) {
+            return;
+        }
+
+        slot.takeover_owner  = slot.prompt.owner;
+        slot.takeover_record = prompt_cache->loaded_spill_path;
+        slot.prompt.owner.clear();
+        slot.wt_groups.clear();
+        slot.wt_draft_groups.clear();
+        slot.wt_n_tokens   = 0;
+        slot.wt_n_recorded = 0;
+
+        SLT_INF(slot, "taking over %d tokens from %s (%s)\n", slot.prompt.n_tokens(), slot.takeover_owner.c_str(),
+                slot.takeover_record.c_str());
     }
 
     // the pool has no room for even one token (n_batch == 1, ret == 1). fail ONE slot and let the others retry.
@@ -9626,7 +9660,8 @@ private:
         // [tip] --cache-tip-records: the reply's own record reaches the tip when the write budget has room
         const bool tip_now = force && at_reply_end && !prompt_cache->record_at_tip && slot.wt_n_recorded < n &&
                              prompt_cache->tip_allowed();
-        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now;
+        const bool takeover = force && at_reply_end && !slot.takeover_owner.empty();
+        const bool at_tip = (prompt_cache->record_at_tip && force) || tip_now || takeover;
 
         const int n_snap = grouped && !at_tip
             ? (n / prompt_cache->group_tokens) * prompt_cache->group_tokens
@@ -9671,6 +9706,10 @@ private:
             server_prompt_cache::wt_record rec;
             rec.n_recorded = slot.wt_n_recorded;
 
+            if (takeover) {
+                prompt_cache->next_release = { slot.takeover_owner, slot.takeover_record };
+            }
+
             staged = prompt_cache->write_through_groups(
                 slot.prompt, n_snap, slot.wt_groups, ctx_tgt, slot.spec_off ? nullptr : ctx_dft, slot.seq_id, groups,
                 /*tail*/ at_tip, chunk_windows, slot.wt_n_whole, slot.wt_draft_groups, &draft_groups, &rec,
@@ -9678,6 +9717,12 @@ private:
 
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;   // the interval counts from the state that went in
+            }
+
+            prompt_cache->next_release = {};
+            if (takeover && staged > 0) {
+                slot.takeover_owner.clear();
+                slot.takeover_record.clear();
             }
 
             if (staged > 0) {
@@ -13751,6 +13796,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
                 if (k == "x-cache-owner") {
                     task.cache_owner = h.second;
+                }
+                if (k == "x-cache-takeover" && (h.second == "1" || h.second == "true")) {
+                    task.cache_takeover = true;
                 }
             }
             sse_ping_interval = task.params.sse_ping_interval;

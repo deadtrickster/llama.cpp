@@ -70,7 +70,10 @@ public:
     using body_reader = std::function<bool(const std::function<bool(const char *, size_t)> & sink)>;
     using ingest_fn   = std::function<int(const body_reader & read, std::string & reply)>;
 
-    cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest);
+    // POST /cache/v1/release: the body is a record name this box no longer owns
+    using release_fn  = std::function<int(const std::string & name, std::string & reply)>;
+
+    cache_vfs_server(std::vector<std::string> dirs, accept_fn accept, ingest_fn ingest, release_fn release = nullptr);
     ~cache_vfs_server();
 
     // listen on HOST:PORT on a thread of its own. false when the address could not be bound

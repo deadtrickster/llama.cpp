@@ -1507,6 +1507,22 @@ bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & ou
     return true;
 }
 
+bool cache_pack_store::locate_one(const cache_group_id & id, located_group & out) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+
+    const cache_group_id key = own(id);
+    const auto           it  = index_.find(key);
+
+    if (it == index_.end() || it->second.pack < 0 || (size_t) it->second.pack >= packs_.size()) {
+        return false;
+    }
+
+    const pack & p = packs_[it->second.pack];
+    out = located_group{ 0, p.dir, p.path, it->second.offset, (size_t) it->second.size, key };
+
+    return true;
+}
+
 bool cache_pack_store::locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out,
                              std::string & err) const {
     out.clear();
@@ -1519,6 +1535,18 @@ bool cache_pack_store::locate(const std::vector<cache_group_id> & ids, std::vect
 
         if (key.hash_hi == 0 && key.hash_lo == 0) {
             continue; // a window that held no rows: nothing to fetch, nothing to install
+        }
+
+        // [shard] a group this box already holds is read from its own disk, not over the network
+        if (prefer_ != nullptr) {
+            located_group l;
+            if (prefer_->locate_one(key, l)) {
+                l.i = i;
+                l.dir = (int) dirs_.size() + l.dir;
+                out.push_back(l);
+                n_preferred_++;
+                continue;
+            }
         }
 
         const auto it = index_.find(key);
