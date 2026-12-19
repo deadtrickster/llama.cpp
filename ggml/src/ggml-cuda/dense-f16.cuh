@@ -13,7 +13,7 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
 // Returns true when the pair took the path (the caller then skips the BLAS GEMM).
 bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
-// GGML_HIP_F32_SKINNY (off by default): an F32 x F32 MUL_MAT with 8 < N <= 64 and M >= 64 on an LDS-tiled F32 kernel.
+// GGML_HIP_F32_SKINNY (off by default): an F32 x F32 MUL_MAT with 8 < N <= 96 and M >= 64 on an LDS-tiled F32 kernel.
 bool ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
 // GGML_HIP_F32_SPLIT (RDNA3, off by default): an F32 x F32 MUL_MAT with N >= 128 (the MoE router) as one f16 WMMA GEMM over
