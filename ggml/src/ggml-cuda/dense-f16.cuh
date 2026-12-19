@@ -26,6 +26,8 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
 void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * src, int64_t M, int64_t K, int64_t * ld);
 // GGML_HIP_DENSE_W8A8: the buffer prepare returned is Gufo's tiled Q8 layout (w8a8-gufo.cuh), not f16 rows
 bool ggml_cuda_dense_x_tiled(int device);
+// forget the copy dense_x_prepare announced, when the caller ends up not writing it
+void ggml_cuda_dense_x_release(int device);
 
 // GGML_HIP_HC_PRE_GEMM (with STRATA_DENSE + Q8ACT): the hc_up Q8_0 MUL_MAT and the gated DSV4_HC_PRE that
 // reads its output in one GEMM with the stream mean as epilogue. True when it ran (pre's output written).

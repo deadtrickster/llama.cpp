@@ -653,7 +653,7 @@ static bool hc_ni_reject(int why) {
 
 bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
         const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
-        const ggml_tensor * scale_node, bool skip_xn) {
+        const ggml_tensor * scale_node, bool skip_xn, bool xn_alias) {
     const ggml_tensor * res    = post_node ? post_node->src[1] : rms->src[0];
     const ggml_tensor * x      = post_node ? post_node->src[0] : nullptr;
     const ggml_tensor * post   = post_node ? gate_scale_out->src[0]->src[0] : nullptr;
@@ -702,6 +702,14 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     void * xh = ggml_cuda_dense_x_prepare(ctx, mul->data, nt, n_embd*hc, &ldh);
     if (xh != nullptr && (mul->nb[2] != (size_t) (n_embd*hc*sizeof(float)) || (n_embd % 32) != 0)) {
         xh = nullptr;
+    }
+
+    // xn_alias: xn shares memory with an input of the post, so the kernel may run only where xn stays unwritten
+    if (xn_alias && !(skip_xn && xh != nullptr)) {
+        if (xh != nullptr) {
+            ggml_cuda_dense_x_release(ctx.device);
+        }
+        return hc_ni_reject(7);
     }
 
     // GGML_HIP_HC_XN_SKIP: xn stays unwritten, its readers recompute it from the residual and the rsqrt scales
