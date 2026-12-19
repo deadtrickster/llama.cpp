@@ -221,3 +221,50 @@ def test_content_key_reads_a_copy_and_the_path_key(tmp_path):
     finally:
         server.stop()
     assert got3["timings"]["cache_n"] == 0
+
+
+def wear_mib(log: str, trigger: str) -> float:
+    vals = re.findall(rf"\b{trigger} ([0-9.]+)", log)
+    return float(vals[-1]) if vals else 0.0
+
+
+TURNS = [PROMPT + " " + ("And then? " * i) for i in range(1, 6)]
+
+
+def run_turns(tmp_path, name: str, extra: list[str], idle_s: float = 1.5) -> str:
+    d = str(tmp_path / name)
+    log = str(tmp_path / f"{name}.log")
+    # a record per --cache-record-tokens: the reply-end write of a short turn is rows only, the case tips fix
+    server = make_server(d, log, ["--cache-record-tokens", "1024"] + extra)
+    server.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50"}
+    server.start()
+    try:
+        for t in TURNS:
+            complete(server, t)
+        time.sleep(idle_s)
+        server.make_request("GET", "/slots")
+        time.sleep(0.3)
+        server.make_request("GET", "/slots")
+    finally:
+        server.stop()
+    return log_text(log)
+
+
+def test_tip_records_follow_the_budget(tmp_path):
+    off = run_turns(tmp_path, "off", [])
+    on = run_turns(tmp_path, "on", ["--cache-tip-records", "--cache-tip-budget-mib", "64"])
+    tight = run_turns(tmp_path, "tight", ["--cache-tip-records", "--cache-tip-budget-mib", "1"])
+
+    assert wear_mib(off, "tip") == 0.0
+    assert wear_mib(on, "tip") > 0.0, "no tip record under a budget with room"
+    # every turn got its tip record under the loose budget; the tight one stopped once a MiB was spent
+    assert "tip record refused" in tight
+    assert wear_mib(tight, "tip") < wear_mib(on, "tip")
+
+
+def test_idle_seated_conversation_gets_a_tip_record(tmp_path):
+    # the reply-end tips run out of a 1 MiB budget; once its 1 s window has passed, the idle seat gets its tip
+    log = run_turns(tmp_path, "idle", ["--cache-tip-records", "--cache-tip-idle-s", "1", "--cache-tip-budget-mib", "1",
+                                       "--cache-tip-window-s", "1"], idle_s=3.0)
+    assert "tip record refused" in log
+    assert "tip record of an idle conversation" in log
