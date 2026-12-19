@@ -12920,6 +12920,7 @@ private:
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
+            spec_round_lap(__LINE__);
 
             // verify and try to accept the draft
             {
@@ -12960,6 +12961,7 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                spec_round_lap(__LINE__);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -13004,6 +13006,7 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.seq_id, accepted.size() - 1);
+                spec_round_lap(__LINE__);
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -13120,6 +13123,7 @@ private:
             }
 
             // add accepted tokens to the prompt
+            spec_round_lap(__LINE__);
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
             slot.wt_cut(slot.prompt.n_tokens(), prompt_cache ? prompt_cache->group_tokens : 0);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
@@ -13127,7 +13131,9 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+            spec_round_lap(__LINE__);
             slot.mem.seq_rm(slot.seq_id, slot.prompt.tokens.pos_next(), -1);
+            spec_round_lap(__LINE__);
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
