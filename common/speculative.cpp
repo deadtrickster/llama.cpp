@@ -2456,6 +2456,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // LLAMA_MTP_GATE=<p>: Gufo's chain gate (gufo-org/gufo, MIT). A proposal under the gate is still verified and
+    // ends the chain, in place of p_min dropping it. GATE_STEP raises the gate per depth, GATE_MARGIN gates on
+    // p1 - p2, GATE_DROP drops a proposal under it once GATE_DROP_MIN drafts are in.
+    struct chain_gate {
+        bool  on       = getenv("LLAMA_MTP_GATE") != nullptr;
+        float base     = env_f("LLAMA_MTP_GATE", 0.75f);
+        float step     = env_f("LLAMA_MTP_GATE_STEP", 0.0f);
+        bool  margin   = env_f("LLAMA_MTP_GATE_MARGIN", 0.0f) != 0.0f;
+        float drop     = env_f("LLAMA_MTP_GATE_DROP", 0.0f);
+        int   drop_min = (int) env_f("LLAMA_MTP_GATE_DROP_MIN", 2.0f);
+
+        static float env_f(const char * name, float def) {
+            const char * v = getenv(name);
+            return v && *v ? std::strtof(v, nullptr) : def;
+        }
+    } gate;
+
     // LLAMA_MTP_STEP_PROF=1: host/device split of the draft loop, printed every 64 rounds
     struct step_prof {
         bool    on = getenv("LLAMA_MTP_STEP_PROF") != nullptr;
@@ -2574,7 +2591,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                bool gate_stop = false;
+                if (gate.on) {
+                    const int   depth = (int) dparams.at(seq_id).result->size();
+                    const float p1    = cur_p->data[0].p;
+                    const float conf  = gate.margin ? p1 - (cur_p->size > 1 ? cur_p->data[1].p : 0.0f) : p1;
+                    if (conf < gate.drop && depth >= gate.drop_min) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                    gate_stop = conf < gate.base + gate.step * (float) depth;
+                } else if (cur_p->data[0].p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2593,7 +2621,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // the caller may cap this step's draft per sequence (--spec-adaptive-n-max); dp.n_max <= 0 is no cap
-                if (params.n_max <= (int) result.size() ||
+                if (gate_stop || params.n_max <= (int) result.size() ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
