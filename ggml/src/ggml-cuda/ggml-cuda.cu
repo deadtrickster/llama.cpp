@@ -3546,8 +3546,65 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, gg
 }
 #endif // USE_CUDA_GRAPH
 
+// GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 8 rows ran (no graph, eager after a property change, capture, replay) and
+// their host time, per widest matmul row count, printed every n such graphs
+struct ggml_cuda_graph_stats {
+    int64_t every = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_STATS");
+        return e != nullptr ? (int64_t) std::max(1, atoi(e)) : (int64_t) 0;
+    }();
+    int64_t n = 0;
+    int64_t cnt[9][4] = {};
+    int64_t us[9][4]  = {};
+};
+
+static ggml_cuda_graph_stats & ggml_cuda_graph_stats_get() {
+    static ggml_cuda_graph_stats s;
+    return s;
+}
+
+static int ggml_cuda_graph_stats_rows(const ggml_cgraph * cgraph) {
+    int64_t widest = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT && n->src[1] != nullptr) {
+            widest = std::max(widest, n->src[1]->ne[1]);
+        }
+    }
+    return (int) widest;
+}
+
+static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int64_t t_us) {
+    auto & s = ggml_cuda_graph_stats_get();
+    const int rows = ggml_cuda_graph_stats_rows(cgraph);
+    if (rows < 1 || rows > 8) {
+        return;
+    }
+    s.cnt[rows][path]++;
+    s.us[rows][path] += t_us;
+    if (++s.n % s.every == 0) {
+        std::string line;
+        for (int r = 1; r <= 8; ++r) {
+            const int64_t tot = s.cnt[r][0] + s.cnt[r][1] + s.cnt[r][2] + s.cnt[r][3];
+            if (tot == 0) {
+                continue;
+            }
+            line += " | r" + std::to_string(r) + ":";
+            for (int k = 0; k < 4; ++k) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), " %" PRId64 "/%.2fms", s.cnt[r][k], s.cnt[r][k] ? s.us[r][k] / 1e3 / s.cnt[r][k] : 0.0);
+                line += buf;
+            }
+        }
+        GGML_LOG_INFO("cuda-graph-stats: %" PRId64 " graphs (count/host ms: nograph eager capture replay)%s\n", s.n, line.c_str());
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const bool    stats_on = ggml_cuda_graph_stats_get().every > 0;
+    const int64_t t_stats0 = stats_on ? ggml_time_us() : 0;
+    int           stats_path = 0;
 
     ggml_cuda_set_device(cuda_ctx->device);
 
@@ -3570,6 +3627,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            stats_path = properties_changed ? 1 : 0;
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -3619,6 +3677,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
     cuda_ctx->q8_1_cache_clear();
+
+    if (stats_on) {
+        ggml_cuda_graph_stats_add(cgraph, use_cuda_graph ? (cuda_graph_update_required ? 2 : 3) : stats_path, ggml_time_us() - t_stats0);
+    }
 
     return GGML_STATUS_SUCCESS;
 }
