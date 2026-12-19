@@ -10601,6 +10601,7 @@ private:
                 llama_synchronize(ctx_tgt);
 #endif
                 const int64_t dt_us = ggml_time_us() - t_decode_us;
+                spec_round_lap(__LINE__);
 
                 if (ok) {
                     // the live counters move with the work, not with the request: a prefill under way reads
@@ -10657,7 +10658,9 @@ private:
 
                     // the rows this view placed are the ones the writer may copy: nothing here is half-written,
                     // so a snapshot taken now is a state the next turn can restore
+                    spec_round_lap(__LINE__);
                     prompt_write_through();
+                    spec_round_lap(__LINE__);
                 } else {
                     // try again with the updated n_batch
                     continue;
@@ -10671,6 +10674,7 @@ private:
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
+                spec_round_lap(__LINE__);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -12598,7 +12602,9 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        spec_round_lap(__LINE__);
         request_snap_checkpoints(off, batch.view.size());
+        spec_round_lap(__LINE__);
         queue_tasks.yield_to_queue([&]() {
             const int64_t t_l0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
@@ -12699,7 +12705,9 @@ private:
         }
 
         // the draft read its rows of this batch above; the checkpoints inside it read theirs before the next decode
+        spec_round_lap(__LINE__);
         fill_snap_checkpoints(off, batch.view.size(), true);
+        spec_round_lap(__LINE__);
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {
