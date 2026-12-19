@@ -867,6 +867,8 @@ struct common_params {
     bool cache_peer_forward = false;
     // [shard] named checkpoint states a restore over the network fetches, deepest first (-1 = all)
     int32_t cache_peer_ckpt = 1;
+    // [shard] MB/s the tier may move between boxes (0 = no cap)
+    int32_t cache_peer_mbps = 0;
     // [tip] write tip records (reply-end tail, idle seated conversations) under a disk-write budget
     bool    cache_tip_records       = false;
     int32_t cache_tip_budget_mib    = 2048;
