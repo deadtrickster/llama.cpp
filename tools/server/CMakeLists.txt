@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
     server-slot-sched.h
     cache-pack.cpp
     cache-pack.h
+    cache-vfs.cpp
+    cache-vfs.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -40,7 +42,7 @@ endif()
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
-target_link_libraries(${TARGET} PRIVATE vendor::hash)
+target_link_libraries(${TARGET} PRIVATE vendor::hash cpp-httplib)
 
 # llama-server-impl: server logic, reusable by app
 

@@ -1,6 +1,7 @@
 #include "cache-pack.h"
 
 #include "log.h"
+#include "cache-vfs.h"
 
 #include "hash/xxhash/xxhash.h"
 
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -201,6 +203,14 @@ struct l2_group_dst {
 // lands in the destination with no copy of ours
 static bool l2_read_group_into(int fd, bool direct, const std::string & path, uint64_t offset, size_t n,
                                const l2_group_dst & dst, std::string & why) {
+    if (cache_vfs_remote(path)) {
+        if (dst.ptr == nullptr || dst.cap < n) {
+            why = "no room for " + std::to_string(n) + " bytes of " + path;
+            return false;
+        }
+        return cache_vfs_pread(path, offset, n, dst.ptr, why);
+    }
+
     const size_t padded  = (size_t) cache_pack_store::align_up(n);
     const bool   aligned = dst.ptr != nullptr && (uintptr_t) dst.ptr % cache_pack_store::ALIGN == 0;
 
@@ -240,6 +250,10 @@ static bool l2_read_group_into(int fd, bool direct, const std::string & path, ui
 }
 
 int cache_open_read(const std::string & path, bool & direct) {
+    if (cache_vfs_remote(path)) {
+        direct = false;
+        return -1;
+    }
     return l2_open_pack(path, direct);
 }
 
@@ -378,6 +392,29 @@ cache_pack_store::cache_pack_store(std::vector<std::string> dirs, std::string mo
     pack_max_bytes_ = pack_max_bytes < 1ull << 20 ? 1ull << 20 : pack_max_bytes;
 }
 
+// [shard] a group this store may name in a record it writes. A writable store does not count a group that only an
+// alias key's pack holds: those packs are read, and the next record of the conversation writes its rows again under
+// the store's own key, so a copy of the model that knows only the content key can read every group it names
+// a group written under the store's own key replaces the alias copy it was rewritten from: the records that named
+// the alias copy keep their references on the id, and the alias bytes are left for the alias files' removal
+void cache_pack_store::index_put(entry e) {
+    const auto it = index_.find(e.id);
+
+    if (it == index_.end()) {
+        index_.emplace(e.id, e);
+        return;
+    }
+
+    e.refs  = it->second.refs;
+    e.lived = it->second.lived;
+    it->second = e;
+}
+
+bool cache_pack_store::held_(const cache_group_id & key) const {
+    const auto it = index_.find(key);
+    return it != index_.end() && (read_only_ || !it->second.alias);
+}
+
 uint64_t cache_pack_store::model_hash() const {
     return XXH64(model_key_.data(), model_key_.size(), 0);
 }
@@ -436,6 +473,22 @@ bool cache_pack_store::parse_pack_name(const std::string & name, const std::stri
     return true;
 }
 
+bool cache_pack_store::parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const {
+    if (parse_pack_name(name, model_key_, seq, prefix_)) {
+        key = model_key_;
+        return true;
+    }
+
+    for (const auto & a : aliases_) {
+        if (parse_pack_name(name, a, seq, prefix_)) {
+            key = a;
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool cache_pack_store::open(std::string & err) {
     std::lock_guard<std::mutex> lock(mtx_);
 
@@ -454,7 +507,7 @@ bool cache_pack_store::open(std::string & err) {
     std::error_code ec;
 
     for (size_t d = 0; d < dirs_.size(); ++d) {
-        if (!std::filesystem::exists(dirs_[d], ec)) {
+        if (!cache_vfs_remote(dirs_[d]) && !std::filesystem::exists(dirs_[d], ec)) {
             if (read_only_) {
                 // a peer's directory that is not there yet is a miss, not something this process creates. The
                 // other directories are still indexed: a pool loses a device without losing the rest
@@ -471,29 +524,44 @@ bool cache_pack_store::open(std::string & err) {
 
         // collect this model's packs. the journal of a pack is its .log with the same stem, so a pack left
         // behind by a version that named files differently is simply not seen - and not deleted either
-        std::vector<uint64_t> seqs;
+        std::vector<std::pair<uint64_t, std::string>> seqs; // seq, the key the pack is named by
+        std::map<std::string, uint64_t> sizes; // [shard] a remote directory's sizes come with its listing
 
-        for (const auto & item : std::filesystem::directory_iterator(dirs_[d], ec)) {
-            if (!item.is_regular_file()) {
-                continue;
+        {
+            std::vector<cache_vfs_entry> listed;
+            std::string                  lerr;
+
+            if (!cache_vfs_list(dirs_[d], listed, lerr) && cache_vfs_remote(dirs_[d])) {
+                continue; // a peer that does not answer is a miss for what it holds
             }
 
-            uint64_t seq = 0;
+            for (const auto & item : listed) {
+                sizes[item.name] = item.size;
 
-            if (parse_pack_name(item.path().filename().string(), model_key_, seq, prefix_)) {
-                seqs.push_back(seq);
+                uint64_t    seq = 0;
+                std::string key;
+
+                if (parse_pack_name_any(item.name, seq, key)) {
+                    seqs.emplace_back(seq, key);
+                }
             }
         }
 
-        std::sort(seqs.begin(), seqs.end());
+        // the alias packs first, so the newest pack of the key this store writes is the one appended to
+        std::sort(seqs.begin(), seqs.end(), [&](const auto & a, const auto & b) {
+            const bool ma = a.second == model_key_;
+            const bool mb = b.second == model_key_;
+            return ma != mb ? mb : a.first < b.first;
+        });
 
-        for (const uint64_t seq : seqs) {
+        for (const auto & [seq, key] : seqs) {
             pack p;
 
-            p.path    = pack_path(dirs_[d], model_key_, seq, prefix_);
+            p.key     = key;
+            p.path    = pack_path(dirs_[d], key, seq, prefix_);
             p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
             p.seq     = seq;
-            p.file    = std::filesystem::file_size(p.path, ec);
+            p.file    = sizes[std::filesystem::path(p.path).filename().string()];
             p.cursor  = 0;
             p.dir     = (int) d;
 
@@ -510,14 +578,14 @@ bool cache_pack_store::open(std::string & err) {
         // not reused: a group written into the middle of a pack that has since been punched would make the pack's
         // write cursor meaningless, and the cursor is what the dead-tail reclaim trusts
         for (int i = (int) packs_.size() - 1; i >= 0; --i) {
-            if (packs_[i].dir == (int) d && packs_[i].cursor < pack_max_bytes_) {
+            if (packs_[i].dir == (int) d && packs_[i].cursor < pack_max_bytes_ && packs_[i].key == model_key_) {
                 current_[d] = i;
                 break;
             }
         }
     }
 
-    if (read_only_ && packs_.empty() && !dirs_.empty() && !std::filesystem::exists(dirs_[0], ec)) {
+    if (read_only_ && packs_.empty() && !dirs_.empty() && !cache_vfs_remote(dirs_[0]) && !std::filesystem::exists(dirs_[0], ec)) {
         err = "no such directory " + dirs_[0];
         return false;
     }
@@ -543,7 +611,8 @@ static bool l2_range_is_hole_fd(int fd, uint64_t offset, uint64_t len) {
 }
 
 size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool quiet) {
-    std::ifstream f(p.journal, std::ios::binary);
+    const auto     fp = cache_vfs_istream(p.journal);
+    std::istream & f  = *fp;
 
     if (!f) {
         // a pack with no journal is a pack whose first append never landed. its bytes are unreachable, which is
@@ -560,7 +629,8 @@ size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool qu
     }
 
     // the pack itself, to ask which of these records still have bytes under them. one open for the whole sweep
-    const int pack_fd = ::open(p.path.c_str(), O_RDONLY);
+    // a remote pack is not asked about holes: a punched group fails its hash on read, which is a miss
+    const int pack_fd = cache_vfs_remote(p.path) ? -1 : ::open(p.path.c_str(), O_RDONLY);
     size_t  n_holes   = 0;
     size_t  n_added   = 0;
 
@@ -594,7 +664,7 @@ size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool qu
             break;
         }
 
-        if (rec.model_hash != model_hash()) {
+        if (rec.model_hash != XXH64(p.key.data(), p.key.size(), 0)) {
             // another model's journal under a name this model owns. not ours to read, and not ours to keep:
             // stop, because the records after it cannot be trusted to be any particular model's either
             if (!quiet) {
@@ -653,6 +723,7 @@ size_t cache_pack_store::replay(pack & p, uint64_t from, int pack_index, bool qu
         entry e;
 
         e.id     = id;
+        e.alias  = p.key != model_key_;
         e.pack   = pack_index;
         e.offset = rec.offset;
         e.size   = rec.size;
@@ -695,20 +766,33 @@ size_t cache_pack_store::refresh(std::string & err) {
     size_t          n_added = 0;
 
     // the packs the other process made since the last look: nothing of them is indexed, so they are read whole
+    std::map<std::string, uint64_t> sizes; // by path: one listing per directory, not a stat per file
+    std::set<size_t>                listed_dirs;
+
     for (size_t d = 0; d < dirs_.size(); ++d) {
-        for (const auto & item : std::filesystem::directory_iterator(dirs_[d], ec)) {
-            if (!item.is_regular_file()) {
-                continue;
-            }
+        std::vector<cache_vfs_entry> listed;
+        std::string                  lerr;
 
-            uint64_t seq = 0;
+        if (!cache_vfs_list(dirs_[d], listed, lerr)) {
+            continue;
+        }
 
-            if (!parse_pack_name(item.path().filename().string(), model_key_, seq, prefix_)) {
+        listed_dirs.insert(d);
+
+        for (const auto & item : listed) {
+            sizes[dirs_[d] + "/" + item.name] = item.size;
+        }
+
+        for (const auto & item : listed) {
+            uint64_t    seq = 0;
+            std::string key;
+
+            if (!parse_pack_name_any(item.name, seq, key)) {
                 continue;
             }
 
             const bool known = std::any_of(packs_.begin(), packs_.end(), [&](const pack & p) {
-                return p.dir == (int) d && p.seq == seq;
+                return p.dir == (int) d && p.seq == seq && p.key == key;
             });
 
             if (known) {
@@ -717,10 +801,11 @@ size_t cache_pack_store::refresh(std::string & err) {
 
             pack p;
 
-            p.path    = pack_path(dirs_[d], model_key_, seq, prefix_);
+            p.key     = key;
+            p.path    = pack_path(dirs_[d], key, seq, prefix_);
             p.journal = p.path.substr(0, p.path.size() - std::string(".pack").size()) + ".log";
             p.seq     = seq;
-            p.file    = std::filesystem::file_size(p.path, ec);
+            p.file    = sizes[p.path];
             p.cursor  = 0;
             p.dir     = (int) d;
 
@@ -735,21 +820,24 @@ size_t cache_pack_store::refresh(std::string & err) {
     for (size_t i = 0; i < packs_.size(); ++i) {
         pack & p = packs_[i];
 
-        std::error_code ec_size;
-        const auto      file = std::filesystem::file_size(p.path, ec_size);
+        if (listed_dirs.count((size_t) p.dir) == 0) {
+            continue;   // its directory did not answer: nothing new can be read from it this time
+        }
 
-        if (ec_size) {
+        const auto it_file = sizes.find(p.path);
+        const auto it_j    = sizes.find(p.journal);
+
+        if (it_file == sizes.end()) {
             continue;   // gone, or unreadable: its groups fail their read, which the caller takes as a miss
         }
 
-        p.file = (uint64_t) file;
+        p.file = it_file->second;
 
-        std::error_code ec_j;
-        const auto      journal = std::filesystem::file_size(p.journal, ec_j);
-
-        if (ec_j) {
+        if (it_j == sizes.end()) {
             continue;
         }
+
+        const uint64_t journal = it_j->second;
 
         if ((uint64_t) journal < p.journal_pos) {
             p.journal_pos = 0;   // a journal that went backwards is not the one in this index: read it again
@@ -862,6 +950,7 @@ cache_pack_store::pack & cache_pack_store::current_pack() {
 
     pack p;
 
+    p.key = model_key_;
     p.seq = next_seq_in(d);
     p.dir = (int) d;
 
@@ -1047,7 +1136,7 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
     // the hash, and the model is this store's
     const cache_group_id key = own(id);
 
-    if (index_.count(key)) {
+    if (held_(key)) {
         // the same window with the same bytes: the case the store exists for. The hash is over the whole span
         // blob because the span stream carries no sequence id, so a shared prefix hashes the same whoever held it
         deduped = true;
@@ -1113,7 +1202,7 @@ bool cache_pack_store::append_id(const cache_group_id & id, const void * data, s
         e.size   = n;
         e.ours   = true; // this run wrote it, so the placement figure holds its bytes
 
-        index_.emplace(key, e);
+        index_put(e);
 
         deduped = false;
 
@@ -1185,7 +1274,7 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
             for (const size_t i : todo) {
                 const cache_group_id key = own(groups[i].id);
 
-                if (index_.count(key)) {
+                if (held_(key)) {
                     deduped[i] = 1;
                     written[i] = 1;
                     continue;
@@ -1298,7 +1387,7 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
                     e.size   = groups[s.i].n;
                     e.ours   = true; // this run wrote it, so the placement figure holds its bytes
 
-                    index_.emplace(e.id, e);
+                    index_put(e);
 
                     written[s.i] = 1;
                 }
@@ -1347,7 +1436,7 @@ size_t cache_pack_store::append_groups(const std::vector<group_write> & groups, 
 bool cache_pack_store::exists(const cache_group_id & id) const {
     std::lock_guard<std::mutex> lock(mtx_);
 
-    return index_.count(own(id)) != 0;
+    return held_(own(id));
 }
 
 bool cache_pack_store::exists_or_pinned(const cache_group_id & id) const {
@@ -1355,16 +1444,15 @@ bool cache_pack_store::exists_or_pinned(const cache_group_id & id) const {
 
     const cache_group_id key = own(id);
 
-    return index_.count(key) != 0 || pinned_.count(key) != 0;
+    return held_(key) || pinned_.count(key) != 0;
 }
 
 bool cache_pack_store::exists_and_pin(const cache_group_id & id) {
     std::lock_guard<std::mutex> lock(mtx_);
 
     const auto key = own(id);
-    const auto it  = index_.find(key);
 
-    if (it == index_.end()) {
+    if (!held_(key)) {
         return false;
     }
 
@@ -1390,18 +1478,9 @@ bool cache_pack_store::read(const cache_group_id & id, std::vector<uint8_t> & ou
 
     const pack & p = packs_[it->second.pack];
 
-    std::ifstream f(p.path, std::ios::binary);
-
-    if (!f) {
-        err = "cannot open " + p.path;
-        return false;
-    }
-
     out.assign(it->second.size, 0);
 
-    f.seekg((std::streampos) it->second.offset);
-
-    if (!f.read(reinterpret_cast<char *>(out.data()), out.size())) {
+    if (!cache_vfs_pread(p.path, it->second.offset, out.size(), out.data(), err)) {
         err = "cannot read " + std::to_string(out.size()) + " bytes at " + std::to_string(it->second.offset) + " of " + p.path;
         return false;
     }
@@ -1564,10 +1643,11 @@ size_t cache_pack_store::read_many_impl(const std::vector<cache_group_id> & ids,
             threads.emplace_back([&, j, t, slot] {
                 const job & jb = jobs[j];
 
-                bool      direct = false;
-                const int fd     = l2_open_pack(jb.path, direct);
+                bool       direct = false;
+                const bool remote = cache_vfs_remote(jb.path);
+                const int  fd     = remote ? -1 : l2_open_pack(jb.path, direct);
 
-                if (fd < 0) {
+                if (fd < 0 && !remote) {
                     errs[slot] = "cannot open " + jb.path;
                     return;
                 }
@@ -1625,7 +1705,9 @@ size_t cache_pack_store::read_many_impl(const std::vector<cache_group_id> & ids,
                     }
                 }
 
-                l2_close_pack(fd);
+                if (fd >= 0) {
+                    l2_close_pack(fd);
+                }
             });
         }
     }
@@ -1767,10 +1849,11 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
             threads_.emplace_back([this, j, t, per_job] {
                 const job & jb = jobs_[j];
 
-                bool      direct = false;
-                const int fd     = l2_open_pack(jb.path, direct);
+                bool       direct = false;
+                const bool remote = cache_vfs_remote(jb.path);
+                const int  fd     = remote ? -1 : l2_open_pack(jb.path, direct);
 
-                if (fd < 0) {
+                if (fd < 0 && !remote) {
                     std::lock_guard<std::mutex> lk(mtx_);
 
                     if (err_.empty()) {
@@ -1859,7 +1942,9 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     }
                 }
 
-                l2_close_pack(fd);
+                if (fd >= 0) {
+                    l2_close_pack(fd);
+                }
             });
         }
     }
@@ -2008,7 +2093,7 @@ size_t cache_pack_store::n_missing(const std::vector<cache_group_id> & ids) cons
 
         const auto key = own(id);
 
-        if (index_.count(key) || pinned_.count(key)) {
+        if (held_(key) || pinned_.count(key)) {
             continue; // held, or on its way in under a pin
         }
 
@@ -2034,9 +2119,8 @@ size_t cache_pack_store::pin_missing(const std::vector<cache_group_id> & ids,
         }
 
         const auto key = own(id);
-        const auto it  = index_.find(key);
 
-        if (it != index_.end()) {
+        if (held_(key)) {
             pinned_[key]++;      // held as it is counted: the answer and the claim are one step
             pinned.push_back(key);
             continue;

@@ -2301,6 +2301,90 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RECORD_AT_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-model-key"}, "{path,content}",
+        "[shard] what the cache key names the model by: its path and mtime, or its content (GGUF headers and "
+        "sampled tensor bytes, or a <model>.cache-id sidecar). Records written under the path key stay readable "
+        "(default: path)",
+        [](common_params & params, const std::string & value) {
+            if (value != "path" && value != "content") {
+                throw std::invalid_argument("cache-model-key must be path or content");
+            }
+            params.cache_model_key = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_MODEL_KEY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-serve"}, "HOST:PORT",
+        "[shard] serve this box's cache records read-only to peers on HOST:PORT (bind it to a private link). "
+        "Repeatable. Requires --slot-save-path",
+        [](common_params & params, const std::string & value) {
+            params.cache_serve.push_back(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-serve-ingest"},
+        "[shard] the --cache-serve endpoints also accept records a reader forwards for conversations it restored "
+        "from here, so this box stays their only writer (default: disabled)",
+        [](common_params & params) {
+            params.cache_serve_ingest = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-url"}, "URL",
+        "[shard] another box's --cache-serve endpoint (http://HOST:PORT). Its records are matched on a miss and "
+        "restored by streaming them into RAM; nothing of them is written here. Repeatable",
+        [](common_params & params, const std::string & value) {
+            params.cache_peer_url.push_back(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-forward"},
+        "[shard] a conversation restored from a --cache-peer-url box keeps that box as its writer: its records are "
+        "forwarded there instead of written here (default: disabled)",
+        [](common_params & params) {
+            params.cache_peer_forward = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tip-records"},
+        "[tip] write a record at the conversation's tip at the end of a reply and once a seated conversation is "
+        "idle, while the disk writes of the last --cache-tip-window-s stay under --cache-tip-budget-mib "
+        "(default: disabled)",
+        [](common_params & params) {
+            params.cache_tip_records = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tip-budget-mib"}, "N",
+        string_format("[tip] tip records stop once the tier wrote N MiB in the window (default: %d)",
+            params.cache_tip_budget_mib),
+        [](common_params & params, int value) {
+            params.cache_tip_budget_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tip-window-s"}, "N",
+        string_format("[tip] the window the tip budget counts over, in seconds (default: %d)",
+            params.cache_tip_window_s),
+        [](common_params & params, int value) {
+            params.cache_tip_window_s = std::max(1, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tip-mib-per-token"}, "X",
+        "[tip] tip records also stop once the window wrote more than X MiB per token processed. 0 = off (default: 0)",
+        [](common_params & params, const std::string & value) {
+            params.cache_tip_mib_per_token = std::max(0.0f, std::stof(value));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-tip-idle-s"}, "N",
+        string_format("[tip] a seated conversation idle this long gets a tip record (default: %d)",
+            params.cache_tip_idle_s),
+        [](common_params & params, int value) {
+            params.cache_tip_idle_s = std::max(1, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-covered-release"},
         {"--no-cache-covered-release"},
         string_format("[wear] a release whose conversation the disk already covers writes only the rows past its "

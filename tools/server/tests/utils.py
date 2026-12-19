@@ -302,6 +302,7 @@ class ServerProcess:
     cache_write_at_reply_end: str | None = None  # on (default) writes when a reply ends, off only at evict/stop
     cache_reap_seconds: int | None = None
     cache_disk_peer: list[str] | None = None  # other replicas' cache dirs, read-only on a local miss
+    extra_args: list[str] | None = None  # appended verbatim to the command line
     cache_peer_refresh_ms: int | None = None  # how often a miss re-lists the peers' dirs (0 = once, at startup)
     cache_dirs: list[str] | None = None      # [cache-pool] this replica's own dirs, one per device
     cache_restore_unit_mib: int | None = None
@@ -695,6 +696,8 @@ class ServerProcess:
         if self.cache_disk_peer is not None:
             for peer in self.cache_disk_peer:
                 server_args.extend(["--cache-disk-peer", peer])
+        if self.extra_args is not None:
+            server_args.extend(self.extra_args)
         if self.cache_peer_refresh_ms is not None:
             server_args.extend(["--cache-peer-refresh-ms", self.cache_peer_refresh_ms])
         if self.cache_dirs is not None:
