@@ -204,6 +204,9 @@ struct server_prompt_cache_state {
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
 
+    // [shard] a tip record a takeover or a fallback wrote from its seat: the seat's release adopts it
+    bool                        tip_adoptable = false;
+
     // the record names row groups the store does not hold, so it cannot install: it is not a match, and it
     // supersedes nothing. A later record that lands whole clears it
     bool                        broken = false;
@@ -485,6 +488,7 @@ struct server_prompt_cache {
     // [shard] the writer thread's sends for a job whose conversation another box owns
     void l2_forward_rows(l2_write_job & job);
     void l2_forward_record(l2_write_job & job);
+    void fwd_failed(const l2_write_job & job);
 
     // [shard] the owner's side: a forwarded body (on the serving thread), and its records indexed on the loop
     int  ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read, std::string & reply);
@@ -600,6 +604,7 @@ struct server_prompt_cache {
         return w;
     }
     // the [l2-wear] line, and the same figures for a test that would rather read them than parse a log line
+    std::string wire_line() const;
     std::string wear_line() const;
     // the writer's own thread, between jobs: a punch the request thread had to leave for a pass in flight runs
     // here, where the write lock is free, instead of at whatever pass looks next
@@ -711,6 +716,34 @@ struct server_prompt_cache {
 
     // [shard] how many named checkpoint states a restore over the network fetches, deepest first. -1 = all
     int32_t peer_ckpt_max = 1;
+
+    // [shard] --cache-peer-ckpt-lcp: the states fetched are the ones at or below the request's divergence
+    bool peer_ckpt_lcp = false;
+
+    // [shard] --cache-peer-fallback: a forward the owner does not take makes this box the owner
+    bool        peer_fallback = false;
+    // [shard] --cache-peer-forward-batch-mib: the most a forwarded body carries besides its record (0 = no cap)
+    size_t      fwd_batch_bytes = 0;
+    // [shard] this box's first --cache-serve URL: what X-Cache-Owner-Now names
+    std::string serve_url;
+
+    // [shard] seats whose forward failed for good and entries to write here instead (loop only)
+    std::vector<int>      fwd_fallback_seqs;
+    std::vector<uint64_t> fwd_fallback_uids;
+    std::map<int, int>    fwd_conflicts;   // 409s in a row per seat: one is a resend, two is a fallback
+
+    // [shard] conversations this box took over after a failed forward, for the X-Cache-Owner-Now header. Read on
+    // the HTTP threads, written on the loop
+    struct owner_now_entry {
+        server_tokens tokens;
+        std::string   was;
+        int64_t       t_us = 0;
+    };
+    mutable std::mutex           owner_now_mtx;
+    std::list<owner_now_entry>   owner_now;
+    void        note_owner_now(const server_tokens & tokens, const std::string & was);
+    // "" when the request is not one of them; else this box's URL, and `was` the old owner
+    std::string owner_now_for(const server_tokens & tokens, std::string & was) const;
 
     // an mmproj is loaded: needed to deserialize prompt tokens out of a spill file header, since
     // media chunks are only valid with one
@@ -1068,10 +1101,10 @@ struct server_prompt_cache {
     enum l2_read_result { L2_READ_OK, L2_READ_TRANSIENT, L2_READ_CORRUPT };
 
     // read an entry's bulk buffers back from disk
-    l2_read_result unspill(server_prompt_cache_state & state);
+    l2_read_result unspill(server_prompt_cache_state & state, int want_depth = -1);
     // the same read, into `sink`. Whatever the sink is, the entry's identity (`state`) is what says which
     // record is being read and which groups it is expected to name
-    l2_read_result unspill_into(server_prompt_cache_state & state, l2_sink & sink);
+    l2_read_result unspill_into(server_prompt_cache_state & state, l2_sink & sink, int want_depth = -1);
 
     // [mover] what a read needs to know about the record, copied off the entry so the read can happen on
     // another thread: the loop owns the entry (the ladder may erase it while a fetch is in flight) and every
@@ -1090,6 +1123,8 @@ struct server_prompt_cache {
         std::vector<common_prompt_checkpoint> spilled_checkpoints;
         std::vector<uint64_t>                 spilled_ckpt_bytes;
         std::vector<cache_group_id>           spilled_ckpt_named;
+        // [shard] where the request leaves this record, when it does (-1: at or past its tip, or unknown)
+        int                                   want_depth = -1;
 
         static l2_record_meta of(const server_prompt_cache_state & st);
         bool same_record(const server_prompt_cache_state & st) const;
@@ -1229,6 +1264,8 @@ struct server_prompt_cache {
         std::string record; // its path there
     };
     release_req next_release;
+    // [shard] the next record write_through_groups() stages is a fallback's tip: its seat's release adopts it
+    bool next_tip_adoptable = false;
 
     // [shard] the owner's side of a release: record names to drop, and the token prefixes this box no longer writes
     std::mutex               release_mtx;
