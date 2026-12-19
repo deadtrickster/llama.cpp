@@ -291,6 +291,130 @@ static void top_k_radix_cuda(
     }
 }
 
+// GGML_HIP_TOPK_LDS=1: one block per row holds the row's ordered keys in LDS and runs the four 8-bit radix passes
+// there, so the scores are read from memory once instead of five times. Same result as top_k_radix_cuda: every key
+// above the k-th, then its ties from the lowest column. Output in column order.
+static bool top_k_lds_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_TOPK_LDS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static constexpr int TOP_K_LDS_BLOCK   = 256;
+static constexpr int TOP_K_LDS_MAXCOLS = 12288;
+
+template <int BLOCK_SIZE>
+static __global__ void __launch_bounds__(BLOCK_SIZE) top_k_lds_kernel(const float * __restrict__ src, int * __restrict__ dst,
+        const int ncols, const int k) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = BLOCK_SIZE / warp_size;
+    constexpr int NBINS     = 256;
+
+    extern __shared__ uint32_t keys[];
+    __shared__ int hist[nwarps][NBINS];
+    __shared__ int scan[BLOCK_SIZE];
+    __shared__ uint32_t sel_prefix;
+    __shared__ int      sel_rank;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const float * row = src + (int64_t) blockIdx.x * ncols;
+    int * out = dst + (int64_t) blockIdx.x * k;
+
+    for (int c = tid; c < ncols; c += BLOCK_SIZE) {
+        keys[c] = top_k_float_to_ordered(row[c]);
+    }
+    if (tid == 0) {
+        sel_prefix = 0;
+        sel_rank   = k;
+    }
+
+    uint32_t prefix_mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = tid; b < nwarps*NBINS; b += BLOCK_SIZE) {
+            (&hist[0][0])[b] = 0;
+        }
+        __syncthreads();
+        const uint32_t prefix = sel_prefix;
+        for (int c = tid; c < ncols; c += BLOCK_SIZE) {
+            const uint32_t key = keys[c];
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&hist[warp][(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+        // bins from the top: inclusive suffix sums, the k-th key lies in the first bin that reaches the rank
+        int count = 0;
+        for (int w = 0; w < nwarps; ++w) {
+            count += hist[w][tid];
+        }
+        scan[tid] = count;
+        __syncthreads();
+        for (int off = 1; off < NBINS; off <<= 1) {
+            const int v = tid + off < NBINS ? scan[tid + off] : 0;
+            __syncthreads();
+            scan[tid] += v;
+            __syncthreads();
+        }
+        const int rank  = sel_rank;
+        const int above = tid + 1 < NBINS ? scan[tid + 1] : 0;
+        __syncthreads();
+        if (above < rank && scan[tid] >= rank) {
+            sel_prefix = prefix | ((uint32_t) tid << shift);
+            sel_rank   = rank - above;
+        }
+        prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        __syncthreads();
+    }
+
+    // each thread owns a contiguous run of columns: one scan places the greater keys and the leading ties in order
+    const uint32_t threshold = sel_prefix;
+    const int      rank      = sel_rank;
+    const int per = (ncols + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    const int c0  = min(tid*per, ncols);
+    const int c1  = min(c0 + per, ncols);
+    int n_gt = 0;
+    int n_eq = 0;
+    for (int c = c0; c < c1; ++c) {
+        n_gt += keys[c] >  threshold;
+        n_eq += keys[c] == threshold;
+    }
+    scan[tid] = n_gt | (n_eq << 16);
+    __syncthreads();
+    for (int off = 1; off < BLOCK_SIZE; off <<= 1) {
+        const int v = tid >= off ? scan[tid - off] : 0;
+        __syncthreads();
+        scan[tid] += v;
+        __syncthreads();
+    }
+    const int excl = scan[tid] - (n_gt | (n_eq << 16));
+    const int n_gt_total = scan[BLOCK_SIZE - 1] & 0xFFFF;
+    int pos_gt = excl & 0xFFFF;
+    int pos_eq = excl >> 16;
+    for (int c = c0; c < c1; ++c) {
+        const uint32_t key = keys[c];
+        if (key > threshold) {
+            out[pos_gt++] = c;
+        } else if (key == threshold) {
+            if (pos_eq < rank) {
+                out[n_gt_total + pos_eq] = c;
+            }
+            pos_eq++;
+        }
+    }
+}
+
+static bool top_k_lds_cuda(const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    if (!top_k_lds_enabled() || ncols > TOP_K_LDS_MAXCOLS || nrows < 64 || nrows > INT_MAX) {
+        return false;
+    }
+    top_k_lds_kernel<TOP_K_LDS_BLOCK><<<(unsigned) nrows, TOP_K_LDS_BLOCK, ncols*sizeof(uint32_t), stream>>>(src, dst, ncols, k);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -354,6 +478,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
             return;
         }
+    }
+
+    if (top_k_lds_cuda(src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
