@@ -3183,7 +3183,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         // punch on the writer's thread cannot take it between the question and the submit. A held group is not
         // written again - the store has it - and the hold is let go when this pass is done with it
         if (!forward.empty()) {
-            if (fwd_rows == nullptr || !fwd_rows->exists(id)) {
+            if (!fwd_has(fwd_rows, id)) {
                 job->new_groups.emplace_back(id, std::move(buf));
             }
         } else if (!packs->exists_and_pin(id)) {
@@ -4198,8 +4198,7 @@ bool server_prompt_cache::l2_split(l2_write_job & job) {
         list.push_back(id);
 
         if (!job.forward.empty()) {
-            cache_pack_store * owner_rows = peer_store(false);
-            if (owner_rows != nullptr && owner_rows->exists(id)) {
+            if (fwd_has(peer_store(false), id)) {
                 return true;
             }
         } else if (packs->exists_and_pin(id)) {
@@ -8916,15 +8915,47 @@ void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
     if (!l2_forward_send(job.forward, body, err)) {
         job.status = -1;
         job.err    = err;
+        // the owner may have punched what it took: the next pass asks its index again and resends
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        fwd_sent.clear();
+        fwd_records.clear();
         return;
     }
 
     wear_forwarded += body.bytes;
-    job.bytes_groups_written += 0; // nothing reached this box's disk
+    {
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        for (const auto & g : job.new_groups) {
+            cache_group_id k = g.first;
+            k.key.model_key.clear();
+            fwd_sent.insert(k);
+        }
+    }
     job.new_groups.clear();
 }
 
 void server_prompt_cache::l2_forward_record(l2_write_job & job) {
+    const std::string rname = std::filesystem::path(job.path).filename().string();
+    {
+        // a record of the same tokens the owner already took: nothing new to send
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        if (fwd_records.count(job.forward + "/" + rname) != 0) {
+            job.status = 1;
+            job.new_ckpt_states.clear();
+            return;
+        }
+    }
+
+    {
+        // states an earlier forward already took are named by this record, not sent again
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        job.new_ckpt_states.erase(std::remove_if(job.new_ckpt_states.begin(), job.new_ckpt_states.end(), [&](const auto & cs) {
+            cache_group_id k = cs.first;
+            k.key.model_key.clear();
+            return fwd_sent.count(k) != 0;
+        }), job.new_ckpt_states.end());
+    }
+
     std::ostringstream rec;
     rec.write(job.header.data(), (std::streamsize) job.header.size());
     l2_write_record_body(rec, job);
@@ -8946,10 +8977,23 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     if (!l2_forward_send(job.forward, body, err)) {
         job.status = -1;
         job.err    = err;
+        // the owner may have punched what it took: the next pass asks its index again and resends
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        fwd_sent.clear();
+        fwd_records.clear();
         return;
     }
 
     wear_forwarded += body.bytes;
+    {
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        for (const auto & cs : job.new_ckpt_states) {
+            cache_group_id k = cs.first;
+            k.key.model_key.clear();
+            fwd_sent.insert(k);
+        }
+        fwd_records.insert(job.forward + "/" + rname);
+    }
     job.new_ckpt_states.clear();
     job.status = 1;
 
