@@ -410,6 +410,11 @@ static bool top_k_lds_cuda(const float * src, int * dst, int ncols, int64_t nrow
     if (!top_k_lds_enabled() || ncols > TOP_K_LDS_MAXCOLS || nrows < 64 || nrows > INT_MAX) {
         return false;
     }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_HIP_TOPK_LDS route, %lld rows x %d columns, k %d\n", __func__, (long long) nrows, ncols, k);
+    }
     top_k_lds_kernel<TOP_K_LDS_BLOCK><<<(unsigned) nrows, TOP_K_LDS_BLOCK, ncols*sizeof(uint32_t), stream>>>(src, dst, ncols, k);
     CUDA_CHECK(cudaGetLastError());
     return true;
