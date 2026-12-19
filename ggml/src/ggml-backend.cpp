@@ -2463,9 +2463,28 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// GGML_SCHED_PROF=<path>: while the file exists, time the copies of the host weights in each graph (synchronizes the backends)
+static bool ggml_backend_sched_prof(void) {
+    static const char * env = getenv("GGML_SCHED_PROF");
+    if (env == NULL || *env == '\0') {
+        return false;
+    }
+    FILE * f = fopen(env, "r");
+    if (f != NULL) {
+        fclose(f);
+    }
+    return f != NULL;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+
+    const bool prof = ggml_backend_sched_prof();
+    const int64_t prof_t0 = prof ? ggml_time_us() : 0;
+    int64_t prof_copy_us = 0;
+    size_t  prof_bytes   = 0;
+    int     prof_n       = 0;
 
     int prev_backend_id = -1;
 
@@ -2503,7 +2522,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                int64_t t0 = 0;
+                if (prof) {
+                    ggml_backend_synchronize(split_backend);
+                    t0 = ggml_time_us();
+                }
                 ggml_backend_sched_copy_input(sched, split, input_id);
+                if (prof) {
+                    ggml_backend_synchronize(split_backend);
+                    prof_copy_us += ggml_time_us() - t0;
+                    prof_bytes   += ggml_nbytes(input);
+                    prof_n++;
+                }
             }
         }
 
@@ -2552,6 +2582,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (prof && prof_n > 0) {
+        for (int i = 0; i < sched->n_backends; i++) {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+        GGML_LOG_WARN("sched-prof: graph %.1f ms, %d host weight copies of %.2f GB (whole tensors) in %.1f ms\n",
+            (ggml_time_us() - prof_t0)/1e3, prof_n, prof_bytes/1e9, prof_copy_us/1e3);
     }
 
     return GGML_STATUS_SUCCESS;
