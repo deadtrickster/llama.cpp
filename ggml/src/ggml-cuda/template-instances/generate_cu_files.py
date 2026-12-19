@@ -113,11 +113,11 @@ for type_k in TYPES_KV_MMA:
                             continue
                         if head_size_kq == 320 and ncols2 != 32: # Mistral Small 4
                             continue
-                        if head_size_kq == 512 and ncols2 not in (2, 4, 8): # Gemma 4 (+ MTP)
+                        if head_size_kq == 512 and ncols2 not in (2, 4, 8, 16, 32): # Gemma 4 (+ MTP), DeepSeek V4 (16, 32)
                             continue
                         if head_size_kq == 576 and ncols2 not in (4, 16, 32): # Deepseek, GLM 4.7 Flash
                             continue
-                        if head_size_kq not in (192, 256, 320, 576) and ncols2 in (16, 32):
+                        if head_size_kq not in (192, 256, 320, 512, 576) and ncols2 in (16, 32):
                             continue
                         if head_size_kq == 256 and ncols2 == 32: # 16: Qwen QSA, 12 Q heads per K/V head in one tile
                             continue
