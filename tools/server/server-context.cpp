@@ -13500,8 +13500,11 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+                spec_round_lap(__LINE__);
 
-                if (!process_token(result, slot)) {
+                const bool more = process_token(result, slot);
+                spec_round_lap(__LINE__);
+                if (!more) {
                     // the reply is done, the rows are final: through to disk before the seat lets go, on the same
                     // switch as above
                     if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
@@ -13517,6 +13520,7 @@ private:
             }
 
             slot.print_timings_tg();
+            spec_round_lap(__LINE__);
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
 
