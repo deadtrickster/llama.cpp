@@ -19,8 +19,9 @@ struct llama_context;
 // llama_kv_cache
 //
 
-// padding of n_kv for a ubatch of n_tokens tokens (256, or LLAMA_DECODE_PAD for <= 8 tokens)
-uint32_t llama_kv_pad_cells(uint32_t n_tokens);
+// padding of n_kv for a ubatch of n_tokens tokens over n_used cells (256, or LLAMA_DECODE_PAD for <= 8 tokens
+// from LLAMA_DECODE_PAD_FROM used cells on)
+uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used);
 
 class llama_kv_cache : public llama_memory_i {
 public:
