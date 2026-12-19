@@ -1019,21 +1019,29 @@ static bool ggml_cuda_hip_qsa_union(const int cc, const ggml_tensor * dst) {
 
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// per float: |a - b| into max / sum (as ordered ints and a double-free float sum) and the NaN count
-static __global__ void qsa_union_diff(const float * a, const float * b, int64_t n, float * out) {
-    float mx = 0.0f, sum = 0.0f, ref = 0.0f;
+// out: max |a - b|, sum (a - b)^2, NaN count, sum b^2, index of the max
+static __global__ void qsa_union_diff(const float * a, const float * b, int64_t n, float * out, unsigned long long * worst) {
+    float mx = 0.0f, d2 = 0.0f, r2 = 0.0f;
     int nan = 0;
+    int64_t imx = 0;
     for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
         const float d = fabsf(a[i] - b[i]);
-        nan += !(d == d);
-        mx   = d == d ? fmaxf(mx, d) : mx;
-        sum += d == d ? d : 0.0f;
-        ref  = fmaxf(ref, fabsf(b[i]));
+        if (!(d == d)) {
+            nan++;
+            continue;
+        }
+        if (d > mx) {
+            mx  = d;
+            imx = i;
+        }
+        d2 += d*d;
+        r2 += b[i]*b[i];
     }
     atomicMax((int *) &out[0], __float_as_int(mx));
-    atomicAdd(&out[1], sum);
+    atomicAdd(&out[1], d2);
     atomicAdd((int *) &out[2], nan);
-    atomicMax((int *) &out[3], __float_as_int(ref));
+    atomicAdd(&out[3], r2);
+    atomicMax(worst, ((unsigned long long) __float_as_uint(mx) << 32) | (unsigned long long) imx);
 }
 
 static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1069,21 +1077,29 @@ static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, 
         const char * e = getenv("GGML_HIP_QSA_UNION_CHECK");
         return e != nullptr && atoi(e) != 0;
     }();
-    if (check) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (check && cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
         const int64_t n = ggml_nelements(dst);
         ggml_cuda_pool_alloc<float> mine(ctx.pool(), n);
-        ggml_cuda_pool_alloc<float> stats(ctx.pool(), 4);
+        ggml_cuda_pool_alloc<float> stats(ctx.pool(), 6);
         CUDA_CHECK(cudaMemcpyAsync(mine.get(), dst->data, n*sizeof(float), cudaMemcpyDeviceToDevice, stream));
         ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
-        CUDA_CHECK(cudaMemsetAsync(stats.get(), 0, 4*sizeof(float), stream));
-        qsa_union_diff<<<256, 256, 0, stream>>>(mine.get(), (const float *) dst->data, n, stats.get());
-        float h[4];
+        CUDA_CHECK(cudaMemsetAsync(stats.get(), 0, 6*sizeof(float), stream));
+        qsa_union_diff<<<256, 256, 0, stream>>>(mine.get(), (const float *) dst->data, n, stats.get(),
+            (unsigned long long *) (stats.get() + 4));
+        float h[6];
         CUDA_CHECK(cudaMemcpyAsync(h, stats.get(), sizeof(h), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         int nan;
         memcpy(&nan, &h[2], sizeof(int));
-        GGML_LOG_INFO("qsa_union_check %s lists %lld n_res %lld K cells %lld: max |d| %.3e mean |d| %.3e nan %d max |ref| %.3e\n",
-            dst->name, (long long) n_slices, (long long) n_res, (long long) K->ne[1], h[0], h[1]/n, nan, h[3]);
+        unsigned long long w;
+        memcpy(&w, &h[4], sizeof(w));
+        const int64_t iw = (int64_t) (w & 0xFFFFFFFFull);
+        // dst [256, n_head, 4, lists]
+        const int64_t nh = Q->ne[2];
+        GGML_LOG_INFO("qsa_union_check %s lists %lld n_res %lld K cells %lld: max |d| %.3e nmse %.3e nan %d at list %lld query %lld head %lld\n",
+            dst->name, (long long) n_slices, (long long) n_res, (long long) K->ne[1], h[0], h[3] > 0 ? h[1]/h[3] : 0.0, nan,
+            (long long) (iw/(256*nh*4)), (long long) (iw/(256*nh) % 4), (long long) (iw/256 % nh));
     }
 }
 
