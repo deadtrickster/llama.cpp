@@ -482,6 +482,8 @@ private:
         ggml_backend_t prof_backend[16] = {};
         int     prof_n = 0;
         bool    prof_on = false;
+        int     prof_reject = 0;
+        const char * prof_reject_op = nullptr;
 
         void reset() {
             ids = nullptr;
@@ -491,6 +493,8 @@ private:
                 prof_us[i]    = 0;
                 prof_bytes[i] = 0;
             }
+            prof_reject    = 0;
+            prof_reject_op = nullptr;
         }
     };
 
