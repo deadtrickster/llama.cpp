@@ -2097,36 +2097,59 @@ void llm_graph_context::offload_split_backends(int il, const ggml_tensor * up, c
         }
     }
 
-    // LLAMA_OFFLOAD_SPLIT_DEVS=a,b: the GPU indices among the GPU backends (default 0,1)
+    // LLAMA_OFFLOAD_SPLIT_DEVS=a,b: GPU indices among the GPU backends, or "cpu" (default 0,1)
+    // the first part is enqueued first, so with pinned experts a GPU part uploads while a CPU part computes: put the GPU first
     static const std::pair<int, int> devs = [] {
-        int a = 0, b = 1;
+        int dev[2] = { 0, 1 };
         const char * env = getenv("LLAMA_OFFLOAD_SPLIT_DEVS");
         if (env != nullptr) {
-            sscanf(env, "%d,%d", &a, &b);
+            const std::string str = env;
+            const size_t comma = str.find(',');
+            const std::string part[2] = { str.substr(0, comma), comma == std::string::npos ? "" : str.substr(comma + 1) };
+            for (int p = 0; p < 2; ++p) {
+                dev[p] = part[p] == "cpu" ? -1 : atoi(part[p].c_str());
+            }
         }
-        return std::make_pair(a, b);
+        return std::make_pair(dev[0], dev[1]);
     }();
-
-    ggml_backend_t gpus[2] = { nullptr, nullptr };
-    int n_gpu = 0;
-    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
-        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
-        if (ggml_backend_dev_type(ggml_backend_get_device(b)) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-            continue;
-        }
-        if (n_gpu == devs.first) {
-            gpus[0] = b;
-        }
-        if (n_gpu == devs.second) {
-            gpus[1] = b;
-        }
-        n_gpu++;
-    }
-    if (gpus[0] == nullptr || gpus[1] == nullptr || gpus[0] == gpus[1]) {
+    // LLAMA_OFFLOAD_SPLIT_MIN: the smallest ubatch that is split (default 32)
+    static const int64_t split_min = [] {
+        const char * env = getenv("LLAMA_OFFLOAD_SPLIT_MIN");
+        return env != nullptr ? (int64_t) atoll(env) : (int64_t) 32;
+    }();
+    if (n_tokens < split_min) {
         return;
     }
 
-    // only the ubatches that the scheduler would offload to a GPU
+    ggml_backend_t parts[2] = { nullptr, nullptr };
+    int n_gpu = 0;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_get_device(b));
+        if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            for (int p = 0; p < 2; ++p) {
+                if ((p == 0 ? devs.first : devs.second) == -1) {
+                    parts[p] = b;
+                }
+            }
+            continue;
+        }
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        if (n_gpu == devs.first) {
+            parts[0] = b;
+        }
+        if (n_gpu == devs.second) {
+            parts[1] = b;
+        }
+        n_gpu++;
+    }
+    if (parts[0] == nullptr || parts[1] == nullptr || parts[0] == parts[1]) {
+        return;
+    }
+
+    // two GPUs: only the ubatches that the scheduler would offload to a GPU
     ggml_tensor probe = {};
     probe.op    = GGML_OP_MUL_MAT_ID;
     probe.type  = GGML_TYPE_F32;
@@ -2134,11 +2157,11 @@ void llm_graph_context::offload_split_backends(int il, const ggml_tensor * up, c
     probe.ne[1] = 1;
     probe.ne[2] = n_tokens;
     probe.ne[3] = 1;
-    if (!ggml_backend_offload_op(gpus[0], &probe) || !ggml_backend_offload_op(gpus[1], &probe)) {
+    if (devs.first >= 0 && devs.second >= 0 && (!ggml_backend_offload_op(parts[0], &probe) || !ggml_backend_offload_op(parts[1], &probe))) {
         return;
     }
-    out[0] = gpus[0];
-    out[1] = gpus[1];
+    out[0] = parts[0];
+    out[1] = parts[1];
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm_id(
