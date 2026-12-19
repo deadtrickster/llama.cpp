@@ -289,6 +289,10 @@ public:
         // stop early: the workers give their slots back and the stream is finished. Called by the destructor
         void cancel();
 
+        // [shard] whether next() would return without waiting: the group is read, the read failed, or it is over.
+        // A sliced install over the network asks this so the loop never waits on the wire
+        bool ready();
+
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
 
