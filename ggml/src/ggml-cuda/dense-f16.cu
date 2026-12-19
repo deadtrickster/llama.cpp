@@ -19,6 +19,9 @@
 #include "common-reduce.cuh"
 #include "common.cuh"
 #include "dense-f16.cuh"
+#if defined(GGML_USE_HIP)
+#include "w8a8-gufo.cuh"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -818,6 +821,15 @@ static bool strata_dense_q8act() {
     return on;
 }
 
+// GGML_HIP_DENSE_W8A8=1 (with STRATA_DENSE + Q8ACT): narrow or short-K Q8_0 prompt GEMMs (hc_down, the shared
+// expert) on Gufo's int8 WMMA GEMM over activations quantized like q8_1 (w8a8-gufo.cuh)
+static bool dense_w8a8_enabled() {
+    static const bool on = env_flag_on("GGML_HIP_DENSE_W8A8") && env_flag_on("GGML_HIP_STRATA_DENSE") &&
+                           env_flag_on("GGML_HIP_STRATA_DENSE_Q8ACT");
+    return on;
+}
+
+
 // GGML_HIP_HC_NORM_XF16: a producer that already holds the activations (the fused HC norm) writes the
 // q8-rounded f16 copy the STRATA_DENSE GEMM would convert, and leaves it here for the next matmul over
 // the same src1. One slot per device; the matmul consumes it or a newer producer replaces it.
@@ -828,6 +840,7 @@ struct dense_x_slot {
     int64_t      K   = 0;
     _Float16 *   buf = nullptr;
     size_t       cap = 0;
+    bool         tiled = false; // GGML_HIP_DENSE_W8A8: buf holds Gufo's tiled Q8 activations, not f16 rows
 };
 
 static dense_x_slot & dense_x_slot_for(int device) {
@@ -851,8 +864,9 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
         return nullptr;
     }
     dense_x_slot & sl = dense_x_slot_for(ctx.device);
-    *ld = K + 64;
-    const size_t need = (size_t) M * (size_t) *ld * sizeof(_Float16);
+    sl.tiled = dense_w8a8_enabled() && M >= 128;
+    *ld = sl.tiled ? 0 : K + 64;
+    const size_t need = sl.tiled ? (size_t) w8a8_gufo::tiled_bytes(M, K) : (size_t) M * (size_t) *ld * sizeof(_Float16);
     if (sl.cap < need) {
         if (sl.buf) {
             CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
@@ -865,6 +879,15 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
     sl.M   = M;
     sl.K   = K;
     return sl.buf;
+#endif
+}
+
+bool ggml_cuda_dense_x_tiled(int device) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(device);
+    return false;
+#else
+    return dense_x_slot_for(device).tiled;
 #endif
 }
 
@@ -974,6 +997,47 @@ static int strata_dense_split(int64_t N, int64_t K) {
 }
 #endif // DENSE_F16_GFX11_HOST
 
+#if DENSE_F16_GFX11_HOST
+// the Q8_0 shapes GGML_HIP_DENSE_W8A8 takes: narrow long-K (hc_down N 320 K 10240) and short-K (shared expert down
+// K 640); GGML_HIP_DENSE_W8A8_ALL=1 takes every Q8_0 shape, for measuring
+static bool dense_w8a8_route(int64_t N, int64_t K) {
+    static const bool all = env_flag_on("GGML_HIP_DENSE_W8A8_ALL");
+    return all || (N <= 512 && K >= 8192) || K <= 1024;
+}
+
+// a Q8_0 x F32 MUL_MAT on the W8A8 GEMM; activations from the producer's tiled slot or quantized here
+static bool dense_w8a8_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
+    const int64_t ldx = src1->nb[1] / sizeof(float);
+    const int64_t ldy = dst->nb[1] / sizeof(float);
+    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    const bool from_slot = sl.tiled && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K;
+    if (!from_slot && (!dense_w8a8_enabled() || M < 128 || !dense_w8a8_route(N, K))) {
+        return false;
+    }
+    if (K % 32 != 0 || src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) ||
+            ldx % 4 != 0 || dst->nb[0] != sizeof(float) || ldy % 4 != 0 || ((uintptr_t) dst->data) % 16 != 0) {
+        GGML_ASSERT(!from_slot && "DENSE_W8A8: the tiled slot's consumer cannot run W8A8");
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> xq(ctx.pool());
+    const void * x_tiled = sl.buf;
+    if (from_slot) {
+        sl.src = nullptr;
+    } else {
+        GGML_ASSERT(ggml_cuda_hc_xn_find(ctx.device, src1->data) == nullptr && "HC_XN_SKIP: the GEMM over xn has no tiled copy");
+        xq.alloc(w8a8_gufo::tiled_bytes(M, K));
+        w8a8_gufo::quantize((const float *) src1->data, ldx, xq.get(), M, K, stream);
+        x_tiled = xq.get();
+    }
+    dense_log("strata-dense", N, K, M, from_slot ? "w8a8-slot" : "w8a8", (unsigned) ((M + 127) / 128));
+    w8a8_gufo::launch(src0->data, nullptr, x_tiled, (float *) dst->data, M, N, K, ldy, stream);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif // DENSE_F16_GFX11_HOST
+
 bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !DENSE_F16_GFX11_HOST
     GGML_UNUSED(ctx);
@@ -1022,6 +1086,9 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     const ggml_prec psrc1 = ggml_prec_get_src(dst, 1);
     if (dst->op != GGML_OP_MUL_MAT || (psrc1 != GGML_PREC_UNDEFINED && psrc1 != GGML_PREC_F16)) {
         return false;
+    }
+    if (!w_f32 && strata && strata_dense_q8act() && dense_w8a8_mul_mat(ctx, src0, src1, dst)) {
+        return true;
     }
     if (!w_f32 && !strata && !strata_dense_all() && !(N >= 6144 || (N >= 2048 && K <= 1024))) {
         return false;
@@ -1412,6 +1479,14 @@ bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tens
     const int64_t ldx = x->nb[1] / sizeof(float);
     const int64_t ld  = K + 64;
     cudaStream_t stream = ctx.stream();
+    if (dense_w8a8_enabled() && M >= 128 && K % 32 == 0 && ldx % 4 == 0) {
+        ggml_cuda_pool_alloc<char> xq(ctx.pool(), w8a8_gufo::tiled_bytes(M, K));
+        w8a8_gufo::quantize((const float *) x->data, ldx, xq.get(), M, K, stream);
+        dense_log("strata-dense-gu", N, K, M, "w8a8-gu", (unsigned) ((M + 127) / 128));
+        w8a8_gufo::launch(wg->data, wu->data, xq.get(), (float *) glu->data, M, N, K, N, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
     const int64_t n8 = M * K / 8;
     cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
