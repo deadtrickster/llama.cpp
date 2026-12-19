@@ -853,6 +853,24 @@ struct common_params {
     // release adopt that file instead of writing the same conversation a second time one second later. One record
     // per turn instead of two: the second one is a full state plus a trail, and it supersedes the first
     bool cache_record_at_tip = false;
+    // [shard] "path": records are keyed by the model's path and mtime. "content": by the GGUF headers and sampled
+    // tensor bytes (or a <model>.cache-id sidecar), so a copy at another path or mtime reads the same records.
+    // Records under the path key stay readable
+    std::string cache_model_key = "path";
+    // [shard] read-only record endpoints for peers, one listener per HOST:PORT (a Thunderbolt address)
+    std::vector<std::string> cache_serve;
+    // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here
+    bool cache_serve_ingest = false;
+    // [shard] another box's --cache-serve endpoint: its records are matched on a miss and streamed into RAM
+    std::vector<std::string> cache_peer_url;
+    // [shard] a conversation restored from a --cache-peer-url box is written by that box: this one forwards
+    bool cache_peer_forward = false;
+    // [tip] write tip records (reply-end tail, idle seated conversations) under a disk-write budget
+    bool    cache_tip_records       = false;
+    int32_t cache_tip_budget_mib    = 2048;
+    int32_t cache_tip_window_s      = 600;
+    float   cache_tip_mib_per_token = 0.0f;
+    int32_t cache_tip_idle_s        = 30;
     // [wear] a conversation the disk already covers is released with only the rows past its record, and nothing at
     // all when the record is as long. Off: every release copies the state whole however much of it is already on
     // disk, and the tier writes that whole copy out again when it evicts it

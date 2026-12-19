@@ -593,6 +593,8 @@ enum server_l2_wear_trigger : int {
     L2_WEAR_SHUTDOWN,     // the server is going: every tier flushes
     L2_WEAR_MIRROR,       // a resident entry that already has its record
     L2_WEAR_CHUNK,        // rows a prefill chunk put in the packs, with no record
+    L2_WEAR_TIP,          // [tip] a tip record under the --cache-tip-budget-mib budget
+    L2_WEAR_INGEST,       // [shard] a record another box forwarded for a conversation this box owns
     L2_WEAR_TRIGGER_COUNT,
 };
 

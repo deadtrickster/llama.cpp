@@ -173,6 +173,10 @@ public:
     // logged, never deleted: files of another version are not ours to interpret
     bool open(std::string & err);
 
+    // [shard] other keys this model's packs were named by (the path key under --cache-model-key content): read and
+    // punched like the store's own, never appended to. Set before open()
+    void set_aliases(std::vector<std::string> keys) { aliases_ = std::move(keys); }
+
     // index what the directory gained since open(): the packs that appeared, and the journal bytes appended to the
     // ones this store already held. For a read-only store over a directory another process keeps writing, where a
     // full open() would replay every journal again for one new group. Returns how many groups were added
@@ -419,6 +423,9 @@ private:
 
         int refs = 0;
 
+        // [shard] found in a pack named by an alias key: readable, not counted as held by a writable store
+        bool alias = false;
+
         // a group that a record has named at least once. refs alone cannot tell a dead group from one that is
         // mid-write - both sit at zero - and punching the second one deletes a conversation that is being
         // written right now. mark_seeded() says which zero-reference entries are dead, ref() marks the rest
@@ -431,6 +438,7 @@ private:
     };
 
     struct pack {
+        std::string key;        // [shard] the key the pack is named by: model_key_, or an alias read but not appended to
         std::string path;       // pkp-<model_key>-<seq>.pack
         std::string journal;    // pkp-<model_key>-<seq>.log
         uint64_t    seq   = 0;
@@ -485,6 +493,11 @@ private:
     // walk a journal into the index, from byte `from`, giving entries the pack slot `pack_index`. `quiet` is a tail
     // another process is still writing: a short record there is expected and is read again by the next refresh
     size_t replay(pack & p, uint64_t from, int pack_index, bool quiet);
+
+    bool held_(const cache_group_id & key) const;
+    void index_put(entry e);
+    bool parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const;
+    std::vector<std::string> aliases_;
 
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
     static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix);
