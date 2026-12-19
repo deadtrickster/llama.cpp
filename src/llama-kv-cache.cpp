@@ -2442,12 +2442,23 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_pad_cells(uint32_t n_tokens) {
+    // LLAMA_DECODE_PAD=<cells>: n_kv of ubatches of <= 8 tokens (decode, verify, draft) is padded to this multiple of 256,
+    // so their graphs keep their shapes, and their captured device graphs, for that many cells instead of 256
+    static const uint32_t pad = [] {
+        const char * e = getenv("LLAMA_DECODE_PAD");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return v > 256 ? (uint32_t) GGML_PAD(v, 256) : 256u;
+    }();
+    return n_tokens <= 8 ? pad : 256u;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = llama_kv_pad_cells((uint32_t) sinfo.size());
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -2530,7 +2541,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    const uint32_t n_pad_cur = llama_kv_pad_cells(ubatch.n_tokens);
 
     uint32_t n_max = 0;
 
