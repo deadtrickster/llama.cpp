@@ -211,6 +211,49 @@ static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
     return t;
 }
 
+// LLAMA_QWEN4EXP_GDN_BA_STACK=1: the GDN beta and alpha weights (F32, separate in the GGUF) stacked into one [n_in,
+// 2 * n_v_heads] copy, so a ubatch reads its input once for both (Gufo's stacked alpha/beta GEMM). Built once per
+// layer, beside the weights on the same buffer type; nullptr when off or not applicable.
+static ggml_tensor * qwen4exp_ba_stack(ggml_tensor * beta, ggml_tensor * alpha) {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_GDN_BA_STACK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!on || beta == nullptr || alpha == nullptr || beta->type != GGML_TYPE_F32 || alpha->type != GGML_TYPE_F32 ||
+            beta->buffer == nullptr || alpha->buffer == nullptr || beta->data == nullptr || alpha->data == nullptr ||
+            !ggml_is_contiguous(beta) || !ggml_is_contiguous(alpha) || ggml_n_dims(beta) != 2 || ggml_n_dims(alpha) != 2 ||
+            beta->ne[0] != alpha->ne[0] || ggml_backend_buffer_get_type(beta->buffer) != ggml_backend_buffer_get_type(alpha->buffer)) {
+        return nullptr;
+    }
+    struct stack_t {
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_tensor *         w   = nullptr;
+    };
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, stack_t> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(beta);
+    if (it != cache.end()) {
+        return it->second.w;
+    }
+    stack_t & c = cache[beta];
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    c.ctx = ggml_init(ip);
+    ggml_tensor * t = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, beta->ne[0], beta->ne[1] + alpha->ne[1]);
+    ggml_format_name(t, "%s.ba_stack", beta->name);
+    c.buf = ggml_backend_alloc_ctx_tensors_from_buft(c.ctx, ggml_backend_buffer_get_type(beta->buffer));
+    if (c.buf == nullptr) {
+        return nullptr;
+    }
+    std::vector<uint8_t> rows(ggml_nbytes(t));
+    ggml_backend_tensor_get(beta, rows.data(), 0, ggml_nbytes(beta));
+    ggml_backend_tensor_get(alpha, rows.data() + ggml_nbytes(beta), 0, ggml_nbytes(alpha));
+    ggml_backend_tensor_set(t, rows.data(), 0, rows.size());
+    c.w = t;
+    return t;
+}
+
 static const llama_model & qwen4exp_shared_model(const llama_cparams & cparams, const llama_model & model, const char * name) {
     if (cparams.ctx_other == nullptr) {
         throw std::runtime_error(format("QWEN4EXP MTP: this draft head has no '%s' of its own; "
@@ -1669,9 +1712,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
-    if (model.layers[il].ssm_beta_alpha_cat) {
+    ggml_tensor * ba_w  = model.layers[il].ssm_beta_alpha_cat;
+    if (!ba_w) {
+        ba_w = qwen4exp_ba_stack(model.layers[il].ssm_beta, model.layers[il].ssm_alpha);
+    }
+    if (ba_w) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+        ggml_tensor * ba = build_lora_mm(ba_w, cur);
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,

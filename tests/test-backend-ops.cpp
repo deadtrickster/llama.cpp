@@ -14450,6 +14450,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 4096, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 333, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 20, 100, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 96, 4096, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 96, 77, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 300, true, true));
     test_cases.emplace_back(new test_hc_mix(2560, 4096));
     test_cases.emplace_back(new test_hc_mix(2560, 300));
@@ -18763,6 +18765,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (const int64_t n_tok : {2048, 4096}) {
             test_cases.emplace_back(new test_gdn_prologue(16, 3, n_tok, 1, false, false, false));
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, n_tok, 2560, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 96, n_tok, 2560, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_shexp_gu(2560, 640, n_tok));
             test_cases.emplace_back(new test_hc_mix(2560, n_tok));
         }
