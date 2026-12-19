@@ -6038,6 +6038,11 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             cache_group_bytes buf;
             std::string       why;
 
+            // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
+            if (deadline_us != nullptr && !job.rows->ready()) {
+                return false;
+            }
+
             if (!job.rows->next(i, buf, why)) {
                 if (!why.empty()) {
                     job.rows->cancel();
@@ -6196,6 +6201,10 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     size_t            i = 0;
                     cache_group_bytes buf;
                     std::string       why;
+
+                    if (deadline_us != nullptr && !job.rows_dft->ready()) {
+                        return false;
+                    }
 
                     if (!job.rows_dft->next(i, buf, why)) {
                         if (!why.empty()) {

@@ -1988,6 +1988,16 @@ int64_t cache_pack_store::stream::wall_us() const {
     return (done_us_ != 0 ? done_us_ : cache_pack_store::now_us()) - began_us_;
 }
 
+bool cache_pack_store::stream::ready() {
+    if (!started_ || turn_ >= want_.size()) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+
+    return slots_[turn_ % slots_.size()].state == 2 || failed_ || stop_;
+}
+
 bool cache_pack_store::stream::next(size_t & i, cache_group_bytes & buf, std::string & err) {
     if (!started_) {
         err = err_.empty() ? "the read is not running" : err_;
