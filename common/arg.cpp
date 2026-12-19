@@ -2427,6 +2427,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-peer-ckpt"}, "N",
+        "[shard] a restore from another box fetches only the N deepest checkpoint states its record names; a turn "
+        "that continues the conversation resumes at the tip. -1 = all (default: 1)",
+        [](common_params & params, int value) {
+            params.cache_peer_ckpt = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tip-records"},
         "[tip] write a record at the conversation's tip at the end of a reply and once a seated conversation is "
         "idle, while the disk writes of the last --cache-tip-window-s stay under --cache-tip-budget-mib "

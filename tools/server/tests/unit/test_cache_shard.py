@@ -268,3 +268,38 @@ def test_idle_seated_conversation_gets_a_tip_record(tmp_path):
                                        "--cache-tip-window-s", "1"], idle_s=3.0)
     assert "tip record refused" in log
     assert "tip record of an idle conversation" in log
+
+
+def test_takeover_moves_the_writer_and_releases_the_old_copy(tmp_path):
+    owner_dir = str(tmp_path / "owner")
+    new_dir = str(tmp_path / "new")
+    write_record(owner_dir, str(tmp_path / "w.log"))
+    before = records(owner_dir)
+    taken = max(before, key=lambda r: int(os.path.basename(r).split("-")[-2]))
+
+    port = free_port()
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"),
+                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+    owner.start()
+    try:
+        new = make_server(new_dir, str(tmp_path / "new.log"),
+                          ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"])
+        new.start()
+        try:
+            res = new.make_request("POST", "/completion", data={
+                "prompt": PROMPT, "n_predict": 1, "cache_prompt": True},
+                headers={"X-Cache-Owner": f"http://127.0.0.1:{port}", "X-Cache-Takeover": "1"})
+            assert res.status_code == 200
+            assert res.body["timings"]["cache_n"] > 0, f"the takeover did not restore from the owner: {res.body}"
+
+            deadline = time.time() + 20
+            while time.time() < deadline and (not records(new_dir) or os.path.exists(taken)):
+                time.sleep(0.2)
+        finally:
+            new.stop()
+    finally:
+        owner.stop()
+
+    assert records(new_dir), "the new owner wrote no record of its own"
+    assert not os.path.exists(taken), f"the old owner kept the record it handed over: {records(owner_dir)}"
+    assert "released" in log_text(str(tmp_path / "owner.log"))

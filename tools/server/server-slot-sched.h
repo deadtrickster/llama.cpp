@@ -489,6 +489,7 @@ struct server_prompt_cache {
     // [shard] the owner's side: a forwarded body (on the serving thread), and its records indexed on the loop
     int  ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read, std::string & reply);
     void poll_ingest();
+    void poll_release();
 
     struct ingested {
         std::string                 path;
@@ -692,6 +693,9 @@ struct server_prompt_cache {
 
     // [shard] a conversation restored from another box's records is forwarded to that box instead of written here
     bool peer_forward = false;
+
+    // [shard] how many named checkpoint states a restore over the network fetches, deepest first. -1 = all
+    int32_t peer_ckpt_max = 1;
 
     // an mmproj is loaded: needed to deserialize prompt tokens out of a spill file header, since
     // media chunks are only valid with one
@@ -1201,6 +1205,22 @@ struct server_prompt_cache {
     // the entry that was installed came from a peer's directory: the rows are a peer's, so nothing here names
     // them and the seat's write-through copies its windows into this replica's own store
     bool loaded_from_peer = false;
+    // [shard] the record the last install came from
+    std::string loaded_spill_path;
+
+    // [shard] a takeover's record: once it lands here, the old owner is told to drop the record it was taken from
+    struct release_req {
+        std::string owner;  // http://HOST:PORT/dN
+        std::string record; // its path there
+    };
+    release_req next_release;
+
+    // [shard] the owner's side of a release: record names to drop, and the token prefixes this box no longer writes
+    std::mutex               release_mtx;
+    std::vector<std::string> release_pending;
+    std::vector<std::pair<int64_t, server_tokens>> released;
+    int  release(const std::string & name, std::string & reply);
+    bool is_released(const server_prompt & prompt) const;
     std::vector<cache_group_id> loaded_draft_groups;
 
     // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows
