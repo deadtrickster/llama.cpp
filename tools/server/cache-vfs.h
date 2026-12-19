@@ -55,9 +55,31 @@ struct cache_vfs_counters {
     std::atomic<uint64_t> us{0};
     std::atomic<uint64_t> failures{0};
     std::atomic<uint64_t> bytes_sent{0};
+    // [wire] what fetched bytes cost on the wire, and the time spent decompressing them
+    std::atomic<uint64_t> bytes_wire{0};
+    std::atomic<uint64_t> us_unz{0};
+    // [wire] the serving side: raw bytes compressed, compressed bytes sent, time spent compressing
+    std::atomic<uint64_t> served_raw{0};
+    std::atomic<uint64_t> served_wire{0};
+    std::atomic<uint64_t> us_z{0};
 };
 
 cache_vfs_counters & cache_vfs_stats();
+
+// [wire] byte-shuffle + zstd-1 on fetches, negotiated per request: a reader that has it on asks, a server that has
+// it on answers compressed. Disk formats do not change. False when the build has no zstd
+bool cache_vfs_set_compress(bool on);
+bool cache_vfs_compress_built();
+
+// [stripe] another URL of the same peer (e.g. its LAN address beside its Thunderbolt one). Reads to `base` are
+// spread over every path by measured throughput; a path that fails is skipped for a few seconds
+void cache_vfs_add_path(const std::string & base, const std::string & alt);
+
+// [stripe] a remote read past 16 MiB runs as up to n parallel range requests (1 = one request, the default)
+void cache_vfs_set_streams(int n);
+
+// [stripe] bytes, wire bytes and busy time per path, one line
+std::string cache_vfs_path_summary();
 
 // [shard] cap the bytes this box moves over the network for the tier, MB/s (0 = no cap). A transfer that would
 // pass it waits on its own thread; reads of a header or a listing (under 1 MiB) are never held

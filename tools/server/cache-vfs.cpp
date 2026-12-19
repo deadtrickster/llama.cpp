@@ -16,8 +16,14 @@
 
 #if !defined(_WIN32)
 #  include <fcntl.h>
+#  include <sys/resource.h>
 #  include <sys/stat.h>
+#  include <sys/syscall.h>
 #  include <unistd.h>
+#endif
+
+#if defined(LLAMA_CACHE_ZSTD)
+#  include <zstd.h>
 #endif
 
 static constexpr const char * VFS_SCHEME = "http://";
@@ -120,6 +126,79 @@ static void vfs_mark_down(const std::string & base) {
     g_down_until[base] = vfs_now_us() + 5 * 1000 * 1000;
 }
 
+//
+// [stripe] the paths to one peer: its base URL and any --cache-peer-alt. A read goes to the path that would finish
+// it first, judged by the bytes each path has in flight and the rate it delivered while busy
+//
+
+struct vfs_path {
+    std::string url;
+    uint64_t    inflight   = 0;   // bytes asked for and not yet in
+    int         n_inflight = 0;
+    int64_t     busy_since = 0;
+    double      bytes_done = 0;   // raw bytes delivered, decayed
+    double      busy_us    = 0;   // time with at least one request in flight, decayed
+    uint64_t    total      = 0;
+    uint64_t    wire       = 0;
+};
+
+static std::mutex                                     g_paths_mtx;
+static std::map<std::string, std::vector<vfs_path>>   g_paths;
+static int                                            g_streams  = 1;
+static std::atomic<bool>                              g_compress{false};
+
+void cache_vfs_add_path(const std::string & base, const std::string & alt) {
+    std::lock_guard<std::mutex> lk(g_paths_mtx);
+    auto & v = g_paths[base];
+    if (v.empty()) {
+        v.push_back(vfs_path{});
+        v.back().url = base;
+    }
+    for (const auto & p : v) {
+        if (p.url == alt) {
+            return;
+        }
+    }
+    v.push_back(vfs_path{});
+    v.back().url = alt;
+}
+
+void cache_vfs_set_streams(int n) {
+    std::lock_guard<std::mutex> lk(g_paths_mtx);
+    g_streams = std::max(1, std::min(n, 32));
+}
+
+bool cache_vfs_compress_built() {
+#if defined(LLAMA_CACHE_ZSTD)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool cache_vfs_set_compress(bool on) {
+    g_compress = on && cache_vfs_compress_built();
+    return g_compress.load() == on;
+}
+
+std::string cache_vfs_path_summary() {
+    std::lock_guard<std::mutex> lk(g_paths_mtx);
+    std::string out;
+    for (const auto & kv : g_paths) {
+        if (kv.second.size() < 2) {
+            continue; // a peer with one path has nothing to compare
+        }
+        for (const auto & p : kv.second) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "%s%s %.1f MiB (wire %.1f) at %.0f MB/s", out.empty() ? "" : ", ",
+                     p.url.c_str(), p.total / 1048576.0, p.wire / 1048576.0,
+                     p.busy_us > 0 ? p.bytes_done / p.busy_us : 0.0);
+            out += buf;
+        }
+    }
+    return out;
+}
+
 // one keep-alive client per thread and owner: httplib's client is not shared between threads
 static httplib::Client & vfs_client(const std::string & base) {
     thread_local std::map<std::string, std::unique_ptr<httplib::Client>> clients;
@@ -138,26 +217,50 @@ static httplib::Client & vfs_client(const std::string & base) {
     return *c;
 }
 
+// every URL of a peer, its base first
+static std::vector<std::string> vfs_urls(const std::string & base) {
+    std::lock_guard<std::mutex> lk(g_paths_mtx);
+    const auto it = g_paths.find(base);
+    if (it == g_paths.end()) {
+        return { base };
+    }
+    std::vector<std::string> out;
+    for (const auto & p : it->second) {
+        out.push_back(p.url);
+    }
+    return out;
+}
+
 static bool vfs_get(const std::string & base, const std::string & route, std::string & body, int & status,
                     std::string & err) {
-    if (vfs_is_down(base)) {
+    bool tried = false;
+
+    for (const auto & url : vfs_urls(base)) {
+        if (vfs_is_down(url)) {
+            continue;
+        }
+        tried = true;
+
+        auto res = vfs_client(url).Get(route);
+
+        if (!res) {
+            err = url + route + ": " + httplib::to_string(res.error());
+            vfs_mark_down(url);
+            cache_vfs_stats().failures++;
+            continue;
+        }
+
+        status = res->status;
+        body   = std::move(res->body);
+
+        return true;
+    }
+
+    if (!tried) {
         err = base + " is down";
-        return false;
     }
 
-    auto res = vfs_client(base).Get(route);
-
-    if (!res) {
-        err = base + route + ": " + httplib::to_string(res.error());
-        vfs_mark_down(base);
-        cache_vfs_stats().failures++;
-        return false;
-    }
-
-    status = res->status;
-    body   = std::move(res->body);
-
-    return true;
+    return false;
 }
 
 int cache_vfs_dirs(const std::string & base, std::string & err) {
@@ -309,6 +412,277 @@ bool cache_vfs_stat(const std::string & path, uint64_t & size, int64_t * mtime) 
     return true;
 }
 
+//
+// [wire] the compressed form of a file range: frames of at most VFS_Z_FRAME raw bytes, each
+// [u32 raw][u32 len][u8 codec][u8 width][u16 0] then `len` bytes. Codec 0 is the raw bytes (what did not shrink),
+// codec 1 is zstd of the frame byte-shuffled at `width` (byte k of every element together)
+//
+
+static constexpr size_t   VFS_Z_FRAME = 1u << 20;
+static constexpr size_t   VFS_Z_HDR   = 12;
+static constexpr uint8_t  VFS_Z_RAW   = 0;
+static constexpr uint8_t  VFS_Z_ZSTD  = 1;
+
+static void vfs_shuffle(const char * src, char * dst, size_t n, size_t w) {
+    const size_t m = n / w;
+    for (size_t b = 0; b < w; ++b) {
+        char * o = dst + b * m;
+        for (size_t i = 0; i < m; ++i) {
+            o[i] = src[i * w + b];
+        }
+    }
+    std::memcpy(dst + m * w, src + m * w, n - m * w);
+}
+
+static void vfs_unshuffle(const char * src, char * dst, size_t n, size_t w) {
+    const size_t m = n / w;
+    for (size_t b = 0; b < w; ++b) {
+        const char * in = src + b * m;
+        for (size_t i = 0; i < m; ++i) {
+            dst[i * w + b] = in[i];
+        }
+    }
+    std::memcpy(dst + m * w, src + m * w, n - m * w);
+}
+
+// the compression work runs below the decode threads: a fetch must not take cycles from a box's own requests
+static void vfs_nice_thread() {
+#if defined(__linux__)
+    thread_local bool done = false;
+    if (!done) {
+        done = true;
+        setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 10);
+    }
+#endif
+}
+
+namespace {
+// the reader's side of a compressed range: frames are decoded into the caller's buffer as they arrive
+struct vfs_unz {
+    char *            dst  = nullptr;
+    size_t            n    = 0;
+    size_t            got  = 0;
+    size_t            wire = 0;
+    int64_t           us   = 0;
+    std::string       pend;
+    std::vector<char> tmp;
+    bool              bad  = false;
+
+    bool feed(const char * data, size_t len) {
+        wire += len;
+        pend.append(data, len);
+
+        size_t at = 0;
+
+        while (pend.size() - at >= VFS_Z_HDR) {
+            uint32_t raw = 0;
+            uint32_t clen = 0;
+            std::memcpy(&raw, pend.data() + at, 4);
+            std::memcpy(&clen, pend.data() + at + 4, 4);
+            const uint8_t codec = (uint8_t) pend[at + 8];
+            const uint8_t width = (uint8_t) pend[at + 9];
+
+            if (raw > VFS_Z_FRAME || got + raw > n || width == 0) {
+                bad = true;
+                return false;
+            }
+            if (pend.size() - at - VFS_Z_HDR < clen) {
+                break;
+            }
+
+            const char * src = pend.data() + at + VFS_Z_HDR;
+            const int64_t t0 = vfs_now_us();
+
+            if (codec == VFS_Z_RAW) {
+                if (clen != raw) {
+                    bad = true;
+                    return false;
+                }
+                std::memcpy(dst + got, src, raw);
+            } else if (codec == VFS_Z_ZSTD) {
+#if defined(LLAMA_CACHE_ZSTD)
+                thread_local ZSTD_DCtx * dctx = ZSTD_createDCtx();
+                tmp.resize(raw);
+                const size_t r = ZSTD_decompressDCtx(dctx, tmp.data(), raw, src, clen);
+                if (ZSTD_isError(r) || r != raw) {
+                    bad = true;
+                    return false;
+                }
+                vfs_unshuffle(tmp.data(), dst + got, raw, width);
+#else
+                bad = true;
+                return false;
+#endif
+            } else {
+                bad = true;
+                return false;
+            }
+
+            us  += vfs_now_us() - t0;
+            got += raw;
+            at  += VFS_Z_HDR + clen;
+        }
+
+        pend.erase(0, at);
+
+        return true;
+    }
+};
+}
+
+// the path a read of n bytes to `base` should take: the one that would finish it first. -1 when every path is down
+static int vfs_pick(const std::string & base, size_t n, const std::vector<char> & skip, std::string & url) {
+    std::lock_guard<std::mutex> lk(g_paths_mtx);
+
+    auto it = g_paths.find(base);
+    if (it == g_paths.end()) {
+        it = g_paths.emplace(base, std::vector<vfs_path>(1)).first;
+        it->second[0].url = base;
+    }
+
+    auto & v    = it->second;
+    int    best = -1;
+    double best_t = 0.0;
+
+    for (size_t i = 0; i < v.size(); ++i) {
+        if ((i < skip.size() && skip[i]) || vfs_is_down(v[i].url)) {
+            continue;
+        }
+        // a path not measured yet is taken to run at 1 GB/s until 4 MiB have come through it
+        const double rate = v[i].bytes_done >= (4u << 20) && v[i].busy_us > 0 ? v[i].bytes_done / v[i].busy_us : 1000.0;
+        const double t    = (double) (v[i].inflight + n) / std::max(rate, 1.0);
+        if (best < 0 || t < best_t) {
+            best   = (int) i;
+            best_t = t;
+        }
+    }
+
+    if (best >= 0) {
+        auto & p = v[best];
+        if (p.n_inflight++ == 0) {
+            p.busy_since = vfs_now_us();
+        }
+        p.inflight += n;
+        url = p.url;
+    }
+
+    return best;
+}
+
+static void vfs_done(const std::string & base, int i, size_t n, size_t got, size_t wire) {
+    std::lock_guard<std::mutex> lk(g_paths_mtx);
+
+    auto & p = g_paths[base][i];
+    p.inflight -= std::min<uint64_t>(p.inflight, n);
+    p.bytes_done += (double) got;
+    p.total += got;
+    p.wire  += wire;
+
+    if (--p.n_inflight == 0) {
+        p.busy_us += (double) (vfs_now_us() - p.busy_since);
+    }
+
+    // a rate that follows the link as it is now: the history halves past 2 GB
+    if (p.bytes_done > 2e9) {
+        p.bytes_done /= 2;
+        p.busy_us    /= 2;
+    }
+}
+
+// one range of a remote file into dst, over whichever of the peer's paths would finish it first; a path that fails
+// is skipped and the next one tried
+static bool vfs_pread_any(const std::string & base, const std::string & route_base, uint64_t off, size_t n,
+                          char * dst, std::string & err) {
+    const std::string route = route_base + "?off=" + std::to_string(off) + "&len=" + std::to_string(n);
+    const bool        ask_z = g_compress.load();
+    auto &            st    = cache_vfs_stats();
+
+    std::vector<char> skip;
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::string url;
+        const int   pi = vfs_pick(base, n, skip, url);
+
+        if (pi < 0) {
+            if (err.empty()) {
+                err = base + " is down";
+            }
+            return false;
+        }
+
+        if (skip.size() <= (size_t) pi) {
+            skip.resize(pi + 1, 0);
+        }
+        skip[pi] = 1;
+
+        const int64_t t0 = vfs_now_us();
+
+        size_t  got    = 0;
+        int     status = 0;
+        bool    z      = false;
+        vfs_unz unz;
+        unz.dst = dst;
+        unz.n   = n;
+
+        httplib::Headers hdrs;
+        if (ask_z) {
+            hdrs.emplace("X-Cache-Z", "1");
+        }
+
+        auto res = vfs_client(url).Get(route, hdrs,
+                [&](const httplib::Response & r) {
+                    status = r.status;
+                    z      = r.get_header_value("X-Cache-Z") == "1";
+                    return r.status == 200;
+                },
+                [&](const char * data, size_t len) {
+                    if (z) {
+                        return unz.feed(data, len);
+                    }
+                    if (got + len > n) {
+                        return false;
+                    }
+                    std::memcpy(dst + got, data, len);
+                    got += len;
+                    return true;
+                });
+
+        if (z) {
+            got = unz.got;
+        }
+
+        const size_t wire = z ? unz.wire : got;
+
+        vfs_done(base, pi, n, res && status == 200 && got == n ? got : 0, wire);
+
+        if (!res || status != 200 || got != n || (z && (unz.bad || !unz.pend.empty()))) {
+            if (!res && res.error() == httplib::Error::Connection) {
+                vfs_mark_down(url);
+            }
+
+            err = url + route + ": " + (!res ? httplib::to_string(res.error()) : "status " + std::to_string(status)) +
+                  ", " + std::to_string(got) + " of " + std::to_string(n) + " bytes" + (unz.bad ? " (bad frame)" : "");
+            st.failures++;
+
+            // a range the server does not have is not a path problem
+            if (res && status != 200) {
+                return false;
+            }
+            continue;
+        }
+
+        st.bytes += n;
+        st.bytes_wire += wire;
+        st.requests++;
+        st.us += (uint64_t) (vfs_now_us() - t0);
+        st.us_unz += (uint64_t) unz.us;
+
+        return true;
+    }
+
+    return false;
+}
+
 bool cache_vfs_pread(const std::string & path, uint64_t off, size_t n, void * dst, std::string & err) {
     if (n == 0) {
         return true;
@@ -334,53 +708,59 @@ bool cache_vfs_pread(const std::string & path, uint64_t off, size_t n, void * ds
         return false;
     }
 
-    if (vfs_is_down(base)) {
-        err = base + " is down";
-        return false;
-    }
-
     vfs_rate_wait(n);
 
-    const int64_t t0 = vfs_now_us();
+    const std::string route_base = "/cache/v1/file/" + std::to_string(d) + "/" + name;
 
-    const std::string route = "/cache/v1/file/" + std::to_string(d) + "/" + name + "?off=" + std::to_string(off) +
-                              "&len=" + std::to_string(n);
-
-    size_t got    = 0;
-    int    status = 0;
-
-    auto res = vfs_client(base).Get(route, httplib::Headers{},
-            [&](const httplib::Response & r) {
-                status = r.status;
-                return r.status == 200;
-            },
-            [&](const char * data, size_t len) {
-                if (got + len > n) {
-                    return false;
-                }
-                std::memcpy(static_cast<char *>(dst) + got, data, len);
-                got += len;
-                return true;
-            });
-
-    auto & st = cache_vfs_stats();
-
-    if (!res || status != 200 || got != n) {
-        if (!res && res.error() == httplib::Error::Connection) {
-            vfs_mark_down(base);
-        }
-
-        err = path + ": " + (!res ? httplib::to_string(res.error()) : "status " + std::to_string(status)) + ", " +
-              std::to_string(got) + " of " + std::to_string(n) + " bytes";
-        st.failures++;
-        return false;
+    int streams = 1;
+    {
+        std::lock_guard<std::mutex> lk(g_paths_mtx);
+        streams = g_streams;
     }
 
-    st.bytes += n;
-    st.requests++;
-    st.us += (uint64_t) (vfs_now_us() - t0);
+    constexpr size_t SPLIT = 16u << 20;
 
-    return true;
+    if (streams <= 1 || n <= SPLIT) {
+        return vfs_pread_any(base, route_base, off, n, static_cast<char *>(dst), err);
+    }
+
+    // [stripe] a big read as parallel ranges, each to the path that would finish it first
+    const size_t piece    = std::max<size_t>(4u << 20, (n + (size_t) streams * 2 - 1) / ((size_t) streams * 2));
+    const size_t n_pieces = (n + piece - 1) / piece;
+    const size_t n_thr    = std::min<size_t>((size_t) streams, n_pieces);
+
+    std::atomic<size_t> next{0};
+    std::atomic<bool>   failed{false};
+    std::mutex          err_mtx;
+
+    const auto work = [&] {
+        for (;;) {
+            const size_t i = next++;
+            if (i >= n_pieces || failed) {
+                return;
+            }
+            const size_t at  = i * piece;
+            const size_t len = std::min(piece, n - at);
+            std::string  e;
+            if (!vfs_pread_any(base, route_base, off + at, len, static_cast<char *>(dst) + at, e)) {
+                failed = true;
+                std::lock_guard<std::mutex> lk(err_mtx);
+                err = e;
+                return;
+            }
+        }
+    };
+
+    std::vector<std::thread> thr;
+    for (size_t t = 1; t < n_thr; ++t) {
+        thr.emplace_back(work);
+    }
+    work();
+    for (auto & t : thr) {
+        t.join();
+    }
+
+    return !failed;
 }
 
 // a seekable read of a remote file: small reads come out of a block it fetched, a read of a block or more goes
@@ -541,7 +921,16 @@ std::unique_ptr<std::istream> cache_vfs_istream(const std::string & path) {
 bool cache_vfs_post(const std::string & base, const std::string & route,
                     const std::vector<std::pair<const void *, size_t>> & pieces, int & status, std::string & reply,
                     std::string & err) {
-    if (vfs_is_down(base)) {
+    // the first path that is up: a forward is one body and goes whole down one link
+    std::string url;
+    for (const auto & u : vfs_urls(base)) {
+        if (!vfs_is_down(u)) {
+            url = u;
+            break;
+        }
+    }
+
+    if (url.empty()) {
         err = base + " is down";
         return false;
     }
@@ -573,12 +962,12 @@ bool cache_vfs_post(const std::string & base, const std::string & route,
 
     const int64_t t0 = vfs_now_us();
 
-    auto res = vfs_client(base).Post(route, total, provider, "application/octet-stream");
+    auto res = vfs_client(url).Post(route, total, provider, "application/octet-stream");
 
     if (!res) {
-        err = base + route + ": " + httplib::to_string(res.error());
+        err = url + route + ": " + httplib::to_string(res.error());
         if (res.error() == httplib::Error::Connection) {
-            vfs_mark_down(base);
+            vfs_mark_down(url);
         }
         cache_vfs_stats().failures++;
         return false;
@@ -707,6 +1096,86 @@ struct cache_vfs_server::impl {
                 res.status = 416;
                 return;
             }
+
+#if defined(LLAMA_CACHE_ZSTD)
+            // [wire] the reader asked and this box is willing: frames of shuffled zstd-1. Rows are f16, states f32
+            if (g_compress.load() && req.get_header_value("X-Cache-Z") == "1") {
+                const size_t width = name.rfind("pkp-", 0) == 0 ? 2 : 4;
+
+                res.set_header("X-Cache-Z", "1");
+                res.set_chunked_content_provider("application/octet-stream",
+                    [fd, off, len, width, at = (uint64_t) 0](size_t, httplib::DataSink & sink) mutable {
+                        if (at >= len) {
+                            sink.done();
+                            return true;
+                        }
+
+                        vfs_nice_thread();
+
+                        thread_local std::vector<char> raw;
+                        thread_local std::vector<char> shuf;
+                        thread_local std::vector<char> out;
+                        thread_local ZSTD_CCtx *       cctx = ZSTD_createCCtx();
+
+                        // a few frames per call: one write of each keeps the socket fed while the next compresses
+                        for (int k = 0; k < 4 && at < len; ++k) {
+                            const size_t n = (size_t) std::min<uint64_t>(VFS_Z_FRAME, len - at);
+                            raw.resize(n);
+
+                            size_t have = 0;
+                            while (have < n) {
+                                const ssize_t got = ::pread(fd, raw.data() + have, n - have, (off_t) (off + at + have));
+                                if (got <= 0) {
+                                    return false;
+                                }
+                                have += (size_t) got;
+                            }
+#if defined(POSIX_FADV_DONTNEED)
+                            ::posix_fadvise(fd, (off_t) (off + at), n, POSIX_FADV_DONTNEED);
+#endif
+                            const int64_t t0 = vfs_now_us();
+
+                            shuf.resize(n);
+                            vfs_shuffle(raw.data(), shuf.data(), n, width);
+
+                            out.resize(VFS_Z_HDR + ZSTD_compressBound(n));
+                            size_t  c     = ZSTD_compressCCtx(cctx, out.data() + VFS_Z_HDR, out.size() - VFS_Z_HDR,
+                                                              shuf.data(), n, 1);
+                            uint8_t codec = VFS_Z_ZSTD;
+
+                            if (ZSTD_isError(c) || c >= n) {
+                                std::memcpy(out.data() + VFS_Z_HDR, raw.data(), n);
+                                c     = n;
+                                codec = VFS_Z_RAW;
+                            }
+
+                            const uint32_t r32 = (uint32_t) n;
+                            const uint32_t c32 = (uint32_t) c;
+                            std::memcpy(out.data(), &r32, 4);
+                            std::memcpy(out.data() + 4, &c32, 4);
+                            out[8]  = (char) codec;
+                            out[9]  = (char) width;
+                            out[10] = 0;
+                            out[11] = 0;
+
+                            auto & st = cache_vfs_stats();
+                            st.us_z        += (uint64_t) (vfs_now_us() - t0);
+                            st.served_raw  += n;
+                            st.served_wire += VFS_Z_HDR + c;
+
+                            if (!sink.write(out.data(), VFS_Z_HDR + c)) {
+                                return false;
+                            }
+
+                            at += n;
+                        }
+
+                        return true;
+                    },
+                    [fd](bool) { ::close(fd); });
+                return;
+            }
+#endif
 
             res.set_content_provider((size_t) len, "application/octet-stream",
                 [fd, off](size_t offset, size_t length, httplib::DataSink & sink) {

@@ -662,6 +662,8 @@ struct server_sequence {
 
     // tokens the conversation's newest record names
     int wt_n_recorded = 0;
+    // [shard] the length of a tip record a takeover or a fallback wrote here: a release at that length adopts it
+    int wt_tip_at = 0;
 
     // mid-flight generation: non-null while a yielded task waits for a seat
     std::unique_ptr<const server_task> task;
@@ -1017,6 +1019,8 @@ struct server_slot {
 
     // tokens the conversation's newest record names, which is where the next one starts counting from
     int wt_n_recorded = 0;
+    // [shard] the length of a tip record a takeover or a fallback wrote here: a release at that length adopts it
+    int wt_tip_at = 0;
 
     // [shard] a takeover in progress: the old owner's directory and the record this seat was restored from
     std::string takeover_owner;
@@ -1033,7 +1037,8 @@ struct server_slot {
         // [wear] with --cache-record-at-tip the reply-end record already covers this conversation to its tip, so the
         // release offers the tier the depth that record reached rather than its own window-rounded cursor: that is
         // what makes the file adoptable, and the release then copies nothing a second time
-        const int n_written = (prompt_cache.record_at_tip || prompt_cache.tip_records) ? std::max(wt_n_tokens, wt_n_recorded) : wt_n_tokens;
+        const bool adopt     = prompt_cache.record_at_tip || prompt_cache.tip_records || (wt_tip_at > 0 && wt_tip_at == wt_n_recorded);
+        const int  n_written = adopt ? std::max(wt_n_tokens, wt_n_recorded) : wt_n_tokens;
 
         return prompt_state_save(prompt_cache, ctx_tgt, spec_off ? nullptr : ctx_dft, seq_id, prompt, n_written,
                 wt_groups.empty() ? nullptr : &wt_groups,
@@ -1712,6 +1717,8 @@ struct server_slot {
         wt_draft_groups.clear();
         s.wt_n_recorded = wt_n_recorded;
         wt_n_recorded   = 0;
+        s.wt_tip_at     = wt_tip_at;
+        wt_tip_at       = 0;
         s.wt_ckpt_depth = wt_ckpt_depth;   // and where the checkpoint interval has got to
         wt_ckpt_depth   = 0;
         s.wt_n_whole  = wt_n_whole;
@@ -1821,6 +1828,8 @@ struct server_slot {
         s.wt_draft_groups.clear();
         wt_n_recorded = s.wt_n_recorded;   // and the record the conversation's rows were named by
         s.wt_n_recorded = 0;
+        wt_tip_at     = s.wt_tip_at;
+        s.wt_tip_at   = 0;
         wt_ckpt_depth = s.wt_ckpt_depth;
         s.wt_ckpt_depth = 0;
         wt_n_whole    = s.wt_n_whole;
@@ -2461,6 +2470,14 @@ private:
     server_metrics metrics;
 
 public:
+    // [shard] X-Cache-Owner-Now for a request, read on the HTTP thread: "" unless --cache-peer-fallback moved it here
+    std::string cache_owner_now(const server_tokens & tokens, std::string & was) const {
+        if (!prompt_cache || !prompt_cache->peer_fallback) {
+            return std::string();
+        }
+        return prompt_cache->owner_now_for(tokens, was);
+    }
+
     // [fast-read] the pool's size and the cells its sequences hold, published at the end of every iteration. A
     // scrape during a long prefill otherwise waits for the loop: measured 1.5 s on /slots, which is one batch
     std::atomic<uint32_t> pool_size_pub{0};
@@ -3591,6 +3608,41 @@ private:
             prompt_cache->peer_forward = params_base.cache_peer_forward;
             prompt_cache->peer_ckpt_max = params_base.cache_peer_ckpt;
             cache_vfs_set_rate((double) params_base.cache_peer_mbps);
+            prompt_cache->peer_ckpt_lcp       = params_base.cache_peer_ckpt_lcp;
+            prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
+            prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
+            if (!params_base.cache_serve.empty()) {
+                prompt_cache->serve_url = "http://" + params_base.cache_serve[0];
+            }
+            if (params_base.cache_wire_zstd) {
+                if (cache_vfs_set_compress(true)) {
+                    SRV_INF("%s", " - L2: wire compression on: byte-shuffle + zstd-1 on fetches, asked and served\n");
+                } else {
+                    SRV_WRN("%s", " - L2: --cache-wire-zstd: this build has no zstd, fetches stay uncompressed\n");
+                }
+            }
+            cache_vfs_set_streams(params_base.cache_peer_streams);
+            for (const auto & spec : params_base.cache_peer_alt) {
+                std::vector<std::string> urls;
+                std::string cur;
+                for (char c : spec + ",") {
+                    if (c == ',') {
+                        while (!cur.empty() && cur.back() == '/') {
+                            cur.pop_back();
+                        }
+                        if (!cur.empty()) {
+                            urls.push_back(cur);
+                        }
+                        cur.clear();
+                    } else {
+                        cur += c;
+                    }
+                }
+                for (size_t i = 1; i < urls.size(); ++i) {
+                    cache_vfs_add_path(urls[0], urls[i]);
+                    SRV_INF(" - L2: peer %s also over %s\n", urls[0].c_str(), urls[i].c_str());
+                }
+            }
             prompt_cache->tip_records       = params_base.cache_tip_records;
             prompt_cache->tip_budget_bytes  = (size_t) params_base.cache_tip_budget_mib * 1024ull * 1024ull;
             prompt_cache->tip_window_us     = (int64_t) params_base.cache_tip_window_s * 1000 * 1000;
@@ -3988,10 +4040,14 @@ private:
     int seq_wt_written(const server_sequence & s) const {
         const int cursor   = s.slot != nullptr ? s.slot->wt_n_tokens   : s.wt_n_tokens;
         const int recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
+        const int tip_at   = s.slot != nullptr ? s.slot->wt_tip_at : s.wt_tip_at;
 
         // [wear] --cache-record-at-tip: a reply-end record reaches the conversation's tip, past the last whole window
         // the cursor counts, so that file is the one the release should take instead of writing the state again
-        return prompt_cache != nullptr && (prompt_cache->record_at_tip || prompt_cache->tip_records) ? std::max(cursor, recorded) : cursor;
+        // [shard] and so does the tip record a takeover or a fallback wrote
+        const bool adopt = prompt_cache != nullptr &&
+            (prompt_cache->record_at_tip || prompt_cache->tip_records || (tip_at > 0 && tip_at == recorded));
+        return adopt ? std::max(cursor, recorded) : cursor;
     }
 
     // the groups that written point was made of, or null when the conversation was written as whole states; the
@@ -9731,6 +9787,9 @@ private:
                 slot.wt_draft_groups = std::move(draft_groups);
                 if (rec.written) {
                     slot.wt_n_recorded = rec.n_recorded;
+                    if (takeover) {
+                        slot.wt_tip_at = rec.n_recorded;
+                    }
                 }
             }
         } else {
@@ -9847,12 +9906,12 @@ private:
                 continue;
             }
 
-            auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
+            const auto & prompt = seq_prompt(*s);
             if (prompt.tokens.empty() || prompt.tokens.has_media()) {
                 continue;
             }
 
-            int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
             const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
             const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
 
@@ -9860,51 +9919,178 @@ private:
                 continue;
             }
 
-            const int gt = prompt_cache->group_tokens;
-            auto & groups  = s->slot != nullptr ? s->slot->wt_groups : s->wt_groups;
-            auto & written = s->slot != nullptr ? s->slot->wt_n_tokens : s->wt_n_tokens;
-            auto & dgroups = s->slot != nullptr ? s->slot->wt_draft_groups : s->wt_draft_groups;
-            int  & depth   = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
+            if (seq_write_tip(*s, L2_WEAR_TIP) > 0) {
+                break; // one per pass
+            }
+        }
+    }
 
-            if (groups.size() != (size_t) written / (size_t) gt) {
-                groups.clear();
-                dgroups.clear();
+    // a record at the conversation's tip from an idle sequence, outside any budget check: the caller decided. The
+    // cursors move on a write; 0 = nothing staged (the record is there already, or could not be)
+    size_t seq_write_tip(server_sequence & seq, int trigger, bool * wrote_record = nullptr) {
+        server_sequence * s = &seq;
+        auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
+
+        int & recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
+        const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+
+        if (n <= 0 || recorded >= n) {
+            return 0;
+        }
+
+        const int gt = prompt_cache->group_tokens;
+        auto & groups  = s->slot != nullptr ? s->slot->wt_groups : s->wt_groups;
+        auto & written = s->slot != nullptr ? s->slot->wt_n_tokens : s->wt_n_tokens;
+        auto & dgroups = s->slot != nullptr ? s->slot->wt_draft_groups : s->wt_draft_groups;
+        int  & depth   = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
+
+        if (groups.size() != (size_t) written / (size_t) gt) {
+            groups.clear();
+            dgroups.clear();
+        }
+
+        std::vector<cache_group_id> out;
+        std::vector<cache_group_id> out_draft;
+        server_prompt_cache::wt_record rec;
+        rec.n_recorded = recorded;
+        int chosen = 0;
+
+        const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s->seq_id,
+                out, /*tail*/ true, 0, n / gt, dgroups, &out_draft, &rec, trigger, prompt_cache->ckpt_tokens,
+                depth, &chosen);
+
+        // a refused write is asked again next pass; a written one moves the cursors and the record point
+        if (staged == 0) {
+            recorded = n; // nothing to write: the record is there, or cannot be
+            return 0;
+        }
+        if (chosen > 0) {
+            depth = chosen;
+        }
+        groups  = std::move(out);
+        dgroups = std::move(out_draft);
+        written = (int) groups.size() * gt;
+        recorded = rec.written ? rec.n_recorded : recorded;
+        if (s->slot != nullptr) {
+            s->slot->wt_n_whole = n / gt;
+        } else {
+            s->wt_n_whole = n / gt;
+        }
+        if (wrote_record != nullptr) {
+            *wrote_record = rec.written;
+        }
+
+        SRV_INF(" - L2: tip record of an idle conversation, %d tokens (%.3f MiB staged)\n", n, staged / (1024.0 * 1024.0));
+
+        return staged;
+    }
+
+    // [shard] --cache-peer-fallback: the owner did not take a forward (down, timed out, refused). This box clears the
+    // owner, drops the cursor that named the owner's groups and writes the conversation here at its tip, counted in
+    // the wear like any tip. A seat still running keeps going and its next writes land here
+    std::map<int, int> fwd_fallback_tries;
+
+    void prompt_fwd_fallback() {
+        if (!prompt_cache || !prompt_cache->peer_fallback) {
+            return;
+        }
+
+        if (!prompt_cache->fwd_fallback_uids.empty()) {
+            const auto uids = std::move(prompt_cache->fwd_fallback_uids);
+            prompt_cache->fwd_fallback_uids.clear();
+
+            for (const auto uid : uids) {
+                for (auto & st : prompt_cache->states) {
+                    if (st.uid != uid || st.writing || !st.resident) {
+                        continue;
+                    }
+                    const size_t staged = prompt_cache->spill(st, /*release_ram*/ true, L2_WEAR_EVICT);
+                    SRV_INF(" - L2: writing %d tokens here after their owner did not take them (%.1f MiB staged)\n",
+                            (int) st.prompt.n_tokens(), staged / (1024.0 * 1024.0));
+                }
+            }
+        }
+
+        auto & pend = prompt_cache->fwd_fallback_seqs;
+
+        for (auto it = pend.begin(); it != pend.end();) {
+            server_sequence * s = nullptr;
+            for (auto & q : seqs) {
+                if (q.seq_id == *it) {
+                    s = &q;
+                    break;
+                }
             }
 
-            std::vector<cache_group_id> out;
-            std::vector<cache_group_id> out_draft;
-            server_prompt_cache::wt_record rec;
-            rec.n_recorded = recorded;
-            int chosen = 0;
-
-            const size_t staged = prompt_cache->write_through_groups(prompt, n, groups, ctx_tgt, ctx_dft, s->seq_id,
-                    out, /*tail*/ true, 0, n / gt, dgroups, &out_draft, &rec, L2_WEAR_TIP, prompt_cache->ckpt_tokens,
-                    depth, &chosen);
-
-            // a refused write is asked again next pass; a written one moves the cursors and the record point
-            if (staged == 0) {
-                recorded = n; // nothing to write: the record is there, or cannot be
+            if (s == nullptr) {
+                it = pend.erase(it);
                 continue;
             }
-            if (chosen > 0) {
-                depth = chosen;
-            }
-            groups  = std::move(out);
-            dgroups = std::move(out_draft);
-            written = (int) groups.size() * gt;
-            recorded = rec.written ? rec.n_recorded : recorded;
-            if (s->slot != nullptr) {
-                s->slot->wt_n_whole = n / gt;
-            } else {
-                s->wt_n_whole = n / gt;
+
+            auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
+
+            if (!prompt.owner.empty()) {
+                const std::string was = prompt.owner;
+                prompt_cache->note_owner_now(prompt.tokens, was);
+                prompt.owner.clear();
+
+                if (s->slot != nullptr) {
+                    s->slot->wt_groups.clear();
+                    s->slot->wt_draft_groups.clear();
+                    s->slot->wt_n_tokens   = 0;
+                    s->slot->wt_n_recorded = 0;
+                } else {
+                    s->wt_groups.clear();
+                    s->wt_draft_groups.clear();
+                    s->wt_n_tokens   = 0;
+                    s->wt_n_recorded = 0;
+                }
+
+                SRV_WRN(" - L2: the owner %s did not take a forward of %d tokens: this box owns the conversation now "
+                        "and writes it here (X-Cache-Owner-Now)\n", was.c_str(), prompt.n_tokens());
             }
 
-            SRV_INF(" - L2: tip record of an idle conversation, %d tokens (%.3f MiB staged)\n", n, staged / (1024.0 * 1024.0));
-            break; // one per pass
+            if (s->offloaded()) {
+                it = pend.erase(it);
+                continue;
+            }
+
+            if (seq_running(*s) || s->mid_flight() || seq_installing(*s) || !prompt_cache->groups_enabled(ctx_tgt) ||
+                prompt.tokens.has_media()) {
+                ++it;
+                continue;
+            }
+
+            bool rec = false;
+            prompt_cache->next_tip_adoptable = true;
+            const size_t staged = seq_write_tip(*s, L2_WEAR_TIP, &rec);
+            prompt_cache->next_tip_adoptable = false;
+            int &        recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+
+            if (staged == 0) {
+                // the writer refused it this pass (a full permit): asked again, never left only in RAM unsaid
+                recorded = 0;
+                if (++fwd_fallback_tries[*it] == 200) {
+                    SRV_WRN(" - L2: the fallback record of %d tokens is still refused after 200 passes\n",
+                            prompt.n_tokens());
+                }
+                ++it;
+                continue;
+            }
+
+            if (rec) {
+                (s->slot != nullptr ? s->slot->wt_tip_at : s->wt_tip_at) = recorded;
+            }
+            SRV_INF(" - L2: fallback record of %d tokens here (%.1f MiB staged)\n", prompt.n_tokens(),
+                    staged / (1024.0 * 1024.0));
+            fwd_fallback_tries.erase(*it);
+            it = pend.erase(it);
         }
     }
 
     void prompt_idle_write() {
+        prompt_fwd_fallback();
         prompt_tip_idle();
 
         if (!prompt_cache || prompt_cache->idle_write_ms <= 0) {
@@ -13764,6 +13950,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+        }
+
+        // [shard] --cache-peer-fallback: a conversation this box took over when its owner did not take a forward.
+        // The router reads the header and routes the next turn here
+        if (!inputs.empty()) {
+            std::string was;
+            const std::string now = ctx_server.cache_owner_now(inputs[0], was);
+            if (!now.empty()) {
+                res->headers["X-Cache-Owner-Now"] = now;
+                res->headers["X-Cache-Owner-Was"] = was;
+            }
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
