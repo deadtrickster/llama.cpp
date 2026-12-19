@@ -13325,7 +13325,7 @@ private:
                         bs.id_task = slot.task->id;
                         bs.at      = slot.prompt.n_tokens();
                     }
-                    SLT_DBG(slot, "prompt pass %" PRId64 " -> %d (%" PRId64 " tokens), %zu snapshot(s)%s\n", batch_start,
+                    SLT_TRC(slot, "prompt pass %" PRId64 " -> %d (%" PRId64 " tokens), %zu snapshot(s)%s\n", batch_start,
                             slot.prompt.n_tokens(), (int64_t) slot.prompt.n_tokens() - batch_start, slot.snap_pending.size(),
                             bal_on ? ", balanced" : "");
 
