@@ -16,7 +16,7 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
 // post_node/gate_scale_out null for the form without HC_POST. False when the shapes do not fit.
 bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
         const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
-        const ggml_tensor * scale_node, bool skip_xn = false);
+        const ggml_tensor * scale_node, bool skip_xn = false, bool xn_alias = false);
 // GGML_HIP_HC_DEC: the hyper-connection read of a graph of up to 8 rows, [HC_POST ->] RMS_NORM .. DSV4_HC_PRE.
 // post/post_scale: the SIGMOID -> SCALE -> DSV4_HC_POST in front, or null. False when the shapes do not fit.
 bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * post, const ggml_tensor * post_scale,

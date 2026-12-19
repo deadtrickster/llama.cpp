@@ -2691,6 +2691,15 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     return j - i;
 }
 
+// GGML_HIP_HC_POST_XN_ALIAS: see ggml_cuda_try_fuse_hc_norm_inject. Default off.
+static bool ggml_cuda_hc_post_xn_alias_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_HC_POST_XN_ALIAS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool ggml_cuda_hc_norm_inject_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_HC_NORM_INJECT");
@@ -2812,11 +2821,19 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     }
     // inputs read while the outputs are written
     const ggml_tensor * res_in = with_post ? post->src[1] : rms->src[0];
+    bool xn_alias = false;
     for (const ggml_tensor * out : { (const ggml_tensor *) mul, (const ggml_tensor *) sc }) {
         if (ggml_cuda_tensors_overlap(out, res_in) || ggml_cuda_tensors_overlap(out, mul->src[1]) ||
                 ggml_cuda_tensors_overlap(out, mm->src[0]) || (with_post && (ggml_cuda_tensors_overlap(out, post->src[0]) ||
                 ggml_cuda_tensors_overlap(out, sig->src[0]) || ggml_cuda_tensors_overlap(out, post)))) {
-            return hc_ni_fail(8, with_post);
+            // GGML_HIP_HC_POST_XN_ALIAS: in a prompt the allocator puts xn over the dead block output; the post form
+            // still fuses when the kernel leaves xn unwritten (HC_XN_SKIP), checked where that is decided
+            if (out == mul && with_post && ggml_cuda_hc_post_xn_alias_on() && !ggml_cuda_tensors_overlap(mul, res_in) &&
+                    !ggml_cuda_tensors_overlap(mul, mul->src[1]) && !ggml_cuda_tensors_overlap(mul, mm->src[0])) {
+                xn_alias = true;
+                continue;
+            }
+            return hc_ni_fail(out == mul ? 8 : 12, with_post);
         }
     }
     if (ggml_cuda_tensors_overlap(mul, sc)) {
@@ -2832,7 +2849,10 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     }
     const bool skip_xn = ggml_cuda_hc_xn_skip_on() && !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) &&
         hc_xn_readers_ok(cgraph, idxs[n_ops - 1], mul, ggml_cuda_info().devices[cuda_ctx->device].cc);
-    if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc, skip_xn)) {
+    if (xn_alias && !skip_xn) {
+        return hc_ni_fail(13, with_post);
+    }
+    if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc, skip_xn, xn_alias)) {
         return hc_ni_fail(11, with_post);
     }
     {

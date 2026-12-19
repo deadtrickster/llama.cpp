@@ -882,6 +882,14 @@ void * ggml_cuda_dense_x_prepare(ggml_backend_cuda_context & ctx, const void * s
 #endif
 }
 
+void ggml_cuda_dense_x_release(int device) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(device);
+#else
+    dense_x_slot_for(device).src = nullptr;
+#endif
+}
+
 bool ggml_cuda_dense_x_tiled(int device) {
 #if !DENSE_F16_GFX11_HOST
     GGML_UNUSED(device);
