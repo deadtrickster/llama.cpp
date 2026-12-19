@@ -1116,6 +1116,25 @@ static bool ggml_cuda_hip_qsa_union(const int cc, const ggml_tensor * dst) {
         ggml_is_contiguous(dst);
 }
 
+static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// per float: |a - b| into max / sum (as ordered ints and a double-free float sum) and the NaN count
+static __global__ void qsa_union_diff(const float * a, const float * b, int64_t n, float * out) {
+    float mx = 0.0f, sum = 0.0f, ref = 0.0f;
+    int nan = 0;
+    for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        const float d = fabsf(a[i] - b[i]);
+        nan += !(d == d);
+        mx   = d == d ? fmaxf(mx, d) : mx;
+        sum += d == d ? d : 0.0f;
+        ref  = fmaxf(ref, fabsf(b[i]));
+    }
+    atomicMax((int *) &out[0], __float_as_int(mx));
+    atomicAdd(&out[1], sum);
+    atomicAdd((int *) &out[2], nan);
+    atomicMax((int *) &out[3], __float_as_int(ref));
+}
+
 static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q       = dst->src[0];
     const ggml_tensor * K       = dst->src[1];
@@ -1143,6 +1162,28 @@ static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, 
         K->nb[1]/sizeof(half), K->nb[2]/sizeof(half), V->nb[1]/sizeof(half), V->nb[2]/sizeof(half),
         kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]));
     CUDA_CHECK(cudaGetLastError());
+
+    // GGML_HIP_QSA_UNION_CHECK=1 (diagnostic, syncs): also run the kv_rows MMA kernel and log the difference
+    static const bool check = [] {
+        const char * e = getenv("GGML_HIP_QSA_UNION_CHECK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (check) {
+        const int64_t n = ggml_nelements(dst);
+        ggml_cuda_pool_alloc<float> mine(ctx.pool(), n);
+        ggml_cuda_pool_alloc<float> stats(ctx.pool(), 4);
+        CUDA_CHECK(cudaMemcpyAsync(mine.get(), dst->data, n*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+        CUDA_CHECK(cudaMemsetAsync(stats.get(), 0, 4*sizeof(float), stream));
+        qsa_union_diff<<<256, 256, 0, stream>>>(mine.get(), (const float *) dst->data, n, stats.get());
+        float h[4];
+        CUDA_CHECK(cudaMemcpyAsync(h, stats.get(), sizeof(h), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        int nan;
+        memcpy(&nan, &h[2], sizeof(int));
+        GGML_LOG_INFO("qsa_union_check %s lists %lld n_res %lld K cells %lld: max |d| %.3e mean |d| %.3e nan %d max |ref| %.3e\n",
+            dst->name, (long long) n_slices, (long long) n_res, (long long) K->ne[1], h[0], h[1]/n, nan, h[3]);
+    }
 }
 
 static bool ggml_cuda_hip_sparse_fa(const int cc) {
