@@ -11,8 +11,11 @@ void ggml_cuda_mul_mat_id_moe_f16(ggml_backend_cuda_context & ctx, ggml_tensor *
 // gate, up and their SwiGLU as one pass (fusion.cu matches {MUL_MAT_ID, MUL_MAT_ID, GLU})
 bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int cc);
 
+// GGML_HIP_MOE_GUFO_H16: h16 = the GLU's one reader is a down this route takes (ggml_cuda_moe_gufo_h16_down_ok);
+// the GLU rows then go out in f16 to a side buffer the down reads, and the F32 tensor is left unwritten
+bool ggml_cuda_moe_gufo_h16_down_ok(const ggml_tensor * down);
 void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
-                          ggml_tensor * glu);
+                          ggml_tensor * glu, bool h16 = false);
 
 // the down MUL_MAT_ID plus the router-weighted expert sum (fusion.cu, GGML_HIP_MOE_F16_REDUCE=1)
 bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * weights, const ggml_tensor * out, int cc);
