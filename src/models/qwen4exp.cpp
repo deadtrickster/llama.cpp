@@ -157,7 +157,7 @@ static const qwen4exp_draft_vocab * qwen4exp_draft_vocab_for(const ggml_tensor *
 
 // LLAMA_QWEN4EXP_ROUTER_TYPE=<f16|bf16>: graphs of up to 8 tokens (verify windows, drafts) read a copy of the f32
 // router in that type, half the bytes of a bandwidth-bound GEMV (Strata reads it as bf16). Prompts keep the f32
-// router. Built once per tensor, beside it on the same buffer type.
+// router unless LLAMA_QWEN4EXP_ROUTER_PROMPT=1. Built once per tensor, beside it on the same buffer type.
 static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
     static const ggml_type type = [] {
         const char * e = getenv("LLAMA_QWEN4EXP_ROUTER_TYPE");
@@ -172,7 +172,12 @@ static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
         }
         return GGML_TYPE_COUNT;
     }();
-    if (type == GGML_TYPE_COUNT || n_tokens > 8 || w == nullptr || w->type != GGML_TYPE_F32 || w->buffer == nullptr ||
+    // LLAMA_QWEN4EXP_ROUTER_PROMPT=1: prompts read the copy too (Gufo's F16 router GEMM)
+    static const bool prompt = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_ROUTER_PROMPT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (type == GGML_TYPE_COUNT || (n_tokens > 8 && !prompt) || w == nullptr || w->type != GGML_TYPE_F32 || w->buffer == nullptr ||
             w->data == nullptr || !ggml_is_contiguous(w) || ggml_n_dims(w) != 2) {
         return w;
     }
