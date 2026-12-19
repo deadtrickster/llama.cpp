@@ -476,10 +476,21 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
 
+        // LLAMA_OFFLOAD_PROF: upload time and bytes of the host experts in the current graph, per backend
+        int64_t prof_us[16]    = {};
+        size_t  prof_bytes[16] = {};
+        ggml_backend_t prof_backend[16] = {};
+        int     prof_n = 0;
+        bool    prof_on = false;
+
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            for (int i = 0; i < prof_n; i++) {
+                prof_us[i]    = 0;
+                prof_bytes[i] = 0;
+            }
         }
     };
 

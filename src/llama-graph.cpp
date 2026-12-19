@@ -426,6 +426,19 @@ void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+void llm_graph_input_moe_split::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    for (int p = 0; p < 2; ++p) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(map[p]->buffer));
+        int32_t * data = (int32_t *) map[p]->data;
+        const int64_t lo = p == 0 ? 0 : split;
+        const int64_t hi = p == 0 ? split : n_expert;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            data[e] = e >= lo && e < hi ? (int32_t) (e - lo) : -1;
+        }
+    }
+}
+
 bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
@@ -1648,6 +1661,8 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_moe_split[0] = nullptr;
+    t_moe_split[1] = nullptr;
 
     params = {};
 
@@ -1999,7 +2014,89 @@ void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w)
     }
 
     // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
+    // a part of the experts (LLAMA_OFFLOAD_SPLIT) is a view: the policy is keyed by the weight
+    prec_policy.apply(res, w->op == GGML_OP_VIEW && w->view_src != nullptr ? w->view_src : w);
+}
+
+int llama_offload_split_mode() {
+    static const int mode = [] {
+        const char * env = getenv("LLAMA_OFFLOAD_SPLIT");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+// LLAMA_OFFLOAD_SPLIT_FRAC: share of the experts computed by the first GPU (default 0.5)
+int64_t llama_offload_split_at(int64_t n_expert) {
+    static const double frac = [] {
+        const char * env = getenv("LLAMA_OFFLOAD_SPLIT_FRAC");
+        return env != nullptr ? atof(env) : 0.5;
+    }();
+    return std::clamp<int64_t>((int64_t) std::lround(frac*n_expert), 1, n_expert - 1);
+}
+
+void llm_graph_context::offload_split_backends(int il, const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down,
+        const ggml_tensor * gate_up, bool other, int64_t n_tokens, ggml_backend_t * out) const {
+    GGML_UNUSED(il);
+    if (llama_offload_split_mode() == 0 || other || gate_up != nullptr || up == nullptr || gate == nullptr || down == nullptr ||
+            !loras->empty() || !cparams.op_offload || down->ne[2] < 2) {
+        return;
+    }
+    // pipeline parallelism copies whole weights (no copy callback) and its split graphs trip the CUDA fusion deps
+    if (ggml_backend_sched_get_n_copies(sched) > 1) {
+        return;
+    }
+    for (const ggml_tensor * w : { up, gate, down }) {
+        if (w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer) ||
+                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr ||
+                (hdmd != nullptr && hdmd->rot.count(w) > 0)) {
+            return;
+        }
+    }
+
+    // LLAMA_OFFLOAD_SPLIT_DEVS=a,b: the GPU indices among the GPU backends (default 0,1)
+    static const std::pair<int, int> devs = [] {
+        int a = 0, b = 1;
+        const char * env = getenv("LLAMA_OFFLOAD_SPLIT_DEVS");
+        if (env != nullptr) {
+            sscanf(env, "%d,%d", &a, &b);
+        }
+        return std::make_pair(a, b);
+    }();
+
+    ggml_backend_t gpus[2] = { nullptr, nullptr };
+    int n_gpu = 0;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_dev_type(ggml_backend_get_device(b)) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        if (n_gpu == devs.first) {
+            gpus[0] = b;
+        }
+        if (n_gpu == devs.second) {
+            gpus[1] = b;
+        }
+        n_gpu++;
+    }
+    if (gpus[0] == nullptr || gpus[1] == nullptr || gpus[0] == gpus[1]) {
+        return;
+    }
+
+    // only the ubatches that the scheduler would offload to a GPU
+    ggml_tensor probe = {};
+    probe.op    = GGML_OP_MUL_MAT_ID;
+    probe.type  = GGML_TYPE_F32;
+    probe.ne[0] = 1;
+    probe.ne[1] = 1;
+    probe.ne[2] = n_tokens;
+    probe.ne[3] = 1;
+    if (!ggml_backend_offload_op(gpus[0], &probe) || !ggml_backend_offload_op(gpus[1], &probe)) {
+        return;
+    }
+    out[0] = gpus[0];
+    out[1] = gpus[1];
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm_id(
@@ -2632,6 +2729,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
+    // LLAMA_OFFLOAD_SPLIT: the parts of the host experts are views of these weights
+    ggml_tensor * const up_exps_full   = up_exps;
+    ggml_tensor * const gate_exps_full = gate_exps;
+    ggml_tensor * const down_exps_full = down_exps;
+
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
@@ -2783,12 +2885,105 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
+    // LLAMA_OFFLOAD_SPLIT: a large ubatch that a GPU computes from host experts uploads half of them to each of two GPUs,
+    // so both links carry the upload; part p of the experts is a view, its ids are mapped to the view, -1 elsewhere
+    ggml_backend_t split_backends[2] = { nullptr, nullptr };
+    if (cache.slots == nullptr) {
+        offload_split_backends(il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn || up_exps_b || gate_exps_b || down_exps_b, n_tokens, split_backends);
+    }
+    const int split_mode = split_backends[0] != nullptr ? llama_offload_split_mode() : 0;
+
+    ggml_tensor * parts[2] = { nullptr, nullptr };
+    if (split_mode != 0) {
+        const int64_t n_exp = down_exps_full->ne[2];
+        auto & maps = res->t_moe_split;
+        if (maps[0] == nullptr) {
+            auto inp = std::make_unique<llm_graph_input_moe_split>(n_exp, llama_offload_split_at(n_exp));
+            for (int p = 0; p < 2; ++p) {
+                inp->map[p] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_exp);
+                ggml_set_input(inp->map[p]);
+                cb(inp->map[p], p == 0 ? "inp_moe_split0" : "inp_moe_split1", -1);
+                maps[p] = inp->map[p];
+            }
+            res->add_input(std::move(inp));
+        }
+        const int64_t split = llama_offload_split_at(n_exp);
+
+        ggml_tensor * ids_flat = ggml_reshape_1d(ctx0, ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts),
+            ggml_nelements(selected_experts));
+        for (int p = 0; p < 2; ++p) {
+            const int64_t lo = p == 0 ? 0 : split;
+            const int64_t n  = p == 0 ? split : n_exp - split;
+            auto view = [&](ggml_tensor * w) -> ggml_tensor * {
+                return w == nullptr ? nullptr : ggml_view_3d(ctx0, w, w->ne[0], w->ne[1], n, w->nb[1], w->nb[2], lo*w->nb[2]);
+            };
+            up_exps   = view(up_exps_full);
+            gate_exps = view(gate_exps_full);
+            down_exps = view(down_exps_full);
+
+            ggml_tensor * ids_p = ggml_get_rows(ctx0, maps[p], ids_flat);
+            ids_p = ggml_reshape_2d(ctx0, ids_p, selected_experts->ne[0], selected_experts->ne[1]);
+            ggml_backend_sched_set_tensor_backend(sched, ids_p, split_backends[p]);
+
+            parts[p] = build_experts(cur, selected_experts, ids_p, false);
+
+            // the matmuls of the part run on its device: the scheduler would offload both to the first GPU
+            std::vector<ggml_tensor *> stack = { parts[p] };
+            for (int k = 0; !stack.empty() && k < 64; ++k) {
+                ggml_tensor * t = stack.back();
+                stack.pop_back();
+                if (t->op == GGML_OP_MUL_MAT_ID && t->src[2] == ids_p) {
+                    ggml_backend_sched_set_tensor_backend(sched, t, split_backends[p]);
+                }
+                if (t == ids_p || t == cur) {
+                    continue;
+                }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (t->src[j] != nullptr && t->src[j]->op != GGML_OP_NONE && t->src[j]->op != GGML_OP_VIEW) {
+                        stack.push_back(t->src[j]);
+                    }
+                }
+            }
+            cb(parts[p], p == 0 ? "ffn_moe_down_part0" : "ffn_moe_down_part1", il);
+        }
+        up_exps   = up_exps_full;
+        gate_exps = gate_exps_full;
+        down_exps = down_exps_full;
+    }
+
+    ggml_tensor * experts = nullptr;
+    if (split_mode == 1) {
+        // the other part's rows are zero, so the sum is exact
+        experts = ggml_add(ctx0, parts[0], parts[1]);
+        cb(experts, "ffn_moe_down_merged", il);
+    } else if (split_mode == 2) {
+        experts = parts[0];
+    } else {
+        experts = cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
+    }
+
+    // split mode 2: each part is weighted and summed on its device, then the two sums are added
+    if (split_mode == 2) {
+        auto reduce = [&](ggml_tensor * e) {
+            e = ggml_mul(ctx0, e, weights);
+            ggml_tensor * out = ggml_view_2d(ctx0, e, n_embd, n_tokens, e->nb[2], 0);
+            for (int64_t i = 1; i < n_expert_used; ++i) {
+                out = ggml_add(ctx0, out, ggml_view_2d(ctx0, e, n_embd, n_tokens, e->nb[2], i*e->nb[1]));
+            }
+            return out;
+        };
+        ggml_tensor * sum0 = reduce(parts[0]);
+        ggml_tensor * sum1 = reduce(parts[1]);
+        ggml_backend_sched_set_tensor_backend(sched, sum1, split_backends[1]);
+        ggml_tensor * moe_out = ggml_add(ctx0, sum0, sum1);
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
