@@ -773,6 +773,11 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         st.key  = dst->data;
         st.rows = n_slot;
         st.m    = M;
+        static bool said_h16 = false;
+        if (!said_h16) {
+            said_h16 = true;
+            fprintf(stderr, "moe-f16: GGML_HIP_MOE_GUFO_H16 route, f16 GLU rows to the down (%d tokens)\n", n_tokens);
+        }
     }
     // the down of a GLU written by h16_out reads those rows in place of a conversion of src1
     const bool from_h16 = gufo && !gu && st.key != nullptr && st.key == src1->data && st.rows == n_act && st.m == K;
