@@ -726,7 +726,7 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 // wts: the router weights [1, n_used, n_tokens]; with them dst is the weighted sum [M, n_tokens]
 static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
                         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                        const ggml_tensor * wts = nullptr, bool d16 = false, bool h16 = false) {
+                        const ggml_tensor * wts = nullptr, bool d16 = false, bool glu_h16 = false) {
     cudaStream_t stream = ctx.stream();
     const bool   gu     = src0_up != nullptr;
 
@@ -754,7 +754,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
 
     moe_h16_stash & st = moe_h16_for(ctx.device);
     bool h16_out = false;
-    if (gu && gufo && h16 && moe_gufo_h16_flag() && !moe_gufo_q8act()) {
+    if (gu && gufo && glu_h16 && moe_gufo_h16_flag() && !moe_gufo_q8act()) {
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
         h16_out = status == cudaStreamCaptureStatusNone;
