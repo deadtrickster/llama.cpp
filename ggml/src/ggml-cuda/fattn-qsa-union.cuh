@@ -27,10 +27,11 @@
 //     :566 Wmma, :578 SyncLds, :115 XorLane
 //
 // The row packing, wave layout, LDS staging, V transpose, softmax and software pipeline are Gufo's.
-// Changed for ggml: keys come from a compact per-slice list of cache cells with each query's mask value
-// (qsa_union_pack below), not from block bitmasks over absolute positions, so a tile's cells and masks
-// pass through a 4-slot LDS ring one pipeline stage ahead of the K/V loads. The mask is additive, the
-// scale is the op's, and the sigmoid output gate stays a separate graph op.
+// Changed for ggml: keys come from the slice's kv_rows cell list (qsa_top_k_rows emits the union in ascending
+// cell order) with each query's row of the F16 mask, not from block bitmasks over absolute positions. A
+// tile's cells and mask values pass through a 4-slot LDS ring one pipeline stage ahead of the K/V loads;
+// the sweep ends at the last listed cell. The mask is additive, the scale is the op's, and the sigmoid
+// output gate stays a separate graph op.
 
 #pragma once
 
@@ -49,69 +50,6 @@ constexpr int kQueries   = 4;
 constexpr int kKeys      = 16;
 constexpr int kThreads   = 256;
 constexpr int kRing      = 4;
-
-// one block per slice: keep the live entries of the slice's list in order, each with its 4 queries' mask values
-static __global__ void __launch_bounds__(kThreads) pack(
-        const int32_t * __restrict__ rows, const half * __restrict__ mask,
-        int32_t * __restrict__ ent_cell, uint2 * __restrict__ ent_mask, int32_t * __restrict__ ent_count,
-        const int64_t n_res, const int64_t s_r1, const int64_t s_m1, const int64_t s_m3, const int ne33) {
-#ifdef GGML_HIP_QSA_UNION_DEVICE
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int n_warps   = kThreads / warp_size;
-    __shared__ int warp_count[n_warps];
-
-    const int64_t s    = blockIdx.x;
-    const int     lane = threadIdx.x % warp_size;
-    const int     warp = threadIdx.x / warp_size;
-
-    const int32_t * r = rows + s*s_r1;
-    const half    * m = mask + (s % ne33)*s_m3;
-    int32_t * oc = ent_cell + s*n_res;
-    uint2   * om = ent_mask + s*n_res;
-
-    int64_t n_listed = 0;
-    for (int64_t e0 = 0; e0 < n_res; e0 += kThreads) {
-        const int64_t e = e0 + threadIdx.x;
-        int32_t  cell = -1;
-        uint32_t h[kQueries] = {0xFC00u, 0xFC00u, 0xFC00u, 0xFC00u};
-        bool live = false;
-        if (e < n_res) {
-            cell = r[e];
-#pragma unroll
-            for (int q = 0; q < kQueries; ++q) {
-                const half v = m[q*s_m1 + e];
-                h[q] = __half_as_ushort(v);
-                live |= __half2float(v) > -INFINITY;
-            }
-            live &= cell >= 0;
-        }
-        const ggml_cuda_thread_mask_t ballot = ggml_cuda_ballot(live);
-        if (lane == 0) {
-            warp_count[warp] = ggml_cuda_popc(ballot);
-        }
-        __syncthreads();
-        int before = 0;
-        int total  = 0;
-        for (int w = 0; w < n_warps; ++w) {
-            before += w < warp ? warp_count[w] : 0;
-            total  += warp_count[w];
-        }
-        __syncthreads();
-        if (live) {
-            const int64_t o = n_listed + before + ggml_cuda_popc(ballot & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
-            oc[o] = cell;
-            om[o] = make_uint2(h[0] | (h[1] << 16), h[2] | (h[3] << 16));
-        }
-        n_listed += total;
-    }
-    if (threadIdx.x == 0) {
-        ent_count[s] = int32_t(n_listed);
-    }
-#else
-    GGML_UNUSED_VARS(rows, mask, ent_cell, ent_mask, ent_count, n_res, s_r1, s_m1, s_m3, ne33);
-    NO_DEVICE_CODE;
-#endif // GGML_HIP_QSA_UNION_DEVICE
-}
 
 #ifdef GGML_HIP_QSA_UNION_DEVICE
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
@@ -152,10 +90,11 @@ static __device__ __forceinline__ float xor_lane(float v, int offset) {
 // grid: slices x K/V heads, the two heads of a slice adjacent; one block packs 4 queries x 12 Q heads = 48 rows
 static __global__ void __launch_bounds__(kThreads, 2) attn(
         const float * __restrict__ Q, const half * __restrict__ K, const half * __restrict__ V,
-        const int32_t * __restrict__ ent_cell, const uint2 * __restrict__ ent_mask, const int32_t * __restrict__ ent_count,
-        float * __restrict__ dst, const float scale, const int64_t n_res, const int n_kv_heads,
+        const int32_t * __restrict__ rows, const half * __restrict__ mask,
+        float * __restrict__ dst, const float scale, const int n_res, const int n_kv_heads,
         const int64_t q_s1, const int64_t q_s2, const int64_t q_s3,
-        const int64_t k_s1, const int64_t k_s2, const int64_t v_s1, const int64_t v_s2) {
+        const int64_t k_s1, const int64_t k_s2, const int64_t v_s1, const int64_t v_s2,
+        const int64_t r_s1, const int64_t m_s1, const int64_t m_s3, const int ne33) {
 #ifdef GGML_HIP_QSA_UNION_DEVICE
     constexpr int kRowBlocks     = (kQueries*kGqa + 15) / 16;
     constexpr int kSTiles        = kRowBlocks;
@@ -193,13 +132,35 @@ static __global__ void __launch_bounds__(kThreads, 2) attn(
     __shared__ float row_sum[kRows];
     __shared__ float row_scale[kRows];
     // tile t's cells and per-query mask values, slot t % kRing
-    __shared__ int ring_cell[kRing][kKeys];
+    __shared__ __attribute__((aligned(16))) int ring_cell[kRing][kKeys];
     __shared__ __attribute__((aligned(16))) half ring_mask[kRing][kQueries][kKeys];
 
-    const int32_t * cells  = ent_cell + slice*n_res;
-    const uint2   * masks  = ent_mask + slice*n_res;
-    const int       count  = ent_count[slice];
-    const int       n_tile = (count + kKeys - 1) / kKeys;
+    __shared__ int wave_end[kThreads / 32];
+
+    const int32_t * cells = rows + slice*r_s1;
+    const half    * masks = mask + (slice % ne33)*m_s3;
+
+    // the list ends at its last listed cell: the padding after it is never read
+    int count = 0;
+    {
+#pragma unroll 4
+        for (int i = tid; i < n_res; i += kThreads) {
+            count = cells[i] >= 0 ? i + 1 : count;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            count = max(count, __shfl_xor(count, off, 32));
+        }
+        if (lane == 0) {
+            wave_end[wave] = count;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < kThreads / 32; ++w) {
+            count = max(count, wave_end[w]);
+        }
+    }
+    const int n_tile = (count + kKeys - 1) / kKeys;
 
     const int s_tile = wave % kSTiles;
     const int s_kh   = wave / kSTiles;
@@ -228,29 +189,30 @@ static __global__ void __launch_bounds__(kThreads, 2) attn(
     float running_max = -INFINITY;
     float running_sum = 0.0f;
 
-    // list entries of tile t: lanes 0-15 a cell, lanes 16-31 the 4 mask values of an entry
-    int32_t e_cell = -1;
-    uint2   e_mask = make_uint2(0xFC00FC00u, 0xFC00FC00u);
+    // list entries of tile t: threads 0-15 a cell, threads 32-95 one query's mask value of an entry
+    int32_t  e_cell = -1;
+    uint16_t e_mask = 0xFC00u;
     const auto e_load = [&](int t) {
-        const int i = t*kKeys + (tid & 15);
         e_cell = -1;
-        e_mask = make_uint2(0xFC00FC00u, 0xFC00FC00u);
-        if (tid < 16 && i < count) {
-            e_cell = cells[i];
-        } else if (tid >= 16 && tid < 32 && i < count) {
-            e_mask = masks[i];
+        e_mask = 0xFC00u;
+        if (tid < 16) {
+            const int i = t*kKeys + tid;
+            if (i < count) {
+                e_cell = cells[i];
+            }
+        } else if (tid >= 32 && tid < 32 + kQueries*kKeys) {
+            const int i = t*kKeys + (tid & 15);
+            if (i < count) {
+                e_mask = __half_as_ushort(masks[((tid - 32) >> 4)*m_s1 + i]);
+            }
         }
     };
     const auto stage_e = [&](int t) {
         const int slot = t % kRing;
         if (tid < 16) {
             ring_cell[slot][tid] = e_cell;
-        } else if (tid < 32) {
-            const int r = tid - 16;
-            ring_mask[slot][0][r] = __ushort_as_half((unsigned short) (e_mask.x & 0xFFFFu));
-            ring_mask[slot][1][r] = __ushort_as_half((unsigned short) (e_mask.x >> 16));
-            ring_mask[slot][2][r] = __ushort_as_half((unsigned short) (e_mask.y & 0xFFFFu));
-            ring_mask[slot][3][r] = __ushort_as_half((unsigned short) (e_mask.y >> 16));
+        } else if (tid >= 32 && tid < 32 + kQueries*kKeys) {
+            ring_mask[slot][(tid - 32) >> 4][tid & 15] = __ushort_as_half(e_mask);
         }
     };
 
@@ -339,9 +301,11 @@ static __global__ void __launch_bounds__(kThreads, 2) attn(
             const uint32_t mh[kPerLane] = {mw.x & 0xFFFFu, mw.x >> 16, mw.y & 0xFFFFu, mw.y >> 16};
             float mv[kPerLane];
             bool any = false;
+            const int4 cl = *reinterpret_cast<const int4 *>(&ring_cell[t % kRing][seg*kPerLane]);
+            const int  cv[kPerLane] = {cl.x, cl.y, cl.z, cl.w};
 #pragma unroll
             for (int m = 0; m < kPerLane; ++m) {
-                mv[m] = __half2float(__ushort_as_half((unsigned short) mh[m]));
+                mv[m] = cv[m] >= 0 ? __half2float(__ushort_as_half((unsigned short) mh[m])) : -INFINITY;
                 any |= mv[m] > -INFINITY;
             }
             float s0v[kPerLane];
@@ -511,8 +475,8 @@ static __global__ void __launch_bounds__(kThreads, 2) attn(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q, K, V, ent_cell, ent_mask, ent_count, dst, scale, n_res, n_kv_heads,
-        q_s1, q_s2, q_s3, k_s1, k_s2, v_s1, v_s2);
+    GGML_UNUSED_VARS(Q, K, V, rows, mask, dst, scale, n_res, n_kv_heads,
+        q_s1, q_s2, q_s3, k_s1, k_s2, v_s1, v_s2, r_s1, m_s1, m_s3, ne33);
     NO_DEVICE_CODE;
 #endif // GGML_HIP_QSA_UNION_DEVICE
 }
