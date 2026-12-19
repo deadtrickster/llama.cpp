@@ -2835,6 +2835,17 @@ static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return h;
 }
 
+// GGML_CUDA_GRAPH_STATS: what changed in a graph that had to be re-captured, by op, node name and field
+static std::map<std::string, int64_t> & ggml_cuda_graph_change_reasons() {
+    static std::map<std::string, int64_t> m;
+    return m;
+}
+
+static bool ggml_cuda_graph_stats_on() {
+    static const bool on = getenv("GGML_CUDA_GRAPH_STATS") != nullptr;
+    return on;
+}
+
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
@@ -2854,6 +2865,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
+        if (ggml_cuda_graph_stats_on()) {
+            ggml_cuda_graph_change_reasons()[graph->node_props.empty() ? "new" : "n_nodes"]++;
+        }
         res = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
@@ -2884,6 +2898,23 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
                     (unsigned long long) graph_key, i, cgraph->n_nodes, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name, what,
                     o.node.data, prop.node.data, (long long) o.node.ne[0], (long long) prop.node.ne[0],
                     o.node_src_data_ptrs[0], prop.node_src_data_ptrs[0]);
+            if (ggml_cuda_graph_stats_on() && !res) {
+                std::string nm = cgraph->nodes[i]->name;
+                const size_t dash = nm.rfind('-');
+                if (dash != std::string::npos) {
+                    nm.resize(dash);
+                }
+                std::string w = what;
+                if (w == "node") {
+                    const ggml_tensor & a = o.node;
+                    const ggml_tensor & b = prop.node;
+                    w = a.data != b.data ? "node.data" : memcmp(a.ne, b.ne, sizeof(a.ne)) ? "node.ne" :
+                        memcmp(a.nb, b.nb, sizeof(a.nb)) ? "node.nb" : memcmp(a.op_params, b.op_params, sizeof(a.op_params)) ? "node.op_params" :
+                        a.view_src != b.view_src || a.view_offs != b.view_offs ? "node.view" : a.src[0] != b.src[0] || a.src[1] != b.src[1] ? "node.src" :
+                        "node.other";
+                }
+                ggml_cuda_graph_change_reasons()[std::string(ggml_op_name(cgraph->nodes[i]->op)) + ":" + nm + ":" + w]++;
+            }
             graph->node_props[i] = prop;
             res = true;
         }
@@ -3597,6 +3628,16 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
             }
         }
         GGML_LOG_INFO("cuda-graph-stats: %" PRId64 " graphs (count/host ms: nograph eager capture replay)%s\n", s.n, line.c_str());
+        std::vector<std::pair<int64_t, std::string>> why;
+        for (const auto & [k, v] : ggml_cuda_graph_change_reasons()) {
+            why.emplace_back(v, k);
+        }
+        std::sort(why.rbegin(), why.rend());
+        std::string top;
+        for (size_t i = 0; i < why.size() && i < 10; ++i) {
+            top += " " + why[i].second + "=" + std::to_string(why[i].first);
+        }
+        GGML_LOG_INFO("cuda-graph-stats: first changed node:%s\n", top.c_str());
     }
 }
 
