@@ -7,6 +7,30 @@
 #include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+
+#if defined(GGML_USE_HIP)
+#include "gdn-gufo.cuh"
+#endif
+
+// GGML_HIP_GDN_GUFO=1 (off by default): a prompt's GDN with the prologue fusion runs Gufo's sequential F32 kernel
+// (gdn-gufo.cuh) from GGML_HIP_GDN_GUFO_MIN tokens (default 64) instead of the chunked MMA kernel
+static int gdn_gufo_min_tokens(int device) {
+#if defined(GGML_USE_HIP)
+    static const int min_tokens = [] {
+        const char * e = getenv("GGML_HIP_GDN_GUFO");
+        if (e == nullptr || e[0] == '\0' || e[0] == '0') {
+            return 0;
+        }
+        const char * m = getenv("GGML_HIP_GDN_GUFO_MIN");
+        return m ? atoi(m) : 64;
+    }();
+    return GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc) ? min_tokens : 0;
+#else
+    GGML_UNUSED(device);
+    return 0;
+#endif
+}
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -438,6 +462,10 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
     }
+    const int gufo_min = gdn_gufo_min_tokens(device);
+    if (gufo_min > 0 && v->ne[2] >= gufo_min && ggml_get_op_params_i32(dst, 0) <= 1) {
+        return true;
+    }
     ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
     args.state_out = cache.data;
     return !ggml_cuda_gdn_mma_supported(device, args);
@@ -576,6 +604,28 @@ static void ggml_cuda_op_gated_delta_net_t(
         rep.qk_scale = pro->qk_scale;
         rep.dt       = pro->dt;
         rep.a        = pro->a;
+#if defined(GGML_USE_HIP)
+        const int gufo_min = gdn_gufo_min_tokens(ctx.device);
+        if constexpr (std::is_same_v<T, float>) {
+            if (!src_pend && gufo_min > 0 && n_tokens >= gufo_min && S_v == 128 && K <= 1) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    GGML_LOG_INFO("GGML_HIP_GDN_GUFO route, %lld tokens x %lld heads\n", (long long) n_tokens, (long long) H);
+                }
+                gdn_gufo::args ga;
+                ga.q = q_d; ga.k = k_d; ga.v = v_d; ga.alpha = g_d; ga.beta = b_d; ga.dt = pro->dt; ga.a = pro->a;
+                ga.state_in = s_d; ga.state_out = state_d; ga.out = dst_d;
+                ga.sq1 = sq1; ga.sq2 = sq2; ga.sq3 = sq3; ga.sv1 = sv1; ga.sv2 = sv2; ga.sv3 = sv3;
+                ga.sb1 = sb1; ga.sb2 = sb2; ga.sb3 = sb3;
+                ga.n_tokens = (int) n_tokens; ga.H = (int) H; ga.k_heads = (int) neqk1; ga.rq3 = (int) rq3;
+                ga.eps = pro->eps; ga.qk_scale = pro->qk_scale; ga.scale = scale;
+                gdn_gufo::launch(ga, (int) n_seqs, stream);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+#endif
         if (src_pend) {
             launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
