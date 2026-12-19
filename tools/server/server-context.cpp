@@ -70,6 +70,8 @@ struct spec_round_prof_t {
     bool    on = getenv("LLAMA_SPEC_ROUND_PROF") != nullptr;
     int64_t n = 0, loop = 0, draft = 0, tgt_launch = 0, tgt_sync = 0, proc = 0;
     int64_t cur_draft = 0, cur_tgt_launch = 0, cur_tgt_sync = 0, cur_proc = 0;
+    // between passes: the gap from one update_slots to the next, and publish_live inside it
+    int64_t t_prev_end = 0, cur_gap = 0, gap = 0, cur_pub = 0, pub = 0;
 };
 
 static spec_round_prof_t & spec_round_prof() {
@@ -10325,14 +10327,25 @@ private:
             loop_busy_guard(server_metrics & m_, server_context_impl * self_, int64_t t0_) : m(m_), self(self_), t0(t0_) {}
             ~loop_busy_guard() {
                 m.loop_busy_us += (uint64_t) (ggml_time_us() - t0);
+                const int64_t tp = ggml_time_us();
                 self->publish_live();
+                auto & p = spec_round_prof();
+                if (p.on) {
+                    p.cur_pub    = ggml_time_us() - tp;
+                    p.t_prev_end = ggml_time_us();
+                }
             }
         } busy_guard(metrics, this, ggml_time_us());
 
         // LLAMA_SPEC_ROUND_PROF=1: where a speculative round's wall time goes, printed every 64 rounds
         struct round_prof_guard {
             int64_t t0 = ggml_time_us();
-            round_prof_guard() { spec_round_laps().t_last = t0; spec_round_laps().cur.clear(); }
+            round_prof_guard() {
+                spec_round_laps().t_last = t0;
+                spec_round_laps().cur.clear();
+                auto & p = spec_round_prof();
+                p.cur_gap = p.on && p.t_prev_end > 0 ? t0 - p.t_prev_end : 0;
+            }
             ~round_prof_guard() {
                 auto & p = spec_round_prof();
                 if (p.on && p.cur_draft > 0) {
@@ -10342,11 +10355,12 @@ private:
                     }
                     p.loop += ggml_time_us() - t0;
                     p.draft += p.cur_draft; p.tgt_launch += p.cur_tgt_launch; p.tgt_sync += p.cur_tgt_sync; p.proc += p.cur_proc;
+                    p.gap += p.cur_gap; p.pub += p.cur_pub;
                     if (++p.n % 64 == 0) {
                         const double n = (double) p.n * 1e3;
-                        fprintf(stderr, "round-prof: rounds %" PRId64 " | loop %.2f ms | draft %.2f | target launch %.2f sync %.2f | draft catch-up %.2f | rest %.2f\n",
+                        fprintf(stderr, "round-prof: rounds %" PRId64 " | loop %.2f ms | draft %.2f | target launch %.2f sync %.2f | draft catch-up %.2f | rest %.2f | gap before %.2f | publish after %.2f\n",
                                 p.n, p.loop / n, p.draft / n, p.tgt_launch / n, p.tgt_sync / n, p.proc / n,
-                                (p.loop - p.draft - p.tgt_launch - p.tgt_sync - p.proc) / n);
+                                (p.loop - p.draft - p.tgt_launch - p.tgt_sync - p.proc) / n, p.gap / n, p.pub / n);
                         std::string laps;
                         for (const auto & [k, v] : spec_round_laps().acc) {
                             laps += string_format(" %d:%.2f", k, v / n);
