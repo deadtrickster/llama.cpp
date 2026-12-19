@@ -2698,6 +2698,12 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, &j, 1)) {
         return 0;
     }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_HIP_INDEXER_GATHER route, %s keys, %lld tokens x %lld pools\n", __func__,
+                ggml_type_name(gr->src[0]->type), (long long) li->src[0]->ne[2], (long long) gr->ne[1]);
+    }
     ggml_cuda_lightning_indexer(*cuda_ctx, li, gr->src[0], (const int32_t *) gr->src[1]->data);
     return j - i;
 }
