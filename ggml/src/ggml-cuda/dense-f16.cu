@@ -1500,6 +1500,100 @@ bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tens
 #endif
 }
 
+// GGML_HIP_F32_SKINNY (off by default): an F32 x F32 MUL_MAT with 8 < N <= 64 (the GDN beta and alpha, N 48), which
+// the BLAS GEMM runs at ~1 TFLOPS. A block takes 32 tokens x all N rows; 64-wide K slices of both operands pass
+// through LDS, each thread keeps N/8 sums in F32 and adds the slice's products in K order.
+template <int NR>
+static __global__ void __launch_bounds__(256) f32_skinny(const float * __restrict__ W, int64_t ldw, const float * __restrict__ X,
+                                                         int64_t ldx, float * __restrict__ Y, int64_t ldy, int N, int K, int64_t M) {
+    constexpr int TM = 32, TK = 64;
+    __shared__ float xs[TM][TK + 1];
+    __shared__ float ws[8 * NR][TK + 1];
+    const int tid = threadIdx.x;
+    const int tt  = tid % TM;
+    const int rg  = tid / TM;
+    const int64_t m0 = (int64_t) blockIdx.x * TM;
+    float acc[NR];
+#pragma unroll
+    for (int j = 0; j < NR; ++j) acc[j] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += TK) {
+        // x: 32 x 64 = 512 float4, two per thread; w: N x 64 rows, zero past N
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int e = tid + 256 * i;
+            const int r = e / (TK / 4), c = 4 * (e % (TK / 4));
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m0 + r < M && k0 + c < K) v = *reinterpret_cast<const float4 *>(X + (m0 + r) * ldx + k0 + c);
+            xs[r][c] = v.x; xs[r][c + 1] = v.y; xs[r][c + 2] = v.z; xs[r][c + 3] = v.w;
+        }
+#pragma unroll
+        for (int i = 0; i < 2 * NR; ++i) {
+            const int e = tid + 256 * i;
+            const int r = e / (TK / 4), c = 4 * (e % (TK / 4));
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (r < N && k0 + c < K) v = *reinterpret_cast<const float4 *>(W + (int64_t) r * ldw + k0 + c);
+            ws[r][c] = v.x; ws[r][c + 1] = v.y; ws[r][c + 2] = v.z; ws[r][c + 3] = v.w;
+        }
+        __syncthreads();
+#pragma unroll 16
+        for (int k = 0; k < TK; ++k) {
+            const float xv = xs[tt][k];
+#pragma unroll
+            for (int j = 0; j < NR; ++j) acc[j] = fmaf(xv, ws[rg + 8 * j][k], acc[j]);
+        }
+        __syncthreads();
+    }
+    if (m0 + tt < M) {
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+            const int r = rg + 8 * j;
+            if (r < N) Y[(m0 + tt) * ldy + r] = acc[j];
+        }
+    }
+}
+
+bool ggml_cuda_mul_mat_f32_skinny(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst);
+    return false;
+#else
+    static const bool on = env_flag_on("GGML_HIP_F32_SKINNY");
+    if (!on || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
+    if (N <= 8 || N > 64 || M < 64 || K % 4 != 0 || K > (1 << 24)) {
+        return false;
+    }
+    if (src0->nb[0] != sizeof(float) || src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0 ||
+            src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || ((uintptr_t) src1->data) % 16 != 0 ||
+            dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 || (int64_t) (dst->nb[1] / sizeof(float)) < N) {
+        return false;
+    }
+    const int64_t ldw = src0->nb[1] / sizeof(float), ldx = src1->nb[1] / sizeof(float), ldy = dst->nb[1] / sizeof(float);
+    const unsigned grid = (unsigned) ((M + 31) / 32);
+    dense_log("f32-skinny", N, K, M, "skinny", grid);
+    cudaStream_t stream = ctx.stream();
+    const float * w = (const float *) src0->data;
+    const float * x = (const float *) src1->data;
+    float * y = (float *) dst->data;
+    switch ((N + 7) / 8) {
+        case 2: f32_skinny<2><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        case 3: f32_skinny<3><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        case 4: f32_skinny<4><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        case 5: f32_skinny<5><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        case 6: f32_skinny<6><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        case 7: f32_skinny<7><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+        default: f32_skinny<8><<<grid, 256, 0, stream>>>(w, ldw, x, ldx, y, ldy, (int) N, (int) K, M); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
+}
+
 // GGML_HIP_DENSE_DOT (off by default): a tiny-N F32 MUL_MAT goes to the dot kernel above. The
 // kernel is plain FMA with no matrix instruction, so any HIP device takes it.
 bool ggml_cuda_mul_mat_dense_dot(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
