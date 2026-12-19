@@ -648,6 +648,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         return e != nullptr && atoi(e) != 0;
     }();
     ggml_tensor * hold_x   = nullptr; // the block output
+    ggml_tensor * hold_res = nullptr; // the residual the post reads
     ggml_tensor * hold_inj = nullptr; // the raw post weights, before their sigmoid and scale
     if (post_hold) {
         ggml_tensor * p = x;
@@ -655,13 +656,19 @@ llama_model_qwen4exp::graph::build_hc_mix(
             p = p->src[0];
         }
         if (p->op == GGML_OP_DSV4_HC_POST && p->src[2] != nullptr) {
+            // the post weights are scale(sigmoid(raw)); the raw tensor is itself a scale, so unwrap two ops only
             hold_x   = p->src[0];
+            hold_res = p->src[1];
             hold_inj = p->src[2];
-            while (hold_inj->op == GGML_OP_SCALE || hold_inj->op == GGML_OP_UNARY) {
+            if (hold_inj->op == GGML_OP_SCALE) {
+                hold_inj = hold_inj->src[0];
+            }
+            if (hold_inj->op == GGML_OP_UNARY) {
                 hold_inj = hold_inj->src[0];
             }
             xn->src[2] = hold_x;
-            xn->src[3] = hold_inj;
+            xn->src[3] = hold_res;
+            xn->src[4] = hold_inj;
         }
     }
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
@@ -678,7 +685,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
         if (hold_x) {
             inject->src[1] = hold_x;
-            inject->src[2] = hold_inj;
+            inject->src[2] = hold_res;
+            inject->src[3] = hold_inj;
         }
         cb(inject, "hc_inject", il);
         ggml_build_forward_expand(gf, inject);
