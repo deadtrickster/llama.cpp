@@ -844,6 +844,8 @@ struct common_params {
     std::vector<std::string> cache_peer_url;
     // [shard] a conversation restored from a --cache-peer-url box is written by that box: this one forwards
     bool cache_peer_forward = false;
+    // [shard] named checkpoint states a restore over the network fetches, deepest first (-1 = all)
+    int32_t cache_peer_ckpt = 1;
     // [tip] write tip records (reply-end tail, idle seated conversations) under a disk-write budget
     bool    cache_tip_records       = false;
     int32_t cache_tip_budget_mib    = 2048;

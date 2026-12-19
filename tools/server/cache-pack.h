@@ -259,6 +259,12 @@ public:
     };
 
     bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err) const;
+    bool locate_one(const cache_group_id & id, located_group & out) const;
+
+    // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
+    // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
+    void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+    size_t n_preferred() const { return n_preferred_.load(); }
 
     // a group read in flight, a ring of slots deep: the caller installs one group while the ones after it are still
     // being read, so a restore of hundreds of groups holds `ring` of them at a time instead of all of them. The
@@ -498,6 +504,8 @@ private:
     void index_put(entry e);
     bool parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const;
     std::vector<std::string> aliases_;
+    const cache_pack_store * prefer_ = nullptr;
+    mutable std::atomic<size_t> n_preferred_ {0};
 
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
     static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix);

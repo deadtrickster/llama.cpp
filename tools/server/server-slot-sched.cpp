@@ -335,6 +335,8 @@ struct server_prompt_cache::l2_write_job {
     // built there once the list is known. split_dft is null when the draft rides whole in `drft`
     // [shard] the owner's directory (http://HOST:PORT/dN) this job's bytes go to instead of this box's disk
     std::string forward;
+    // [shard] a takeover's record: once it lands, this old owner's record is released
+    release_req release;
 
     std::shared_ptr<llama_state_blob> split_tgt;
     std::shared_ptr<llama_state_blob> split_dft;
@@ -1420,11 +1422,13 @@ void server_prompt_cache::open_peer_stores() {
         peer_rows = std::make_unique<cache_pack_store>(peers, model_key, group_tokens > 0 ? group_tokens : 1,
                                                        1ull << 30, "pkp-", /*read_only*/ true);
         peer_rows->set_aliases(model_key_aliases);
+        peer_rows->set_prefer(packs.get());
     }
 
     if (!peer_ckpt) {
         peer_ckpt = std::make_unique<cache_pack_store>(peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
         peer_ckpt->set_aliases(model_key_aliases);
+        peer_ckpt->set_prefer(packs_ckpt.get());
     }
 
     std::string err;
@@ -2547,6 +2551,11 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the header is built here, on the server thread, from the entry as it is now. the job takes the buffers as a
     // shared view (common_state_buf copies by refcount, it does not deep-copy) and the entry keeps its own until
     // the file lands, so an entry that is on its way to disk is still readable from RAM while the write runs
+    if (!released.empty() && is_released(state.prompt)) {
+        SRV_INF(" - L2: %d tokens of a conversation another box took over: not written\n", state.prompt.n_tokens());
+        return 0;
+    }
+
     auto job = std::make_shared<l2_write_job>();
     // [shard] a conversation another box owns goes there, deduped against what that box holds
     job->forward = forward_of(state.prompt);
@@ -2900,6 +2909,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     // [shard] a conversation another box owns: the list names the owner's groups, and what it holds is asked of the
     // owner's store as this box sees it. The owner checks the record against its own store when it lands
+    if (!released.empty() && is_released(prompt)) {
+        return 0;
+    }
+
     const std::string forward = forward_of(prompt);
     cache_pack_store * fwd_rows = forward.empty() ? nullptr : peer_store(false);
     cache_pack_store * fwd_ckpt = forward.empty() ? nullptr : peer_store(true);
@@ -3102,6 +3115,9 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     job->forward = forward;
     if (!forward.empty()) {
         job->seq = seq_id;
+    }
+    if (!chunk) {
+        job->release = next_release;
     }
 
     if (!chunk) {
@@ -3976,6 +3992,23 @@ void server_prompt_cache::l2_worker() {
                         // do not let them sit in the page cache
                         l2_drop_page_cache(job->path, /*flush_first*/ true);
                         job->status = 1;
+
+                        // [shard] the takeover's record is here: the old owner drops the one it came from
+                        if (!job->release.owner.empty()) {
+                            const std::string rname = std::filesystem::path(job->release.record).filename().string();
+                            int         rstatus = 0;
+                            std::string rreply;
+                            std::string rerr;
+                            const std::vector<std::pair<const void *, size_t>> body = { { rname.data(), rname.size() } };
+                            if (cache_vfs_post(cache_vfs_base(job->release.owner), "/cache/v1/release", body, rstatus,
+                                               rreply, rerr) && rstatus == 200) {
+                                SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
+                                        job->release.owner.c_str(), rname.c_str());
+                            } else {
+                                SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
+                                        job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                            }
+                        }
                     }
                 }
             }
@@ -4285,6 +4318,7 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
 
 void server_prompt_cache::poll_writes() {
     poll_ingest();
+    poll_release();
 
     std::vector<std::shared_ptr<l2_write_job>> done;
     {
@@ -5051,9 +5085,29 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         std::vector<cache_group_dst> dsts;
         std::vector<std::shared_ptr<common_prompt_checkpoint>> got;
 
+        // [shard] over the network a record brings its deepest --cache-peer-ckpt named states only: a turn that
+        // continues the conversation resumes at the tip, and each state left behind is ~125 MiB on the wire
+        int64_t remote_floor = -1;
+        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0) {
+            std::vector<int64_t> depths;
+            for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
+                if (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) {
+                    depths.push_back(meta.spilled_checkpoints[i].n_tokens);
+                }
+            }
+            std::sort(depths.rbegin(), depths.rend());
+            remote_floor = (size_t) peer_ckpt_max < depths.size() ? (peer_ckpt_max == 0 ? INT64_MAX : depths[peer_ckpt_max - 1]) : -1;
+        }
+
         for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
             const uint64_t n = meta.spilled_ckpt_bytes[i];
             if (n == 0) {
+                continue;
+            }
+
+            if (remote_floor >= 0 && i < meta.spilled_ckpt_named.size() &&
+                (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
+                meta.spilled_checkpoints[i].n_tokens < remote_floor) {
                 continue;
             }
 
@@ -5764,6 +5818,7 @@ void server_prompt_cache::install_end(l2_install_job & job, bool rollback) {
 // describe one written point, and a snapshot naming windows the loaded state does not have would write rows it does
 // not own. Whole windows only, so the cursor is the list's length in tokens
 void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_state>::iterator it) {
+    loaded_spill_path   = it->spill_path;
     loaded_groups       = it->groups;
     loaded_draft_groups = it->draft_groups;
     loaded_state        = true; // the seat's own state is replaced from here on, cursor included
@@ -7646,6 +7701,13 @@ bool server_prompt_cache::refresh_peers(bool force) {
 }
 
 void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new, const std::string & owner_hint) {
+    // [shard] a released conversation that comes back here is this box's to write again
+    if (!released.empty()) {
+        released.erase(std::remove_if(released.begin(), released.end(), [&](const auto & r) {
+            return tokens_new.size() > r.second.size() && tokens_new.get_common_prefix(r.second) >= r.second.size();
+        }), released.end());
+    }
+
     if (peer_refresh_ms <= 0 || disk_peers.empty()) {
         return;
     }
@@ -9275,4 +9337,59 @@ bool server_prompt_cache::tip_allowed() {
     }
 
     return ok;
+}
+
+// [shard] the owner's side of a takeover, on the serving thread: the record is dropped on the loop's next pass
+int server_prompt_cache::release(const std::string & name, std::string & reply) {
+    if (name.rfind(L2_SPILL_PREFIX, 0) != 0 || name.find('/') != std::string::npos) {
+        reply = "not a record name";
+        return 400;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(release_mtx);
+        release_pending.push_back(name);
+    }
+
+    if (write_wake) {
+        write_wake();
+    }
+
+    reply = "ok";
+    return 200;
+}
+
+// a prompt that is a released record's conversation: another box writes it now. Expires after an hour, and when a
+// request brings the conversation back here (refresh_peers_for() lifts it)
+bool server_prompt_cache::is_released(const server_prompt & prompt) const {
+    for (const auto & r : released) {
+        if (prompt.tokens.size() >= r.second.size() && prompt.tokens.get_common_prefix(r.second) >= r.second.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void server_prompt_cache::poll_release() {
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(release_mtx);
+        names.swap(release_pending);
+    }
+
+    const int64_t now = ggml_time_us();
+    released.erase(std::remove_if(released.begin(), released.end(),
+            [&](const auto & r) { return now - r.first > 3600ll * 1000 * 1000; }), released.end());
+
+    for (const auto & name : names) {
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it->from_peer || !it->spilled() || std::filesystem::path(it->spill_path).filename().string() != name) {
+                continue;
+            }
+            SRV_INF(" - L2: released %d tokens to their new owner: %s\n", it->prompt.n_tokens(), name.c_str());
+            released.emplace_back(now, it->prompt.tokens.clone());
+            erase(it);
+            break;
+        }
+    }
 }

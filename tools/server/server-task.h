@@ -257,6 +257,8 @@ struct server_task {
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists
     // that peer at once instead of waiting out --cache-peer-refresh-ms
     std::string cache_owner;
+    // [shard] X-Cache-Takeover: 1 - become the writer of the conversation restored from that owner
+    bool cache_takeover = false;
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
