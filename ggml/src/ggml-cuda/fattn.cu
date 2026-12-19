@@ -11,6 +11,10 @@
 #include "fattn.cuh"
 #include "top-k-mask.cuh"
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -1097,9 +1101,55 @@ static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, 
         const int64_t iw = (int64_t) (w & 0xFFFFFFFFull);
         // dst [256, n_head, 4, lists]
         const int64_t nh = Q->ne[2];
-        GGML_LOG_INFO("qsa_union_check %s lists %lld n_res %lld K cells %lld: max |d| %.3e nmse %.3e nan %d at list %lld query %lld head %lld\n",
+        const int64_t wl = iw/(256*nh*4), wq = iw/(256*nh) % 4, wh = iw/256 % nh;
+
+        // the worst row recomputed on the host in double: which kernel is off
+        std::vector<int32_t> rows(n_res);
+        std::vector<half>    mrow(n_res);
+        std::vector<float>   qrow(256), o_mine(256), o_old(256);
+        CUDA_CHECK(cudaMemcpy(rows.data(), (const char *) kv_rows->data + wl*kv_rows->nb[1], n_res*sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(mrow.data(), (const char *) mask->data + (wl % mask->ne[3])*mask->nb[3] + wq*mask->nb[1], n_res*sizeof(half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(qrow.data(), (const char *) Q->data + wl*Q->nb[3] + wq*Q->nb[1] + wh*Q->nb[2], 256*sizeof(float), cudaMemcpyDeviceToHost));
+        const int64_t o_off = ((wl*4 + wq)*nh + wh)*256;
+        CUDA_CHECK(cudaMemcpy(o_mine.data(), mine.get() + o_off, 256*sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o_old.data(), (const float *) dst->data + o_off, 256*sizeof(float), cudaMemcpyDeviceToHost));
+        const int64_t kvh = wh / (nh / K->ne[2]);
+        std::vector<double> acc(256, 0.0);
+        std::vector<half> kr(256), vr(256);
+        double mx = -INFINITY, sum = 0.0;
+        std::vector<std::pair<double, int64_t>> sc;
+        for (int64_t i = 0; i < n_res; ++i) {
+            const float m = __half2float(mrow[i]);
+            if (rows[i] < 0 || !(m > -INFINITY)) {
+                continue;
+            }
+            CUDA_CHECK(cudaMemcpy(kr.data(), (const char *) K->data + rows[i]*K->nb[1] + kvh*K->nb[2], 256*sizeof(half), cudaMemcpyDeviceToHost));
+            double d = 0.0;
+            for (int j = 0; j < 256; ++j) {
+                d += (double) qrow[j]*__half2float(kr[j]);
+            }
+            sc.emplace_back(d*scale + m, i);
+            mx = std::max(mx, d*scale + m);
+        }
+        for (auto & [v, i] : sc) {
+            CUDA_CHECK(cudaMemcpy(vr.data(), (const char *) V->data + rows[i]*V->nb[1] + kvh*V->nb[2], 256*sizeof(half), cudaMemcpyDeviceToHost));
+            const double w = exp(v - mx);
+            sum += w;
+            for (int j = 0; j < 256; ++j) {
+                acc[j] += w*__half2float(vr[j]);
+            }
+        }
+        double e_mine = 0.0, e_old = 0.0, n_ref = 0.0;
+        for (int j = 0; j < 256; ++j) {
+            const double r = sum > 0 ? acc[j]/sum : 0.0;
+            e_mine = std::max(e_mine, fabs(o_mine[j] - r));
+            e_old  = std::max(e_old,  fabs(o_old[j]  - r));
+            n_ref  = std::max(n_ref, fabs(r));
+        }
+        GGML_LOG_INFO("qsa_union_check %s lists %lld n_res %lld K cells %lld: max |d| %.3e nmse %.3e nan %d at list %lld query %lld head %lld"
+            " keys %zu: exact max |ref| %.3e, union err %.3e, mma err %.3e\n",
             dst->name, (long long) n_slices, (long long) n_res, (long long) K->ne[1], h[0], h[3] > 0 ? h[1]/h[3] : 0.0, nan,
-            (long long) (iw/(256*nh*4)), (long long) (iw/(256*nh) % 4), (long long) (iw/256 % nh));
+            (long long) wl, (long long) wq, (long long) wh, sc.size(), n_ref, e_mine, e_old);
     }
 }
 
