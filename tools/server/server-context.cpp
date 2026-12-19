@@ -3590,6 +3590,7 @@ private:
             }
             prompt_cache->peer_forward = params_base.cache_peer_forward;
             prompt_cache->peer_ckpt_max = params_base.cache_peer_ckpt;
+            cache_vfs_set_rate((double) params_base.cache_peer_mbps);
             prompt_cache->tip_records       = params_base.cache_tip_records;
             prompt_cache->tip_budget_bytes  = (size_t) params_base.cache_tip_budget_mib * 1024ull * 1024ull;
             prompt_cache->tip_window_us     = (int64_t) params_base.cache_tip_window_s * 1000 * 1000;

@@ -59,6 +59,10 @@ struct cache_vfs_counters {
 
 cache_vfs_counters & cache_vfs_stats();
 
+// [shard] cap the bytes this box moves over the network for the tier, MB/s (0 = no cap). A transfer that would
+// pass it waits on its own thread; reads of a header or a listing (under 1 MiB) are never held
+void cache_vfs_set_rate(double mb_per_s);
+
 //
 // the owner's side: a read-only listener over this box's cache directories, one per --cache-serve address
 //
