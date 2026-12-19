@@ -5945,6 +5945,7 @@ struct test_shexp_tail : public test_case {
 struct test_indexer_gather : public test_case {
     const int64_t n_tokens;
     const int64_t n_pool;
+    const ggml_type type_cache;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5952,12 +5953,13 @@ struct test_indexer_gather : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(n_tokens, n_pool);
+        return VARS_TO_STR3(n_tokens, n_pool, type_cache);
     }
 
     bool run_whole_graph() override { return true; }
 
-    test_indexer_gather(int64_t n_tokens = 5, int64_t n_pool = 300) : n_tokens(n_tokens), n_pool(n_pool) {}
+    test_indexer_gather(int64_t n_tokens = 5, int64_t n_pool = 300, ggml_type type_cache = GGML_TYPE_F32) :
+        n_tokens(n_tokens), n_pool(n_pool), type_cache(type_cache) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -5975,7 +5977,7 @@ struct test_indexer_gather : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, n_tokens);
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_pool*2);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_cache, 256, n_pool*2);
         ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
         ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
         ggml_tensor * mask  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);
@@ -5984,7 +5986,7 @@ struct test_indexer_gather : public test_case {
         ggml_set_name(ids, "ids");
         ggml_set_name(w, "w");
         ggml_set_name(mask, "mask");
-        ggml_tensor * view   = ggml_view_2d(ctx, cache, 128, n_pool*2, cache->nb[1], 128*sizeof(float));
+        ggml_tensor * view   = ggml_view_2d(ctx, cache, 128, n_pool*2, cache->nb[1], ggml_row_size(type_cache, 128));
         ggml_tensor * pooled = ggml_reshape_3d(ctx, ggml_get_rows(ctx, view, ids), 128, 1, n_pool);
         ggml_tensor * out    = ggml_lightning_indexer(ctx, q, pooled, w, mask);
         ggml_set_name(out, "out");
@@ -14433,6 +14435,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_shexp_tail(2560, nt));
         test_cases.emplace_back(new test_indexer_gather(nt, 300));
         test_cases.emplace_back(new test_indexer_gather(nt, 2176));
+        test_cases.emplace_back(new test_indexer_gather(nt, 300,  GGML_TYPE_F16));
+        test_cases.emplace_back(new test_indexer_gather(nt, 8192, GGML_TYPE_F16));
     }
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_hc_mix(2560, 2048));
