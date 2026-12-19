@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-qsa-union.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -1080,6 +1081,72 @@ static bool ggml_cuda_hip_fa_kv_rows(const int cc) {
         (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
 }
 
+// GGML_HIP_QSA_UNION=1: prompt lists of 4 queries at head dim 256 and 12 Q heads per K/V head take Gufo's packed
+// kernel (fattn-qsa-union.cuh) on gfx11: 48 rows without padding, keys in 16-cell tiles of the compacted list
+static bool ggml_cuda_hip_qsa_union(const int cc, const ggml_tensor * dst) {
+    static const bool on = [] {
+        const char * env = getenv("GGML_HIP_QSA_UNION");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!on || !GGML_CUDA_CC_IS_RDNA3(cc)) {
+        return false;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    return kv_rows && mask && dst->src[4] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
+        max_bias == 0.0f && logit_softcap == 0.0f &&
+        Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+        mask->type == GGML_TYPE_F16 && kv_rows->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
+        Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] == 4 &&
+        K->ne[2] == V->ne[2] && Q->ne[2] == 12*K->ne[2] && K->ne[3] == 1 && V->ne[3] == 1 &&
+        mask->ne[0] == kv_rows->ne[0] && mask->ne[1] >= 4 && mask->ne[2] == 1 && Q->ne[3] % mask->ne[3] == 0 &&
+        kv_rows->ne[1] == Q->ne[3] && kv_rows->nb[0] == sizeof(int32_t) && mask->nb[0] == sizeof(half) &&
+        Q->nb[0] == sizeof(float) && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
+        K->nb[0] == sizeof(half) && K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 &&
+        V->nb[0] == sizeof(half) && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 &&
+        ggml_is_contiguous(dst);
+}
+
+static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    const int64_t n_res    = kv_rows->ne[0];
+    const int64_t n_slices = Q->ne[3];
+    cudaStream_t  stream   = ctx.stream();
+
+    ggml_cuda_pool_alloc<int32_t> ent_cell (ctx.pool(), n_slices*n_res);
+    ggml_cuda_pool_alloc<uint2>   ent_mask (ctx.pool(), n_slices*n_res);
+    ggml_cuda_pool_alloc<int32_t> ent_count(ctx.pool(), n_slices);
+
+    qsa_union::pack<<<n_slices, qsa_union::kThreads, 0, stream>>>(
+        (const int32_t *) kv_rows->data, (const half *) mask->data, ent_cell.get(), ent_mask.get(), ent_count.get(),
+        n_res, kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]));
+    CUDA_CHECK(cudaGetLastError());
+
+    qsa_union::attn<<<n_slices*K->ne[2], qsa_union::kThreads, 0, stream>>>(
+        (const float *) Q->data, (const half *) K->data, (const half *) V->data,
+        ent_cell.get(), ent_mask.get(), ent_count.get(), (float *) dst->data, scale, n_res, int(K->ne[2]),
+        Q->nb[1]/sizeof(float), Q->nb[2]/sizeof(float), Q->nb[3]/sizeof(float),
+        K->nb[1]/sizeof(half), K->nb[2]/sizeof(half), V->nb[1]/sizeof(half), V->nb[2]/sizeof(half));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool ggml_cuda_hip_sparse_fa(const int cc) {
     return ggml_cuda_hip_sparse_fa_mode() != 0 && amd_wmma_available(cc) &&
         (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
@@ -1752,6 +1819,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
 #ifdef GGML_USE_HIP
+        // dispatched before the switch in ggml_cuda_flash_attn_ext, MMA_F16 only names it
+        if (ggml_cuda_hip_qsa_union(cc, dst)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         // RDNA: the WMMA kernel reads K/V through the rows at head dim 256, f16 K/V only
         if (ggml_cuda_hip_fa_kv_rows(cc)) {
             return mask && Q->ne[0] == 256 && V->ne[0] == 256 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 ?
@@ -1986,6 +2057,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (ggml_cuda_qsa_mask_pending(mask) && !ggml_cuda_qsa_ids_will_run(ggml_cuda_get_device(), dst)) {
         ggml_cuda_qsa_mask_materialize(ctx, mask);
     }
+
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_hip_qsa_union(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst)) {
+        ggml_cuda_flash_attn_ext_qsa_union(ctx, dst);
+        return;
+    }
+#endif // GGML_USE_HIP
 
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
