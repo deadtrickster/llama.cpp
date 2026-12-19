@@ -639,6 +639,31 @@ llama_model_qwen4exp::graph::build_hc_mix(
     // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
     cb(xn, "norm", il);
     xn = ggml_mul(ctx0, xn, w_norm);
+
+    // LLAMA_QWEN4EXP_HC_POST_HOLD: the HIP backend fuses the HC_POST before this norm into the norm kernel, which
+    // reads the block output and the post weights while it writes xn and the inject. An extra (unread) source keeps
+    // them allocated until then, so the allocator cannot put xn or the inject over them. Default off.
+    static const bool post_hold = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_HC_POST_HOLD");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * hold_x   = nullptr; // the block output
+    ggml_tensor * hold_inj = nullptr; // the raw post weights, before their sigmoid and scale
+    if (post_hold) {
+        ggml_tensor * p = x;
+        while (p->op == GGML_OP_RESHAPE || p->op == GGML_OP_VIEW) {
+            p = p->src[0];
+        }
+        if (p->op == GGML_OP_DSV4_HC_POST && p->src[2] != nullptr) {
+            hold_x   = p->src[0];
+            hold_inj = p->src[2];
+            while (hold_inj->op == GGML_OP_SCALE || hold_inj->op == GGML_OP_UNARY) {
+                hold_inj = hold_inj->src[0];
+            }
+            xn->src[2] = hold_x;
+            xn->src[3] = hold_inj;
+        }
+    }
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -651,6 +676,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
     }();
     if (inject_early && !w_down_inject && w_inject) {
         inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        if (hold_x) {
+            inject->src[1] = hold_x;
+            inject->src[2] = hold_inj;
+        }
         cb(inject, "hc_inject", il);
         ggml_build_forward_expand(gf, inject);
     }
