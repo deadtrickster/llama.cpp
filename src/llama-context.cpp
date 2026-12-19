@@ -4334,9 +4334,10 @@ ggml_status llama_context::graph_compute(
                 copy_experts.prof_bytes[i]/1e9, copy_experts.prof_us[i]/1e3,
                 copy_experts.prof_us[i] > 0 ? copy_experts.prof_bytes[i]/1e3/copy_experts.prof_us[i] : 0.0);
         }
-        if (bytes > 0) {
-            LLAMA_LOG_WARN("offload-prof: graph %.1f ms, host expert uploads %.1f ms, %.2f GB, %d splits:%s\n",
-                (ggml_time_us() - prof_t0)/1e3, us/1e3, bytes/1e9, ggml_backend_sched_get_n_splits(sched_cur()), per.c_str());
+        if (bytes > 0 || copy_experts.prof_reject > 0) {
+            LLAMA_LOG_WARN("offload-prof: graph %.1f ms, host expert uploads %.1f ms, %.2f GB, %d splits:%s %d copies not by the callback (first node %s)\n",
+                (ggml_time_us() - prof_t0)/1e3, us/1e3, bytes/1e9, ggml_backend_sched_get_n_splits(sched_cur()), per.c_str(),
+                copy_experts.prof_reject, copy_experts.prof_reject_op ? copy_experts.prof_reject_op : "-");
         }
     }
 
@@ -4383,6 +4384,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        if (st.prof_on) {
+            st.prof_reject++;
+            st.prof_reject_op = ggml_op_desc(node);
+        }
         return false;
     }
 
