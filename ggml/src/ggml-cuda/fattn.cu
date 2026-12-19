@@ -1031,6 +1031,12 @@ static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, 
     const int64_t n_slices = Q->ne[3];
     cudaStream_t  stream   = ctx.stream();
 
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_HIP_QSA_UNION route, %lld lists of %lld cells\n", __func__, (long long) n_slices, (long long) n_res);
+    }
+
     ggml_cuda_pool_alloc<int32_t> ent_cell (ctx.pool(), n_slices*n_res);
     ggml_cuda_pool_alloc<uint2>   ent_mask (ctx.pool(), n_slices*n_res);
     ggml_cuda_pool_alloc<int32_t> ent_count(ctx.pool(), n_slices);
