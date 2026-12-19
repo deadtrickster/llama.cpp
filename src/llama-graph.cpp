@@ -1258,12 +1258,24 @@ void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
     const auto & plan_lid = mctx->get_lid_plan(*ubatch);
     const int64_t n_stream = plan_csa.n_stream;
 
+    int64_t hp_t = llama_hp_active ? ggml_time_us() : 0;
+    llama_hp_lap(hp_t, "plans");
     inp_raw->mctx = mctx->get_raw();
-    inp_raw->set_input(ubatch);
+    if (inp_raw->self_k_idxs && inp_raw->self_k_idxs->buffer) {
+        inp_raw->mctx->set_input_k_idxs(inp_raw->self_k_idxs);
+    }
+    llama_hp_lap(hp_t, "raw k_idxs");
+    if (inp_raw->self_attn_mask.raw && inp_raw->self_attn_mask.raw->buffer) {
+        inp_raw->mctx->set_input_attn_mask(inp_raw->self_attn_mask, ubatch, inp_raw->cparams.causal_attn);
+    }
+    llama_hp_lap(hp_t, "raw mask");
 
     dsv4_set_comp_inputs(inp_csa, plan_csa, "csa", debug > 0, ubatch->n_tokens, n_stream);
+    llama_hp_lap(hp_t, "csa");
     dsv4_set_comp_inputs(inp_hca, plan_hca, "hca", debug > 0, ubatch->n_tokens, n_stream);
+    llama_hp_lap(hp_t, "hca");
     dsv4_set_comp_inputs(inp_lid, plan_lid, "lid", debug > 0, ubatch->n_tokens, n_stream);
+    llama_hp_lap(hp_t, "lid");
 }
 
 bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
@@ -1691,6 +1703,20 @@ void llm_graph_result::reset() {
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
         input->set_input(ubatch);
+    }
+}
+
+void llm_graph_result::set_inputs(const llama_ubatch * ubatch, std::string & prof) {
+    std::vector<std::pair<int64_t, const char *>> us;
+    for (auto & input : inputs) {
+        const int64_t t0 = ggml_time_us();
+        input->set_input(ubatch);
+        us.emplace_back(ggml_time_us() - t0, typeid(*input).name());
+    }
+    std::sort(us.begin(), us.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    prof.clear();
+    for (size_t i = 0; i < us.size() && i < 4; i++) {
+        prof += format(" %s %.1f ms;", us[i].second, us[i].first/1e3);
     }
 }
 

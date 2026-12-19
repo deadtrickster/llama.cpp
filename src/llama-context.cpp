@@ -2563,7 +2563,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        if (hp_on) {
+            llama_hp_active = true;
+            llama_hp_detail.clear();
+            res->set_inputs(&ubatch, hp_inputs);
+            llama_hp_active = false;
+            hp_inputs += " |" + llama_hp_detail;
+        } else {
+            res->set_inputs(&ubatch);
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -2579,10 +2587,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     hp_lap(7);
     if (hp_on) {
         LLAMA_LOG_WARN("host-prof: n_tokens %u, caller %.1f ms, batch %.1f, update %.1f, init_batch %.1f, apply+params %.1f, "
-            "build %.1f, alloc %.1f%s, set_inputs %.1f, compute submit %.1f ms\n",
+            "build %.1f, alloc %.1f%s, set_inputs %.1f (%s), compute submit %.1f ms\n",
             ubatch.n_tokens, hp_exit_us > 0 ? (ggml_time_us() - hp_exit_us - (hp_us[0]+hp_us[1]+hp_us[2]+hp_us[3]+hp_us[4]+hp_us[5]+hp_us[6]+hp_us[7]))/1e3 : -1.0,
             hp_us[0]/1e3, hp_us[1]/1e3, hp_us[2]/1e3, hp_us[3]/1e3, hp_us[4]/1e3, hp_us[5]/1e3, hp_reused ? " (reused)" : "",
-            hp_us[6]/1e3, hp_us[7]/1e3);
+            hp_us[6]/1e3, hp_inputs.c_str(), hp_us[7]/1e3);
         std::fill(std::begin(hp_us), std::end(hp_us), 0);
     }
 
