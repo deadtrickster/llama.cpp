@@ -12514,6 +12514,17 @@ private:
                         }
                         n_chunk_max = std::min(n_chunk_max, prefill_budget);
                     }
+                    // LLAMA_SERVER_TAIL_ABSORB=N (run with -b/-ub N above the pass size): passes stay N short of
+                    // n_batch, and a prompt whose rest fits in n_batch takes it in one, so a remainder of up to N
+                    // tokens never costs a pass of its own (Gufo's kPrefillTailTokens, engine.cpp:57). Default off.
+                    static const int32_t tail_absorb = [] {
+                        const char * e = getenv("LLAMA_SERVER_TAIL_ABSORB");
+                        return e != nullptr ? std::max(0, atoi(e)) : 0;
+                    }();
+                    if (tail_absorb > 0 && !capped && n_chunk_max > 2*tail_absorb &&
+                            slot.task->n_tokens() - slot.prompt.n_tokens() > n_chunk_max) {
+                        n_chunk_max -= tail_absorb;
+                    }
                     int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
                     if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
                         return;
