@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 #include "cache-pack.h"
+#include "cache-vfs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -60,6 +61,10 @@ struct server_prompt {
     // checkpoints are dead weight and shed first under cache pressure
     bool deep_reuse = false;
 
+    // [shard] the directory of the box whose records this conversation was restored from, when that is another
+    // box: with --cache-peer-forward it stays the conversation's writer. "" = this box writes it
+    std::string owner;
+
     // tokens before the first user message (the system prompt), -1 if not known
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
@@ -68,6 +73,7 @@ struct server_prompt {
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        owner.clear();
         n_system = -1;
         last_user_pos = -1;
     }
@@ -85,6 +91,7 @@ struct server_prompt {
             preamble_pin,
             turn_start_n_tokens,
             deep_reuse,
+            owner,
             n_system,
             last_user_pos,
         };
@@ -474,6 +481,28 @@ struct server_prompt_cache {
     // the header that names them. false: the job fails and the entry stays in RAM
     bool l2_split(l2_write_job & job);
     void l2_append_rows(l2_write_job & job);
+
+    // [shard] the writer thread's sends for a job whose conversation another box owns
+    void l2_forward_rows(l2_write_job & job);
+    void l2_forward_record(l2_write_job & job);
+
+    // [shard] the owner's side: a forwarded body (on the serving thread), and its records indexed on the loop
+    int  ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read, std::string & reply);
+    void poll_ingest();
+
+    struct ingested {
+        std::string                 path;
+        size_t                      bytes = 0;
+        std::vector<cache_group_id> pin_rows;
+        std::vector<cache_group_id> pin_ckpt;
+    };
+    std::mutex            ingest_mtx;
+    std::vector<ingested> ingest_done;
+
+    // [shard] the owner directory a job for this prompt is forwarded to, "" when this box writes it
+    std::string forward_of(const server_prompt & prompt) const {
+        return peer_forward && cache_vfs_remote(prompt.owner) ? prompt.owner : std::string();
+    }
     // [wear] the newest checkpoint depth whose state the store holds for this conversation, where
     // --cache-ckpt-tokens counts from
     int stored_ckpt_depth(const server_prompt & prompt) const;
@@ -487,6 +516,8 @@ struct server_prompt_cache {
     std::atomic<uint64_t> wear_trigger[L2_WEAR_TRIGGER_COUNT]      = {};
     std::atomic<uint64_t> wear_ckpt_uses[L2_WEAR_CKPT_DEPTH_COUNT] = {};
     std::atomic<uint64_t> wear_records{0};
+    // [shard] bytes this box sent to a conversation's owner instead of writing them
+    std::atomic<uint64_t> wear_forwarded{0};
     std::atomic<uint64_t> wear_records_never_read{0};
     std::atomic<uint64_t> wear_bytes_never_read{0};
 
@@ -626,6 +657,17 @@ struct server_prompt_cache {
     // models can share a disk_dir and their entries can never be mistaken for each other
     std::string model_key = "unknown";
 
+    // [shard] other keys this model's records and packs were written under: read, superseded and reaped like the
+    // key's own, never written. The path key, under --cache-model-key content
+    std::vector<std::string> model_key_aliases;
+
+    // the record-name prefix `name` starts with: `prefix` (this key's) or an alias's, "" when neither
+    const std::string & l2_record_prefix(const std::string & name, const std::string & prefix) const;
+    mutable std::vector<std::string> alias_prefixes_;
+
+    // [shard] a conversation restored from another box's records is forwarded to that box instead of written here
+    bool peer_forward = false;
+
     // an mmproj is loaded: needed to deserialize prompt tokens out of a spill file header, since
     // media chunks are only valid with one
     bool has_mtmd = false;
@@ -744,7 +786,7 @@ struct server_prompt_cache {
     // peer's file gone is the one moment the next listing is guaranteed to say something new
     bool refresh_peers(bool force = false);
     // the miss test and the rate limit, then refresh_peers(). The caller runs this before it prices a restore, or the price is for an entry the peers have already replaced
-    void refresh_peers_for(const server_tokens & tokens_new);
+    void refresh_peers_for(const server_tokens & tokens_new, const std::string & owner_hint = "");
     // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
     bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used);
 

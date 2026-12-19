@@ -14,6 +14,8 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "cache-vfs.h"
+#include "gguf.h"
 #include "server-stream.h"
 
 #include "../../src/llama-ext.h" // staging API: the row-window serializer the slot file's draft half is read with
@@ -46,6 +48,7 @@
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <regex>
 #include <utility>
 #include <fstream>
 
@@ -2447,6 +2450,10 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // [shard] the read-only record endpoints (--cache-serve), and the model's content id, computed once
+    std::unique_ptr<cache_vfs_server> cache_serve_srv;
+    mutable std::string               content_id_cache;
+
     server_metrics metrics;
 
 public:
@@ -2512,6 +2519,9 @@ private:
     uint32_t pool_grow_refused_cells = 0;
 
     void destroy() {
+        // [shard] peers stop reading (and forwarding) before the cache they read is torn down
+        cache_serve_srv.reset();
+
         // [mover] a read in flight must not outlive the context, and nothing may be installed after this
         if (prompt_cache) {
             prompt_cache->stop_mover();
@@ -2763,7 +2773,121 @@ private:
     // which llama_model_desc summarizes, with n_embd/n_layer/n_vocab spelled out),
     // the file it came from, the KV cache element types, the context size, and the
     // draft model if one is attached, since data.drft belongs to that context.
-    std::string build_prompt_cache_model_key() const {
+    // [shard] the model by its bytes, not its name: a <model>.cache-id sidecar if there is one, else every shard's
+    // GGUF header (metadata and tensor table, which holds the data offsets) and 16 x 64 KiB of its tensor data
+    static std::string model_content_id(const std::string & path) {
+        {
+            std::ifstream side(path + ".cache-id");
+            std::string   id;
+            if (side && std::getline(side, id) && !id.empty()) {
+                return "sidecar:" + id;
+            }
+        }
+
+        std::vector<std::string> shards = { path };
+        {
+            static const std::regex re(R"(-(\d{5})-of-(\d{5})\.gguf$)");
+            std::smatch m;
+            if (std::regex_search(path, m, re) && std::stoi(m[1].str()) == 1) {
+                const int n = std::stoi(m[2].str());
+                char prefix[4096];
+                if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 1, n) > 0) {
+                    for (int i = 2; i <= n; ++i) {
+                        char sp[4096];
+                        llama_split_path(sp, sizeof(sp), prefix, i, n);
+                        shards.push_back(sp);
+                    }
+                }
+            }
+        }
+
+        std::string digest;
+
+        for (const auto & sh : shards) {
+            gguf_init_params gp = { /*no_alloc*/ true, /*ctx*/ nullptr };
+            gguf_context * g = gguf_init_from_file(sh.c_str(), gp);
+            if (g == nullptr) {
+                return "";
+            }
+            const uint64_t data_at = gguf_get_data_offset(g);
+            gguf_free(g);
+
+            std::error_code ec;
+            const uint64_t size = std::filesystem::file_size(sh, ec);
+            std::ifstream f(sh, std::ios::binary);
+            if (ec || !f || data_at > size) {
+                return "";
+            }
+
+            std::vector<char> buf(data_at);
+            if (!f.read(buf.data(), (std::streamsize) buf.size())) {
+                return "";
+            }
+
+            const uint64_t span = size - data_at;
+            const size_t   blk  = 64 * 1024;
+            for (int k = 0; k < 16 && span >= blk; ++k) {
+                const uint64_t at = data_at + (span - blk) / 15 * (uint64_t) k;
+                const size_t   n0 = buf.size();
+                buf.resize(n0 + blk);
+                f.seekg((std::streamoff) at);
+                if (!f.read(buf.data() + n0, (std::streamsize) blk)) {
+                    return "";
+                }
+            }
+
+            uint64_t hi = 0;
+            uint64_t lo = 0;
+            cache_pack_store::hash128(buf.data(), buf.size(), hi, lo);
+            digest += string_format("%llu:%016llx%016llx;", (unsigned long long) size, (unsigned long long) hi,
+                                    (unsigned long long) lo);
+        }
+
+        return digest;
+    }
+
+    // [shard] serve this box's records read-only on every --cache-serve address. The names it serves are this
+    // model's (either key), nothing else in the directories
+    void start_cache_serve() {
+        std::vector<std::string> keys = { prompt_cache->model_key };
+        keys.insert(keys.end(), prompt_cache->model_key_aliases.begin(), prompt_cache->model_key_aliases.end());
+
+        const auto accept = [keys](const std::string & name) {
+            const auto ends = [&](const char * suf) {
+                const size_t n = strlen(suf);
+                return name.size() > n && name.compare(name.size() - n, n, suf) == 0;
+            };
+            for (const auto & k : keys) {
+                if ((name.rfind("l2p-" + k + "-", 0) == 0 && ends(".spill")) ||
+                    ((name.rfind("pkp-" + k + "-", 0) == 0 || name.rfind("pkc-" + k + "-", 0) == 0) &&
+                     (ends(".pack") || ends(".log")))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        cache_vfs_server::ingest_fn ingest;
+        if (params_base.cache_serve_ingest) {
+            ingest = [this](const cache_vfs_server::body_reader & read, std::string & reply) {
+                return prompt_cache->ingest(read, reply);
+            };
+        }
+
+        cache_serve_srv = std::make_unique<cache_vfs_server>(prompt_cache->own_dirs(), accept, ingest);
+
+        for (const auto & addr : params_base.cache_serve) {
+            std::string err;
+            if (cache_serve_srv->start(addr, err)) {
+                SRV_INF(" - L2: serving this box's records read-only on %s%s\n", addr.c_str(),
+                        ingest ? " (and taking forwarded records)" : "");
+            } else {
+                SRV_WRN(" - L2: --cache-serve %s: %s\n", addr.c_str(), err.c_str());
+            }
+        }
+    }
+
+    std::string build_prompt_cache_model_key(bool legacy = false) const {
         std::string desc;
         {
             char buf[256] = {0};
@@ -2772,8 +2896,13 @@ private:
         }
 
         std::string fp;
+        // [shard] --cache-model-key content leaves the path and the file stamps out, and names the bytes instead
+        const bool by_content = !legacy && params_base.cache_model_key == "content";
+
         fp += desc;
-        fp += "|path="   + params_base.model.path;
+        if (!by_content) {
+            fp += "|path="   + params_base.model.path;
+        }
         fp += "|n_embd=" + std::to_string(llama_model_n_embd(model_tgt));
         fp += "|n_layer=" + std::to_string(llama_model_n_layer(model_tgt));
         fp += "|n_vocab=" + std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
@@ -2813,14 +2942,27 @@ private:
             return std::to_string((long long) std::filesystem::file_size(path, ec)) + ":" + std::to_string(ns);
         };
 
-        fp += "|file=" + stamp(params_base.model.path);
+        if (by_content) {
+            if (content_id_cache.empty()) {
+                content_id_cache = model_content_id(params_base.model.path);
+                if (model_dft) {
+                    content_id_cache += "|dft:" + model_content_id(params_base.speculative.draft.mparams.path);
+                }
+                SRV_INF("[shard] model content id: %s\n", content_id_cache.c_str());
+            }
+            fp += "|content=" + content_id_cache;
+        } else {
+            fp += "|file=" + stamp(params_base.model.path);
+        }
 
         if (model_dft) {
             char buf[256] = {0};
             llama_model_desc(model_dft, buf, sizeof(buf));
             fp += "|dft=";
             fp += buf;
-            fp += "|dffile=" + stamp(params_base.speculative.draft.mparams.path);
+            if (!by_content) {
+                fp += "|dffile=" + stamp(params_base.speculative.draft.mparams.path);
+            }
         }
 
         // FNV-1a, same as the spill-name hash
@@ -3379,6 +3521,15 @@ private:
 
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
+            // [shard] records under the path key stay readable, and are written over under the content key
+            if (params_base.cache_model_key == "content") {
+                const std::string legacy = build_prompt_cache_model_key(/*legacy*/ true);
+                if (legacy != prompt_cache->model_key) {
+                    prompt_cache->model_key_aliases = { legacy };
+                }
+                SRV_INF(" - L2: model key %s (content), also reading %s (path)\n", prompt_cache->model_key.c_str(),
+                        legacy.c_str());
+            }
             prompt_cache->has_mtmd       = mctx != nullptr;
             prompt_cache->state_dtype    = params_base.cache_state_dtype;
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
@@ -3410,6 +3561,25 @@ private:
             // not open is a warning and a whole-state cache, not a failed start
             prompt_cache->group_tokens = params_base.cache_group_tokens;
             prompt_cache->disk_peers   = params_base.cache_disk_peer;
+            // [shard] another box's directories, one per directory it serves; a box that does not answer yet is
+            // taken to serve one, which is every box without a pool
+            for (const auto & url_in : params_base.cache_peer_url) {
+                std::string url = url_in;
+                while (!url.empty() && url.back() == '/') {
+                    url.pop_back();
+                }
+                std::string err;
+                int n_dirs = cache_vfs_dirs(url, err);
+                if (n_dirs <= 0) {
+                    SRV_WRN(" - L2: peer %s does not answer (%s): reading its first directory\n", url.c_str(), err.c_str());
+                    n_dirs = 1;
+                }
+                for (int d = 0; d < n_dirs; ++d) {
+                    prompt_cache->disk_peers.push_back(url + "/d" + std::to_string(d));
+                }
+                SRV_INF(" - L2: peer %s serves %d director%s\n", url.c_str(), n_dirs, n_dirs == 1 ? "y" : "ies");
+            }
+            prompt_cache->peer_forward = params_base.cache_peer_forward;
             prompt_cache->peer_refresh_ms = params_base.cache_peer_refresh_ms;
             prompt_cache->record_tokens = params_base.cache_record_tokens;
             // the shape of the snapshot an eviction, a shutdown or the end of a turn writes
@@ -3560,6 +3730,11 @@ private:
             // to run trim_disk() - which on an idle server is never
             if (prompt_cache->bytes_reclaimable() > 0) {
                 prompt_cache->reclaim_packs();
+            }
+
+            // [shard] the records this box writes, served read-only to the other boxes
+            if (!params_base.cache_serve.empty()) {
+                start_cache_serve();
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -7126,7 +7301,7 @@ private:
 
             // the peers are listed before the restore is priced: a record the other replica wrote since this one last looked is longer than anything indexed here, and pricing the stale pick refuses a restore that would have fitted
             if (do_load) {
-                prompt_cache->refresh_peers_for(task.tokens);
+                prompt_cache->refresh_peers_for(task.tokens, task.cache_owner);
             }
 
             // the cells are decided before any byte is read: a restore that cannot have them costs the
@@ -13454,6 +13629,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
             read_priority(req.headers, data, task);
+            for (const auto & h : req.headers) {
+                std::string k = h.first;
+                std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (k == "x-cache-owner") {
+                    task.cache_owner = h.second;
+                }
+            }
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat

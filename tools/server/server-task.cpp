@@ -1883,7 +1883,7 @@ std::string server_task_result_metrics::to_metrics() {
             "header", "main", "draft", "checkpoints", "rows", "draft_rows", "chunk_rows", "tail",
         };
         static const char * const triggers[] = {
-            "per_turn", "idle", "evict", "shutdown", "mirror", "chunk",
+            "per_turn", "idle", "evict", "shutdown", "mirror", "chunk", "tip", "ingest",
         };
         static const char * const depths[] = {
             "newest", "second", "third", "deeper",
