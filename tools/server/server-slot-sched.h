@@ -500,6 +500,21 @@ struct server_prompt_cache {
     std::mutex            ingest_mtx;
     std::vector<ingested> ingest_done;
 
+    // [shard] what this box already forwarded and the owner took: a later forward names these instead of sending
+    // them again (the owner's index as listed here lags until the next miss re-lists it)
+    mutable std::mutex       fwd_mtx;
+    std::set<cache_group_id> fwd_sent;
+    std::set<std::string>    fwd_records;
+    bool fwd_has(cache_pack_store * owner_store, const cache_group_id & id) const {
+        if (owner_store != nullptr && owner_store->exists(id)) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        cache_group_id k = id;
+        k.key.model_key.clear();
+        return fwd_sent.count(k) != 0;
+    }
+
     // [shard] the owner directory a job for this prompt is forwarded to, "" when this box writes it
     std::string forward_of(const server_prompt & prompt) const {
         return peer_forward && cache_vfs_remote(prompt.owner) ? prompt.owner : std::string();
