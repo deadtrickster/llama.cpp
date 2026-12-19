@@ -1998,6 +1998,17 @@ bool cache_pack_store::stream::ready() {
     return slots_[turn_ % slots_.size()].state == 2 || failed_ || stop_;
 }
 
+bool cache_pack_store::stream::wait_ready(int64_t us) {
+    if (!started_ || turn_ >= want_.size()) {
+        return true;
+    }
+
+    std::unique_lock<std::mutex> lk(mtx_);
+    const size_t s = turn_ % slots_.size();
+
+    return cv_.wait_for(lk, std::chrono::microseconds(us), [&] { return slots_[s].state == 2 || failed_ || stop_; });
+}
+
 bool cache_pack_store::stream::next(size_t & i, cache_group_bytes & buf, std::string & err) {
     if (!started_) {
         err = err_.empty() ? "the read is not running" : err_;
