@@ -314,6 +314,10 @@ __launch_bounds__(256) static __global__ void gemm(const void * __restrict__ w, 
                     }
                 }
             }
+#if __clang_major__ >= 23
+            // LLVM 23 hoists the next K block's operands above this one's WMMAs and spills (Gufo's note)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
         }
         __syncthreads();
     }
