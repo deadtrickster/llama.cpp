@@ -646,6 +646,11 @@ private:
     mutable int64_t t_eval_us   = 0;
 
     mutable int64_t t_compute_start_us = 0;
+
+    // LLAMA_HOST_PROF: host time per phase of a large decode, and the time the caller held the thread before it
+    bool    hp_on      = false;
+    int64_t hp_exit_us = 0;
+    int64_t hp_us[8]   = {};
     mutable int64_t n_queued_tokens    = 0;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
