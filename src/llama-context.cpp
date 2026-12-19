@@ -28,6 +28,8 @@
 #include <string>
 #include <unordered_map>
 
+static bool llama_offload_prof();
+
 //
 // llama_context
 //
@@ -4311,9 +4313,31 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    const bool prof = batched && llama_offload_prof();
+    copy_experts.prof_on = prof;
+    const int64_t prof_t0 = prof ? ggml_time_us() : 0;
+
     auto status = ggml_backend_sched_graph_compute_async(sched_cur(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (prof && batched) {
+        ggml_backend_sched_synchronize(sched_cur());
+        size_t bytes = 0;
+        int64_t us   = 0;
+        std::string per;
+        for (int i = 0; i < copy_experts.prof_n; i++) {
+            bytes += copy_experts.prof_bytes[i];
+            us    += copy_experts.prof_us[i];
+            per   += format(" %s %.2f GB in %.1f ms (%.1f GB/s);", ggml_backend_name(copy_experts.prof_backend[i]),
+                copy_experts.prof_bytes[i]/1e9, copy_experts.prof_us[i]/1e3,
+                copy_experts.prof_us[i] > 0 ? copy_experts.prof_bytes[i]/1e3/copy_experts.prof_us[i] : 0.0);
+        }
+        if (bytes > 0) {
+            LLAMA_LOG_WARN("offload-prof: graph %.1f ms, host expert uploads %.1f ms, %.2f GB, %d splits:%s\n",
+                (ggml_time_us() - prof_t0)/1e3, us/1e3, bytes/1e9, ggml_backend_sched_get_n_splits(sched_cur()), per.c_str());
+        }
     }
 
     // stop polling while the other backends wrap up
@@ -4324,6 +4348,23 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+// LLAMA_OFFLOAD_PROF=1: time the uploads of the host experts and each graph that has them (synchronizes the backends)
+// LLAMA_OFFLOAD_PROF=<path>: the same while the file exists
+static bool llama_offload_prof() {
+    static const char * env = getenv("LLAMA_OFFLOAD_PROF");
+    if (env == nullptr || *env == '\0') {
+        return false;
+    }
+    if (env[0] >= '0' && env[0] <= '9') {
+        return atoi(env) != 0;
+    }
+    FILE * f = fopen(env, "r");
+    if (f != nullptr) {
+        fclose(f);
+    }
+    return f != nullptr;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -4358,6 +4399,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    const bool prof = st.prof_on;
+    int64_t prof_t0 = 0;
+    if (prof) {
+        ggml_backend_synchronize(backend);
+        prof_t0 = ggml_time_us();
+    }
+    size_t prof_bytes = 0;
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
@@ -4367,8 +4416,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+                // -1: a slot computed by another device (LLAMA_OFFLOAD_SPLIT)
+                GGML_ASSERT(id >= -1 && id < n_expert);
+                if (id >= 0) {
+                    st.used[id] = true;
+                }
             }
         }
 
@@ -4397,6 +4449,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
+            prof_bytes += next < e ? (e - next)*expert_size : 0;
             e   += n;
             next = e;
         }
@@ -4408,12 +4461,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
+        prof_bytes += size;
 
         first = last + 1;
     }
 
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
+    }
+
+    if (prof) {
+        ggml_backend_synchronize(backend);
+        int i = 0;
+        while (i < st.prof_n && st.prof_backend[i] != backend) {
+            i++;
+        }
+        if (i == st.prof_n && i < 16) {
+            st.prof_backend[st.prof_n++] = backend;
+        }
+        if (i < 16) {
+            st.prof_us[i]    += ggml_time_us() - prof_t0;
+            st.prof_bytes[i] += prof_bytes;
+        }
     }
 
     return true;
