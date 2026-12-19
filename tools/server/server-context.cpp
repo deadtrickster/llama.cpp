@@ -77,6 +77,27 @@ static spec_round_prof_t & spec_round_prof() {
     return p;
 }
 
+// LLAMA_SPEC_ROUND_PROF: the rest of a round by section of update_slots, keyed by the source line that ends it
+struct spec_round_laps_t {
+    int64_t                     t_last = 0;
+    std::map<int, int64_t>      cur, acc;
+};
+
+static spec_round_laps_t & spec_round_laps() {
+    static spec_round_laps_t l;
+    return l;
+}
+
+static void spec_round_lap(int line) {
+    if (!spec_round_prof().on) {
+        return;
+    }
+    auto &        l = spec_round_laps();
+    const int64_t t = ggml_time_us();
+    l.cur[line] += t - l.t_last;
+    l.t_last = t;
+}
+
 static void read_hint(const json & body, server_task & task) {
     if (!body.contains("x_hint") || !body.at("x_hint").is_object()) {
         return;
@@ -10311,9 +10332,14 @@ private:
         // LLAMA_SPEC_ROUND_PROF=1: where a speculative round's wall time goes, printed every 64 rounds
         struct round_prof_guard {
             int64_t t0 = ggml_time_us();
+            round_prof_guard() { spec_round_laps().t_last = t0; spec_round_laps().cur.clear(); }
             ~round_prof_guard() {
                 auto & p = spec_round_prof();
                 if (p.on && p.cur_draft > 0) {
+                    spec_round_lap(__LINE__);
+                    for (const auto & [k, v] : spec_round_laps().cur) {
+                        spec_round_laps().acc[k] += v;
+                    }
                     p.loop += ggml_time_us() - t0;
                     p.draft += p.cur_draft; p.tgt_launch += p.cur_tgt_launch; p.tgt_sync += p.cur_tgt_sync; p.proc += p.cur_proc;
                     if (++p.n % 64 == 0) {
@@ -10321,6 +10347,11 @@ private:
                         fprintf(stderr, "round-prof: rounds %" PRId64 " | loop %.2f ms | draft %.2f | target launch %.2f sync %.2f | draft catch-up %.2f | rest %.2f\n",
                                 p.n, p.loop / n, p.draft / n, p.tgt_launch / n, p.tgt_sync / n, p.proc / n,
                                 (p.loop - p.draft - p.tgt_launch - p.tgt_sync - p.proc) / n);
+                        std::string laps;
+                        for (const auto & [k, v] : spec_round_laps().acc) {
+                            laps += string_format(" %d:%.2f", k, v / n);
+                        }
+                        fprintf(stderr, "round-laps: ms/round by section end line:%s\n", laps.c_str());
                     }
                 }
                 p.cur_draft = p.cur_tgt_launch = p.cur_tgt_sync = p.cur_proc = 0;
@@ -10379,12 +10410,14 @@ private:
                 }
             }
         }
+        spec_round_lap(__LINE__);
 
         // [pool-restore-wait] a launch waiting for pool cells must reach its fallback prefill when the bound
         // passes even if no seat freed and no read landed since it last asked: the expiry is the event
         if (queue_tasks.restore_wait_expired(ggml_time_ms())) {
             queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
         }
+        spec_round_lap(__LINE__);
 
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -10422,6 +10455,7 @@ private:
                 }
             }
         }
+        spec_round_lap(__LINE__);
 
         // [state-buf-pool] hand freed slabs back to the OS, on this pass and not on the save path: an unmap is a
         // syscall over possibly gigabytes, and a save must not pay for it. off unless a flag asks, and then once a
@@ -10453,6 +10487,7 @@ private:
                 }
             }
         }
+        spec_round_lap(__LINE__);
 
         // [host-ram] and the process's own ceiling, on this pass: the pool's figures are what it is measured from,
         // and a suspended generation is only reachable while the server is running this loop. Off unless asked
@@ -10473,6 +10508,7 @@ private:
                 host_budget_pass();
             }
         }
+        spec_round_lap(__LINE__);
 
         // [mem] once a minute: where the process's memory is. Measured 2026-09-19: the server was OOM-killed
         // at 163 GB while the prompt cache reported 36.2 GB used / 36.7 GB mapped - ~100 GB had no owner in any
@@ -10555,6 +10591,7 @@ private:
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0);
             }
         }
+        spec_round_lap(__LINE__);
 
         // [l2-wear] the disk tier's own write accounting, on the same cadence as [mem] and for the same reason: a
         // figure nobody can read without a profiler is a figure nobody tunes. The counters are cumulative from
@@ -10576,6 +10613,7 @@ private:
                 SRV_INF("%s\n", prompt_cache->wear_line().c_str());
             }
         }
+        spec_round_lap(__LINE__);
 
         // [preempt] P2 / [seats] / [deadline]: put yielded generations back on a seat.
         //
@@ -10731,6 +10769,7 @@ private:
                 break;
             }
         }
+        spec_round_lap(__LINE__);
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
@@ -10765,6 +10804,7 @@ private:
                 queue_tasks.post(std::move(task));
             }
         }
+        spec_round_lap(__LINE__);
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
@@ -10776,6 +10816,7 @@ private:
             // the batch is half-built and not rendered, skip now to avoid UB
             return;
         }
+        spec_round_lap(__LINE__);
 
         // note: TTS slots bypass the shared batch entirely
         try {
@@ -10784,6 +10825,7 @@ private:
             SRV_ERR("process_tts_slots() failed: %s\n", e.what());
             abort_all_slots("process_tts_slots() failed: " + std::string(e.what()));
         }
+        spec_round_lap(__LINE__);
 
         // so do the realtime conversations
         try {
@@ -10792,6 +10834,7 @@ private:
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
         }
+        spec_round_lap(__LINE__);
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
@@ -10816,6 +10859,7 @@ private:
                 fail_slot_under_pressure(*stuck, 0, 0, "Context size has been exceeded.");
             }
         }
+        spec_round_lap(__LINE__);
 
         if (batch.slot_batched) {
             auto & slot_batched      = batch.slot_batched;
@@ -10835,6 +10879,7 @@ private:
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
+        spec_round_lap(__LINE__);
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
