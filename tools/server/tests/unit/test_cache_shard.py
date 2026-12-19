@@ -303,3 +303,220 @@ def test_takeover_moves_the_writer_and_releases_the_old_copy(tmp_path):
     assert records(new_dir), "the new owner wrote no record of its own"
     assert not os.path.exists(taken), f"the old owner kept the record it handed over: {records(owner_dir)}"
     assert "released" in log_text(str(tmp_path / "owner.log"))
+
+    # the takeover's tip record is the one the shutdown adopts: no record of the same tokens written twice
+    sizes = re.findall(r"L2: wrote through\s+(\d+) tokens", log_text(str(tmp_path / "new.log")))
+    assert sizes and all(sizes.count(n) == 1 for n in sizes), f"a record was written twice: {sizes}"
+
+
+def serve_and_read(tmp_path, owner_dir: str, reader_dir: str, owner_extra: list[str], reader_extra: list[str],
+                   prompts: list[str], n_predict: int = 4, ports: int = 1) -> list[dict]:
+    """an owner serving owner_dir and a reader restoring from it; the reader's replies, in order"""
+    port = free_port()
+    serve = []
+    for i in range(ports):
+        serve += ["--cache-serve", f"127.0.0.{i + 1}:{port}"]
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"), serve + owner_extra)
+    owner.start()
+    try:
+        reader = make_server(reader_dir, str(tmp_path / "reader.log"),
+                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"] + reader_extra)
+        reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50"}
+        reader.start()
+        try:
+            return [complete(reader, p, n_predict) for p in prompts]
+        finally:
+            reader.stop()
+    finally:
+        owner.stop()
+
+
+def own_reference(tmp_path, owner_dir: str, prompt: str) -> dict:
+    owner = make_server(owner_dir, str(tmp_path / "own.log"))
+    owner.start()
+    try:
+        return complete(owner, prompt)
+    finally:
+        owner.stop()
+
+
+@pytest.mark.parametrize("owner_z,reader_z", [(True, True), (False, True), (True, False)])
+def test_wire_zstd_restores_the_same_state(tmp_path, owner_z, reader_z):
+    owner_dir = str(tmp_path / "owner")
+    reader_dir = str(tmp_path / "reader")
+    write_record(owner_dir, str(tmp_path / "w.log"))
+    ref = own_reference(tmp_path, owner_dir, PROMPT)
+
+    got = serve_and_read(tmp_path, owner_dir, reader_dir,
+                         ["--cache-wire-zstd"] if owner_z else [],
+                         (["--cache-wire-zstd"] if reader_z else []) + ["--cache-peer-streams", "4"], [PROMPT])[0]
+
+    assert got["timings"]["cache_n"] > 0, f"the reader did not restore from the owner: {got['timings']}"
+    assert got["content"] == ref["content"]
+    assert first_token_probs(got) == first_token_probs(ref)
+    assert disk_bytes(reader_dir) == 0
+
+    # compressed only when both ends have it: negotiated per fetch, and a raw answer reads the same
+    owner_log = log_text(str(tmp_path / "owner.log"))
+    reader_log = log_text(str(tmp_path / "reader.log"))
+    assert ("served z" in owner_log) == (owner_z and reader_z)
+    assert ("wire in" in reader_log) == (owner_z and reader_z)
+
+
+def test_striped_fetch_uses_every_path_and_survives_a_dead_one(tmp_path):
+    owner_dir = str(tmp_path / "owner")
+    reader_dir = str(tmp_path / "reader")
+    write_record(owner_dir, str(tmp_path / "w.log"))
+    ref = own_reference(tmp_path, owner_dir, PROMPT)
+
+    port = free_port()
+    dead = free_port()
+    alt = f"http://127.0.0.1:{port},http://127.0.0.2:{port},http://127.0.0.3:{dead}"
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"),
+                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve", f"127.0.0.2:{port}", "--cache-wire-zstd"])
+    owner.start()
+    try:
+        reader = make_server(reader_dir, str(tmp_path / "reader.log"),
+                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward", "--cache-wire-zstd",
+                              "--cache-peer-streams", "4", "--cache-peer-alt", alt])
+        reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50", "LLAMA_SERVER_L2_READ_DEPTH": "8"}
+        reader.start()
+        try:
+            got = complete(reader, PROMPT)
+        finally:
+            reader.stop()
+    finally:
+        owner.stop()
+
+    assert got["timings"]["cache_n"] > 0, f"the striped restore failed: {got['timings']}"
+    assert got["content"] == ref["content"]
+    assert first_token_probs(got) == first_token_probs(ref)
+
+    log = log_text(str(tmp_path / "reader.log"))
+    paths = re.findall(r"\| paths (.*)", log)
+    assert paths, "no per-path line"
+    last = paths[-1]
+    for host in ("127.0.0.1", "127.0.0.2"):
+        m = re.search(rf"http://{re.escape(host)}:{port} ([0-9.]+) MiB", last)
+        assert m and float(m.group(1)) > 0, f"nothing came over {host}: {last}"
+    m = re.search(rf"http://127\.0\.0\.3:{dead} ([0-9.]+) MiB", last)
+    assert m and float(m.group(1)) == 0, f"the dead path carried bytes: {last}"
+
+
+def test_fallback_writes_here_when_the_owner_is_gone(tmp_path):
+    owner_dir = str(tmp_path / "owner")
+    reader_dir = str(tmp_path / "reader")
+    write_record(owner_dir, str(tmp_path / "w.log"))
+
+    port = free_port()
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"),
+                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+    owner.start()
+    reader = make_server(reader_dir, str(tmp_path / "reader.log"),
+                         ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward",
+                          "--cache-peer-fallback", "--cache-serve", f"127.0.0.1:{free_port()}"])
+    reader.start()
+    try:
+        first = complete(reader, PROMPT)
+        assert first["timings"]["cache_n"] > 0
+        owner.stop()
+
+        # the owner is gone: the reader's next records cannot be forwarded, so it writes them and owns the conversation
+        complete(reader, PROMPT + MORE, n_predict=8)
+        deadline = time.time() + 30
+        while time.time() < deadline and not records(reader_dir):
+            time.sleep(0.2)
+        assert records(reader_dir), "nothing was written here after the owner went away"
+
+        res = reader.make_request("POST", "/completion", data={
+            "prompt": PROMPT + MORE + " The fish", "n_predict": 2, "cache_prompt": True})
+        assert res.status_code == 200
+        assert res.headers.get("X-Cache-Owner-Now", "").startswith("http://127.0.0.1:"), res.headers
+        assert res.headers.get("X-Cache-Owner-Was") == f"http://127.0.0.1:{port}"
+    finally:
+        reader.stop()
+        owner.stop()
+
+    log = log_text(str(tmp_path / "reader.log"))
+    assert "this box owns the conversation now" in log or "this box owns them now" in log
+
+    # what it wrote restores on its own, owner gone
+    alone = make_server(reader_dir, str(tmp_path / "alone.log"))
+    alone.start()
+    try:
+        again = complete(alone, PROMPT + MORE, n_predict=8)
+    finally:
+        alone.stop()
+    assert again["timings"]["cache_n"] > 0, f"the fallback record did not restore: {again['timings']}"
+
+
+def test_forward_in_batches_lands_the_same(tmp_path):
+    owner_dir = str(tmp_path / "owner")
+    reader_dir = str(tmp_path / "reader")
+    write_record(owner_dir, str(tmp_path / "w.log"))
+    n_before = max(int(os.path.basename(r).split("-")[-2]) for r in records(owner_dir))
+
+    port = free_port()
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"),
+                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+    owner.start()
+    try:
+        reader = make_server(reader_dir, str(tmp_path / "reader.log"),
+                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward",
+                              "--cache-peer-forward-batch-mib", "1"])
+        reader.start()
+        try:
+            complete(reader, PROMPT)
+            complete(reader, PROMPT + MORE, n_predict=8)
+        finally:
+            reader.stop()
+        deadline = time.time() + 20
+        n_after = n_before
+        while time.time() < deadline:
+            n_after = max(int(os.path.basename(r).split("-")[-2]) for r in records(owner_dir))
+            if n_after > n_before:
+                break
+            time.sleep(0.2)
+    finally:
+        owner.stop()
+
+    assert n_after > n_before, f"no longer record reached the owner: {records(owner_dir)}"
+    assert disk_bytes(reader_dir) == 0
+
+    owner = make_server(owner_dir, str(tmp_path / "owner2.log"))
+    owner.start()
+    try:
+        again = complete(owner, PROMPT + MORE, n_predict=8)
+    finally:
+        owner.stop()
+    assert again["timings"]["cache_n"] > n_before
+
+
+LONG = PROMPT + MORE + " The fish were silver and quick, and the fox watched them for a long time."
+BRANCH = PROMPT + MORE + " Suddenly it began to rain"
+
+
+@pytest.mark.parametrize("lcp_flag", [False, True])
+def test_network_restore_fetches_the_state_below_the_divergence(tmp_path, lcp_flag):
+    owner_dir = str(tmp_path / "owner")
+    reader_dir = str(tmp_path / "reader")
+    server = make_server(owner_dir, str(tmp_path / "w.log"), ["--cache-ckpt-tokens", "16"])
+    server.start()
+    try:
+        complete(server, PROMPT)
+        complete(server, PROMPT + MORE)
+        complete(server, LONG, n_predict=8)
+    finally:
+        server.stop()
+
+    got = serve_and_read(tmp_path, owner_dir, reader_dir, [],
+                         ["--cache-peer-ckpt", "1"] + (["--cache-peer-ckpt-lcp"] if lcp_flag else []), [BRANCH])[0]
+    log = log_text(str(tmp_path / "reader.log"))
+    if lcp_flag:
+        m = re.search(r"the request leaves this (\d+)-token record at (\d+): fetching (\d+) checkpoint state\(s\), deepest at (-?\d+)", log)
+        assert m, "no divergence-picked fetch"
+        assert int(m.group(4)) <= int(m.group(2)) and int(m.group(4)) > 0
+        assert got["timings"]["cache_n"] >= int(m.group(4)) - 1, got["timings"]
+    else:
+        assert "the request leaves this" not in log
+    print("cache_n", got["timings"]["cache_n"], "prompt_n", got["timings"]["prompt_n"])

@@ -848,6 +848,18 @@ struct common_params {
     int32_t cache_peer_ckpt = 1;
     // [shard] MB/s the tier may move between boxes (0 = no cap)
     int32_t cache_peer_mbps = 0;
+    // [shard] a network restore fetches the named checkpoint states at or below the request's divergence, not the deepest
+    bool cache_peer_ckpt_lcp = false;
+    // [shard] a forward the owner does not take is written here instead, and this box becomes the owner
+    bool cache_peer_fallback = false;
+    // [wire] byte-shuffle + zstd-1 on fetches between boxes, negotiated per request (both sides)
+    bool cache_wire_zstd = false;
+    // [stripe] parallel range requests for one big remote read (1 = one request)
+    int32_t cache_peer_streams = 1;
+    // [stripe] more URLs of a peer: "BASE,ALT[,ALT...]", BASE as given to --cache-peer-url
+    std::vector<std::string> cache_peer_alt;
+    // [shard] forwarded rows and checkpoint states go in bodies of at most N MiB, the record in its own (0 = one body)
+    int32_t cache_peer_forward_batch_mib = 0;
     // [tip] write tip records (reply-end tail, idle seated conversations) under a disk-write budget
     bool    cache_tip_records       = false;
     int32_t cache_tip_budget_mib    = 2048;

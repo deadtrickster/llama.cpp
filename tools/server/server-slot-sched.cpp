@@ -337,6 +337,8 @@ struct server_prompt_cache::l2_write_job {
     std::string forward;
     // [shard] a takeover's record: once it lands, this old owner's record is released
     release_req release;
+    // [shard] a takeover's or a fallback's tip record: the seat's release adopts it
+    bool tip_adoptable = false;
 
     std::shared_ptr<llama_state_blob> split_tgt;
     std::shared_ptr<llama_state_blob> split_dft;
@@ -3117,7 +3119,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         job->seq = seq_id;
     }
     if (!chunk) {
-        job->release = next_release;
+        job->release       = next_release;
+        job->tip_adoptable = !next_release.owner.empty() || next_tip_adoptable;
     }
 
     if (!chunk) {
@@ -3306,6 +3309,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // index of them: metadata for the resume points it offers, no copy of their bytes (see write_through)
     l2_set_spilled_ckpts(state, job->ckpt_meta, job->ckpt_sizes, job->ckpt_named);
     state.prompt.checkpoints.clear();
+    state.tip_adoptable = job->tip_adoptable;
 
     states.push_back(std::move(state));
 
@@ -3371,7 +3375,7 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             continue; // a resident entry is the normal save's business, not this one's, one on its way out is
                       // not here to be adopted, and a broken record names groups the store has dropped
         }
-        if (!state.groups.empty() && !record_at_tip) {
+        if (!state.groups.empty() && !record_at_tip && !state.tip_adoptable) {
             // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
             // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
             // eviction writes the whole state instead. The restore side reads these records fine
@@ -4067,7 +4071,34 @@ std::string server_prompt_cache::wear_line() const {
             (unsigned long long) w.ckpt_uses_total(), (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_NEWEST],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_SECOND], (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_THIRD],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER],
-            wear_forwarded.load() / M, cache_vfs_stats().bytes.load() / M);
+            wear_forwarded.load() / M, cache_vfs_stats().bytes.load() / M) + wire_line();
+}
+
+// [wire] [stripe] what fetches cost on the wire and which paths carried them; empty unless a fetch was compressed,
+// a fetch was served compressed, or a peer has more than one path
+std::string server_prompt_cache::wire_line() const {
+    const auto & st = cache_vfs_stats();
+    const double M  = 1024.0 * 1024.0;
+
+    std::string out;
+
+    if (st.bytes_wire.load() != st.bytes.load()) {
+        out += string_format(" | wire in %.1f MiB (%.3f), unz %.0f ms", st.bytes_wire.load() / M,
+                             st.bytes.load() > 0 ? (double) st.bytes_wire.load() / st.bytes.load() : 0.0,
+                             st.us_unz.load() / 1000.0);
+    }
+    if (st.served_raw.load() > 0) {
+        out += string_format(" | served z %.1f -> %.1f MiB (%.3f), z %.0f ms", st.served_raw.load() / M,
+                             st.served_wire.load() / M, (double) st.served_wire.load() / st.served_raw.load(),
+                             st.us_z.load() / 1000.0);
+    }
+
+    const std::string paths = cache_vfs_path_summary();
+    if (!paths.empty()) {
+        out += " | paths " + paths;
+    }
+
+    return out;
 }
 
 // the rows a job staged go to the packs; a failure fails the job. A split job calls it once per batch
@@ -4349,6 +4380,7 @@ void server_prompt_cache::poll_writes() {
             // seat's list naming rows that are not there, so the seat is told to drop the list
             if (job->status != 1) {
                 wt_chunk_failed_seqs.push_back(job->seq);
+                fwd_failed(*job);
             }
 
             SRV_INF(" - L2:   + %zu of %zu chunk row group(s), %.3f MiB written, %.3f MiB still staged (%s)\n",
@@ -4379,6 +4411,16 @@ void server_prompt_cache::poll_writes() {
                 // so it starts over and the next pass sends what the owner lacks
                 wt_chunk_failed_seqs.push_back(job->seq);
             }
+            if (!job->forward.empty() && job->seq < 0 && !job->through && peer_fallback) {
+                // [shard] an entry whose owner did not take it: it is written here once this pass is over
+                SRV_WRN(" - L2: the owner %s did not take %d tokens (%s): writing them here, this box owns them now\n",
+                        job->forward.c_str(), job->n_tokens, job->err.c_str());
+                note_owner_now(state.prompt.tokens, job->forward);
+                state.prompt.owner.clear();
+                state.from_peer = false;
+                fwd_fallback_uids.push_back(state.uid);
+            }
+            fwd_failed(*job);
             if (job->through) {
                 // the entry holds nothing but the tokens that name the file, and the seat still owns the KV:
                 // the next boundary's snapshot covers these rows again
@@ -4389,6 +4431,9 @@ void server_prompt_cache::poll_writes() {
             SRV_WRN(" - L2: %s for %s, the entry stays in RAM\n", job->err.c_str(), job->path.c_str());
             state.write_release = false; // the entry never gave its buffers up: the shared view was all there was
             continue;
+        }
+        if (!job->forward.empty() && job->seq >= 0) {
+            fwd_conflicts.erase(job->seq);
         }
         if (!job->forward.empty()) {
             // [shard] the owner holds it now: the entry is a view of the owner's record, as a peer listing would
@@ -4408,6 +4453,7 @@ void server_prompt_cache::poll_writes() {
             continue;
         }
         state.spill_path  = job->path;
+        state.tip_adoptable = state.tip_adoptable || job->tip_adoptable;
         state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
         state.spilled_tail = job->has_tail;                // v6: one more block behind the checkpoints
         state.spilled_drft_tail = job->bytes_drft_tail > 0;   // v9: the draft's own tail block
@@ -4745,7 +4791,7 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     }
 }
 
-server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_cache_state & state) {
+server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_cache_state & state, int want_depth) {
     l2_sink sink;
     sink.main      = &state.data.main;
     sink.drft      = &state.data.drft;
@@ -4754,10 +4800,11 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_c
     sink.ckpts     = &state.prompt.checkpoints;
     sink.pinned    = &state.prompt.pinned_n_tokens;
     sink.entry_prompt = true;
-    return unspill_into(state, sink);
+    return unspill_into(state, sink, want_depth);
 }
 
-server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
+server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink,
+                                                                      int want_depth) {
     bool corrupt = false;
 
     // this reference lives across poll_writes(), which applies writes and lets a newer record release what it
@@ -4810,7 +4857,9 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     const int64_t t_read = ggml_time_us();
 
     try {
-        ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
+        auto meta = l2_record_meta::of(state);
+        meta.want_depth = want_depth;
+        ok = unspill_meta(meta, sink, /*yield_units*/ true, &corrupt);
     } catch (const std::exception & err) {
         // the read runs on the server thread here: a header that lies reaches the allocator, and one bad file
         // must cost a miss, not the process
@@ -5087,7 +5136,27 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         // [shard] over the network a record brings its deepest --cache-peer-ckpt named states only: a turn that
         // continues the conversation resumes at the tip, and each state left behind is ~125 MiB on the wire
         int64_t remote_floor = -1;
-        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0) {
+        // [shard] --cache-peer-ckpt-lcp: a request that leaves the record below its tip resumes at the deepest
+        // state at or below where it leaves, as a local restore would; those are the states fetched
+        std::set<int64_t> remote_keep;
+        bool              remote_lcp = false;
+        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0 && peer_ckpt_lcp && meta.want_depth >= 0) {
+            std::vector<int64_t> depths;
+            for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
+                if ((meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
+                    meta.spilled_checkpoints[i].n_tokens <= meta.want_depth) {
+                    depths.push_back(meta.spilled_checkpoints[i].n_tokens);
+                }
+            }
+            std::sort(depths.rbegin(), depths.rend());
+            for (size_t k = 0; k < depths.size() && k < (size_t) peer_ckpt_max; ++k) {
+                remote_keep.insert(depths[k]);
+            }
+            remote_lcp = true;
+            SRV_INF(" - L2: the request leaves this %d-token record at %d: fetching %zu checkpoint state(s), deepest at %lld\n",
+                    meta.n_tokens, meta.want_depth, remote_keep.size(),
+                    remote_keep.empty() ? -1LL : (long long) *remote_keep.rbegin());
+        } else if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0) {
             std::vector<int64_t> depths;
             for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
                 if (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) {
@@ -5107,6 +5176,12 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
             if (remote_floor >= 0 && i < meta.spilled_ckpt_named.size() &&
                 (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
                 meta.spilled_checkpoints[i].n_tokens < remote_floor) {
+                continue;
+            }
+
+            if (remote_lcp && i < meta.spilled_ckpt_named.size() &&
+                (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
+                remote_keep.count(meta.spilled_checkpoints[i].n_tokens) == 0) {
                 continue;
             }
 
@@ -8416,7 +8491,13 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             // different buffers, and the install still happens in the record's order once both are in
             begin_rows_read(*it_best, *rows_read);
 
-            const auto read = unspill(*it_best);
+            // [shard] where this request leaves the record: a network read fetches the state the resume needs
+            const int rec_tokens = (int) it_best->prompt.tokens.size();
+            const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+                ? std::min(lcp_best, (int) tokens_new.size() - 1)
+                : -1;
+
+            const auto read = unspill(*it_best, want_depth);
 
             if (read == L2_READ_CORRUPT) {
                 SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
@@ -8898,39 +8979,104 @@ static bool l2_forward_send(const std::string & owner, l2_fwd_body & body, std::
     return true;
 }
 
+// [shard] --cache-peer-fallback: a seat whose forward failed for good is handed to the loop, which makes this box the
+// conversation's owner and writes it here. A 409 is the owner asking for windows it lacks: the first is answered by a
+// resend, the second in a row falls back
+void server_prompt_cache::fwd_failed(const l2_write_job & job) {
+    if (!peer_fallback || job.forward.empty() || job.seq < 0) {
+        return;
+    }
+
+    const bool conflict = job.err.find("(409)") != std::string::npos;
+
+    if (conflict && ++fwd_conflicts[job.seq] < 2) {
+        return;
+    }
+
+    fwd_conflicts.erase(job.seq);
+
+    if (std::find(fwd_fallback_seqs.begin(), fwd_fallback_seqs.end(), job.seq) == fwd_fallback_seqs.end()) {
+        fwd_fallback_seqs.push_back(job.seq);
+    }
+}
+
+void server_prompt_cache::note_owner_now(const server_tokens & tokens, const std::string & was) {
+    std::lock_guard<std::mutex> lk(owner_now_mtx);
+
+    const int64_t now = ggml_time_us();
+
+    // an hour is long enough for the router to have read it off a reply; a few dozen conversations at most
+    owner_now.remove_if([&](const owner_now_entry & e) { return now - e.t_us > 3600ll * 1000 * 1000; });
+    while (owner_now.size() >= 64) {
+        owner_now.pop_front();
+    }
+
+    owner_now.push_back(owner_now_entry{ tokens.clone(), cache_vfs_base(was).empty() ? was : cache_vfs_base(was), now });
+}
+
+std::string server_prompt_cache::owner_now_for(const server_tokens & tokens, std::string & was) const {
+    std::lock_guard<std::mutex> lk(owner_now_mtx);
+
+    for (auto it = owner_now.rbegin(); it != owner_now.rend(); ++it) {
+        const int n   = (int) it->tokens.size();
+        const int lcp = (int) it->tokens.get_common_prefix(tokens);
+
+        // the same conversation: it shares nearly all of what was taken over, not only a preamble
+        if (n > 0 && lcp >= std::max(n / 2, n - 2048)) {
+            was = it->was;
+            return serve_url.empty() ? std::string("self") : serve_url;
+        }
+    }
+
+    return std::string();
+}
+
 void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
     if (job.new_groups.empty()) {
         return;
     }
 
-    l2_fwd_body body;
-    body.owned.reserve(job.new_groups.size());
+    // [shard] --cache-peer-forward-batch-mib: bodies of at most that much, so the owner holds one batch at a time
+    size_t at = 0;
 
-    for (const auto & g : job.new_groups) {
-        body.add_group(L2_FWD_ROW, g.first, g.second);
-    }
+    while (at < job.new_groups.size()) {
+        l2_fwd_body body;
+        size_t      end = at;
 
-    std::string err;
+        body.owned.reserve(job.new_groups.size());
 
-    if (!l2_forward_send(job.forward, body, err)) {
-        job.status = -1;
-        job.err    = err;
-        // the owner may have punched what it took: the next pass asks its index again and resends
-        std::lock_guard<std::mutex> lk(fwd_mtx);
-        fwd_sent.clear();
-        fwd_records.clear();
-        return;
-    }
-
-    wear_forwarded += body.bytes;
-    {
-        std::lock_guard<std::mutex> lk(fwd_mtx);
-        for (const auto & g : job.new_groups) {
-            cache_group_id k = g.first;
-            k.key.model_key.clear();
-            fwd_sent.insert(k);
+        for (; end < job.new_groups.size(); ++end) {
+            if (fwd_batch_bytes > 0 && end > at && body.bytes + job.new_groups[end].second.size() > fwd_batch_bytes) {
+                break;
+            }
+            body.add_group(L2_FWD_ROW, job.new_groups[end].first, job.new_groups[end].second);
         }
+
+        std::string err;
+
+        if (!l2_forward_send(job.forward, body, err)) {
+            job.status = -1;
+            job.err    = err;
+            // the owner may have punched what it took: the next pass asks its index again and resends
+            std::lock_guard<std::mutex> lk(fwd_mtx);
+            fwd_sent.clear();
+            fwd_records.clear();
+            return;
+        }
+
+        wear_forwarded += body.bytes;
+        {
+            std::lock_guard<std::mutex> lk(fwd_mtx);
+            for (size_t i = at; i < end; ++i) {
+                cache_group_id k = job.new_groups[i].first;
+                k.key.model_key.clear();
+                fwd_sent.insert(k);
+            }
+        }
+
+        at = end;
     }
+
     job.new_groups.clear();
 }
 
@@ -8966,13 +9112,42 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     l2_fwd_body body;
     body.owned.reserve(job.new_ckpt_states.size() + 1);
 
-    for (const auto & cs : job.new_ckpt_states) {
-        body.add_group(L2_FWD_CKPT, cs.first, cs.second);
+    std::string err;
+    size_t      sent_ahead = 0;
+
+    // [shard] --cache-peer-forward-batch-mib: the states go ahead in bodies of their own and the record follows
+    // alone. A state the owner took and a record it then refused is a state no record names, which it never punches
+    if (fwd_batch_bytes > 0) {
+        size_t at = 0;
+        while (at < job.new_ckpt_states.size()) {
+            l2_fwd_body sb;
+            size_t      end = at;
+            sb.owned.reserve(job.new_ckpt_states.size());
+            for (; end < job.new_ckpt_states.size(); ++end) {
+                if (end > at && sb.bytes + job.new_ckpt_states[end].second.size() > fwd_batch_bytes) {
+                    break;
+                }
+                sb.add_group(L2_FWD_CKPT, job.new_ckpt_states[end].first, job.new_ckpt_states[end].second);
+            }
+            if (!l2_forward_send(job.forward, sb, err)) {
+                job.status = -1;
+                job.err    = err;
+                std::lock_guard<std::mutex> lk(fwd_mtx);
+                fwd_sent.clear();
+                fwd_records.clear();
+                return;
+            }
+            sent_ahead += sb.bytes;
+            at = end;
+        }
+    } else {
+        for (const auto & cs : job.new_ckpt_states) {
+            body.add_group(L2_FWD_CKPT, cs.first, cs.second);
+        }
     }
 
     body.add(L2_FWD_RECORD, name.data(), (uint32_t) name.size(), bytes.data(), bytes.size());
-
-    std::string err;
+    body.bytes += sent_ahead;
 
     if (!l2_forward_send(job.forward, body, err)) {
         job.status = -1;

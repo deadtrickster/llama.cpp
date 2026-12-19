@@ -2361,6 +2361,53 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-peer-ckpt-lcp"},
+        "[shard] a restore from another box fetches the checkpoint states at or below where the request leaves the "
+        "record (the state the resume needs), not the deepest ones (default: disabled)",
+        [](common_params & params) {
+            params.cache_peer_ckpt_lcp = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-fallback"},
+        "[shard] when the owner does not take a forwarded record (down, timeout, refused), write the conversation "
+        "here and become its owner; replies for it carry X-Cache-Owner-Now (default: disabled)",
+        [](common_params & params) {
+            params.cache_peer_fallback = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-wire-zstd"},
+        "[wire] byte-shuffle + zstd-1 on record fetches between boxes, negotiated per request: this box asks for "
+        "it and serves it. Disk formats do not change (default: disabled)",
+        [](common_params & params) {
+            params.cache_wire_zstd = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-streams"}, "N",
+        "[stripe] a remote read past 16 MiB runs as N parallel range requests (default: 1)",
+        [](common_params & params, int value) {
+            params.cache_peer_streams = std::max(1, std::min(value, 32));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-alt"}, "BASE,ALT[,ALT]",
+        "[stripe] more URLs of the --cache-peer-url BASE (its LAN address, a relay): fetches are spread over all of "
+        "them by measured throughput. Repeatable",
+        [](common_params & params, const std::string & value) {
+            params.cache_peer_alt.push_back(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-forward-batch-mib"}, "N",
+        "[shard] forwarded rows and checkpoint states go to the owner in bodies of at most N MiB, the record in one "
+        "of its own, so the owner never holds a whole conversation in RAM. 0 = one body (default: 0)",
+        [](common_params & params, int value) {
+            params.cache_peer_forward_batch_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-tip-records"},
         "[tip] write a record at the conversation's tip at the end of a reply and once a seated conversation is "
         "idle, while the disk writes of the last --cache-tip-window-s stay under --cache-tip-budget-mib "
