@@ -13303,6 +13303,10 @@ struct test_top_k_mask : public test_case {
                         const bool out = !real && j == 0 && r % 5 == 0;
                         data[r*n_top + j] = out ? (r % 2 ? -1 : (int32_t) n_pick) : order[j % n_pick];
                     }
+                    // real caches: odd rows in ascending order, as a column-order top-k leaves them
+                    if (real && r % 2 == 1 && n_top <= n_pick) {
+                        std::sort(data.begin() + r*n_top, data.begin() + (r + 1)*n_top);
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "blocks") == 0 || strcmp(t->name, "extra") == 0) {
