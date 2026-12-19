@@ -12258,10 +12258,14 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool empty_slice;
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
+    const int64_t qsa;      // > 0: QSA-shaped lists of qsa picked 4-cell blocks per query, see initialize_tensors
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
+        if (qsa > 0) {
+            return VARS_TO_STR12(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa);
+        }
         return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
     }
 
@@ -12271,9 +12275,57 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false)
+                                bool widening = false, int64_t qsa = 0)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening) {}
+          widening(widening), qsa(qsa) {}
+
+    // like qsa_top_k_rows: the union of the slice's picked blocks in ascending cell order, mask 0 for the queries that
+    // picked the block, then each query's 3 tail cells, then padding. 4/5 of the picks are shared by every query of
+    // every slice, the rest are each query's own
+    void init_qsa(std::mt19937 & gen, std::vector<float> & f) {
+        const int64_t n_blocks = (n_cells - 4)/4;
+        const int64_t n_shared = qsa*4/5;
+        std::vector<int64_t> order(n_blocks);
+        for (int64_t i = 0; i < n_blocks; ++i) {
+            order[i] = i;
+        }
+        std::shuffle(order.begin(), order.end(), gen);
+        std::vector<uint32_t> members(n_blocks);
+        f.assign(kv*nb*n_slices, -INFINITY);
+        rows.assign(kv*n_slices, -1);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            std::fill(members.begin(), members.end(), 0u);
+            for (int64_t j = 0; j < nb; ++j) {
+                for (int64_t i = 0; i < n_shared; ++i) {
+                    members[order[i]] |= 1u << j;
+                }
+                std::uniform_int_distribution<int64_t> dis(n_shared, n_blocks - 1);
+                for (int64_t i = n_shared; i < qsa; ++i) {
+                    members[order[dis(gen)]] |= 1u << j;
+                }
+            }
+            int64_t e = 0;
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                if (members[b] == 0) {
+                    continue;
+                }
+                for (int64_t c = 0; c < 4; ++c, ++e) {
+                    GGML_ASSERT(e < kv);
+                    rows[s*kv + e] = int32_t(4*b + c);
+                    for (int64_t j = 0; j < nb; ++j) {
+                        f[(s*nb + j)*kv + e] = (members[b] >> j) & 1 ? 0.0f : -INFINITY;
+                    }
+                }
+            }
+            for (int64_t j = 0; j < nb; ++j) {
+                for (int64_t c = 0; c < 3; ++c, ++e) {
+                    GGML_ASSERT(e < kv);
+                    rows[s*kv + e] = int32_t(4*n_blocks + c);
+                    f[(s*nb + j)*kv + e] = 0.0f;
+                }
+            }
+        }
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -12307,10 +12359,17 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 gen(0x6B76);
 
+        std::vector<float> f_qsa;
+        if (qsa > 0) {
+            init_qsa(gen, f_qsa);
+        }
+
         // per slice: distinct random cells, the tail of the list is padding
-        rows.assign(kv*n_slices, -1);
+        if (qsa == 0) {
+            rows.assign(kv*n_slices, -1);
+        }
         std::vector<int32_t> order(n_cells);
-        for (int64_t s = 0; s < n_slices - empty_slice; ++s) {
+        for (int64_t s = 0; s < (qsa > 0 ? 0 : n_slices - empty_slice); ++s) {
             for (int64_t i = 0; i < n_cells; ++i) {
                 order[i] = i;
             }
@@ -12330,7 +12389,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             } else if (strcmp(t->name, "m") == 0) {
                 std::vector<float> f(ggml_nelements(t));
                 std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
-                for (int64_t s = 0; s < n_slices; ++s) {
+                if (qsa > 0) {
+                    f = f_qsa;
+                }
+                for (int64_t s = 0; s < (qsa > 0 ? 0 : n_slices); ++s) {
                     for (int64_t j = 0; j < nb; ++j) {
                         for (int64_t i = 0; i < kv; ++i) {
                             const bool pad = rows[s*kv + i] < 0;
@@ -17891,6 +17953,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
+    // QSA-shaped lists (ascending union of 4-cell blocks, 0/-inf masks, tail cells), the GGML_HIP_QSA_UNION shape
+    for (int64_t nb : {2, 4}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, nb*2304, nb, 8, GGML_TYPE_F16, false, false, false, 512));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, GGML_TYPE_F16, false, false, false, 512));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 1024, nb*2304, nb, 3, GGML_TYPE_F16, false, false, false, 60));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 1, 12, 8192, 4*2304, 4, 5, GGML_TYPE_F16, false, false, false, 512));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, false, false, true));
+
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t nb : {1, 8}) {
@@ -19213,6 +19286,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (const int64_t kv : { 2304, 4608 }) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, kv, 2, 1024));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, kv, 4, 512));
+        }
+        // a 2048-token ubatch as QSA builds it: groups of 2 (rel7..15) or 4 (GGML_HIP_QSA_UNION) at 8k and 32k
+        for (const int64_t n_cells : { 8192, 32768 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, n_cells, 2*2304, 2, 1024, GGML_TYPE_F16, false, false, false, 512));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, n_cells, 4*2304, 4, 512,  GGML_TYPE_F16, false, false, false, 512));
         }
     }
 
