@@ -406,8 +406,19 @@ static __global__ void __launch_bounds__(BLOCK_SIZE) top_k_lds_kernel(const floa
     }
 }
 
+// GGML_HIP_TOPK_LDS_FEW=1: the LDS kernel also for fewer than 64 rows (decode and verify block selection), where the
+// radix path takes nine launches per call. Same result, so the same lists
+static bool top_k_lds_few_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_TOPK_LDS_FEW");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool top_k_lds_cuda(const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
-    if (!top_k_lds_enabled() || ncols > TOP_K_LDS_MAXCOLS || nrows < 64 || nrows > INT_MAX) {
+    const bool few = top_k_lds_few_enabled() && nrows >= 1 && nrows < 64;
+    if (!(top_k_lds_enabled() || few) || ncols > TOP_K_LDS_MAXCOLS || (nrows < 64 && !few) || nrows > INT_MAX) {
         return false;
     }
     static bool logged = false;
