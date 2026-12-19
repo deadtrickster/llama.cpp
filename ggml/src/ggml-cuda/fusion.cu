@@ -2882,6 +2882,13 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc, skip_xn, xn_alias)) {
         return hc_ni_fail(11, with_post);
     }
+    if (with_post && mul->ne[2] >= 64) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            fprintf(stderr, "hc_norm_inject: HC_POST fused into the norm, %d tokens\n", (int) mul->ne[2]);
+        }
+    }
     {
         static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
         static int n_ok[2] = {};
