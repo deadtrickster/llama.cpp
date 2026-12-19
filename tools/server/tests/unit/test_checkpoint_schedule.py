@@ -82,6 +82,39 @@ def test_checkpoints_follow_min_step_without_user_boundaries():
         f"first checkpoint only at {min(placements)} of {prompt_n}; nothing below covers an early rollback"
 
 
+BATCH = re.compile(r"prompt batch: n_tokens_start = (\d+), n_tokens_cur = (\d+)")
+
+
+def _grid_run(no_sliver: bool):
+    global server
+    server.checkpoint_grid = MIN_STEP
+    server.checkpoint_no_sliver = no_sliver
+    server.start(timeout_seconds=300)
+    log = LogReader(server.log_path)
+    log.drain()
+    prompt = ("The quick brown fox jumps over the lazy dog. " * 40).strip()
+    res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 4, "cache_prompt": True})
+    assert res.status_code == 200
+    text = log.drain()
+    server.stop()
+    batches = [(int(a), int(b)) for a, b in BATCH.findall(text)]
+    return res.body["content"], [int(m) for m in CREATED.findall(text)], batches, res.body["timings"]["prompt_n"]
+
+
+def test_no_sliver_keeps_placements_and_drops_one_token_batches():
+    # the grid point is due again one token after the checkpoint at the batch start: without the flag that
+    # token is a batch of its own, with it the batch runs full and the checkpoints sit where they did
+    content_off, placed_off, batches_off, n = _grid_run(False)
+    content_on, placed_on, batches_on, _ = _grid_run(True)
+    print(f"prompt_n = {n}\n off: {placed_off} {batches_off}\n on:  {placed_on} {batches_on}")
+    assert placed_on == placed_off
+    assert content_on == content_off
+    assert sum(c for _, c in batches_on) == sum(c for _, c in batches_off)
+    assert any(c == 1 and s % MIN_STEP == 0 and s < n - 8 for s, c in batches_off), "the case no longer cuts a sliver"
+    assert not any(c == 1 and s < n - 8 for s, c in batches_on), batches_on
+    assert len(batches_on) < len(batches_off)
+
+
 CACHE_RAM_MIB = 56   # calibrated: big enough for this 4-turn entry alone, small enough that saving the newcomer
                      # puts the tier over its limit and our entry goes to the disk tier
 RESTORED = re.compile(r"restored context checkpoint \(pos_min = -?\d+, pos_max = -?\d+, n_tokens = (\d+)")

@@ -12478,6 +12478,7 @@ private:
                         const auto n_tokens_cur = seg_len;
 
                         const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+                        SLT_DBG(slot, "prompt batch: n_tokens_start = %d, n_tokens_cur = %d\n", (int) n_tokens_start, (int) n_tokens_cur);
 
                         const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
@@ -12638,6 +12639,20 @@ private:
                         if (slot.reprefill_from > 0 && slot.prompt.n_tokens() > slot.reprefill_from) {
                             slot.reprefill_from = -1;
                         }
+                    };
+
+                    // [no-sliver] a checkpoint taken at this segment's start is the last one by the time the next
+                    // segment starts, so the fallback inside the segment counts from it. Otherwise a grid point is due
+                    // again one token later and that token gets a batch (or a segment) of its own
+                    const auto is_checkpoint_due_in_batch = [&](int n_tokens) {
+                        const bool ckpt_at_seg_start = params_base.checkpoint_no_sliver &&
+                            (is_grid_point((int) seg_start) || is_checkpoint_due((int) seg_start));
+                        if (!ckpt_at_seg_start) {
+                            return is_checkpoint_due(n_tokens);
+                        }
+                        const auto & checkpoints = slot.prompt.checkpoints;
+                        const int64_t last = std::max<int64_t>(checkpoints.empty() ? 0 : checkpoints.back()->n_tokens, seg_start);
+                        return params_base.checkpoint_min_step > 0 && n_tokens > last + params_base.checkpoint_min_step;
                     };
 
                     // add prompt tokens for processing in the current batch
@@ -12819,7 +12834,7 @@ private:
                         }
 
                         // break on the schedule fallback so that the next batch starts on a checkpoint
-                        if (do_checkpoint && is_checkpoint_due(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && is_checkpoint_due_in_batch(slot.prompt.n_tokens())) {
                             if (seg_break()) {
                                 break;
                             }

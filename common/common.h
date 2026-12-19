@@ -746,6 +746,7 @@ struct common_params {
     // absolute placement: the schedule fallback measures from the last checkpoint, so its positions drift
     // (a chain of min_step + 1) and nothing about a conversation on disk says where a resume point sits
     int32_t checkpoint_grid     = 8192;  // take a context checkpoint at every multiple of N tokens, so a request that diverges from a restored conversation re-prefills at most N (0 = relative placement only)
+    bool    checkpoint_no_sliver = false; // the schedule fallback counts from a checkpoint taken at the batch start, so a grid point does not cut a 1-token batch
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     std::string cache_disk_path;             // --cache-disk-path: upstream disk prompt cache directory, empty = disabled
