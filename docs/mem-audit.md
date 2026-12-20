@@ -293,7 +293,7 @@ every `[mem]` "MiB:" field, and device memory with `--gpu`) and `summary.json` (
 conversation over the second half). Prompts are token ids, so it needs no tokenizer. The tiny test models have
 a 256-token trained context; `--override-kv <arch>.context_length=int:65536` lifts the slot cap.
 
-Allocation counting:
+Allocation counting (build the preload first: `gcc -O2 -fPIC -shared -fno-builtin -o tools/mem-audit/memcount.so tools/mem-audit/memcount.c -ldl -lpthread`):
 
 ```
 tools/mem-audit/serve.sh <bin dir> <model> <port> <work dir> [server args]   # under memcount.so
