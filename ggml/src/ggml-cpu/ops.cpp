@@ -12650,6 +12650,162 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// [lm-head-2stage] "ggml_internal_lm_head_blocks": screen [n_vocab, n] F32 -> I32 [1 + cap]: the row groups of G
+// tokens that hold one of the B largest group maxima of any row (larger max first, then the lower group; NaN counts
+// as -inf), as a count and the groups in ascending order. params: G, B
+static void ggml_compute_forward_lm_head_blocks(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * s = dst->src[0];
+    GGML_ASSERT(s->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32 && ggml_is_contiguous(s));
+    const int64_t G        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t B        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_vocab  = s->ne[0];
+    const int64_t n_groups = n_vocab/G;
+    const int64_t cap      = dst->ne[0] - 1;
+    GGML_ASSERT(G > 0 && n_vocab % G == 0);
+
+    std::vector<uint8_t> flag(n_groups, 0);
+    std::vector<std::pair<float, int64_t>> m(n_groups);
+    for (int64_t r = 0; r < s->ne[1]; ++r) {
+        const float * row = (const float *) ((const char *) s->data + r*s->nb[1]);
+        for (int64_t g = 0; g < n_groups; ++g) {
+            float mx = -INFINITY;
+            for (int64_t i = 0; i < G; ++i) {
+                const float v = row[g*G + i];
+                mx = v > mx ? v : mx;
+            }
+            m[g] = { mx, g };
+        }
+        const int64_t nb = std::min(B, n_groups);
+        std::partial_sort(m.begin(), m.begin() + nb, m.end(), [](const auto & a, const auto & b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        for (int64_t i = 0; i < nb; ++i) {
+            flag[m[i].second] = 1;
+        }
+    }
+    int32_t * out = (int32_t *) dst->data;
+    int64_t n = 0;
+    for (int64_t g = 0; g < n_groups; ++g) {
+        if (flag[g] && n < cap) {
+            out[1 + n++] = (int32_t) g;
+        }
+    }
+    out[0] = (int32_t) n;
+    for (int64_t i = n; i < cap; ++i) {
+        out[1 + i] = 0;
+    }
+}
+
+// [lm-head-2stage] "ggml_internal_lm_head_rows": W [k, n_vocab], h F32 [k, n], groups I32 [1 + cap] -> F32 [n_vocab, n]:
+// W*h on the rows of the listed groups, the fill value elsewhere. params: G, fill (f32)
+static void ggml_compute_forward_lm_head_rows(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * w   = dst->src[0];
+    const ggml_tensor * h   = dst->src[1];
+    const ggml_tensor * grp = dst->src[2];
+    GGML_ASSERT(h->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && grp->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_is_contiguous(h) && w->ne[0] == h->ne[0]);
+    const int64_t G = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    float fill;
+    memcpy(&fill, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 1], sizeof(fill));
+
+    const int64_t k       = w->ne[0];
+    const int64_t n_vocab = w->ne[1];
+    const int64_t n       = h->ne[1];
+    const int32_t * g     = (const int32_t *) grp->data;
+    const int64_t n_list  = std::min<int64_t>(g[0], grp->ne[0] - 1);
+
+    const auto * tr = ggml_get_type_traits_cpu(w->type);
+    const ggml_type vdt = tr->vec_dot_type;
+    const size_t row_q = ggml_row_size(vdt, k);
+    std::vector<uint8_t> hq(row_q*n);
+    for (int64_t j = 0; j < n; ++j) {
+        const float * hj = (const float *) ((const char *) h->data + j*h->nb[1]);
+        if (vdt == GGML_TYPE_F32) {
+            memcpy(hq.data() + j*row_q, hj, k*sizeof(float));
+        } else {
+            ggml_get_type_traits_cpu(vdt)->from_float(hj, hq.data() + j*row_q, k);
+        }
+    }
+
+    float * out = (float *) dst->data;
+    const int64_t n_all = n_vocab*n;
+    for (int64_t i = params->ith; i < n_all; i += params->nth) {
+        out[i] = fill;
+    }
+    // the fill must land before any thread writes a listed row
+    ggml_barrier(params->threadpool);
+
+    for (int64_t li = params->ith; li < n_list*G; li += params->nth) {
+        const int64_t row = (int64_t) g[1 + li/G]*G + li%G;
+        if (row < 0 || row >= n_vocab) {
+            continue;
+        }
+        const char * wr = (const char *) w->data + row*w->nb[1];
+        for (int64_t j = 0; j < n; ++j) {
+            float v;
+            tr->vec_dot(k, &v, 0, wr, 0, hq.data() + j*row_q, 0, 1);
+            out[j*n_vocab + row] = v;
+        }
+    }
+}
+
+// [lm-head-2stage] "ggml_internal_lm_head_check": full F32 [n_vocab, n], two-stage F32 [n_vocab, n], groups -> I32 [4, n]:
+// per row {argmax of full listed, how many of the full head's top K are not listed, listed logits whose bits differ,
+// argmax}. params: G, K
+static void ggml_compute_forward_lm_head_check(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * f   = dst->src[0];
+    const ggml_tensor * t   = dst->src[1];
+    const ggml_tensor * grp = dst->src[2];
+    const int64_t G       = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t K       = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_vocab = f->ne[0];
+    const int32_t * g     = (const int32_t *) grp->data;
+    const int64_t n_list  = std::min<int64_t>(g[0], grp->ne[0] - 1);
+    std::vector<uint8_t> listed(n_vocab/G + 1, 0);
+    for (int64_t i = 0; i < n_list; ++i) {
+        if (g[1 + i] >= 0 && g[1 + i] < (int64_t) listed.size()) {
+            listed[g[1 + i]] = 1;
+        }
+    }
+    int32_t * out = (int32_t *) dst->data;
+    std::vector<std::pair<float, int64_t>> v(n_vocab);
+    for (int64_t r = 0; r < f->ne[1]; ++r) {
+        const float * fr = (const float *) ((const char *) f->data + r*f->nb[1]);
+        const float * tr = (const float *) ((const char *) t->data + r*t->nb[1]);
+        int32_t diff = 0;
+        for (int64_t i = 0; i < n_list; ++i) {
+            for (int64_t j = 0; j < G; ++j) {
+                const int64_t row = (int64_t) g[1 + i]*G + j;
+                uint32_t a, b;
+                memcpy(&a, fr + row, 4);
+                memcpy(&b, tr + row, 4);
+                diff += a != b;
+            }
+        }
+        for (int64_t i = 0; i < n_vocab; ++i) {
+            v[i] = { fr[i], i };
+        }
+        const int64_t nk = std::min(K, n_vocab);
+        std::partial_sort(v.begin(), v.begin() + nk, v.end(), [](const auto & a, const auto & b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        int32_t missing = 0;
+        for (int64_t i = 0; i < nk; ++i) {
+            missing += listed[v[i].second/G] == 0;
+        }
+        out[4*r + 0] = listed[v[0].second/G] ? 1 : 0;
+        out[4*r + 1] = missing;
+        out[4*r + 2] = diff;
+        out[4*r + 3] = (int32_t) v[0].second;
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12658,6 +12814,9 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_lm_head_blocks", ggml_compute_forward_lm_head_blocks },
+    { "ggml_internal_lm_head_rows",   ggml_compute_forward_lm_head_rows   },
+    { "ggml_internal_lm_head_check",  ggml_compute_forward_lm_head_check  },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
