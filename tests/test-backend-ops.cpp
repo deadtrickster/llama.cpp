@@ -12346,6 +12346,12 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     std::vector<int32_t> rows;
 
+    // the gated graph ends in a MUL: keep it under the attention's name
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
     std::string vars() override {
         if (n_gated > 0) {
             return VARS_TO_STR13(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa, n_gated);
@@ -13513,6 +13519,11 @@ struct test_qsa_live_picks : public test_case {
     static constexpr int64_t n_blk   = 4;
     static constexpr int64_t n_extra = 3;
 
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_LIVE_PICKS";
+    }
+
     std::string vars() override {
         return VARS_TO_STR5(n_pool, n_top, n_tokens, chunk, n_group);
     }
@@ -13573,6 +13584,10 @@ struct test_qsa_live_picks : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 gen(0x5E1C);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            // the chunk views and the broadcast zero score (row stride 0) share their sources' memory
+            if (t->view_src) {
+                continue;
+            }
             std::vector<int32_t> idata(ggml_nelements(t));
             if (strcmp(t->name, "score") == 0) {
                 // the rectified sums are >= 0, a block a row cannot see is -inf
