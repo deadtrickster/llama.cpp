@@ -7,6 +7,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-lm-head.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
@@ -221,6 +222,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.lm_head_2stage          = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
@@ -2377,6 +2379,12 @@ void llama_context::set_causal_attn(bool value) {
     cparams.causal_attn = value;
 }
 
+bool llama_context::set_lm_head_2stage(bool allow) {
+    // a flip only rebuilds the graph: the two-stage head is a handful of extra nodes on small graphs
+    cparams.lm_head_2stage = allow && llama_lm_head_2stage_enabled();
+    return llama_lm_head_2stage_enabled();
+}
+
 bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
@@ -3466,6 +3474,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
         }
+
+        llama_lm_head_2stage_collect(res->get_gf());
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
@@ -6139,6 +6149,10 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+bool llama_set_lm_head_2stage(llama_context * ctx, bool allow) {
+    return ctx->set_lm_head_2stage(allow);
 }
 
 bool llama_get_causal_attn(const llama_context * ctx) {

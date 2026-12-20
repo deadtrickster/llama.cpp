@@ -1193,6 +1193,12 @@ extern "C" {
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
 
+    // [lm-head-2stage] allow the two-stage LM head (LLAMA_LM_HEAD_2STAGE) for the next decodes: only the logits of
+    // the rows a screen ranks highest are computed, the rest read -1e30. Allow it only when every sampled row of the
+    // batch needs no more than its top 20 logits: no grammar, logit bias, logprobs or penalties that raise a logit.
+    // Returns whether the model has a two-stage head at all.
+    LLAMA_API bool llama_set_lm_head_2stage(struct llama_context * ctx, bool allow);
+
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 

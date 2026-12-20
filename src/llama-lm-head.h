@@ -1,0 +1,21 @@
+#pragma once
+
+#include "ggml.h"
+
+// [lm-head-2stage] Two-stage LM head. LLAMA_LM_HEAD_2STAGE=<ggml type> (e.g. q2_K, q3_K, q4_0) turns it on for the
+// target and names the type of the screen, a requantized copy of the head every token is scored with. The row groups
+// holding each output row's best screen scores are listed and only their rows of the real head are computed, the
+// rest of the logits read -1e30. LLAMA_MTP_DRAFT_HEAD_2STAGE=<type> does the same for the MTP draft head.
+// LLAMA_LM_HEAD_2STAGE_GROUP=<rows> (default 128) and LLAMA_LM_HEAD_2STAGE_BLOCKS=<groups per row> (default 64)
+// size the shortlist. LLAMA_LM_HEAD_2STAGE_CHECK=1 computes the full head as well, outputs it, and counts on stderr
+// how often the full head's argmax and top 20 fall outside the shortlist and how many listed logits differ.
+
+bool llama_lm_head_2stage_enabled();
+
+// the logits of head_w*cur through the two-stage head, or nullptr when it does not apply (off, too many rows, a
+// shape the shortlist cannot split). draft: the MTP draft head's settings. tag names the check tensor.
+ggml_tensor * llama_lm_head_2stage_build(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * head_w, ggml_tensor * cur,
+        bool draft, bool allowed);
+
+// after a compute: fold the check tensor of gf, if it has one, into the running counts
+void llama_lm_head_2stage_collect(ggml_cgraph * gf);
