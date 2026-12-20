@@ -677,7 +677,12 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
+        // LLAMA_MOE_CACHE_IF_REQUIRED=1: no MoE cache for a model whose experts are all in device memory (a draft
+        // context inherits the target's cache size); without one its small graphs can be kept (LLAMA_GRAPH_WIDTH_CACHE)
+        static const bool cache_if_required = getenv("LLAMA_MOE_CACHE_IF_REQUIRED") != nullptr && atoi(getenv("LLAMA_MOE_CACHE_IF_REQUIRED")) != 0;
+        if (cparams.moe_cache_size > 0 && cache_if_required && !llama_moe_cache::required(model)) {
+            LLAMA_LOG_INFO("%s: no MoE cache, every expert is in device memory\n", __func__);
+        } else if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
