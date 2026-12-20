@@ -2564,6 +2564,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
             }
+
+            // the verify's tokens known so far, hinted while this step runs on the GPU
+            if (ple_verify_hint && !chain_heads && !is_mem_shared && params.ctx_tgt) {
+                hint_verify_ple(dparams, drafting, i == 0);
+            }
             int64_t t_p1 = 0;
             if (prof.on) {
                 t_p1 = ggml_time_us();
@@ -2699,6 +2704,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+        }
+    }
+
+    // LLAMA_PLE_VERIFY_HINT=1: the verify batch [id_last, drafts...] has its PLE rows read during the draft, a
+    // position as soon as its token is drafted. The verify takes a row only when its ids match, so the bytes are
+    // the ones it would have read itself
+    const bool ple_verify_hint = [] {
+        const char * e = getenv("LLAMA_PLE_VERIFY_HINT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+
+    void hint_verify_ple(const common_speculative_draft_params_vec & dparams, const std::vector<bool> & drafting, bool first) {
+        constexpr int32_t n_lead_max = 4; // n-gram predecessors from the prompt
+        bool any = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!drafting[seq_id] || !dp.prompt || !dp.result || (int32_t) dp.prompt->size() != dp.pos0) {
+                continue;
+            }
+            if (!first && dp.result->empty()) {
+                continue;
+            }
+            const int32_t n_lead = std::min<int32_t>(n_lead_max, dp.pos0);
+            std::vector<llama_token> toks(dp.prompt->end() - n_lead, dp.prompt->end());
+            toks.push_back(dp.id_last);
+            toks.insert(toks.end(), dp.result->begin(), dp.result->end());
+            // positions already queued are skipped, so each call reads only the newest token's rows
+            llama_ple_hint(params.ctx_tgt, seq_id, dp.pos0 - n_lead, toks.data(), (int32_t) toks.size(), n_lead);
+            any = true;
+        }
+        if (any) {
+            llama_ple_launch(params.ctx_tgt);
         }
     }
 
