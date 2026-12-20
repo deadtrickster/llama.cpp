@@ -13472,6 +13472,34 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// GGML_CUDA_NORM_GATE (qwen4exp's GDN output norm): RMS_NORM -> MUL(weight) -> MUL(SIGMOID(z)), z a view into a wider
+// projection as the model's z is
+struct test_rms_norm_gate : public test_case {
+    const std::array<int64_t, 3> ne;
+    const int64_t z_pad; // extra columns per row of z's source tensor, 0: z is contiguous
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, z_pad);
+    }
+
+    test_rms_norm_gate(std::array<int64_t, 3> ne = {128, 4, 7}, int64_t z_pad = 0) : ne(ne), z_pad(z_pad) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(w, "w");
+        ggml_tensor * zs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0] + z_pad, ne[1], ne[2]);
+        ggml_set_name(zs, "zs");
+        ggml_tensor * z = z_pad ? ggml_view_3d(ctx, zs, ne[0], ne[1], ne[2], zs->nb[1], zs->nb[2], z_pad*sizeof(float)) : zs;
+
+        ggml_tensor * n = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * out = ggml_mul(ctx, n, ggml_sigmoid(ctx, z));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // LLAMA_QSA_SEL_CHUNK (qwen4exp): per chunk of rows the picks whose score is -inf become -1, the chunks are concatenated
 // pairwise and the group lists are built once from a broadcast zero score. The graph of qsa_top_k_chunked after the
 // indexer, compared exactly.
@@ -14803,6 +14831,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // LLAMA_QSA_SEL_CHUNK: a partial last chunk and group, then darwin's prompt shape at 32k (8192 pools, top 512,
     // groups of 4) in 2048-row chunks
+    // GGML_CUDA_NORM_GATE: a small row, a z view, rows of 512 (another block size), darwin's GDN shape
+    test_cases.emplace_back(new test_rms_norm_gate());
+    test_cases.emplace_back(new test_rms_norm_gate({128, 4, 7}, 128));
+    test_cases.emplace_back(new test_rms_norm_gate({512, 3, 5}, 64));
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
     test_cases.emplace_back(new test_qsa_live_picks());
     test_cases.emplace_back(new test_qsa_live_picks(256, 16, 90, 64, 4));
     test_cases.emplace_back(new test_qsa_live_picks(1001, 70, 200, 64, 8));
