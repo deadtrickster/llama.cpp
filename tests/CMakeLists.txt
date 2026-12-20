@@ -189,9 +189,9 @@ llama_build_and_test(test-state-buf-pool.cpp LABEL behavior)
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
-llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp LABEL behavior)
+llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cache-vfs.cpp LABEL behavior)
 target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-cache-pack PRIVATE vendor::hash)
+target_link_libraries(test-cache-pack PRIVATE vendor::hash cpp-httplib)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
