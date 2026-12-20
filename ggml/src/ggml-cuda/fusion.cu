@@ -4050,9 +4050,12 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (info.last < 0) {
             continue;
         }
-        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        // sized for the largest MMVQ batch, so the size does not depend on the batch size; GGML_HIP_FN_FUSE & 1: for
+        // the widest skinny matmul
+        const int64_t max_rows   = (ggml_cuda_fn_fuse_mask() & 1) ? std::max<int64_t>(MMVQ_MAX_BATCH_SIZE, ggml_cuda_skinny_q8_max_cols())
+                                                                  : MMVQ_MAX_BATCH_SIZE;
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        const size_t  nbytes     = (size_t) max_rows * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
