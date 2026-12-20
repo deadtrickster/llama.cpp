@@ -201,9 +201,24 @@ static bool ggml_hip_get_tensor_n_pinned(int device, const ggml_tensor * const *
 #endif // GGML_USE_HIP
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GGML_CUDA_BATCH_COPY_REUSE=1: a span already pinned through ggml_cuda_pin_host is used as is, a span that is not
+// skips the batch path instead of registering per call (53-124 ms/GiB on, 200-390 off), and the descriptor
+// buffers are kept per thread. Default 0: register per call and allocate descriptors per call
+static bool ggml_cuda_batch_copy_reuse() {
+    static const bool on = [] {
+        const char * v = std::getenv("GGML_CUDA_BATCH_COPY_REUSE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
+    bool owned = true;
+
+    // borrow a registration made elsewhere; the destructor leaves it alone
+    ggml_cuda_batch_copy_mapping(void * host, unsigned char * device) : host(host), device(device), owned(false) {}
 
     ggml_cuda_batch_copy_mapping(void * host, size_t size) {
         const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
@@ -225,7 +240,7 @@ struct ggml_cuda_batch_copy_mapping {
     ggml_cuda_batch_copy_mapping & operator=(const ggml_cuda_batch_copy_mapping &) = delete;
 
     ~ggml_cuda_batch_copy_mapping() {
-        if (host) {
+        if (host && owned) {
             // Release only the registration acquired by this object.
             CUDA_CHECK(cudaHostUnregister(host));
         }
@@ -300,8 +315,15 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
-    // Register and map the CPU span for direct kernel access.
-    ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
+    const bool reuse = ggml_cuda_batch_copy_reuse();
+    unsigned char * pinned_dev = reuse ? ggml_cuda_pinned_device_ptr(begin, end) : nullptr;
+    if (reuse && !pinned_dev) {
+        return false;
+    }
+    // Register and map the CPU span for direct kernel access, or borrow the pinned range that holds it.
+    ggml_cuda_batch_copy_mapping mapping = pinned_dev
+        ? ggml_cuda_batch_copy_mapping((void *) begin, pinned_dev)
+        : ggml_cuda_batch_copy_mapping((void *) begin, end - begin);
     if (!mapping.host) {
         return false;
     }
@@ -310,18 +332,38 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     // Keep descriptor storage alive until the final stream synchronization.
     constexpr size_t max_batch_descriptors = 128 * 1024;
     const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
-    ggml_backend_buffer_ptr descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), bytes) : nullptr);
+    const auto host_type = ggml_backend_cuda_host_buffer_type();
+    ggml_backend_buffer_ptr descriptors_own;
+    ggml_backend_buffer_ptr host_descriptors_own;
+    ggml_backend_buffer_t descriptors = nullptr;
+    ggml_backend_buffer_t host_descriptors = nullptr;
+    if (n_reads_kernel && reuse) {
+        // per thread and device; the stream sync at the end of every call frees them for the next
+        thread_local ggml_backend_buffer_ptr keep_dev[GGML_CUDA_MAX_DEVICES];
+        thread_local ggml_backend_buffer_ptr keep_host[GGML_CUDA_MAX_DEVICES];
+        if (!keep_dev[device] || ggml_backend_buffer_get_size(keep_dev[device].get()) < bytes) {
+            keep_dev[device].reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), bytes));
+        }
+        if (!keep_host[device] || ggml_backend_buffer_get_size(keep_host[device].get()) < bytes) {
+            keep_host[device].reset(ggml_backend_buft_alloc_buffer(host_type, bytes));
+        }
+        descriptors      = keep_dev[device].get();
+        host_descriptors = keep_host[device].get();
+    } else if (n_reads_kernel) {
+        descriptors_own.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), bytes));
+        host_descriptors_own.reset(ggml_backend_buft_alloc_buffer(host_type, bytes));
+        descriptors      = descriptors_own.get();
+        host_descriptors = host_descriptors_own.get();
+    }
     if (!descriptors) {
         n_reads_kernel = 0;
     }
-    const auto host_type = ggml_backend_cuda_host_buffer_type();
-    ggml_backend_buffer_ptr host_descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(host_type, bytes) : nullptr);
-    if (!host_descriptors || ggml_backend_buffer_get_type(host_descriptors.get()) != host_type) {
+    if (!host_descriptors || ggml_backend_buffer_get_type(host_descriptors) != host_type) {
         n_reads_kernel = 0;
     }
     if (n_reads_kernel) {
-        auto * copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(host_descriptors.get()));
-        auto * device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(descriptors.get()));
+        auto * copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(host_descriptors));
+        auto * device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(descriptors));
         const int threads = 256;
         const size_t nsm = ggml_cuda_info().devices[device].nsm;
         size_t i = 0;
