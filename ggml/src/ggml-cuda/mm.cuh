@@ -29,6 +29,9 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+#if defined(GGML_USE_HIP)
+    ggml_cuda_la_pub la; // [lookahead] published at kernel start, null when off
+#endif
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
