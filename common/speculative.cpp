@@ -2530,6 +2530,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // LLAMA_MTP_GROUP_EQUAL=1: with several sequences drafting, none stops early on p_min or the gate, so every
+        // verify is the same width and the hybrid memory's equal split keeps them in one ubatch. Unequal widths split
+        // the verify into one ubatch per sequence, which reads the weights once per stream
+        static const bool group_equal_env = getenv("LLAMA_MTP_GROUP_EQUAL") != nullptr &&
+                                            atoi(getenv("LLAMA_MTP_GROUP_EQUAL")) != 0;
+        const bool group_equal = group_equal_env && n_drafting > 1;
+
         int i = 0;
 
         while (n_drafting > 0) {
@@ -2599,7 +2606,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 bool gate_stop = false;
-                if (gate.on) {
+                if (group_equal) {
+                    // drafts to n_max: a low-confidence proposal costs one verify row, a split costs a weight pass
+                } else if (gate.on) {
                     const int   depth = (int) dparams.at(seq_id).result->size();
                     const float p1    = cur_p->data[0].p;
                     const float conf  = gate.margin ? p1 - (cur_p->size > 1 ? cur_p->data[1].p : 0.0f) : p1;

@@ -651,6 +651,14 @@ uint32_t llama_batch_allocr::get_n_tokens() const {
     return batch.n_tokens;
 }
 
+uint32_t llama_batch_allocr::get_n_used_seqs() const {
+    uint32_t n = 0;
+    for (const auto & p : seq_pos) {
+        n += !p.empty();
+    }
+    return n;
+}
+
 uint32_t llama_batch_allocr::get_n_outputs() const {
     return n_outputs;
 }

@@ -3379,8 +3379,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     dtime.mark(2);
 
+    // LLAMA_UBATCH_STATS=<n>: for decode calls of <= 64 tokens holding several sequences, how many ubatches each
+    // call split into, printed every n such calls. One ubatch per call is the batched verify; more is a split
+    static const int ubatch_stats = [] {
+        const char * e = getenv("LLAMA_UBATCH_STATS");
+        return e != nullptr ? std::max(1, atoi(e)) : 0;
+    }();
+    struct ubatch_stats_t {
+        int64_t calls = 0, ubatches = 0, seqs = 0, tokens = 0, split = 0;
+    };
+    static ubatch_stats_t ubs[2];
+    const bool ubs_on = ubatch_stats > 0 && n_tokens_all <= 64 && balloc->get_n_used_seqs() > 1;
+    int32_t ubs_n = 0;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
+        ubs_n++;
 
         // count the outputs in this ubatch
         {
@@ -3577,6 +3591,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
     dtime.mark(3);
+
+    if (ubs_on) {
+        auto & u = ubs[cparams.embeddings_nextn_dev ? 1 : 0];
+        u.calls++;
+        u.ubatches += ubs_n;
+        u.seqs     += balloc->get_n_used_seqs();
+        u.tokens   += n_tokens_all;
+        u.split    += ubs_n > 1;
+        if (u.calls % ubatch_stats == 0) {
+            LLAMA_LOG_INFO("%s: ubatch-stats: %" PRId64 " multi-seq calls, %.2f seqs and %.1f tokens per call, "
+                    "%.2f ubatches per call, %" PRId64 " split\n", __func__, u.calls, (double) u.seqs / u.calls,
+                    (double) u.tokens / u.calls, (double) u.ubatches / u.calls, u.split);
+        }
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
