@@ -1979,6 +1979,16 @@ static bool gdn_conv_direct() {
     return on;
 }
 
+// GGML_HIP_GDN_INPROJ_CONV: the backend runs the qkv matmul, the direct conv and its silu as one GEMM when they are
+// adjacent in the graph; the builder then adds the conv's past and cells first. Default off.
+static bool gdn_inproj_conv() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_GDN_INPROJ_CONV");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
@@ -2079,6 +2089,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+
+    // [gdn-inproj-conv] past, the column list and the cells go in before the matmul, so nothing but views separates
+    // the matmul from the conv. Order only: the same nodes run.
+    if (gdn_inproj_conv() && conv_input == nullptr) {
+        for (int si = 2; si <= 4; ++si) {
+            if (conv_output_proper->src[si] != nullptr) {
+                ggml_build_forward_expand(gf, conv_output_proper->src[si]);
+            }
+        }
+        ggml_build_forward_expand(gf, conv_output_silu);
+    }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 

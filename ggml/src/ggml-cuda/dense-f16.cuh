@@ -62,3 +62,10 @@ bool ggml_cuda_hc_upmix_takes(const ggml_tensor * mm, const ggml_tensor * pre, i
 // GGML_HIP_DENSE_GU (with STRATA_DENSE + Q8ACT): gate and up Q8_0 MUL_MATs over one src1 and their SwiGLU as one
 // GEMM over both weights. True when it ran (glu written).
 bool ggml_cuda_mul_mat_dense_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu);
+
+// GGML_HIP_GDN_INPROJ_CONV (with STRATA_DENSE, Q8ACT and DENSE_Q8W): the qwen4exp GDN qkv Q8_0 MUL_MAT, the state-form
+// SSM_CONV over it and their SILU as one GEMM whose epilogue convolves, plus a kernel for the span edges and the cells.
+// 0 off, 1 on, 2 also compares against the unfused kernels. True when it ran (silu and the conv cells written).
+int  ggml_cuda_gdn_inproj_conv_mode();
+void ggml_cuda_gdn_inproj_conv_decline(const char * why);
+bool ggml_cuda_mul_mat_dense_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * conv, ggml_tensor * silu);
