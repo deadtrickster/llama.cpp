@@ -5685,7 +5685,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("[spec] every generating sequence drafts the same depth, 0 to --spec-draft-n-max, chosen each round "
             "for the most expected tokens per ms of the group's round (default: %s). Equal depths keep the verify in "
             "one ubatch; depth 0 skips the draft pass when the group's acceptance does not pay for the rows. Round "
-            "price in ms: LLAMA_SPEC_GROUP_COST=c0,c_row,c_draft (default 15,2.9,2.3)",
+            "ms by streams and depth: LLAMA_SPEC_GROUP_MS=\"k1d0,k1d1,..;k2d0,..\" (default: measured on deepseek41)",
             params.speculative.draft.group_depth ? "enabled" : "disabled"),
         [](common_params & params) {
             params.speculative.draft.group_depth = true;
