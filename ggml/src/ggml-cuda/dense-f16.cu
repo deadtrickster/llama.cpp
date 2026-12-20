@@ -723,7 +723,8 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
 // never written. A lane ends with all 4 streams of its (token, column); same f16 operands and k order as bk64.
 constexpr int UM_T = 256, UM_D = 16, UM_HC = 4;
 
-template <int K, bool SKIP, bool PF = false>
+// TPB (GGML_HIP_HC_UPMIX_TPB): a block keeps its weight tile for TPB consecutive 256-token tiles
+template <int K, bool SKIP, bool PF = false, int TPB = 1>
 __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restrict__ X, int ldx,
         const block_q8_0 * __restrict__ W, int n_embd, const float * __restrict__ XN, int64_t sxn1, int64_t sxn2,
         float * __restrict__ Y, int64_t ldy, int M, float scale, const float * __restrict__ rs,
@@ -759,7 +760,9 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
         }
     }
     __syncthreads();
-    const int t0 = blockIdx.y * UM_T + 16 * wave;
+#pragma unroll 1
+    for (int it = 0; it < TPB; ++it) {
+    const int t0 = (blockIdx.y * TPB + it) * UM_T + 16 * wave;
     if (t0 >= M) return;
     const int ta = min(t0 + l16, M - 1);
     const _Float16 * arow = X + (int64_t) ta * ldx;
@@ -787,6 +790,7 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
             sum += xv * (1.0f / (1.0f + expf(-acc[c][e])));
         }
         Y[(int64_t) t * ldy + d] = scale * sum;
+    }
     }
 #else
     GGML_UNUSED(X); GGML_UNUSED(ldx); GGML_UNUSED(W); GGML_UNUSED(n_embd); GGML_UNUSED(XN); GGML_UNUSED(sxn1);
@@ -1425,13 +1429,22 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
     const int64_t n8 = M * K / 8;
     cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
             (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
-    const dim3 grid((unsigned) (n_embd / UM_D), (unsigned) ((M + UM_T - 1) / UM_T));
+    // GGML_HIP_HC_UPMIX_TPB=2|4|8 (default 1): fewer blocks, each over that many token tiles with one weight fill
+    static const int tpb = [] {
+        const char * e = getenv("GGML_HIP_HC_UPMIX_TPB");
+        const int v = e ? atoi(e) : 1;
+        return v == 2 || v == 4 || v == 8 ? v : 1;
+    }();
+    const int64_t n_tt = (M + UM_T - 1) / UM_T;
+    const dim3 grid((unsigned) (n_embd / UM_D), (unsigned) ((n_tt + tpb - 1) / tpb));
     const ggml_cuda_hc_xn_skip * sk = ggml_cuda_hc_xn_find(ctx.device, xn->data);
     dense_log("strata-dense-upmix", N, K, M, sk ? "upmix-rs" : "upmix", grid.x * grid.y);
     if (sk) {
         GGML_ASSERT(sk->nt == M && sk->n_embd == n_embd);
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
-        auto k = pf ? kernel_hc_upmix<320, true, true> : kernel_hc_upmix<320, true, false>;
+        auto k = pf ? kernel_hc_upmix<320, true, true> : tpb == 2 ? kernel_hc_upmix<320, true, false, 2>
+               : tpb == 4 ? kernel_hc_upmix<320, true, false, 4> : tpb == 8 ? kernel_hc_upmix<320, true, false, 8>
+               : kernel_hc_upmix<320, true, false>;
         k<<<grid, 512, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 sk->R, sk->sr1, sk->sr2, (float *) pre->data, pre->nb[1] / sizeof(float), (int) M,
@@ -1439,7 +1452,9 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
         ggml_cuda_hc_xn_set(ctx.device, {});
     } else {
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
-        auto k = pf ? kernel_hc_upmix<320, false, true> : kernel_hc_upmix<320, false, false>;
+        auto k = pf ? kernel_hc_upmix<320, false, true> : tpb == 2 ? kernel_hc_upmix<320, false, false, 2>
+               : tpb == 4 ? kernel_hc_upmix<320, false, false, 4> : tpb == 8 ? kernel_hc_upmix<320, false, false, 8>
+               : kernel_hc_upmix<320, false, false>;
         k<<<grid, 512, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 (const float *) xn->data, xn->nb[1] / sizeof(float), xn->nb[2] / sizeof(float),
