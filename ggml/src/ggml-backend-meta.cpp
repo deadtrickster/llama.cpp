@@ -2146,14 +2146,66 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// The segmented layouts (several segments, or a segment repeated nr times) of the sync buffer get/set, issued as
+// 2D copies on each simple backend's stream. Same walk and offsets as ggml_backend_meta_buffer_{get,set}_tensor.
+template <bool is_set>
+static void ggml_backend_meta_tensor_segments_async(ggml_backend_t backend, const ggml_tensor * tensor,
+        const ggml_backend_meta_split_state & split_state, char * data, size_t offset, size_t size) {
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
+    GGML_ASSERT(split_state.nr[0] != 0);
+    GGML_ASSERT(tensor->ne[3] == 1);
+    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+        GGML_ASSERT(tensor->ne[2] == 1);
+    }
+
+    const int    row_dim    = split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 ? 1 : 2;
+    const size_t row_stride = tensor->nb[row_dim];
+    GGML_ASSERT(offset % row_stride == 0);
+    GGML_ASSERT(size   % row_stride == 0);
+    const int64_t row_start = offset / row_stride;
+    const int64_t row_count = size   / row_stride;
+    GGML_ASSERT(row_start + row_count <= tensor->ne[row_dim]);
+
+    const int64_t blck_size = split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1;
+    const size_t  elem_size = split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 ? tensor->nb[0] : tensor->nb[1];
+
+    size_t offset_data = 0;
+    std::vector<size_t> simple_offsets(n_backends, 0);
+    for (size_t s = 0; s < split_state.n_segments; s++) {
+        for (size_t r = 0; r < split_state.nr[s]; r++) {
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+                ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                GGML_ASSERT(split_state.ne[s*n_backends + j] % blck_size == 0);
+                const size_t nbytes = split_state.ne[s*n_backends + j]/blck_size * elem_size;
+                const size_t simple_offset = simple_offsets[j] + row_start * simple_tensor->nb[row_dim];
+                if (nbytes != 0) {
+                    if constexpr (is_set) {
+                        ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, data + offset_data, simple_offset,
+                            nbytes, row_count, simple_tensor->nb[row_dim], tensor->nb[row_dim]);
+                    } else {
+                        ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, data + offset_data, simple_offset,
+                            nbytes, row_count, simple_tensor->nb[row_dim], tensor->nb[row_dim]);
+                    }
+                }
+                offset_data       += nbytes;
+                simple_offsets[j] += nbytes;
+            }
+        }
+    }
+    GGML_ASSERT(offset_data*row_count == size);
+}
+
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
 
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-    GGML_ASSERT(split_state.n_segments == 1);
-    GGML_ASSERT(split_state.nr[0]      == 1);
+    if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
+        ggml_backend_meta_tensor_segments_async<true>(backend, tensor, split_state, (char *) const_cast<void *>(data), offset, size);
+        return;
+    }
 
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -2173,7 +2225,7 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
                 if (chunk_size_j == 0) {
                     continue;
                 }
-                ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + offset_j, offset, chunk_size_j,
+                ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + offset_j, i_start*chunk_size_j, chunk_size_j,
                     i_stop - i_start, chunk_size_j, chunk_size_full);
                 offset_j += chunk_size_j;
             }
@@ -2193,6 +2245,13 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
                 }
             }
         } break;
+        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            // the sync path uploads a scaled temporary that an async copy would outlive
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j));
+            }
+            ggml_backend_meta_buffer_set_tensor(tensor->buffer, tensor, data, offset, size);
+        } break;
         default: {
             GGML_ABORT("fatal error");
         }
@@ -2201,12 +2260,13 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
 
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    GGML_ASSERT(offset == 0);
     GGML_ASSERT(ggml_is_contiguous(tensor));
 
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-    GGML_ASSERT(split_state.n_segments == 1);
-    GGML_ASSERT(split_state.nr[0]      == 1);
+    if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
+        ggml_backend_meta_tensor_segments_async<false>(backend, tensor, split_state, (char *) data, offset, size);
+        return;
+    }
 
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -2226,7 +2286,7 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
                 if (chunk_size_j == 0) {
                     continue;
                 }
-                ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, (char *) data + offset_j, offset, chunk_size_j,
+                ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, (char *) data + offset_j, i_start*chunk_size_j, chunk_size_j,
                     i_stop - i_start, chunk_size_j, chunk_size_full);
                 offset_j += chunk_size_j;
             }
