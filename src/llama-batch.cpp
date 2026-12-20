@@ -911,6 +911,21 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     return ubatch_add(idxs, n_seqs, true);
 }
 
+bool llama_batch_allocr::embd_all_split_equal(uint32_t n_ubatch) const {
+    static const bool on = getenv("LLAMA_EMBD_ALL_SPLIT_EQUAL") != nullptr && atoi(getenv("LLAMA_EMBD_ALL_SPLIT_EQUAL")) != 0;
+    if (!on || has_cpl || batch.n_tokens <= 0 || (uint32_t) batch.n_tokens > n_ubatch) {
+        return false;
+    }
+    int32_t len = -1;
+    for (const auto & [set, idxs] : seq_set_map) {
+        if (set.count() != 1 || (len >= 0 && (int32_t) idxs.size() != len)) {
+            return false;
+        }
+        len = (int32_t) idxs.size();
+    }
+    return len > 0;
+}
+
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
     // find the first unused token
     uint32_t cur_idx = 0;
