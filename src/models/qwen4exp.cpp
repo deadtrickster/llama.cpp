@@ -1344,6 +1344,70 @@ static ggml_tensor * qsa_top_k_rows(
     return res;
 }
 
+// LLAMA_QSA_SEL_CHUNK: rows per indexer pass of a prompt graph, 0 (default) scores the whole ubatch at once. The
+// score is [n_pool, rows] f32, 256 KiB a row at full depth: the largest tensor of a big ubatch.
+static int64_t qsa_sel_chunk() {
+    static const int64_t rows = [] {
+        const char * e = getenv("LLAMA_QSA_SEL_CHUNK");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return (int64_t) (v > 0 ? GGML_PAD(v, 64) : 0);
+    }();
+    return rows;
+}
+
+// ggml_top_k of the indexer score, one chunk of query rows at a time, so only one chunk's score is live.
+// A pick whose score is -inf (an invisible block) comes back as -1, which ggml_internal_top_k_rows skips,
+// so the lists need no score afterwards. Picks are exact small integers, so the f32 round trip keeps them.
+static ggml_tensor * qsa_top_k_chunked(
+        ggml_context * ctx,
+         ggml_tensor * q,          // [idx_dim, n_idx_h, n_tokens]
+         ggml_tensor * pooled,     // [idx_dim, 1, n_pool]
+         ggml_tensor * weights,    // [n_idx_h, n_tokens]
+         ggml_tensor * pool_mask,  // F16 [n_pool, n_tokens]
+             int64_t   n_top,
+             int64_t   chunk,
+                 int   il) {
+    const int64_t n_tokens = q->ne[2];
+    const int64_t n_pool   = pooled->ne[2];
+
+    std::vector<ggml_tensor *> parts;
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
+        const int64_t nt = std::min(chunk, n_tokens - t0);
+
+        ggml_tensor * q_c = ggml_view_3d(ctx, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
+        ggml_tensor * w_c = ggml_view_2d(ctx, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+        ggml_tensor * m_c = ggml_view_2d(ctx, pool_mask, pool_mask->ne[0], nt, pool_mask->nb[1], t0*pool_mask->nb[1]);
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx, q_c, pooled, w_c, m_c); // [n_pool, nt]
+        ggml_format_name(score, "indexer_score-%d", il);
+        ggml_tensor * top_k = ggml_top_k(ctx, score, n_top); // [n_top, nt]
+        ggml_format_name(top_k, "indexer_top_k-%d", il);
+
+        // live = 1 for a visible pick (a rectified sum >= 0), 0 for -inf; pick = (p + 1)*live - 1
+        ggml_tensor * top_score = ggml_get_rows(ctx, ggml_reshape_3d(ctx, score, 1, n_pool, nt), top_k); // [1, n_top, nt]
+        ggml_tensor * live = ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_reshape_2d(ctx, top_score, n_top, nt), 1.0f, 1.0f), 0.0f, 1.0f);
+        ggml_tensor * pick = ggml_scale_bias(ctx, ggml_cast(ctx, top_k, GGML_TYPE_F32), 1.0f, 1.0f);
+        pick = ggml_scale_bias(ctx, ggml_mul(ctx, pick, live), 1.0f, -1.0f);
+        pick = ggml_cast(ctx, pick, GGML_TYPE_I32);
+        ggml_format_name(pick, "indexer_top_k_live-%d", il);
+        parts.push_back(pick);
+    }
+
+    // pairwise, so each pick is copied log2(chunks) times rather than once per later chunk
+    while (parts.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+            next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 1));
+        }
+        if (parts.size() % 2 != 0) {
+            next.push_back(parts.back());
+        }
+        parts = std::move(next);
+    }
+    ggml_format_name(parts[0], "indexer_top_k-%d", il);
+    return parts[0];
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
@@ -1490,12 +1554,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_build_forward_expand(gf, q);
         ggml_build_forward_expand(gf, weights);
     }
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
+
+    ggml_tensor * score = nullptr;
+    ggml_tensor * top_k = nullptr;
+    if (qsa_sel_chunk() > 0 && inp_kpool->n_group > 1 && n_tokens > qsa_sel_chunk() && !gather_last) {
+        top_k = qsa_top_k_chunked(ctx0, q, pooled, weights, inp_kpool->pool_mask, n_top_pool, qsa_sel_chunk(), il);
+        // the dead picks are -1 in top_k already: every pick the zero score leaves is live
+        ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pool), 0.0f);
+        score = ggml_view_2d(ctx0, zero, n_pool, n_tokens, 0, 0); // one row for every token
+    } else {
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+        cb(score, "indexer_score", il);
+
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+        cb(top_k, "indexer_top_k", il);
+    }
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
