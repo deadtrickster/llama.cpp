@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
     server-slot-sched.h
     cache-pack.cpp
     cache-pack.h
+    cache-vfs.cpp
+    cache-vfs.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -40,7 +42,16 @@ endif()
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
-target_link_libraries(${TARGET} PRIVATE vendor::hash)
+target_link_libraries(${TARGET} PRIVATE vendor::hash cpp-httplib)
+
+# [wire] byte-shuffle + zstd on the cache tier's fetches between boxes (--cache-wire-zstd); optional
+find_path(LLAMA_ZSTD_INCLUDE zstd.h)
+find_library(LLAMA_ZSTD_LIB zstd)
+if (LLAMA_ZSTD_INCLUDE AND LLAMA_ZSTD_LIB)
+    target_include_directories(${TARGET} PRIVATE ${LLAMA_ZSTD_INCLUDE})
+    target_compile_definitions(${TARGET} PRIVATE LLAMA_CACHE_ZSTD)
+    target_link_libraries(${TARGET} PRIVATE ${LLAMA_ZSTD_LIB})
+endif()
 
 # llama-server-impl: server logic, reusable by app
 

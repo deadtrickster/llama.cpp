@@ -1,4 +1,5 @@
 #include "server-slot-sched.h"
+#include "cache-vfs.h"
 
 #include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-group-tokens
 
@@ -20,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 
 #if defined(_WIN32)
@@ -255,6 +257,25 @@ struct l2_header_reader {
     }
 };
 
+// the bytes of one group on its way to the packs: its own vector, or a range of a staging slab or a checkpoint's
+// state shared with it (common_state_buf copies share the payload). Read-only once staged
+struct l2_bytes {
+    common_state_buf  buf;
+    std::vector<char> own;
+    size_t            off = 0;
+    size_t            n   = 0;
+
+    l2_bytes() = default;
+    l2_bytes(std::vector<char> && v) : own(std::move(v)), n(own.size()) {}
+    l2_bytes(const common_state_buf & b, size_t off, size_t n) : buf(b), off(off), n(n) {}
+
+    const char * data() const {
+        const common_state_buf & b = buf;   // the const overload: the non-const one detaches a shared payload
+        return b.capacity() > 0 ? reinterpret_cast<const char *>(b.data()) + off : own.data();
+    }
+    size_t size() const { return n; }
+};
+
 // one write to disk: the header bytes built on the server thread, and the entry's buffers
 struct server_prompt_cache::l2_write_job {
     uint64_t    uid = 0;
@@ -276,7 +297,7 @@ struct server_prompt_cache::l2_write_job {
     // payloads of the ones the checkpoint store does not hold yet. Hashed and copied on the server thread, where
     // the bytes are in hand; appended to the store by the writer, with everything else that touches a disk
     std::vector<cache_group_id>                               ckpt_named;
-    std::vector<std::pair<cache_group_id, std::vector<char>>> new_ckpt_states;
+    std::vector<std::pair<cache_group_id, l2_bytes>>          new_ckpt_states;
     size_t      bytes_ckpt = 0;          // staged against the permit, given back with the job
     size_t      n_ckpt_new = 0;
     size_t      bytes_ckpt_written = 0;
@@ -303,7 +324,7 @@ struct server_prompt_cache::l2_write_job {
     // The bytes were read out of the sequence and hashed on the server thread, where they were in hand; the
     // writes to the packs happen here, with everything else that touches a disk
     std::vector<cache_group_id>                               groups;
-    std::vector<std::pair<cache_group_id, std::vector<char>>> new_groups;
+    std::vector<std::pair<cache_group_id, l2_bytes>>          new_groups;
 
     // a v6 record's tail: the rows between the last whole window and the tip, which no group names.
     // They follow the checkpoint states in the file, and only a record written for a conversation's tip has them
@@ -332,6 +353,13 @@ struct server_prompt_cache::l2_write_job {
 
     // [wear] an entry from RAM written as row groups: the writer splits these blobs by window, and the header is
     // built there once the list is known. split_dft is null when the draft rides whole in `drft`
+    // [shard] the owner's directory (http://HOST:PORT/dN) this job's bytes go to instead of this box's disk
+    std::string forward;
+    // [shard] a takeover's record: once it lands, this old owner's record is released
+    release_req release;
+    // [shard] a takeover's or a fallback's tip record: the seat's release adopts it
+    bool tip_adoptable = false;
+
     std::shared_ptr<llama_state_blob> split_tgt;
     std::shared_ptr<llama_state_blob> split_dft;
     common_state_buf                  split_src_main;
@@ -419,6 +447,21 @@ static std::string l2_hex64(uint64_t h) {
 //   l2p-<model_key>-<n_tokens>-<hash of the serialized tokens>.spill
 // the "l2p-" prefix separates these from the "l2-<pid>-<seq>.spill" scratch files of earlier versions
 static const char * L2_SPILL_PREFIX = "l2p-";
+
+// [shard] the directory of another box's record: the conversation's owner. "" for a local path
+static std::string l2_owner_of(const std::string & path) {
+    if (!cache_vfs_remote(path)) {
+        return "";
+    }
+    const size_t slash = path.rfind('/');
+    return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+// [shard] a file of a directory: the filesystem's join for a local one, which is what the listings always named
+// files by, and a plain slash for another box's
+static std::string l2_join(const std::string & dir, const std::string & name) {
+    return cache_vfs_remote(dir) ? dir + "/" + name : (std::filesystem::path(dir) / name).string();
+}
 
 static std::string l2_spill_name(const std::string & model_key, int n_tokens, const std::vector<char> & packed) {
     return std::string(L2_SPILL_PREFIX) + model_key
@@ -627,6 +670,7 @@ static bool l2_prefix_at(const server_prompt & prompt, int n_tokens, server_prom
     }
 
     out.deep_reuse = prompt.deep_reuse;
+    out.owner      = prompt.owner;
 
     return true;
 }
@@ -638,7 +682,7 @@ static constexpr uint64_t L2_HEADER_MAX_BYTES = 16ull << 20;
 // of the bulk. `out` may be null when the caller only needs to skip the header; `version_out` is what a caller
 // that skips it still needs to know, because the layout of the bulk depends on it. `corrupt` tells a caller that
 // the file is damaged rather than short: those are the files worth putting aside
-static bool l2_read_header(std::ifstream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out,
+static bool l2_read_header(std::istream & f, const std::string & path, bool has_mtmd, l2_spill_index_entry * out,
         uint32_t * version_out = nullptr, bool * corrupt = nullptr) {
     uint32_t magic = 0, version = 0;
     if (!f.read(reinterpret_cast<char *>(&magic),   sizeof(magic)) ||
@@ -924,7 +968,7 @@ static void l2_write_vec(std::ostream & f, const V & v) {
 // read a payload in units: each one is handed to `run`, which is where the caller yields to the task queue, so a
 // multi-gigabyte restore is a series of short stays on the server thread instead of one long one. unit 0 = the
 // whole payload in a single read. the length comes first either way, so a truncated file fails in one place
-static bool l2_length_fits(std::ifstream & f, uint64_t n, const std::string & path, const char * section) {
+static bool l2_length_fits(std::istream & f, uint64_t n, const std::string & path, const char * section) {
     const std::streamoff here = f.tellg();
     f.seekg(0, std::ios::end);
     const std::streamoff total = f.tellg();
@@ -940,7 +984,7 @@ static bool l2_length_fits(std::ifstream & f, uint64_t n, const std::string & pa
 }
 
 template <typename V>
-static bool l2_read_vec_units(std::ifstream & f, V & v, size_t unit_bytes,
+static bool l2_read_vec_units(std::istream & f, V & v, size_t unit_bytes,
                               const std::function<void(const std::function<void()> &)> & run) {
     uint64_t n = 0;
     if (!f.read(reinterpret_cast<char *>(&n), sizeof(n))) {
@@ -1041,7 +1085,7 @@ static std::string l2_make_manifest(uint32_t version, const std::vector<l2_secti
 // the manifest a v7 record ends with, found from the end of the file. false means the record is not a finished
 // record: no trailer, a manifest that does not hash, a file shorter than the manifest says it is. That is the
 // whole reason the manifest is written last - it is the only thing in the file that can say the file is complete
-static bool l2_read_manifest(std::ifstream & f, const std::string & path, uint32_t version_want,
+static bool l2_read_manifest(std::istream & f, const std::string & path, uint32_t version_want,
         std::vector<l2_section_ref> & sections, uint64_t & record_bytes) {
     const uint64_t trailer_bytes = sizeof(uint64_t) + sizeof(uint32_t);
 
@@ -1218,7 +1262,7 @@ struct l2_direct_read {
 // way a whole-payload read does, and hashed as it arrives. `sec` is the manifest's word on the section and may be
 // null, in which case the file's own length/checksum pair is all there is to go on
 template <typename V>
-static bool l2_read_section_units(std::ifstream & f, const std::string & path, const char * name,
+static bool l2_read_section_units(std::istream & f, const std::string & path, const char * name,
         const l2_section_ref * sec, V & v, size_t unit_bytes,
         const std::function<void(const std::function<void()> &)> & run, bool with_crc,
         const l2_direct_read * direct = nullptr) {
@@ -1399,10 +1443,14 @@ void server_prompt_cache::open_peer_stores() {
     if (!peer_rows) {
         peer_rows = std::make_unique<cache_pack_store>(peers, model_key, group_tokens > 0 ? group_tokens : 1,
                                                        1ull << 30, "pkp-", /*read_only*/ true);
+        peer_rows->set_aliases(model_key_aliases);
+        peer_rows->set_prefer(packs.get());
     }
 
     if (!peer_ckpt) {
         peer_ckpt = std::make_unique<cache_pack_store>(peers, model_key, 1, 1ull << 30, "pkc-", /*read_only*/ true);
+        peer_ckpt->set_aliases(model_key_aliases);
+        peer_ckpt->set_prefer(packs_ckpt.get());
     }
 
     std::string err;
@@ -2142,6 +2190,79 @@ size_t server_prompt_cache_wt_permit_default() {
 // already written, a new state is only taken every N tokens (0 = never with a record, -1 = with every one). A
 // continuing conversation resumes from the newest state only (measured with --lv 4: 4 of 4 resumes at depth 0), so
 // the positions in between are states nothing reads
+// the checkpoint states' hashes, computed once per grouped write on a few threads. The selection, the stored-depth
+// walk and the staging each name every state by its hash, and each hashed it again
+namespace {
+struct l2_ckpt_hashes {
+    struct entry { size_t n; uint64_t hi, lo; };
+    std::unordered_map<const uint8_t *, entry> by_ptr;
+};
+thread_local const l2_ckpt_hashes * l2_ckpt_hashes_cur = nullptr;
+}
+
+static void l2_ckpt_hash(const common_state_buf & d, size_t n, uint64_t & hi, uint64_t & lo) {
+    if (l2_ckpt_hashes_cur != nullptr && n == d.size()) {
+        const auto it = l2_ckpt_hashes_cur->by_ptr.find(d.data());
+        if (it != l2_ckpt_hashes_cur->by_ptr.end() && it->second.n == n) {
+            hi = it->second.hi;
+            lo = it->second.lo;
+            return;
+        }
+    }
+    cache_pack_store::hash128(d.data(), n, hi, lo);
+}
+
+// fills `out` with the hashes of the prompt's checkpoint states and makes it the one l2_ckpt_hash reads until the
+// scope ends. The states must not change in that scope: the server thread is the only writer, and it is in here
+struct l2_ckpt_hash_scope {
+    l2_ckpt_hashes         memo;
+    const l2_ckpt_hashes * prev;
+
+    explicit l2_ckpt_hash_scope(const server_prompt & prompt) : prev(l2_ckpt_hashes_cur) {
+        std::vector<const common_state_buf *> bufs;
+        for (const auto & c : prompt.checkpoints) {
+            const common_state_buf & d = c->data_tgt;   // const: the non-const data() detaches a shared state
+            if (!d.empty() && memo.by_ptr.emplace(d.data(), l2_ckpt_hashes::entry{ d.size(), 0, 0 }).second) {
+                bufs.push_back(&d);
+            }
+        }
+        std::vector<l2_ckpt_hashes::entry> res(bufs.size());
+        const auto hash_one = [&](size_t j) {
+            res[j].n = bufs[j]->size();
+            cache_pack_store::hash128(bufs[j]->data(), bufs[j]->size(), res[j].hi, res[j].lo);
+        };
+        const size_t n_threads = std::min<size_t>(bufs.size(), 8);
+        if (n_threads <= 1) {
+            for (size_t j = 0; j < bufs.size(); ++j) {
+                hash_one(j);
+            }
+        } else {
+            std::atomic<size_t>      next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&]() {
+                    for (size_t j = next++; j < bufs.size(); j = next++) {
+                        hash_one(j);
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+        for (size_t j = 0; j < bufs.size(); ++j) {
+            memo.by_ptr[bufs[j]->data()] = res[j];
+        }
+        l2_ckpt_hashes_cur = &memo;
+    }
+
+    ~l2_ckpt_hash_scope() { l2_ckpt_hashes_cur = prev; }
+
+    l2_ckpt_hash_scope(const l2_ckpt_hash_scope &) = delete;
+    l2_ckpt_hash_scope & operator=(const l2_ckpt_hash_scope &) = delete;
+};
+
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
         bool carry_missing = false, int band_tokens = 0, bool interval_names = false) {
@@ -2223,7 +2344,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             cache_group_id id;
             id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
             id.key.n_window = 1;
-            cache_pack_store::hash128(ckpts[i]->data_tgt.data(), ckpts[i]->data_tgt.size(), id.hash_hi, id.hash_lo);
+            l2_ckpt_hash(ckpts[i]->data_tgt, ckpts[i]->data_tgt.size(), id.hash_hi, id.hash_lo);
             return store->exists_or_pinned(id);
         };
 
@@ -2309,7 +2430,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
             id.key.n_window = 1;
 
-            cache_pack_store::hash128(ckpts[i]->data_tgt.data(), n, id.hash_hi, id.hash_lo);
+            l2_ckpt_hash(ckpts[i]->data_tgt, n, id.hash_hi, id.hash_lo);
 
             // a state an earlier pass has promised but not landed yet counts as here: asking exists() here left a
             // state the store was about to hold out of this record's list, and a reader then resumed one depth higher
@@ -2334,7 +2455,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
                 cache_group_id id;
                 id.key.pos_lo   = (llama_pos) ckpts[d]->n_tokens;
                 id.key.n_window = 1;
-                cache_pack_store::hash128(ckpts[d]->data_tgt.data(), dn, id.hash_hi, id.hash_lo);
+                l2_ckpt_hash(ckpts[d]->data_tgt, dn, id.hash_hi, id.hash_lo);
                 if (!store->exists(id) && !carry) {
                     return sizes;
                 }
@@ -2367,7 +2488,7 @@ static int l2_stored_ckpt_depth(const server_prompt & prompt, cache_pack_store *
         cache_group_id id;
         id.key.pos_lo   = (llama_pos) c->n_tokens;
         id.key.n_window = 1;
-        cache_pack_store::hash128(c->data_tgt.data(), c->data_tgt.size(), id.hash_hi, id.hash_lo);
+        l2_ckpt_hash(c->data_tgt, c->data_tgt.size(), id.hash_hi, id.hash_lo);
         if (store->exists_or_pinned(id)) {
             depth = (int) c->n_tokens;
         }
@@ -2421,6 +2542,57 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
     job.new_ckpt_states.clear();
     job.bytes_ckpt = 0;
 
+    // the states are hundreds of MiB each and independent: hashed on a few threads, then named in order
+    if (store != nullptr) {
+        std::vector<size_t> todo;
+        size_t              k = 0;
+        for (const auto & c : prompt.checkpoints) {
+            if (k >= sizes.size()) {
+                break;
+            }
+            if (sizes[k] != 0) {
+                todo.push_back(k);
+                cache_group_id & id = job.ckpt_named[k];
+                id.key.pos_lo   = (llama_pos) c->n_tokens;
+                id.key.n_window = 1;
+            }
+            k++;
+        }
+
+        std::vector<const common_state_buf *> bufs(prompt.checkpoints.size(), nullptr);
+        k = 0;
+        for (const auto & c : prompt.checkpoints) {
+            bufs[k++] = &c->data_tgt;
+        }
+
+        const auto hash_one = [&](size_t j) {
+            const common_state_buf & d  = *bufs[todo[j]];
+            cache_group_id &         id = job.ckpt_named[todo[j]];
+            l2_ckpt_hash(d, d.size(), id.hash_hi, id.hash_lo);
+        };
+
+        const size_t n_threads = std::min<size_t>(todo.size(), 8);
+        if (n_threads <= 1) {
+            for (size_t j = 0; j < todo.size(); ++j) {
+                hash_one(j);
+            }
+        } else {
+            std::atomic<size_t>      next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&]() {
+                    for (size_t j = next++; j < todo.size(); j = next++) {
+                        hash_one(j);
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+    }
+
     size_t i         = 0;
     size_t n_carried = 0;
     for (const auto & c : prompt.checkpoints) {
@@ -2431,15 +2603,13 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
             const auto & d = c->data_tgt;
 
             if (store != nullptr) {
-                cache_group_id & id = job.ckpt_named[i];
-                id.key.pos_lo   = (llama_pos) c->n_tokens;
-                id.key.n_window = 1;
-                cache_pack_store::hash128(d.data(), d.size(), id.hash_hi, id.hash_lo);
+                const cache_group_id & id = job.ckpt_named[i];
 
                 // a state an earlier pass is still writing is not written again: the same rule the selection uses,
-                // and the one the "each state is written once" promise rests on
+                // and the one the "each state is written once" promise rests on. A checkpoint's state is immutable
+                // once captured, so the job shares its payload instead of copying it
                 if (!store->exists_or_pinned(id)) {
-                    job.new_ckpt_states.emplace_back(id, std::vector<char>(d.data(), d.data() + d.size()));
+                    job.new_ckpt_states.emplace_back(id, l2_bytes(d, 0, d.size()));
                     job.bytes_ckpt += d.size();
                 }
             } else {
@@ -2525,8 +2695,17 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // the header is built here, on the server thread, from the entry as it is now. the job takes the buffers as a
     // shared view (common_state_buf copies by refcount, it does not deep-copy) and the entry keeps its own until
     // the file lands, so an entry that is on its way to disk is still readable from RAM while the write runs
+    if (!released.empty() && is_released(state.prompt)) {
+        SRV_INF(" - L2: %d tokens of a conversation another box took over: not written\n", state.prompt.n_tokens());
+        return 0;
+    }
+
     auto job = std::make_shared<l2_write_job>();
-    job->path = record_dir() + "/" + l2_spill_name(model_key, state.prompt.n_tokens(), packed);
+    // [shard] a conversation another box owns goes there, deduped against what that box holds
+    job->forward = forward_of(state.prompt);
+    cache_pack_store * ckpt_dedup = job->forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
+    job->path = (job->forward.empty() ? record_dir() : job->forward) + "/" +
+                l2_spill_name(model_key, state.prompt.n_tokens(), packed);
 
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
@@ -2534,14 +2713,14 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // interval counts from the newest state the store already holds for it
     const int ckpt_gate = ckpt_tokens > 0 && packs_ckpt ? ckpt_tokens : -1;
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
-                                                  packs_ckpt.get(), ckpt_gate,
+                                                  ckpt_dedup, ckpt_gate,
                                                   ckpt_gate > 0 ? stored_ckpt_depth(state.prompt) : 0,
                                                   nullptr, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
     const uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
     job->version        = version;
     job->n_ckpt_states = l2_stage_ckpt_state(state.prompt, ckpt_bytes,
-                                              version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
+                                              version >= L2_SPILL_VERSION_NAMED ? ckpt_dedup : nullptr, *job);
 
     // a reader takes a group list after the checkpoint metadata at every version from v5 on, so a whole-state
     // record at v7 or v8 carries an empty one
@@ -2763,6 +2942,7 @@ bool server_prompt_cache::open_packs(std::string & err) {
     }
 
     packs = std::make_unique<cache_pack_store>(own_dirs(), model_key, group_tokens, pack_max);
+    packs->set_aliases(model_key_aliases);
 
     if (!packs->open(err)) {
         packs.reset();
@@ -2784,6 +2964,7 @@ bool server_prompt_cache::open_ckpt_store(std::string & err) {
     }
 
     packs_ckpt = std::make_unique<cache_pack_store>(own_dirs(), model_key, 1, 1ull << 30, "pkc-");
+    packs_ckpt->set_aliases(model_key_aliases);
 
     if (!packs_ckpt->open(err)) {
         packs_ckpt.reset();
@@ -2804,6 +2985,36 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
         && !llama_state_seq_partial_has_rows(ctx_tgt);
 }
 
+// LLAMA_WT_PROF=1: where a grouped write-through's staging time goes, one line per staged call
+namespace {
+struct wt_prof {
+    bool    on = false;
+    int64_t t0 = 0, pre = 0, pre_pin = 0, pre_prefix = 0, pre_ext = 0, pre_sel = 0, size = 0, wsize = 0, alloc = 0, wdata = 0, hash = 0, store = 0, part = 0, ckpt = 0, tail = 0;
+    int     n_win = 0;
+
+    static bool enabled() {
+        static const bool e = [] { const char * v = std::getenv("LLAMA_WT_PROF"); return v != nullptr && std::atoi(v) != 0; }();
+        return e;
+    }
+
+    struct lap {
+        wt_prof & p; int64_t & acc; int64_t t;
+        lap(wt_prof & p, int64_t & acc) : p(p), acc(acc), t(p.on ? ggml_time_us() : 0) {}
+        ~lap() { if (p.on) { acc += ggml_time_us() - t; } }
+    };
+
+    void print(size_t bytes) const {
+        if (!on) {
+            return;
+        }
+        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: pre %.1f (pin+ckpt hash %.1f, prefix %.1f, ext %.1f, select %.1f), sizes %.1f, window size %.1f, alloc %.1f, window data %.1f, hash %.1f, "
+                "store %.1f, partial+draft %.1f, ckpt %.1f, tail+rest %.1f ms, %d window(s)\n",
+                bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, pre / 1000.0, pre_pin / 1000.0, pre_prefix / 1000.0, pre_ext / 1000.0, pre_sel / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
+                wdata / 1000.0, hash / 1000.0, store / 1000.0, part / 1000.0, ckpt / 1000.0, tail / 1000.0, n_win);
+    }
+};
+}
+
 size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, int n_tokens,
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
@@ -2811,6 +3022,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr,
         wt_record * rec, int trigger, int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt) {
     groups_out.clear();
+
+    wt_prof prof;
+    prof.on = wt_prof::enabled();
+    prof.t0 = prof.on ? ggml_time_us() : 0;
 
     // the draft list comes back only to a caller that keeps one; a caller without a draft context, or one
     // walking a list it does not own, still gets a record whose lists agree window for window
@@ -2870,9 +3085,20 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // same conversation unable to restore its speculation for the rest of the seat's life
     bool list_restarted = false;
 
-    if (packs) {
+    // [shard] a conversation another box owns: the list names the owner's groups, and what it holds is asked of the
+    // owner's store as this box sees it. The owner checks the record against its own store when it lands
+    if (!released.empty() && is_released(prompt)) {
+        return 0;
+    }
+
+    const std::string forward = forward_of(prompt);
+    cache_pack_store * fwd_rows = forward.empty() ? nullptr : peer_store(false);
+    cache_pack_store * fwd_ckpt = forward.empty() ? nullptr : peer_store(true);
+
+    if (packs && forward.empty()) {
         // one step, both halves: the groups the store has are held as they are counted. Asking first and pinning
         // after would leave a window for a punch to take exactly what the answer said was there
+        wt_prof::lap lp(prof, prof.pre_pin);
         const size_t gone = packs->pin_missing(groups, held) + packs->pin_missing(draft_in, held);
 
         if (gone > 0) {
@@ -2956,11 +3182,21 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const int n_snap = tail ? n_tokens : n_groups * group_tokens;
 
     server_prompt prefix;
+    std::vector<char> packed;
+
+    int64_t t_pre = prof.on ? ggml_time_us() : 0;
+    const auto pre_lap = [&](int64_t & acc) {
+        if (prof.on) {
+            const int64_t t = ggml_time_us();
+            acc += t - t_pre;
+            t_pre = t;
+        }
+    };
+
     if (!l2_prefix_at(prompt, n_snap, prefix)) {
         return 0;
     }
 
-    std::vector<char> packed;
     try {
         packed = prefix.tokens.serialize();
     } catch (const std::exception & err) {
@@ -2972,6 +3208,12 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // sizes, because the draft's rows are groups only in a record that can name them
     uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
 
+    pre_lap(prof.pre_prefix);
+
+    const l2_ckpt_hash_scope ckpt_hashes(prefix);
+
+    pre_lap(prof.pre_pin);   // the checkpoint states' hashes; the store pins before this are a few microseconds
+
     // the state a span does not carry: the recurrent half of a hybrid's sequence state, and 8 bytes of framing
     // for a pure attention model. the rows themselves are the groups. The draft context's rows are groups too when
     // its serializer can produce a window; otherwise its whole state rides in the record, as before v9
@@ -2982,24 +3224,45 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         ? llama_state_seq_get_size_ext(ctx_dft, seq_id, state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE))
         : 0;
 
+    pre_lap(prof.pre_ext);
+
     // [wear] the seat's cursor only moves with write-through, so a release with it off counted from 0 and the gate
     // never closed. The store knows what this conversation has; inside the interval its states are named
     const bool ckpt_gate = ckpt_tokens > 0 && packs_ckpt != nullptr;
     const int  ckpt_from = ckpt_gate ? std::max(recorded_ckpt, stored_ckpt_depth(prefix)) : recorded_ckpt;
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
+    cache_pack_store * ckpt_store = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? fwd_ckpt : nullptr);
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_store,
                                                   ckpt_tokens, ckpt_from, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+
+    pre_lap(prof.pre_sel);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows
     size_t bytes_span = 0;
 
-    for (int g = (int) groups.size(); g < n_groups; ++g) {
-        const llama_pos p0 = (llama_pos) g * group_tokens;
-        bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
+    // one walk of each context's cells for all of them, kept for the copy below
+    const int g_first = (int) groups.size();
+    const int n_wnew  = std::max(0, n_groups - g_first);
 
-        if (draft_rows) {
-            bytes_span += llama_state_seq_get_size_span(ctx_dft, seq_id, p0, p0 + group_tokens);
+    std::vector<size_t> sz_tgt(n_wnew, 0);
+    std::vector<size_t> sz_dft(n_wnew, 0);
+
+    if (prof.on) {
+        prof.pre = ggml_time_us() - prof.t0;
+    }
+
+    if (n_wnew > 0) {
+        wt_prof::lap lp(prof, prof.size);
+        const llama_pos p_first = (llama_pos) g_first * group_tokens;
+
+        if (!llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_tgt.data(), nullptr) ||
+                (draft_rows && !llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_dft.data(), nullptr))) {
+            return 0;
+        }
+
+        for (int w = 0; w < n_wnew; ++w) {
+            bytes_span += sz_tgt[w] + sz_dft[w];
         }
     }
 
@@ -3064,13 +3327,23 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     job->through = true;
     // a chunk is rows and nothing else, so it is its own trigger whatever the caller is doing
     job->trigger = chunk ? L2_WEAR_CHUNK : trigger;
+    job->forward = forward;
+    if (!forward.empty()) {
+        job->seq = seq_id;
+    }
+    if (!chunk) {
+        job->release       = next_release;
+        job->tip_adoptable = !next_release.owner.empty() || next_tip_adoptable;
+    }
 
     if (!chunk) {
-        job->path   = record_dir() + "/" + l2_spill_name(model_key, n_snap, packed);
+        job->path   = (forward.empty() ? record_dir() : forward) + "/" + l2_spill_name(model_key, n_snap, packed);
         job->version = version;
 
+        // a state the owner holds is named, not sent; one it lacks goes with the record
+        wt_prof::lap lp(prof, prof.ckpt);
         job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
-                                                  version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
+                                                  version >= L2_SPILL_VERSION_NAMED ? (forward.empty() ? packs_ckpt.get() : fwd_ckpt) : nullptr, *job);
     } else {
         job->groups_only = true;
         job->seq         = seq_id;
@@ -3086,71 +3359,159 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     // one window's worth of rows out of one context, named by the window and the bytes: the id is pushed to
-    // `list`, and the payload staged unless the store already holds it. 0 = the window held no rows
-    const auto stage_window = [&](llama_context * ctx, llama_pos p0, std::vector<cache_group_id> & list) -> size_t {
+    // `list`, and the payload staged unless the store already holds it. A window holding no rows is named by an
+    // id with no hash so the cursor still advances and the record says "nothing here" rather than "not covered
+    // yet" - the difference is what tells a restore to skip it instead of retry it
+    const auto name_window = [&](llama_pos p0, const common_state_buf & slab, size_t off, size_t sz,
+                                 const std::pair<uint64_t, uint64_t> & h, std::vector<cache_group_id> & list) {
         cache_group_id id;
         id.key.pos_lo   = p0;
         id.key.n_window = group_tokens;
 
-        const size_t sz = llama_state_seq_get_size_span(ctx, seq_id, p0, p0 + group_tokens);
+        prof.n_win++;
 
         if (sz == 0) {
-            // a window holding no rows of this sequence, which a windowed cache does routinely. it is named by
-            // an id with no hash so the cursor still advances and the record says "nothing here" rather than
-            // "not covered yet" - the difference is what tells a restore to skip it instead of retry it
             list.push_back(id);
-            return 0;
+            return;
         }
 
-        std::vector<char> buf;
-
-        try {
-            buf.resize(sz);
-        } catch (const std::bad_alloc & err) {
-            SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", sz / (1024.0 * 1024.0), err.what());
-            return (size_t) -1;
-        }
-
-        if (llama_state_seq_get_data_span(ctx, reinterpret_cast<uint8_t *>(buf.data()), sz, seq_id, p0, p0 + group_tokens) != sz) {
-            // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
-            // which is what the caller was told to expect from any 0 return
-            SRV_WRN(" - L2: row group [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
-                    p0, p0 + group_tokens, seq_id);
-            return (size_t) -1;
-        }
-
-        cache_pack_store::hash128(buf.data(), buf.size(), id.hash_hi, id.hash_lo);
+        id.hash_hi = h.first;
+        id.hash_lo = h.second;
 
         list.push_back(id);
+
+        wt_prof::lap lp_store(prof, prof.store);
 
         // the answer and the claim are one step: the group is held from the moment the store says it has it, so a
         // punch on the writer's thread cannot take it between the question and the submit. A held group is not
         // written again - the store has it - and the hold is let go when this pass is done with it
-        if (!packs->exists_and_pin(id)) {
-            job->new_groups.emplace_back(id, std::move(buf));
+        if (!forward.empty()) {
+            if (!fwd_has(fwd_rows, id)) {
+                job->new_groups.emplace_back(id, l2_bytes(slab, off, sz));
+            }
+        } else if (!packs->exists_and_pin(id)) {
+            job->new_groups.emplace_back(id, l2_bytes(slab, off, sz));
         } else {
             held.push_back(id);
         }
-
-        return sz;
     };
 
-    for (int g = (int) groups_out.size(); g < n_groups; ++g) {
-        const llama_pos p0 = (llama_pos) g * group_tokens;
+    // the windows are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
+    // staged groups share until the writer is done with them
+    static constexpr size_t WT_SLAB_BYTES = 256ull * 1024 * 1024;
 
-        if (stage_window(ctx_tgt, p0, groups_out) == (size_t) -1) {
-            groups_out.clear();
-            return 0;
+    for (int w0 = 0; w0 < n_wnew;) {
+        int    w1   = w0;
+        size_t slab_bytes = 0;
+
+        while (w1 < n_wnew && (w1 == w0 || slab_bytes + sz_tgt[w1] + sz_dft[w1] <= WT_SLAB_BYTES)) {
+            slab_bytes += sz_tgt[w1] + sz_dft[w1];
+            w1++;
         }
 
-        // the draft's rows for the same window, so a record's two lists stay window for window. A draft
-        // serializer that cannot produce a window leaves the list empty and the record carries the whole
-        // draft state instead
-        if (draft_rows && stage_window(ctx_dft, p0, draft_out) == (size_t) -1) {
+        const int       n_win   = w1 - w0;
+        const llama_pos p_first = (llama_pos) (g_first + w0) * group_tokens;
+
+        common_state_buf slab;
+
+        try {
+            wt_prof::lap lp(prof, prof.alloc);
+            slab.resize(slab_bytes, /*pin=*/ true);
+        } catch (const std::exception & err) {
+            SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", slab_bytes / (1024.0 * 1024.0), err.what());
             groups_out.clear();
             draft_out.clear();
             return 0;
         }
+
+        // target windows first, then the draft's, back to back in the slab
+        std::vector<size_t>    off_tgt(n_win), off_dft(n_win);
+        std::vector<uint8_t *> dst_tgt(n_win), dst_dft(n_win);
+        {
+            uint8_t * base = slab.data();
+            size_t    at   = 0;
+            for (int w = 0; w < n_win; ++w) {
+                off_tgt[w] = at;
+                dst_tgt[w] = base + at;
+                at += sz_tgt[w0 + w];
+            }
+            for (int w = 0; w < n_win; ++w) {
+                off_dft[w] = at;
+                dst_dft[w] = base + at;
+                at += sz_dft[w0 + w];
+            }
+        }
+
+        bool ok;
+        {
+            wt_prof::lap lp(prof, prof.wdata);
+            ok = llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_tgt.data() + w0, dst_tgt.data());
+            if (ok && draft_rows) {
+                ok = llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_dft.data() + w0, dst_dft.data());
+            }
+        }
+
+        if (!ok) {
+            // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
+            // which is what the caller was told to expect from any 0 return
+            SRV_WRN(" - L2: row groups [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
+                    p_first, p_first + n_win * group_tokens, seq_id);
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
+
+        // the windows' hashes on a few threads: each is a read of its own range of the slab
+        std::vector<std::pair<uint64_t, uint64_t>> h_win(2 * (size_t) n_win, { 0, 0 });
+        {
+            wt_prof::lap lp(prof, prof.hash);
+            const common_state_buf & cs = slab;
+            const auto hash_one = [&](size_t j) {
+                const int    w   = (int) (j % (size_t) n_win);
+                const bool   dft = j >= (size_t) n_win;
+                const size_t sz  = dft ? sz_dft[w0 + w] : sz_tgt[w0 + w];
+                if (sz > 0) {
+                    cache_pack_store::hash128(cs.data() + (dft ? off_dft[w] : off_tgt[w]), sz, h_win[j].first, h_win[j].second);
+                }
+            };
+            const size_t n_jobs    = 2 * (size_t) n_win;
+            const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, slab_bytes / (16u << 20)));
+            if (n_threads <= 1) {
+                for (size_t j = 0; j < n_jobs; ++j) {
+                    hash_one(j);
+                }
+            } else {
+                std::atomic<size_t>      next{0};
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t t = 0; t < n_threads; ++t) {
+                    workers.emplace_back([&]() {
+                        for (size_t j = next++; j < n_jobs; j = next++) {
+                            hash_one(j);
+                        }
+                    });
+                }
+                for (auto & th : workers) {
+                    th.join();
+                }
+            }
+        }
+
+        // window for window, the target's then the draft's, as the two lists name them
+        for (int w = 0; w < n_win; ++w) {
+            const llama_pos p0 = p_first + (llama_pos) w * group_tokens;
+
+            name_window(p0, slab, off_tgt[w], sz_tgt[w0 + w], h_win[w], groups_out);
+
+            // the draft's rows for the same window, so a record's two lists stay window for window. A draft
+            // serializer that cannot produce a window leaves the list empty and the record carries the whole
+            // draft state instead
+            if (draft_rows) {
+                name_window(p0, slab, off_dft[w], sz_dft[w0 + w], h_win[n_win + w], draft_out);
+            }
+        }
+
+        w0 = w1;
     }
 
     if (chunk) {
@@ -3164,6 +3525,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
         wt_staged_bytes += bytes_all;
         l2_enqueue(std::move(job));
+
+        prof.print(bytes_all);
 
         return bytes_all;
     }
@@ -3195,11 +3558,16 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
-    llama_state_seq_get_data_ext(ctx_tgt, job->main.data(), bytes_part, seq_id, state_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-    if (bytes_drft > 0) {
-        llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id,
-                                     state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE));
+    {
+        wt_prof::lap lp(prof, prof.part);
+        llama_state_seq_get_data_ext(ctx_tgt, job->main.data(), bytes_part, seq_id, state_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        if (bytes_drft > 0) {
+            llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id,
+                                         state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE));
+        }
     }
+
+    const int64_t t_tail0 = prof.on ? ggml_time_us() : 0;
 
     if (bytes_drft_tail > 0) {
         const size_t got = llama_state_seq_get_data_span(ctx_dft,
@@ -3246,6 +3614,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // index of them: metadata for the resume points it offers, no copy of their bytes (see write_through)
     l2_set_spilled_ckpts(state, job->ckpt_meta, job->ckpt_sizes, job->ckpt_named);
     state.prompt.checkpoints.clear();
+    state.tip_adoptable = job->tip_adoptable;
 
     states.push_back(std::move(state));
 
@@ -3268,6 +3637,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     l2_enqueue(std::move(job));
 
     make_room(0);
+
+    if (prof.on) {
+        prof.tail = ggml_time_us() - t_tail0;
+    }
+    prof.print(bytes_staged);
 
     return bytes_staged;
 }
@@ -3311,7 +3685,7 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             continue; // a resident entry is the normal save's business, not this one's, one on its way out is
                       // not here to be adopted, and a broken record names groups the store has dropped
         }
-        if (!state.groups.empty() && !record_at_tip) {
+        if (!state.groups.empty() && !record_at_tip && !state.tip_adoptable) {
             // a grouped record names its rows in the pack store, and a seat adopting it would inherit a group list
             // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
             // eviction writes the whole state instead. The restore side reads these records fine
@@ -3766,6 +4140,53 @@ void server_prompt_cache::stop_mover() {
     mover_threads.clear();
 }
 
+// the record's payload behind its header: sections, manifest and trailer (v7+), or the blocks back to back. One body
+// for the file and for a record forwarded to its owner
+static void l2_write_record_body(std::ostream & f, server_prompt_cache::l2_write_job & job_ref) {
+    auto * job = &job_ref;
+    if (job->version >= L2_SPILL_VERSION_SECTIONS) {
+        // the payload as sections, then the manifest that says where they are and how long the file
+        // is, then the fixed trailer that says where the manifest is. Last, so that a write which did
+        // not finish has no manifest to be believed by
+        l2_section_writer sec(f, (uint64_t) job->header.size());
+
+        sec.put(L2_SECTION_MAIN, job->main);
+        sec.put(L2_SECTION_DRFT, job->drft);
+        sec.put(L2_SECTION_CKPT, job->ckpt);
+
+        if (job->has_tail) {
+            sec.put(L2_SECTION_TAIL, job->tail);
+        }
+
+        if (job->bytes_drft_tail > 0) {
+            sec.put(L2_SECTION_DRFT_TAIL, job->drft_tail);
+        }
+
+        const std::string manifest = l2_make_manifest(job->version, sec.refs, sec.offset);
+
+        f.write(manifest.data(), (std::streamsize) manifest.size());
+
+        const uint64_t manifest_len = manifest.size();
+        f.write(reinterpret_cast<const char *>(&manifest_len), sizeof(manifest_len));
+        f.write(reinterpret_cast<const char *>(&L2_TRAILER_MAGIC), sizeof(L2_TRAILER_MAGIC));
+
+        // [l2-wear] the manifest and trailer a record's payload is wrapped in. Small beside the state,
+        // and the part no restore ever reads; the header that precedes them is counted with the job
+        job->bytes_meta = manifest.size() + sizeof(uint64_t) + sizeof(uint32_t);
+    } else {
+        l2_write_vec(f, job->main);
+        l2_write_vec(f, job->drft);
+        l2_write_vec(f, job->ckpt); // the carried checkpoint states, empty when none were picked
+
+        if (job->has_tail) {
+            // v6: the rows between the last whole window and the tip, after everything a v5
+            // record carried. A reader that does not know the block is there stops one block short
+            l2_write_vec(f, job->tail);
+        }
+    }
+
+}
+
 void server_prompt_cache::l2_worker() {
     for (;;) {
         std::shared_ptr<l2_write_job> job;
@@ -3792,7 +4213,7 @@ void server_prompt_cache::l2_worker() {
 
         // the checkpoint states go the same way, and for the same reason: a record must not name a state the
         // store does not hold. One that cannot land fails the record like a row group does
-        if (packs_ckpt && !job->new_ckpt_states.empty()) {
+        if (packs_ckpt && !job->new_ckpt_states.empty() && job->forward.empty()) {
             std::vector<cache_pack_store::group_write> batch;
 
             batch.reserve(job->new_ckpt_states.size());
@@ -3839,7 +4260,10 @@ void server_prompt_cache::l2_worker() {
             job->status = 1; // the groups above are the whole job: there is no record behind them
         }
 
-        if (job->status == 0 && !job->groups_only) {
+        if (job->status == 0 && !job->groups_only && !job->forward.empty()) {
+            // [shard] the owner writes it: the checkpoint states it lacks and the record go there, nothing here
+            l2_forward_record(*job);
+        } else if (job->status == 0 && !job->groups_only) {
             // beside its name and renamed onto it: a reader opens this path from the index, and a write in place is
             // a name that exists before it is complete - and a write that fails unlinks the path, which another
             // entry of the same tokens may be reading
@@ -3859,46 +4283,7 @@ void server_prompt_cache::l2_worker() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(s)));
                 }
 
-                if (job->version >= L2_SPILL_VERSION_SECTIONS) {
-                    // the payload as sections, then the manifest that says where they are and how long the file
-                    // is, then the fixed trailer that says where the manifest is. Last, so that a write which did
-                    // not finish has no manifest to be believed by
-                    l2_section_writer sec(f, (uint64_t) job->header.size());
-
-                    sec.put(L2_SECTION_MAIN, job->main);
-                    sec.put(L2_SECTION_DRFT, job->drft);
-                    sec.put(L2_SECTION_CKPT, job->ckpt);
-
-                    if (job->has_tail) {
-                        sec.put(L2_SECTION_TAIL, job->tail);
-                    }
-
-                    if (job->bytes_drft_tail > 0) {
-                        sec.put(L2_SECTION_DRFT_TAIL, job->drft_tail);
-                    }
-
-                    const std::string manifest = l2_make_manifest(job->version, sec.refs, sec.offset);
-
-                    f.write(manifest.data(), (std::streamsize) manifest.size());
-
-                    const uint64_t manifest_len = manifest.size();
-                    f.write(reinterpret_cast<const char *>(&manifest_len), sizeof(manifest_len));
-                    f.write(reinterpret_cast<const char *>(&L2_TRAILER_MAGIC), sizeof(L2_TRAILER_MAGIC));
-
-                    // [l2-wear] the manifest and trailer a record's payload is wrapped in. Small beside the state,
-                    // and the part no restore ever reads; the header that precedes them is counted with the job
-                    job->bytes_meta = manifest.size() + sizeof(uint64_t) + sizeof(uint32_t);
-                } else {
-                    l2_write_vec(f, job->main);
-                    l2_write_vec(f, job->drft);
-                    l2_write_vec(f, job->ckpt); // the carried checkpoint states, empty when none were picked
-
-                    if (job->has_tail) {
-                        // v6: the rows between the last whole window and the tip, after everything a v5
-                        // record carried. A reader that does not know the block is there stops one block short
-                        l2_write_vec(f, job->tail);
-                    }
-                }
+                l2_write_record_body(f, *job);
 
                 f.flush();
                 if (!f.good()) {
@@ -3921,6 +4306,23 @@ void server_prompt_cache::l2_worker() {
                         // do not let them sit in the page cache
                         l2_drop_page_cache(job->path, /*flush_first*/ true);
                         job->status = 1;
+
+                        // [shard] the takeover's record is here: the old owner drops the one it came from
+                        if (!job->release.owner.empty()) {
+                            const std::string rname = std::filesystem::path(job->release.record).filename().string();
+                            int         rstatus = 0;
+                            std::string rreply;
+                            std::string rerr;
+                            const std::vector<std::pair<const void *, size_t>> body = { { rname.data(), rname.size() } };
+                            if (cache_vfs_post(cache_vfs_base(job->release.owner), "/cache/v1/release", body, rstatus,
+                                               rreply, rerr) && rstatus == 200) {
+                                SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
+                                        job->release.owner.c_str(), rname.c_str());
+                            } else {
+                                SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
+                                        job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
+                            }
+                        }
                     }
                 }
             }
@@ -3966,22 +4368,56 @@ std::string server_prompt_cache::wear_line() const {
     return string_format(
             "[l2-wear] written %.1f MiB | kind: header %.1f, main %.1f, draft %.1f, ckpt %.1f, rows %.1f, "
             "draft rows %.1f, chunk rows %.1f, tail %.1f | trigger: per-turn %.1f, idle %.1f, evict %.1f, "
-            "shutdown %.1f, mirror %.1f, chunk %.1f | records %llu, never read %llu (%.1f MiB) | "
-            "checkpoint uses %llu (newest %llu, 2nd %llu, 3rd %llu, deeper %llu)",
+            "shutdown %.1f, mirror %.1f, chunk %.1f, tip %.1f, ingest %.1f | records %llu, never read %llu (%.1f MiB) | "
+            "checkpoint uses %llu (newest %llu, 2nd %llu, 3rd %llu, deeper %llu) | forwarded %.1f MiB, fetched %.1f MiB",
             w.written() / M,
             w.kind[L2_WEAR_HEADER] / M, w.kind[L2_WEAR_MAIN] / M, w.kind[L2_WEAR_DRAFT] / M,
             w.kind[L2_WEAR_CHECKPOINTS] / M, w.kind[L2_WEAR_ROWS] / M, w.kind[L2_WEAR_DRAFT_ROWS] / M,
             w.kind[L2_WEAR_CHUNK_ROWS] / M, w.kind[L2_WEAR_TAIL] / M,
             w.trigger[L2_WEAR_PER_TURN] / M, w.trigger[L2_WEAR_IDLE] / M, w.trigger[L2_WEAR_EVICT] / M,
             w.trigger[L2_WEAR_SHUTDOWN] / M, w.trigger[L2_WEAR_MIRROR] / M, w.trigger[L2_WEAR_CHUNK] / M,
+            w.trigger[L2_WEAR_TIP] / M, w.trigger[L2_WEAR_INGEST] / M,
             (unsigned long long) w.records, (unsigned long long) w.records_never_read, w.bytes_never_read / M,
             (unsigned long long) w.ckpt_uses_total(), (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_NEWEST],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_SECOND], (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_THIRD],
-            (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER]);
+            (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER],
+            wear_forwarded.load() / M, cache_vfs_stats().bytes.load() / M) + wire_line();
+}
+
+// [wire] [stripe] what fetches cost on the wire and which paths carried them; empty unless a fetch was compressed,
+// a fetch was served compressed, or a peer has more than one path
+std::string server_prompt_cache::wire_line() const {
+    const auto & st = cache_vfs_stats();
+    const double M  = 1024.0 * 1024.0;
+
+    std::string out;
+
+    if (st.bytes_wire.load() != st.bytes.load()) {
+        out += string_format(" | wire in %.1f MiB (%.3f), unz %.0f ms", st.bytes_wire.load() / M,
+                             st.bytes.load() > 0 ? (double) st.bytes_wire.load() / st.bytes.load() : 0.0,
+                             st.us_unz.load() / 1000.0);
+    }
+    if (st.served_raw.load() > 0) {
+        out += string_format(" | served z %.1f -> %.1f MiB (%.3f), z %.0f ms", st.served_raw.load() / M,
+                             st.served_wire.load() / M, (double) st.served_wire.load() / st.served_raw.load(),
+                             st.us_z.load() / 1000.0);
+    }
+
+    const std::string paths = cache_vfs_path_summary();
+    if (!paths.empty()) {
+        out += " | paths " + paths;
+    }
+
+    return out;
 }
 
 // the rows a job staged go to the packs; a failure fails the job. A split job calls it once per batch
 void server_prompt_cache::l2_append_rows(l2_write_job & job) {
+    if (!job.forward.empty()) {
+        l2_forward_rows(job);
+        return;
+    }
+
     // the groups go first: a record must not name rows the store does not hold. a group that
     // cannot land fails the snapshot the same way a failed record file does below, and the conversation in
     // RAM is unaffected - it never stopped owning its rows
@@ -4102,7 +4538,11 @@ bool server_prompt_cache::l2_split(l2_write_job & job) {
 
         list.push_back(id);
 
-        if (packs->exists_and_pin(id)) {
+        if (!job.forward.empty()) {
+            if (fwd_has(peer_store(false), id)) {
+                return true;
+            }
+        } else if (packs->exists_and_pin(id)) {
             held.push_back(id);
             return true;
         }
@@ -4170,8 +4610,10 @@ bool server_prompt_cache::l2_split(l2_write_job & job) {
     }
 
     // the job names these from here to its landing, as l2_enqueue pins a seat's list
-    packs->pin(job.groups);
-    packs->pin(job.draft_groups);
+    if (job.forward.empty()) {
+        packs->pin(job.groups);
+        packs->pin(job.draft_groups);
+    }
     packs->unpin(held);
 
     if (ok) {
@@ -4195,11 +4637,11 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
     // at zero references, and a punch in that window would hand back rows the record about to land is naming - a
     // conversation whose record points at bytes that are not there. The pin is that reference, promised here and
     // handed to the entry when the record arrives
-    if (packs) {
+    if (packs && job->forward.empty()) {
         packs->pin(job->groups);
         packs->pin(job->draft_groups);
     }
-    if (packs_ckpt) {
+    if (packs_ckpt && job->forward.empty()) {
         packs_ckpt->pin(job->ckpt_named);
     }
 
@@ -4215,6 +4657,9 @@ void server_prompt_cache::l2_enqueue(std::shared_ptr<l2_write_job> job) {
 }
 
 void server_prompt_cache::poll_writes() {
+    poll_ingest();
+    poll_release();
+
     std::vector<std::shared_ptr<l2_write_job>> done;
     {
         std::lock_guard<std::mutex> lk(l2_mtx);
@@ -4245,6 +4690,7 @@ void server_prompt_cache::poll_writes() {
             // seat's list naming rows that are not there, so the seat is told to drop the list
             if (job->status != 1) {
                 wt_chunk_failed_seqs.push_back(job->seq);
+                fwd_failed(*job);
             }
 
             SRV_INF(" - L2:   + %zu of %zu chunk row group(s), %.3f MiB written, %.3f MiB still staged (%s)\n",
@@ -4270,6 +4716,21 @@ void server_prompt_cache::poll_writes() {
         auto & state = *it;
         state.writing = false;
         if (job->status != 1) {
+            if (!job->forward.empty() && job->seq >= 0) {
+                // [shard] the owner refused or could not be reached: the seat's list names the owner's groups,
+                // so it starts over and the next pass sends what the owner lacks
+                wt_chunk_failed_seqs.push_back(job->seq);
+            }
+            if (!job->forward.empty() && job->seq < 0 && !job->through && peer_fallback) {
+                // [shard] an entry whose owner did not take it: it is written here once this pass is over
+                SRV_WRN(" - L2: the owner %s did not take %d tokens (%s): writing them here, this box owns them now\n",
+                        job->forward.c_str(), job->n_tokens, job->err.c_str());
+                note_owner_now(state.prompt.tokens, job->forward);
+                state.prompt.owner.clear();
+                state.from_peer = false;
+                fwd_fallback_uids.push_back(state.uid);
+            }
+            fwd_failed(*job);
             if (job->through) {
                 // the entry holds nothing but the tokens that name the file, and the seat still owns the KV:
                 // the next boundary's snapshot covers these rows again
@@ -4281,7 +4742,28 @@ void server_prompt_cache::poll_writes() {
             state.write_release = false; // the entry never gave its buffers up: the shared view was all there was
             continue;
         }
+        if (!job->forward.empty() && job->seq >= 0) {
+            fwd_conflicts.erase(job->seq);
+        }
+        if (!job->forward.empty()) {
+            // [shard] the owner holds it now: the entry is a view of the owner's record, as a peer listing would
+            // have made it, and nothing of it is this box's to reference, budget or punch
+            state.spill_path        = job->path;
+            state.spill_bytes       = job->bytes + job->ckpt.size();
+            state.spilled_tail      = job->has_tail;
+            state.spilled_drft_tail = job->bytes_drft_tail > 0;
+            state.from_peer         = true;
+            state.resident          = false;
+            state.data.main         = common_state_buf();
+            state.data.drft         = common_state_buf();
+            state.groups            = job->groups;
+            state.draft_groups      = job->draft_groups;
+            l2_set_spilled_ckpts(state, job->ckpt_meta, job->ckpt_sizes, job->ckpt_named);
+            state.write_release = false;
+            continue;
+        }
         state.spill_path  = job->path;
+        state.tip_adoptable = state.tip_adoptable || job->tip_adoptable;
         state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
         state.spilled_tail = job->has_tail;                // v6: one more block behind the checkpoints
         state.spilled_drft_tail = job->bytes_drft_tail > 0;   // v9: the draft's own tail block
@@ -4442,7 +4924,7 @@ void server_prompt_cache::poll_writes() {
 
         // asked again now that this batch's failures have orphaned their groups: the landing above refs a group
         // a failed chunk wrote and this pass marked dead a moment later
-        if (packs != nullptr && !it->broken && !it->groups.empty()) {
+        if (packs != nullptr && !it->broken && !it->groups.empty() && !it->from_peer) {
             std::vector<cache_group_id> pinned;
             size_t missing = packs->pin_missing(it->groups, pinned) + packs->pin_missing(it->draft_groups, pinned);
             packs->unpin(pinned);
@@ -4619,7 +5101,7 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     }
 }
 
-server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_cache_state & state) {
+server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_cache_state & state, int want_depth) {
     l2_sink sink;
     sink.main      = &state.data.main;
     sink.drft      = &state.data.drft;
@@ -4628,10 +5110,11 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill(server_prompt_c
     sink.ckpts     = &state.prompt.checkpoints;
     sink.pinned    = &state.prompt.pinned_n_tokens;
     sink.entry_prompt = true;
-    return unspill_into(state, sink);
+    return unspill_into(state, sink, want_depth);
 }
 
-server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink) {
+server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_prompt_cache_state & state, l2_sink & sink,
+                                                                      int want_depth) {
     bool corrupt = false;
 
     // this reference lives across poll_writes(), which applies writes and lets a newer record release what it
@@ -4684,7 +5167,9 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     const int64_t t_read = ggml_time_us();
 
     try {
-        ok = unspill_meta(l2_record_meta::of(state), sink, /*yield_units*/ true, &corrupt);
+        auto meta = l2_record_meta::of(state);
+        meta.want_depth = want_depth;
+        ok = unspill_meta(meta, sink, /*yield_units*/ true, &corrupt);
     } catch (const std::exception & err) {
         // the read runs on the server thread here: a header that lies reaches the allocator, and one bad file
         // must cost a miss, not the process
@@ -4747,14 +5232,18 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
 
     const int64_t t_start = ggml_time_us();
 
-    std::ifstream f(meta.spill_path, std::ios::binary);
+    // [shard] a peer's record over the network reads through the same stream, straight into the sink's buffers
+    const auto     fp = cache_vfs_istream(meta.spill_path);
+    std::istream & f  = *fp;
     if (!f) {
         SRV_WRN(" - L2: cannot reopen %s\n", meta.spill_path.c_str());
 
         // a file that is not there cannot read back on any later attempt: the entry is dead, and classing it
         // transient keeps it winning the match - an eviction and a full prefill per request until the reaper takes it
         std::error_code ec;
-        if (corrupt != nullptr && !std::filesystem::exists(meta.spill_path, ec)) {
+        uint64_t        rsize = 0;
+        if (corrupt != nullptr && (cache_vfs_remote(meta.spill_path) ? !cache_vfs_stat(meta.spill_path, rsize)
+                                                                     : !std::filesystem::exists(meta.spill_path, ec))) {
             SRV_WRN(" - L2: %s is gone: the entry is dead, not slow\n", meta.spill_path.c_str());
             *corrupt = true;
         }
@@ -4769,7 +5258,7 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         bool             gave_direct = false;
         const int        fd          = cache_open_read(meta.spill_path, gave_direct);
         std::error_code  ec;
-        const uint64_t   size        = std::filesystem::file_size(meta.spill_path, ec);
+        const uint64_t   size        = fd >= 0 ? std::filesystem::file_size(meta.spill_path, ec) : 0;
 
         if (fd >= 0 && gave_direct && !ec && direct.buf.reserve(L2_SPILL_BOUNCE_BYTES)) {
             direct.fd       = fd;
@@ -4954,9 +5443,55 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         std::vector<cache_group_dst> dsts;
         std::vector<std::shared_ptr<common_prompt_checkpoint>> got;
 
+        // [shard] over the network a record brings its deepest --cache-peer-ckpt named states only: a turn that
+        // continues the conversation resumes at the tip, and each state left behind is ~125 MiB on the wire
+        int64_t remote_floor = -1;
+        // [shard] --cache-peer-ckpt-lcp: a request that leaves the record below its tip resumes at the deepest
+        // state at or below where it leaves, as a local restore would; those are the states fetched
+        std::set<int64_t> remote_keep;
+        bool              remote_lcp = false;
+        if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0 && peer_ckpt_lcp && meta.want_depth >= 0) {
+            std::vector<int64_t> depths;
+            for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
+                if ((meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
+                    meta.spilled_checkpoints[i].n_tokens <= meta.want_depth) {
+                    depths.push_back(meta.spilled_checkpoints[i].n_tokens);
+                }
+            }
+            std::sort(depths.rbegin(), depths.rend());
+            for (size_t k = 0; k < depths.size() && k < (size_t) peer_ckpt_max; ++k) {
+                remote_keep.insert(depths[k]);
+            }
+            remote_lcp = true;
+            SRV_INF(" - L2: the request leaves this %d-token record at %d: fetching %zu checkpoint state(s), deepest at %lld\n",
+                    meta.n_tokens, meta.want_depth, remote_keep.size(),
+                    remote_keep.empty() ? -1LL : (long long) *remote_keep.rbegin());
+        } else if (cache_vfs_remote(meta.spill_path) && peer_ckpt_max >= 0) {
+            std::vector<int64_t> depths;
+            for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_named.size(); ++i) {
+                if (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) {
+                    depths.push_back(meta.spilled_checkpoints[i].n_tokens);
+                }
+            }
+            std::sort(depths.rbegin(), depths.rend());
+            remote_floor = (size_t) peer_ckpt_max < depths.size() ? (peer_ckpt_max == 0 ? INT64_MAX : depths[peer_ckpt_max - 1]) : -1;
+        }
+
         for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
             const uint64_t n = meta.spilled_ckpt_bytes[i];
             if (n == 0) {
+                continue;
+            }
+
+            if (remote_floor >= 0 && i < meta.spilled_ckpt_named.size() &&
+                (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
+                meta.spilled_checkpoints[i].n_tokens < remote_floor) {
+                continue;
+            }
+
+            if (remote_lcp && i < meta.spilled_ckpt_named.size() &&
+                (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0) &&
+                remote_keep.count(meta.spilled_checkpoints[i].n_tokens) == 0) {
                 continue;
             }
 
@@ -5054,8 +5589,6 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
             return false;
         }
     }
-
-    f.close();
 
     if (ckpt_restored > 0) {
         // every depth the record holds, with the bytes its section carries for it: a depth listed with 0 bytes is a
@@ -5309,6 +5842,11 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             cache_group_bytes buf;
             std::string       why;
 
+            // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
+            if (deadline_us != nullptr && !job.rows->wait_ready(200)) {
+                return false;
+            }
+
             if (!job.rows->next(i, buf, why)) {
                 if (!why.empty()) {
                     job.rows->cancel();
@@ -5467,6 +6005,10 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
                     size_t            i = 0;
                     cache_group_bytes buf;
                     std::string       why;
+
+                    if (deadline_us != nullptr && !job.rows_dft->wait_ready(200)) {
+                        return false;
+                    }
 
                     if (!job.rows_dft->next(i, buf, why)) {
                         if (!why.empty()) {
@@ -5669,6 +6211,7 @@ void server_prompt_cache::install_end(l2_install_job & job, bool rollback) {
 // describe one written point, and a snapshot naming windows the loaded state does not have would write rows it does
 // not own. Whole windows only, so the cursor is the list's length in tokens
 void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_state>::iterator it) {
+    loaded_spill_path   = it->spill_path;
     loaded_groups       = it->groups;
     loaded_draft_groups = it->draft_groups;
     loaded_state        = true; // the seat's own state is replaced from here on, cursor included
@@ -5679,7 +6222,8 @@ void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_stat
 
     // a record read from a peer's directory names that peer's groups: installed here, but never carried into a
     // record of ours
-    if (it->from_peer) {
+    // [shard] except under --cache-peer-forward, where that peer stays the writer and the list is its groups
+    if (it->from_peer && forward_of(it->prompt).empty()) {
         loaded_from_peer    = true;
         loaded_groups.clear();
         loaded_draft_groups.clear();
@@ -5696,6 +6240,7 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
         // match, no RAM
         server_prompt stub;
         stub.tokens = it->prompt.tokens.clone();
+        stub.owner  = it->prompt.owner;
 
         prompt = std::move(it->prompt);
 
@@ -7003,19 +7548,22 @@ void server_prompt_cache::index_disk() {
     for (const auto & scan_dir : scan_dirs) {
     const bool scan_peer = std::find(own.begin(), own.end(), scan_dir) == own.end();
 
-    std::error_code ec;
-    for (const auto & entry : std::filesystem::directory_iterator(scan_dir, ec)) {
-        if (ec) {
-            break;
-        }
-
-        const std::string name = entry.path().filename().string();
+    std::vector<cache_vfs_entry> listed;
+    {
+        std::string lerr;
+        cache_vfs_list(scan_dir, listed, lerr);
+    }
+    for (const auto & entry : listed) {
+        const std::string name = entry.name;
 
         // the model key is part of the name, so entries of another key are never opened - and never removed: a
         // key of another model or of another geometry is somebody else's cache, and it is said out loud instead,
         // because a silent skip reads exactly like a cache that was lost
-        if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".spill") {
-            if (name.rfind(L2_SPILL_PREFIX, 0) == 0 && entry.path().extension() == ".spill") {
+        const bool is_spill = name.size() > 6 && name.compare(name.size() - 6, 6, ".spill") == 0;
+        // [shard] a record under an alias key (the path key a content key replaced) is this model's too
+        const std::string & key_prefix = l2_record_prefix(name, prefix);
+        if (key_prefix.empty() || !is_spill) {
+            if (name.rfind(L2_SPILL_PREFIX, 0) == 0 && is_spill) {
                 const size_t key_at  = std::string(L2_SPILL_PREFIX).size();
                 const size_t key_end = name.find('-', name.find('-', key_at) + 1);
                 const std::string other = key_end == std::string::npos ? std::string("?")
@@ -7025,23 +7573,12 @@ void server_prompt_cache::index_disk() {
             continue;
         }
 
-        std::error_code ec_stat;
-        const auto bytes = std::filesystem::file_size(entry.path(), ec_stat);
-        if (ec_stat) {
-            continue;
-        }
-
-        const auto mtime = std::filesystem::last_write_time(entry.path(), ec_stat);
-        if (ec_stat) {
-            continue;
-        }
-
         candidate c;
-        c.path   = entry.path().string();
-        c.bytes  = (size_t) bytes;
-        c.mtime  = (int64_t) mtime.time_since_epoch().count();
+        c.path   = l2_join(scan_dir, name);
+        c.bytes  = (size_t) entry.size;
+        c.mtime  = entry.mtime;
         {
-            const size_t p = prefix.size();
+            const size_t p = key_prefix.size();
             const size_t q = name.find('-', p);
             if (q != std::string::npos) {
                 c.n_tokens = std::atoi(name.substr(p, q - p).c_str());
@@ -7101,7 +7638,8 @@ void server_prompt_cache::index_disk() {
 
     for (auto & c : found) {
         try {
-        std::ifstream f(c.path, std::ios::binary);
+        const auto     fp         = cache_vfs_istream(c.path);
+        std::istream & f          = *fp;
         uint32_t      version    = 0;
         bool          bad_header = false;
 
@@ -7141,8 +7679,6 @@ void server_prompt_cache::index_disk() {
                 }
             }
         }
-
-        f.close();
 
         if (grouped_record(*c.idx) && !packs) {
             // the rows this record names live in a pack store this server did not open: the flag is off, the
@@ -7304,6 +7840,7 @@ void server_prompt_cache::index_disk() {
         state.spill_path        = c.path;
         state.spill_bytes       = c.bytes;
         state.from_peer         = c.from_peer;
+        state.prompt.owner      = c.from_peer ? l2_owner_of(c.path) : std::string();
         state.spilled_tail      = c.idx->has_tail;
         state.spilled_drft_tail = c.idx->draft_tail;
         state.salvaged          = c.salvaged;
@@ -7348,7 +7885,8 @@ void server_prompt_cache::index_disk() {
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
 bool server_prompt_cache::index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used) {
-    std::ifstream f(path, std::ios::binary);
+    const auto     fp = cache_vfs_istream(path);
+    std::istream & f  = *fp;
     uint32_t      version    = 0;
     bool          bad_header = false;
 
@@ -7394,6 +7932,7 @@ bool server_prompt_cache::index_peer_record(const std::string & path, size_t byt
     state.spill_path        = path;
     state.spill_bytes       = bytes;
     state.from_peer         = true; // a view of a file this replica does not own: never removed, never budgeted
+    state.prompt.owner      = l2_owner_of(path);
     state.spilled_tail      = idx.has_tail;
     state.spilled_drft_tail = idx.draft_tail;
     state.salvaged          = salvaged;
@@ -7457,64 +7996,40 @@ bool server_prompt_cache::refresh_peers(bool force) {
     const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
 
     for (const auto & dir : peers) {
-        std::error_code ec;
+        std::vector<cache_vfs_entry> listed;
+        std::string                  lerr;
 
-        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (ec) {
-                break;
-            }
+        // [shard] a local directory or another box's, listed the same way: a peer that did not answer keeps its views
+        const bool ok = cache_vfs_list(dir, listed, lerr);
 
-            std::error_code ec_regular;
-
-            if (!entry.is_regular_file(ec_regular)) {
-                continue;
-            }
-
-            const std::string name = entry.path().filename().string();
+        for (const auto & entry : listed) {
+            const std::string name = entry.name;
+            const std::string path = l2_join(dir, name);
 
             // the peers' packs and journals: what the read-only stores were opened over, and what says they are behind the peer
             if (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0) {
-                std::error_code ec_size;
-                const auto      size = std::filesystem::file_size(entry.path(), ec_size);
-
-                if (!ec_size) {
-                    pack_sizes[entry.path().string()] = (uint64_t) size;
-                }
-
+                pack_sizes[path] = entry.size;
                 continue;
             }
 
-            if (name.rfind(prefix, 0) != 0 || entry.path().extension() != ".spill") {
+            if (l2_record_prefix(name, prefix).empty() || name.size() < 6 || name.compare(name.size() - 6, 6, ".spill") != 0) {
                 continue;
             }
 
-            peer_present.insert(entry.path().string());
+            peer_present.insert(path);
 
-            if (indexed.count(entry.path().string()) != 0) {
-                continue;
-            }
-
-            std::error_code ec_stat;
-            const auto      bytes = std::filesystem::file_size(entry.path(), ec_stat);
-
-            if (ec_stat) {
-                continue;
-            }
-
-            const auto mtime = std::filesystem::last_write_time(entry.path(), ec_stat);
-
-            if (ec_stat) {
+            if (indexed.count(path) != 0) {
                 continue;
             }
 
             candidate c;
-            c.path  = entry.path().string();
-            c.bytes = (size_t) bytes;
-            c.mtime = (int64_t) mtime.time_since_epoch().count();
+            c.path  = path;
+            c.bytes = (size_t) entry.size;
+            c.mtime = entry.mtime;
             found.push_back(std::move(c));
         }
 
-        if (!ec) {
+        if (ok) {
             listed_dirs.insert(std::filesystem::path(dir).lexically_normal().string());
         }
     }
@@ -7578,15 +8093,30 @@ bool server_prompt_cache::refresh_peers(bool force) {
     return n_new > 0 || n_gone > 0;
 }
 
-void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new) {
+void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new, const std::string & owner_hint) {
+    // [shard] a released conversation that comes back here is this box's to write again
+    if (!released.empty()) {
+        released.erase(std::remove_if(released.begin(), released.end(), [&](const auto & r) {
+            return tokens_new.size() > r.second.size() && tokens_new.get_common_prefix(r.second) >= r.second.size();
+        }), released.end());
+    }
+
     if (peer_refresh_ms <= 0 || disk_peers.empty()) {
         return;
     }
 
     const int64_t now = ggml_time_us();
 
+    // [shard] a router that names the owner has looked already: its word replaces the rate limit
+    const bool hinted = !owner_hint.empty() && std::any_of(disk_peers.begin(), disk_peers.end(),
+            [&](const std::string & d) { return cache_vfs_base(d) == owner_hint; });
+
+    if (!owner_hint.empty() && !hinted) {
+        SRV_WRN(" - L2: X-Cache-Owner %s is not a --cache-peer-url of this box\n", owner_hint.c_str());
+    }
+
     // the rate limit comes first: a burst of requests must not pay even for the comparison below
-    if (peer_listed_us > 0 && now - peer_listed_us < (int64_t) peer_refresh_ms * 1000) {
+    if (!hinted && peer_listed_us > 0 && now - peer_listed_us < (int64_t) peer_refresh_ms * 1000) {
         return;
     }
 
@@ -7605,7 +8135,7 @@ void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new) {
     const int shortfall = (int) tokens_new.size() - lcp_best;
 
     if (lcp_best == 0 || shortfall > window) {
-        refresh_peers();
+        refresh_peers(hinted);
     }
 }
 
@@ -8271,7 +8801,13 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             // different buffers, and the install still happens in the record's order once both are in
             begin_rows_read(*it_best, *rows_read);
 
-            const auto read = unspill(*it_best);
+            // [shard] where this request leaves the record: a network read fetches the state the resume needs
+            const int rec_tokens = (int) it_best->prompt.tokens.size();
+            const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+                ? std::min(lcp_best, (int) tokens_new.size() - 1)
+                : -1;
+
+            const auto read = unspill(*it_best, want_depth);
 
             if (read == L2_READ_CORRUPT) {
                 SRV_WRN("%s", " - L2: the record is malformed - discarding it\n");
@@ -8656,4 +9192,743 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             prompt_cache->states.size(), prompt_cache->size() / 1048576.0, prompt_cache->disk_size() / 1048576.0);
 
     return { ret->id, update_cache };
+}
+
+const std::string & server_prompt_cache::l2_record_prefix(const std::string & name, const std::string & prefix) const {
+    static const std::string none;
+
+    if (name.rfind(prefix, 0) == 0) {
+        return prefix;
+    }
+
+    if (alias_prefixes_.size() != model_key_aliases.size()) {
+        alias_prefixes_.clear();
+        for (const auto & a : model_key_aliases) {
+            alias_prefixes_.push_back(std::string(L2_SPILL_PREFIX) + a + "-");
+        }
+    }
+
+    for (const auto & a : alias_prefixes_) {
+        if (name.rfind(a, 0) == 0) {
+            return a;
+        }
+    }
+
+    return none;
+}
+
+//
+// [shard] forwarding: a conversation restored from another box's records is written by that box. The writer thread
+// sends what this box would have appended and written; the owner appends what it lacks and lands the record
+//
+
+static constexpr uint32_t L2_FWD_MAGIC  = 0x31464A4C; // "LJF1"
+static constexpr uint32_t L2_FWD_ROW    = 1;
+static constexpr uint32_t L2_FWD_CKPT   = 2;
+static constexpr uint32_t L2_FWD_RECORD = 3;
+
+struct l2_fwd_frame_hdr {
+    uint32_t type;
+    uint32_t meta_len;
+    uint64_t len;
+};
+
+struct l2_fwd_id {
+    int32_t  pos_lo;
+    int32_t  n_window;
+    uint64_t hash_hi;
+    uint64_t hash_lo;
+};
+
+namespace {
+struct l2_fwd_body {
+    std::vector<std::string>                     owned; // framing bytes, kept alive for the send
+    std::vector<std::pair<const void *, size_t>> pieces;
+    size_t                                       bytes = 0;
+
+    void add(uint32_t type, const void * meta, uint32_t meta_len, const void * data, size_t n) {
+        std::string h(sizeof(l2_fwd_frame_hdr) + meta_len, '\0');
+        const l2_fwd_frame_hdr fh = { type, meta_len, (uint64_t) n };
+        std::memcpy(h.data(), &fh, sizeof(fh));
+        std::memcpy(h.data() + sizeof(fh), meta, meta_len);
+        owned.push_back(std::move(h));
+        pieces.emplace_back(owned.back().data(), owned.back().size());
+        if (n > 0) {
+            pieces.emplace_back(data, n);
+        }
+        bytes += n;
+    }
+
+    template <typename B>
+    void add_group(uint32_t type, const cache_group_id & id, const B & data) {
+        const l2_fwd_id m = { id.key.pos_lo, id.key.n_window, id.hash_hi, id.hash_lo };
+        add(type, &m, sizeof(m), data.data(), data.size());
+    }
+};
+}
+
+static bool l2_forward_send(const std::string & owner, l2_fwd_body & body, std::string & err) {
+    static const uint32_t magic = L2_FWD_MAGIC;
+
+    // owned strings must not move once pieces point into them
+    std::vector<std::pair<const void *, size_t>> pieces;
+    pieces.emplace_back(&magic, sizeof(magic));
+    pieces.insert(pieces.end(), body.pieces.begin(), body.pieces.end());
+
+    int         status = 0;
+    std::string reply;
+
+    if (!cache_vfs_post(cache_vfs_base(owner), "/cache/v1/ingest", pieces, status, reply, err)) {
+        return false;
+    }
+
+    if (status != 200) {
+        err = "the owner refused the record (" + std::to_string(status) + "): " + reply;
+        return false;
+    }
+
+    return true;
+}
+
+// [shard] --cache-peer-fallback: a seat whose forward failed for good is handed to the loop, which makes this box the
+// conversation's owner and writes it here. A 409 is the owner asking for windows it lacks: the first is answered by a
+// resend, the second in a row falls back
+void server_prompt_cache::fwd_failed(const l2_write_job & job) {
+    if (!peer_fallback || job.forward.empty() || job.seq < 0) {
+        return;
+    }
+
+    const bool conflict = job.err.find("(409)") != std::string::npos;
+
+    if (conflict && ++fwd_conflicts[job.seq] < 2) {
+        return;
+    }
+
+    fwd_conflicts.erase(job.seq);
+
+    if (std::find(fwd_fallback_seqs.begin(), fwd_fallback_seqs.end(), job.seq) == fwd_fallback_seqs.end()) {
+        fwd_fallback_seqs.push_back(job.seq);
+    }
+}
+
+void server_prompt_cache::note_owner_now(const server_tokens & tokens, const std::string & was) {
+    std::lock_guard<std::mutex> lk(owner_now_mtx);
+
+    const int64_t now = ggml_time_us();
+
+    // an hour is long enough for the router to have read it off a reply; a few dozen conversations at most
+    owner_now.remove_if([&](const owner_now_entry & e) { return now - e.t_us > 3600ll * 1000 * 1000; });
+    while (owner_now.size() >= 64) {
+        owner_now.pop_front();
+    }
+
+    owner_now.push_back(owner_now_entry{ tokens.clone(), cache_vfs_base(was).empty() ? was : cache_vfs_base(was), now });
+}
+
+std::string server_prompt_cache::owner_now_for(const server_tokens & tokens, std::string & was) const {
+    std::lock_guard<std::mutex> lk(owner_now_mtx);
+
+    for (auto it = owner_now.rbegin(); it != owner_now.rend(); ++it) {
+        const int n   = (int) it->tokens.size();
+        const int lcp = (int) it->tokens.get_common_prefix(tokens);
+
+        // the same conversation: it shares nearly all of what was taken over, not only a preamble
+        if (n > 0 && lcp >= std::max(n / 2, n - 2048)) {
+            was = it->was;
+            return serve_url.empty() ? std::string("self") : serve_url;
+        }
+    }
+
+    return std::string();
+}
+
+void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
+    if (job.new_groups.empty()) {
+        return;
+    }
+
+    // [shard] --cache-peer-forward-batch-mib: bodies of at most that much, so the owner holds one batch at a time
+    size_t at = 0;
+
+    while (at < job.new_groups.size()) {
+        l2_fwd_body body;
+        size_t      end = at;
+
+        body.owned.reserve(job.new_groups.size());
+
+        for (; end < job.new_groups.size(); ++end) {
+            if (fwd_batch_bytes > 0 && end > at && body.bytes + job.new_groups[end].second.size() > fwd_batch_bytes) {
+                break;
+            }
+            body.add_group(L2_FWD_ROW, job.new_groups[end].first, job.new_groups[end].second);
+        }
+
+        std::string err;
+
+        if (!l2_forward_send(job.forward, body, err)) {
+            job.status = -1;
+            job.err    = err;
+            // the owner may have punched what it took: the next pass asks its index again and resends
+            std::lock_guard<std::mutex> lk(fwd_mtx);
+            fwd_sent.clear();
+            fwd_records.clear();
+            return;
+        }
+
+        wear_forwarded += body.bytes;
+        {
+            std::lock_guard<std::mutex> lk(fwd_mtx);
+            for (size_t i = at; i < end; ++i) {
+                cache_group_id k = job.new_groups[i].first;
+                k.key.model_key.clear();
+                fwd_sent.insert(k);
+            }
+        }
+
+        at = end;
+    }
+
+    job.new_groups.clear();
+}
+
+void server_prompt_cache::l2_forward_record(l2_write_job & job) {
+    const std::string rname = std::filesystem::path(job.path).filename().string();
+    {
+        // a record of the same tokens the owner already took: nothing new to send
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        if (fwd_records.count(job.forward + "/" + rname) != 0) {
+            job.status = 1;
+            job.new_ckpt_states.clear();
+            return;
+        }
+    }
+
+    {
+        // states an earlier forward already took are named by this record, not sent again
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        job.new_ckpt_states.erase(std::remove_if(job.new_ckpt_states.begin(), job.new_ckpt_states.end(), [&](const auto & cs) {
+            cache_group_id k = cs.first;
+            k.key.model_key.clear();
+            return fwd_sent.count(k) != 0;
+        }), job.new_ckpt_states.end());
+    }
+
+    std::ostringstream rec;
+    rec.write(job.header.data(), (std::streamsize) job.header.size());
+    l2_write_record_body(rec, job);
+
+    const std::string bytes = rec.str();
+    const std::string name  = std::filesystem::path(job.path).filename().string();
+
+    l2_fwd_body body;
+    body.owned.reserve(job.new_ckpt_states.size() + 1);
+
+    std::string err;
+    size_t      sent_ahead = 0;
+
+    // [shard] --cache-peer-forward-batch-mib: the states go ahead in bodies of their own and the record follows
+    // alone. A state the owner took and a record it then refused is a state no record names, which it never punches
+    if (fwd_batch_bytes > 0) {
+        size_t at = 0;
+        while (at < job.new_ckpt_states.size()) {
+            l2_fwd_body sb;
+            size_t      end = at;
+            sb.owned.reserve(job.new_ckpt_states.size());
+            for (; end < job.new_ckpt_states.size(); ++end) {
+                if (end > at && sb.bytes + job.new_ckpt_states[end].second.size() > fwd_batch_bytes) {
+                    break;
+                }
+                sb.add_group(L2_FWD_CKPT, job.new_ckpt_states[end].first, job.new_ckpt_states[end].second);
+            }
+            if (!l2_forward_send(job.forward, sb, err)) {
+                job.status = -1;
+                job.err    = err;
+                std::lock_guard<std::mutex> lk(fwd_mtx);
+                fwd_sent.clear();
+                fwd_records.clear();
+                return;
+            }
+            sent_ahead += sb.bytes;
+            at = end;
+        }
+    } else {
+        for (const auto & cs : job.new_ckpt_states) {
+            body.add_group(L2_FWD_CKPT, cs.first, cs.second);
+        }
+    }
+
+    body.add(L2_FWD_RECORD, name.data(), (uint32_t) name.size(), bytes.data(), bytes.size());
+    body.bytes += sent_ahead;
+
+    if (!l2_forward_send(job.forward, body, err)) {
+        job.status = -1;
+        job.err    = err;
+        // the owner may have punched what it took: the next pass asks its index again and resends
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        fwd_sent.clear();
+        fwd_records.clear();
+        return;
+    }
+
+    wear_forwarded += body.bytes;
+    {
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        for (const auto & cs : job.new_ckpt_states) {
+            cache_group_id k = cs.first;
+            k.key.model_key.clear();
+            fwd_sent.insert(k);
+        }
+        fwd_records.insert(job.forward + "/" + rname);
+    }
+    job.new_ckpt_states.clear();
+    job.status = 1;
+
+    SRV_INF(" - L2: forwarded %d tokens to their owner %s (%.3f MiB: record %.1f, checkpoint states %.1f)\n",
+            job.n_tokens, job.forward.c_str(), body.bytes / (1024.0 * 1024.0), bytes.size() / (1024.0 * 1024.0),
+            (body.bytes - bytes.size()) / (1024.0 * 1024.0));
+}
+
+// the owner's side, on the --cache-serve thread. The groups go to the stores (deduped), the record lands beside this
+// box's own, and the loop indexes it as a record of its own at its next pass
+int server_prompt_cache::ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read,
+                                std::string & reply) {
+    std::string body;
+
+    const bool ok = read([&](const char * data, size_t len) {
+        if (body.size() + len > (16ull << 30)) {
+            return false;
+        }
+        body.append(data, len);
+        return true;
+    });
+
+    if (!ok || body.size() < sizeof(uint32_t)) {
+        reply = "short body";
+        return 400;
+    }
+
+    uint32_t magic = 0;
+    std::memcpy(&magic, body.data(), sizeof(magic));
+
+    if (magic != L2_FWD_MAGIC) {
+        reply = "not a forwarded record";
+        return 400;
+    }
+
+    struct frame {
+        uint32_t     type;
+        std::string  meta;
+        const char * data;
+        size_t       len;
+    };
+
+    std::vector<frame> frames;
+
+    for (size_t at = sizeof(uint32_t); at < body.size();) {
+        l2_fwd_frame_hdr fh;
+
+        if (at + sizeof(fh) > body.size()) {
+            reply = "torn frame";
+            return 400;
+        }
+
+        std::memcpy(&fh, body.data() + at, sizeof(fh));
+        at += sizeof(fh);
+
+        if (at + fh.meta_len + fh.len > body.size()) {
+            reply = "torn frame";
+            return 400;
+        }
+
+        frames.push_back(frame{ fh.type, body.substr(at, fh.meta_len), body.data() + at + fh.meta_len, (size_t) fh.len });
+        at += fh.meta_len + fh.len;
+    }
+
+    const auto id_of = [&](const std::string & meta, cache_group_id & id) {
+        if (meta.size() != sizeof(l2_fwd_id)) {
+            return false;
+        }
+        l2_fwd_id m;
+        std::memcpy(&m, meta.data(), sizeof(m));
+        id.key.model_key = model_key;
+        id.key.pos_lo    = m.pos_lo;
+        id.key.n_window  = m.n_window;
+        id.hash_hi       = m.hash_hi;
+        id.hash_lo       = m.hash_lo;
+        return true;
+    };
+
+    // the record names its groups and states: they are held from here until the loop has given them to the entry,
+    // so a punch between the append and the index cannot take what the record is about to name
+    const frame * rec = nullptr;
+    l2_spill_index_entry idx;
+
+    for (const auto & f : frames) {
+        if (f.type == L2_FWD_RECORD) {
+            rec = &f;
+        }
+    }
+
+    std::vector<cache_group_id> pin_rows;
+    std::vector<cache_group_id> pin_ckpt;
+    std::string                 name;
+
+    if (rec != nullptr) {
+        name = rec->meta;
+
+        const std::string want = std::string(L2_SPILL_PREFIX) + model_key + "-";
+
+        if (name.rfind(want, 0) != 0 || name.find('/') != std::string::npos || name.size() < 6 ||
+            name.compare(name.size() - 6, 6, ".spill") != 0) {
+            reply = "not this model's record: " + name;
+            return 409;
+        }
+
+        std::istringstream hs(std::string(rec->data, rec->len));
+        uint32_t           version = 0;
+
+        if (!l2_read_header(hs, name, has_mtmd, &idx, &version, nullptr) || idx.tokens.size() == 0) {
+            reply = "unreadable record header";
+            return 400;
+        }
+
+        for (const auto & g : idx.groups) {
+            if (g.hash_hi != 0 || g.hash_lo != 0) {
+                pin_rows.push_back(g);
+            }
+        }
+        for (const auto & g : idx.draft_groups) {
+            if (g.hash_hi != 0 || g.hash_lo != 0) {
+                pin_rows.push_back(g);
+            }
+        }
+        for (const auto & g : idx.ckpt_named) {
+            if (g.hash_hi != 0 || g.hash_lo != 0) {
+                pin_ckpt.push_back(g);
+            }
+        }
+    }
+
+    if ((!pin_rows.empty() && !packs) || (!pin_ckpt.empty() && !packs_ckpt)) {
+        reply = "no store for the groups this record names";
+        return 409;
+    }
+
+    if (packs) {
+        packs->pin(pin_rows);
+    }
+    if (packs_ckpt) {
+        packs_ckpt->pin(pin_ckpt);
+    }
+
+    const auto unpin_all = [&]() {
+        if (packs) {
+            packs->unpin(pin_rows);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->unpin(pin_ckpt);
+        }
+    };
+
+    size_t written_rows = 0;
+    size_t written_ckpt = 0;
+    size_t n_new        = 0;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint32_t      type  = pass == 0 ? L2_FWD_ROW : L2_FWD_CKPT;
+        cache_pack_store *  store = pass == 0 ? packs.get() : packs_ckpt.get();
+
+        std::vector<cache_pack_store::group_write> batch;
+
+        for (const auto & f : frames) {
+            cache_group_id id;
+            if (f.type != type) {
+                continue;
+            }
+            if (!id_of(f.meta, id) || store == nullptr) {
+                unpin_all();
+                reply = "bad group frame";
+                return 400;
+            }
+            batch.push_back(cache_pack_store::group_write{ id, f.data, f.len });
+        }
+
+        if (batch.empty()) {
+            continue;
+        }
+
+        std::vector<char> deduped;
+        std::vector<char> written;
+        std::string       err;
+
+        store->append_groups(batch, deduped, written, err);
+
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (!written[i]) {
+                unpin_all();
+                reply = "a group did not land: " + err;
+                return 507;
+            }
+            if (!deduped[i]) {
+                n_new++;
+                (pass == 0 ? written_rows : written_ckpt) += batch[i].n;
+            }
+        }
+    }
+
+    wear_add(L2_WEAR_ROWS,        L2_WEAR_INGEST, written_rows);
+    wear_add(L2_WEAR_CHECKPOINTS, L2_WEAR_INGEST, written_ckpt);
+
+    if (rec == nullptr) {
+        reply = "ok rows " + std::to_string(n_new);
+        return 200;
+    }
+
+    // every group and state the record names has to be here now, or the record would not install
+    size_t missing = 0;
+
+    for (const auto & g : pin_rows) {
+        missing += packs->exists(g) ? 0 : 1;
+    }
+    for (const auto & g : pin_ckpt) {
+        missing += packs_ckpt->exists(g) ? 0 : 1;
+    }
+
+    if (missing > 0) {
+        unpin_all();
+        reply = "missing " + std::to_string(missing) + " group(s) the record names";
+        return 409;
+    }
+
+    const std::string path = own_dirs()[0] + "/" + name;
+    const std::string tmp  = path + ".tmp";
+
+    // a record is named by its tokens: one already here holds this conversation at this length, and writing it
+    // again is wear for nothing
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            unpin_all();
+            reply = "ok exists rows " + std::to_string(written_rows) + " ckpt " + std::to_string(written_ckpt);
+            return 200;
+        }
+    }
+
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(rec->data, (std::streamsize) rec->len) || !f.flush()) {
+            unpin_all();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            reply = "cannot write the record";
+            return 507;
+        }
+    }
+
+    std::error_code rn;
+    std::filesystem::rename(tmp, path, rn);
+
+    if (rn) {
+        unpin_all();
+        reply = "cannot name the record: " + rn.message();
+        return 507;
+    }
+
+    l2_drop_page_cache(path, /*flush_first*/ true);
+
+    wear_add(L2_WEAR_MAIN, L2_WEAR_INGEST, rec->len);
+    wear_records++;
+
+    {
+        std::lock_guard<std::mutex> lk(ingest_mtx);
+        ingest_done.push_back(ingested{ path, rec->len, std::move(pin_rows), std::move(pin_ckpt) });
+    }
+
+    if (write_wake) {
+        write_wake();
+    }
+
+    reply = "ok new " + std::to_string(n_new) + " rows " + std::to_string(written_rows) + " ckpt " +
+            std::to_string(written_ckpt) + " record " + std::to_string(rec->len);
+
+    return 200;
+}
+
+// on the loop: a forwarded record is one of this box's own from now on. Its groups are referenced, the records it
+// supersedes go, and the pins the ingest took are let go once the entry holds the groups itself
+void server_prompt_cache::poll_ingest() {
+    std::vector<ingested> done;
+    {
+        std::lock_guard<std::mutex> lk(ingest_mtx);
+        done.swap(ingest_done);
+    }
+
+    for (auto & in : done) {
+        const auto     fp = cache_vfs_istream(in.path);
+        std::istream & f  = *fp;
+        uint32_t       version = 0;
+
+        l2_spill_index_entry idx;
+
+        bool ok = f && l2_read_header(f, in.path, has_mtmd, &idx, &version, nullptr) && idx.tokens.size() > 0;
+
+        if (ok && version >= L2_SPILL_VERSION_SECTIONS) {
+            uint64_t record_bytes = 0;
+            ok = l2_read_manifest(f, in.path, version, idx.sections, record_bytes);
+            idx.has_tail   = ok && l2_find_section(idx.sections, L2_SECTION_TAIL) != nullptr;
+            idx.draft_tail = ok && l2_find_section(idx.sections, L2_SECTION_DRFT_TAIL) != nullptr;
+        }
+
+        if (ok) {
+            // the same record re-sent: the entry that names its path takes the new lists
+            auto it = std::find_if(states.begin(), states.end(),
+                    [&](const server_prompt_cache_state & st) { return st.spill_path == in.path && !st.from_peer; });
+
+            if (it == states.end()) {
+                states.emplace_back();
+                it = std::prev(states.end());
+            }
+
+            auto & state = *it;
+
+            state.prompt.tokens     = std::move(idx.tokens);
+            state.prompt.deep_reuse = idx.deep_reuse;
+            state.prompt.checkpoints.clear();
+
+            l2_set_spilled_ckpts(state, idx.checkpoints, idx.ckpt_state_bytes, idx.ckpt_named);
+
+            if (packs_ckpt) {
+                std::vector<cache_group_id> named;
+                for (const auto & id : state.spilled_ckpt_named) {
+                    if (id.hash_hi != 0 || id.hash_lo != 0) {
+                        named.push_back(id);
+                    }
+                }
+                set_entry_ckpt_groups(state, std::move(named));
+            }
+
+            state.spill_path        = in.path;
+            state.spill_bytes       = in.bytes;
+            state.spilled_tail      = idx.has_tail;
+            state.spilled_drft_tail = idx.draft_tail;
+            state.resident          = false;
+            state.t_last_used       = ggml_time_us();
+            state.broken            = set_entry_groups(state, idx.groups, idx.draft_groups) > 0;
+
+            SRV_INF(" - L2: took a forwarded record of %d tokens as this box's own: %s\n", state.prompt.n_tokens(),
+                    in.path.c_str());
+
+            if (!state.broken) {
+                release_superseded(state);
+            }
+        } else {
+            SRV_WRN(" - L2: a forwarded record does not read back: %s\n", in.path.c_str());
+        }
+
+        if (packs) {
+            packs->unpin(in.pin_rows);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->unpin(in.pin_ckpt);
+        }
+    }
+}
+
+bool server_prompt_cache::tip_allowed() {
+    if (!tip_records) {
+        return false;
+    }
+
+    const int64_t  now     = ggml_time_us();
+    const uint64_t written = written_total();
+    const uint64_t tokens  = tokens_processed.load();
+
+    // one sample a second is enough to price a window of minutes
+    if (tip_samples.empty() || now - tip_samples.back().first >= 1000 * 1000) {
+        tip_samples.emplace_back(now, std::make_pair(written, tokens));
+    }
+
+    while (tip_samples.size() > 1 && now - tip_samples[1].first >= tip_window_us) {
+        tip_samples.pop_front();
+    }
+
+    const uint64_t w_win = written - tip_samples.front().second.first;
+    const uint64_t t_win = tokens  - tip_samples.front().second.second;
+
+    bool ok = true;
+    if (tip_budget_bytes > 0 && w_win >= tip_budget_bytes) {
+        ok = false;
+    }
+    if (ok && tip_mib_per_token > 0.0 && (double) w_win / (1024.0 * 1024.0) > tip_mib_per_token * (double) std::max<uint64_t>(t_win, 1)) {
+        ok = false;
+    }
+
+    if (ok) {
+        tip_granted++;
+    } else {
+        if (tip_refused == 0 || tip_granted > 0) {
+            SRV_INF(" - L2: tip record refused: %.1f MiB written over %zu tokens in the last %lld s (budget %.1f MiB, %.3f MiB/token)\n",
+                    w_win / (1024.0 * 1024.0), (size_t) t_win, (long long) (tip_window_us / 1000000),
+                    tip_budget_bytes / (1024.0 * 1024.0), tip_mib_per_token);
+        }
+        tip_refused++;
+        tip_granted = 0;
+    }
+
+    return ok;
+}
+
+// [shard] the owner's side of a takeover, on the serving thread: the record is dropped on the loop's next pass
+int server_prompt_cache::release(const std::string & name, std::string & reply) {
+    if (name.rfind(L2_SPILL_PREFIX, 0) != 0 || name.find('/') != std::string::npos) {
+        reply = "not a record name";
+        return 400;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(release_mtx);
+        release_pending.push_back(name);
+    }
+
+    if (write_wake) {
+        write_wake();
+    }
+
+    reply = "ok";
+    return 200;
+}
+
+// a prompt that is a released record's conversation: another box writes it now. Expires after an hour, and when a
+// request brings the conversation back here (refresh_peers_for() lifts it)
+bool server_prompt_cache::is_released(const server_prompt & prompt) const {
+    for (const auto & r : released) {
+        if (prompt.tokens.size() >= r.second.size() && prompt.tokens.get_common_prefix(r.second) >= r.second.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void server_prompt_cache::poll_release() {
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(release_mtx);
+        names.swap(release_pending);
+    }
+
+    const int64_t now = ggml_time_us();
+    released.erase(std::remove_if(released.begin(), released.end(),
+            [&](const auto & r) { return now - r.first > 3600ll * 1000 * 1000; }), released.end());
+
+    for (const auto & name : names) {
+        for (auto it = states.begin(); it != states.end(); ++it) {
+            if (it->from_peer || !it->spilled() || std::filesystem::path(it->spill_path).filename().string() != name) {
+                continue;
+            }
+            SRV_INF(" - L2: released %d tokens to their new owner: %s\n", it->prompt.n_tokens(), name.c_str());
+            released.emplace_back(now, it->prompt.tokens.clone());
+            erase(it);
+            break;
+        }
+    }
 }

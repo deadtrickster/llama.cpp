@@ -669,6 +669,10 @@ int llama_file::file_id() const {
 #endif
 }
 
+const char * llama_file::fname() const {
+    return pimpl->fname.c_str();
+}
+
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }

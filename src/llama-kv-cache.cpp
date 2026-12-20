@@ -2442,15 +2442,33 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used) {
+    // LLAMA_DECODE_PAD=<cells>: n_kv of ubatches of <= 8 tokens (decode, verify, draft) is padded to this multiple of 256,
+    // so their graphs keep their shapes, and their captured device graphs, for that many cells instead of 256
+    static const uint32_t pad = [] {
+        const char * e = getenv("LLAMA_DECODE_PAD");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return v > 256 ? (uint32_t) GGML_PAD(v, 256) : 256u;
+    }();
+    // LLAMA_DECODE_PAD_FROM=<cells>: below this many used cells the pad stays 256, a short context would
+    // otherwise attend and select over mostly padding
+    static const uint32_t pad_from = [] {
+        const char * e = getenv("LLAMA_DECODE_PAD_FROM");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return v > 0 ? (uint32_t) v : 0u;
+    }();
+    return n_tokens <= 8 && n_used >= pad_from ? pad : 256u;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
+
+        const uint32_t n_pad = llama_kv_pad_cells((uint32_t) sinfo.size(), cells.used_max_p1());
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
@@ -2530,8 +2548,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -2545,6 +2561,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
+
+    const uint32_t n_pad_cur = llama_kv_pad_cells(ubatch.n_tokens, n_max);
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
@@ -3706,6 +3724,96 @@ void llama_kv_cache::state_write_span(llama_io_write_i & io, llama_seq_id seq_id
 
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
+    }
+}
+
+// state_write_span for n windows with one walk of the cells per stream: rows are bucketed by window in cell order,
+// then each window is sorted and written as state_write_span would, so every io gets the same bytes
+void llama_kv_cache::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return;
+    }
+
+    GGML_ASSERT(seq_id >= 0);
+    GGML_ASSERT(win > 0);
+
+    for (uint32_t w = 0; w < n; ++w) {
+        ios[w]->write(&n_stream, sizeof(n_stream));
+    }
+
+    std::vector<uint32_t> order;
+    order.reserve(n_stream);
+
+    const uint32_t strm_self = seq_to_stream[seq_id];
+    order.push_back(strm_self);
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (s != strm_self) {
+            order.push_back(s);
+        }
+    }
+
+    const llama_pos p1 = p0 + (llama_pos) n * win;
+
+    std::vector<std::vector<std::pair<llama_pos, uint32_t>>> rows(n);
+
+    for (const uint32_t s : order) {
+        const auto & cells = v_cells[s];
+
+        for (auto & r : rows) {
+            r.clear();
+        }
+
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+                continue;
+            }
+
+            const llama_pos pos = cells.pos_get(i);
+
+            if (pos < p0 || pos >= p1) {
+                continue;
+            }
+
+            if (llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(seq_id))) {
+                continue;
+            }
+
+            rows[(pos - p0) / win].emplace_back(pos, i);
+        }
+
+        for (uint32_t w = 0; w < n; ++w) {
+            auto & rw = rows[w];
+
+            std::stable_sort(rw.begin(), rw.end(), [](const std::pair<llama_pos, uint32_t> & a, const std::pair<llama_pos, uint32_t> & b) {
+                return a.first < b.first;
+            });
+
+            const uint32_t cell_count = (uint32_t) rw.size();
+
+            ios[w]->write(&cell_count, sizeof(cell_count));
+
+            if (cell_count == 0) {
+                continue;
+            }
+
+            cell_ranges_t cr { s, {} };
+
+            for (size_t i = 0; i < rw.size();) {
+                size_t j = i + 1;
+
+                while (j < rw.size() && rw[j].second == rw[j - 1].second + 1) {
+                    ++j;
+                }
+
+                cr.data.emplace_back(rw[i].second, rw[j - 1].second + 1);
+                i = j;
+            }
+
+            state_write_meta(*ios[w], cr, seq_id);
+            state_write_data(*ios[w], cr);
+        }
     }
 }
 

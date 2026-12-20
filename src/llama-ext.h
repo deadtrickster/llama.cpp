@@ -209,6 +209,11 @@ LLAMA_API size_t llama_state_seq_get_size_span(struct llama_context * ctx, llama
 // write that span into dst; returns the bytes written, 0 on error
 LLAMA_API size_t llama_state_seq_get_data_span(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
+// n consecutive windows [p0 + i*win, p0 + (i+1)*win) at once, each window's bytes those of the call above, with one
+// walk of the cells. dsts == nullptr: sizes[i] gets window i's size. Otherwise window i is written to dsts[i], which
+// holds sizes[i] bytes; false when any window does not come out at exactly that size
+LLAMA_API bool llama_state_seq_get_spans(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts);
+
 // add the rows of a span written by the call above to seq_id, leaving the rows it already holds in place.
 // returns the bytes consumed, 0 on error; on error only this span's rows are rolled back, the conversation stays
 LLAMA_API size_t llama_state_seq_set_data_span(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
@@ -233,3 +238,25 @@ LLAMA_API llama_pos llama_state_blob_pos_max(const struct llama_state_blob * blo
 
 LLAMA_API size_t llama_state_blob_get_size_partial(const struct llama_state_blob * blob);
 LLAMA_API size_t llama_state_blob_get_data_partial(const struct llama_state_blob * blob, uint8_t * dst, size_t size);
+
+//
+// [in-pass checkpoint] recurrent state snapshots taken inside a decode, so a checkpoint inside a prompt needs no
+// batch break (and no weight-bound pass for the few tokens after it)
+//
+
+// the most snapshots one decode can take, 0 if this model or configuration has none (LLAMA_SNAPSHOT_MAX)
+LLAMA_API int32_t llama_snapshot_max(struct llama_context * ctx);
+
+// for the next decode only: the state of seq_id just after the token at each pos (ascending). A ubatch of other
+// sequences, or one short enough to stay pending (<= n_rs_seq + 1 tokens), takes none of its snapshots
+LLAMA_API void llama_snapshot_request(struct llama_context * ctx, llama_seq_id seq_id, const llama_pos * pos, int32_t n);
+
+// after that decode: whether snapshot i was taken
+LLAMA_API bool llama_snapshot_taken(struct llama_context * ctx, int32_t i);
+
+// the partial state calls read snapshot i instead of the live state of the requested sequence; -1 = live again
+LLAMA_API void llama_snapshot_select(struct llama_context * ctx, int32_t i);
+
+// for a context whose memory keeps no recurrent rows (an MTP draft): its partial state names its cells at pos, the
+// depth of a snapshot of the target; -1 = live. false if the context has recurrent rows
+LLAMA_API bool llama_snapshot_pos(struct llama_context * ctx, llama_pos pos);

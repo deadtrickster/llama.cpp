@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 #include "cache-pack.h"
+#include "cache-vfs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -57,9 +58,14 @@ struct server_prompt {
     // checkpoints are dead weight and shed first under cache pressure
     bool deep_reuse = false;
 
+    // [shard] the directory of the box whose records this conversation was restored from, when that is another
+    // box: with --cache-peer-forward it stays the conversation's writer. "" = this box writes it
+    std::string owner;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        owner.clear();
     }
 
     int n_tokens() const {
@@ -75,6 +81,7 @@ struct server_prompt {
             preamble_pin,
             turn_start_n_tokens,
             deep_reuse,
+            owner,
         };
     }
 
@@ -182,6 +189,9 @@ struct server_prompt_cache_state {
     // the record came from a peer's directory: its rows and checkpoint states are read from that peer's stores,
     // and nothing about it is ours to write, refcount or punch
     bool                        from_peer = false;
+
+    // [shard] a tip record a takeover or a fallback wrote from its seat: the seat's release adopts it
+    bool                        tip_adoptable = false;
 
     // the record names row groups the store does not hold, so it cannot install: it is not a match, and it
     // supersedes nothing. A later record that lands whole clears it
@@ -380,6 +390,45 @@ struct server_prompt_cache {
     // the header that names them. false: the job fails and the entry stays in RAM
     bool l2_split(l2_write_job & job);
     void l2_append_rows(l2_write_job & job);
+
+    // [shard] the writer thread's sends for a job whose conversation another box owns
+    void l2_forward_rows(l2_write_job & job);
+    void l2_forward_record(l2_write_job & job);
+    void fwd_failed(const l2_write_job & job);
+
+    // [shard] the owner's side: a forwarded body (on the serving thread), and its records indexed on the loop
+    int  ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read, std::string & reply);
+    void poll_ingest();
+    void poll_release();
+
+    struct ingested {
+        std::string                 path;
+        size_t                      bytes = 0;
+        std::vector<cache_group_id> pin_rows;
+        std::vector<cache_group_id> pin_ckpt;
+    };
+    std::mutex            ingest_mtx;
+    std::vector<ingested> ingest_done;
+
+    // [shard] what this box already forwarded and the owner took: a later forward names these instead of sending
+    // them again (the owner's index as listed here lags until the next miss re-lists it)
+    mutable std::mutex       fwd_mtx;
+    std::set<cache_group_id> fwd_sent;
+    std::set<std::string>    fwd_records;
+    bool fwd_has(cache_pack_store * owner_store, const cache_group_id & id) const {
+        if (owner_store != nullptr && owner_store->exists(id)) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(fwd_mtx);
+        cache_group_id k = id;
+        k.key.model_key.clear();
+        return fwd_sent.count(k) != 0;
+    }
+
+    // [shard] the owner directory a job for this prompt is forwarded to, "" when this box writes it
+    std::string forward_of(const server_prompt & prompt) const {
+        return peer_forward && cache_vfs_remote(prompt.owner) ? prompt.owner : std::string();
+    }
     // [wear] the newest checkpoint depth whose state the store holds for this conversation, where
     // --cache-ckpt-tokens counts from
     int stored_ckpt_depth(const server_prompt & prompt) const;
@@ -393,6 +442,33 @@ struct server_prompt_cache {
     std::atomic<uint64_t> wear_trigger[L2_WEAR_TRIGGER_COUNT]      = {};
     std::atomic<uint64_t> wear_ckpt_uses[L2_WEAR_CKPT_DEPTH_COUNT] = {};
     std::atomic<uint64_t> wear_records{0};
+    // [shard] bytes this box sent to a conversation's owner instead of writing them
+    std::atomic<uint64_t> wear_forwarded{0};
+
+    //
+    // [tip] tip records under a disk-write budget (--cache-tip-records). The budget counts every byte the tier
+    // wrote or forwarded in the last tip_window_us, so a tip record only spends what the other triggers left
+    //
+    bool    tip_records       = false;
+    size_t  tip_budget_bytes  = 0;     // 0 = no cap on bytes
+    int64_t tip_window_us     = 600ll * 1000 * 1000;
+    double  tip_mib_per_token = 0.0;   // 0 = no cap per token
+    int64_t tip_idle_us       = 30ll * 1000 * 1000;
+    std::atomic<uint64_t> tokens_processed{0}; // prompt and generated tokens, fed by the server
+    std::deque<std::pair<int64_t, std::pair<uint64_t, uint64_t>>> tip_samples; // t, written, tokens
+    uint64_t tip_granted = 0;
+    uint64_t tip_refused = 0;
+
+    uint64_t written_total() const {
+        uint64_t res = wear_forwarded.load();
+        for (int i = 0; i < L2_WEAR_KIND_COUNT; i++) {
+            res += wear_kind[i].load();
+        }
+        return res;
+    }
+
+    // may a tip record be written now? Logs the first refusal of a run of them
+    bool tip_allowed();
     std::atomic<uint64_t> wear_records_never_read{0};
     std::atomic<uint64_t> wear_bytes_never_read{0};
 
@@ -434,6 +510,7 @@ struct server_prompt_cache {
         return w;
     }
     // the [l2-wear] line, and the same figures for a test that would rather read them than parse a log line
+    std::string wire_line() const;
     std::string wear_line() const;
     // the writer's own thread, between jobs: a punch the request thread had to leave for a pass in flight runs
     // here, where the write lock is free, instead of at whatever pass looks next
@@ -531,6 +608,48 @@ struct server_prompt_cache {
     // sanitized model tag + fingerprint, e.g. "tinyllama_2-3fa1...". part of every spill file name, so two
     // models can share a disk_dir and their entries can never be mistaken for each other
     std::string model_key = "unknown";
+
+    // [shard] other keys this model's records and packs were written under: read, superseded and reaped like the
+    // key's own, never written. The path key, under --cache-model-key content
+    std::vector<std::string> model_key_aliases;
+
+    // the record-name prefix `name` starts with: `prefix` (this key's) or an alias's, "" when neither
+    const std::string & l2_record_prefix(const std::string & name, const std::string & prefix) const;
+    mutable std::vector<std::string> alias_prefixes_;
+
+    // [shard] a conversation restored from another box's records is forwarded to that box instead of written here
+    bool peer_forward = false;
+
+    // [shard] how many named checkpoint states a restore over the network fetches, deepest first. -1 = all
+    int32_t peer_ckpt_max = 1;
+
+    // [shard] --cache-peer-ckpt-lcp: the states fetched are the ones at or below the request's divergence
+    bool peer_ckpt_lcp = false;
+
+    // [shard] --cache-peer-fallback: a forward the owner does not take makes this box the owner
+    bool        peer_fallback = false;
+    // [shard] --cache-peer-forward-batch-mib: the most a forwarded body carries besides its record (0 = no cap)
+    size_t      fwd_batch_bytes = 0;
+    // [shard] this box's first --cache-serve URL: what X-Cache-Owner-Now names
+    std::string serve_url;
+
+    // [shard] seats whose forward failed for good and entries to write here instead (loop only)
+    std::vector<int>      fwd_fallback_seqs;
+    std::vector<uint64_t> fwd_fallback_uids;
+    std::map<int, int>    fwd_conflicts;   // 409s in a row per seat: one is a resend, two is a fallback
+
+    // [shard] conversations this box took over after a failed forward, for the X-Cache-Owner-Now header. Read on
+    // the HTTP threads, written on the loop
+    struct owner_now_entry {
+        server_tokens tokens;
+        std::string   was;
+        int64_t       t_us = 0;
+    };
+    mutable std::mutex           owner_now_mtx;
+    std::list<owner_now_entry>   owner_now;
+    void        note_owner_now(const server_tokens & tokens, const std::string & was);
+    // "" when the request is not one of them; else this box's URL, and `was` the old owner
+    std::string owner_now_for(const server_tokens & tokens, std::string & was) const;
 
     // an mmproj is loaded: needed to deserialize prompt tokens out of a spill file header, since
     // media chunks are only valid with one
@@ -650,7 +769,7 @@ struct server_prompt_cache {
     // peer's file gone is the one moment the next listing is guaranteed to say something new
     bool refresh_peers(bool force = false);
     // the miss test and the rate limit, then refresh_peers(). The caller runs this before it prices a restore, or the price is for an entry the peers have already replaced
-    void refresh_peers_for(const server_tokens & tokens_new);
+    void refresh_peers_for(const server_tokens & tokens_new, const std::string & owner_hint = "");
     // adopt one peer record's header into the index, the entry index_disk() would have built for it. False when the file is not (yet) a record this process can read
     bool index_peer_record(const std::string & path, size_t bytes, int64_t t_last_used);
 
@@ -888,10 +1007,10 @@ struct server_prompt_cache {
     enum l2_read_result { L2_READ_OK, L2_READ_TRANSIENT, L2_READ_CORRUPT };
 
     // read an entry's bulk buffers back from disk
-    l2_read_result unspill(server_prompt_cache_state & state);
+    l2_read_result unspill(server_prompt_cache_state & state, int want_depth = -1);
     // the same read, into `sink`. Whatever the sink is, the entry's identity (`state`) is what says which
     // record is being read and which groups it is expected to name
-    l2_read_result unspill_into(server_prompt_cache_state & state, l2_sink & sink);
+    l2_read_result unspill_into(server_prompt_cache_state & state, l2_sink & sink, int want_depth = -1);
 
     // [mover] what a read needs to know about the record, copied off the entry so the read can happen on
     // another thread: the loop owns the entry (the ladder may erase it while a fetch is in flight) and every
@@ -910,6 +1029,8 @@ struct server_prompt_cache {
         std::vector<common_prompt_checkpoint> spilled_checkpoints;
         std::vector<uint64_t>                 spilled_ckpt_bytes;
         std::vector<cache_group_id>           spilled_ckpt_named;
+        // [shard] where the request leaves this record, when it does (-1: at or past its tip, or unknown)
+        int                                   want_depth = -1;
 
         static l2_record_meta of(const server_prompt_cache_state & st);
         bool same_record(const server_prompt_cache_state & st) const;
@@ -1040,6 +1161,24 @@ struct server_prompt_cache {
     // the entry that was installed came from a peer's directory: the rows are a peer's, so nothing here names
     // them and the seat's write-through copies its windows into this replica's own store
     bool loaded_from_peer = false;
+    // [shard] the record the last install came from
+    std::string loaded_spill_path;
+
+    // [shard] a takeover's record: once it lands here, the old owner is told to drop the record it was taken from
+    struct release_req {
+        std::string owner;  // http://HOST:PORT/dN
+        std::string record; // its path there
+    };
+    release_req next_release;
+    // [shard] the next record write_through_groups() stages is a fallback's tip: its seat's release adopts it
+    bool next_tip_adoptable = false;
+
+    // [shard] the owner's side of a release: record names to drop, and the token prefixes this box no longer writes
+    std::mutex               release_mtx;
+    std::vector<std::string> release_pending;
+    std::vector<std::pair<int64_t, server_tokens>> released;
+    int  release(const std::string & name, std::string & reply);
+    bool is_released(const server_prompt & prompt) const;
     std::vector<cache_group_id> loaded_draft_groups;
 
     // whether that load installed a state at all: loaded_groups is empty both for a record that names no windows

@@ -4,6 +4,133 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#include <algorithm>
+
+// wv[k] with a run-time k, unrolled so the window stays in registers
+template <int N>
+static __device__ __forceinline__ float wv_at(const float (&wv)[N], const int k) {
+    float v = 0.0f;
+#pragma unroll
+    for (int m = 0; m < N; ++m) {
+        v = m == k ? wv[m] : v;
+    }
+    return v;
+}
+
+// State form of the conv (see ggml_ssm_conv_state): one thread owns one channel of one token chunk.
+// Register x[M-1] holds the input column ts+n_p, the K taps and the sliding window stay in registers,
+// and the sums keep the tap order of ssm_conv_f32. The window is columns 0..n_p-1 of [past; x]: past
+// read through idx when idx is given (channel-major history), or straight from past (time-major state).
+// The cells a state store would copy out of the concat are written here, from the same registers.
+template <bool apply_silu>
+static __global__ void ssm_conv_state_f32(
+        const float * src0, const int src0_s1, const int src0_s2,             // x, {C, n_t, n_s}
+        const float * src1, const int src1_s1,                                  // w, {K, C}
+        const float * src2, const int src2_s0, const int src2_s1, const int src2_s2, // past
+        const int   * src3, const int src3_s1,                                  // idx, {n_p, n_s}, or null
+        float * dst,                                                            // {C, n_t, n_s}
+        float * cell, const int cell_s0, const int cell_s1, const int cell_s2,   // the layout of past
+        const int C, const int K, const int n_p, const int n_t, const int n_d, const int n_rows,
+        const bool hist) { // channel-major past and cell
+    ggml_cuda_pdl_lc();
+    constexpr int M = 8;   // widest conv the kernel handles
+    constexpr int chunk = 256;
+
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (c >= C) {
+        return;
+    }
+
+    float w[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        w[m] = m >= M - K ? src1[c*src1_s1 + m - (M - K)] : 0.0f;
+    }
+
+    const int n_chunks = (n_t + chunk - 1)/chunk;
+    for (int r = blockIdx.y; r < n_rows; r += gridDim.y) {
+        // r indexes the (sequence, chunk) pairs
+        const int s  = r / n_chunks;
+        const int z  = r - s*n_chunks;
+        const int t0 = z*chunk;
+        const int t1 = min(t0 + chunk, n_t);
+
+        const float * xc = src0 + c + s*src0_s2;
+        float *       yc = dst + (int64_t) s*n_t*C + c;
+
+        // the window columns of [past; x], before anything is written: the cells of a short ubatch
+        // keep them, and the cell may be the row past was read from
+        // only the first chunk reads it
+        float wv[M] = {0.0f};
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            if (z == 0 && m < n_p) {
+                wv[m] = hist
+                    ? src2[c*src2_s0 + (int64_t) src3[m + s*src3_s1]*src2_s1 + s*src2_s2]
+                    : src2[m*src2_s0 + c*src2_s1 + s*src2_s2];
+            }
+        }
+
+        // every cell is written by the thread that read the window: the cell may alias past, and the
+        // chunks of one sequence run in different blocks, so a later chunk writing its token cells would
+        // race the first chunk's window read. Cell j is column n_p + n_t - n_d + j of [past; x].
+        if (z == 0) {
+            for (int j = 0; j < n_d; ++j) {
+                const int k = n_p + n_t - n_d + j;
+                const float v = k < n_p ? wv_at(wv, k) : xc[(int64_t) (k - n_p)*src0_s1];
+                const int64_t off = hist ? c*cell_s0 + (int64_t) j*cell_s1 : (int64_t) j*cell_s0 + c*cell_s1;
+                cell[off + s*cell_s2] = v;
+            }
+        }
+
+        float x[M];
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            const int j = t0 + m - (M - K);
+            x[m] = j < 0 ? 0.0f : j < n_p ? wv[j] : xc[(int64_t) (j - n_p)*src0_s1];
+        }
+
+        for (int ts = t0; ts < t1; ++ts) {
+            const float xts = xc[(int64_t) ts*src0_s1];
+            x[M - 1] = xts;
+
+            float sumf = 0.0f;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                sumf += x[m]*w[m];
+            }
+
+            yc[(int64_t) ts*C] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+
+#pragma unroll
+            for (int m = 0; m < M - 1; ++m) {
+                x[m] = x[m + 1];
+            }
+        }
+    }
+}
+
+template <bool apply_silu>
+static void ssm_conv_state_f32_cuda(
+        const float * src0, const int src0_s1, const int src0_s2,
+        const float * src1, const int src1_s1,
+        const float * src2, const int src2_s0, const int src2_s1, const int src2_s2,
+        const int * src3, const int src3_s1,
+        float * dst, float * cell, const int cell_s0, const int cell_s1, const int cell_s2,
+        const int C, const int K, const int n_p, const int n_t, const int n_d, const int n_s,
+        const bool hist, cudaStream_t stream) {
+    const int     threads  = 256;
+    const int     n_chunks = (n_t + 255) / 256;
+    const int64_t n_rows   = (int64_t) n_s*n_chunks;
+    const dim3    blocks((C + threads - 1) / threads, (uint32_t) std::min<int64_t>(n_rows, 65535), 1);
+
+    ssm_conv_state_f32<apply_silu><<<blocks, threads, 0, stream>>>(
+            src0, src0_s1, src0_s2, src1, src1_s1, src2, src2_s0, src2_s1, src2_s2, src3, src3_s1,
+            dst, cell, cell_s0, cell_s1, cell_s2, C, K, n_p, n_t, n_d, (int) n_rows, hist);
+}
+
 // T: the type of the input and the result, the weights and the bias are F32
 template <typename T, bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
@@ -250,6 +377,78 @@ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias
 }
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
+    if (dst->src[2] != nullptr) {
+        // state form: x, past and the state cells are read and written in place (ggml_ssm_conv_state)
+        GGML_ASSERT(bias_add_node == nullptr);   // the form has no fused channel-wise bias
+
+        const struct ggml_tensor * src0 = dst->src[0];  // x, {d_inner, n_t, n_s}
+        const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight, {d_conv, d_inner}
+        const struct ggml_tensor * src2 = dst->src[2];  // past, time-major or channel-major with idx
+        const struct ggml_tensor * src3 = dst->src[3];  // idx, the window columns per sequence, or null
+        struct ggml_tensor *       src4 = dst->src[4];  // cell, the state store, {d_inner, n_d, n_s}
+
+        const bool fuse_silu = silu_dst != nullptr;
+        const struct ggml_tensor * out = fuse_silu ? silu_dst : dst;
+
+        const int64_t C   = src1->ne[1];
+        const int64_t K   = src1->ne[0];
+        const int64_t n_t = out->ne[1];
+        const int64_t n_s = out->ne[2];
+        const int64_t n_p = ggml_get_op_params_i32(dst, 0);
+        const bool    hist = src3 != nullptr;
+        const int64_t n_d = hist ? src4->ne[1] : src4->ne[0];
+
+        GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                    src2->type == GGML_TYPE_F32 && src4->type == GGML_TYPE_F32);
+        GGML_ASSERT(src3 == nullptr || src3->type == GGML_TYPE_I32);
+        GGML_ASSERT(out->type == GGML_TYPE_F32);
+        GGML_ASSERT(out->ne[0] == C && dst->ne[1] == n_t && dst->ne[2] == n_s);
+        GGML_ASSERT(src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) &&
+                    src2->nb[0] == sizeof(float) && src4->nb[0] == sizeof(float));
+        GGML_ASSERT(K >= 2 && K <= 8 && n_p == K - 1);
+        GGML_ASSERT(n_d >= 1 && n_d <= n_p + n_t);
+        GGML_ASSERT(ggml_is_contiguous(out));
+
+        // one line per variant, so a log proves the fused conv+silu path ran and not a fallback
+        static bool logged[2] = {false, false};
+        if (!logged[fuse_silu ? 1 : 0]) {
+            logged[fuse_silu ? 1 : 0] = true;
+            GGML_LOG_INFO("ssm_conv: direct state kernel (%s past, n_p = %d, n_d = %d, silu %s)\n",
+                    hist ? "channel-major history+idx" : "time-major", (int) n_p, (int) n_d,
+                    fuse_silu ? "fused" : "not fused");
+        }
+
+        const float * src0_d = (const float *) src0->data;
+        const float * src1_d = (const float *) src1->data;
+        const float * src2_d = (const float *) src2->data;
+        const int   * src3_d = hist ? (const int *) src3->data : nullptr;
+        float *       dst_d  = (float *) out->data;
+        float *       cell_d = (float *) src4->data;
+        cudaStream_t  stream = ctx.stream();
+
+        const int src0_s1  = src0->nb[1]/sizeof(float);
+        const int src0_s2  = src0->nb[2]/sizeof(float);
+        const int src1_s1  = src1->nb[1]/sizeof(float);
+        const int src2_s0  = src2->nb[0]/sizeof(float);
+        const int src2_s1  = src2->nb[1]/sizeof(float);
+        const int src2_s2  = src2->nb[2]/sizeof(float);
+        const int src3_s1  = hist ? src3->nb[1]/sizeof(int32_t) : 0;
+        const int cell_s0  = src4->nb[0]/sizeof(float);
+        const int cell_s1  = src4->nb[1]/sizeof(float);
+        const int cell_s2  = src4->nb[2]/sizeof(float);
+
+        if (fuse_silu) {
+            ssm_conv_state_f32_cuda<true>(src0_d, src0_s1, src0_s2, src1_d, src1_s1,
+                    src2_d, src2_s0, src2_s1, src2_s2, src3_d, src3_s1,
+                    dst_d, cell_d, cell_s0, cell_s1, cell_s2, C, K, n_p, n_t, n_d, n_s, hist, stream);
+        } else {
+            ssm_conv_state_f32_cuda<false>(src0_d, src0_s1, src0_s2, src1_d, src1_s1,
+                    src2_d, src2_s0, src2_s1, src2_s2, src3_d, src3_s1,
+                    dst_d, cell_d, cell_s0, cell_s1, cell_s2, C, K, n_p, n_t, n_d, n_s, hist, stream);
+        }
+        return;
+    }
+
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const bool fuse_bias = bias_add_node != nullptr;

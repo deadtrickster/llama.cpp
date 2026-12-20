@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
@@ -15,6 +17,14 @@ static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * 
     const float n = x->ne[0];
 
     return ggml_scale(ctx, ggml_rms_norm(ctx, x, eps/n), 1.0f/sqrtf(n));
+}
+
+// [TAG_RECURRENT_REPLAY]
+// rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
+// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
+// the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
+static inline bool rs_replay_keep(uint32_t n_rs_seq, int64_t n_seq_tokens) {
+    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) n_rs_seq + 1;
 }
 
 //
@@ -68,6 +78,21 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              n_seq_tokens,
             int64_t              n_seqs,
             int                  il);
+
+    // [in-pass checkpoint] the gdn op in segments split at snap_at, each split's state copied to its slot of
+    // snap_s; seg0 runs the first segment (it may replay pending tokens). Returns the output and the final state
+    std::pair<ggml_tensor *, ggml_tensor *> build_gdn_snap(
+            ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g, ggml_tensor * b, ggml_tensor * s,
+            const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *)> & seg0,
+            ggml_tensor * snap_s);
+
+    // the conv window at each split into its slot of snap: cols holds n_win columns of history, then the
+    // tokens, channel-major [ch, n_win + n_tok]; time_major: [n_win + n_tok, ch] and rows written that way
+    void build_snap_window(ggml_tensor * cols, int64_t n_win, ggml_tensor * snap, bool time_major);
+
+    // the same from the history window and the tokens apart, for the convs that never build the concat:
+    // win [ch, n_win] (time_major [n_win, ch]), x [ch, n_tok]
+    void build_snap_window_split(ggml_tensor * win, ggml_tensor * x, int64_t n_win, ggml_tensor * snap, bool time_major);
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
@@ -3287,7 +3312,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        // cache_only: the graph only writes the indexer cache, the selection inputs stay unallocated
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool cache_only = false);
 
         // without memory: the ubatch holds the whole sequence, the cells are its tokens
         llm_graph_input_kpool * build_inp_kpool_no_mem();
@@ -3301,6 +3327,22 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
+                            int   il);
+
+        // the indexer cache writes of build_qsa_sel: raw keys, then the pooled keys of the completed blocks
+        void build_qsa_kstore(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                            int   il);
+
+        // the cache writes of build_layer_attn alone: K, V and the indexer keys, no query, selection or attention
+        void build_layer_attn_kv_only(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
                             int   il);
 
         ggml_tensor * build_qsa_sel_no_mem(
@@ -3340,6 +3382,16 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * conv_states_all,
                     ggml_tensor * x,
+                        int64_t   state_cols,
+                        int64_t   channels,
+                            int   il);
+
+        // GGML_HIP_GDN_CONV_DIRECT form of the conv: no concat copy, the op writes the cells
+        ggml_tensor * build_conv_state_direct(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * conv_states_all,
+                    ggml_tensor * x,
+                    ggml_tensor * conv_kernel,
                         int64_t   state_cols,
                         int64_t   channels,
                             int   il);

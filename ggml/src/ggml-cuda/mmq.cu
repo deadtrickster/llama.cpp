@@ -169,6 +169,67 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+// GGML_HIP_MMQ_MOE_TUNE (RDNA3.5 only, off by default): 1 widens the MoE column tile when the tokens-per-expert
+// tail spills past it, a value >= 8 forces that tile width for tuning. See ggml_cuda_mmq_get_J_best_moe().
+static int ggml_cuda_mmq_moe_tune() {
+    static const int tune = []() {
+        const char * env = getenv("GGML_HIP_MMQ_MOE_TUNE");
+        return env == nullptr ? 0 : atoi(env);
+    }();
+    return tune;
+}
+
+// Tokens per expert are Poisson-distributed: when the average sits just below J, about half the experts spill into a second
+// column tile and re-stream all of that expert's weights. For such single-tile shapes widen J to average + 1 sigma (smallest
+// config covering it). Multi-tile shapes pay the second pass for every expert anyway and stay on the default (measured, gfx1151).
+static int ggml_cuda_mmq_get_J_best_moe(
+        const ggml_type type, const int64_t ncols_opt,
+        const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
+        int * nthreads_best) {
+    int J_best = ggml_cuda_mmq_get_J_best(type, ncols_opt, fallback, cc, smpbo, prec_src1, nthreads_best);
+    if (J_best <= 0) {
+        return J_best;
+    }
+
+    const int forced = ggml_cuda_mmq_moe_tune();
+    if (forced >= 8 && forced <= 128) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, forced, fallback, cc, prec_src1);
+        if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+            if (nthreads_best) {
+                *nthreads_best = config.nthreads;
+            }
+            return forced;
+        }
+        return J_best;
+    }
+    if (ncols_opt > J_best) { // more than one column tile at the average, the tail cannot be avoided
+        return J_best;
+    }
+    if ((float) ncols_opt + sqrtf((float) ncols_opt) <= (float) J_best) {
+        return J_best;
+    }
+
+    for (int J = J_best + 8; J <= 128; J += 8) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+        if (config.type == GGML_TYPE_COUNT) {
+            continue;
+        }
+
+        if (mmq_get_nbytes_shared(config, cc) > smpbo) {
+            continue;
+        }
+
+        if ((float) J >= (float) ncols_opt + sqrtf((float) ncols_opt)) {
+            J_best = J;
+            if (nthreads_best) {
+                *nthreads_best = config.nthreads;
+            }
+            return J_best;
+        }
+    }
+    return J_best;
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -268,6 +329,14 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+
+        if (ids && ggml_cuda_mmq_moe_tune() != 0 && (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc))) {
+            const int J_tuned = ggml_cuda_mmq_get_J_best_moe(src0->type, ncols_opt,
+                                                             fallback, cc, smpbo, prec_src1, &nthreads_best);
+            if (J_tuned > 0) {
+                J_best = J_tuned;
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 

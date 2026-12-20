@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -215,6 +216,11 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, common_state_buf & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const common_state_buf & /*data*/) {}
+
+    // [in-pass checkpoint] the state get_state would return had the last target batch ended at batch row `row`.
+    // state_by_row: 0 = no state at all, 1 = get_state_row gives it, 2 = a state get_state_row cannot give
+    virtual int  state_by_row() const { return 0; }
+    virtual bool get_state_row(llama_seq_id /*seq_id*/, int32_t /*row*/, common_state_buf & /*data*/) const { return false; }
 
     // [seq-max] resize the per-seq state. The default keeps the arrays and only lowers the bound, so
     // an implementation without a grow path refuses growth and nothing is left half-resized.
@@ -1019,6 +1025,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         const llama_model * model_tgt = llama_get_model(params.ctx_tgt);
         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
     }
+
+    int state_by_row() const override { return need_boundary_stash() ? 2 : 0; }
 
     bool get_state(llama_seq_id seq_id, common_state_buf & data) const override {
         if (!need_boundary_stash()) {
@@ -2425,8 +2433,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // LLAMA_MTP_GATE=<p>: Gufo's chain gate (gufo-org/gufo, MIT). A proposal under the gate is still verified and
+    // ends the chain, in place of p_min dropping it. GATE_STEP raises the gate per depth, GATE_MARGIN gates on
+    // p1 - p2, GATE_DROP drops a proposal under it once GATE_DROP_MIN drafts are in.
+    struct chain_gate {
+        bool  on       = getenv("LLAMA_MTP_GATE") != nullptr;
+        float base     = env_f("LLAMA_MTP_GATE", 0.75f);
+        float step     = env_f("LLAMA_MTP_GATE_STEP", 0.0f);
+        bool  margin   = env_f("LLAMA_MTP_GATE_MARGIN", 0.0f) != 0.0f;
+        float drop     = env_f("LLAMA_MTP_GATE_DROP", 0.0f);
+        int   drop_min = (int) env_f("LLAMA_MTP_GATE_DROP_MIN", 2.0f);
+        // LLAMA_MTP_DEEP=<ctx>:<n>: from position ctx on, a draft is at most n long (a verify row costs more at depth)
+        int   deep_ctx = 0;
+        int   deep_n   = 0;
+
+        chain_gate() {
+            const char * v = getenv("LLAMA_MTP_DEEP");
+            if (v == nullptr || sscanf(v, "%d:%d", &deep_ctx, &deep_n) != 2) {
+                deep_ctx = deep_n = 0;
+            }
+        }
+
+        static float env_f(const char * name, float def) {
+            const char * v = getenv(name);
+            return v && *v ? std::strtof(v, nullptr) : def;
+        }
+    } gate;
+
+    // LLAMA_MTP_STEP_PROF=1: host/device split of the draft loop, printed every 64 rounds
+    struct step_prof {
+        bool    on = getenv("LLAMA_MTP_STEP_PROF") != nullptr;
+        int64_t n_rounds = 0, n_steps = 0;
+        int64_t t_round = 0, t_proc = 0, t_sync = 0, t_sample = 0, t_gap = 0, t_last_end = 0;
+    } prof;
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        const int64_t t_round0 = prof.on ? ggml_time_us() : 0;
+        if (prof.on && prof.t_last_end) {
+            prof.t_gap += t_round0 - prof.t_last_end;
+        }
 
         batch.clear();
 
@@ -2487,10 +2534,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            const int64_t t_p0 = prof.on ? ggml_time_us() : 0;
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
+            }
+
+            // the verify's tokens known so far, hinted while this step runs on the GPU
+            if (ple_verify_hint && !chain_heads && !is_mem_shared && params.ctx_tgt) {
+                hint_verify_ple(dparams, drafting, i == 0);
+            }
+            int64_t t_p1 = 0;
+            if (prof.on) {
+                t_p1 = ggml_time_us();
+                llama_synchronize(ctx_dft);
+                const int64_t t_p2 = ggml_time_us();
+                prof.t_proc += t_p1 - t_p0;
+                prof.t_sync += t_p2 - t_p1;
+                prof.n_steps++;
+                t_p1 = t_p2;
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
@@ -2520,7 +2583,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                bool gate_stop = false;
+                if (gate.on) {
+                    const int   depth = (int) dparams.at(seq_id).result->size();
+                    const float p1    = cur_p->data[0].p;
+                    const float conf  = gate.margin ? p1 - (cur_p->size > 1 ? cur_p->data[1].p : 0.0f) : p1;
+                    if (conf < gate.drop && depth >= gate.drop_min) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                    gate_stop = conf < gate.base + gate.step * (float) depth;
+                } else if (cur_p->data[0].p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2539,7 +2613,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // the caller may cap this step's draft per sequence (--spec-adaptive-n-max); dp.n_max <= 0 is no cap
-                if (params.n_max <= (int) result.size() ||
+                if (gate_stop || params.n_max <= (int) result.size() ||
+                    (gate.deep_n > 0 && dp.pos0 >= gate.deep_ctx && gate.deep_n <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -2570,11 +2645,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            if (prof.on) {
+                prof.t_sample += ggml_time_us() - t_p1;
+            }
+
             if (batch.size() == 0) {
                 break;
             }
 
             ++i;
+        }
+
+        if (prof.on) {
+            prof.t_last_end = ggml_time_us();
+            prof.t_round += prof.t_last_end - t_round0;
+            if (++prof.n_rounds % 64 == 0) {
+                const double ns = std::max<int64_t>(1, prof.n_steps), nr = prof.n_rounds;
+                fprintf(stderr, "mtp-prof: rounds %" PRId64 " steps/round %.2f | draft %.2f ms/round, between %.2f ms/round | per step: process %.2f sync %.2f sample+h %.2f ms\n",
+                        prof.n_rounds, ns / nr, prof.t_round / nr / 1e3, prof.t_gap / std::max(1.0, nr - 1) / 1e3,
+                        prof.t_proc / ns / 1e3, prof.t_sync / ns / 1e3, prof.t_sample / ns / 1e3);
+            }
         }
 
         if (chain_heads) {
@@ -2590,6 +2680,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+        }
+    }
+
+    // LLAMA_PLE_VERIFY_HINT=1: the verify batch [id_last, drafts...] has its PLE rows read during the draft, a
+    // position as soon as its token is drafted. The verify takes a row only when its ids match, so the bytes are
+    // the ones it would have read itself
+    const bool ple_verify_hint = [] {
+        const char * e = getenv("LLAMA_PLE_VERIFY_HINT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+
+    void hint_verify_ple(const common_speculative_draft_params_vec & dparams, const std::vector<bool> & drafting, bool first) {
+        constexpr int32_t n_lead_max = 4; // n-gram predecessors from the prompt
+        bool any = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!drafting[seq_id] || !dp.prompt || !dp.result || (int32_t) dp.prompt->size() != dp.pos0) {
+                continue;
+            }
+            if (!first && dp.result->empty()) {
+                continue;
+            }
+            const int32_t n_lead = std::min<int32_t>(n_lead_max, dp.pos0);
+            std::vector<llama_token> toks(dp.prompt->end() - n_lead, dp.prompt->end());
+            toks.push_back(dp.id_last);
+            toks.insert(toks.end(), dp.result->begin(), dp.result->end());
+            // positions already queued are skipped, so each call reads only the newest token's rows
+            llama_ple_hint(params.ctx_tgt, seq_id, dp.pos0 - n_lead, toks.data(), (int32_t) toks.size(), n_lead);
+            any = true;
+        }
+        if (any) {
+            llama_ple_launch(params.ctx_tgt);
         }
     }
 
@@ -2623,6 +2745,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         data.resize(row_bytes);
         std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+        return true;
+    }
+
+    // pending_h is the h_nextn row of the last token of a batch, so mid-batch it is that token's row; a shared
+    // memory keeps only the output rows
+    int state_by_row() const override { return is_mem_shared ? 2 : 1; }
+
+    bool get_state_row(llama_seq_id seq_id, int32_t row, common_state_buf & data) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || row < 0) {
+            return false;
+        }
+
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        data.resize(row_bytes);
+        if (dev_rows) {
+            llama_get_embeddings_nextn_rows(params.ctx_tgt, row, 1, (float *) data.data());
+            return true;
+        }
+        const float * h = llama_get_embeddings_nextn_ith(params.ctx_tgt, row);
+        if (h == nullptr) {
+            return false;
+        }
+        std::memcpy(data.data(), h, row_bytes);
         return true;
     }
 
@@ -3917,6 +4062,30 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
         }
     }
 
+    return false;
+}
+
+bool common_speculative_state_by_row(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return true;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->state_by_row() == 2) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_speculative_get_state_row(common_speculative * spec, llama_seq_id seq_id, int32_t row, common_state_buf & data) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->state_by_row() == 1) {
+            return impl->get_state_row(seq_id, row, data);
+        }
+    }
     return false;
 }
 

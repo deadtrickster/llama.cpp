@@ -50,6 +50,104 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     return {output, new_state};
 }
 
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_gdn_snap(
+        ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g, ggml_tensor * b, ggml_tensor * s,
+        const std::function<ggml_tensor *(ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *)> & seg0,
+        ggml_tensor * snap_s) {
+    const int64_t S_v = v->ne[0];
+    const int64_t H_v = v->ne[1];
+    const int64_t n   = v->ne[2];
+    GGML_ASSERT(v->ne[3] == 1 && snap_s != nullptr);
+
+    const auto tok = [&](ggml_tensor * t, int64_t t0, int64_t len) {
+        return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], len, 1, t->nb[1], t->nb[2], t->nb[3], t0*t->nb[2]);
+    };
+    const size_t n_embd_s = (size_t) S_v*S_v*H_v;
+
+    ggml_tensor * out   = nullptr;
+    ggml_tensor * state = s;
+    int64_t t0 = 0;
+    for (size_t i = 0; i <= snap_at.size(); ++i) {
+        const int64_t t1 = i < snap_at.size() ? snap_at[i] : n;
+        if (t1 > t0) {
+            ggml_tensor * qs = tok(q, t0, t1 - t0);
+            ggml_tensor * ks = tok(k, t0, t1 - t0);
+            ggml_tensor * vs = tok(v, t0, t1 - t0);
+            ggml_tensor * gs = tok(g, t0, t1 - t0);
+            ggml_tensor * bs = tok(b, t0, t1 - t0);
+            ggml_tensor * r = t0 == 0 ? seg0(qs, ks, vs, gs, bs)
+                : ggml_gated_delta_net_ext(ctx0, qs, ks, vs, gs, bs, state, nullptr, nullptr, nullptr, nullptr, false);
+            ggml_tensor * o = ggml_view_4d(ctx0, r, S_v, H_v, t1 - t0, 1,
+                    ggml_row_size(r->type, S_v), ggml_row_size(r->type, S_v*H_v), ggml_row_size(r->type, S_v*H_v*(t1 - t0)), 0);
+            state = ggml_view_4d(ctx0, r, S_v, S_v, H_v, 1,
+                    ggml_row_size(r->type, S_v), ggml_row_size(r->type, S_v*S_v), ggml_row_size(r->type, n_embd_s),
+                    ggml_row_size(r->type, S_v*H_v*(t1 - t0)));
+            out = out == nullptr ? o : ggml_concat(ctx0, out, o, 2);
+            t0 = t1;
+        }
+        if (i < snap_at.size()) {
+            ggml_tensor * dst = ggml_view_1d(ctx0, snap_s, n_embd_s, (snap_base + i)*snap_s->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, state, n_embd_s), dst));
+        }
+    }
+    return { out, state };
+}
+
+void llm_build_delta_net_base::build_snap_window(ggml_tensor * cols, int64_t n_win, ggml_tensor * snap, bool time_major) {
+    if (snap == nullptr) {
+        return;
+    }
+    const size_t esz = ggml_element_size(cols);
+    for (size_t i = 0; i < snap_at.size(); ++i) {
+        const int64_t k = snap_at[i];
+        ggml_tensor * src;
+        ggml_tensor * dst;
+        if (time_major) {
+            const int64_t ch = cols->ne[1];
+            src = ggml_view_2d(ctx0, cols, n_win, ch, cols->nb[1], k*esz);
+            dst = ggml_view_2d(ctx0, snap, n_win, ch, n_win*ggml_element_size(snap), (snap_base + i)*snap->nb[1]);
+        } else {
+            const int64_t ch = cols->ne[0];
+            src = ggml_view_2d(ctx0, cols, ch, n_win, cols->nb[1], k*cols->nb[1]);
+            dst = ggml_view_2d(ctx0, snap, ch, n_win, ch*ggml_element_size(snap), (snap_base + i)*snap->nb[1]);
+        }
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+    }
+}
+
+void llm_build_delta_net_base::build_snap_window_split(ggml_tensor * win, ggml_tensor * x, int64_t n_win, ggml_tensor * snap, bool time_major) {
+    if (snap == nullptr) {
+        return;
+    }
+    const int64_t ch  = x->ne[0];
+    const size_t  esd = ggml_element_size(snap);
+    // dst columns [d0, d0 + len) of slot j from window columns [w0, w0 + len) or token columns [t0, t0 + len)
+    const auto put = [&](ggml_tensor * src, size_t j, int64_t d0) {
+        const int64_t len = time_major ? src->ne[0] : src->ne[1];
+        ggml_tensor * dst = time_major
+            ? ggml_view_2d(ctx0, snap, len, ch, n_win*esd, j*snap->nb[1] + d0*esd)
+            : ggml_view_2d(ctx0, snap, ch, len, ch*esd, j*snap->nb[1] + d0*ch*esd);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+    };
+    const auto xcols = [&](int64_t t0, int64_t len) {
+        ggml_tensor * c = ggml_view_2d(ctx0, x, ch, len, x->nb[1], t0*x->nb[1]);
+        return time_major ? ggml_transpose(ctx0, c) : c;
+    };
+    for (size_t i = 0; i < snap_at.size(); ++i) {
+        const int64_t k = snap_at[i];
+        const size_t  j = snap_base + i;
+        if (k >= n_win) {
+            put(xcols(k - n_win, n_win), j, 0);
+            continue;
+        }
+        ggml_tensor * w = time_major
+            ? ggml_view_2d(ctx0, win, n_win - k, ch, win->nb[1], k*ggml_element_size(win))
+            : ggml_view_2d(ctx0, win, ch, n_win - k, win->nb[1], k*win->nb[1]);
+        put(w, j, 0);
+        put(xcols(0, k), j, n_win - k);
+    }
+}
+
 ggml_tensor * llm_build_delta_net_base::build_conv_state(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
@@ -125,14 +223,8 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
 }
 
 // [TAG_RECURRENT_REPLAY]
-// rs_replay keeps one committed state per seq plus the inputs of the last ubatch when it is short enough to be rolled
-// back (2 <= n_seq_tokens <= n_rs_seq + 1). The next ubatch first replays the pending tokens that seq_rm kept, commits
-// the result and then runs its own tokens. Must match the rule in llama_memory_recurrent::find_slot.
 // Every ubatch builds the same nodes, with or without pending tokens, so the allocation planned at reserve time
-// stays valid and the scheduler never re-plans.
-static bool rs_replay_keep(const llama_cparams & cparams, int64_t n_seq_tokens) {
-    return n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
-}
+// stays valid and the scheduler never re-plans. rs_replay_keep() is shared with the direct conv (models.h).
 
 ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         llm_graph_input_rs * inp,
@@ -183,8 +275,14 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
 
+    if (!snap_at.empty() && n_blk == 1 && !rs_replay_keep(cparams.n_rs_seq, n_seq_tokens)) {
+        ggml_tensor * snap = conv_states_all == mctx_cur->get_r_l(il) ? mctx_cur->get_snap_r_l(il)
+                           : conv_states_all == mctx_cur->get_p_l(il) ? mctx_cur->get_snap_p_l(il) : nullptr;
+        build_snap_window(cols, n_conv, snap, false);
+    }
+
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    const int64_t n_dst = rs_replay_keep(cparams.n_rs_seq, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
 
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
@@ -243,7 +341,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * pv  = gather(spv,  cv);
     ggml_tensor * pgb = gather(spgb, cgb);
 
-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+    const bool keep = rs_replay_keep(cparams.n_rs_seq, n_seq_tokens);
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
@@ -263,6 +361,17 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         store(g, cgb, 0);
         store(b, cgb, n_pend);
     };
+
+    if (!snap_at.empty() && !keep) {
+        const auto seg0 = [&](ggml_tensor * qs, ggml_tensor * ks, ggml_tensor * vs, ggml_tensor * gs, ggml_tensor * bs) {
+            return ggml_gated_delta_net_ext(ctx0, qs, ks, vs, gs, bs, s, pk, pv, pgb, inp->rep_n, false);
+        };
+        auto [output, fin] = build_gdn_snap(q, k, v, g, b, s, seg0, mctx_cur->get_snap_s_l(il));
+        cb(output, "attn_output", il);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, fin, hparams.n_embd_s(), n_seqs), state_dst));
+        store_inputs();
+        return output;
+    }
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
@@ -304,7 +413,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const auto    kv_head = inp->mctx->get_head();
     const int64_t n_seqs  = s->ne[3];
 
-    auto attn_out = build_delta_net(q, k, v, g, b, s);
+    std::pair<ggml_tensor *, ggml_tensor *> attn_out;
+    if (!snap_at.empty()) {
+        const auto seg0 = [&](ggml_tensor * qs, ggml_tensor * ks, ggml_tensor * vs, ggml_tensor * gs, ggml_tensor * bs) {
+            return ggml_gated_delta_net_ext(ctx0, qs, ks, vs, gs, bs, s, nullptr, nullptr, nullptr, nullptr, false);
+        };
+        attn_out = build_gdn_snap(q, k, v, g, b, s, seg0, inp->mctx->get_snap_s_l(il));
+    } else {
+        attn_out = build_delta_net(q, k, v, g, b, s);
+    }
     ggml_tensor * output    = attn_out.first;
     ggml_tensor * new_state = attn_out.second;
     cb(output, "attn_output", il);

@@ -19,6 +19,10 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// padding of n_kv for a ubatch of n_tokens tokens over n_used cells (256, or LLAMA_DECODE_PAD for <= 8 tokens
+// from LLAMA_DECODE_PAD_FROM used cells on)
+uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used);
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -174,6 +178,7 @@ public:
     bool state_partial_has_rows() const override;
 
     void state_write_span(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const override;
+    void state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const override;
     bool state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const override;
     void state_read_span (llama_io_read_i  & io, llama_seq_id seq_id) override;
 

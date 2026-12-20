@@ -2,6 +2,8 @@
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
+#include "dense-f16.cuh"
+#include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
@@ -9,6 +11,8 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "strata-moe.cuh"
+#include "moe-f16.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -506,6 +510,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
+    // GGML_HIP_DENSE_F16: the compute-bound dense Q8_0 shapes run as dequantize + f16 WMMA
+    // (measured 1.33-2.08x over MMQ on gfx1151, see dense-f16.cu); everything else falls through.
+    if (ggml_cuda_mul_mat_f32_split(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (ggml_cuda_mul_mat_dense_f16(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (ggml_cuda_hc_xn_find(ctx.device, src1->data) != nullptr) {
+        GGML_ABORT("HC_XN_SKIP: a matmul reads an xn the fused norm did not write");
+    }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
@@ -517,7 +532,42 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+    // GGML_HIP_DENSE_DOT: a tiny-N F32 MUL_MAT (the HC inject) is a GEMV the BLAS GEMM prices as a
+    // 4-column GEMM; the dot kernel reads the activation stream once (see dense-f16.cu).
+    if (ggml_cuda_mul_mat_dense_dot(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (ggml_cuda_mul_mat_f32_skinny(ctx, src0, src1, dst)) {
+        return false;
+    }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+}
+
+// The hyper-connection read, unfused reference: two mat-muls over the same activation written into the
+// two row ranges of the stacked output. It lives here because ggml_cuda_mul_mat is static to this file;
+// the fused kernel (one pass over x for both row sets) replaces this body behind GGML_HIP_HC_FUSED.
+void ggml_cuda_op_dsv4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * w_down   = dst->src[1];
+    const ggml_tensor * w_inject = dst->src[2];
+
+    const int64_t n_lo = w_down->ne[1];
+    const int64_t hc   = w_inject->ne[1];
+
+    GGML_ASSERT(dst->nb[0] == (int64_t) sizeof(float));
+    GGML_ASSERT(w_down->ne[0]   == x->ne[0]);
+    GGML_ASSERT(w_inject->ne[0] == x->ne[0]);
+    GGML_ASSERT(w_down->ne[1] + hc == dst->ne[0]);
+
+    // shallow views over the two row ranges: same row stride, fewer columns each
+    ggml_tensor lo  = *dst;
+    ggml_tensor inj = *dst;
+    lo.ne[0]  = n_lo;
+    inj.ne[0] = hc;
+    inj.data  = (char *) dst->data + n_lo * dst->nb[0];
+
+    ggml_cuda_mul_mat(ctx, w_down,   x, &lo);
+    ggml_cuda_mul_mat(ctx, w_inject, x, &inj);
 }
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
@@ -542,6 +592,11 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     }
 
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
+        return false;
+    }
+
+    // Strata's ported kernel keeps the ids on the device, so it needs no sync either
+    if (ggml_cuda_strata_moe_ok(dst, cc)) {
         return false;
     }
 
@@ -590,6 +645,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
+                    ggml_cuda_mmvq_mmid_log_once(src0->type, ne2, ne02, cc);
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst, /*has_bias_or_scale*/ true); // a scale is folded: batched plain MUL_MAT cannot fuse it
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
@@ -598,6 +654,18 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
+        }
+
+        if (ggml_cuda_moe_f16_ok(dst, cc)) {
+            ggml_cuda_mul_mat_id_moe_f16(ctx, dst);
+            return false;
+        }
+
+        if (ggml_cuda_strata_moe_ok(dst, cc)) {
+            // Strata's prompt MoE GEMM: its int8 matrix-core kernel and its grouping, for prefill-sized
+            // MUL_MAT_IDs on RDNA3.5. Opt-in (GGML_HIP_STRATA_MOE=1); without the flag this is MMQ.
+            ggml_cuda_mul_mat_id_strata(ctx, dst);
+            return false;
         }
 
         if (use_mmq_few) {

@@ -17,6 +17,8 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+struct llama_pread_rows;
+struct llama_pread_prefetch;
 struct llama_model;
 
 // available models
@@ -1015,6 +1017,13 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // set when the PLE table is lazy and the file is not mapped: the graph gathers its rows from
+    // the GGUF through this instead of ggml_get_rows, and the tensor itself stays a dummy
+    std::unique_ptr<llama_pread_rows> ple_pread;
+
+    // LLAMA_PLE_PREFETCH_NEXT: rows of announced positions gathered ahead of their ubatch (with ple_pread only)
+    std::unique_ptr<llama_pread_prefetch> ple_prefetch;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1196,3 +1205,6 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// llama_ple_hint for qwen4exp: computes the announced positions' table rows and queues their gather
+void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead);

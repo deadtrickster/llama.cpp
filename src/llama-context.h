@@ -42,6 +42,13 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// a graph kept for reuse by batch shape (LLAMA_GRAPH_WIDTH_CACHE), allocated by its own child scheduler in the
+// shared compute buffers, so switching shapes neither builds nor allocates
+struct llama_graph_kept {
+    llm_graph_result_ptr   res;
+    ggml_backend_sched_ptr sched;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -209,6 +216,7 @@ struct llama_context {
 
     size_t state_seq_get_size_span(llama_seq_id seq_id,                               llama_pos p0, llama_pos p1);
     size_t state_seq_get_data_span(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_pos p0, llama_pos p1);
+    bool   state_seq_get_spans(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts);
     size_t state_seq_set_data_span(llama_seq_id seq_id, const uint8_t * src, size_t size);
 
     bool state_load_file(
@@ -321,7 +329,25 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // [in-pass checkpoint] see llama_snapshot_request
+    int32_t snapshot_max() const;
+    void    snapshot_request(llama_seq_id seq_id, const llama_pos * pos, int32_t n);
+    bool    snapshot_taken(int32_t i) const;
+    void    snapshot_select(int32_t i);
+    bool    snapshot_pos(llama_pos pos);
+
 private:
+    class llama_memory_recurrent * snap_mem() const;
+
+    llama_seq_id           snap_seq = -1;
+    std::vector<llama_pos> snap_req;
+    std::vector<bool>      snap_ok;
+    std::vector<int32_t>   snap_cur_at;   // the ubatch being built: its split points, and the slot of the first
+    int32_t                snap_cur_base = 0;
+
+    // the split points of ubatch for the request, and which requests they serve; empty if none applies
+    void snapshot_plan(const llama_ubatch & ubatch);
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
@@ -532,6 +558,19 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // LLAMA_GRAPH_WIDTH_CACHE: one built graph per small batch shape (gtype, n_outputs, n_tokens), so a
+    // speculative verify whose width varies re-allocates a kept graph instead of building a new one
+    std::map<uint32_t, llama_graph_kept> gf_res_width;
+    uint32_t gf_res_width_max = 0;
+
+    // the scheduler of the last process_ubatch graph: sched, or the one of a kept graph
+    ggml_backend_sched_t sched_active = nullptr;
+    ggml_backend_sched_t sched_cur() const { return sched_active ? sched_active : sched.get(); }
+    void graph_width_clear() {
+        sched_active = nullptr;
+        gf_res_width.clear();
+    }
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

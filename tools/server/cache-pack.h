@@ -173,6 +173,10 @@ public:
     // logged, never deleted: files of another version are not ours to interpret
     bool open(std::string & err);
 
+    // [shard] other keys this model's packs were named by (the path key under --cache-model-key content): read and
+    // punched like the store's own, never appended to. Set before open()
+    void set_aliases(std::vector<std::string> keys) { aliases_ = std::move(keys); }
+
     // index what the directory gained since open(): the packs that appeared, and the journal bytes appended to the
     // ones this store already held. For a read-only store over a directory another process keeps writing, where a
     // full open() would replay every journal again for one new group. Returns how many groups were added
@@ -255,6 +259,12 @@ public:
     };
 
     bool locate(const std::vector<cache_group_id> & ids, std::vector<located_group> & out, std::string & err) const;
+    bool locate_one(const cache_group_id & id, located_group & out) const;
+
+    // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
+    // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
+    void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+    size_t n_preferred() const { return n_preferred_.load(); }
 
     // a group read in flight, a ring of slots deep: the caller installs one group while the ones after it are still
     // being read, so a restore of hundreds of groups holds `ring` of them at a time instead of all of them. The
@@ -278,6 +288,12 @@ public:
 
         // stop early: the workers give their slots back and the stream is finished. Called by the destructor
         void cancel();
+
+        // [shard] whether next() would return without waiting: the group is read, the read failed, or it is over.
+        // A sliced install over the network asks this so the loop never waits on the wire
+        bool ready();
+        // the same, waiting up to `us` for it: a loop with nothing else to do sleeps here instead of spinning
+        bool wait_ready(int64_t us);
 
         size_t n_devices() const { return n_dev_; }
         bool   started()   const { return started_; }
@@ -419,6 +435,9 @@ private:
 
         int refs = 0;
 
+        // [shard] found in a pack named by an alias key: readable, not counted as held by a writable store
+        bool alias = false;
+
         // a group that a record has named at least once. refs alone cannot tell a dead group from one that is
         // mid-write - both sit at zero - and punching the second one deletes a conversation that is being
         // written right now. mark_seeded() says which zero-reference entries are dead, ref() marks the rest
@@ -431,6 +450,7 @@ private:
     };
 
     struct pack {
+        std::string key;        // [shard] the key the pack is named by: model_key_, or an alias read but not appended to
         std::string path;       // pkp-<model_key>-<seq>.pack
         std::string journal;    // pkp-<model_key>-<seq>.log
         uint64_t    seq   = 0;
@@ -485,6 +505,13 @@ private:
     // walk a journal into the index, from byte `from`, giving entries the pack slot `pack_index`. `quiet` is a tail
     // another process is still writing: a short record there is expected and is read again by the next refresh
     size_t replay(pack & p, uint64_t from, int pack_index, bool quiet);
+
+    bool held_(const cache_group_id & key) const;
+    void index_put(entry e);
+    bool parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const;
+    std::vector<std::string> aliases_;
+    const cache_pack_store * prefer_ = nullptr;
+    mutable std::atomic<size_t> n_preferred_ {0};
 
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
     static bool parse_pack_name(const std::string & name, const std::string & model_key, uint64_t & seq, const std::string & prefix);

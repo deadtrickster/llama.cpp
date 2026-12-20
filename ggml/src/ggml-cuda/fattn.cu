@@ -5,10 +5,15 @@
 #include "common-fastdiv.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-qsa-union.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 #include "top-k-mask.cuh"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -512,7 +517,7 @@ bool ggml_cuda_flash_attn_ext_qsa_sparse_ids(
     }
     if (shmem > 48*1024) {
         static const bool opted_in = [] {
-            return cudaFuncSetAttribute(flash_attn_top_k_to_sparse_indices<GGML_CUDA_QSA_IDS_BLOCK>,
+            return cudaFuncSetAttribute((const void *) flash_attn_top_k_to_sparse_indices<GGML_CUDA_QSA_IDS_BLOCK>,
                        cudaFuncAttributeMaxDynamicSharedMemorySize, GGML_CUDA_QSA_IDS_MAX_SHMEM) == cudaSuccess;
         }();
         if (!opted_in) {
@@ -959,6 +964,201 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+#ifdef GGML_USE_HIP
+// GGML_HIP_SPARSE_FA=1 lets RDNA gather the selected K/V rows in the sparse MMA kernel instead of
+// attending the full f16 mask; 2 forces the gather at any depth the kernel accepts, to time both arms.
+static int ggml_cuda_hip_sparse_fa_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_HIP_SPARSE_FA");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+// GGML_HIP_FA_KV_ROWS=1: flash attention over K/V row lists (ggml_flash_attn_ext_rows) on RDNA WMMA, so a QSA
+// prefill attends each group's selected cells instead of the whole cache under a mask
+static bool ggml_cuda_hip_fa_kv_rows(const int cc) {
+    static const bool on = [] {
+        const char * env = getenv("GGML_HIP_FA_KV_ROWS");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on && amd_wmma_available(cc) &&
+        (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
+}
+
+// GGML_HIP_QSA_UNION=1: prompt lists of 4 queries at head dim 256 and 12 Q heads per K/V head take Gufo's packed
+// kernel (fattn-qsa-union.cuh) on gfx11: 48 rows without padding, keys in 16-cell tiles of the list
+static bool ggml_cuda_hip_qsa_union(const int cc, const ggml_tensor * dst) {
+    static const bool on = [] {
+        const char * env = getenv("GGML_HIP_QSA_UNION");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!on || !GGML_CUDA_CC_IS_RDNA3(cc)) {
+        return false;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    return kv_rows && mask && dst->src[4] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
+        max_bias == 0.0f && logit_softcap == 0.0f &&
+        Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+        mask->type == GGML_TYPE_F16 && kv_rows->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
+        Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] == 4 &&
+        K->ne[2] == V->ne[2] && Q->ne[2] == 12*K->ne[2] && K->ne[3] == 1 && V->ne[3] == 1 &&
+        mask->ne[0] == kv_rows->ne[0] && kv_rows->ne[0] <= INT32_MAX && mask->ne[1] >= 4 && mask->ne[2] == 1 && Q->ne[3] % mask->ne[3] == 0 &&
+        kv_rows->ne[1] == Q->ne[3] && kv_rows->nb[0] == sizeof(int32_t) && mask->nb[0] == sizeof(half) &&
+        Q->nb[0] == sizeof(float) && Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
+        K->nb[0] == sizeof(half) && K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 &&
+        V->nb[0] == sizeof(half) && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0 &&
+        ggml_is_contiguous(dst);
+}
+
+static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// out: max |a - b|, sum (a - b)^2, NaN count, sum b^2, index of the max
+static __global__ void qsa_union_diff(const float * a, const float * b, int64_t n, float * out, unsigned long long * worst) {
+    float mx = 0.0f, d2 = 0.0f, r2 = 0.0f;
+    int nan = 0;
+    int64_t imx = 0;
+    for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        const float d = fabsf(a[i] - b[i]);
+        if (!(d == d)) {
+            nan++;
+            continue;
+        }
+        if (d > mx) {
+            mx  = d;
+            imx = i;
+        }
+        d2 += d*d;
+        r2 += b[i]*b[i];
+    }
+    atomicMax((int *) &out[0], __float_as_int(mx));
+    atomicAdd(&out[1], d2);
+    atomicAdd((int *) &out[2], nan);
+    atomicAdd(&out[3], r2);
+    atomicMax(worst, ((unsigned long long) __float_as_uint(mx) << 32) | (unsigned long long) imx);
+}
+
+static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    const int64_t n_res    = kv_rows->ne[0];
+    const int64_t n_slices = Q->ne[3];
+    cudaStream_t  stream   = ctx.stream();
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_HIP_QSA_UNION route, %lld lists of %lld cells\n", __func__, (long long) n_slices, (long long) n_res);
+    }
+
+    qsa_union::attn<<<n_slices*K->ne[2], qsa_union::kThreads, 0, stream>>>(
+        (const float *) Q->data, (const half *) K->data, (const half *) V->data,
+        (const int32_t *) kv_rows->data, (const half *) mask->data, (float *) dst->data, scale, int(n_res), int(K->ne[2]),
+        Q->nb[1]/sizeof(float), Q->nb[2]/sizeof(float), Q->nb[3]/sizeof(float),
+        K->nb[1]/sizeof(half), K->nb[2]/sizeof(half), V->nb[1]/sizeof(half), V->nb[2]/sizeof(half),
+        kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]));
+    CUDA_CHECK(cudaGetLastError());
+
+    // GGML_HIP_QSA_UNION_CHECK=1 (diagnostic, syncs): also run the kv_rows MMA kernel and log the difference
+    static const bool check = [] {
+        const char * e = getenv("GGML_HIP_QSA_UNION_CHECK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (check && cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+        const int64_t n = ggml_nelements(dst);
+        ggml_cuda_pool_alloc<float> mine(ctx.pool(), n);
+        ggml_cuda_pool_alloc<float> stats(ctx.pool(), 6);
+        CUDA_CHECK(cudaMemcpyAsync(mine.get(), dst->data, n*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+        CUDA_CHECK(cudaMemsetAsync(stats.get(), 0, 6*sizeof(float), stream));
+        qsa_union_diff<<<256, 256, 0, stream>>>(mine.get(), (const float *) dst->data, n, stats.get(),
+            (unsigned long long *) (stats.get() + 4));
+        float h[6];
+        CUDA_CHECK(cudaMemcpyAsync(h, stats.get(), sizeof(h), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        int nan;
+        memcpy(&nan, &h[2], sizeof(int));
+        unsigned long long w;
+        memcpy(&w, &h[4], sizeof(w));
+        const int64_t iw = (int64_t) (w & 0xFFFFFFFFull);
+        // dst [256, n_head, 4, lists]
+        const int64_t nh = Q->ne[2];
+        const int64_t wl = iw/(256*nh*4), wq = iw/(256*nh) % 4, wh = iw/256 % nh;
+
+        // the worst row recomputed on the host in double: which kernel is off
+        std::vector<int32_t> rows(n_res);
+        std::vector<half>    mrow(n_res);
+        std::vector<float>   qrow(256), o_mine(256), o_old(256);
+        CUDA_CHECK(cudaMemcpy(rows.data(), (const char *) kv_rows->data + wl*kv_rows->nb[1], n_res*sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(mrow.data(), (const char *) mask->data + (wl % mask->ne[3])*mask->nb[3] + wq*mask->nb[1], n_res*sizeof(half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(qrow.data(), (const char *) Q->data + wl*Q->nb[3] + wq*Q->nb[1] + wh*Q->nb[2], 256*sizeof(float), cudaMemcpyDeviceToHost));
+        const int64_t o_off = ((wl*4 + wq)*nh + wh)*256;
+        CUDA_CHECK(cudaMemcpy(o_mine.data(), mine.get() + o_off, 256*sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o_old.data(), (const float *) dst->data + o_off, 256*sizeof(float), cudaMemcpyDeviceToHost));
+        const int64_t kvh = wh / (nh / K->ne[2]);
+        std::vector<double> acc(256, 0.0);
+        std::vector<half> kr(256), vr(256);
+        double mx = -INFINITY, sum = 0.0;
+        std::vector<std::pair<double, int64_t>> sc;
+        for (int64_t i = 0; i < n_res; ++i) {
+            const float m = __half2float(mrow[i]);
+            if (rows[i] < 0 || !(m > -INFINITY)) {
+                continue;
+            }
+            CUDA_CHECK(cudaMemcpy(kr.data(), (const char *) K->data + rows[i]*K->nb[1] + kvh*K->nb[2], 256*sizeof(half), cudaMemcpyDeviceToHost));
+            double d = 0.0;
+            for (int j = 0; j < 256; ++j) {
+                d += (double) qrow[j]*__half2float(kr[j]);
+            }
+            sc.emplace_back(d*scale + m, i);
+            mx = std::max(mx, d*scale + m);
+        }
+        for (auto & [v, i] : sc) {
+            CUDA_CHECK(cudaMemcpy(vr.data(), (const char *) V->data + rows[i]*V->nb[1] + kvh*V->nb[2], 256*sizeof(half), cudaMemcpyDeviceToHost));
+            const double w = exp(v - mx);
+            sum += w;
+            for (int j = 0; j < 256; ++j) {
+                acc[j] += w*__half2float(vr[j]);
+            }
+        }
+        double e_mine = 0.0, e_old = 0.0, n_ref = 0.0;
+        for (int j = 0; j < 256; ++j) {
+            const double r = sum > 0 ? acc[j]/sum : 0.0;
+            e_mine = std::max(e_mine, fabs(o_mine[j] - r));
+            e_old  = std::max(e_old,  fabs(o_old[j]  - r));
+            n_ref  = std::max(n_ref, fabs(r));
+        }
+        GGML_LOG_INFO("qsa_union_check %s lists %lld n_res %lld K cells %lld: max |d| %.3e nmse %.3e nan %d at list %lld query %lld head %lld"
+            " keys %zu: exact max |ref| %.3e, union err %.3e, mma err %.3e\n",
+            dst->name, (long long) n_slices, (long long) n_res, (long long) K->ne[1], h[0], h[3] > 0 ? h[1]/h[3] : 0.0, nan,
+            (long long) wl, (long long) wq, (long long) wh, sc.size(), n_ref, e_mine, e_old);
+    }
+}
+
+static bool ggml_cuda_hip_sparse_fa(const int cc) {
+    return ggml_cuda_hip_sparse_fa_mode() != 0 && amd_wmma_available(cc) &&
+        (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc));
+}
+#endif // GGML_USE_HIP
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -984,10 +1184,23 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
-        mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+    int64_t depth_min = std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+#ifdef GGML_USE_HIP
+    // WMMA compiles the gather only as the wide (8, 8) tile at head dim 256, the kernel drops narrower tiles
+    const bool hip_sparse = ggml_cuda_hip_sparse_fa(cc) && ncols1 == 8 && ncols2 == 8 &&
+        Q->ne[0] == 256 && V->ne[0] == 256;
+    if (hip_sparse && ggml_cuda_hip_sparse_fa_mode() != 2) {
+        // the (8, 8) list can hold ncols1*n_kv_max rows, the same bound the NVIDIA wide gather uses
+        depth_min = std::max(depth_min, 2*n_gather);
+    }
+#else
+    const bool hip_sparse = false;
+#endif // GGML_USE_HIP
+
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || hip_sparse) &&
+        dst->src[5] == nullptr && mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        K->ne[1] >= depth_min;
 #endif // !defined(GGML_USE_MUSA)
 }
 
@@ -1005,6 +1218,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
             return;
         }
     }
+#ifdef GGML_USE_HIP
+    if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2)) {
+        // the NVIDIA dispatch above never launches the wide sparse variant; on RDNA it is the only sparse kernel the
+        // WMMA device code compiles, so GGML_HIP_SPARSE_FA has to launch it here
+        if (Q->ne[1] > 32/ncols2 && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 64/ncols2, ncols2)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
 #endif // !defined(GGML_USE_MUSA)
 
     if constexpr (ncols2 <= 8) {
@@ -1067,6 +1290,20 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
+#ifdef GGML_USE_HIP
+    // GGML_HIP_FA_KV_ROWS: the gathered rows are read once per tile from memory, so a tile takes as many Q heads
+    // of its K/V head as fit: all of them (padded to 16) for lists of up to 4 queries, 8 per tile for 8
+    if (kv_rows && ggml_cuda_hip_fa_kv_rows(cc) && Q->ne[0] == 256 && gqa_ratio > 8 && gqa_ratio <= 16) {
+        return Q->ne[1] <= 4 ? 16 : 8;
+    }
+    // GGML_HIP_SPARSE_FA: the sparse gather is only compiled as the (8, 8) tile at DK=256, override the
+    // waste-minimizing pick below (which lands on ncols2=4 for gqa 12) when the gather will be used.
+    if (ggml_cuda_hip_sparse_fa(cc) && Q->ne[0] == 256 && gqa_ratio > 8 &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
+        return 8;
+    }
+#endif // GGML_USE_HIP
+
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
@@ -1092,6 +1329,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
     switch (ncols2) {
+        case 16:
+            if constexpr (DKQ == 256 && DV == 256) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 8:
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
             break;
@@ -1534,6 +1778,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
+#ifdef GGML_USE_HIP
+        // dispatched before the switch in ggml_cuda_flash_attn_ext, MMA_F16 only names it
+        if (ggml_cuda_hip_qsa_union(cc, dst)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // RDNA: the WMMA kernel reads K/V through the rows at head dim 256, f16 K/V only
+        if (ggml_cuda_hip_fa_kv_rows(cc)) {
+            return mask && Q->ne[0] == 256 && V->ne[0] == 256 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 ?
+                BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        }
+#endif // GGML_USE_HIP
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -1747,6 +2002,13 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (ggml_cuda_qsa_mask_pending(mask) && !ggml_cuda_qsa_ids_will_run(ggml_cuda_get_device(), dst)) {
         ggml_cuda_qsa_mask_materialize(ctx, mask);
     }
+
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_hip_qsa_union(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst)) {
+        ggml_cuda_flash_attn_ext_qsa_union(ctx, dst);
+        return;
+    }
+#endif // GGML_USE_HIP
 
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:

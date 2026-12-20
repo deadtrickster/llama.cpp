@@ -106,6 +106,11 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, common_state_buf & data);
+
+// [in-pass checkpoint] whether every per-seq state the draft keeps can be read at a batch row, and that read: the
+// state get_state would give had the last target batch ended at `row`
+bool common_speculative_state_by_row(const common_speculative * spec);
+bool common_speculative_get_state_row(common_speculative * spec, llama_seq_id seq_id, int32_t row, common_state_buf & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const common_state_buf & data);
 
 // print statistics about the speculative decoding

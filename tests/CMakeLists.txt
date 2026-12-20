@@ -456,6 +456,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+llama_build(test-dec-perf.cpp LINK ggml)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # MoE cache internal ops and compute buffer borrowing

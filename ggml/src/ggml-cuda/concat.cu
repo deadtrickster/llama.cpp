@@ -3,6 +3,9 @@
 #include "common-fastdiv.cuh"
 #include "concat.cuh"
 
+#include <algorithm>
+#include <cstdlib>
+
 #include <stdint.h>
 
 // contiguous kernels
@@ -254,6 +257,56 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+#ifdef GGML_USE_HIP
+// GDN conv input: src1 is a transposed view, so the flat kernel reads it at a channel stride. On gfx1151
+// that was ~10 ms per 2048-token ubatch; a 32x32 LDS tile keeps reads and writes coalesced. Same bytes out.
+template <typename T>
+static __global__ void __launch_bounds__(256) concat_dim0_trans_src1(const char * src1, char * dst, int64_t ne00, int64_t ne10,
+                                                                     int64_t ne11, uint64_t nb10, uint64_t nb12,
+                                                                     uint64_t nb1, uint64_t nb2) {
+    __shared__ T tile[32][33];
+    const int64_t j0 = (int64_t) blockIdx.x*32;
+    const int64_t r0 = (int64_t) blockIdx.y*32;
+    const int64_t i2 = blockIdx.z;
+    for (int k = threadIdx.y; k < 32; k += blockDim.y) {
+        const int64_t j = j0 + k;
+        const int64_t r = r0 + threadIdx.x;
+        if (j < ne10 && r < ne11) {
+            tile[k][threadIdx.x] = *(const T *)(src1 + i2*nb12 + j*nb10 + r*sizeof(T));
+        }
+    }
+    __syncthreads();
+    for (int k = threadIdx.y; k < 32; k += blockDim.y) {
+        const int64_t r = r0 + k;
+        const int64_t j = j0 + threadIdx.x;
+        if (j < ne10 && r < ne11) {
+            *(T *)(dst + i2*nb2 + r*nb1 + (ne00 + j)*sizeof(T)) = tile[threadIdx.x][k];
+        }
+    }
+}
+
+template <typename T>
+static __global__ void concat_dim0_src0(const char * src0, char * dst, int64_t ne00, int64_t ne01, int64_t ne02,
+                                        uint64_t nb00, uint64_t nb01, uint64_t nb02, uint64_t nb1, uint64_t nb2) {
+    const int64_t n = ne00*ne01*ne02;
+    for (int64_t idx = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; idx < n; idx += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t i0 = idx % ne00;
+        const int64_t t  = idx / ne00;
+        const int64_t i1 = t % ne01;
+        const int64_t i2 = t / ne01;
+        *(T *)(dst + i2*nb2 + i1*nb1 + i0*sizeof(T)) = *(const T *)(src0 + i2*nb02 + i1*nb01 + i0*nb00);
+    }
+}
+
+static bool concat_tiled_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_CONCAT_TILED");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+#endif // GGML_USE_HIP
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
@@ -266,6 +319,23 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
+#ifdef GGML_USE_HIP
+        if (concat_tiled_enabled() && dim == 0 && dst->ne[3] == 1 && src1->nb[1] == sizeof(T) && src1->nb[0] != sizeof(T) &&
+            dst->nb[0] == sizeof(T) && dst->ne[1] <= 65535*32 && dst->ne[2] <= 65535) {
+            if (src0->ne[0] > 0) {
+                const int64_t n0 = ggml_nelements(src0);
+                const int64_t nb = std::min<int64_t>((n0 + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
+                concat_dim0_src0<T><<<nb, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                    (const char *) src0->data, (char *) dst->data, src0->ne[0], src0->ne[1], src0->ne[2],
+                    src0->nb[0], src0->nb[1], src0->nb[2], dst->nb[1], dst->nb[2]);
+            }
+            const dim3 grid((src1->ne[0] + 31) / 32, (src1->ne[1] + 31) / 32, src1->ne[2]);
+            concat_dim0_trans_src1<T><<<grid, dim3(32, 8, 1), 0, stream>>>(
+                (const char *) src1->data, (char *) dst->data, src0->ne[0], src1->ne[0], src1->ne[1],
+                src1->nb[0], src1->nb[2], dst->nb[1], dst->nb[2]);
+            return;
+        }
+#endif // GGML_USE_HIP
 
         const int64_t total_elems = ggml_nelements(dst);
         const bool use_flat = dst->ne[0] <= CUDA_CONCAT_BLOCK_SIZE / 2

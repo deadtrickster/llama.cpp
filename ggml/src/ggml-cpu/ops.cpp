@@ -10073,6 +10073,89 @@ void ggml_compute_forward_flash_attn_back(
 
 // ggml_compute_forward_ssm_conv
 
+static void ggml_compute_forward_ssm_conv_state_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // x, {d_inner, n_t, n_s}
+    const ggml_tensor * src1 = dst->src[1]; // conv1d.weight, {d_conv, d_inner}
+    const ggml_tensor * src2 = dst->src[2]; // past, {n_p, d_inner, n_s} or channel-major {d_inner, cols, n_s}
+    const ggml_tensor * src3 = dst->src[3]; // idx, the window columns per sequence, or null
+    ggml_tensor *       src4 = dst->src[4]; // cell, the state store, the layout of past
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const bool hist = src3 != nullptr; // channel-major past and cell
+
+    const int nc  = src1->ne[0]; // d_conv
+    const int nr  = src1->ne[1]; // d_inner
+    const int n_t =  dst->ne[1]; // tokens per sequence
+    const int n_s =  dst->ne[2]; // number of sequences in the batch
+    const int n_p =  ggml_get_op_params_i32(dst, 0);
+    const int n_d =  hist ? src4->ne[1] : src4->ne[0];
+
+    // rows per thread
+    const int dr = (nr + nth - 1)/nth;
+
+    // row range for this thread
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    // The cells may share their bytes with past (the state row of a sequence is both where the conv
+    // reads and where it stores), so the window is read out before anything is written.
+    std::vector<float> win((size_t) n_p*(ir1 - ir0)*n_s);
+
+    for (int i3 = 0; i3 < n_s; ++i3) {
+        for (int i1 = ir0; i1 < ir1; ++i1) {
+            for (int j = 0; j < n_p; ++j) {
+                const char * base = !hist
+                    ? (const char *) src2->data + j*(src2->nb[0]) + i1*(src2->nb[1]) + i3*(src2->nb[2])
+                    : (const char *) src2->data + i1*(src2->nb[0]) +
+                          ((const int32_t *) src3->data)[j + i3*(src3->nb[1])/sizeof(int32_t)]*(src2->nb[1]) + i3*(src2->nb[2]);
+                win[j + n_p*(i1 - ir0) + n_p*(ir1 - ir0)*i3] = *(const float *) base;
+            }
+        }
+    }
+
+    // the combined input column j of [past; x]: the window while j < n_p, then x at j - n_p
+    const auto in_col = [&](int j, int i1, int i3) -> float {
+        if (j < n_p) {
+            return win[j + n_p*(i1 - ir0) + n_p*(ir1 - ir0)*i3];
+        }
+        return *(const float *) ((const char *) src0->data + (j - n_p)*(src0->nb[1]) + i1*(src0->nb[0]) + i3*(src0->nb[2]));
+    };
+
+    for (int i3 = 0; i3 < n_s; ++i3) {
+        for (int i2 = 0; i2 < n_t; ++i2) {
+            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
+            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
+
+            for (int i1 = 0; i1 < ir1 - ir0; ++i1) {
+                // rowwise dot product
+                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+                float sumf = 0.0f;
+
+                for (int i0 = 0; i0 < nc; ++i0) {
+                    sumf += in_col(i2 + i0, ir0 + i1, i3) * c[i0 + i1*nc];
+                }
+                x[i1] = sumf;
+            }
+        }
+    }
+
+    // the state store: cell column j is input column n_p + n_t - n_d + j
+    for (int i3 = 0; i3 < n_s; ++i3) {
+        for (int i1 = ir0; i1 < ir1; ++i1) {
+            for (int j = 0; j < n_d; ++j) {
+                const float v = in_col(n_p + n_t - n_d + j, i1, i3);
+                float * cell = hist
+                    ? (float *) ((char *) src4->data + j*(src4->nb[1]) + i1*(src4->nb[0]) + i3*(src4->nb[2]))
+                    : (float *) ((char *) src4->data + j*(src4->nb[0]) + i1*(src4->nb[1]) + i3*(src4->nb[2]));
+                *cell = v;
+            }
+        }
+    }
+}
+
 template <typename T>
 static void ggml_compute_forward_ssm_conv_t(
         const ggml_compute_params * params,
@@ -10132,6 +10215,11 @@ static void ggml_compute_forward_ssm_conv_t(
 void ggml_compute_forward_ssm_conv(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    if (dst->src[2] != nullptr) {
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+        ggml_compute_forward_ssm_conv_state_f32(params, dst);
+        return;
+    }
     switch (dst->src[0]->type) {
         case GGML_TYPE_F32:
             {
@@ -11806,6 +11894,80 @@ void ggml_compute_forward_dsv4_hc_pre(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// ggml_compute_forward_dsv4_hc_read
+//
+// The reference for the fused read: the same arithmetic the graph does when the checkpoint keeps the
+// down and inject weights apart, i.e. two mat-vecs over one activation, written stacked. Rows are
+// interleaved over the threads; the token loop is outside so each activation row is read once.
+
+static void ggml_compute_forward_dsv4_hc_read_f(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * w_down   = dst->src[1];
+    const ggml_tensor * w_inject = dst->src[2];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t n     = x->ne[0];
+    const int64_t nt    = x->ne[1];
+    const int64_t n_lo  = w_down->ne[1];
+    const int64_t hc    = w_inject->ne[1];
+
+    const ggml_type_traits_cpu * tr_down   = ggml_get_type_traits_cpu(w_down->type);
+    const ggml_type_traits_cpu * tr_inject = ggml_get_type_traits_cpu(w_inject->type);
+
+    GGML_ASSERT(tr_down->vec_dot   != nullptr);
+    GGML_ASSERT(tr_inject->vec_dot != nullptr);
+    GGML_ASSERT(n % ggml_blck_size(w_down->type)   == 0);
+    GGML_ASSERT(n % ggml_blck_size(w_inject->type) == 0);
+
+    // a quantized vec_dot wants its y operand in that type's vec_dot_type, not the raw f32 row: the
+    // activation is converted once per token here and reused by every row, the same way the mul_mat
+    // kernels stage it.
+    const ggml_type vt_down   = tr_down->vec_dot_type;
+    const ggml_type vt_inject = tr_inject->vec_dot_type;
+    const ggml_type_traits_cpu * tr_vd = ggml_get_type_traits_cpu(vt_down);
+    const ggml_type_traits_cpu * tr_vi = ggml_get_type_traits_cpu(vt_inject);
+    GGML_ASSERT(tr_vd->from_float != nullptr && tr_vi->from_float != nullptr);
+
+    const size_t yb_down   = ggml_row_size(vt_down,   n);
+    const size_t yb_inject = ggml_row_size(vt_inject, n);
+    std::vector<char> y_down(yb_down);
+    std::vector<char> y_inject(yb_inject);
+    const bool same_y = vt_down == vt_inject;
+
+    for (int64_t t = 0; t < nt; ++t) {
+        const float * xt = (const float *) ((const char *) x->data + t*x->nb[1]);
+        float       * ot = (float       *) ((char       *) dst->data + t*dst->nb[1]);
+
+        tr_vd->from_float(xt, y_down.data(), n);
+        if (!same_y) {
+            tr_vi->from_float(xt, y_inject.data(), n);
+        }
+        const char * y_d = y_down.data();
+        const char * y_i = same_y ? y_down.data() : y_inject.data();
+
+        for (int64_t r = params->ith; r < n_lo; r += params->nth) {
+            float sum = 0.0f;
+            tr_down->vec_dot(n, &sum, 0, (const char *) w_down->data + r*w_down->nb[1], 0, y_d, 0, 1);
+            ot[r] = sum;
+        }
+        for (int64_t r = params->ith; r < hc; r += params->nth) {
+            float sum = 0.0f;
+            tr_inject->vec_dot(n, &sum, 0, (const char *) w_inject->data + r*w_inject->nb[1], 0, y_i, 0, 1);
+            ot[n_lo + r] = sum;
+        }
+    }
+}
+
+void ggml_compute_forward_dsv4_hc_read(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    ggml_compute_forward_dsv4_hc_read_f(params, dst);
 }
 
 // ggml_compute_forward_dsv4_hc_post

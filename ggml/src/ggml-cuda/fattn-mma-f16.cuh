@@ -553,8 +553,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages  (DKQ, DV, ncols1, ncols2, use_sparse);
 
     // FIXME this is causing performance regressions on AMD/V100.
+    // RDNA reads K/V through kv_rows at head dim 256 only (GGML_HIP_FA_KV_ROWS, fattn.cu).
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool KV_indirection = true;
+#elif defined(AMD_WMMA_AVAILABLE)
+    constexpr bool KV_indirection = use_sparse || (DKQ == 256 && DV == 256);
 #else
     constexpr bool KV_indirection = use_sparse;
 #endif // TURING_MMA_AVAILABLE
@@ -1218,8 +1221,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, use_sparse);
 
     // FIXME this is causing performance regressions on AMD/V100.
+    // RDNA reads K/V through kv_rows at head dim 256 only (GGML_HIP_FA_KV_ROWS, fattn.cu).
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool KV_indirection = true;
+#elif defined(AMD_WMMA_AVAILABLE)
+    constexpr bool KV_indirection = use_sparse || (DKQ == 256 && DV == 256);
 #else
     constexpr bool KV_indirection = use_sparse;
 #endif // TURING_MMA_AVAILABLE

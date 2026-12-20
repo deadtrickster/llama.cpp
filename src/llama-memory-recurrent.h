@@ -148,7 +148,24 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // [in-pass checkpoint] one row per slot: the r, s and PLE rows of a cell as a decode passed a requested
+    // position (llama_snapshot_request). state_write reads slot snap_sel instead of the live cell when it is >= 0
+    std::vector<ggml_tensor *> snap_r_l;
+    std::vector<ggml_tensor *> snap_s_l;
+    std::vector<ggml_tensor *> snap_p_l;
+    std::vector<llama_pos>     snap_pos;
+    int32_t                    snap_sel = -1;
+
+    // allocates n slots on first use, next to each layer's state; false if they cannot be allocated
+    bool snap_alloc(int32_t n);
+
+    // a memory with no recurrent layer (an MTP draft) holds only cell positions: >= 0 writes them as this
+    llama_pos pos_override = -1;
+    bool has_layers() const { return !is_empty(); }
+
 private:
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> snap_bufs;
+
     //const llama_model & model;
     const llama_hparams & hparams;
 
@@ -174,7 +191,8 @@ private:
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     // `store` is the dtype the r, s and PLE rows are written in - f32 leaves them alone, bf16 halves that stream,
     // f8_e4m3 quarters it. A reader takes the dtype from each section's own tag
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, ggml_type store) const;
+    // snap >= 0 reads the r, s and PLE rows from that snapshot slot; the pending rows stay the live cell's
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, ggml_type store, int32_t snap = -1) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -224,6 +242,9 @@ public:
     ggml_tensor * get_spk_l (int32_t il) const;
     ggml_tensor * get_spv_l (int32_t il) const;
     ggml_tensor * get_spgb_l(int32_t il) const;
+    ggml_tensor * get_snap_r_l(int32_t il) const;
+    ggml_tensor * get_snap_s_l(int32_t il) const;
+    ggml_tensor * get_snap_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
 

@@ -1673,9 +1673,52 @@ void llm_graph_result::reset() {
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
 
+// LLAMA_INPUT_TIMING=1: host time per input type of set_inputs, summed over graphs of <= 8 tokens
+// and printed every 512 such graphs (where a verify step's set_inputs time goes)
+static bool llm_graph_input_timing_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_INPUT_TIMING");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    static const bool pp_timing = getenv("LLAMA_PREFILL_HOST_TIMING") != nullptr;
+    if (pp_timing && ubatch->n_tokens >= 256) {
+        std::string line;
+        for (auto & input : inputs) {
+            const int64_t t0 = ggml_time_us();
+            input->set_input(ubatch);
+            const int64_t dt = ggml_time_us() - t0;
+            if (dt >= 100) {
+                line += std::string(" | ") + typeid(*input).name() + " " + std::to_string(dt / 1000.0).substr(0, 6);
+            }
+        }
+        LLAMA_LOG_INFO("pp-input-timing: n_tokens %u ms%s\n", ubatch->n_tokens, line.c_str());
+        return;
+    }
+    if (!llm_graph_input_timing_on() || ubatch->n_tokens > 8) {
+        for (auto & input : inputs) {
+            input->set_input(ubatch);
+        }
+        return;
+    }
+    static std::map<std::string, std::pair<double, long>> acc;
+    static long n_graphs = 0;
     for (auto & input : inputs) {
+        const int64_t t0 = ggml_time_us();
         input->set_input(ubatch);
+        auto & a = acc[typeid(*input).name()];
+        a.first += (double) (ggml_time_us() - t0);
+        a.second++;
+    }
+    if (++n_graphs % 512 == 0) {
+        std::string line;
+        for (const auto & [name, v] : acc) {
+            line += " | " + name + " " + std::to_string(v.first / n_graphs / 1000.0).substr(0, 6) + " ms";
+        }
+        LLAMA_LOG_INFO("input-timing: graphs %ld%s\n", n_graphs, line.c_str());
     }
 }
 
@@ -1818,6 +1861,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
+    snap_at          (params.snap_at),
+    snap_base        (params.snap_base),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
