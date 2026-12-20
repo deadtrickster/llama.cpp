@@ -5745,6 +5745,86 @@ struct test_qsa_sel_fused : public test_case {
     }
 };
 
+// [lookahead] a decode chain of the darwin q8_0 shapes, weights in a weight buffer as a model loads them.
+// GGML_HIP_LOOKAHEAD only reads the weights, so the result must not depend on it: run with it on and off
+// under GGML_TEST_OPS_PRINT_ERR=1 and compare the errors
+struct test_lookahead_chain : public test_case {
+    const ggml_type type;
+    const int64_t   n;      // token rows
+    const int       layers;
+    const bool      moe;    // a routed q4_K expert read in each layer, known only after its ids
+
+    static constexpr int64_t n_embd = 2560;
+    static constexpr int64_t n_mats = 64;
+    static constexpr int64_t n_used = 8;
+
+    test_lookahead_chain(ggml_type type = GGML_TYPE_Q8_0, int64_t n = 1, int layers = 2, bool moe = false)
+        : type(type), n(n), layers(layers), moe(moe) {}
+
+    std::string op_desc(ggml_tensor *) override { return "LOOKAHEAD_CHAIN"; }
+
+    std::string vars() override { return VARS_TO_STR4(type, n, layers, moe); }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    // ten chained matmuls of a q8_1-rounded activation, each within the single-matmul 5e-4
+    double max_nmse_err() override { return 5e-3; }
+
+    bool deterministic(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "ROCm") == 0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_w) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * ids = nullptr;
+        if (moe) {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        const auto weight = [&](int64_t k, int64_t rows, int l, const char * name) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx_w, type, k, rows);
+            ggml_format_name(w, "%s.%d", name, l);
+            return w;
+        };
+        const auto mm = [&](ggml_tensor * w, ggml_tensor * a) {
+            return ggml_mul_mat(ctx, w, ggml_rms_norm(ctx, a, 1e-6f));
+        };
+
+        for (int l = 0; l < layers; ++l) {
+            ggml_tensor * a = mm(weight(n_embd, 6144,   l, "w_n6144k2560"),  x);
+            ggml_tensor * b = mm(weight(6144,   n_embd, l, "w_n2560k6144"),  a);
+            ggml_tensor * c = mm(weight(n_embd, 640,    l, "w_n640k2560"),   b);
+            if (moe) {
+                ggml_tensor * we = ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q4_K, n_embd, 640, n_mats);
+                ggml_format_name(we, "w_exp.%d", l);
+                ggml_tensor * bn = ggml_reshape_3d(ctx, ggml_rms_norm(ctx, b, 1e-6f), n_embd, 1, n);
+                ggml_tensor * e  = ggml_mul_mat_id(ctx, we, bn, ids);
+                c = ggml_add(ctx, c, ggml_cont(ctx, ggml_view_2d(ctx, e, 640, n, e->nb[2], 0)));
+            }
+            ggml_tensor * d = mm(weight(640,    n_embd, l, "w_n2560k640"),   c);
+            ggml_tensor * f = mm(weight(n_embd, 10240,  l, "w_n10240k2560"), d);
+            x = ggml_add(ctx, d, ggml_view_2d(ctx, f, n_embd, n, f->nb[1], 0));
+        }
+        ggml_set_name(x, "out");
+        return x;
+    }
+};
+
 // Flash attention over a top-k selection. The CUDA sparse path can take its index list either from a
 // scan of the dense mask rows or from the selection's own lists, and both have to match the reference.
 struct test_flash_attn_ext_top_k : public test_case {
@@ -7030,6 +7110,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 100, false, true));
+    // [lookahead] decode and verify widths, with and without a routed expert between the dense reads
+    for (int64_t n : {1, 5}) {
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 2, false));
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 2, true));
+    }
     // the fused gate/up + GLU on the grouped kernel (GGML_CUDA_MOE_GROUPED_FUSE=1), the down after it
     for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
         for (int n_tok : {4, 9, 16}) {
@@ -7143,6 +7228,12 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_hc_norm_inject(2560, 4096, true));
     // ik/strix-gdn-fuse at -ub 4096: GGML_HIP_GDN_INPROJ_CONV (the qkv GEMM, the conv and silu), production replay layout
     test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 4096, 1, 8, 3, true));
+    // [lookahead] the decode chain replayed from a captured graph, for a GGML_HIP_LOOKAHEAD on/off A/B
+    for (int64_t n : {1, 5}) {
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 6, false));
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 6, true));
+    }
+
     // QSA block selection of a 4096-row prompt ubatch (indexer, top-k, group lists) at 8k, 32k, 128k depth: run with
     // GGML_HIP_QSA_SEL_FUSED=0 and =1
     for (auto [n_pool, n_prior] : { std::pair<int64_t, int64_t>{2112, 1024}, std::pair<int64_t, int64_t>{8256, 7168},
