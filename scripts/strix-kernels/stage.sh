@@ -13,9 +13,9 @@ s() {
 }
 
 s "mkdir -p ~/$DST/bin ~/$DST/results"
-rsync -W -e "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/letibot/known_hosts -i $HOME/.config/letibot/keys/$HOST" \
+rsync -W -a -e "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/letibot/known_hosts -i $HOME/.config/letibot/keys/$HOST" \
     "$SRC"/build-hip/bin/{llama-server,llama-perplexity,test-backend-ops,test-skinny-bits} "$SRC"/build-hip/bin/*.so* \
     "dead@$HOST:$DST/bin/"
-rsync -W -e "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/letibot/known_hosts -i $HOME/.config/letibot/keys/$HOST" \
+rsync -W -a -e "ssh -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.config/letibot/known_hosts -i $HOME/.config/letibot/keys/$HOST" \
     "$SRC/scripts/strix-kernels/morning.sh" "dead@$HOST:$DST/"
 s "cd ~/$DST && md5sum bin/* > bin/MD5SUMS && git_head=$(git -C "$SRC" rev-parse --short HEAD) && echo \"\$git_head\" > bin/COMMIT && ldd bin/llama-server | grep -E 'ggml|llama' "
