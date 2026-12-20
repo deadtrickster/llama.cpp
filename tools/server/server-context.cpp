@@ -12855,7 +12855,9 @@ private:
             if (m <= 0) {
                 continue;
             }
-            n_max = std::min(n_max, std::min(m, common_speculative_n_max(spec.get())));
+            // a sequence a few tokens from its end drafts less on its own; it does not set the group's depth, or
+            // the dwell below would hold that short depth for the others
+            n_max = std::min(n_max, common_speculative_n_max(spec.get()));
             gen.push_back(&slot);
         }
         if (gen.empty()) {
