@@ -4,6 +4,10 @@
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 #define MMVQ_MAX_GROUP_SIZE 8 // Max. MUL_MATs per MMVQ group, it sizes the kernel argument arrays that each block searches for its matrix.
 #define MMVQ_MAX_GROUP_BATCH_SIZE 4 // Max. src1 columns of an MMVQ group (decode and spec-decode verify), wider batches run each MUL_MAT alone.
+#define MOE_GROUPED_MAX_COLS 16 // [moe-grouped] widest MUL_MAT_ID the grouped kernel takes
+
+// [moe-grouped] token rows up to which GGML_CUDA_MOE_GROUPED runs a MUL_MAT_ID through MMVQ's grouped kernel, 0 = off
+int ggml_cuda_moe_grouped_nv_max_cols();
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 

@@ -351,6 +351,38 @@ static int ggml_cuda_moe_grouped_min_cols() {
     return n;
 }
 
+// [moe-grouped] GGML_CUDA_MOE_GROUPED=1 (NVIDIA): a MUL_MAT_ID of GGML_CUDA_MOE_GROUPED_MIN_COLS (default 2) to
+// GGML_CUDA_MOE_GROUPED_MAX_COLS (default 16) token rows runs the grouped kernel: each distinct expert's weights are
+// read once for every token routed to it. Above the per-pair MMVQ batch limit it replaces MMQ.
+static bool ggml_cuda_moe_grouped_nv() {
+    static const bool on = []() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(GGML_USE_MUSA)
+        return false;
+#else
+        const char * env = getenv("GGML_CUDA_MOE_GROUPED");
+        return env != nullptr && atoi(env) != 0;
+#endif
+    }();
+    return on;
+}
+
+static int ggml_cuda_moe_grouped_nv_min_cols() {
+    static const int n = []() {
+        const char * env = getenv("GGML_CUDA_MOE_GROUPED_MIN_COLS");
+        return env != nullptr ? atoi(env) : 2;
+    }();
+    return n;
+}
+
+int ggml_cuda_moe_grouped_nv_max_cols() {
+    static const int n = []() {
+        const char * env = getenv("GGML_CUDA_MOE_GROUPED_MAX_COLS");
+        const int v = env != nullptr ? atoi(env) : 16;
+        return v < 1 ? 1 : (v > MOE_GROUPED_MAX_COLS ? MOE_GROUPED_MAX_COLS : v);
+    }();
+    return ggml_cuda_moe_grouped_nv() ? n : 0;
+}
+
 static bool ggml_cuda_moe_grouped() {
     static const bool on = []() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -1917,7 +1949,6 @@ static bool rdna_kq_moe_launch(ggml_cuda_pool & pool,
 }
 #endif
 
-#if defined(__HIP_PLATFORM_AMD__)
 // Buckets the (expert, token) pairs of a MUL_MAT_ID by expert, in parallel: info[0] = distinct experts,
 // info[1] = skipped pairs (negative id), used_expert/pair_base a CSR over pair_y/pair_dst (q8_1 block
 // and dst float offsets). The order inside a bucket is not fixed, every pair is computed on its own.
@@ -1993,7 +2024,7 @@ __global__ void __launch_bounds__(MOE_GROUPED_PREP_NT) moe_grouped_prep(
 // One warp per c_rows_per_block weight rows of one distinct expert (blockIdx.y), dotted with every
 // token column routed to that expert; the vec_dot of MMVQ, so each column's sums are those of the
 // per-pair kernel. Blocks past the distinct experts zero the rows of the skipped pairs.
-template <ggml_type type, int c_rows_per_block, int c_nwarps, bool has_fusion>
+template <ggml_type type, int c_rows_per_block, int c_nwarps, bool has_fusion, int NC>
 __launch_bounds__(c_nwarps*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe_grouped(
         const void * __restrict__ vx, const void * __restrict__ vy,
@@ -2005,7 +2036,6 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int NC = MMVQ_MAX_BATCH_SIZE;
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     const int u  = blockIdx.y;
@@ -2026,9 +2056,14 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     if (row0 >= (int) nrows_x) {
         return;
     }
-    const int e   = used_expert[u];
-    const int pb  = pair_base[u];
-    const int cnt = pair_base[u + 1] - pb;
+    const int e    = used_expert[u];
+    const int pb0  = pair_base[u];
+    const int cnt0 = pair_base[u + 1] - pb0;
+
+    // an expert holds at most NC pairs per pass; a token that names an expert twice can take it past NC
+    for (int c0 = 0; c0 < cnt0; c0 += NC) {
+    const int pb  = pb0 + c0;
+    const int cnt = min(NC, cnt0 - c0);
 
     const block_q8_1 * y = (const block_q8_1 *) vy;
     int yoff[NC];
@@ -2100,6 +2135,7 @@ static __global__ void mul_mat_vec_q_moe_grouped(
             dst[(size_t) pair_dst[pb + c] + row0 + threadIdx.x] = result;
         }
     }
+    }
 }
 
 // Returns false (the per-pair MoE kernel runs) for what the grouped kernel does not take.
@@ -2134,16 +2170,26 @@ static bool moe_grouped_launch(ggml_cuda_pool & pool,
         info, used_expert, pair_base, pair_y, pair_dst, skip_dst);
     const dim3 grid((nrows_x + rows_per_block*nwarps - 1) / (rows_per_block*nwarps), P);
     const dim3 block(warp_size, nwarps);
-    if (fusion.gate != nullptr) {
-        mul_mat_vec_q_moe_grouped<type, rows_per_block, nwarps, true><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
-            pair_base, pair_y, pair_dst, skip_dst, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x);
+    auto run = [&](auto nc) {
+        constexpr int NC = decltype(nc)::value;
+        if (fusion.gate != nullptr) {
+            mul_mat_vec_q_moe_grouped<type, rows_per_block, nwarps, true, NC><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
+                pair_base, pair_y, pair_dst, skip_dst, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x);
+        } else {
+            mul_mat_vec_q_moe_grouped<type, rows_per_block, nwarps, false, NC><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
+                pair_base, pair_y, pair_dst, skip_dst, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x);
+        }
+    };
+    // most experts take one or two tokens, so a narrow pass wastes no registers; NC 16 only for a wide batch
+    if (ncols_dst <= 4) {
+        run(std::integral_constant<int, 4>{});
+    } else if (ncols_dst <= 8) {
+        run(std::integral_constant<int, 8>{});
     } else {
-        mul_mat_vec_q_moe_grouped<type, rows_per_block, nwarps, false><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
-            pair_base, pair_y, pair_dst, skip_dst, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x);
+        run(std::integral_constant<int, MOE_GROUPED_MAX_COLS>{});
     }
     return true;
 }
-#endif
 
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
@@ -2229,6 +2275,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream, ggml_cuda_pool * pool) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+
+    // [moe-grouped] NVIDIA, see ggml_cuda_moe_grouped_nv
+    if (ids != nullptr && ncols_dst >= ggml_cuda_moe_grouped_nv_min_cols() && ncols_dst <= ggml_cuda_moe_grouped_nv_max_cols() &&
+        type_dst == GGML_TYPE_F32 &&
+        moe_grouped_launch<type>(*pool, vx, vy, ids, fusion, (float *) dst, ncols_x, nrows_x, ncols_dst,
+            nchannels_dst, nchannels_y, nchannels_x,
+            stride_row_x, stride_col_y, stride_col_dst,
+            stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride,
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size, stream)) {
+        return;
+    }
     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
@@ -2707,7 +2764,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= std::max(MMVQ_MAX_BATCH_SIZE, ggml_cuda_moe_grouped_nv_max_cols()));
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     void          *  dst_d =                           dst->data;
