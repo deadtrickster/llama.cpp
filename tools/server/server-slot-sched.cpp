@@ -3423,6 +3423,36 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
         && !llama_state_seq_partial_has_rows(ctx_tgt);
 }
 
+// LLAMA_WT_PROF=1: where a grouped write-through's staging time goes, one line per staged call
+namespace {
+struct wt_prof {
+    bool    on = false;
+    int64_t t0 = 0, size = 0, wsize = 0, alloc = 0, wdata = 0, hash = 0, store = 0, part = 0, ckpt = 0, tail = 0;
+    int     n_win = 0;
+
+    static bool enabled() {
+        static const bool e = [] { const char * v = std::getenv("LLAMA_WT_PROF"); return v != nullptr && std::atoi(v) != 0; }();
+        return e;
+    }
+
+    struct lap {
+        wt_prof & p; int64_t & acc; int64_t t;
+        lap(wt_prof & p, int64_t & acc) : p(p), acc(acc), t(p.on ? ggml_time_us() : 0) {}
+        ~lap() { if (p.on) { acc += ggml_time_us() - t; } }
+    };
+
+    void print(size_t bytes) const {
+        if (!on) {
+            return;
+        }
+        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: sizes %.1f, window size %.1f, window data %.1f, hash %.1f, "
+                "store %.1f, partial+draft %.1f, ckpt %.1f, tail+rest %.1f ms, %d window(s)\n",
+                bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
+                wdata / 1000.0, hash / 1000.0, store / 1000.0, part / 1000.0, ckpt / 1000.0, tail / 1000.0, n_win);
+    }
+};
+}
+
 size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, int n_tokens,
         const std::vector<cache_group_id> & groups_in,
         llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
@@ -3430,6 +3460,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         const std::vector<cache_group_id> & draft_in, std::vector<cache_group_id> * draft_out_ptr,
         wt_record * rec, int trigger, int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt) {
     groups_out.clear();
+
+    wt_prof prof;
+    prof.on = wt_prof::enabled();
+    prof.t0 = prof.on ? ggml_time_us() : 0;
 
     // the draft list comes back only to a caller that keeps one; a caller without a draft context, or one
     // walking a list it does not own, still gets a record whose lists agree window for window
@@ -3625,6 +3659,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     size_t bytes_span = 0;
 
     for (int g = (int) groups.size(); g < n_groups; ++g) {
+        wt_prof::lap lp(prof, prof.size);
         const llama_pos p0 = (llama_pos) g * group_tokens;
         bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
 
@@ -3708,6 +3743,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         job->version = version;
 
         // a state the owner holds is named, not sent; one it lacks goes with the record
+        wt_prof::lap lp(prof, prof.ckpt);
         job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
                                                   version >= L2_SPILL_VERSION_NAMED ? (forward.empty() ? packs_ckpt.get() : fwd_ckpt) : nullptr, *job);
     } else {
@@ -3731,7 +3767,12 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         id.key.pos_lo   = p0;
         id.key.n_window = group_tokens;
 
-        const size_t sz = llama_state_seq_get_size_span(ctx, seq_id, p0, p0 + group_tokens);
+        size_t sz;
+        {
+            wt_prof::lap lp(prof, prof.wsize);
+            sz = llama_state_seq_get_size_span(ctx, seq_id, p0, p0 + group_tokens);
+        }
+        prof.n_win++;
 
         if (sz == 0) {
             // a window holding no rows of this sequence, which a windowed cache does routinely. it is named by
@@ -3744,13 +3785,19 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         std::vector<char> buf;
 
         try {
+            wt_prof::lap lp(prof, prof.alloc);
             buf.resize(sz);
         } catch (const std::bad_alloc & err) {
             SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", sz / (1024.0 * 1024.0), err.what());
             return (size_t) -1;
         }
 
-        if (llama_state_seq_get_data_span(ctx, reinterpret_cast<uint8_t *>(buf.data()), sz, seq_id, p0, p0 + group_tokens) != sz) {
+        size_t got;
+        {
+            wt_prof::lap lp(prof, prof.wdata);
+            got = llama_state_seq_get_data_span(ctx, reinterpret_cast<uint8_t *>(buf.data()), sz, seq_id, p0, p0 + group_tokens);
+        }
+        if (got != sz) {
             // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
             // which is what the caller was told to expect from any 0 return
             SRV_WRN(" - L2: row group [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
@@ -3758,9 +3805,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             return (size_t) -1;
         }
 
-        cache_pack_store::hash128(buf.data(), buf.size(), id.hash_hi, id.hash_lo);
+        {
+            wt_prof::lap lp(prof, prof.hash);
+            cache_pack_store::hash128(buf.data(), buf.size(), id.hash_hi, id.hash_lo);
+        }
 
         list.push_back(id);
+
+        wt_prof::lap lp_store(prof, prof.store);
 
         // the answer and the claim are one step: the group is held from the moment the store says it has it, so a
         // punch on the writer's thread cannot take it between the question and the submit. A held group is not
@@ -3808,6 +3860,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         wt_staged_bytes += bytes_all;
         l2_enqueue(std::move(job));
 
+        prof.print(bytes_all);
+
         return bytes_all;
     }
 
@@ -3838,11 +3892,16 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         return 0;
     }
 
-    llama_state_seq_get_data_ext(ctx_tgt, job->main.data(), bytes_part, seq_id, state_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-    if (bytes_drft > 0) {
-        llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id,
-                                     state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE));
+    {
+        wt_prof::lap lp(prof, prof.part);
+        llama_state_seq_get_data_ext(ctx_tgt, job->main.data(), bytes_part, seq_id, state_flags(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        if (bytes_drft > 0) {
+            llama_state_seq_get_data_ext(ctx_dft, job->drft.data(), bytes_drft, seq_id,
+                                         state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE));
+        }
     }
+
+    const int64_t t_tail0 = prof.on ? ggml_time_us() : 0;
 
     if (bytes_drft_tail > 0) {
         const size_t got = llama_state_seq_get_data_span(ctx_dft,
@@ -3912,6 +3971,11 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     l2_enqueue(std::move(job));
 
     make_room(0);
+
+    if (prof.on) {
+        prof.tail = ggml_time_us() - t_tail0;
+    }
+    prof.print(bytes_staged);
 
     return bytes_staged;
 }
