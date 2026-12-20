@@ -383,6 +383,9 @@ struct test_case {
     }
     virtual bool same_output(ggml_tensor * t1, ggml_tensor * t2);
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
+
+    // expanded into the graph before the output, in this order, so a test can lay its nodes out as a model does
+    virtual std::vector<ggml_tensor *> expand_first() { return {}; }
     virtual bool use_weight_context() { return false; }
 
     ggml_cgraph * gf = nullptr;

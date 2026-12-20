@@ -1591,6 +1591,100 @@ struct test_hc_norm_inject : public test_case {
     }
 };
 
+// [hc-res] two qwen4exp layers of hyper-connection combines as a prompt graph builds them under GGML_HIP_HC_RES_DEFER:
+// the attention-side combine read only by the FFN norm, and a second copy of it as the residual of the FFN-side combine,
+// which the HIP backend computes in registers (GGML_HIP_HC_RES_DEFER) and may store as BF16 for the next layer
+// (GGML_HIP_HC_RES_BF16). bf16: the residual between the layers is not compared, the rest at a BF16 tolerance.
+struct test_hc_res : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    bf16;
+
+    std::vector<ggml_tensor *> first;
+    std::vector<ggml_tensor *> checked;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return bf16 ? "HC_RES_BF16" : "HC_RES_DEFER";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    double max_nmse_err() override { return bf16 ? 1e-4 : 1e-6; }
+
+    std::vector<ggml_tensor *> expand_first() override { return first; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
+
+    test_hc_res(int64_t n_embd = 2560, int64_t n_tokens = 64, bool bf16 = false)
+        : n_embd(n_embd), n_tokens(n_tokens), bf16(bf16) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        first.clear();
+        checked.clear();
+
+        auto combine = [&](ggml_tensor * res, ggml_tensor * x, ggml_tensor * inj) {
+            return ggml_dsv4_hc_post(ctx, x, res, ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f), nullptr);
+        };
+        // RMS_NORM -> MUL -> inject MUL_MAT -> SCALE; xn and the inject are checked
+        auto norm_inject = [&](ggml_tensor * res, const char * name) {
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * w_inj  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*hc, hc);
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+            ggml_format_name(xn, "%s_xn", name);
+            ggml_set_output(xn);
+            ggml_tensor * inj = ggml_scale(ctx, ggml_mul_mat(ctx, w_inj, ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens)), 1.0f/hc);
+            ggml_format_name(inj, "%s_inj", name);
+            checked.push_back(xn);
+            checked.push_back(inj);
+            return inj;
+        };
+
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(res, "res_in");
+        ggml_tensor * attn_inj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+        ggml_set_name(attn_inj, "attn_inj_in");
+
+        ggml_tensor * out = nullptr;
+        for (int l = 0; l < 2; ++l) {
+            ggml_tensor * attn_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_tensor * ffn_out  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+
+            // the attention-side combine, read only by the FFN norm
+            ggml_tensor * ffn_inj = norm_inject(combine(res, attn_out, attn_inj), l == 0 ? "ffn0" : "ffn1");
+            first.push_back(ffn_inj);
+
+            // the FFN-side combine over its own copy of the attention-side one
+            ggml_tensor * res_next = combine(combine(res, attn_out, attn_inj), ffn_out, ffn_inj);
+            ggml_format_name(res_next, "res%d", l + 1);
+            // the residual between the layers is BF16 in device memory under GGML_HIP_HC_RES_BF16
+            if (!bf16 || l == 1) {
+                ggml_set_output(res_next);
+                checked.push_back(res_next);
+            }
+
+            attn_inj = norm_inject(res_next, l == 0 ? "attn1" : "attn2");
+            res = res_next;
+            out = attn_inj;
+            if (l == 0) {
+                first.push_back(attn_inj);
+            }
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp hyper-connection read of a few-row graph, RMS_NORM .. DSV4_HC_PRE, two kernels under GGML_HIP_HC_DEC
 struct test_hc_dec : public test_case {
     const int64_t n_embd;
@@ -6373,6 +6467,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    // [hc-res] darwin's hyper-connection width, a short prompt and the production ubatch
+    for (int64_t nt : { 64, 4096 }) {
+        test_cases.emplace_back(new test_hc_res(2560, nt, false));
+        test_cases.emplace_back(new test_hc_res(2560, nt, true));
+    }
     // the GDN gate with a row over the token axis, at the verify widths a speculative step decodes
     for (int64_t n_t = 1; n_t <= 5; ++n_t) {
         for (int64_t n_head : { 2, 16, 48 }) {
