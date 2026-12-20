@@ -1816,6 +1816,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREFILL_SHORT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--seq-pack"},
+        string_format("[seq-pack] a new conversation takes the sequence id that keeps the running ids one consecutive "
+            "range (default: %s). Without a unified KV a DSV4 ubatch holds only consecutive ids, so generations "
+            "on ids 0 and 2 decode as two ubatches", params.seq_pack ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.seq_pack = true;
+        }
+    ).set_env("LLAMA_ARG_SEQ_PACK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--defer-wake-all"},
         string_format("a finished disk-tier read re-offers every deferred task instead of one (default: %s). Two requests "
             "waiting for the same record share one read, so one wake left the second deferred until a seat was "
