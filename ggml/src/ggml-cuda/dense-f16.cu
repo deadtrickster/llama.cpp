@@ -1222,6 +1222,7 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
 // N 48) as one f16 WMMA GEMM over K' = 3K: x = xh + xl and w = wh + wl split into f16 pairs, and
 // [xh | xh | xl] . [wh | wl | wh] = xh.wh + xh.wl + xl.wh, accumulated in F32. The dropped xl.wl term
 // is ~2^-22 relative, so the result stays near F32 where a plain f16 GEMM would round to 2^-11.
+#if DENSE_F16_GFX11_HOST
 static __global__ void split_f32_to_f16x3(const float * __restrict__ src, int64_t lds, _Float16 * __restrict__ dst,
                                           int K, int64_t ldd, int64_t n4, int w_order) {
     const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
@@ -1244,6 +1245,7 @@ static __global__ void split_f32_to_f16x3(const float * __restrict__ src, int64_
     *reinterpret_cast<uint2 *>(d + K)     = w_order ? l : h;
     *reinterpret_cast<uint2 *>(d + 2 * K) = w_order ? h : l;
 }
+#endif  // DENSE_F16_GFX11_HOST
 
 bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !DENSE_F16_GFX11_HOST
