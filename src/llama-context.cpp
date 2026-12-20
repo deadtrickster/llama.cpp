@@ -568,16 +568,16 @@ llama_context::llama_context(
             }
         }
 
-        // LLAMA_DRAFT_CUBLAS_EARLY=1: a DFlash/DSpark draft context creates its cuBLAS handles now. Its blocks of
-        // several streams reach cuBLAS (hc_mixes past 3 rows) only mid-run, when the card can be full
-        static const bool draft_cublas_early = getenv("LLAMA_DRAFT_CUBLAS_EARLY") != nullptr && atoi(getenv("LLAMA_DRAFT_CUBLAS_EARLY")) != 0;
-        if (draft_cublas_early && model.arch == LLM_ARCH_DFLASH) {
+        // LLAMA_DRAFT_F32_MMVF=1: a DFlash/DSpark draft context keeps its skinny F32 matmuls (hc_mixes) on MMVF. Its
+        // blocks of several streams would reach cuBLAS mid-run, and creating the handle then failed with the card full
+        static const bool draft_f32_mmvf = getenv("LLAMA_DRAFT_F32_MMVF") != nullptr && atoi(getenv("LLAMA_DRAFT_F32_MMVF")) != 0;
+        if (draft_f32_mmvf && model.arch == LLM_ARCH_DFLASH) {
             for (auto & backend : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-                auto * fn = reg ? (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_reserve_cublas") : nullptr;
+                auto * fn = reg ? (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_f32_skinny_mmvf") : nullptr;
                 if (fn) {
-                    fn(backend.get());
+                    fn(backend.get(), true);
                 }
             }
         }

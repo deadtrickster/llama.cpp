@@ -202,6 +202,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // skinny F32 matmuls run on MMVF in 8-column chunks, never on cuBLAS (a draft context, see ggml_backend_f32_skinny_mmvf)
+    bool f32_skinny_mmvf = false;
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
