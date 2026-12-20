@@ -211,6 +211,7 @@ public:
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
+    uint32_t get_n_used_seqs() const; // sequences with at least one token in the batch
 
     bool     has_spans()   const;
     uint32_t get_n_spans() const;
