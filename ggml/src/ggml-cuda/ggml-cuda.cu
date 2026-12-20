@@ -5362,6 +5362,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
+    if (strcmp(name, "ggml_backend_pin_host_buffer") == 0) {
+        return (void *)ggml_cuda_pin_host;
+    }
+    if (strcmp(name, "ggml_backend_unpin_host_buffer") == 0) {
+        return (void *)ggml_cuda_unpin_host;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }

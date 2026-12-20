@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
     const unsigned char * src;
     unsigned char * dst;
@@ -52,6 +55,152 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
     }
 }
 
+#endif // !defined(GGML_USE_MUSA)
+
+// host ranges pinned through ggml_cuda_pin_host, with their device mapping: a copy into one of them needs no
+// registration of its own
+namespace {
+struct ggml_cuda_pinned_range {
+    size_t          size;
+    unsigned char * dev;
+};
+std::mutex                                  g_pinned_mtx;
+std::map<uintptr_t, ggml_cuda_pinned_range> g_pinned;
+}
+
+bool ggml_cuda_pin_host(void * host, size_t size) {
+#if defined(GGML_USE_MUSA)
+    GGML_UNUSED(host);
+    GGML_UNUSED(size);
+    return false;
+#else
+    if (cudaHostRegister(host, size, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    void * dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || dev == nullptr) {
+        (void) cudaGetLastError();
+        (void) cudaHostUnregister(host);
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_pinned_mtx);
+    g_pinned[(uintptr_t) host] = { size, (unsigned char *) dev };
+    return true;
+#endif
+}
+
+void ggml_cuda_unpin_host(void * host) {
+    {
+        std::lock_guard<std::mutex> lk(g_pinned_mtx);
+        if (g_pinned.erase((uintptr_t) host) == 0) {
+            return;
+        }
+    }
+#if !defined(GGML_USE_MUSA)
+    if (cudaHostUnregister(host) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+#endif
+}
+
+// the device address of [begin, end) when one pinned range holds all of it, else nullptr
+static unsigned char * ggml_cuda_pinned_device_ptr(uintptr_t begin, uintptr_t end) {
+    std::lock_guard<std::mutex> lk(g_pinned_mtx);
+    auto it = g_pinned.upper_bound(begin);
+    if (it == g_pinned.begin()) {
+        return nullptr;
+    }
+    --it;
+    if (end > it->first + it->second.size) {
+        return nullptr;
+    }
+    return it->second.dev + (begin - it->first);
+}
+
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_d2h_batch_enabled() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("GGML_HIP_D2H_BATCH");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+// device-to-host reads into one pinned range as a single kernel: per-copy DMA runs at 12-30 GB/s for 64-256 KiB
+// copies on gfx1151, the kernel at ~100 GB/s. Descriptors live in mapped host memory, owned per thread
+static bool ggml_hip_get_tensor_n_pinned(int device, const ggml_tensor * const * tensors, void * const * data,
+        const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    uintptr_t begin = UINTPTR_MAX;
+    uintptr_t end   = 0;
+    size_t    n     = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        begin = std::min(begin, (uintptr_t) data[i]);
+        end   = std::max(end, (uintptr_t) data[i] + sizes[i]);
+        n++;
+    }
+    if (n == 0) {
+        return true;
+    }
+    if (n > INT_MAX) {
+        return false;
+    }
+    unsigned char * dev = ggml_cuda_pinned_device_ptr(begin, end);
+    if (dev == nullptr) {
+        return false;
+    }
+
+    struct host_descs {
+        ggml_cuda_batch_copy_descriptor * host = nullptr;
+        ggml_cuda_batch_copy_descriptor * dev  = nullptr;
+        size_t                            cap  = 0;
+    };
+    static thread_local host_descs descs;
+    if (descs.cap < n) {
+        if (descs.host) {
+            (void) cudaFreeHost(descs.host);
+            descs = {};
+        }
+        const size_t cap = std::max<size_t>(n, 4096);
+        void * h = nullptr;
+        if (cudaHostAlloc(&h, cap * sizeof(ggml_cuda_batch_copy_descriptor), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        void * d = nullptr;
+        if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFreeHost(h);
+            return false;
+        }
+        descs = { (ggml_cuda_batch_copy_descriptor *) h, (ggml_cuda_batch_copy_descriptor *) d, cap };
+    }
+
+    size_t k = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        descs.host[k++] = { (const unsigned char *) tensors[i]->data + offsets[i], dev + ((uintptr_t) data[i] - begin), sizes[i] };
+    }
+
+    const int    threads = 256;
+    const size_t nsm     = ggml_cuda_info().devices[device].nsm;
+    const size_t blocks_per_copy = std::min<size_t>(UINT16_MAX, std::max<size_t>(1, (8*nsm + n - 1) / n));
+    const dim3   blocks((unsigned int) n, (unsigned int) blocks_per_copy);
+    ggml_cuda_batch_copy_kernel<<<blocks, threads, 0, cudaStreamPerThread>>>(descs.dev, n);
+    CUDA_CHECK(cudaGetLastError());
+    // the descriptors are reused by this thread's next call, and the caller reads the bytes after the return
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+}
+#endif // GGML_USE_HIP
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
@@ -87,6 +236,11 @@ struct ggml_cuda_batch_copy_mapping {
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
         const size_t * sizes, size_t n_tensors) {
+#if defined(GGML_USE_HIP)
+    if (direction == cudaMemcpyDeviceToHost && ggml_hip_d2h_batch_enabled()) {
+        return ggml_hip_get_tensor_n_pinned(device, tensors, const_cast<void * const *>(data), offsets, sizes, n_tensors);
+    }
+#endif
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED(device);
     GGML_UNUSED(direction);

@@ -3099,7 +3099,7 @@ namespace {
 struct state_buf_pool {
     // t_ms is when the slab entered the free list: taking one out of the pool and giving it back is the only
     // touch it gets, so an idle age is how long it has sat there unused
-    struct slab { uint8_t * ptr; size_t cap; int64_t t_ms; };
+    struct slab { uint8_t * ptr; size_t cap; int64_t t_ms; bool pinned; };
     std::mutex        mtx;
     std::vector<slab> slabs;
     size_t            locked_total = 0;
@@ -3107,6 +3107,64 @@ struct state_buf_pool {
     size_t            live_total   = 0;   // bytes mapped by slabs a buffer owns right now
     size_t            n_live       = 0;
     size_t            pool_cap     = default_pool_cap();
+    size_t            pinned_total = 0;   // bytes of slabs registered with the GPU backend, live or pooled
+    size_t            pin_cap      = default_pin_cap();
+
+    // Slabs asked for pinned (the write-through staging) are registered with the GPU backend, so a device
+    // read lands in them by one kernel at ~100 GB/s instead of per-copy DMA at 12-30 GB/s (gfx1151). The
+    // registration maps pages that are already locked: it takes no GTT and no extra RAM, ~20 ms per 256 MiB
+    // once per slab. LLAMA_STATE_BUF_PIN_MIB caps the registered bytes; 0 (the default) registers nothing.
+    static size_t default_pin_cap() {
+        if (const char * v = std::getenv("LLAMA_STATE_BUF_PIN_MIB")) {
+            return (size_t) std::strtoull(v, nullptr, 10) << 20;
+        }
+        return 0;
+    }
+
+    using pin_fn_t   = bool (*)(void *, size_t);
+    using unpin_fn_t = void (*)(void *);
+    pin_fn_t   pin_fn   = nullptr;
+    unpin_fn_t unpin_fn = nullptr;
+    std::once_flag pin_once;
+
+    void resolve_pin() {
+        std::call_once(pin_once, [this] {
+            for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+                ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+                auto * p = (pin_fn_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_pin_host_buffer");
+                auto * u = (unpin_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unpin_host_buffer");
+                if (p && u) {
+                    pin_fn   = p;
+                    unpin_fn = u;
+                    return;
+                }
+            }
+        });
+    }
+
+    // register a slab within the cap; false leaves it as it was (still locked, plain DMA speed)
+    bool try_pin(uint8_t * p, size_t cap) {
+        if (pin_cap == 0) {
+            return false;
+        }
+        resolve_pin();
+        if (!pin_fn) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (pinned_total + cap > pin_cap) {
+                return false;
+            }
+            pinned_total += cap;
+        }
+        if (pin_fn(p, cap)) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(mtx);
+        pinned_total -= cap;
+        return false;
+    }
 
     // Cap on how much this process will keep locked. mlock competes with the
     // page cache, so an unbounded pool would be antisocial on a shared box.
@@ -3128,20 +3186,25 @@ struct state_buf_pool {
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
     // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
     // conversation keeps its 256 MiB floor so the next turn reuses its slab (the 4x DMA path)
-    uint8_t * take(size_t need, size_t & cap_out) {
+    // a slab of the asked kind (pinned or not) first, then any that fits
+    uint8_t * take(size_t need, size_t & cap_out, bool want_pin, bool & pinned_out) {
         std::lock_guard<std::mutex> lk(mtx);
         const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
         const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
         auto best = slabs.end();
         for (auto it = slabs.begin(); it != slabs.end(); ++it) {
-            if (it->cap >= need && it->cap <= waste_bound && (best == slabs.end() || it->cap < best->cap)) {
+            if (it->cap < need || it->cap > waste_bound) {
+                continue;
+            }
+            if (best == slabs.end() || (it->pinned == want_pin && best->pinned != want_pin) ||
+                    (it->pinned == best->pinned && it->cap < best->cap)) {
                 best = it;
             }
         }
         if (best == slabs.end()) {
             return nullptr;
         }
-        uint8_t * p = best->ptr; cap_out = best->cap;
+        uint8_t * p = best->ptr; cap_out = best->cap; pinned_out = best->pinned;
         pooled_total -= best->cap;
         live_total   += best->cap;
         n_live++;
@@ -3149,14 +3212,14 @@ struct state_buf_pool {
         return p;                        // already populated and locked
     }
 
-    void give(uint8_t * p, size_t cap) {
+    void give(uint8_t * p, size_t cap, bool pinned) {
         std::unique_lock<std::mutex> lk(mtx);
         const int64_t now = ggml_time_ms();
         if (live_total >= cap) live_total -= cap; else live_total = 0;
         if (n_live > 0) n_live--;
         if (pooled_total + cap > pool_cap) {
             lk.unlock();
-            unmap(p, cap);
+            unmap(p, cap, pinned);
             return;
         }
         // the count cap keeps the free list short, not small: when it is full, the smallest slab goes, and
@@ -3166,19 +3229,19 @@ struct state_buf_pool {
             auto smallest = std::min_element(slabs.begin(), slabs.end(), [](const slab & a, const slab & b) { return a.cap < b.cap; });
             if (smallest->cap >= cap) {
                 lk.unlock();
-                unmap(p, cap);
+                unmap(p, cap, pinned);
                 return;
             }
             const slab out = *smallest;
             pooled_total -= out.cap;
             slabs.erase(smallest);
-            slabs.push_back({p, cap, now});
+            slabs.push_back({p, cap, now, pinned});
             pooled_total += cap;
             lk.unlock();
-            unmap(out.ptr, out.cap);
+            unmap(out.ptr, out.cap, out.pinned);
             return;
         }
-        slabs.push_back({p, cap, now});
+        slabs.push_back({p, cap, now, pinned});
         pooled_total += cap;
     }
 
@@ -3216,7 +3279,7 @@ struct state_buf_pool {
             out.pooled_after = pooled_total;
         }
         for (const auto & s : drop) {
-            unmap(s.ptr, s.cap);
+            unmap(s.ptr, s.cap, s.pinned);
             out.bytes_released += s.cap;
         }
         out.n_slabs_released = drop.size();
@@ -3236,15 +3299,21 @@ struct state_buf_pool {
             }
         }
         for (const auto & s : drop) {
-            unmap(s.ptr, s.cap);
+            unmap(s.ptr, s.cap, s.pinned);
         }
     }
 
-    void unmap(uint8_t * p, size_t cap) {
+    void unmap(uint8_t * p, size_t cap, bool pinned) {
+        if (pinned && unpin_fn) {
+            unpin_fn(p);            // before the pages go: the device mapping must not outlive them
+        }
         munlock(p, cap);
         munmap(p, cap);
         std::lock_guard<std::mutex> lk(mtx);
         if (locked_total >= cap) locked_total -= cap; else locked_total = 0;
+        if (pinned) {
+            if (pinned_total >= cap) pinned_total -= cap; else pinned_total = 0;
+        }
     }
 
     uint8_t * fresh(size_t need) {
@@ -3297,7 +3366,7 @@ common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_
 }
 
 common_state_buf::payload::~payload() {
-    if (ptr) pool().give(ptr, cap);
+    if (ptr) pool().give(ptr, cap, pinned);
 }
 
 void common_state_buf::detach() {
@@ -3315,7 +3384,7 @@ void common_state_buf::detach() {
     if (n && old->ptr) memcpy(buf_->ptr, old->ptr, n);
 }
 
-void common_state_buf::resize(size_t n) {
+void common_state_buf::resize(size_t n, bool pin) {
     // A zero-length state needs no mapping: data() is nullptr and size() is 0,
     // which is exactly the default-constructed state callers already handle.
     // Allocating here instead would round the capacity to 0 and hand mmap a
@@ -3328,13 +3397,17 @@ void common_state_buf::resize(size_t n) {
 
     if (buf_ && buf_.use_count() == 1 && n <= buf_->cap) {
         size_ = n;                    // reuse: no fault, no lock, no memset
+        if (pin && !buf_->pinned) {
+            buf_->pinned = pool().try_pin(buf_->ptr, buf_->cap);
+        }
         return;
     }
 
     auto p = std::make_shared<payload>();
 
     size_t cap = 0;
-    uint8_t * mem = pool().take(n, cap);
+    bool pinned = false;
+    uint8_t * mem = pool().take(n, cap, pin, pinned);
     if (!mem) {
         // round big states to 64 MiB (a conversation re-saved a turn later fits its old slab), small ones to
         // 2 MiB: a checkpoint's draft/spec blobs are a few MB and mapped 64 MiB each, ~4 GB per conversation
@@ -3344,9 +3417,13 @@ void common_state_buf::resize(size_t n) {
         if (!mem) { cap = n; mem = pool().fresh(cap); }
         if (!mem) { throw std::runtime_error("common_state_buf: mmap failed"); }
     }
+    if (pin && !pinned) {
+        pinned = pool().try_pin(mem, cap);
+    }
 
-    p->ptr = mem;
-    p->cap = cap;
+    p->ptr    = mem;
+    p->cap    = cap;
+    p->pinned = pinned;
     buf_   = std::move(p);
     size_  = n;
 }
