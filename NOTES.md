@@ -511,3 +511,130 @@ B = deploy-1 with production flags + `LLAMA_SERVER_CKPT_UB_TAIL=1`. C = B + `--c
   match deploy-13 when the server is idle, with 0 `failed to restore`. Rollback: remove `zz-fleet.conf`,
   daemon-reload, restart.
 - strix-mtp from `9cc002e29` on (rel24) is not merged. Another agent is still working on it.
+
+## Sixth round: batching and parallelism on fleet-int (2026-12-20)
+
+Harness `/build/tmp/fleet-int-bench` (`fm-gd.py`, `sw.py`, `pfconc.py`, `retconc.py`, logs `logs/run4-9.log`).
+Benches run whenever requests_processing is 0 (operator), trials on 8091 in quiet-gated windows with rollback.
+Aggregate tok/s, two reps; with 3 seats the 4th stream waits for a seat (6-9 s TTFT).
+
+### Draft depth by streams (forced depth, deploy-3, `LLAMA_SPEC_GROUP_FORCE_FILE`)
+
+| depth | code 1 / 2 / 3 / 4 | prose 1 / 2 / 3 / 4 | mix 1 / 2 / 3 / 4 |
+|---|---|---|---|
+| 3 (production) | 133-149 / 198 / 211-223 / 200-203 | 92-102 / 126-129 / 134 / 121-122 | 143-144 / 154 / 134-137 / 144-164 |
+| 2 | 122-127 / 177-182 / 183-196 / 167-171 | 89-96 / 136-140 / 132 / 118-125 | 121-125 / 150-152 / 121-128 / 131-137 |
+| 1 | 97-102 / 147-148 / 171-178 / 152 | 82-88 / 122-132 / 149 / 127-131 | 100-102 / 128-130 / 129 / 139-144 |
+| 0 (no draft) | 69-70 / 116-119 / 141-146 / 117-118 | 69-71 / 111-118 / 143-146 / 114-116 | 69-70 / 96 / 101-102 / 113-128 |
+
+Round ms (median) by streams 1 / 2 / 3: depth 0 14 / 17 / 21, depth 1 20 / 26 / 34, depth 2 23 / 32 / 47, depth 3
+26 / 37 / 53. Depth 3 is best everywhere except prose at 2 streams (depth 2, +8%) and 3 streams (depth 1, +11%).
+
+### `--spec-group-depth` (default off)
+
+One depth for every generating stream, so the verify ubatch never splits. Each stream keeps decayed per-position
+acceptance. The group takes the depth with the most expected tokens per round ms from the table above
+(`LLAMA_SPEC_GROUP_MS` overrides it). One stream always drafts full depth, since depths 2 and 3 tie there and
+flapping rebuilt the verify graph (prose lost 15%). A choice holds for 32 rounds, one shallow round in about 128
+drafts full depth, and a stream near its end does not cap the group. The first version used a linear price and lost
+up to 15% on prose at 1 stream; the second held depth 1 for code after one stream's end-of-reply cap.
+
+### `--seq-relocate` (default off)
+
+A returning conversation resident on an id that splits the running ids goes through the prompt cache to an id
+beside them. If no such id is free, a finished conversation on one is evicted first. Without it, two generations on
+ids 0 and 2 run as two ubatches (49-55 ms rounds instead of 36). `test_a_returning_conversation_moves_beside_the_running_one`
+passes with and without the flag. `retconc.py` could not force the split on the live server, because weak LCP matches
+pick the ids, so the speed effect there is not measured.
+
+### Results (deploy-6, 3 x 256k, group depth + relocate; before = depth 3 above)
+
+| | code 1 / 2 / 3 / 4 | prose 1 / 2 / 3 / 4 | mix 1 / 2 / 3 / 4 |
+|---|---|---|---|
+| before | 133-149 / 198 / 211-223 / 200-203 | 92-102 / 126-129 / 134 / 121-122 | 143-144 / 154 / 134-137 / 144-164 |
+| after | 131-148 / 188-196 / 209-235 / 202-206 | 90-102 / 128-131 / 151-154 / 134 | 142-149 / 150-153 / 140-143 / 147 |
+
+Gates unchanged (caf87a5cbc6d / 7dafc97b1cc7, same top-5), model key `0ed66b20f0342121`, 0 `failed to restore`.
+
+### A 4th 256k seat
+
+`CTX=1048576`, `--parallel 4 --parallel-max 4 --pool-static`, `--moe-cache-mib 1536` (was 2048), no layer moved to
+the CPU. It loads and holds a 142k prefill. CUDA1 is left with 676 MiB free, CUDA0 1.4 GB.
+
+| 4 seats | code 1 / 2 / 3 / 4 | prose 1 / 2 / 3 / 4 | mix 1 / 2 / 3 / 4 |
+|---|---|---|---|
+| depth 3 | 130-148 / 187-194 / 199-224 / 250-254 | 91-104 / 126-129 / 123-125 / 145-153 | 134-141 / 148-153 / 137-138 / 154-157 |
+| + group depth + relocate | - | 90-100 / 125-128 / 141-143 / 162-168 | 142-149 / 149-150 / 121-136 / 153-156 |
+
+(The code row of the second trial ran into the end-of-reply cap bug, fixed in `4f9aadb59`, and is not shown.)
+Prefill 36k 2725-3075, 142k 2584. Single-stream decode unchanged. The cost: the geometry key changes
+(`deepseek_v4.1_flash-99079f56fce611a5`), so every disk record of the 3-seat load is unreadable until it is rewritten
+(392 records, 9.5 GB now). Not deployed, the operator decides.
+
+### Prefill with concurrency (30k prompts)
+
+| | 3 seats (production) | 4 seats + group depth |
+|---|---|---|
+| 1 prefill + 1 / 2 / 3 decoders: prefill tok/s | 1832 / 1981 / 1978 | 1895 / 1977 / 1959 |
+| decode chunks/s during (all streams) | 16.3 / 24.5 / 71.7 | 18.1 / 24.7 / 22.4 |
+| prefill wall with 3 decoders | 31.5 s (waits for a seat) | 15.6 s |
+| 1 / 2 / 3 simultaneous prefills, aggregate | 3124 / 2961 / 2848 | 3032 / 2850 / 2792 |
+
+Prefills of different conversations already alternate 4096-token chunks. At `-ub 4096` a chunk is compute bound,
+so putting two prompts into one pass could not beat the single-prompt 3100 tok/s. The aggregate falls 5-9% with
+2-3 prompts, from the switching. Batching prefills together is not worth doing here. Seats are what is short.
+
+### Reply-end staging
+
+DeepSeek writes nothing at the end of a reply in this configuration. It has no row groups, so write-through is off,
+and tip records wrote 0 MiB in trial C. A conversation evicted to make room is adopted from its disk record in about
+1 ms (`purging slot ... saved to the prompt cache`). Porting the HIP batched D2H and the pinned slabs to the CUDA path
+would not shorten anything a DeepSeek user waits for today. It matters only once DeepSeek gets row groups. Not done.
+### Mia's DeepSeek V4.1 setups (read 2026-12-20, sources cloned read-only)
+
+TensorFold on 2x DGX Spark (`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`, patches 0001-0074) and the
+dsgx10 / pico engine on 4x Spark (x16 aggregate 299 tok/s, x4 167).
+
+- DSpark width (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, patches 0024/0034/0052): one width W for the whole pass, the
+  smallest of the slots' widths. W=5 only at 1-2 streams, 3 from 3 streams on. Utility = E[tok] / (draft_ms(S,W) +
+  verify_ms(S, rows) + host) from calibrated tables (patch 0056), per-slot EMA of per-position acceptance, a 0.5%
+  margin to move wider. Verify rows are then allocated per slot by marginal gain up to 16 rows. Same idea as
+  `--spec-group-depth` here: one depth for the group, priced by a measured table.
+- Copy drafting (`COPY_DRAFTER=1`, `COPY_FIRST=1`, patches 0071/0072): a trigram suffix index over prompt + output,
+  matches extended to 64 tokens, priced by Bayesian length bands, first offer 8 rows, 15 after a full accept. With a
+  priced copy the DSpark head is skipped for that stream. The OpenAI `prediction` field is tokenized and seeded into
+  the index only (never the prompt). 95 -> 196 tok/s (2.07x) with an exact prediction at one stream; the 4x engine
+  uses copy only in steps holding one request.
+- OEA (`OEA=4,12,9`): each row keeps its own top 4 experts and fills its other 2 slots from its ranks 5-12,
+  preferring experts already in the union of the call's top 4s; on only at 9+ rows from 2+ sessions. Changes math:
+  MATH-500 L5 97.01 -> 97.76%, HumanEval 97.56 -> 96.95%, +8.7-16% tok/s at 16 streams.
+- `EXPERT_TOPP=0.85`: drop a row's tail experts once 85% of its routing mass is covered, at least 3 kept. Changes
+  math, no published delta.
+- FP8 KV, 1,790 B/token: 448 nope dims FP8 E4M3 with UE8M0 scales per 64, 64 rope dims bf16, 584 B per row; 2.5
+  global rows per token (layers 2, 8, 14 at ratio 2, layer 20 at 1) plus 132 B index keys per row. SWA is a per-slot
+  ring. The 4x engine stores FP4 rows (890 B/token).
+- 16 slots: one decode step holds every session's rows (up to 8 per session, 16 per body, wide buckets to 64 on the
+  prefill GEMMs with one expert-union read). Verify rows are chosen on the GPU against a cost table. Prefill is not
+  fused with decode: 512-row pieces while decoders run (patch 0077 cut a C=2 stall from 13.9 s to 0.64 s).
+
+What this means for us:
+
+- Shared draft depth: done as `--spec-group-depth`. Their per-slot verify-row allocation across a 16-row budget is
+  the next step, but it only pays with many streams.
+- Copy drafting: the fork already runs `ngram-*` drafters ahead of DSpark when both are in `--spec-type`. Two things
+  are missing. First, a copy draft longer than DSpark's 3 needs verify rows and SWA/state rows sized for it. Second,
+  the `prediction` field is not parsed. This is the next item for letibot edit workloads.
+- OEA and `EXPERT_TOPP` change model math, so they can only be default-off flags with a KL/gate run and an operator
+  decision. Not implemented.
+- FP8 KV: by their layout about 44% of our KV bytes per token. Estimated from the 4th-seat trial (512 MiB of MoE
+  cache freed one 256k seat), that is about one more 256k seat. Not measured, and not deployed, per the operator's
+  ruling on KV quantization.
+
+### Decisions
+
+- Deployed `zz-fleet2.conf` on top of `zz-fleet.conf`: deploy-6 (`4f9aadb59`), `--spec-group-depth`, `--seq-relocate`.
+  Rollback: remove `zz-fleet2.conf`, daemon-reload, restart.
+- The 4th seat is ready as `zz-pf-p4m1536.conf.off`. Deploying it resets the disk cache (geometry key), so the operator
+  decides.
+- Left: a per-op nsys breakdown of the verify round at 1-4 streams (`--cuda-graph-trace=node`), CUDA MoE kernels for
+  2-16 rows per expert, copy drafting with `prediction`, and longer verify windows for copy drafts.
