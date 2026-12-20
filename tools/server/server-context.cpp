@@ -9481,6 +9481,7 @@ private:
 
         size_t staged     = 0;
         int    chosen_ckpt = 0;
+        const int64_t t_wt0 = ggml_time_us();
 
         if (grouped) {
             // one call never covers more than a chunk of the conversation's windows: a seat whose list is behind
@@ -9544,8 +9545,8 @@ private:
             slot.wt_n_whole = n_snap / prompt_cache->group_tokens;
         }
 
-        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache\n", slot.wt_n_tokens,
-                staged / (1024.0 * 1024.0));
+        SLT_INF(slot, "wrote through %d tokens (%.3f MiB) to the disk cache, staged in %.1f ms\n", slot.wt_n_tokens,
+                staged / (1024.0 * 1024.0), (ggml_time_us() - t_wt0) / 1000.0);
     }
 
     void prompt_write_through() {
