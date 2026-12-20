@@ -91,6 +91,8 @@ def _grid_run(no_sliver: bool, n_batch: int = N_BATCH, tip_ubatch: bool = False)
     server.checkpoint_no_sliver = no_sliver
     server.n_batch = n_batch
     server.checkpoint_tip_ubatch = tip_ubatch
+    # the n_ubatch-deep tip cut is what these cases move; with the grid on it is kept only under this switch
+    server.env = {**(server.env or {}), "LLAMA_SERVER_CKPT_UB_TAIL": "1"}
     server.start(timeout_seconds=300)
     log = LogReader(server.log_path)
     log.drain()
