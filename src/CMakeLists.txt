@@ -21,6 +21,7 @@ set(LLAMA_CORE_SOURCES
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp
+    llama-lm-head.cpp
     llama-kv-cache.cpp
     llama-state-blob.cpp
     llama-kv-cache-iswa.cpp
