@@ -6970,6 +6970,18 @@ private:
                         break;
                     }
                 }
+                // no free id packs: a finished conversation on one that does goes to the prompt cache first
+                if (to < 0) {
+                    for (auto * s : seq_evictable()) {
+                        if (s != match && s->seq_id != seq_id_reserved && seq_id_packs(s->seq_id)) {
+                            const llama_seq_id id = s->seq_id;
+                            if (seq_evict(*s, /*force*/ false, "[seq-relocate] to free an id that keeps the running ids consecutive")) {
+                                to = id;
+                            }
+                            break;
+                        }
+                    }
+                }
                 if (to >= 0) {
                     const llama_seq_id from = match->seq_id;
                     if (seq_evict(*match, /*force*/ false, "[seq-relocate] to keep the running ids consecutive")) {
@@ -12875,14 +12887,7 @@ private:
             }
         }
 
-        static const std::array<double, 3> c = [] {
-            std::array<double, 3> v = { 15.0, 2.9, 2.3 };
-            if (const char * e = getenv("LLAMA_SPEC_GROUP_COST")) {
-                sscanf(e, "%lf,%lf,%lf", &v[0], &v[1], &v[2]);
-            }
-            return v;
-        }();
-
+        const int32_t k = (int32_t) gen.size();
         std::vector<double> expect(n_max + 1, 0.0);
         for (const auto * s : gen) {
             double reach = 1.0;
@@ -12903,32 +12908,68 @@ private:
             }
         }
 
-        const int32_t k = (int32_t) gen.size();
+        // a depth keeps its place unless another pays 3% more, so a near tie does not flip every round
         int32_t best = n_max;
         double  best_score = -1.0;
         for (int32_t d = 0; d <= n_max; ++d) {
-            const double cost  = c[0] + c[1] * (k * (d + 1) - 1) + (d > 0 ? c[2] * k : 0.0);
-            const double score = expect[d] / cost;
+            const double score = expect[d] / group_round_ms(k, d) * (d == gd_last && k == gd_last_k ? 1.03 : 1.0);
             if (score > best_score) {
                 best_score = score;
                 best = d;
             }
         }
 
-        if (best == 0 && ++gd_zero_rounds % 16 == 0) {
-            best = n_max;
+        // every 16th shallow round drafts full depth, so the deeper positions keep being measured
+        if (best < n_max && ++gd_shallow_rounds % 16 == 0) {
+            return n_max;
         }
         if (best != gd_last || k != gd_last_k) {
             SRV_INF("[spec-group-depth] %d generating: depth %d -> %d (expected %.2f tok over %.1f ms)\n", k, gd_last, best,
-                    expect[best], c[0] + c[1] * (k * (best + 1) - 1) + (best > 0 ? c[2] * k : 0.0));
+                    expect[best], group_round_ms(k, best));
             gd_last   = best;
             gd_last_k = k;
         }
         return best;
     }
+
+    // [spec-group-depth] the round's ms for k generating sequences at draft depth d: measured on deepseek41
+    // (3 x 256k, DSpark block 5), rows k = 1..3 by d = 0..3. LLAMA_SPEC_GROUP_MS overrides it as
+    // "k1d0,k1d1,...;k2d0,...;..." and the last row and column extend linearly
+    static double group_round_ms(int32_t k, int32_t d) {
+        static const std::vector<std::vector<double>> t = [] {
+            std::vector<std::vector<double>> v = { { 14, 20, 23, 26 }, { 17, 26, 32, 37 }, { 21, 34, 47, 53 } };
+            if (const char * e = getenv("LLAMA_SPEC_GROUP_MS")) {
+                std::vector<std::vector<double>> u;
+                for (const auto & row : string_split<std::string>(e, ';')) {
+                    std::vector<double> r;
+                    for (const auto & x : string_split<std::string>(row, ',')) {
+                        r.push_back(std::atof(x.c_str()));
+                    }
+                    if (r.size() >= 2) {
+                        u.push_back(r);
+                    }
+                }
+                if (!u.empty() && (u.size() == 1 || u[0].size() == u.back().size())) {
+                    v = u;
+                }
+            }
+            return v;
+        }();
+        auto at_row = [&](const std::vector<double> & r) {
+            const int32_t n = (int32_t) r.size();
+            return d < n ? r[d] : r[n - 1] + (d - n + 1) * (r[n - 1] - r[n - 2]);
+        };
+        const int32_t n = (int32_t) t.size();
+        if (k <= n) {
+            return at_row(t[std::max(1, k) - 1]);
+        }
+        const double last = at_row(t[n - 1]);
+        const double prev = n >= 2 ? at_row(t[n - 2]) : 0.0;
+        return last + (k - n) * (n >= 2 ? last - prev : last);
+    }
     int32_t gd_force       = -1;
     int64_t gd_force_t_ms  = 0;
-    int32_t gd_zero_rounds = 0;
+    int32_t gd_shallow_rounds = 0;
     int32_t gd_last        = -1;
     int32_t gd_last_k      = 0;
 
