@@ -13115,7 +13115,13 @@ private:
                         // with the grid on and no in-pass checkpoints, the n_ubatch-deep one is a whole extra
                         // weight-bound pass per prompt for a depth the grid already bounds; LLAMA_SERVER_CKPT_UB_TAIL=1
                         // keeps it
-                        if (do_checkpoint) {
+                        // LLAMA_SERVER_CKPT_SHORT_TURN=N: a prompt with fewer than N uncached tokens takes no near-end
+                        // checkpoints. Each one is a pass of its own, and on DeepSeek a pass of 100+ rows costs ~300 ms
+                        // (the host experts of layers 37-39), so a 10-token turn ran as 4 passes; the checkpoint at the
+                        // start of the last user turn still bounds a regenerate to this short turn
+                        static const int short_turn = getenv("LLAMA_SERVER_CKPT_SHORT_TURN") ? atoi(getenv("LLAMA_SERVER_CKPT_SHORT_TURN")) : 0;
+                        const bool tip_skip = short_turn > 0 && slot.task->n_tokens() - slot.stats.n_prompt_cached < short_turn;
+                        if (do_checkpoint && !tip_skip) {
                             static const bool ub_tail = getenv("LLAMA_SERVER_CKPT_UB_TAIL") != nullptr;
                             int checkpoint_offsets[3] = { 4 + n_ubatch, 4, 0 };
                             int n_offsets = 2;
