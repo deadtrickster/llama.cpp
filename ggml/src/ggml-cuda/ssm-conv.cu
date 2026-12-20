@@ -523,3 +523,97 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         default: GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+// [gdn-inproj-conv] one thread per channel per span: rows t0..t0+2 from the window before them, and in the first span
+// the cells, written after the window is read because a cell may be the row past is read from
+static __global__ void ssm_conv_edges_f32(const ggml_cuda_conv_edges e, const float * raw, const int64_t ldr, float * out) {
+    const int64_t c  = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.y*GGML_CUDA_CONV_EDGE_SPAN;
+    if (c >= e.C) {
+        return;
+    }
+    const float * w = e.w + c*e.ws;
+
+    // columns t0 - 3 .. t0 + 2 of [past; x]
+    float v[6];
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        if (t0 == 0) {
+            v[m] = e.idx ? e.past[c*e.past_s0 + (int64_t) e.idx[m]*e.past_s1] : e.past[m*e.past_s0 + c*e.past_s1];
+        } else {
+            v[m] = raw[(t0 - 3 + m)*ldr + c];
+        }
+        v[3 + m] = t0 + m < e.n_t ? raw[(t0 + m)*ldr + c] : 0.0f;
+    }
+#pragma unroll
+    for (int z = 0; z < 3; ++z) {
+        if (t0 + z < e.n_t) {
+            out[(t0 + z)*e.C + c] = ggml_cuda_conv4_silu(v[z], v[z + 1], v[z + 2], v[z + 3], w[0], w[1], w[2], w[3]);
+        }
+    }
+
+    if (t0 == 0) {
+        for (int64_t j = 0; j < e.n_d; ++j) {
+            const int64_t k   = 3 + e.n_t - e.n_d + j;
+            const float   val = k < 3 ? v[k] : raw[(k - 3)*ldr + c];
+            e.cell[e.idx ? c*e.cell_s0 + j*e.cell_s1 : j*e.cell_s0 + c*e.cell_s1] = val;
+        }
+    }
+}
+
+const char * ggml_cuda_conv_edges_from(const ggml_tensor * conv, ggml_cuda_conv_edges & e) {
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[2] == nullptr) {
+        return "not the state form";
+    }
+    const ggml_tensor * x    = conv->src[0];
+    const ggml_tensor * w    = conv->src[1];
+    const ggml_tensor * past = conv->src[2];
+    const ggml_tensor * idx  = conv->src[3];
+    const ggml_tensor * cell = conv->src[4];
+    const bool hist = idx != nullptr;
+    if (w->ne[0] != 4 || ggml_get_op_params_i32(conv, 0) != 3) {
+        return "not 4 taps";
+    }
+    if (x->ne[2] != 1) {
+        return "more than one sequence";
+    }
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || cell->type != GGML_TYPE_F32 ||
+            (hist && idx->type != GGML_TYPE_I32)) {
+        return "types";
+    }
+    if (w->nb[0] != sizeof(float) || past->nb[0] != sizeof(float) || cell->nb[0] != sizeof(float)) {
+        return "strides";
+    }
+    e.w       = (const float *) w->data;
+    e.ws      = w->nb[1]/sizeof(float);
+    e.past    = (const float *) past->data;
+    e.past_s0 = past->nb[0]/sizeof(float);
+    e.past_s1 = past->nb[1]/sizeof(float);
+    e.idx     = hist ? (const int32_t *) idx->data : nullptr;
+    e.cell    = (float *) cell->data;
+    e.cell_s0 = cell->nb[0]/sizeof(float);
+    e.cell_s1 = cell->nb[1]/sizeof(float);
+    e.C       = w->ne[1];
+    e.n_t     = x->ne[1];
+    e.n_d     = hist ? cell->ne[1] : cell->ne[0];
+    if (e.n_d < 1 || e.n_d > 3 || e.n_t < GGML_CUDA_CONV_EDGE_SPAN) {
+        return "cells beyond the last 3 rows, or a short ubatch";
+    }
+    return nullptr;
+}
+
+void ggml_cuda_conv_edges_run(const ggml_cuda_conv_edges & e, const float * raw, int64_t ldr, float * out, cudaStream_t stream) {
+    const int threads = 128;
+    const dim3 blocks((unsigned) ((e.C + threads - 1)/threads), (unsigned) ((e.n_t + GGML_CUDA_CONV_EDGE_SPAN - 1)/GGML_CUDA_CONV_EDGE_SPAN), 1);
+    ssm_conv_edges_f32<<<blocks, threads, 0, stream>>>(e, raw, ldr, out);
+}
+
+void ggml_cuda_conv_edges_ref(const ggml_cuda_conv_edges & e, const float * x, int64_t ldx, float * out, float * cell, cudaStream_t stream) {
+    const bool hist = e.idx != nullptr;
+    // ssm_conv_state_f32 takes past as (channel, column) strides in its own argument order
+    const int p_s0 = (int) e.past_s0, p_s1 = (int) e.past_s1;
+    ssm_conv_state_f32_cuda<true>(x, (int) ldx, (int) (ldx*e.n_t), e.w, (int) e.ws,
+            e.past, p_s0, p_s1, 0, e.idx, 0,
+            out, cell, (int) e.cell_s0, (int) e.cell_s1, 0,
+            (int) e.C, 4, 3, (int) e.n_t, (int) e.n_d, 1, hist, stream);
+}

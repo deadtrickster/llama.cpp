@@ -10,6 +10,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "lightning-indexer.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
@@ -3229,6 +3230,82 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
     return j - i;
 }
 
+// [gdn-inproj-conv] MUL_MAT, its reshapes, the state-form SSM_CONV over them and the SILU (GGML_HIP_GDN_INPROJ_CONV).
+// The qwen4exp builder puts the conv's past and cells into the graph first, so only no-op nodes sit in between.
+static int ggml_cuda_try_fuse_inproj_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_gdn_inproj_conv_mode() == 0 || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    const ggml_tensor * mm = cgraph->nodes[i];
+    int k = i + 1;
+    while (k < cgraph->n_nodes && k < i + 16 && ggml_op_is_empty(cgraph->nodes[k]->op)) {
+        ++k;
+    }
+    if (k + 1 >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_SSM_CONV || cgraph->nodes[k]->src[2] == nullptr) {
+        return 0;
+    }
+    ggml_tensor * conv = cgraph->nodes[k];
+    ggml_tensor * silu = cgraph->nodes[k + 1];
+    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv) {
+        ggml_cuda_gdn_inproj_conv_decline("no silu right after the conv");
+        return 0;
+    }
+    // the view chain from the conv's x back to the matmul, all of it between the two
+    int     idxs[20];
+    ggml_op ops[20];
+    int     n = 0;
+    idxs[n] = i;
+    ops[n++] = GGML_OP_MUL_MAT;
+    for (int j = i + 1; j < k; ++j) {
+        const ggml_tensor * v = cgraph->nodes[j];
+        for (const ggml_tensor * t = conv->src[0]; t != nullptr && t != mm; t = t->view_src) {
+            if (t == v) {
+                idxs[n] = j;
+                ops[n++] = v->op;
+                break;
+            }
+        }
+    }
+    const ggml_tensor * root = conv->src[0];
+    while (root->view_src != nullptr && root != mm) {
+        root = root->view_src;
+    }
+    if (root != mm) {
+        return 0;
+    }
+    idxs[n] = k;
+    ops[n++] = GGML_OP_SSM_CONV;
+    idxs[n] = k + 1;
+    ops[n++] = GGML_OP_UNARY;
+    const int outs[1] = { k + 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outs, 1)) {
+        ggml_cuda_gdn_inproj_conv_decline("the matmul or the conv has another reader");
+        return 0;
+    }
+    if (ggml_cuda_tensors_overlap(silu, mm)) {
+        ggml_cuda_gdn_inproj_conv_decline("the silu output overlaps the matmul");
+        return 0;
+    }
+    for (int j = i + 1; j <= k + 1; ++j) {
+        if (ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j])) {
+            ggml_cuda_gdn_inproj_conv_decline("a fused node reads an async fill");
+            return 0;
+        }
+    }
+    // the unfused conv would join a pending cache kernel over its state here
+    ggml_cuda_internal_async_join(*cuda_ctx, conv);
+    if (!ggml_cuda_mul_mat_dense_conv(*cuda_ctx, mm, conv, silu)) {
+        return 0;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("[gdn-inproj-conv] fused %s .. %s (%d nodes, n_t %lld)\n", mm->name, silu->name, k + 2 - i,
+                (long long) conv->src[0]->ne[1]);
+    }
+    return k + 1 - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // GGML_HIP_MOE_SUM_IN_POST: the deferred sum is read only by the fused HC post + norm; any other reader gets it
@@ -3264,6 +3341,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_mul_mat_dense_gu(*cuda_ctx, glu->src[0], glu->src[1], glu)) {
             return 2;
         }
+    }
+    if (int n = ggml_cuda_try_fuse_inproj_conv(cuda_ctx, cgraph, i)) {
+        return n;
     }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
