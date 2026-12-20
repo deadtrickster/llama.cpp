@@ -41,6 +41,17 @@ static __device__ __forceinline__ uint64_t qsf_key(float v, int64_t col) {
     return ((uint64_t) qsf_ordered(v) << 16) | (uint64_t) (0xFFFF - col);
 }
 
+// a value every lane of the wave holds, moved to scalar registers
+static __device__ __forceinline__ int qsf_uniform(int v) {
+    return __builtin_amdgcn_readfirstlane(v);
+}
+
+static __device__ __forceinline__ uint64_t qsf_uniform(uint64_t v) {
+    const uint32_t hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (v >> 32));
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) v);
+    return ((uint64_t) hi << 32) | lo;
+}
+
 static __device__ __forceinline__ void qsf_wave_sync() {
     __threadfence_block();
     __builtin_amdgcn_wave_barrier();
@@ -59,8 +70,9 @@ static __device__ __forceinline__ uint64_t qsf_wave_min(uint64_t v) {
 
 // the k-th largest key in n_list lists of one row (list s at base + s*stride, count(s) keys), by one wave: 8-bit
 // digits from the top of the 48-bit key. The keys are distinct, so it is one of them. hist: this wave's 256 words
+// out of line: a cut is rare, and inlined its registers would add to the scoring loop's, which holds the queries
 template <typename C>
-static __device__ uint64_t qsf_kth(const uint64_t * base, int64_t stride, int n_list, C count, int k, uint32_t * hist) {
+static __device__ __noinline__ uint64_t qsf_kth(const uint64_t * base, int64_t stride, int n_list, C count, int k, uint32_t * hist) {
     const int lane = threadIdx.x & 31;
     uint64_t prefix = 0;
     uint64_t pmask  = 0;
@@ -142,7 +154,7 @@ static __device__ uint64_t qsf_kth(const uint64_t * base, int64_t stride, int n_
 }
 
 // keeps the keys >= th of a list in place, in their order; returns how many
-static __device__ int qsf_compact(uint64_t * list, int n, uint64_t th) {
+static __device__ __noinline__ int qsf_compact(uint64_t * list, int n, uint64_t th) {
     const int lane = threadIdx.x & 31;
     int w = 0;
     for (int i0 = 0; i0 < n; i0 += 32) {
@@ -165,7 +177,7 @@ static __device__ int qsf_compact(uint64_t * list, int n, uint64_t th) {
 // grid: token tiles, splits, streams. Each split leaves min(k_top, its keys) candidates per row at the start of its
 // cap-entry share of the row
 template <bool K_F32>
-static __global__ void __launch_bounds__(256) qsa_sel_fused_kernel(
+static __global__ void __launch_bounds__(256, 6) qsa_sel_fused_kernel(
         const float * Q, const char * K, const float * W, const half * M, float * S,
         int64_t n_batch, int64_t n_kv, int k_top, int n_split, int64_t cap,
         size_t nb1, size_t nb3, size_t nbq1, size_t nbq2, size_t nbq3, size_t kb2, size_t kb3,
@@ -183,7 +195,7 @@ static __global__ void __launch_bounds__(256) qsa_sel_fused_kernel(
 
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
-    const int wave = tid >> 5;
+    const int wave = qsf_uniform(tid >> 5);
     const int sub  = lane & 15;
     const int hid  = lane >> 4;
     const int64_t i_stream = blockIdx.z;
@@ -340,8 +352,8 @@ static __global__ void __launch_bounds__(256) qsa_sel_fused_kernel(
                 if (cnt[t] > cap - CHUNK) {
                     qsf_wave_sync();
                     const int n = cnt[t];
-                    const uint64_t th = qsf_kth(list[t], 0, 1, [n](int) { return n; }, k_top, hist);
-                    cnt[t] = qsf_compact(list[t], n, th);
+                    const uint64_t th = qsf_uniform(qsf_kth(list[t], 0, 1, [n](int) { return n; }, k_top, hist));
+                    cnt[t] = qsf_uniform(qsf_compact(list[t], n, th));
                     lo[t]  = th;
                 }
             }
