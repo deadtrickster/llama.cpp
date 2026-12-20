@@ -3107,9 +3107,11 @@ struct test_moe_ffn_chain : public test_case {
     const int64_t   n;
     const bool      skip;   // set some ids to a negative value
     const bool      reduce; // end in the router-weighted sum over the experts, as build_moe_ffn does
+    const bool      shexp;  // then + shx * sigmoid(g), with shx and g ahead of the chain (LLAMA_QWEN4EXP_SHEXP_FIRST)
 
     std::string vars() override {
-        return VARS_TO_STR8(type_gu, type_down, n_embd, n_ff, n_mats, n_used, n, skip) + (reduce ? ",reduce=1" : "");
+        return VARS_TO_STR8(type_gu, type_down, n_embd, n_ff, n_mats, n_used, n, skip) + (reduce ? ",reduce=1" : "") +
+               (shexp ? ",shexp=1" : "");
     }
 
     std::string op_desc(ggml_tensor *) override { return "MOE_FFN_CHAIN"; }
@@ -3124,9 +3126,10 @@ struct test_moe_ffn_chain : public test_case {
     }
 
     test_moe_ffn_chain(ggml_type type_gu, ggml_type type_down, int64_t n_embd, int64_t n_ff,
-                       int64_t n_mats, int64_t n_used, int64_t n, bool skip = false, bool reduce = false)
+                       int64_t n_mats, int64_t n_used, int64_t n, bool skip = false, bool reduce = false,
+                       bool shexp = false)
         : type_gu(type_gu), type_down(type_down), n_embd(n_embd), n_ff(n_ff),
-          n_mats(n_mats), n_used(n_used), n(n), skip(skip), reduce(reduce) {
+          n_mats(n_mats), n_used(n_used), n(n), skip(skip), reduce(reduce), shexp(shexp) {
         GGML_ASSERT(n_used <= n_mats);
     }
 
@@ -3134,6 +3137,20 @@ struct test_moe_ffn_chain : public test_case {
         // [n_embd, 1, n]: one row per token, broadcast over the slots, as the layer input is
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n);
         ggml_set_name(x, "x");
+
+        ggml_tensor * shx = nullptr;
+        ggml_tensor * sig = nullptr;
+        if (shexp) {
+            shx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+            ggml_set_name(shx, "shx");
+            ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_set_name(g, "g");
+            sig = ggml_sigmoid(ctx, g);
+            ggml_set_name(sig, "sig");
+            if (mode == MODE_TEST && gf != nullptr) {
+                ggml_build_forward_expand(gf, sig);
+            }
+        }
 
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
         ggml_set_name(ids, "ids");
@@ -3180,6 +3197,12 @@ struct test_moe_ffn_chain : public test_case {
             if (ordered) {
                 ggml_build_forward_expand(gf, sum);
             }
+        }
+        if (shexp) {
+            ggml_set_name(sum, "moe_out");
+            ggml_tensor * gated = ggml_mul(ctx, shx, sig);
+            ggml_set_name(gated, "shx_gated");
+            sum = ggml_add(ctx, sum, gated);
         }
         ggml_set_name(sum, "out");
         return sum;
@@ -5420,7 +5443,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const int64_t n_tok : {2048, 4096}) {
             test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, false, true));
             test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, n_tok, false, true));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, false, true, true));
+            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, n_tok, false, true, true));
         }
+        test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, 300, false, true, true));
     }
 
     // the MTP verify window (2-8 rows) of the darwin MoE: 64 experts so the rows share experts as
