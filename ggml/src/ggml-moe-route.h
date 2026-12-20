@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define GGML_MOE_ROUTE_FN static __host__ __device__ __forceinline__
 #else
 #define GGML_MOE_ROUTE_FN static inline
