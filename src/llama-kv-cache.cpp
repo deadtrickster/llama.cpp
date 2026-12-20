@@ -3015,6 +3015,10 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // the token rows of each stream this call fills, [ii0, ii1)
+    int64_t ii0 = 0;
+    int64_t ii1 = -1;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -3059,7 +3063,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
-        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+        const int64_t ii1 = args.ii1 < 0 ? n_tps : args.ii1;
+        for (uint32_t ii = args.ii0; ii < ii1; ++ii) {
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -3284,11 +3289,18 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
-        if (dst->type == GGML_TYPE_F16) {
-            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
-        } else {
-            set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
-        }
+        // [input-threads] row ranges per thread: a range starts its own reuse bookkeeping, and the cells it
+        // records cover the whole batch's positions (seq_pos_min), so every row comes out the same
+        llama_parallel_rows(n_tps, llama_input_threads(), [&](int64_t r0, int64_t r1) {
+            args_set_input_attn_mask a = args;
+            a.ii0 = r0;
+            a.ii1 = r1;
+            if (dst->type == GGML_TYPE_F16) {
+                set_input_attn_mask_impl<ggml_fp16_t>(a, (ggml_fp16_t *) dst->data, causal_attn);
+            } else {
+                set_input_attn_mask_impl<float>(a, (float *) dst->data, causal_attn);
+            }
+        });
 
         //const int64_t t_end = ggml_time_us();
 

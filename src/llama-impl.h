@@ -1,5 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+#include <vector>
+
 #include "ggml.h" // for ggml_log_level
 
 #include <string>
@@ -101,6 +106,37 @@ void replace_all(std::string & s, const std::string & search, const std::string 
 // TODO: rename to llama_format ?
 LLAMA_ATTRIBUTE_FORMAT(1, 2)
 std::string format(const char * fmt, ...);
+
+// LLAMA_INPUT_THREADS=N: host masks are filled by N threads, a row range each, with fill_n instead of a
+// per-element select. 0 (default) keeps the serial per-element loop. The result is the same bytes
+inline int llama_input_threads() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_INPUT_THREADS");
+        return env ? std::max(0, atoi(env)) : 0;
+    }();
+    return n;
+}
+
+template <typename F>
+inline void llama_parallel_rows(int64_t n_rows, int n_threads, F && fn) {
+    if (n_threads <= 1 || n_rows < 2*n_threads) {
+        fn(0, n_rows);
+        return;
+    }
+    std::vector<std::thread> workers;
+    const int64_t chunk = (n_rows + n_threads - 1)/n_threads;
+    for (int t = 1; t < n_threads; ++t) {
+        const int64_t r0 = t*chunk;
+        const int64_t r1 = std::min(n_rows, r0 + chunk);
+        if (r0 < r1) {
+            workers.emplace_back([&fn, r0, r1] { fn(r0, r1); });
+        }
+    }
+    fn(0, std::min(n_rows, chunk));
+    for (auto & w : workers) {
+        w.join();
+    }
+}
 
 // LLAMA_HOST_PROF: on while a profiled decode runs on this thread; inputs append their sub-phase times here
 extern thread_local bool          llama_hp_active;
