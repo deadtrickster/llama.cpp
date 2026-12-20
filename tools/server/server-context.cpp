@@ -11387,6 +11387,16 @@ private:
         // [spec-group-depth] one draft depth for every generating sequence, so the verify ubatch never splits
         const int32_t group_depth = spec && params_base.speculative.draft.group_depth ? group_pick_depth() : -1;
 
+        // [spec-copy] a lone generating sequence may verify a copy past the group's depth: no other sequence's
+        // rows share its ubatch, so a longer verify splits nothing
+        int32_t n_generating = 0;
+        const bool spec_copy = spec && common_speculative_has_copy(spec.get());
+        if (spec_copy) {
+            for (const auto & slot : slots) {
+                n_generating += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -11415,6 +11425,8 @@ private:
                 // [draft-state] a seat restored without its draft drafts nothing: every proposal over the hole in
                 // its draft KV is rejected, so the call is the only cost speculation still has (see prompt_load)
                 int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
+                const int n_draft_copy = spec_copy && n_generating == 1 ?
+                    std::min(n_draft_max, params_base.speculative.copy.n_max) : -1;
 
                 // [spec-adaptive] and the cap this sequence's recent acceptance earned (0 = uncapped)
                 if (n_draft_max > 0 && slot.spec_adapt_cap > 0) {
@@ -11478,6 +11490,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        common_speculative_get_draft_params(spec.get(), slot.seq_id).n_max_copy = n_draft_copy;
 
                         drafting.push_back(&slot);
                     }
@@ -13597,6 +13610,7 @@ private:
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.seq_id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_set_prediction(spec.get(), slot.seq_id, slot.task->params.prediction);
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;

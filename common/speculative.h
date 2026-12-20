@@ -88,12 +88,20 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // [spec-copy] the cap of the copy drafter, which may draft past n_max when its sequence verifies alone (-1 = n_max)
+    int32_t n_max_copy = -1;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+
+// [spec-copy] the tokens a request predicts its reply to be (the OpenAI `prediction`), seeded into the copy drafter
+void common_speculative_set_prediction(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & pred);
+bool common_speculative_has_copy(const common_speculative * spec);
+const char * common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id);
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);

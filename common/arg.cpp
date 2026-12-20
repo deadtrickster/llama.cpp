@@ -5834,6 +5834,46 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
+        {"--spec-copy"},
+        "[spec-copy] draft by copying ahead of the other drafters: the request's OpenAI `prediction`, and with "
+        "--spec-copy-prompt also the prompt and the reply. A sequence that generates alone may verify up to "
+        "--spec-copy-n-max tokens (default: disabled)",
+        [](common_params & params) {
+            auto & t = params.speculative.types;
+            t.erase(std::remove(t.begin(), t.end(), COMMON_SPECULATIVE_TYPE_NONE), t.end());
+            if (std::find(t.begin(), t.end(), COMMON_SPECULATIVE_TYPE_COPY) == t.end()) {
+                t.push_back(COMMON_SPECULATIVE_TYPE_COPY);
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY"));
+    add_opt(common_arg(
+        {"--spec-copy-n-max"}, "N",
+        string_format("[spec-copy] longest copy draft (default: %d)", params.speculative.copy.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("--spec-copy-n-max must be between 1 and 64");
+            }
+            params.speculative.copy.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_N_MAX"));
+    add_opt(common_arg(
+        {"--spec-copy-min-match"}, "N",
+        string_format("[spec-copy] tokens a prompt or reply match must share with the tail (default: %d)", params.speculative.copy.min_match),
+        [](common_params & params, int value) {
+            if (value < 3 || value > 64) {
+                throw std::invalid_argument("--spec-copy-min-match must be between 3 and 64");
+            }
+            params.speculative.copy.min_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_MIN_MATCH"));
+    add_opt(common_arg(
+        {"--spec-copy-prompt"},
+        "[spec-copy] also copy from the prompt and the reply, not only from a prediction (default: disabled)",
+        [](common_params & params) {
+            params.speculative.copy.from_prompt = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_PROMPT"));
+    add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),
         [](common_params & params, int value) {
