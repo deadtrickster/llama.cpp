@@ -1167,6 +1167,50 @@ static bool moe_shexp_add_find(const ggml_cgraph * cgraph, int i, const ggml_cud
     return true;
 }
 
+// GGML_HIP_QSA_PAD_SKIP: a prompt's q PAD that adds no rows (the token count is a multiple of the QSA group) is a
+// copy. When its one reader is the permuted view the attention reads, that view is pointed at the PAD's source
+// instead and the copy is skipped; the source is kept allocated until the attention (alloc deps).
+static bool qsa_pad_skip_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_QSA_PAD_SKIP");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// the index of the node that reads view nodes[i + 1] of PAD nodes[i], or -1 when the skip does not apply
+static int qsa_pad_skip_match(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * pad = cgraph->nodes[i];
+    if (!qsa_pad_skip_on() || pad->op != GGML_OP_PAD || i + 1 >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * src = pad->src[0];
+    if (src == nullptr || src->type != pad->type || !ggml_are_same_shape(src, pad) || !ggml_is_contiguous(src) ||
+        !ggml_is_contiguous(pad) || (pad->flags & GGML_TENSOR_FLAG_OUTPUT) || pad->ne[2] <= 8) {
+        return -1;
+    }
+    for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++k) {
+        if (ggml_get_op_params_i32(pad, k) != 0) {
+            return -1;
+        }
+    }
+    const ggml_tensor * view = cgraph->nodes[i + 1];
+    if (view->op != GGML_OP_PERMUTE || view->src[0] != pad || view->view_src != pad || ggml_node_get_use_count(cgraph, i) != 1) {
+        return -1;
+    }
+    for (int j = i + 2; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        bool reads = false;
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            reads = reads || n->src[k] == view;
+        }
+        if (reads) {
+            return n->op == GGML_OP_FLASH_ATTN_EXT && n->src[0] == view && ggml_node_get_use_count(cgraph, i + 1) == 1 ? j : -1;
+        }
+    }
+    return -1;
+}
+
 
 
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
@@ -2902,6 +2946,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    if (node->op == GGML_OP_PAD && qsa_pad_skip_match(cgraph, i) > 0) {
+        ggml_tensor * view = cgraph->nodes[i + 1];
+        view->data = (char *) node->src[0]->data + ((char *) view->data - (char *) node->data);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_INFO("%s: GGML_HIP_QSA_PAD_SKIP, the attention reads %s in place of its unpadded copy\n", __func__,
+                          node->src[0]->name);
+        }
+        return 1;
+    }
+
     if (node->op == GGML_OP_CONCAT) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
             return n;
@@ -3599,6 +3655,10 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        const int fa = qsa_pad_skip_match(cgraph, i);
+        if (fa > 0) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[fa]);
+        }
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
