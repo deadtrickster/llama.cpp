@@ -739,8 +739,31 @@ Not enabled; the operator decides. Gate replies and speed with them on are not m
 - With a prediction the greedy text of one edit differed between two reps (verify shapes change the rounding).
 - Default off and not deployed: `--spec-copy-prompt`, `LLAMA_DFLASH_INJECT_BATCH`, `LLAMA_MOE_OEA`, `LLAMA_MOE_TOPP`.
 - FP8 KV not built (operator ruling).
-- Left: split sequence ids on fresh loads (`--seq-pack-all`, next), OEA speed, the eval subset (the 12-19 eval ran
-  4 h, not cheap).
+- The eval subset was not run: the 12-19 quant eval ran 4 h, not cheap.
+
+### `--seq-pack-all` (default off; deployed)
+
+Fresh loads split 2 streams onto non-adjacent ids. A resident conversation matched weakly (f_sim 0.119, f_keep 0.008)
+is re-seated on its own id, and the seat the second request gets by LRU keeps its id; `--seq-pack` only steers ids
+that `seq_id_acquire` hands out, and `--seq-relocate` only the LCP-match path. `--seq-pack-all` checks the seated id
+after every path and, when it splits the running ids, moves the task to a free id beside them (a finished
+conversation on such an id goes to the prompt cache first; a sequence with state goes through the prompt cache).
+`[seq-split]` logs the rounds whose generating ids are not consecutive (every 256th).
+
+Six fresh loads of deploy-4 (`loads.sh`, alternating off/on, conc 2/3/4 two reps each, production flags):
+
+| | code 2 / 3 / 4 | prose 2 / 3 / 4 | split rounds per load |
+|---|---|---|---|
+| off | 127-140 (51-58 ms rounds, 3 of 3 loads) / 169-250 / 242-278 | 120-138 / 135-160 / 169-179 | 257+ |
+| on | 186-223 (32-40 ms) / 229-255 / 244-271 | 119-138 / 136-154 / 161-183 | 1 (a seat still prefilling) |
+
+Gates as production on deploy-4, 0 `failed to restore`, restore-equivalence 14/14.
+
+### Deployed
+
+`zz-sx-batch2.conf` = deploy-4 (`488d046fa`, pushed to glm-all as a fast-forward), `GGML_CUDA_MOE_GROUPED=1`,
+`--spec-copy`, `--seq-pack-all`. Production gates caf87a5cbc6d / 7dafc97b1cc7 with the same top-5, 0 `failed to
+restore`. Rollback: remove `zz-sx-batch2.conf`, daemon-reload, restart.
 
 ## Integration 2: strix-rel24 (2026-12-20)
 
