@@ -2560,6 +2560,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         static const bool group_equal_env = getenv("LLAMA_MTP_GROUP_EQUAL") != nullptr &&
                                             atoi(getenv("LLAMA_MTP_GROUP_EQUAL")) != 0;
         const bool group_equal = group_equal_env && n_drafting > 1;
+        // LLAMA_MTP_GROUP_DEPTH="d1,d2,...": with k sequences drafting, each drafts at most dk (the last entry for
+        // more). A verify of k x (d + 1) rows reads more distinct experts as k grows, so a shallower draft pays sooner
+        static const std::vector<int> group_depth_tab = [] {
+            std::vector<int> v;
+            const char * e = getenv("LLAMA_MTP_GROUP_DEPTH");
+            for (const char * p = e; p != nullptr && *p != '\0';) {
+                v.push_back(atoi(p));
+                p = strchr(p, ',');
+                p = p != nullptr ? p + 1 : nullptr;
+            }
+            return v;
+        }();
+        const int group_cap = group_depth_tab.empty() ? 0
+                                                      : group_depth_tab[std::min<size_t>(n_drafting, group_depth_tab.size()) - 1];
 
         int i = 0;
 
@@ -2661,7 +2675,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // the caller may cap this step's draft per sequence (--spec-adaptive-n-max); dp.n_max <= 0 is no cap
-                if (gate_stop || params.n_max <= (int) result.size() ||
+                if (gate_stop || params.n_max <= (int) result.size() || (group_cap > 0 && group_cap <= (int) result.size()) ||
                     (gate.deep_n > 0 && dp.pos0 >= gate.deep_ctx && gate.deep_n <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
