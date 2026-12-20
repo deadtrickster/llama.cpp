@@ -12450,8 +12450,9 @@ private:
                     }
 
                     // the next chunk of this prompt, so a lazily read embedding table can gather its rows while
-                    // this batch runs; 16 tokens before it carry the n-gram predecessors
-                    if (!input_tokens.has_mtmd && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                    // this batch runs; 16 tokens before it carry the n-gram predecessors. has_mtmd only says a
+                    // projector is loaded; a prompt with media keeps the inline gather (positions != indices)
+                    if (!input_tokens.has_media() && slot.prompt.n_tokens() < slot.task->n_tokens()) {
                         const int32_t p_next = slot.prompt.n_tokens();
                         const int32_t p_lead = std::max<int32_t>(0, p_next - 16);
                         const int32_t p_end  = std::min<int32_t>(slot.task->n_tokens(), p_next + n_batch);
