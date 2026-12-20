@@ -289,6 +289,7 @@ class ServerProcess:
     checkpoint_min_step: int | None = None
     checkpoint_grid: int | None = None
     checkpoint_no_sliver: bool | None = None
+    checkpoint_tip_ubatch: bool | None = None
     cache_disk: int | None = None
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None
@@ -673,6 +674,8 @@ class ServerProcess:
             server_args.extend(["--checkpoint-grid", self.checkpoint_grid])
         if self.checkpoint_no_sliver:
             server_args.append("--checkpoint-no-sliver")
+        if self.checkpoint_tip_ubatch:
+            server_args.append("--checkpoint-tip-ubatch")
         if self.cache_spill_seconds is not None:
             server_args.extend(["--cache-spill-seconds", self.cache_spill_seconds])
         if self.cache_disk is not None:

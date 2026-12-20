@@ -12880,9 +12880,12 @@ private:
                                 }
                             }
 
+                            // [tip-ubatch] capped by n_ubatch, so a batch of several ubatches cuts the tip where
+                            // -b = -ub does and the ubatch partition stays the same
+                            const int n_tip_cap = params_base.checkpoint_tip_ubatch ? std::min<int>(n_batch, n_ubatch) : n_batch;
                             bool should_break = false;
                             for (int i = 0; i < n_offsets; i++) {
-                                const int n_last = std::min(n_batch, checkpoint_offsets[i]);
+                                const int n_last = std::min(n_tip_cap, checkpoint_offsets[i]);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
                                     break;
