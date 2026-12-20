@@ -2099,6 +2099,29 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+
+            // [spec-depth] LLAMA_SPEC_DEPTH_STATS=1: accepted / drafted per draft position, and the conditional
+            // acceptance of each position given the one before it was accepted
+            static const bool depth_stats = [] {
+                const char * e = getenv("LLAMA_SPEC_DEPTH_STATS");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            if (depth_stats) {
+                std::string line;
+                uint64_t prev_acc = 0;
+                for (size_t i = 0; i < n_accepted_per_pos.size(); ++i) {
+                    const uint64_t acc = n_accepted_per_pos[i];
+                    const uint64_t att = i < n_draft_pos_attempt.size() ? n_draft_pos_attempt[i] : 0;
+                    // the position is offered only after the one before it was drafted; conditional on acceptance
+                    // of the previous one it is acc / prev_acc when every accepted prefix is extended
+                    line += string_format(" d%zu %llu/%llu", i + 1, (unsigned long long) acc, (unsigned long long) att);
+                    if (i > 0 && prev_acc > 0) {
+                        line += string_format(" (%.3f)", (double) acc / (double) prev_acc);
+                    }
+                    prev_acc = acc;
+                }
+                SLT_INF(*this, "[spec-depth] accepted/drafted per position:%s\n", line.c_str());
+            }
         }
 
         common_speculative_print_stats(spec);
@@ -13488,10 +13511,55 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
+    // [lm-head-2stage] a two-stage head leaves all but the screen's best rows at -1e30, which is exact for a sampler
+    // that reads at most the top 20 logits first: no grammar, bias, logprobs, penalties or whole-vocab samplers
+    static bool lm_head_2stage_slot_ok(const server_slot & slot) {
+        if (!slot.task) {
+            return true;
+        }
+        const common_params_sampling & sp = slot.task->params.sampling;
+        if (sp.n_probs > 0 || !sp.grammar.empty() || !sp.logit_bias.empty() || sp.mirostat != 0 || sp.top_n_sigma >= 0.0f ||
+                sp.xtc_probability > 0.0f || sp.dry_multiplier != 0.0f ||
+                (sp.penalty_last_n != 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))) {
+            return false;
+        }
+        if (sp.temp <= 0.0f) {
+            return true;
+        }
+        if (sp.top_k < 1 || sp.top_k > 20) {
+            return false;
+        }
+        // top-k must be the first sampler that reads the distribution
+        for (const auto t : sp.samplers) {
+            if (t == COMMON_SAMPLER_TYPE_TOP_K) {
+                return true;
+            }
+            if (t != COMMON_SAMPLER_TYPE_PENALTIES && t != COMMON_SAMPLER_TYPE_DRY && t != COMMON_SAMPLER_TYPE_TOP_N_SIGMA) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    void lm_head_2stage_select() {
+        if (ctx_tgt == nullptr) {
+            return;
+        }
+        bool allow = true;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !lm_head_2stage_slot_ok(slot)) {
+                allow = false;
+                break;
+            }
+        }
+        llama_set_lm_head_2stage(ctx_tgt, allow);
+    }
+
     bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
+        lm_head_2stage_select();
 
         if (batch.size() == 0) {
             SRV_WRN("%s", "no tokens to decode\n");
@@ -14068,7 +14136,12 @@ private:
                 }
             }
 
-            if (params_base.speculative.draft.cost_depth_max > 0) {
+            // [spec-depth] LLAMA_SPEC_DEPTH_STATS counts the offers too, for the per-position line at task end
+            static const bool depth_stats = [] {
+                const char * e = getenv("LLAMA_SPEC_DEPTH_STATS");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            if (params_base.speculative.draft.cost_depth_max > 0 || depth_stats) {
                 if (slot.n_draft_pos_attempt.size() < n_accepted_per_pos.size()) {
                     slot.n_draft_pos_attempt.resize(n_accepted_per_pos.size(), 0);
                 }
