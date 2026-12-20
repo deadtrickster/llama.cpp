@@ -724,7 +724,7 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
 constexpr int UM_T = 256, UM_D = 16, UM_HC = 4;
 
 // TPB (GGML_HIP_HC_UPMIX_TPB): a block keeps its weight tile for TPB consecutive 256-token tiles
-template <int K, bool SKIP, bool PF = false, int TPB = 1>
+template <int K, bool SKIP, bool PF = false, int TPB = 1, int DIAG = 0>
 __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restrict__ X, int ldx,
         const block_q8_0 * __restrict__ W, int n_embd, const float * __restrict__ XN, int64_t sxn1, int64_t sxn2,
         float * __restrict__ Y, int64_t ldy, int M, float scale, const float * __restrict__ rs,
@@ -769,11 +769,13 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
     f8 acc[UM_HC];
 #pragma unroll
     for (int c = 0; c < UM_HC; ++c) acc[c] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (DIAG != 2) {
 #pragma unroll
     for (int ks = 0; ks < K; ks += 16) {
         const h16 a = d16_frag(arow + ks);
 #pragma unroll
         for (int c = 0; c < UM_HC; ++c) acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, d16_frag(&sB[c * UM_D + l16][ks]), acc[c]);
+    }
     }
     const int d = d0 + l16;
 #pragma unroll
@@ -785,7 +787,7 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
 #pragma unroll
         for (int c = 0; c < UM_HC; ++c) {
             // SKIP: XN is the residual R, and xn = (rs * R) * w_norm as the fused norm computes it
-            const float xs = PF ? xp[e][c] : xr[c * sxn1];
+            const float xs = DIAG == 1 ? 1.0f : PF ? xp[e][c] : xr[c * sxn1];
             const float xv = SKIP ? (rs[(int64_t) t * UM_HC + c] * xs) * wn[(int64_t) c * n_embd + d] : xs;
             sum += xv * (1.0f / (1.0f + expf(-acc[c][e])));
         }
@@ -1452,7 +1454,10 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
         ggml_cuda_hc_xn_set(ctx.device, {});
     } else {
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
-        auto k = pf ? kernel_hc_upmix<320, false, true> : tpb == 2 ? kernel_hc_upmix<320, false, false, 2>
+        // GGML_HIP_HC_UPMIX_DIAG=1|2 (timing only, wrong results): no XN reads | no WMMA
+        static const int diag = getenv("GGML_HIP_HC_UPMIX_DIAG") ? atoi(getenv("GGML_HIP_HC_UPMIX_DIAG")) : 0;
+        auto k = diag == 1 ? kernel_hc_upmix<320, false, false, 1, 1> : diag == 2 ? kernel_hc_upmix<320, false, false, 1, 2>
+               : pf ? kernel_hc_upmix<320, false, true> : tpb == 2 ? kernel_hc_upmix<320, false, false, 2>
                : tpb == 4 ? kernel_hc_upmix<320, false, false, 4> : tpb == 8 ? kernel_hc_upmix<320, false, false, 8>
                : kernel_hc_upmix<320, false, false>;
         k<<<grid, 512, 0, stream>>>(
