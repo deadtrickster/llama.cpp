@@ -294,6 +294,14 @@ struct llama_memory_i {
         GGML_ABORT("%s: state spans are not supported by this memory backend", __func__);
     }
 
+    // n consecutive windows [p0 + i*win, p0 + (i+1)*win), window i into ios[i], each byte for byte what
+    // state_write_span writes for it. A wrapper forwards to its parts so each part walks its cells once
+    virtual void state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+        for (uint32_t i = 0; i < n; ++i) {
+            state_write_span(*ios[i], seq_id, p0 + (llama_pos) i * win, p0 + (llama_pos) (i + 1) * win);
+        }
+    }
+
     // [wear] walk this memory's section of a whole single-sequence blob in state_write() order, recording where the
     // rows are, so a window of a state that left its seat can be written as a span. false: not walkable
     virtual bool state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {

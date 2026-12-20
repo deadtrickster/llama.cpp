@@ -373,6 +373,14 @@ void llama_memory_hybrid_idx::state_write_span(llama_io_write_i & io, llama_seq_
     }
 }
 
+void llama_memory_hybrid_idx::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+    llama_memory_hybrid::state_write_spans(ios, n, seq_id, p0, win);
+
+    if (mem_idx) {
+        mem_idx->state_write_spans(ios, n, seq_id, p0, win);
+    }
+}
+
 void llama_memory_hybrid_idx::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
     // [TAG_HYBRID_IDX_SINFO] the indexer adopts the attention cache's cells for these rows: two find_slot calls
     // over the same window agree only while both caches see the same occupancy, which a restore cannot promise

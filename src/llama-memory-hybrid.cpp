@@ -368,6 +368,14 @@ void llama_memory_hybrid::state_write_span(llama_io_write_i & io, llama_seq_id s
     }
 }
 
+void llama_memory_hybrid::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+    mem_attn->state_write_spans(ios, n, seq_id, p0, win);
+
+    if (mem_idx) {
+        mem_idx->state_write_spans(ios, n, seq_id, p0, win);
+    }
+}
+
 void llama_memory_hybrid::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
     try {
         mem_attn->state_read_span(io, seq_id);

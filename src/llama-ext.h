@@ -209,6 +209,11 @@ LLAMA_API size_t llama_state_seq_get_size_span(struct llama_context * ctx, llama
 // write that span into dst; returns the bytes written, 0 on error
 LLAMA_API size_t llama_state_seq_get_data_span(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
+// n consecutive windows [p0 + i*win, p0 + (i+1)*win) at once, each window's bytes those of the call above, with one
+// walk of the cells. dsts == nullptr: sizes[i] gets window i's size. Otherwise window i is written to dsts[i], which
+// holds sizes[i] bytes; false when any window does not come out at exactly that size
+LLAMA_API bool llama_state_seq_get_spans(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts);
+
 // add the rows of a span written by the call above to seq_id, leaving the rows it already holds in place.
 // returns the bytes consumed, 0 on error; on error only this span's rows are rolled back, the conversation stays
 LLAMA_API size_t llama_state_seq_set_data_span(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
