@@ -2097,6 +2097,85 @@ struct test_ssm_conv_state_direct : public test_case {
     }
 };
 
+// qwen4exp GDN input: the qkv Q8_0 MUL_MAT, the state-form SSM_CONV over its rows and the SILU, which
+// GGML_HIP_GDN_INPROJ_CONV runs as one GEMM with the conv in its epilogue plus a kernel for the 64-token span edges
+// and the cells. The cells are part of the output.
+struct test_gdn_inproj_conv : public test_case {
+    const int64_t C;
+    const int64_t K_in;
+    const int64_t n_t;
+    const int64_t n_s;
+    const int64_t n_hist; // 0: time-major past
+    const int64_t n_d;
+    const bool    alias;  // the cells are the row past is read from
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_INPROJ_CONV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // the Q8_0 GEMM rounds activations differently on each backend, as in the MUL_MAT cases
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override {
+        return VARS_TO_STR7(C, K_in, n_t, n_s, n_hist, n_d, alias);
+    }
+
+    test_gdn_inproj_conv(int64_t C = 10240, int64_t K_in = 2560, int64_t n_t = 4096, int64_t n_s = 1,
+            int64_t n_hist = 8, int64_t n_d = 3, bool alias = true)
+        : C(C), K_in(K_in), n_t(n_t), n_s(n_s), n_hist(n_hist), n_d(n_d), alias(alias) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t P = 3;
+
+        ggml_tensor * wqkv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K_in, C);
+        ggml_tensor * inp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, n_t*n_s);
+        ggml_tensor * qkv  = ggml_mul_mat(ctx, wqkv, inp);
+        ggml_tensor * x    = ggml_reshape_3d(ctx, qkv, C, n_t, n_s);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+
+        ggml_tensor * past;
+        ggml_tensor * cell;
+        ggml_tensor * idx = nullptr;
+        if (n_hist > 0) {
+            const int64_t n_rows = alias ? n_hist : n_hist + n_d;
+            ggml_tensor * cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_rows, n_s);
+            past = ggml_view_3d(ctx, cache, C, n_hist, n_s, cache->nb[1], cache->nb[2], 0);
+            cell = ggml_view_3d(ctx, cache, C, n_d, n_s, cache->nb[1], cache->nb[2], alias ? 0 : n_hist*C*sizeof(float));
+            idx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, P, n_s);
+        } else {
+            cell = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, P, C, n_s);
+            past = alias ? cell : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, P, C, n_s);
+        }
+
+        ggml_tensor * y = ggml_silu(ctx, ggml_ssm_conv_state(ctx, x, w, past, idx, cell));
+
+        ggml_tensor * cells = ggml_cpy(ctx, cell, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cell->ne[0], cell->ne[1], cell->ne[2]));
+        return ggml_concat(ctx,
+                ggml_reshape_1d(ctx, y, ggml_nelements(y)),
+                ggml_reshape_1d(ctx, cells, ggml_nelements(cells)), 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int64_t P = 3;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<int32_t> data(ggml_nelements(t), 0);
+            for (int64_t s = 0; s < t->ne[1]; ++s) {
+                for (int64_t j = 0; j < t->ne[0]; ++j) {
+                    data[j + t->ne[0]*s] = (int32_t) ((s + j) % (n_hist - P + 1));
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -5696,6 +5775,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_conv_state_direct(GGML_TYPE_F32, {10240, 515, 1, 1}, 4, 0, 0, true, false));       // qwen4exp prefill, state row
     test_cases.emplace_back(new test_ssm_conv_state_direct(GGML_TYPE_F32, {10240, 515, 1, 1}, 4, 8, 3, true, false));       // + replay, commit
     test_cases.emplace_back(new test_ssm_conv_state_direct(GGML_TYPE_F32, {10240, 5,   1, 1}, 4, 8, 8, true, false));       // decode, keep
+    // qwen4exp's qkv projection with the conv: ub 4096, the 2048 prefill chunk, a span-partial 515, two spans plus two,
+    // one span, both state layouts; two sequences and a short ubatch stay unfused
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 4096, 1, 8, 3, true));
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 2048, 1, 8, 3, true));
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 515,  1, 0, 3, true));
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 130,  1, 8, 3, false));
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 64,   1, 0, 3, false));
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 96,   2, 8, 3, true));
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 5,    1, 8, 8, true));
     // the production graph silus the conv output: {SSM_CONV, UNARY} fuses and the kernel writes silu itself
     test_cases.emplace_back(new test_ssm_conv_state_direct(GGML_TYPE_F32, {10240, 515, 1, 1}, 4, 0, 0, true, false, true));
     test_cases.emplace_back(new test_ssm_conv_state_direct(GGML_TYPE_F32, {10240, 5,   1, 1}, 4, 8, 8, true, false, true));
@@ -6373,6 +6461,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
     // ik/strix-prefill at -ub 4096: GGML_HIP_HC_NI_PREFETCH, GGML_CUDA_NORM_GATE, GGML_HIP_QSA_UNION_GATE (32k, 1024 groups)
     test_cases.emplace_back(new test_hc_norm_inject(2560, 4096, true));
+    // ik/strix-gdn-fuse at -ub 4096: GGML_HIP_GDN_INPROJ_CONV (the qkv GEMM, the conv and silu), production replay layout
+    test_cases.emplace_back(new test_gdn_inproj_conv(10240, 2560, 4096, 1, 8, 3, true));
     test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 4*2304, 4, 1024, GGML_TYPE_F16, false, false, false, 512, 4096));
     // GGML_CUDA_QSA_SPARSE_IDS at darwin's decode shape: the same graph with and without the marked
