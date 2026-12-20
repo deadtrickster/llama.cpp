@@ -365,6 +365,10 @@ struct common_params_speculative_draft {
     // each of k generating sequences drafts at most rows/k - 1 tokens
     int32_t group_rows = 0;
 
+    // [spec-group-depth] one draft depth for all generating sequences, chosen each round from their acceptance and
+    // a round price (LLAMA_SPEC_GROUP_COST=c0,c_row,c_draft ms), see --spec-group-depth
+    bool group_depth = false;
+
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 

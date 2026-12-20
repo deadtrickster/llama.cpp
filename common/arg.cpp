@@ -5538,6 +5538,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GROUP_ROWS"));
     add_opt(common_arg(
+        {"--spec-group-depth"},
+        string_format("[spec] every generating sequence drafts the same depth, 0 to --spec-draft-n-max, chosen each round "
+            "for the most expected tokens per ms of the group's round (default: %s). Equal depths keep the verify in "
+            "one ubatch; depth 0 skips the draft pass when the group's acceptance does not pay for the rows. Round "
+            "price in ms: LLAMA_SPEC_GROUP_COST=c0,c_row,c_draft (default 15,2.9,2.3)",
+            params.speculative.draft.group_depth ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.speculative.draft.group_depth = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GROUP_DEPTH"));
+    add_opt(common_arg(
         {"--spec-cost-depth"}, "N",
         string_format("[spec] choose each round's draft depth by measured tokens per ms over 1..min(N, --spec-draft-n-max), "
             "0 = off (default: %d). A per-round cost table is filled from the measured draft and verify time of each "
