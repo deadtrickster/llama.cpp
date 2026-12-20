@@ -2275,9 +2275,68 @@ static int ggml_cuda_next_real_node(const ggml_cgraph * cgraph, int j) {
     return j;
 }
 
+// [gdn-dec8] whether the gathers at gi[0..2] feed only the gdn at gdn_idx: every reader of a gather, directly or
+// through views, is in [lo, gdn_idx] and is a view, an empty node or the gdn. Then skipping them is dead code.
+static bool ggml_cuda_gdn_dec8_gathers_dead(const ggml_cgraph * cgraph, int lo, int gdn_idx, const int gi[3]) {
+    constexpr int max_r = 64;
+    int r[max_r];
+    int n_r = 0;
+    const auto in_r = [&](const ggml_tensor * t) {
+        for (int k = 0; k < n_r; ++k) {
+            if (cgraph->nodes[r[k]] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int j = lo; j < gdn_idx; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        const bool gather = j == gi[0] || j == gi[1] || j == gi[2];
+        const bool view   = !ggml_is_empty(t) && ggml_cuda_is_view_or_noop(t) && (in_r(t->view_src) || in_r(t->src[0]));
+        if (gather || view) {
+            if (n_r == max_r) {
+                return false;
+            }
+            r[n_r++] = j;
+        }
+    }
+    for (int k = 0; k < n_r; ++k) {
+        const ggml_tensor * x = cgraph->nodes[r[k]];
+        int uses = 0;
+        for (int j = lo; j <= gdn_idx; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            int n_src = 0;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                n_src += t->src[s] == x;
+            }
+            if (n_src > 0 && j != gdn_idx && !ggml_is_empty(t) && !in_r(t)) {
+                return false;
+            }
+            uses += n_src;
+        }
+        if (uses != ggml_node_get_use_count(cgraph, r[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // [gdn-dec8] the group of ggml_cuda_try_fuse_gdn_prologue at a verify width, with the gated norm of the output
 // (build_norm_gated) after it: VIEW(gdn) -> RMS_NORM -> MUL(w), SIGMOID(z) -> MUL. One kernel instead of three.
-static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// Entered at the first of the gathers of the pending rows (build_recurrent_attn_replay), the group also takes them:
+// the kernel then reads the pending rows of the cells in place and orders its stores after the reads.
+static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int entry) {
+    // the gathers sit right before the prologue run (ggml_cuda_gather_gdn_prologue moves it to the gdn)
+    int i = entry;
+    if (cgraph->nodes[entry]->op == GGML_OP_GET_ROWS) {
+        while (i < cgraph->n_nodes && (ggml_cuda_is_view_or_noop(cgraph->nodes[i]) || cgraph->nodes[i]->op == GGML_OP_GET_ROWS)) {
+            ++i;
+        }
+        if (i >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+            return 0;
+        }
+    }
+
     ggml_cuda_gdn_prologue_match m;
     const char * why = nullptr;
     if (!ggml_cuda_match_gdn_prologue(cuda_ctx, cgraph, i, m, &why)) {
@@ -2407,6 +2466,39 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
     const ggml_tensor * pgb = gdn->src[8];
     const int n_pend = ggml_get_op_params_i32(gdn, 1);
 
+    // in place: the three gathers are in [entry, i), they read the rows the stores write, and the state is read from
+    // the cache (llama_memory_recurrent_context::get_rs_in_place: then the gathered rows are the cells of the ubatch)
+    bool in_place = false;
+    if (entry < i) {
+        const int gdn_idx = i + 9;
+        int gi[3] = { -1, -1, -1 };
+        bool ok = ggml_cuda_view_root(gdn->src[5])->op == GGML_OP_NONE;
+        for (int s = 0; s < 3 && ok; ++s) {
+            const ggml_tensor * g = ggml_cuda_view_root(gdn->src[6 + s]);
+            gi[s] = g->op == GGML_OP_GET_ROWS ? ggml_cuda_node_idx(cgraph, g, entry, i) : -1;
+            ok = gi[s] >= 0 && g->type == GGML_TYPE_F32 && g->src[0]->type == GGML_TYPE_F32 && g->src[1]->type == GGML_TYPE_I32;
+            if (ok) {
+                // the stores of this input write into the rows the gather reads
+                const ggml_tensor * rows = ggml_cuda_view_root(g->src[0]);
+                const char *        lo   = (const char *) rows->data;
+                const char *        hi   = lo + ggml_nbytes(rows);
+                for (int c : s == 2 ? std::initializer_list<int>{ 2, 3 } : std::initializer_list<int>{ s }) {
+                    const char * d = (const char *) m.cache.in_dst[c];
+                    ok = ok && rows->op == GGML_OP_NONE && d >= lo && d < hi &&
+                         (int64_t) g->src[0]->nb[1] == m.cache.in_nb3[c]*(int64_t) sizeof(float);
+                }
+            }
+        }
+        if (gi[0] < 0 || gi[0] != entry) {
+            return 0; // not the gathers of this gdn: they run, and the group is tried again at the prologue
+        }
+        if (!ok || !ggml_cuda_gdn_dec8_gathers_dead(cgraph, entry, gdn_idx, gi)) {
+            ggml_cuda_gdn_dec8_no("the pending gathers are not in place or are read outside the gdn");
+            return 0;
+        }
+        in_place = true;
+    }
+
     ggml_cuda_gdn_dec8_args a = {};
     a.q        = m.pro.q;
     a.k        = m.pro.k;
@@ -2434,25 +2526,46 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
     a.H_k       = (int) q->ne[1];
     a.n_tokens  = (int) n_tokens;
 
-    a.pk    = (const float *) pk->data;
-    a.pv    = (const float *) pv->data;
-    a.pg    = (const float *) pgb->data;
-    a.pb    = (const float *) pgb->data + n_pend*(pgb->nb[2]/sizeof(float));
     a.n_rep = (const int32_t *) gdn->src[9]->data;
-    a.pk1   = pk->nb[1]/sizeof(float);
-    a.pk2   = pk->nb[2]/sizeof(float);
-    a.pk3   = pk->nb[3]/sizeof(float);
-    a.pv1   = pv->nb[1]/sizeof(float);
-    a.pv2   = pv->nb[2]/sizeof(float);
-    a.pv3   = pv->nb[3]/sizeof(float);
-    a.pg1   = pgb->nb[1]/sizeof(float);
-    a.pg2   = pgb->nb[2]/sizeof(float);
-    a.pg3   = pgb->nb[3]/sizeof(float);
     a.keep  = ggml_get_op_params_i32(gdn, 2) != 0;
     for (int c = 0; c < 4; ++c) {
         a.st[c]  = m.cache.in_dst[c];
         a.st2[c] = m.cache.in_nb2[c];
         a.st3[c] = m.cache.in_nb3[c];
+    }
+    if (in_place) {
+        // the rows of the cells, with the layout the stores write
+        a.pk  = a.st[0];
+        a.pv  = a.st[1];
+        a.pg  = a.st[2];
+        a.pb  = a.st[3];
+        a.pk1 = S;
+        a.pk2 = a.st2[0];
+        a.pk3 = a.st3[0];
+        a.pv1 = S;
+        a.pv2 = a.st2[1];
+        a.pv3 = a.st3[1];
+        a.pg1 = 1;
+        a.pg2 = a.st2[2];
+        a.pg3 = a.st3[2];
+        if (a.st2[3] != a.st2[2] || a.st3[3] != a.st3[2]) {
+            ggml_cuda_gdn_dec8_no("the pending gates and betas have different strides");
+            return 0;
+        }
+    } else {
+        a.pk  = (const float *) pk->data;
+        a.pv  = (const float *) pv->data;
+        a.pg  = (const float *) pgb->data;
+        a.pb  = (const float *) pgb->data + n_pend*(pgb->nb[2]/sizeof(float));
+        a.pk1 = pk->nb[1]/sizeof(float);
+        a.pk2 = pk->nb[2]/sizeof(float);
+        a.pk3 = pk->nb[3]/sizeof(float);
+        a.pv1 = pv->nb[1]/sizeof(float);
+        a.pv2 = pv->nb[2]/sizeof(float);
+        a.pv3 = pv->nb[3]/sizeof(float);
+        a.pg1 = pgb->nb[1]/sizeof(float);
+        a.pg2 = pgb->nb[2]/sizeof(float);
+        a.pg3 = pgb->nb[3]/sizeof(float);
     }
 
     a.attn     = (float *) gdn->data;
@@ -2464,7 +2577,7 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
     a.w        = (const float *) w->data;
     a.eps_norm = ggml_get_op_params_f32(rn, 0);
 
-    if (!ggml_cuda_gdn_dec8_launch(*cuda_ctx, a, (int) n_seqs)) {
+    if (!ggml_cuda_gdn_dec8_launch(*cuda_ctx, a, (int) n_seqs, in_place)) {
         ggml_cuda_gdn_dec8_no("the device is not wave32, or no counter slot is free for this stream");
         return 0;
     }
@@ -2475,12 +2588,17 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
         GGML_LOG_INFO("[gdn-dec8] GGML_HIP_GDN_DEC8 engaged: %lld tokens x %lld heads, %lld seqs, gated norm fused\n",
                       (long long) n_tokens, (long long) H, (long long) n_seqs);
     }
+    static bool said_in_place = false;
+    if (in_place && !said_in_place) {
+        said_in_place = true;
+        GGML_LOG_INFO("[gdn-dec8] the pending rows are read in place, their gathers are skipped\n");
+    }
 
     int last = last_group;
     for (int k = 0; k < 5; ++k) {
         last = std::max(last, ext_idx[k]);
     }
-    return last - i;
+    return last - entry;
 }
 
 // gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
@@ -3278,6 +3396,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
+        if (ggml_cuda_gdn_dec8_enabled()) {
+            if (int n = ggml_cuda_try_fuse_gdn_dec8(cuda_ctx, cgraph, i)) {
+                return n;
+            }
+        }
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }
