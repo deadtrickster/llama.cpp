@@ -724,11 +724,13 @@ __global__ void __launch_bounds__(256) kernel_dotn(const float * __restrict__ W,
 constexpr int UM_T = 256, UM_D = 16, UM_HC = 4;
 
 // TPB (GGML_HIP_HC_UPMIX_TPB): a block keeps its weight tile for TPB consecutive 256-token tiles
-template <int K, bool SKIP, bool PF = false, int TPB = 1, int DIAG = 0>
+// XNM (GGML_HIP_HC_UPMIX_XN): 1 = xn from f16 rows XH [M][4*n_embd], 2 = from the tiled Q8 copy XQ
+template <int K, bool SKIP, bool PF = false, int TPB = 1, int DIAG = 0, int XNM = 0>
 __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restrict__ X, int ldx,
         const block_q8_0 * __restrict__ W, int n_embd, const float * __restrict__ XN, int64_t sxn1, int64_t sxn2,
         float * __restrict__ Y, int64_t ldy, int M, float scale, const float * __restrict__ rs,
-        const float * __restrict__ wn) {
+        const float * __restrict__ wn, const _Float16 * __restrict__ XH = nullptr,
+        const int8_t * __restrict__ XQ = nullptr) {
 #if DENSE_F16_GFX11
     constexpr int LD = K + 8, BPR = K / 32;
     __shared__ __align__(16) _Float16 sB[UM_HC * UM_D][LD];
@@ -787,8 +789,18 @@ __global__ void __launch_bounds__(512) kernel_hc_upmix(const _Float16 * __restri
 #pragma unroll
         for (int c = 0; c < UM_HC; ++c) {
             // SKIP: XN is the residual R, and xn = (rs * R) * w_norm as the fused norm computes it
-            const float xs = DIAG == 1 ? 1.0f : PF ? xp[e][c] : xr[c * sxn1];
-            const float xv = SKIP ? (rs[(int64_t) t * UM_HC + c] * xs) * wn[(int64_t) c * n_embd + d] : xs;
+            float xv;
+            if constexpr (XNM == 1) {
+                xv = (float) XH[(int64_t) t * (UM_HC * n_embd) + c * n_embd + d];
+            } else if constexpr (XNM == 2) {
+                // tile (t/16, e/32) of 576 bytes: two 256-byte halves of 16 tokens x 16 codes, then 16 F32 scales
+                const int     ei = c * n_embd + d, pos = ei & 31;
+                const int8_t * tq = XQ + ((int64_t) (t >> 4) * (UM_HC * n_embd / 32) + (ei >> 5)) * 576;
+                xv = *(const float *) (tq + 512 + (t & 15) * 4) * (float) tq[(pos >> 4) * 256 + (t & 15) * 16 + (pos & 15)];
+            } else {
+                const float xs = DIAG == 1 ? 1.0f : PF ? xp[e][c] : xr[c * sxn1];
+                xv = SKIP ? (rs[(int64_t) t * UM_HC + c] * xs) * wn[(int64_t) c * n_embd + d] : xs;
+            }
             sum += xv * (1.0f / (1.0f + expf(-acc[c][e])));
         }
         Y[(int64_t) t * ldy + d] = scale * sum;
@@ -909,6 +921,30 @@ bool ggml_cuda_hc_xn_skip_on() {
     static const bool on = env_flag_on("GGML_HIP_HC_XN_SKIP") && env_flag_on("GGML_HIP_HC_UPMIX") &&
                            env_flag_on("GGML_HIP_HC_NORM_XF16") && strata_dense_enabled() && strata_dense_q8act();
     return on;
+}
+
+int ggml_cuda_hc_upmix_xn_mode() {
+    static const int m = [] {
+        const char * e = getenv("GGML_HIP_HC_UPMIX_XN");
+        const int v = e ? atoi(e) : 0;
+        return v == 1 || v == 2 ? v : 0;
+    }();
+    return m;
+}
+
+void * ggml_cuda_hc_xn_f16(ggml_backend_cuda_context & ctx, int64_t nt, int64_t k) {
+    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
+    const size_t need = (size_t) nt * (size_t) k * 2;
+    if (cap[ctx.device] < need) {
+        if (buf[ctx.device]) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(buf[ctx.device]));
+        }
+        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
+        cap[ctx.device] = need;
+    }
+    return buf[ctx.device];
 }
 
 static ggml_cuda_hc_xn_skip & hc_xn_slot(int device) {
@@ -1445,14 +1481,24 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
         GGML_ASSERT(sk->nt == M && sk->n_embd == n_embd);
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
         static const int diag = getenv("GGML_HIP_HC_UPMIX_DIAG") ? atoi(getenv("GGML_HIP_HC_UPMIX_DIAG")) : 0;
-        auto k = diag == 1 ? kernel_hc_upmix<320, true, false, 1, 1> : diag == 2 ? kernel_hc_upmix<320, true, false, 1, 2>
+        const int xnm = sk->x16 != nullptr ? 1 : sk->q8t != nullptr ? 2 : 0;
+        auto k = xnm == 1 ? kernel_hc_upmix<320, true, false, 1, 0, 1> : xnm == 2 ? kernel_hc_upmix<320, true, false, 1, 0, 2>
+               : diag == 1 ? kernel_hc_upmix<320, true, false, 1, 1> : diag == 2 ? kernel_hc_upmix<320, true, false, 1, 2>
                : pf ? kernel_hc_upmix<320, true, true> : tpb == 2 ? kernel_hc_upmix<320, true, false, 2>
                : tpb == 4 ? kernel_hc_upmix<320, true, false, 4> : tpb == 8 ? kernel_hc_upmix<320, true, false, 8>
                : kernel_hc_upmix<320, true, false>;
+        if (xnm != 0) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_INFO("%s: GGML_HIP_HC_UPMIX_XN=%d, the upmix reads xn as %s\n", __func__, xnm,
+                              xnm == 1 ? "f16 rows" : "the tiled Q8 copy");
+            }
+        }
         k<<<grid, 512, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 sk->R, sk->sr1, sk->sr2, (float *) pre->data, pre->nb[1] / sizeof(float), (int) M,
-                ggml_get_op_params_f32(pre, 0), sk->rs, sk->w);
+                ggml_get_op_params_f32(pre, 0), sk->rs, sk->w, (const _Float16 *) sk->x16, (const int8_t *) sk->q8t);
         ggml_cuda_hc_xn_set(ctx.device, {});
     } else {
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
@@ -1465,7 +1511,7 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
         k<<<grid, 512, 0, stream>>>(
                 (const _Float16 *) x_f16.get(), (int) ld, (const block_q8_0 *) src0->data, (int) n_embd,
                 (const float *) xn->data, xn->nb[1] / sizeof(float), xn->nb[2] / sizeof(float),
-                (float *) pre->data, pre->nb[1] / sizeof(float), (int) M, ggml_get_op_params_f32(pre, 0), nullptr, nullptr);
+                (float *) pre->data, pre->nb[1] / sizeof(float), (int) M, ggml_get_op_params_f32(pre, 0), nullptr, nullptr, nullptr, nullptr);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
