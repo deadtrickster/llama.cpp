@@ -2852,7 +2852,7 @@ static int ggml_cuda_try_fuse_qsa_sel(ggml_backend_cuda_context * cuda_ctx, ggml
     }
     ggml_tensor * li = cgraph->nodes[i];
     ggml_tensor * tk = cgraph->nodes[i + 1];
-    if (li->op != GGML_OP_LIGHTNING_INDEXER) {
+    if (li->op != GGML_OP_LIGHTNING_INDEXER || tk->op != GGML_OP_TOP_K || tk->src[0] != li) {
         return 0;
     }
     static int n_said = 0;
@@ -2863,9 +2863,6 @@ static int ggml_cuda_try_fuse_qsa_sel(ggml_backend_cuda_context * cuda_ctx, ggml
         }
         return 0;
     };
-    if (tk->op != GGML_OP_TOP_K || tk->src[0] != li) {
-        return decline("the next node is not its TOP_K");
-    }
     if (li->flags & GGML_TENSOR_FLAG_OUTPUT) {
         return decline("the score is a graph output");
     }
