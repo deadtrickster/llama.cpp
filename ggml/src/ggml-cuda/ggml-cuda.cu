@@ -29,6 +29,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/det-hash.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -3409,6 +3410,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    if (!use_cuda_graph) {
+                        ggml_cuda_det_hash_node(*cuda_ctx, cgraph->nodes[i + nodes_to_skip], i + nodes_to_skip);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3455,6 +3459,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     s.computed[i] = 1;
                 }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (!use_cuda_graph) {
+                    ggml_cuda_det_hash_node(*cuda_ctx, node, i);
+                }
                 if (node_timing) {
                     CUDA_CHECK(cudaEventRecord(s.ev[2 * (size_t) i + 1], cuda_ctx->stream()));
                 }
@@ -3469,6 +3476,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+        }
+
+        if (!use_cuda_graph) {
+            ggml_cuda_det_hash_flush(*cuda_ctx);
         }
 
         if (ggml_cuda_node_timing_on() && !use_cuda_graph) {
