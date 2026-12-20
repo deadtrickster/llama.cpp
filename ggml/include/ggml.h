@@ -418,6 +418,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_DSV4_HC_READ,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_MOE_ROUTE,
 
         GGML_OP_UNARY,
 
@@ -2645,6 +2646,27 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+#define GGML_MOE_ROUTE_MAX_USED 16
+
+    // [moe-route] rewrites a MoE routing. cand: I32 [n_cand, n_rows], each row's experts by descending selection
+    // score; probs: F32 [n_expert, n_rows], the unbiased scores the weights are taken from.
+    // out 0: I32 [n_used, n_rows] expert ids; out 1: F32 [1, n_used, n_rows] weights (normalized by their sum + 1e-20
+    // when norm is set). oea_keep > 0 (on at n_rows >= oea_min_rows): a row keeps its first oea_keep candidates and
+    // fills the other slots from its remaining candidates in rank order, those in the union of all rows' first
+    // oea_keep first. topp > 0: past the first topp_min, a row drops the slots after its weight sum reaches topp; a
+    // dropped slot repeats the row's first expert with weight 0 and the kept weights are scaled back to the full sum.
+    GGML_API struct ggml_tensor * ggml_moe_route(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cand,
+            struct ggml_tensor  * probs,
+            int                   n_used,
+            int                   out,
+            int                   oea_keep,
+            int                   oea_min_rows,
+            float                 topp,
+            int                   topp_min,
+            bool                  norm);
 
     // custom operators
 

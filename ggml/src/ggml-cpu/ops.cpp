@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "../ggml-moe-route.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -13215,5 +13216,50 @@ void ggml_compute_forward_lightning_indexer(
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }
+    }
+}
+
+// ggml_compute_forward_moe_route
+
+void ggml_compute_forward_moe_route(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * cand  = dst->src[0];
+    const ggml_tensor * probs = dst->src[1];
+
+    const int32_t n_used       = ggml_get_op_params_i32(dst, 0);
+    const int32_t out          = ggml_get_op_params_i32(dst, 1);
+    const int32_t oea_keep     = ggml_get_op_params_i32(dst, 2);
+    const int32_t oea_min_rows = ggml_get_op_params_i32(dst, 3);
+    const int32_t topp_min     = ggml_get_op_params_i32(dst, 4);
+    const bool    norm         = ggml_get_op_params_i32(dst, 5) != 0;
+    const float   topp         = ggml_get_op_params_f32(dst, 6);
+
+    const int64_t n_cand   = cand->ne[0];
+    const int64_t n_rows   = cand->ne[1];
+    const int64_t n_expert = probs->ne[0];
+
+    std::vector<uint32_t> uni;
+    const bool oea = oea_keep > 0 && n_rows >= oea_min_rows;
+    if (oea) {
+        uni.assign((n_expert + 31) / 32, 0u);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const int32_t * c = (const int32_t *) ((const char *) cand->data + r*cand->nb[1]);
+            for (int k = 0; k < oea_keep; ++k) {
+                if (c[k] >= 0 && c[k] < n_expert) {
+                    uni[c[k] >> 5] |= 1u << (c[k] & 31);
+                }
+            }
+        }
+    }
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const int32_t * c = (const int32_t *) ((const char *) cand->data + r*cand->nb[1]);
+        const float   * p = (const float *)   ((const char *) probs->data + r*probs->nb[1]);
+        int32_t * ids_out = out == 0 ? (int32_t *) ((char *) dst->data + r*dst->nb[1]) : nullptr;
+        float   * w_out   = out == 1 ? (float *)   ((char *) dst->data + r*dst->nb[2]) : nullptr;
+        ggml_moe_route_row(c, (int) n_cand, p, (int) n_expert, oea ? uni.data() : nullptr, n_used,
+                oea_keep, topp, topp_min, norm, ids_out, w_out);
     }
 }

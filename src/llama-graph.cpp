@@ -34,6 +34,40 @@
 
 // dedup helpers
 
+// [moe-route] LLAMA_MOE_OEA=keep,rank,min_rows and LLAMA_MOE_TOPP=p,min_kept: default-off routing changes for
+// DeepSeek V4, they change the model's math (see ggml_moe_route)
+struct llama_moe_route_cfg {
+    int   oea_keep     = 0;
+    int   oea_rank     = 0;
+    int   oea_min_rows = 0;
+    float topp         = 0.0f;
+    int   topp_min     = 1;
+
+    bool on() const { return oea_keep > 0 || topp > 0.0f; }
+};
+
+static const llama_moe_route_cfg & llama_moe_route_get() {
+    static const llama_moe_route_cfg cfg = []() {
+        llama_moe_route_cfg c;
+        if (const char * e = getenv("LLAMA_MOE_OEA")) {
+            if (sscanf(e, "%d,%d,%d", &c.oea_keep, &c.oea_rank, &c.oea_min_rows) != 3 || c.oea_keep <= 0) {
+                c.oea_keep = 0;
+            }
+        }
+        if (const char * e = getenv("LLAMA_MOE_TOPP")) {
+            if (sscanf(e, "%f,%d", &c.topp, &c.topp_min) < 1 || !(c.topp > 0.0f && c.topp < 1.0f)) {
+                c.topp = 0.0f;
+            }
+        }
+        if (c.on()) {
+            LLAMA_LOG_WARN("%s: MoE routing changed: OEA keep %d rank %d min rows %d, top-p %.3f min %d\n", __func__,
+                    c.oea_keep, c.oea_rank, c.oea_min_rows, (double) c.topp, c.topp_min);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
@@ -2766,7 +2800,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
-    if (selected_experts == nullptr) {
+    ggml_tensor * weights_routed   = nullptr;
+    const llama_moe_route_cfg & route = llama_moe_route_get();
+    if (selected_experts == nullptr && route.on() && (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) &&
+            gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT && hparams.n_expert_groups <= 1 &&
+            n_expert_used <= GGML_MOE_ROUTE_MAX_USED && route.oea_keep <= n_expert_used) {
+        const int64_t n_cand = std::min<int64_t>(n_expert, std::max<int64_t>(n_expert_used, route.oea_keep > 0 ? route.oea_rank : 0));
+        ggml_tensor * cand = ggml_argsort_top_k(ctx0, selection_probs, n_cand); // [n_cand, n_tokens]
+        cand = ggml_cont(ctx0, cand);
+        cb(cand, "ffn_moe_route_cand", il);
+        ggml_tensor * p2 = ggml_cont(ctx0, ggml_reshape_2d(ctx0, probs, n_expert, n_tokens));
+        selected_experts = ggml_moe_route(ctx0, cand, p2, n_expert_used, 0, route.oea_keep, route.oea_min_rows, route.topp, route.topp_min, norm_w);
+        weights_routed   = ggml_moe_route(ctx0, cand, p2, n_expert_used, 1, route.oea_keep, route.oea_min_rows, route.topp, route.topp_min, norm_w);
+    } else if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
@@ -2778,7 +2824,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    ggml_tensor * weights = weights_routed ? weights_routed : ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2795,7 +2841,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_softmax", il);
     }
 
-    if (norm_w) {
+    if (norm_w && !weights_routed) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
