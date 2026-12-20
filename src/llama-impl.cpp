@@ -12,6 +12,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -68,6 +69,42 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
     for (size_t i = 0; i < n_rows; ++i) {
         GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
         mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
+    }
+
+    // LLAMA_PREFETCH_TOUCH=N: N threads read one byte of every page of the rows before the graph runs, so a lazily
+    // read table comes in at queue depth N instead of one fault at a time inside the gather
+    static const int touch = [] {
+        const char * env = getenv("LLAMA_PREFETCH_TOUCH");
+        return env != nullptr ? std::max(0, atoi(env)) : 0;
+    }();
+    if (touch > 0) {
+        const size_t page = 4096;
+        std::vector<const char *> pages;
+        pages.reserve(mr.size() * (row_bytes / page + 2));
+        for (const auto & r : mr) {
+            const uintptr_t b = (uintptr_t) r.addr & ~(uintptr_t) (page - 1);
+            for (uintptr_t a = b; a < (uintptr_t) r.addr + r.size; a += page) {
+                pages.push_back((const char *) a);
+            }
+        }
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> th;
+        const int n_th = (int) std::min<size_t>((size_t) touch, std::max<size_t>(1, pages.size() / 8));
+        for (int t = 0; t < n_th; ++t) {
+            th.emplace_back([&]() {
+                unsigned sink = 0;
+                for (size_t i; (i = next.fetch_add(1)) < pages.size();) {
+                    sink += *(const volatile unsigned char *) pages[i];
+                }
+                (void) sink;
+            });
+        }
+        for (auto & t : th) {
+            t.join();
+        }
+        return;
     }
 
     if (llama_prefetch_async()) {
