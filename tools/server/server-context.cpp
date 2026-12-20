@@ -11314,6 +11314,18 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // [spec-group-rows] how many sequences will verify this round, so each can be held to its share of the rows
+        const int32_t group_rows = spec ? params_base.speculative.draft.group_rows : 0;
+        int32_t n_gen_round = 0;
+        int32_t i_gen_round = 0;
+        if (group_rows > 0) {
+            for (const auto & slot : slots) {
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    n_gen_round++;
+                }
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -11352,6 +11364,13 @@ private:
                 if (n_draft_max > 0 && params_base.speculative.draft.cost_depth_max > 0) {
                     n_draft_max = cost_pick_depth(slot, n_draft_max);
                 }
+
+                // [spec-group-rows] and its share of the group's verify rows: rows/k each, the remainder to the first
+                if (n_draft_max > 0 && group_rows > 0 && n_gen_round > 1) {
+                    const int32_t share = group_rows / n_gen_round + (i_gen_round < group_rows % n_gen_round ? 1 : 0);
+                    n_draft_max = std::min(n_draft_max, std::max(1, share - 1));
+                }
+                i_gen_round++;
 
                 // a draft starts from the last accepted token; without one the draft would read a junk id
                 if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {
