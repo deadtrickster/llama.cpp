@@ -1444,7 +1444,9 @@ static bool ggml_cuda_mul_mat_hc_upmix(ggml_backend_cuda_context & ctx, const gg
     if (sk) {
         GGML_ASSERT(sk->nt == M && sk->n_embd == n_embd);
         static const bool pf = env_flag_on("GGML_HIP_HC_UPMIX_PREFETCH");
-        auto k = pf ? kernel_hc_upmix<320, true, true> : tpb == 2 ? kernel_hc_upmix<320, true, false, 2>
+        static const int diag = getenv("GGML_HIP_HC_UPMIX_DIAG") ? atoi(getenv("GGML_HIP_HC_UPMIX_DIAG")) : 0;
+        auto k = diag == 1 ? kernel_hc_upmix<320, true, false, 1, 1> : diag == 2 ? kernel_hc_upmix<320, true, false, 1, 2>
+               : pf ? kernel_hc_upmix<320, true, true> : tpb == 2 ? kernel_hc_upmix<320, true, false, 2>
                : tpb == 4 ? kernel_hc_upmix<320, true, false, 4> : tpb == 8 ? kernel_hc_upmix<320, true, false, 8>
                : kernel_hc_upmix<320, true, false>;
         k<<<grid, 512, 0, stream>>>(
