@@ -6958,6 +6958,28 @@ private:
                 f_sim_best = f_sim_pack;
             }
 
+            // [seq-relocate] a resident match on an id that splits the running set goes through the prompt cache, and
+            // the load lands on a free id that keeps the set consecutive: one copy out and back, instead of a second
+            // ubatch every round of its generation
+            if (match != nullptr && params_base.seq_relocate && prompt_cache && task.id_slot == -1 &&
+                    !seq_id_packs(match->seq_id)) {
+                llama_seq_id to = -1;
+                for (uint32_t c = 0; c < seq_ceiling(); ++c) {
+                    if ((llama_seq_id) c != seq_id_reserved && seq_by_id(c) == nullptr && seq_id_packs(c)) {
+                        to = c;
+                        break;
+                    }
+                }
+                if (to >= 0) {
+                    const llama_seq_id from = match->seq_id;
+                    if (seq_evict(*match, /*force*/ false, "[seq-relocate] to keep the running ids consecutive")) {
+                        SRV_INF("[seq-relocate] sequence %d splits the running ids: through the prompt cache to id %d\n",
+                                from, to);
+                        match = nullptr;
+                    }
+                }
+            }
+
             if (match != nullptr) {
                 const float f_keep = (f_sim_best*task.tokens.size()) / seq_prompt(*match).tokens.size();
 
@@ -12827,6 +12849,26 @@ private:
         if (gen.empty()) {
             return -1;
         }
+
+        // a bench knob: LLAMA_SPEC_GROUP_FORCE_FILE names a file holding a depth (-1 = choose), read once a second
+        static const char * force_file = getenv("LLAMA_SPEC_GROUP_FORCE_FILE");
+        if (force_file != nullptr) {
+            const int64_t now = ggml_time_ms();
+            if (now - gd_force_t_ms >= 1000) {
+                gd_force_t_ms = now;
+                gd_force = -1;
+                if (FILE * f = fopen(force_file, "r")) {
+                    if (fscanf(f, "%d", &gd_force) != 1) {
+                        gd_force = -1;
+                    }
+                    fclose(f);
+                }
+            }
+            if (gd_force >= 0) {
+                return std::min(gd_force, n_max);
+            }
+        }
+
         for (const auto * s : gen) {
             if (s->gd_att.empty() || s->gd_att[0] < 4.0f) {
                 return n_max;
@@ -12884,6 +12926,8 @@ private:
         }
         return best;
     }
+    int32_t gd_force       = -1;
+    int64_t gd_force_t_ms  = 0;
     int32_t gd_zero_rounds = 0;
     int32_t gd_last        = -1;
     int32_t gd_last_k      = 0;
