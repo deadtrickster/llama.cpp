@@ -74,7 +74,7 @@ phase_tbo() {
     local b=() f
     mapfile -t b < <(base_env)
     local filters=(ggml_internal_lm_head_blocks ggml_internal_lm_head_rows ggml_internal_lm_head_check) extra=()
-    read -r -a extra <<<"${TBO_EXTRA:-}"
+    read -r -a extra <<<"${TBO_EXTRA:-GDN_DEC8 GDN_PROLOGUE LOOKAHEAD_CHAIN}"
     filters+=("${extra[@]}")
     for f in "${filters[@]}"; do
         for flags in "" "$SET_LA" "$SET_GDN"; do
