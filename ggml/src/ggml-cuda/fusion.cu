@@ -3270,7 +3270,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             moe_shexp_add_match sa;
             if (moe_shexp_add_find(cgraph, i, match, sa)) {
                 const int out_idx = i + match.node_count + 2;
-                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 3, &out_idx, 1, sa.shx)) {
+                const bool sa_ranges_ok = ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 3, &out_idx, 1, sa.shx);
+                // GGML_HIP_MOE_SHEXP_ADD_DEBUG=1: how often the matched chain fuses and how often the range check
+                // declines it, every 256 matches
+                static const bool sa_debug = getenv("GGML_HIP_MOE_SHEXP_ADD_DEBUG") != nullptr;
+                if (sa_debug) {
+                    static long n_match = 0, n_declined = 0;
+                    n_match++;
+                    n_declined += !sa_ranges_ok;
+                    if (n_match % 256 == 0) {
+                        GGML_LOG_INFO("moe shexp add: %ld matched, %ld declined by the range check (last: %lld tokens)\n",
+                                      n_match, n_declined, (long long) sa.add->ne[1]);
+                    }
+                }
+                if (sa_ranges_ok) {
                     bool defer = ggml_cuda_moe_sum_in_post_on() && sa.add->ne[1] >= 64 &&
                                  moe_sum_post_find(cgraph, out_idx, sa.add) > 0;
                     if (defer) {
