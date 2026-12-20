@@ -35,6 +35,9 @@ struct ggml_cuda_mm_fusion_args_device {
     const int32_t * row_groups = nullptr; // [lm-head-2stage] see ggml_cuda_mm_fusion_args_host
     uint32_t row_group_rows = 0;
     uint32_t row_groups_cap = 0;          // host side only: the grid covers this many groups
+#if defined(GGML_USE_HIP)
+    ggml_cuda_la_pub la; // [lookahead] published at kernel start, null when off
+#endif
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
