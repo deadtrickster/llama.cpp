@@ -4,10 +4,14 @@
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 #define MMVQ_MAX_GROUP_SIZE 8 // Max. MUL_MATs per MMVQ group, it sizes the kernel argument arrays that each block searches for its matrix.
 #define MMVQ_MAX_GROUP_BATCH_SIZE 4 // Max. src1 columns of an MMVQ group (decode and spec-decode verify), wider batches run each MUL_MAT alone.
+
 #define MOE_GROUPED_MAX_COLS 16 // [moe-grouped] widest MUL_MAT_ID the grouped kernel takes
 
 // [moe-grouped] token rows up to which GGML_CUDA_MOE_GROUPED runs a MUL_MAT_ID through MMVQ's grouped kernel, 0 = off
 int ggml_cuda_moe_grouped_nv_max_cols();
+
+// [moe-grouped] GGML_CUDA_MOE_GROUPED_FUSE=1: the grouped kernel also takes a fused gate/up + GLU past the per-pair limit
+bool ggml_cuda_moe_grouped_fuse_ok(const ggml_tensor * up);
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
@@ -27,6 +31,9 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 
 // whether ggml_cuda_mul_mat_vec_q_group has a kernel for this weight type
 bool ggml_cuda_mul_mat_vec_q_group_supports_type(ggml_type type);
+
+// whether this MUL_MAT alone would take the MMVQ split-K path; such a MUL_MAT stays out of groups
+bool ggml_cuda_mul_mat_vec_q_group_keeps_split_k(const ggml_tensor * node, int device);
 
 void ggml_cuda_op_mul_mat_vec_q(
     ggml_backend_cuda_context & ctx,
