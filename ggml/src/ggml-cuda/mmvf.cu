@@ -35,6 +35,7 @@ static __global__ void mul_mat_vec_f(
     const T_y     * GGML_CUDA_RESTRICT y   = y_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     T_dst         * GGML_CUDA_RESTRICT dst = dst_ptr;
+    GGML_CUDA_LA_PUBLISH(fusion);
     const int row         = blockIdx.x;
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;
@@ -851,6 +852,9 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     float         *  dst_d =       (float         *)  dst->data;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
+#if defined(GGML_USE_HIP)
+    fusion_local.la = ctx.la_pub;
+#endif
 
     if (fusion) {
         GGML_ASSERT( !ids || dst->ne[2] == 1);
