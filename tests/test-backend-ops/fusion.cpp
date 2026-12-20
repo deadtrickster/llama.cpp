@@ -6368,6 +6368,10 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(2560, 10, 2048));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
+    // ik/strix-prefill at -ub 4096: GGML_HIP_HC_NI_PREFETCH, GGML_CUDA_NORM_GATE, GGML_HIP_QSA_UNION_GATE (32k, 1024 groups)
+    test_cases.emplace_back(new test_hc_norm_inject(2560, 4096, true));
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 4*2304, 4, 1024, GGML_TYPE_F16, false, false, false, 512, 4096));
     // GGML_CUDA_QSA_SPARSE_IDS at darwin's decode shape: the same graph with and without the marked
     // rows, so the two arms differ only in the mask round-trip. Two candidate counts: the 259 of the
     // card-1 trace's bench and the 2051 the real model's indexer.top_k 2048 at kpool 4 produces.
