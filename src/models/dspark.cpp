@@ -223,6 +223,15 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
     return ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
 }
 
+// LLAMA_DSPARK_GREEDY_CONF=1: greedy draws also pack their argmax probability (default off)
+static bool dspark_greedy_conf() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_DSPARK_GREEDY_CONF");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
 // true when every draft row of the ubatch draws at 1/temp 0, i.e. argmax (the anchor rows hold f_rnn)
 static bool dspark_draws_greedy(const llama_ubatch & ubatch, int64_t n_embd_state) {
     const int64_t n_blocks = ubatch.n_seqs_unq;
@@ -454,7 +463,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             ggml_tensor * packed = nullptr;
             if (greedy) {
                 prev   = ggml_argmax(ctx0, col);
-                packed = ggml_pad(ctx0, ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks), n_embd - 1, 0, 0, 0);
+                packed = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks);
+                if (dspark_greedy_conf()) {
+                    // [spec-ctrl] the argmax probability beside the token, the draft-length controller's confidence
+                    ggml_tensor * p   = ggml_soft_max(ctx0, col);
+                    ggml_tensor * p_a = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, p, 1, n_vocab, n_blocks),
+                                                      ggml_reshape_2d(ctx0, prev, 1, n_blocks));
+                    packed = ggml_concat(ctx0, packed, ggml_reshape_2d(ctx0, p_a, 1, n_blocks), 0);
+                }
+                packed = ggml_pad(ctx0, packed, n_embd - packed->ne[0], 0, 0, 0);
             } else {
                 packed = draw(col, i, prev);
             }

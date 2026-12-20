@@ -29,6 +29,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "spec-policy.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -869,6 +870,9 @@ struct server_slot {
     int         spec_adapt_level = 0;
     int         spec_adapt_cap   = 0;
 
+    // [spec-adapt] LLAMA_SPEC_ADAPT: a window of rounds under the threshold decodes serially for a while
+    common_spec_adapt spec_serial;
+
     // [--spec-cost-depth] the shape this seat's last round ran at, so a pick prices one more draft token against
     // a round that happened rather than against a model
     int         cost_last_rows  = 0;
@@ -1000,6 +1004,7 @@ struct server_slot {
             draft_win_acc = 0;
             draft_after   = 0;
             draft_low_windows = 0;
+            spec_serial.reset();
 
             // only a load that installed a state says where the seat's written point is: one that installed nothing
             // leaves the KV as it was, and the cursor describing it has to stay put, or the next boundary
@@ -1126,6 +1131,7 @@ struct server_slot {
         draft_win_acc = 0;
         draft_after   = 0;
         draft_low_windows = 0;
+        spec_serial.reset();
         admit.clear();
         // [draft-state] and its draft is gone with the cells, so the next prompt fills one from the start
         spec_off = false;
@@ -10865,6 +10871,17 @@ private:
 
                         metrics.add_decode(n_prompt, n_gen, (uint64_t) dt_us);
 
+                        // [spec-ctrl] the verify's price by rows, a pure-decode view only, without the draft
+                        if (n_prompt == 0 && n_gen > 0 && common_speculative_wants_cost(spec.get())) {
+                            int n_depth = 0;
+                            iterate(slots, [&](server_slot & s) {
+                                if (s.state == SLOT_STATE_GENERATING && s.i_batch >= off && s.i_batch < off + n_tokens) {
+                                    n_depth = std::max(n_depth, s.prompt.n_tokens());
+                                }
+                            });
+                            common_speculative_observe_verify(spec.get(), (int32_t) n_gen, n_depth, (float) dt_us / 1000.0f);
+                        }
+
                         // [spec-cost] the round's price at the shape it ran at. Only a pure-decode view: a view
                         // carrying prompt tokens is priced by its chunk, not by its rows
                         if (params_base.speculative.draft.cost_depth_max > 0 && n_prompt == 0 && n_gen > 0) {
@@ -11120,7 +11137,8 @@ private:
         // rows share its ubatch, so a longer verify splits nothing
         int32_t n_generating = 0;
         const bool spec_copy = spec && common_speculative_has_copy(spec.get());
-        if (spec_copy) {
+        const auto & adapt_cfg = common_spec_adapt_cfg::env();
+        if (spec_copy || adapt_cfg.on()) {
             for (const auto & slot : slots) {
                 n_generating += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
             }
@@ -11156,6 +11174,12 @@ private:
                 int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
                 const int n_draft_copy = spec_copy && n_generating == 1 ?
                     std::min(n_draft_max, params_base.speculative.copy.n_max) : -1;
+
+                // [spec-adapt] a lone sequence whose window accepted too little decodes serially for a while. In a
+                // group a serial row would split the verify ubatch, so there the depth policies decide
+                if (n_draft_max > 0 && adapt_cfg.on() && n_generating == 1 && !slot.spec_serial.allow_draft()) {
+                    n_draft_max = 0;
+                }
 
                 // [spec-adaptive] and the cap this sequence's recent acceptance earned (0 = uncapped)
                 if (n_draft_max > 0 && slot.spec_adapt_cap > 0) {
@@ -13470,6 +13494,11 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
                 spec_round_lap(__LINE__);
 
+                // [spec-ctrl] [spec-copy-wide] the round as drafted; a replay re-verifies an accepted prefix
+                if (!slot.spec_is_replay) {
+                    common_speculative_observe(spec.get(), slot.seq_id, (int32_t) n_draft, (int32_t) accepted.size() - 1);
+                }
+
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
@@ -13538,6 +13567,13 @@ private:
             // restore of a stale seat would have done by accident
             slot.draft_win_n   += (int) n_draft;
             slot.draft_win_acc += (int) n_accepted;
+
+            // [spec-adapt] the same evidence per round, against LLAMA_SPEC_ADAPT's window
+            if (common_spec_adapt_cfg::env().on() && slot.spec_serial.on_round(common_spec_adapt_cfg::env(), (int32_t) n_draft, (int32_t) n_accepted)) {
+                SLT_INF(slot, "[spec-adapt] window under %.2f accepted, decoding serially for %d tokens (trip %llu)\n",
+                        common_spec_adapt_cfg::env().thresh, common_spec_adapt_cfg::env().serial,
+                        (unsigned long long) slot.spec_serial.n_trips);
+            }
 
             if (slot.draft_win_n >= 64) {
                 const int drafted = slot.draft_win_n;
