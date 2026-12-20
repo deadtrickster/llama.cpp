@@ -953,9 +953,13 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     return ubatch_add(idxs, n_seqs, true);
 }
 
+static uint32_t llama_embd_all_split_cap() {
+    static const int v = getenv("LLAMA_EMBD_ALL_SPLIT_EQUAL") != nullptr ? atoi(getenv("LLAMA_EMBD_ALL_SPLIT_EQUAL")) : 0;
+    return v <= 0 ? 0 : v == 1 ? UINT32_MAX : (uint32_t) v;
+}
+
 bool llama_batch_allocr::embd_all_split_equal(uint32_t n_ubatch) const {
-    static const bool on = getenv("LLAMA_EMBD_ALL_SPLIT_EQUAL") != nullptr && atoi(getenv("LLAMA_EMBD_ALL_SPLIT_EQUAL")) != 0;
-    if (!on || has_cpl || batch.n_tokens <= 0 || (uint32_t) batch.n_tokens > n_ubatch) {
+    if (llama_embd_all_split_cap() == 0 || has_cpl || batch.n_tokens <= 0 || (uint32_t) batch.n_tokens > n_ubatch) {
         return false;
     }
     int32_t len = -1;
@@ -966,6 +970,38 @@ bool llama_batch_allocr::embd_all_split_equal(uint32_t n_ubatch) const {
         len = (int32_t) idxs.size();
     }
     return len > 0;
+}
+
+llama_ubatch llama_batch_allocr::split_whole(uint32_t n_tokens_max) {
+    n_tokens_max = std::min(n_tokens_max, llama_embd_all_split_cap());
+
+    // the unused sequences in seq id order; embd_all_split_equal checked that each is a single id of one length
+    std::vector<std::pair<llama_seq_id, const idx_vec_t *>> seqs;
+    for (const auto & [set, idxs] : seq_set_map) {
+        if (!used[idxs[0]]) {
+            seqs.emplace_back(batch.seq_id[idxs[0]][0], &idxs);
+        }
+    }
+    if (seqs.empty()) {
+        return {};
+    }
+    std::sort(seqs.begin(), seqs.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    const uint32_t len = seqs[0].second->size();
+    std::vector<int32_t> idxs;
+    uint32_t n_seqs = 0;
+    for (const auto & [id, si] : seqs) {
+        if (n_seqs > 0 && (id != seqs[n_seqs - 1].first + 1 || idxs.size() + len > n_tokens_max)) {
+            break;
+        }
+        idxs.insert(idxs.end(), si->begin(), si->end());
+        for (int32_t i : *si) {
+            used[i] = true;
+        }
+        n_used += len;
+        ++n_seqs;
+    }
+    return ubatch_add(idxs, n_seqs, true);
 }
 
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
