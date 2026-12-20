@@ -2050,6 +2050,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // LLAMA_QWEN4EXP_SHEXP_FIRST: a prompt's shared expert and its gate run before the routed experts, so the
+    // gated MUL and the ffn_out ADD follow the routed down's weighted sum, where the HIP backend folds both into
+    // that sum (GGML_HIP_MOE_SHEXP_ADD). Same ops and values, another order. Default off.
+    static const bool shexp_first = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_SHEXP_FIRST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * shexp_early = nullptr;
+    ggml_tensor * shexp_gate_early = nullptr;
+    if (shexp_first && cur->ne[1] > 8 && model.layers[il].ffn_up_shexp != nullptr) {
+        shexp_early =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL,
+                model.layers[il].ffn_gate_shexp, NULL,
+                model.layers[il].ffn_down_shexp, NULL,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(shexp_early, "ffn_shexp", il);
+        shexp_gate_early = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        cb(shexp_gate_early, "shared_expert_gate", il);
+        shexp_gate_early = ggml_sigmoid(ctx0, shexp_gate_early);
+        cb(shexp_gate_early, "shared_expert_gate_sigmoid", il);
+        ggml_build_forward_expand(gf, shexp_early);
+        ggml_build_forward_expand(gf, shexp_gate_early);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             qwen4exp_router_copy(model.layers[il].ffn_gate_inp, cur->ne[1]),
@@ -2063,6 +2089,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
+
+    if (shexp_early != nullptr) {
+        ggml_tensor * ffn_shexp = ggml_mul(ctx0, shexp_early, shexp_gate_early);
+        cb(ffn_shexp, "ffn_shexp_gated", il);
+        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        cb(cur, "ffn_out", il);
+        return cur;
+    }
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {

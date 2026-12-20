@@ -22,3 +22,9 @@ bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * w
 
 void ggml_cuda_moe_f16_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
                               ggml_tensor * out);
+
+// GGML_HIP_MOE_SHEXP_ADD: the same sum plus the gated shared expert, written as the ffn_out ADD (shx * sig + sum)
+bool ggml_cuda_moe_f16_shexp_add_ok(const ggml_tensor * down, const ggml_tensor * shx, const ggml_tensor * sig,
+                                    const ggml_tensor * out);
+void ggml_cuda_moe_f16_reduce_shexp(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                                    const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out);
