@@ -177,7 +177,12 @@ static ggml_tensor * qwen4exp_router_copy(ggml_tensor * w, int64_t n_tokens) {
         const char * e = getenv("LLAMA_QWEN4EXP_ROUTER_PROMPT");
         return e != nullptr && atoi(e) != 0;
     }();
-    if (type == GGML_TYPE_COUNT || (n_tokens > 8 && !prompt) || w == nullptr || w->type != GGML_TYPE_F32 || w->buffer == nullptr ||
+    // LLAMA_QWEN4EXP_ROUTER_ROWS=<n> (default 8): the widest graph that reads the copy, e.g. 32 for a 4-stream verify
+    static const int64_t rows = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_ROUTER_ROWS");
+        return e != nullptr && atoi(e) > 0 ? (int64_t) atoi(e) : (int64_t) 8;
+    }();
+    if (type == GGML_TYPE_COUNT || (n_tokens > rows && !prompt) || w == nullptr || w->type != GGML_TYPE_F32 || w->buffer == nullptr ||
             w->data == nullptr || !ggml_is_contiguous(w) || ggml_n_dims(w) != 2) {
         return w;
     }
