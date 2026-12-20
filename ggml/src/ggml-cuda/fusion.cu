@@ -17,6 +17,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "norm-gated.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2835,6 +2836,58 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     return j - i;
 }
 
+// GGML_CUDA_NORM_GATE: RMS_NORM -> MUL(weight) -> UNARY(SIGMOID, z) -> MUL, qwen4exp's GDN output norm, in one kernel
+// (norm-gated.cu). Views between the weight MUL and the sigmoid are skipped, any other node declines. Default off.
+static int ggml_cuda_try_fuse_norm_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_NORM_GATE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * rms = cgraph->nodes[i];
+    if (!on || rms->op != GGML_OP_RMS_NORM || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mul_w = cgraph->nodes[i + 1];
+    if (mul_w->op != GGML_OP_MUL || (mul_w->src[0] != rms && mul_w->src[1] != rms)) {
+        return 0;
+    }
+    int u = i + 2;
+    while (u < cgraph->n_nodes && u < i + 8 && ggml_cuda_is_view_or_noop(cgraph->nodes[u])) {
+        ++u;
+    }
+    if (u + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * sig = cgraph->nodes[u];
+    ggml_tensor * mul = cgraph->nodes[u + 1];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
+            !((mul->src[0] == mul_w && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mul_w))) {
+        return 0;
+    }
+    // the views between are of z or of something else: nothing to compute, and none of them reads the fused nodes
+    for (int j = i + 2; j < u; ++j) {
+        const ggml_tensor * v = cgraph->nodes[j];
+        if (v->view_src == rms || v->view_src == mul_w) {
+            return 0;
+        }
+    }
+    int idxs[4] = { i, i + 1, u, u + 1 };
+    const ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    int out = u + 1;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_rms_norm_gate(*cuda_ctx, rms, mul_w, sig, mul)) {
+        return 0;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_CUDA_NORM_GATE route, rows of %lld\n", __func__, (long long) rms->ne[0]);
+    }
+    return u + 1 - i;
+}
+
 // GGML_HIP_QSA_UNION_GATE: FLASH_ATTN_EXT (QSA union route) -> VIEW -> RESHAPE, UNARY(SIGMOID, gate) -> MUL: the union
 // kernel multiplies by the gate as it stores and writes the MUL's output; the attention output is never written.
 // Views in between are skipped, any other node declines. Default off.
@@ -3200,6 +3253,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_qsa_union_gate(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_norm_gate(cuda_ctx, cgraph, i)) {
         return n;
     }
     if (int n = ggml_cuda_try_fuse_indexer_gather(cuda_ctx, cgraph, i)) {
