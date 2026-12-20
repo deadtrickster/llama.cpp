@@ -793,3 +793,66 @@ After it, on `ik/fleet-int`, all default off:
 - `2ee390152` adds `GGML_HIP_SKINNY_SPLIT`.
 
 The DeepSeek CUDA paths are unchanged unless these are set.
+
+## strix-gdn-fuse: the GDN qkv GEMM with the conv in its epilogue (ik/strix-gdn-fuse, 2026-12-21)
+
+Port of Gufo's `DenseF16SsmGemm` + `SsmConvBoundaryKernel` (pinned 8cfa8604, MIT, `docs/learned-from.tsv`) for darwin
+(qwen4exp) prefill on gfx1151. Branch from `ik/strix-prefill` bcbd66bfe. Flag `GGML_HIP_GDN_INPROJ_CONV`, default off.
+
+### What it costs today (node timing at ub 4096, lu3 sp-morning2, `results/srv-{R26-nt-n1-r26u4,B-nt-n1-bu4f}.log`)
+
+Cumulative totals at the last dump of each log: 36 ubatches of 4096 tokens, 1,296 GDN layer-ubatches. Per 2048
+tokens = ms/ea x 36 layers / 2.
+
+| node | R26 ms/ea | strix-prefill ms/ea | ms per 2048 |
+|---|---|---|---|
+| qkv GEMM N 10240 K 2560 (`bk64-q8w`) | 6.966 | 7.194 | 125-129 |
+| z GEMM N 6144 K 2560 (`bk64-q8w`) | 4.298 | 4.228 | 76-77 |
+| state conv + silu `[10240,4096,1]` | 1.903 | 1.728 | 31-34 |
+
+The qkv rows are 4096 x 10240 x 4 B = 168 MB per layer. The conv reads them and writes 168 MB of silu output: 336 MB
+in 1.73-1.90 ms, 177-194 GB/s, so the conv pass is bandwidth bound.
+
+The fusion saves the conv pass and nothing else: the GEMM still writes 168 MB, the silu output instead of the raw
+rows, and the recurrence reads it. The ceiling is 31-34 ms per 2048 tokens (2.0-2.2% of the 1,520-1,580 ms wall per
+2048 at 32k). The edge kernel (reads 6 and writes 3 rows of every 64, about 25 MB per layer) and the epilogue's
+shuffles and silu come off that; both are unmeasured. The brief's -25 to -60 ms per 2048: the -60 end counted the
+intermediate write, which stays.
+
+### Design
+
+- `kernel_bk64_q8w<true>` (dense-f16.cu): the same K loop as the production GEMM, so the accumulators are the values
+  the unfused GEMM stores. A wave holds 64 tokens x 64 channels; lanes l and l+16 hold the even and odd tokens of one
+  channel. Each lane takes its partner's values (`__shfl_xor` 16), convolves its own parity from registers, carries
+  tokens 13-15 of each 16-token block into the next, and writes silu(conv) for every row whose window is in the span.
+  Raw rows are written only for the first and last 3 of each span and the last 3 overall.
+- `ssm_conv_edges_f32` (ssm-conv.cu): rows 0-2 of every span from the 3 raw rows before them, or from past for the
+  first span (the column list for the replay history), and the cells, after the window is read (a cell may be the
+  row past is read from).
+- Both use `ggml_cuda_conv4_silu`, the tap order of `ssm_conv_state_f32` from a zero sum, so for finite inputs the
+  result is bit-identical to the unfused GEMM + conv (the zero-weight taps of the 8-tap kernel add +0).
+- Matcher (fusion.cu): MUL_MAT, then only no-op nodes, then the state-form SSM_CONV over a view of the matmul and its
+  SILU; `ggml_can_fuse_subgraph_ext` rejects another reader (an in-pass snapshot reads x). The launcher declines
+  unless the unfused matmul would run `kernel_bk64_q8w` (STRATA_DENSE + Q8ACT + DENSE_Q8W, N % 256, no W8A8 slot),
+  the conv has 4 taps, one sequence, at most 3 cells and 64+ tokens. Each decline reason logs once
+  (`[gdn-inproj-conv] declined: ...`), the first fusion once (`[gdn-inproj-conv] fused ...`).
+- Graph order (qwen4exp.cpp): with the flag set, the conv's past, column list and cells are expanded before the
+  silu, so the matmul, its reshape, the conv and the silu are adjacent. Same nodes, same math.
+- `GGML_HIP_GDN_INPROJ_CONV=2` runs the unfused GEMM and conv into scratch first, then the fused path, and prints
+  `[gdn-inproj-conv] compare ...` to stderr: values and bit patterns that differ, for the output and the cells.
+  Synchronizes; diagnostic only, skipped while a graph is captured.
+
+Not ported: Gufo's GEMM also produces z (m 16384, z tiles on a second stream); our GGUF keeps `wqkv` and
+`wqkv_gate` separate. Ciru's `g4_gdn_fusion` also folds the q/k L2 norm.
+
+### Status
+
+- Built for gfx1151 on lab1x3. No GPU run yet (lubuntu1/3 bench queues, lubuntu2 production).
+- The lane mapping and the edge coverage were checked by a host emulation (every row's window, every raw row the
+  edge kernel and the cells read, for n_t 64-4099). Not a GPU result.
+- `test-backend-ops -o GDN_INPROJ_CONV`: ub 4096 and 2048 with the replay history, 515 (a partial span), 130, 64,
+  both past layouts, aliased and separate cells; two sequences and a 5-token ubatch must decline and still pass. The
+  perf set has the ub 4096 case.
+- Run script: `scripts/strix-gdn-fuse/run.sh` (staged by `stage.sh`): test-backend-ops off/on/compare, kernel perf,
+  node timing at ub 4096 (R26/off/on), pp8k/pp32k/chat_32k over 3 interleaved loads, KL vs Q8 24 x 2048 (off/on/
+  compare), and the r24dg depth checks.
