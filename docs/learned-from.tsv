@@ -1,0 +1,9 @@
+name	url	pinned	pinned_date	license	studied_for
+sushi	https://github.com/beamivalice/sushi	4dc9cd56c68593027aaa61c1f3f53908f48c1a49	2026-12-07	MIT	cache datapath, scheduling, decode speed (SUSHI-DATAPATH/SUSHI-SPEED studies)
+strata	https://github.com/niko1221/strata	3f72fa282604d2405e00a73c928c5076bc0c0df0	2026-12-08	MIT	Strix Halo gfx1151 expert residency, prefill, MTP; CUDA-transferable speedups
+talus	https://github.com/nsbradley88/talus-public	e5edb0e9eb2b505e3f936702706a344b6abb81b6	2026-11-13	MIT	Strata fork for gfx1151; prompt-processing settings
+radiance	https://codeberg.org/StillDeadcode/radiance	9daa52a91e309dd98982d2e9cb3209eae2bbc734	2026-12-05	Apache-2.0	RDNA4 gfx1201 kernels, MoE scheduling, tensor-parallel split (qwen4 on 2x R9700)
+superroc	https://github.com/kingjones30/superroc	6800ca99bac30cdbfccb13c11d2398e979b688aa	2026-12-17	MIT	priced wide copy verify (copy_width.hpp), ported as LLAMA_SPEC_COPY_WIDE
+fastasfuck	https://github.com/Cheblan/fastasfuck	7ced4717166d9c90270b2519210b39f367f9c676	2026-12-09	AGPL-3.0 (ideas only, no code)	copy gated by the MTP head's first token, online acceptance calibration; reimplemented from the description as LLAMA_SPEC_COPY_AGREE and LLAMA_SPEC_CTRL
+halogen	https://github.com/peonist-ai/halogen-flash-server	0af28a500f0eee13106d2d3bb580ce4293ed2c27	2026-12-20	proprietary (docs only, no code)	adaptive drafting off-switch (HALOGEN_SPEC_ADAPT) as LLAMA_SPEC_ADAPT; PLD agreement rule
+ciru	https://github.com/DuragonYama/qwen4-ciru-super	e294582cb428134714b497ebfea0fbcd566d237a	2026-12-13	none in tree (three constants, no code)	DFlash2 width selector prior sigmoid(a logit(g) + b + c j) and E/cost pick, used as LLAMA_SPEC_CTRL's prior
