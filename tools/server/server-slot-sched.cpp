@@ -2190,6 +2190,79 @@ size_t server_prompt_cache_wt_permit_default() {
 // already written, a new state is only taken every N tokens (0 = never with a record, -1 = with every one). A
 // continuing conversation resumes from the newest state only (measured with --lv 4: 4 of 4 resumes at depth 0), so
 // the positions in between are states nothing reads
+// the checkpoint states' hashes, computed once per grouped write on a few threads. The selection, the stored-depth
+// walk and the staging each name every state by its hash, and each hashed it again
+namespace {
+struct l2_ckpt_hashes {
+    struct entry { size_t n; uint64_t hi, lo; };
+    std::unordered_map<const uint8_t *, entry> by_ptr;
+};
+thread_local const l2_ckpt_hashes * l2_ckpt_hashes_cur = nullptr;
+}
+
+static void l2_ckpt_hash(const common_state_buf & d, size_t n, uint64_t & hi, uint64_t & lo) {
+    if (l2_ckpt_hashes_cur != nullptr && n == d.size()) {
+        const auto it = l2_ckpt_hashes_cur->by_ptr.find(d.data());
+        if (it != l2_ckpt_hashes_cur->by_ptr.end() && it->second.n == n) {
+            hi = it->second.hi;
+            lo = it->second.lo;
+            return;
+        }
+    }
+    cache_pack_store::hash128(d.data(), n, hi, lo);
+}
+
+// fills `out` with the hashes of the prompt's checkpoint states and makes it the one l2_ckpt_hash reads until the
+// scope ends. The states must not change in that scope: the server thread is the only writer, and it is in here
+struct l2_ckpt_hash_scope {
+    l2_ckpt_hashes         memo;
+    const l2_ckpt_hashes * prev;
+
+    explicit l2_ckpt_hash_scope(const server_prompt & prompt) : prev(l2_ckpt_hashes_cur) {
+        std::vector<const common_state_buf *> bufs;
+        for (const auto & c : prompt.checkpoints) {
+            const common_state_buf & d = c->data_tgt;   // const: the non-const data() detaches a shared state
+            if (!d.empty() && memo.by_ptr.emplace(d.data(), l2_ckpt_hashes::entry{ d.size(), 0, 0 }).second) {
+                bufs.push_back(&d);
+            }
+        }
+        std::vector<l2_ckpt_hashes::entry> res(bufs.size());
+        const auto hash_one = [&](size_t j) {
+            res[j].n = bufs[j]->size();
+            cache_pack_store::hash128(bufs[j]->data(), bufs[j]->size(), res[j].hi, res[j].lo);
+        };
+        const size_t n_threads = std::min<size_t>(bufs.size(), 8);
+        if (n_threads <= 1) {
+            for (size_t j = 0; j < bufs.size(); ++j) {
+                hash_one(j);
+            }
+        } else {
+            std::atomic<size_t>      next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&]() {
+                    for (size_t j = next++; j < bufs.size(); j = next++) {
+                        hash_one(j);
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+        for (size_t j = 0; j < bufs.size(); ++j) {
+            memo.by_ptr[bufs[j]->data()] = res[j];
+        }
+        l2_ckpt_hashes_cur = &memo;
+    }
+
+    ~l2_ckpt_hash_scope() { l2_ckpt_hashes_cur = prev; }
+
+    l2_ckpt_hash_scope(const l2_ckpt_hash_scope &) = delete;
+    l2_ckpt_hash_scope & operator=(const l2_ckpt_hash_scope &) = delete;
+};
+
 static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, size_t budget, int max_ckpt,
         cache_pack_store * store, int ckpt_tokens = -1, int recorded_depth = 0, int * chosen_depth = nullptr,
         bool carry_missing = false, int band_tokens = 0, bool interval_names = false) {
@@ -2271,7 +2344,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             cache_group_id id;
             id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
             id.key.n_window = 1;
-            cache_pack_store::hash128(ckpts[i]->data_tgt.data(), ckpts[i]->data_tgt.size(), id.hash_hi, id.hash_lo);
+            l2_ckpt_hash(ckpts[i]->data_tgt, ckpts[i]->data_tgt.size(), id.hash_hi, id.hash_lo);
             return store->exists_or_pinned(id);
         };
 
@@ -2357,7 +2430,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
             id.key.n_window = 1;
 
-            cache_pack_store::hash128(ckpts[i]->data_tgt.data(), n, id.hash_hi, id.hash_lo);
+            l2_ckpt_hash(ckpts[i]->data_tgt, n, id.hash_hi, id.hash_lo);
 
             // a state an earlier pass has promised but not landed yet counts as here: asking exists() here left a
             // state the store was about to hold out of this record's list, and a reader then resumed one depth higher
@@ -2382,7 +2455,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
                 cache_group_id id;
                 id.key.pos_lo   = (llama_pos) ckpts[d]->n_tokens;
                 id.key.n_window = 1;
-                cache_pack_store::hash128(ckpts[d]->data_tgt.data(), dn, id.hash_hi, id.hash_lo);
+                l2_ckpt_hash(ckpts[d]->data_tgt, dn, id.hash_hi, id.hash_lo);
                 if (!store->exists(id) && !carry) {
                     return sizes;
                 }
@@ -2415,7 +2488,7 @@ static int l2_stored_ckpt_depth(const server_prompt & prompt, cache_pack_store *
         cache_group_id id;
         id.key.pos_lo   = (llama_pos) c->n_tokens;
         id.key.n_window = 1;
-        cache_pack_store::hash128(c->data_tgt.data(), c->data_tgt.size(), id.hash_hi, id.hash_lo);
+        l2_ckpt_hash(c->data_tgt, c->data_tgt.size(), id.hash_hi, id.hash_lo);
         if (store->exists_or_pinned(id)) {
             depth = (int) c->n_tokens;
         }
@@ -2495,7 +2568,7 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
         const auto hash_one = [&](size_t j) {
             const common_state_buf & d  = *bufs[todo[j]];
             cache_group_id &         id = job.ckpt_named[todo[j]];
-            cache_pack_store::hash128(d.data(), d.size(), id.hash_hi, id.hash_lo);
+            l2_ckpt_hash(d, d.size(), id.hash_hi, id.hash_lo);
         };
 
         const size_t n_threads = std::min<size_t>(todo.size(), 8);
@@ -2934,7 +3007,7 @@ struct wt_prof {
         if (!on) {
             return;
         }
-        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: pre %.1f (pin %.1f, prefix %.1f, ext %.1f, select %.1f), sizes %.1f, window size %.1f, alloc %.1f, window data %.1f, hash %.1f, "
+        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: pre %.1f (pin+ckpt hash %.1f, prefix %.1f, ext %.1f, select %.1f), sizes %.1f, window size %.1f, alloc %.1f, window data %.1f, hash %.1f, "
                 "store %.1f, partial+draft %.1f, ckpt %.1f, tail+rest %.1f ms, %d window(s)\n",
                 bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, pre / 1000.0, pre_pin / 1000.0, pre_prefix / 1000.0, pre_ext / 1000.0, pre_sel / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
                 wdata / 1000.0, hash / 1000.0, store / 1000.0, part / 1000.0, ckpt / 1000.0, tail / 1000.0, n_win);
@@ -3136,6 +3209,10 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
 
     pre_lap(prof.pre_prefix);
+
+    const l2_ckpt_hash_scope ckpt_hashes(prefix);
+
+    pre_lap(prof.pre_pin);   // the checkpoint states' hashes; the store pins before this are a few microseconds
 
     // the state a span does not carry: the recurrent half of a hybrid's sequence state, and 8 bytes of framing
     // for a pure attention model. the rows themselves are the groups. The draft context's rows are groups too when
