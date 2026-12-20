@@ -3416,7 +3416,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
         try {
             wt_prof::lap lp(prof, prof.alloc);
-            slab.resize(slab_bytes);
+            slab.resize(slab_bytes, /*pin=*/ true);
         } catch (const std::exception & err) {
             SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", slab_bytes / (1024.0 * 1024.0), err.what());
             groups_out.clear();

@@ -1618,8 +1618,9 @@ class common_state_buf {
     // captured, so the cache and the slot can share one instead of copying
     // 2.33 GiB per conversation; a writer detaches first.
     struct payload {
-        uint8_t * ptr = nullptr;
-        size_t    cap = 0;
+        uint8_t * ptr    = nullptr;
+        size_t    cap    = 0;
+        bool      pinned = false;   // registered with the GPU backend (LLAMA_STATE_BUF_PIN_MIB)
         ~payload();
     };
 
@@ -1645,7 +1646,8 @@ public:
         }
     }
 
-    void resize(size_t n);
+    // pin: register the slab with the GPU backend within LLAMA_STATE_BUF_PIN_MIB, for device reads into it
+    void resize(size_t n, bool pin = false);
 
 private:
     void detach();                  // make the payload uniquely owned
