@@ -5395,6 +5395,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         return nullptr;
     }
 
+    // GGML_CUDA_CUBLAS_EARLY=1: create the cuBLAS handle and workspace now, while the card has memory; created on
+    // the first cuBLAS matmul, a draft context's handle failed once the KV pool and the target filled the card
+    if (ggml_cuda_env_flag("GGML_CUDA_CUBLAS_EARLY")) {
+        ctx->cublas_handle();
+    }
+
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),
         /* .iface   = */ ggml_backend_cuda_interface,
