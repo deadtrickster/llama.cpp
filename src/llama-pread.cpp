@@ -362,7 +362,8 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t
     }
 
     // a bounded queue: the oldest job is finished and dropped
-    while (jobs.size() >= 4) {
+    // a verify hinted token by token holds up to n_max + 1 one-position jobs
+    while (jobs.size() >= 8) {
         finish(*jobs.front());
         jobs.erase(jobs.begin());
     }

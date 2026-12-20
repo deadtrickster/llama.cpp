@@ -1,3 +1,4 @@
+#include "llama-pread.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -5978,6 +5979,13 @@ void llama_ple_hint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, co
     const llama_model & model = ctx->get_model();
     if (model.ple_prefetch && model.arch == LLM_ARCH_QWEN4EXP) {
         llama_qwen4exp_ple_hint(model, seq_id, pos0, tokens, n_tokens, n_lead);
+    }
+}
+
+void llama_ple_launch(llama_context * ctx) {
+    const llama_model & model = ctx->get_model();
+    if (model.ple_prefetch) {
+        model.ple_prefetch->launch();
     }
 }
 
