@@ -2583,6 +2583,54 @@ static int ggml_cuda_try_fuse_hc_dec(ggml_backend_cuda_context * cuda_ctx, ggml_
     return last - i;
 }
 
+// GGML_HIP_ROUTE_FUSED: the router MUL_MAT -> SOFT_MAX|SIGMOID -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS [-> norm]
+// [-> SCALE] chain, the one topk_moe fuses after the router, as one launch (ggml_cuda_skinny_route)
+static int ggml_cuda_try_fuse_route(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_route_fused_on() || i + 1 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    ggml_tensor * mm   = cgraph->nodes[i];
+    ggml_tensor * gate = cgraph->nodes[i + 1];
+    if ((gate->op != GGML_OP_SOFT_MAX && !(gate->op == GGML_OP_UNARY && ggml_get_unary_op(gate) == GGML_UNARY_OP_SIGMOID)) ||
+            gate->src[0] != mm) {
+        return 0;
+    }
+    ggml_cuda_topk_moe_args args;
+    if (!ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) || args.delayed_softmax || args.prob_bias || args.n_groups > 0 ||
+            args.sqrt_softplus) {
+        return 0;
+    }
+    std::vector<ggml_op> ops = { GGML_OP_MUL_MAT, gate->op, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS };
+    int out_nodes[2];
+    out_nodes[0] = i + 4;
+    ggml_tensor * ids   = cgraph->nodes[i + 4];
+    ggml_tensor * denom = nullptr;
+    ggml_tensor * scale = nullptr;
+    if (args.norm) {
+        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV,
+                                GGML_OP_RESHAPE });
+        denom = cgraph->nodes[i + ops.size() - 3];
+    }
+    if (args.scale) {
+        ops.push_back(GGML_OP_SCALE);
+        scale = cgraph->nodes[i + ops.size() - 1];
+    }
+    if (i + (int) ops.size() > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * weights = cgraph->nodes[i + ops.size() - 1];
+    out_nodes[1] = i + ops.size() - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) ||
+            !ggml_cuda_should_use_topk_moe(gate, mm, weights, ids) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, nullptr)) {
+        return 0;
+    }
+    if (!ggml_cuda_skinny_route(*cuda_ctx, mm, weights, ids, denom, scale, args)) {
+        return 0;
+    }
+    return (int) ops.size() - 1;
+}
+
 // GGML_HIP_SHEXP_TAIL: MUL_MAT(f32 [n, 1] gate) -> SIGMOID -> MUL(shexp) -> ADD(moe) of a graph of up to 8 rows
 static int ggml_cuda_try_fuse_shexp_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = [] {
@@ -2977,6 +3025,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_shexp_tail(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_route(cuda_ctx, cgraph, i)) {
         return n;
     }
 
