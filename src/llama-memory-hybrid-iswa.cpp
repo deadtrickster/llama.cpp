@@ -270,6 +270,10 @@ void llama_memory_hybrid_iswa::state_write_span(llama_io_write_i & io, llama_seq
     mem_attn->state_write_span(io, seq_id, p0, p1);
 }
 
+void llama_memory_hybrid_iswa::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+    mem_attn->state_write_spans(ios, n, seq_id, p0, win);
+}
+
 void llama_memory_hybrid_iswa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
     // the attention half rolls its own two sections back to nothing and drops the sequence; the recurrent row is
     // left alone on purpose - it is not part of a group, so a failed group says nothing about it

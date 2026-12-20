@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 
 #if defined(_WIN32)
@@ -836,6 +837,25 @@ struct l2_header_reader {
     }
 };
 
+// the bytes of one group on its way to the packs: its own vector, or a range of a staging slab or a checkpoint's
+// state shared with it (common_state_buf copies share the payload). Read-only once staged
+struct l2_bytes {
+    common_state_buf  buf;
+    std::vector<char> own;
+    size_t            off = 0;
+    size_t            n   = 0;
+
+    l2_bytes() = default;
+    l2_bytes(std::vector<char> && v) : own(std::move(v)), n(own.size()) {}
+    l2_bytes(const common_state_buf & b, size_t off, size_t n) : buf(b), off(off), n(n) {}
+
+    const char * data() const {
+        const common_state_buf & b = buf;   // the const overload: the non-const one detaches a shared payload
+        return b.capacity() > 0 ? reinterpret_cast<const char *>(b.data()) + off : own.data();
+    }
+    size_t size() const { return n; }
+};
+
 // one write to disk: the header bytes built on the server thread, and the entry's buffers
 struct server_prompt_cache::l2_write_job {
     uint64_t    uid = 0;
@@ -857,7 +877,7 @@ struct server_prompt_cache::l2_write_job {
     // payloads of the ones the checkpoint store does not hold yet. Hashed and copied on the server thread, where
     // the bytes are in hand; appended to the store by the writer, with everything else that touches a disk
     std::vector<cache_group_id>                               ckpt_named;
-    std::vector<std::pair<cache_group_id, std::vector<char>>> new_ckpt_states;
+    std::vector<std::pair<cache_group_id, l2_bytes>>          new_ckpt_states;
     size_t      bytes_ckpt = 0;          // staged against the permit, given back with the job
     size_t      n_ckpt_new = 0;
     size_t      bytes_ckpt_written = 0;
@@ -884,7 +904,7 @@ struct server_prompt_cache::l2_write_job {
     // The bytes were read out of the sequence and hashed on the server thread, where they were in hand; the
     // writes to the packs happen here, with everything else that touches a disk
     std::vector<cache_group_id>                               groups;
-    std::vector<std::pair<cache_group_id, std::vector<char>>> new_groups;
+    std::vector<std::pair<cache_group_id, l2_bytes>>          new_groups;
 
     // a v6 record's tail: the rows between the last whole window and the tip, which no group names.
     // They follow the checkpoint states in the file, and only a record written for a conversation's tip has them
@@ -3029,6 +3049,57 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
     job.new_ckpt_states.clear();
     job.bytes_ckpt = 0;
 
+    // the states are hundreds of MiB each and independent: hashed on a few threads, then named in order
+    if (store != nullptr) {
+        std::vector<size_t> todo;
+        size_t              k = 0;
+        for (const auto & c : prompt.checkpoints) {
+            if (k >= sizes.size()) {
+                break;
+            }
+            if (sizes[k] != 0) {
+                todo.push_back(k);
+                cache_group_id & id = job.ckpt_named[k];
+                id.key.pos_lo   = (llama_pos) c->n_tokens;
+                id.key.n_window = 1;
+            }
+            k++;
+        }
+
+        std::vector<const common_state_buf *> bufs(prompt.checkpoints.size(), nullptr);
+        k = 0;
+        for (const auto & c : prompt.checkpoints) {
+            bufs[k++] = &c->data_tgt;
+        }
+
+        const auto hash_one = [&](size_t j) {
+            const common_state_buf & d  = *bufs[todo[j]];
+            cache_group_id &         id = job.ckpt_named[todo[j]];
+            cache_pack_store::hash128(d.data(), d.size(), id.hash_hi, id.hash_lo);
+        };
+
+        const size_t n_threads = std::min<size_t>(todo.size(), 8);
+        if (n_threads <= 1) {
+            for (size_t j = 0; j < todo.size(); ++j) {
+                hash_one(j);
+            }
+        } else {
+            std::atomic<size_t>      next{0};
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t t = 0; t < n_threads; ++t) {
+                workers.emplace_back([&]() {
+                    for (size_t j = next++; j < todo.size(); j = next++) {
+                        hash_one(j);
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+    }
+
     size_t i         = 0;
     size_t n_carried = 0;
     for (const auto & c : prompt.checkpoints) {
@@ -3039,15 +3110,13 @@ static size_t l2_stage_ckpt_state(const server_prompt & prompt, const std::vecto
             const auto & d = c->data_tgt;
 
             if (store != nullptr) {
-                cache_group_id & id = job.ckpt_named[i];
-                id.key.pos_lo   = (llama_pos) c->n_tokens;
-                id.key.n_window = 1;
-                cache_pack_store::hash128(d.data(), d.size(), id.hash_hi, id.hash_lo);
+                const cache_group_id & id = job.ckpt_named[i];
 
                 // a state an earlier pass is still writing is not written again: the same rule the selection uses,
-                // and the one the "each state is written once" promise rests on
+                // and the one the "each state is written once" promise rests on. A checkpoint's state is immutable
+                // once captured, so the job shares its payload instead of copying it
                 if (!store->exists_or_pinned(id)) {
-                    job.new_ckpt_states.emplace_back(id, std::vector<char>(d.data(), d.data() + d.size()));
+                    job.new_ckpt_states.emplace_back(id, l2_bytes(d, 0, d.size()));
                     job.bytes_ckpt += d.size();
                 }
             } else {
@@ -3427,7 +3496,7 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
 namespace {
 struct wt_prof {
     bool    on = false;
-    int64_t t0 = 0, size = 0, wsize = 0, alloc = 0, wdata = 0, hash = 0, store = 0, part = 0, ckpt = 0, tail = 0;
+    int64_t t0 = 0, pre = 0, size = 0, wsize = 0, alloc = 0, wdata = 0, hash = 0, store = 0, part = 0, ckpt = 0, tail = 0;
     int     n_win = 0;
 
     static bool enabled() {
@@ -3445,9 +3514,9 @@ struct wt_prof {
         if (!on) {
             return;
         }
-        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: sizes %.1f, window size %.1f, window data %.1f, hash %.1f, "
+        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: pre %.1f, sizes %.1f, window size %.1f, alloc %.1f, window data %.1f, hash %.1f, "
                 "store %.1f, partial+draft %.1f, ckpt %.1f, tail+rest %.1f ms, %d window(s)\n",
-                bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
+                bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, pre / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
                 wdata / 1000.0, hash / 1000.0, store / 1000.0, part / 1000.0, ckpt / 1000.0, tail / 1000.0, n_win);
     }
 };
@@ -3658,13 +3727,28 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // is the one that copies rows
     size_t bytes_span = 0;
 
-    for (int g = (int) groups.size(); g < n_groups; ++g) {
-        wt_prof::lap lp(prof, prof.size);
-        const llama_pos p0 = (llama_pos) g * group_tokens;
-        bytes_span += llama_state_seq_get_size_span(ctx_tgt, seq_id, p0, p0 + group_tokens);
+    // one walk of each context's cells for all of them, kept for the copy below
+    const int g_first = (int) groups.size();
+    const int n_wnew  = std::max(0, n_groups - g_first);
 
-        if (draft_rows) {
-            bytes_span += llama_state_seq_get_size_span(ctx_dft, seq_id, p0, p0 + group_tokens);
+    std::vector<size_t> sz_tgt(n_wnew, 0);
+    std::vector<size_t> sz_dft(n_wnew, 0);
+
+    if (prof.on) {
+        prof.pre = ggml_time_us() - prof.t0;
+    }
+
+    if (n_wnew > 0) {
+        wt_prof::lap lp(prof, prof.size);
+        const llama_pos p_first = (llama_pos) g_first * group_tokens;
+
+        if (!llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_tgt.data(), nullptr) ||
+                (draft_rows && !llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_wnew, sz_dft.data(), nullptr))) {
+            return 0;
+        }
+
+        for (int w = 0; w < n_wnew; ++w) {
+            bytes_span += sz_tgt[w] + sz_dft[w];
         }
     }
 
@@ -3761,53 +3845,25 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     // one window's worth of rows out of one context, named by the window and the bytes: the id is pushed to
-    // `list`, and the payload staged unless the store already holds it. 0 = the window held no rows
-    const auto stage_window = [&](llama_context * ctx, llama_pos p0, std::vector<cache_group_id> & list) -> size_t {
+    // `list`, and the payload staged unless the store already holds it. A window holding no rows is named by an
+    // id with no hash so the cursor still advances and the record says "nothing here" rather than "not covered
+    // yet" - the difference is what tells a restore to skip it instead of retry it
+    const auto name_window = [&](llama_pos p0, const common_state_buf & slab, size_t off, size_t sz, std::vector<cache_group_id> & list) {
         cache_group_id id;
         id.key.pos_lo   = p0;
         id.key.n_window = group_tokens;
 
-        size_t sz;
-        {
-            wt_prof::lap lp(prof, prof.wsize);
-            sz = llama_state_seq_get_size_span(ctx, seq_id, p0, p0 + group_tokens);
-        }
         prof.n_win++;
 
         if (sz == 0) {
-            // a window holding no rows of this sequence, which a windowed cache does routinely. it is named by
-            // an id with no hash so the cursor still advances and the record says "nothing here" rather than
-            // "not covered yet" - the difference is what tells a restore to skip it instead of retry it
             list.push_back(id);
-            return 0;
-        }
-
-        std::vector<char> buf;
-
-        try {
-            wt_prof::lap lp(prof, prof.alloc);
-            buf.resize(sz);
-        } catch (const std::bad_alloc & err) {
-            SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", sz / (1024.0 * 1024.0), err.what());
-            return (size_t) -1;
-        }
-
-        size_t got;
-        {
-            wt_prof::lap lp(prof, prof.wdata);
-            got = llama_state_seq_get_data_span(ctx, reinterpret_cast<uint8_t *>(buf.data()), sz, seq_id, p0, p0 + group_tokens);
-        }
-        if (got != sz) {
-            // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
-            // which is what the caller was told to expect from any 0 return
-            SRV_WRN(" - L2: row group [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
-                    p0, p0 + group_tokens, seq_id);
-            return (size_t) -1;
+            return;
         }
 
         {
             wt_prof::lap lp(prof, prof.hash);
-            cache_pack_store::hash128(buf.data(), buf.size(), id.hash_hi, id.hash_lo);
+            const common_state_buf & cs = slab;
+            cache_pack_store::hash128(cs.data() + off, sz, id.hash_hi, id.hash_lo);
         }
 
         list.push_back(id);
@@ -3819,33 +3875,95 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         // written again - the store has it - and the hold is let go when this pass is done with it
         if (!forward.empty()) {
             if (!fwd_has(fwd_rows, id)) {
-                job->new_groups.emplace_back(id, std::move(buf));
+                job->new_groups.emplace_back(id, l2_bytes(slab, off, sz));
             }
         } else if (!packs->exists_and_pin(id)) {
-            job->new_groups.emplace_back(id, std::move(buf));
+            job->new_groups.emplace_back(id, l2_bytes(slab, off, sz));
         } else {
             held.push_back(id);
         }
-
-        return sz;
     };
 
-    for (int g = (int) groups_out.size(); g < n_groups; ++g) {
-        const llama_pos p0 = (llama_pos) g * group_tokens;
+    // the windows are copied a slab at a time: one walk of the cells and one locked buffer per slab, which the
+    // staged groups share until the writer is done with them
+    static constexpr size_t WT_SLAB_BYTES = 256ull * 1024 * 1024;
 
-        if (stage_window(ctx_tgt, p0, groups_out) == (size_t) -1) {
-            groups_out.clear();
-            return 0;
+    for (int w0 = 0; w0 < n_wnew;) {
+        int    w1   = w0;
+        size_t slab_bytes = 0;
+
+        while (w1 < n_wnew && (w1 == w0 || slab_bytes + sz_tgt[w1] + sz_dft[w1] <= WT_SLAB_BYTES)) {
+            slab_bytes += sz_tgt[w1] + sz_dft[w1];
+            w1++;
         }
 
-        // the draft's rows for the same window, so a record's two lists stay window for window. A draft
-        // serializer that cannot produce a window leaves the list empty and the record carries the whole
-        // draft state instead
-        if (draft_rows && stage_window(ctx_dft, p0, draft_out) == (size_t) -1) {
+        const int       n_win   = w1 - w0;
+        const llama_pos p_first = (llama_pos) (g_first + w0) * group_tokens;
+
+        common_state_buf slab;
+
+        try {
+            wt_prof::lap lp(prof, prof.alloc);
+            slab.resize(slab_bytes);
+        } catch (const std::exception & err) {
+            SRV_WRN(" - L2: cannot stage %.3f MiB of row groups (%s), skipping\n", slab_bytes / (1024.0 * 1024.0), err.what());
             groups_out.clear();
             draft_out.clear();
             return 0;
         }
+
+        // target windows first, then the draft's, back to back in the slab
+        std::vector<size_t>    off_tgt(n_win), off_dft(n_win);
+        std::vector<uint8_t *> dst_tgt(n_win), dst_dft(n_win);
+        {
+            uint8_t * base = slab.data();
+            size_t    at   = 0;
+            for (int w = 0; w < n_win; ++w) {
+                off_tgt[w] = at;
+                dst_tgt[w] = base + at;
+                at += sz_tgt[w0 + w];
+            }
+            for (int w = 0; w < n_win; ++w) {
+                off_dft[w] = at;
+                dst_dft[w] = base + at;
+                at += sz_dft[w0 + w];
+            }
+        }
+
+        bool ok;
+        {
+            wt_prof::lap lp(prof, prof.wdata);
+            ok = llama_state_seq_get_spans(ctx_tgt, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_tgt.data() + w0, dst_tgt.data());
+            if (ok && draft_rows) {
+                ok = llama_state_seq_get_spans(ctx_dft, seq_id, p_first, group_tokens, (uint32_t) n_win, sz_dft.data() + w0, dst_dft.data());
+            }
+        }
+
+        if (!ok) {
+            // the rows moved under the read - a sequence that shrank mid-snapshot. the snapshot did not land,
+            // which is what the caller was told to expect from any 0 return
+            SRV_WRN(" - L2: row groups [%d, %d) of sequence %d could not be read whole, skipping the snapshot\n",
+                    p_first, p_first + n_win * group_tokens, seq_id);
+            groups_out.clear();
+            draft_out.clear();
+            return 0;
+        }
+
+        // window for window, the target's then the draft's, as the two lists name them
+        for (int w = 0; w < n_win; ++w) {
+            const llama_pos p0 = p_first + (llama_pos) w * group_tokens;
+
+            name_window(p0, slab, off_tgt[w], sz_tgt[w0 + w], groups_out);
+
+            // the draft's rows for the same window, so a record's two lists stay window for window. A draft
+            // serializer that cannot produce a window leaves the list empty and the record carries the whole
+            // draft state instead
+            if (draft_rows) {
+                name_window(p0, slab, off_dft[w], sz_dft[w0 + w], draft_out);
+            }
+        }
+
+        w0 = w1;
     }
 
     if (chunk) {
@@ -9617,7 +9735,8 @@ struct l2_fwd_body {
         bytes += n;
     }
 
-    void add_group(uint32_t type, const cache_group_id & id, const std::vector<char> & data) {
+    template <typename B>
+    void add_group(uint32_t type, const cache_group_id & id, const B & data) {
         const l2_fwd_id m = { id.key.pos_lo, id.key.n_window, id.hash_hi, id.hash_lo };
         add(type, &m, sizeof(m), data.data(), data.size());
     }

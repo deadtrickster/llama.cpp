@@ -214,6 +214,11 @@ void llama_kv_cache_dsa::state_write_span(llama_io_write_i & io, llama_seq_id se
     kv_lid->state_write_span(io, seq_id, p0, p1);
 }
 
+void llama_kv_cache_dsa::state_write_spans(llama_io_write_i * const * ios, uint32_t n, llama_seq_id seq_id, llama_pos p0, llama_pos win) const {
+    kv_mla->state_write_spans(ios, n, seq_id, p0, win);
+    kv_lid->state_write_spans(ios, n, seq_id, p0, win);
+}
+
 void llama_kv_cache_dsa::state_read_span(llama_io_read_i & io, llama_seq_id seq_id) {
     try {
         kv_mla->state_read_span(io, seq_id);
