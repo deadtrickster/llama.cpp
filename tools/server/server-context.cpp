@@ -7124,6 +7124,8 @@ private:
         // qualify then; one that has no seat does, it was pushed off some seat and is nobody's.
         if (params_base.slot_prompt_similarity != 0.0f) {
             float f_sim_best = 0;
+            float f_sim_pack = 0;
+            server_sequence * match_pack = nullptr;
 
             for (auto & s : seqs) {
                 if (s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s)) {
@@ -7150,6 +7152,21 @@ private:
 
                     match = &s;
                 }
+
+                // [seq-pack] the best match among the ids that keep the running set consecutive
+                if (params_base.seq_pack && f_sim_cur > f_sim_pack && f_sim_cur > params_base.slot_prompt_similarity &&
+                        seq_id_packs(s.seq_id)) {
+                    f_sim_pack = f_sim_cur;
+                    match_pack = &s;
+                }
+            }
+
+            // [seq-pack] a match that keeps nearly as much is worth more than one that splits the round in two:
+            // a weak match (a shared system prompt) throws most of its sequence away either way
+            if (match != nullptr && match_pack != nullptr && match_pack != match &&
+                    f_sim_pack * task.tokens.size() + 256.0f >= f_sim_best * task.tokens.size()) {
+                match      = match_pack;
+                f_sim_best = f_sim_pack;
             }
 
             if (match != nullptr) {
