@@ -5129,6 +5129,69 @@ struct test_slice_mean : public test_case {
     }
 };
 
+// GGML_HIP_QSA_PAD_SKIP (qwen4exp): q -> no-op PAD -> VIEW -> PERMUTE -> FLASH_ATTN_EXT, the views pointed at q and the
+// PAD skipped. deterministic() computes the same graph again, as a reused llama graph is, and compares the bytes.
+struct test_qsa_pad_skip : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t nh_kv;
+    const int64_t n_tokens;
+    const int64_t kv;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_PAD_SKIP";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(hs, nh, nh_kv, n_tokens, kv);
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    test_qsa_pad_skip(int64_t hs = 128, int64_t nh = 4, int64_t nh_kv = 4, int64_t n_tokens = 64, int64_t kv = 256)
+        : hs(hs), nh(nh), nh_kv(nh_kv), n_tokens(n_tokens), kv(kv) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, nh, n_tokens);
+        ggml_set_param(q);
+        ggml_set_name(q, "q");
+        ggml_tensor * pad = ggml_pad(ctx, q, 0, 0, 0, 0);
+        ggml_set_name(pad, "q_pad");
+        ggml_tensor * qv = ggml_view_3d(ctx, pad, hs, nh, n_tokens, pad->nb[1], pad->nb[2], 0);
+        qv = ggml_permute(ctx, qv, 0, 2, 1, 3);
+
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, kv, nh_kv);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hs, kv, nh_kv);
+        ggml_set_name(v, "v");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, n_tokens, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, qv, k, v, m, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Flash attention over a top-k selection. The CUDA sparse path can take its index list either from a
 // scan of the dense mask rows or from the selection's own lists, and both have to match the reference.
 struct test_flash_attn_ext_top_k : public test_case {
@@ -5549,6 +5612,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 256, 128, 16, 4, 1024, skip));
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 256, 128, 16, 4, 1024, skip));
         test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 256, 256, 16, 4, 1024, skip, true));
+    test_cases.emplace_back(new test_qsa_pad_skip());
+    test_cases.emplace_back(new test_qsa_pad_skip(256, 24, 2, 2048, 2048)); // darwin's attention heads, a 2048-token prompt
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
