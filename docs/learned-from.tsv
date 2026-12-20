@@ -3,6 +3,7 @@ sushi	https://github.com/beamivalice/sushi	4dc9cd56c68593027aaa61c1f3f53908f48c1
 strata	https://github.com/niko1221/strata	3f72fa282604d2405e00a73c928c5076bc0c0df0	2026-12-08	MIT	Strix Halo gfx1151 expert residency, prefill, MTP; CUDA-transferable speedups
 talus	https://github.com/nsbradley88/talus-public	e5edb0e9eb2b505e3f936702706a344b6abb81b6	2026-11-13	MIT	Strata fork for gfx1151; prompt-processing settings
 radiance	https://codeberg.org/StillDeadcode/radiance	9daa52a91e309dd98982d2e9cb3209eae2bbc734	2026-12-05	Apache-2.0	RDNA4 gfx1201 kernels, MoE scheduling, tensor-parallel split (qwen4 on 2x R9700)
+crucible	https://github.com/jaedync/crucible-strix-halo	17d308f89cd9	2026-12-20	Apache-2.0	gfx1151 decode: LM head block screen (head_screen.h), MALL lookahead (lookahead.h, row_policy.h)
 name	url	pinned	pinned_date	license	studied_for
 sushi	https://github.com/beamivalice/sushi	4dc9cd56c68593027aaa61c1f3f53908f48c1a49	2026-12-07	MIT	cache datapath, scheduling, decode speed (SUSHI-DATAPATH/SUSHI-SPEED studies)
 strata	https://github.com/niko1221/strata	3f72fa282604d2405e00a73c928c5076bc0c0df0	2026-12-08	MIT	Strix Halo gfx1151 expert residency, prefill, MTP; CUDA-transferable speedups
