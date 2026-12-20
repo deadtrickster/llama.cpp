@@ -654,6 +654,40 @@ struct moe_h16_stash {
     int64_t      m    = 0;
 };
 
+static ggml_cuda_moe_sum_pending & moe_sum_pending_for(int device) {
+    static ggml_cuda_moe_sum_pending pd[GGML_CUDA_MAX_DEVICES];
+    return pd[device];
+}
+
+// the deferred sum's f16 expert rows: one buffer per device, grown as needed (stream-ordered reuse)
+static _Float16 * moe_sum_buf(ggml_backend_cuda_context & ctx, size_t need) {
+    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
+    if (cap[ctx.device] < need) {
+        if (buf[ctx.device]) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(buf[ctx.device]));
+        }
+        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
+        cap[ctx.device] = need;
+    }
+    return (_Float16 *) buf[ctx.device];
+}
+
+static void * moe_sum_buf_aux(ggml_backend_cuda_context & ctx, size_t need) {
+    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
+    if (cap[ctx.device] < need) {
+        if (buf[ctx.device]) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(buf[ctx.device]));
+        }
+        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
+        cap[ctx.device] = need;
+    }
+    return buf[ctx.device];
+}
+
 static moe_h16_stash & moe_h16_for(int device) {
     static moe_h16_stash st[GGML_CUDA_MAX_DEVICES];
     return st[device];
@@ -738,7 +772,7 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
                         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
                         const ggml_tensor * wts = nullptr, bool d16 = false, bool glu_h16 = false,
-                        const ggml_tensor * shx = nullptr, const ggml_tensor * sig = nullptr) {
+                        const ggml_tensor * shx = nullptr, const ggml_tensor * sig = nullptr, bool defer = false) {
     cudaStream_t stream = ctx.stream();
     const bool   gu     = src0_up != nullptr;
 
@@ -830,8 +864,13 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     moe_f16_place<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, tb, act_e, act_t, sact,
                                           sdst);
     ggml_cuda_pool_alloc<_Float16> h16(ctx.pool());
-    if (d16) {
+    _Float16 * h16p = nullptr;
+    if (d16 && defer) {
+        h16p = moe_sum_buf(ctx, (size_t) n_slot * M * sizeof(_Float16));
+        moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M, h16p);
+    } else if (d16) {
         h16.alloc(n_slot * M);
+        h16p = h16.get();
         moe_f16_zero_skipped<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, n_used, n_tokens, si1, E, M, h16.get());
     } else if (wts != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
@@ -842,7 +881,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
                                                      (float *) dst->data);
     }
     const float * wp = wts != nullptr && !d16 ? (const float *) wts->data : nullptr;
-    float * gdst = d16 ? reinterpret_cast<float *>(h16.get()) : (float *) dst->data;
+    float * gdst = d16 ? reinterpret_cast<float *>(h16p) : (float *) dst->data;
 
     const dim3   grid((unsigned) (M / (gu ? MOE_F16_BM / 2 : MOE_F16_BM)), (unsigned) max_tiles, 1);
     const char * w    = (const char *) src0->data;
@@ -886,7 +925,7 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
             }
         } else {
             const dim3 g((unsigned) (M / 128), (unsigned) max_tiles, 1);
-            __half *   oh = reinterpret_cast<__half *>(h16.get());
+            __half *   oh = reinterpret_cast<__half *>(h16p);
             if (t0 == GGML_TYPE_Q5_1) {
                 moe_gufo::down_kernel<true><<<g, 256, 0, stream>>>(w, src0->nb[1], src0->nb[2], xh, tb.tiles, tb.ntile,
                                                                    tb.off, sact, sdst, oh, M, K);
@@ -904,15 +943,52 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     }
 #undef MOE_F16_LAUNCH
 #undef MOE_F16_LAUNCH_BN
-    if (d16) {
+    if (d16 && defer) {
+        GGML_ASSERT(shx != nullptr && n_used == 10);
+        ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx.device);
+        GGML_ASSERT(pd.key == nullptr && "moe sum in post: the previous sum was never read");
+        pd.key    = dst->data;
+        pd.h      = h16p;
+        pd.w      = (const float *) wts->data;
+        pd.shx    = (const float *) shx->data;
+        pd.shx_s1 = shx->nb[1] / 4;
+        pd.sig    = (const float *) sig->data;
+        // GGML_HIP_MOE_SUM_IN_POST=2 (diagnostic): the sum's inputs are copied aside, so the post cannot see them
+        // overwritten by nodes between the down and the post
+        // =1: the router weights and the gate (n_tokens x 11 floats) are copied aside; held by alloc deps alone they
+        // were overwritten before the post (KL 0.528). shx is not copied (42 MB) and is held by its alloc dep only.
+        static const int copy_in = [] {
+            const char * e = getenv("GGML_HIP_MOE_SUM_IN_POST");
+            return e != nullptr ? atoi(e) : 0;
+        }();
+        if (copy_in == 1 || copy_in == 3) {
+            const size_t nw = (size_t) n_tokens * 10, ns = (size_t) n_tokens;
+            float * c = (float *) moe_sum_buf_aux(ctx, (nw + ns) * sizeof(float));
+            CUDA_CHECK(cudaMemcpyAsync(c, pd.w, nw * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c + nw, pd.sig, ns * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            pd.w   = c;
+            pd.sig = c + nw;
+        } else if (copy_in == 2) {
+            const size_t nw = (size_t) n_tokens * 10, ns = (size_t) n_tokens, nx = (size_t) n_tokens * pd.shx_s1;
+            float * c = (float *) moe_sum_buf_aux(ctx, (nw + ns + nx) * sizeof(float));
+            CUDA_CHECK(cudaMemcpyAsync(c, pd.w, nw * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c + nw, pd.sig, ns * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c + nw + ns, pd.shx, nx * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            pd.w   = c;
+            pd.sig = c + nw;
+            pd.shx = c + nw + ns;
+        }
+        pd.M      = M;
+        pd.nt     = n_tokens;
+    } else if (d16) {
         const int  M4 = M / 4;
         const dim3 rg((unsigned) ((M4 + 127) / 128), (unsigned) n_tokens, 1);
         if (shx != nullptr) {
-            moe_f16_reduce_h<10, true><<<rg, 128, 0, stream>>>(h16.get(), (const float *) wts->data, (float *) dst->data,
+            moe_f16_reduce_h<10, true><<<rg, 128, 0, stream>>>(h16p, (const float *) wts->data, (float *) dst->data,
                                                                M4, (const float *) shx->data, shx->nb[1] / 4,
                                                                (const float *) sig->data);
         } else {
-            moe_f16_reduce_h<10><<<rg, 128, 0, stream>>>(h16.get(), (const float *) wts->data, (float *) dst->data, M4);
+            moe_f16_reduce_h<10><<<rg, 128, 0, stream>>>(h16p, (const float *) wts->data, (float *) dst->data, M4);
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -989,6 +1065,52 @@ void ggml_cuda_moe_f16_reduce_shexp(ggml_backend_cuda_context & ctx, const ggml_
                 (long long) out->ne[1]);
     }
     moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, true, false, shx, sig);
+}
+
+bool ggml_cuda_moe_sum_in_post_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_MOE_SUM_IN_POST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+void ggml_cuda_moe_f16_reduce_shexp_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                                          const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out) {
+    static bool said = false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "moe-f16: GGML_HIP_MOE_SUM_IN_POST route, the weighted sum moves into the HC post (%lld tokens)\n",
+                (long long) out->ne[1]);
+    }
+    moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, true, false, shx, sig, true);
+}
+
+const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(int device) {
+    const ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(device);
+    return pd.key != nullptr ? &pd : nullptr;
+}
+
+void ggml_cuda_moe_sum_pending_clear(int device) {
+    moe_sum_pending_for(device) = {};
+}
+
+void ggml_cuda_moe_sum_materialize(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_moe_sum_pending & pd = moe_sum_pending_for(ctx.device);
+    if (pd.key == nullptr) {
+        return;
+    }
+    static bool said = false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "moe-f16: GGML_HIP_MOE_SUM_IN_POST, a reader other than the HC post took the sum\n");
+    }
+    const int  M4 = (int) (pd.M / 4);
+    const dim3 rg((unsigned) ((M4 + 127) / 128), (unsigned) pd.nt, 1);
+    moe_f16_reduce_h<10, true><<<rg, 128, 0, ctx.stream()>>>((const _Float16 *) pd.h, pd.w, (float *) pd.key, M4, pd.shx,
+                                                            pd.shx_s1, pd.sig);
+    CUDA_CHECK(cudaGetLastError());
+    pd = {};
 }
 
 // the down's own route conditions in moe_f16_run: gufo D16 with a Q5_1 / Q8_0 weight
@@ -1072,6 +1194,29 @@ void ggml_cuda_moe_f16_reduce_shexp(ggml_backend_cuda_context & ctx, const ggml_
     GGML_UNUSED(sig);
     GGML_UNUSED(out);
     GGML_ABORT("moe-f16 is HIP only");
+}
+
+bool ggml_cuda_moe_sum_in_post_on() {
+    return false;
+}
+
+void ggml_cuda_moe_f16_reduce_shexp_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                                          const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out) {
+    GGML_UNUSED(ctx); GGML_UNUSED(down); GGML_UNUSED(weights); GGML_UNUSED(shx); GGML_UNUSED(sig); GGML_UNUSED(out);
+    GGML_ABORT("moe-f16 is HIP only");
+}
+
+const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(int device) {
+    GGML_UNUSED(device);
+    return nullptr;
+}
+
+void ggml_cuda_moe_sum_pending_clear(int device) {
+    GGML_UNUSED(device);
+}
+
+void ggml_cuda_moe_sum_materialize(ggml_backend_cuda_context & ctx) {
+    GGML_UNUSED(ctx);
 }
 
 #endif // GGML_USE_HIP

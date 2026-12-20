@@ -28,3 +28,25 @@ bool ggml_cuda_moe_f16_shexp_add_ok(const ggml_tensor * down, const ggml_tensor 
                                     const ggml_tensor * out);
 void ggml_cuda_moe_f16_reduce_shexp(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
                                     const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out);
+
+// GGML_HIP_MOE_SUM_IN_POST=1 (with MOE_SHEXP_ADD, default off): the down leaves its f16 expert rows in a per-device
+// buffer and the weighted sum + gated shared expert is computed by the next fused HC post + norm, which reads ffn_out
+// only through this record (Gufo's HcCombineMoeF16). Any other reader of key materializes the sum first.
+struct ggml_cuda_moe_sum_pending {
+    const void *  key    = nullptr; // ffn_out's data, left unwritten
+    const void *  h      = nullptr; // [nt * 10][M] f16 expert rows
+    const float * w      = nullptr; // [nt][10] router weights
+    const float * shx    = nullptr; // [nt][shx_s1] shared expert rows
+    int64_t       shx_s1 = 0;
+    const float * sig    = nullptr; // [nt] sigmoided shared-expert gate
+    int64_t       M      = 0;
+    int64_t       nt     = 0;
+};
+bool ggml_cuda_moe_sum_in_post_on();
+void ggml_cuda_moe_f16_reduce_shexp_defer(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                                          const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out);
+// the pending record of this device, or nullptr
+const ggml_cuda_moe_sum_pending * ggml_cuda_moe_sum_pending_get(int device);
+void ggml_cuda_moe_sum_pending_clear(int device);
+// writes the pending sum into its key (for a reader other than the fused post) and clears the record
+void ggml_cuda_moe_sum_materialize(ggml_backend_cuda_context & ctx);

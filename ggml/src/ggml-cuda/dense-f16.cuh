@@ -42,8 +42,15 @@ struct ggml_cuda_hc_xn_skip {
     float *       rs = nullptr; // [nt][hc] rsqrt scales
     const float * w  = nullptr; // [hc][n_embd]
     int64_t       n_embd = 0, nt = 0;
+    const void *  x16 = nullptr; // GGML_HIP_HC_UPMIX_XN=1: plain f16 xn rows [nt][hc*n_embd]
+    const void *  q8t = nullptr; // GGML_HIP_HC_UPMIX_XN=2: the hc_down GEMM's tiled Q8 xn
 };
 bool ggml_cuda_hc_xn_skip_on();
+// GGML_HIP_HC_UPMIX_XN=1|2 (default 0): the upmix reads xn as f16 rows the norm writes (1) or as the hc_down GEMM's
+// tiled Q8 copy (2) instead of recomputing it from the f32 residual. Changes numerics.
+int ggml_cuda_hc_upmix_xn_mode();
+// the per-device f16 xn buffer for mode 1 (grown as needed, stream-ordered reuse)
+void * ggml_cuda_hc_xn_f16(ggml_backend_cuda_context & ctx, int64_t nt, int64_t k);
 // the per-device rs buffer for nt tokens (grown as needed, stream-ordered reuse)
 float * ggml_cuda_hc_xn_rs(ggml_backend_cuda_context & ctx, int64_t nt);
 void ggml_cuda_hc_xn_set(int device, const ggml_cuda_hc_xn_skip & s);
