@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "graph.cuh"
 #include "dsv4-hc.cuh"
+#include "fattn.cuh"
 #include "dense-f16.cuh"
 #include "binbcast.cuh"
 #include "fp8.cuh"
@@ -2834,6 +2835,60 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     return j - i;
 }
 
+// GGML_HIP_QSA_UNION_GATE: FLASH_ATTN_EXT (QSA union route) -> VIEW -> RESHAPE, UNARY(SIGMOID, gate) -> MUL: the union
+// kernel multiplies by the gate as it stores and writes the MUL's output; the attention output is never written.
+// Views in between are skipped, any other node declines. Default off.
+static int ggml_cuda_try_fuse_qsa_union_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_QSA_UNION_GATE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * fa = cgraph->nodes[i];
+    if (!on || fa->op != GGML_OP_FLASH_ATTN_EXT || fa->type != GGML_TYPE_F32 || fa->src[5] == nullptr) {
+        return 0;
+    }
+    int idxs[16];
+    ggml_op ops[16];
+    int n = 0;
+    idxs[n] = i;
+    ops[n++] = fa->op;
+    int u = -1;
+    int m = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && j < i + 12 && m < 0; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (u < 0 && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SIGMOID) {
+            u = j;
+        } else if (u >= 0 && t->op == GGML_OP_MUL) {
+            m = j;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            return 0;
+        } else if (t->view_src != fa) {
+            // a view of something else (the gate's view of the projection): nothing to compute, not in the subgraph
+            continue;
+        }
+        idxs[n] = j;
+        ops[n++] = t->op;
+    }
+    if (u < 0 || m < 0) {
+        return 0;
+    }
+    ggml_tensor * sig = cgraph->nodes[u];
+    ggml_tensor * mul = cgraph->nodes[m];
+    ggml_tensor * att = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] != sig && mul->src[1] != sig) || att->view_src != fa || att->view_offs != 0 ||
+            !ggml_is_contiguous(att) || !ggml_are_same_shape(att, mul) || !ggml_are_same_shape(sig, mul) ||
+            mul->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &m, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_flash_attn_ext_qsa_union_gated(*cuda_ctx, fa, sig->src[0], mul)) {
+        return 0;
+    }
+    return m - i;
+}
+
 // GGML_HIP_HC_POST_XN_ALIAS: see ggml_cuda_try_fuse_hc_norm_inject. Default off.
 // GGML_HIP_MOE_GUFO_H16: the GLU at glu_idx may stay unwritten when its one reader is the next MUL_MAT_ID, a down
 // that the weighted-sum fusion hands to moe-f16's gufo D16 route (the same checks that fusion makes)
@@ -3144,6 +3199,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
 
+    if (int n = ggml_cuda_try_fuse_qsa_union_gate(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_indexer_gather(cuda_ctx, cgraph, i)) {
         return n;
     }
