@@ -996,16 +996,9 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
 
-    struct state_t {
-        slot_info sinfo; // slot info for the ubatch
-
-        std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
-
-        std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
-    };
-
-    // remember the old state of the cells so we can restore it in the end
-    std::vector<state_t> states;
+    // recovery stack of the old cell state, reused across calls so a decode round allocates nothing here
+    auto & states = prepare_states;
+    size_t n_states = 0;
 
     bool success = true;
 
@@ -1022,33 +1015,39 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            if (n_states == states.size()) {
+                states.emplace_back();
+            }
+            auto & state = states[n_states++];
 
-            for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
-                auto & cells = v_cells[sinfo_new.strm[s]];
-
-                state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+            state.sinfo       = sinfo_new;
+            state.v_heads_old = v_heads;
+            if (state.v_cells.size() < sinfo_new.n_stream()) {
+                state.v_cells.resize(sinfo_new.n_stream());
             }
 
-            states.push_back(std::move(state));
+            for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
+                v_cells[sinfo_new.strm[s]].cp(sinfo_new.idxs[s], state.v_cells[s]);
+            }
         }
 
         // now emplace the ubatch
         apply_ubatch(sinfo_new, ubatch);
     }
 
-    GGML_ASSERT(!states.empty() || !success);
+    GGML_ASSERT(n_states > 0 || !success);
 
     // iterate backwards and restore the cells to their original state
-    for (auto it = states.rbegin(); it != states.rend(); ++it) {
-        const auto & sinfo = it->sinfo;
+    for (size_t k = n_states; k-- > 0;) {
+        const auto & st    = states[k];
+        const auto & sinfo = st.sinfo;
 
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             auto & cells = v_cells[sinfo.strm[s]];
             auto & head  = v_heads[sinfo.strm[s]];
 
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+            cells.set(sinfo.idxs[s], st.v_cells[s]);
+            head = st.v_heads_old[s];
         }
     }
 

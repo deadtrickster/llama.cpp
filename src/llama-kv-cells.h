@@ -226,6 +226,62 @@ public:
         return res;
     }
 
+    // the per-cell fields cp(idxs) keeps, without a whole cells object: that one carries LLAMA_MAX_SEQ
+    // sets and vectors (~43 KB) and prepare() built and reset one per ubatch per stream
+    struct snapshot {
+        std::vector<llama_pos>         pos;
+        std::vector<llama_kv_cell_ext> ext;
+        std::vector<seq_set_t>         seq;
+    };
+
+    void cp(const std::vector<uint32_t> & idxs, snapshot & res) const {
+        res.pos.resize(idxs.size());
+        res.ext.resize(idxs.size());
+        res.seq.resize(idxs.size());
+
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+
+            res.pos[j] = pos[idx];
+            res.ext[j] = ext[idx];
+            res.seq[j] = seq[idx];
+
+            assert(shift[idx] == 0);
+        }
+    }
+
+    // same as set(idxs, other) for a snapshot taken by cp(idxs, res)
+    void set(const std::vector<uint32_t> & idxs, const snapshot & other) {
+        gen = next_generation();
+        assert(idxs.size() == other.pos.size());
+
+        for (uint32_t j = 0; j < other.pos.size(); ++j) {
+            const auto idx = idxs[j];
+
+            if (pos[idx] == -1 && other.pos[j] != -1) {
+                used.insert(idx);
+            }
+
+            if (pos[idx] != -1 && other.pos[j] == -1) {
+                used.erase(idx);
+            }
+
+            if (pos[idx] != -1) {
+                seq_pos_rm(idx);
+            }
+
+            pos[idx] = other.pos[j];
+            ext[idx] = other.ext[j];
+            seq[idx] = other.seq[j];
+
+            if (pos[idx] != -1) {
+                seq_pos_add(idx);
+            }
+
+            assert(shift[idx] == 0);
+        }
+    }
+
     // set the state of cells [i, i + other.pos.size()) (used for save/restore the state of the cells)
     void set(uint32_t i, const llama_kv_cells & other) {
         gen = next_generation();
