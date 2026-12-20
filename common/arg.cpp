@@ -5378,6 +5378,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DEVICE_ROUND_LAZY"));
     add_opt(common_arg(
+        {"--spec-group-rows"}, "N",
+        string_format("[spec] the most verify rows the generating sequences put in one round together, 0 = off (default: %d). "
+            "Each of k generating sequences drafts at most N/k - 1 tokens, the remainder going to the first ones. "
+            "A MoE verify reads the experts of every row, and past 8 rows the matvec gives way to a matmul that costs "
+            "as much at 12 rows as at 16", params.speculative.draft.group_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.group_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GROUP_ROWS"));
+    add_opt(common_arg(
         {"--spec-cost-depth"}, "N",
         string_format("[spec] choose each round's draft depth by measured tokens per ms over 1..min(N, --spec-draft-n-max), "
             "0 = off (default: %d). A per-round cost table is filled from the measured draft and verify time of each "
