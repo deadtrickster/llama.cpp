@@ -3861,7 +3861,16 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
+
+    // LLAMA_STATE_STREAM_REMAP: a sequence's state names one non-empty stream, and its cells land in this cache's
+    // stream for seq_id whatever the writer's stream count was (another --parallel or kv-unified setting)
+    static const bool remap = [] {
+        const char * e = getenv("LLAMA_STATE_STREAM_REMAP");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool remap_now = remap && seq_id >= 0 && sinfos_in == nullptr && sinfos_out == nullptr;
+
+    if (n_stream_cur != n_stream && !remap_now) {
         throw std::runtime_error("n_stream mismatch");
     }
 
@@ -3871,7 +3880,7 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
+    for (uint32_t s = 0; s < n_stream_cur; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 

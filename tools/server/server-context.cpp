@@ -2876,7 +2876,10 @@ private:
 
         std::string fp;
         // [shard] --cache-model-key content leaves the path and the file stamps out, and names the bytes instead
-        const bool by_content = !legacy && params_base.cache_model_key == "content";
+        // [portable] content, plus the --shard files, without the context size and the slot count: a sequence's
+        // state does not depend on them, so boxes of different memory sizes read each other's records
+        const bool portable   = !legacy && params_base.cache_model_key == "portable";
+        const bool by_content = !legacy && (params_base.cache_model_key == "content" || portable);
 
         fp += desc;
         if (!by_content) {
@@ -2886,14 +2889,18 @@ private:
         fp += "|n_layer=" + std::to_string(llama_model_n_layer(model_tgt));
         fp += "|n_vocab=" + std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)));
         fp += "|n_params=" + std::to_string(llama_model_n_params(model_tgt));
-        fp += "|n_ctx="  + std::to_string(n_ctx);
+        if (!portable) {
+            fp += "|n_ctx="  + std::to_string(n_ctx);
+        }
         fp += "|type_k=" + std::to_string((int) params_base.cache_type_k);
         fp += "|type_v=" + std::to_string((int) params_base.cache_type_v);
         fp += "|kvu="    + std::to_string((int) params_base.kv_unified);
 
         // how many sequences share the context: the same total split over a different number of slots is a
         // different layout per slot, and a state buffer written for one does not fit the other
-        fp += "|n_seq="  + std::to_string(params_base.n_parallel);
+        if (!portable) {
+            fp += "|n_seq="  + std::to_string(params_base.n_parallel);
+        }
 
         // the speculative draft's window. Its rows are laid out for it - the recurrent ones among them - and
         // changing this alone re-shaped them under the files already written: every snapshot then failed with
@@ -2926,6 +2933,11 @@ private:
                 content_id_cache = model_content_id(params_base.model.path);
                 if (model_dft) {
                     content_id_cache += "|dft:" + model_content_id(params_base.speculative.draft.mparams.path);
+                }
+                if (portable) {
+                    for (const auto & sh : params_base.model.shards) {
+                        content_id_cache += "|shard:" + model_content_id(sh);
+                    }
                 }
                 SRV_INF("[shard] model content id: %s\n", content_id_cache.c_str());
             }
@@ -2982,6 +2994,12 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        // [portable] a record keyed without the slot count may come from a box with another stream count
+        if (params_base.cache_model_key == "portable") {
+            setenv("LLAMA_STATE_STREAM_REMAP", "1", 0);
+        }
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -3456,13 +3474,13 @@ private:
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
             // [shard] records under the path key stay readable, and are written over under the content key
-            if (params_base.cache_model_key == "content") {
+            if (params_base.cache_model_key == "content" || params_base.cache_model_key == "portable") {
                 const std::string legacy = build_prompt_cache_model_key(/*legacy*/ true);
                 if (legacy != prompt_cache->model_key) {
                     prompt_cache->model_key_aliases = { legacy };
                 }
-                SRV_INF(" - L2: model key %s (content), also reading %s (path)\n", prompt_cache->model_key.c_str(),
-                        legacy.c_str());
+                SRV_INF(" - L2: model key %s (%s), also reading %s (path)\n", prompt_cache->model_key.c_str(),
+                        params_base.cache_model_key.c_str(), legacy.c_str());
             }
             prompt_cache->has_mtmd       = mctx != nullptr;
             prompt_cache->state_dtype    = params_base.cache_state_dtype;
@@ -3517,6 +3535,7 @@ private:
             prompt_cache->peer_ckpt_max = params_base.cache_peer_ckpt;
             cache_vfs_set_rate((double) params_base.cache_peer_mbps);
             prompt_cache->peer_ckpt_lcp       = params_base.cache_peer_ckpt_lcp;
+            prompt_cache->peer_whole          = params_base.cache_peer_whole;
             prompt_cache->peer_fallback       = params_base.cache_peer_fallback;
             prompt_cache->fwd_batch_bytes     = (size_t) params_base.cache_peer_forward_batch_mib << 20;
             if (!params_base.cache_serve.empty()) {
@@ -9656,10 +9675,26 @@ private:
                 }
             }
         } else {
+            // [shard] --cache-peer-whole: a takeover's reply ends in a record here whatever the write-through
+            // policy, and once it lands the old owner is told to drop its copy, as the grouped branch does
+            const bool whole_takeover = takeover && prompt_cache->peer_whole;
+            if (whole_takeover) {
+                prompt_cache->next_release = { slot.takeover_owner, slot.takeover_record };
+            }
+
             staged = prompt_cache->write_through(slot.prompt, n_snap, ctx_tgt, ctx_dft, slot.seq_id,
-                                                 prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt);
+                                                 prompt_cache->ckpt_tokens, slot.wt_ckpt_depth, &chosen_ckpt,
+                                                 /*from_seat*/ whole_takeover);
             if (staged > 0 && chosen_ckpt > 0) {
                 slot.wt_ckpt_depth = chosen_ckpt;
+            }
+
+            if (whole_takeover) {
+                prompt_cache->next_release = {};
+                if (staged > 0) {
+                    slot.takeover_owner.clear();
+                    slot.takeover_record.clear();
+                }
             }
         }
 
@@ -9802,6 +9837,27 @@ private:
             return 0;
         }
 
+        // [shard] --cache-peer-whole: a model with no row groups writes its tip as one whole-state record
+        if (prompt_cache->peer_whole && !prompt_cache->groups_enabled(ctx_tgt)) {
+            int & depth_w = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
+            int   chosen  = 0;
+            const size_t staged = prompt_cache->write_through(prompt, n, ctx_tgt, ctx_dft, s->seq_id,
+                                                              prompt_cache->ckpt_tokens, depth_w, &chosen,
+                                                              /*from_seat*/ true, trigger);
+            if (staged == 0) {
+                return 0;
+            }
+            if (chosen > 0) {
+                depth_w = chosen;
+            }
+            recorded = n;
+            (s->slot != nullptr ? s->slot->wt_n_tokens : s->wt_n_tokens) = n;
+            if (wrote_record) {
+                *wrote_record = true;
+            }
+            return staged;
+        }
+
         const int gt = prompt_cache->group_tokens;
         auto & groups  = s->slot != nullptr ? s->slot->wt_groups : s->wt_groups;
         auto & written = s->slot != nullptr ? s->slot->wt_n_tokens : s->wt_n_tokens;
@@ -9919,8 +9975,8 @@ private:
                 continue;
             }
 
-            if (seq_running(*s) || s->mid_flight() || seq_installing(*s) || !prompt_cache->groups_enabled(ctx_tgt) ||
-                prompt.tokens.has_media()) {
+            if (seq_running(*s) || s->mid_flight() || seq_installing(*s) ||
+                (!prompt_cache->groups_enabled(ctx_tgt) && !prompt_cache->peer_whole) || prompt.tokens.has_media()) {
                 ++it;
                 continue;
             }
