@@ -32,6 +32,7 @@
 #include "strata-moe.cuh"
 #include "moe-f16.cuh"
 #include "topk-moe.cuh"
+#include "skinny.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
