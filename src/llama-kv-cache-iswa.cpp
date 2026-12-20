@@ -208,11 +208,13 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         balloc.split_reset();
 
         // equal whole sequences go into one ubatch even when every token is an output (non-causal blocks)
-        const bool by_seq = embd_all && !balloc.embd_all_split_equal(n_ubatch);
+        const bool whole  = embd_all && balloc.embd_all_split_equal(n_ubatch);
+        const bool by_seq = embd_all && !whole;
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = by_seq ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            auto ubatch = whole ? balloc.split_whole(n_ubatch) : by_seq ? balloc.split_seq(n_ubatch) :
+                balloc.split_equal(n_ubatch, !unified, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
