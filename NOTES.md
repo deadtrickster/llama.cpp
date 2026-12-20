@@ -335,3 +335,107 @@ same places.
     environment is identical to the running process.
   - Rollback: remove `zz-dsprefill3.conf`, daemon-reload, quiet-gated restart.
 - `bench/nstrial.sh` now waits 10 quiet minutes before the restore restart, as every other restart does.
+
+## Fifth round: decode variance and concurrency (2026-12-20)
+
+Operator: "decode fluctuates and parallelism is shit". Harness `bench/dsconc.py` copy in the scratchpad: streamed
+requests, temperature 0, unique prompts per stream, requests_processing watched for strangers. ms per round is
+`predicted_ms / (n - accepted)`. All rows are tok/s; concurrency is always stated.
+
+### Single stream: the round time is flat, acceptance is not
+
+| prompt | tok/s (5 runs, prod) | ms/round | tok/round | acceptance |
+|---|---|---|---|---|
+| code | 139 (run 0), 149-153 | 24.5-27.0 | 3.75 | 0.92 |
+| prose | 85-95 | 24.0-26.2 | 2.24-2.29 | 0.42-0.43 |
+| ru | 96-101 | 24.3-25.6 | 2.45-2.52 | 0.49-0.51 |
+
+- The round is 24-26 ms whatever the text; tok/s follows tokens per round. The 66-147 spread the operator saw is
+  temperature 0.6 sampling moving acceptance.
+- Run 0 after idle: the GPUs sit in P8 at 180 MHz and the first round runs at 27-30 ms. +10% for about a second.
+  A new conversation with the same topic costs nothing (9 new conversations: 24.5-26.0 ms/round). A topic switch
+  adds about 0.5-1 ms/round while the MoE cache of the host layers refills.
+- nsys of one stream (`nsys/dec-dn4-c1`): GPU0 9.7 + GPU1 10.1 + GPU2 1.1 ms busy per 25.5 ms round, union 85%. The
+  rest is the CPU expert split and syncs. perf: the 15 OpenMP workers are busy about 21% of the time, most of it
+  spinning; `vec_dot_iq3_xxs` is 9% of samples. Decode is GPU bound on the two cards in turn.
+- DSpark off: 14-15.7 ms per 1-row round, 64-71 tok/s. DSpark is +40% on prose, +110% on code.
+
+### Causes found
+
+1. Decode during a prefill: `--decode-per-prefill 0` merges a generating slot into every 8192-token prefill batch,
+   so it gets one round per 2.5-2.8 s. Measured 2.6-3.4 chunks/s during a 30k prefill, max gap 2.5-2.8 s. That is
+   the 2 tok/s letibot saw. Config: `--prefill-chunk 4096 --decode-share-ms 500` (both existed, default off).
+2. Pool of 2: a third request waits for a whole generation (4.8-6.5 s behind 600-token replies, minutes behind long
+   ones).
+3. A non-unified DSV4 ubatch holds only consecutive sequence ids (`split_equal(..., sequential)`), so two generations
+   on ids 0 and 2 run as two ubatches: 49-55 ms rounds instead of 36, aggregate equal to one stream. Invisible with
+   2 seats (always 0 and 1). Weak LCP matches (a shared prefix, f_keep 0.01) pick the id, so it is common.
+4. Two requests waiting for the same spilled record share one read, and the read wakes one deferred task. The second
+   waited for a seat release with a seat free (rep 0 of the first conc2: 4.5 s).
+5. `--decode-share-ms` holds back a 40-token prompt too: a new short request waited 0.8-2.0 s while others generated.
+6. Under 3+ streams a round costs about 50-60 ms (12 rows). DSpark off at 3-4 streams beats DSpark on for prose
+   (137-173 vs 110-155 aggregate) and loses for code. The draft depth that pays depends on acceptance.
+
+Not causes: DSpark verify and draft are both batched across sequences (one `llama_process` each); host overhead
+per round is under 1 ms of copies; GPU clocks hold 2.1-2.3 GHz under load.
+
+### Flags (default off)
+
+- `--defer-wake-all`: a finished disk read re-offers every deferred task. Test
+  `test_two_requests_sharing_one_read_both_start`: the second request started 292-346 ms after the first without the
+  flag (exactly the first's generation time), 72-73 ms with it.
+- `--prefill-short N`: a prompt with at most N tokens left is never held back by the decode share.
+- `--seq-pack`: a new conversation takes the id that keeps the running ids consecutive, and a similarity match on a
+  packing id wins when it keeps within 256 tokens of the best match. `test_seq_pack.py`.
+- `--spec-group-rows N`: each of k generating sequences drafts at most N/k - 1. DSpark keeps the first n_max tokens
+  of its block when a server-side cap is on (it ignored `--spec-cost-depth` and `--spec-adaptive-n-max` before).
+  Measured with N = 8 and 3 streams: worse (115 vs 209-230 tok/s code), because unequal depths (2,2,1) split the
+  `split_equal` ubatch. Kept off. `--spec-cost-depth` never leaves depth 3 with DSpark: its table is exact-shape and
+  only the full depth is ever measured.
+
+### Concurrency (aggregate tok/s, per-stream in brackets; same harness)
+
+| config | streams | code | prose | mix |
+|---|---|---|---|---|
+| prod (2 x 256k) | 1 | 140-149 | 90-96 | 143-148 |
+| prod | 2 | 201-208 [101-105] | 117-135 [59-69] | 156-159 |
+| prod | 3 | 180 (third waits 5.9-6.2 s) | 117-120 (4.9-5.3 s) | 132-136 (5.3-6.5 s) |
+| p4 x 128k, DSpark on (nsys launch) | 4 | 218-259 [57-65] | 144-155 [38-41] | 152-156 |
+| p4 x 128k, DSpark off | 1 / 2 / 3 / 4 | 68-71 / 106-120 / 133-154 / 170-186 | 64-68 / 63-65 (split) / 137-151 / 161-173 | 68-70 / 64 / 116-119 / 112-117 |
+| deployed (3 x 256k + flags) | 1 | 142-148 | 96-98 | 143 |
+| deployed | 2 | 194-195 [97-100] | 124-127 [65-69] | 155-157 |
+| deployed | 3 | 212-229 [71-78] | 137 [46-48] | 141-142 |
+
+Third-stream TTFT on the deployed config: 98-193 ms (was 4.9-6.5 s). p4 x 256k (`-c 1048576`) loads but dies on the
+first decode (cuBLAS handle, CUDA1 out of memory); p3 x 256k leaves CUDA0 2.2 GB and CUDA1 1.1 GB free.
+
+### Decode during a 30k prefill (one prose stream decoding)
+
+| config | prefill tok/s | decode chunks/s during | max gap |
+|---|---|---|---|
+| prod | 2596-2935 | 2.6-3.4 | 2.5-2.8 s |
+| deployed (chunk 4096, share 500 ms) | 1878-2226 | 15-17 | 1.5-1.7 s |
+
+A chunk is one or more tokens; decode measured end to end was 31-38 tok/s against 36-40 on prod, because prod
+catches up after the prefill. Prefill alone is unchanged: 36k 3011-3073, 142k 2584.
+
+### Correctness
+
+- `gate` caf87a5cbc6d and `gate2` 7dafc97b1cc7 with the same top-5 logprobs on every trial and on the deployed load.
+  `libllama.so` of deploy-13 is byte-identical to deploy-8.
+- DSpark acceptance unchanged (code 0.92-0.94, prose 0.42-0.54, ru 0.48-0.54).
+- restore-equivalence 14/14 on deploy-13; `test_perceived_concurrency.py`, `test_seq_pack.py`,
+  `test_spec_adaptive.py` pass. `test_speculative.py::test_with_ctx_shift` fails on deploy-8 too.
+- Greedy text of a stream batched with others differs from the same prompt alone, on production as much as on the
+  trials (batched matmul rounding). Not from these changes.
+- `failed to restore` 0 after every load.
+
+### Decisions
+
+- Deployed `zz-dsx-decode.conf` (deploy-13): 3 x 256k static pool, `--prefill-chunk 4096`, `--decode-share-ms 500`,
+  `--prefill-short 512`, `--defer-wake-all`, `--seq-pack`. Sorts after `zz-dsprefill3.conf`, which is untouched.
+  Rollback: remove `zz-dsx-decode.conf`, daemon-reload, restart.
+- Left: a returning conversation still keeps its own id, so two running on 0 and 2 still split (moving a sequence
+  between streams, or a gathered stream view in the DSV4 graph, would fix it). A group-wide draft depth chosen from
+  acceptance (equal depth for all, so the ubatch stays whole) would win 10-50% for prose at 3 streams. A 4th seat
+  needs VRAM (CUDA1 has 1.1 GB).
