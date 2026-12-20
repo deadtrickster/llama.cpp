@@ -28,6 +28,7 @@
 #include "moe-f16.cuh"
 #include "topk-moe.cuh"
 #include "skinny.cuh"
+#include "hc-wide.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -2501,7 +2502,7 @@ static int ggml_cuda_try_fuse_hc_dec(ggml_backend_cuda_context * cuda_ctx, ggml_
         return 0;
     }
     ggml_tensor * rms = cgraph->nodes[i_rms];
-    if (rms->src[0]->ne[2] > 8 || rms->src[0]->ne[1] != 4 || rms->src[0]->ne[3] != 1) {
+    if (rms->src[0]->ne[2] > ggml_cuda_hc_dec_max_rows() || rms->src[0]->ne[1] != 4 || rms->src[0]->ne[3] != 1) {
         return 0;
     }
     auto is_of = [](const ggml_tensor * t, const ggml_tensor * base) {
