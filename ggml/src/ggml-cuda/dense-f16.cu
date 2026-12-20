@@ -19,10 +19,12 @@
 #include "common-reduce.cuh"
 #include "common.cuh"
 #include "dense-f16.cuh"
+#include "ssm-conv.cuh"
 #if defined(GGML_USE_HIP)
 #include "w8a8-gufo.cuh"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -229,8 +231,18 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16 * __restrict__
 // GGML_HIP_DENSE_Q8W: kernel_bk64 reading the Q8_0 weight itself. A thread holds one weight row's two blocks of
 // a stage (68 bytes, 4-byte aligned when K % 64 == 0) and writes them to LDS as f16 d * q, the values
 // dequant_q8_0_to_f16_ld would have stored, so the GEMM is bit-identical without the f16 weight copy.
+// [gdn-inproj-conv] the conv taps and the silu output of the conv epilogue (unused when conv is false)
+struct conv_epi {
+    const float * w   = nullptr; // {4, N}, channel n at n*ws
+    int           ws  = 0;
+    float *       out = nullptr; // silu(conv) rows of N at stride ldo
+    int           ldo = 0;
+};
+
+template <bool conv>
 __global__ void __launch_bounds__(256) kernel_bk64_q8w(const _Float16 * __restrict__ X, const block_q8_0 * __restrict__ W,
-                                                       float * __restrict__ Y, int M, int N, int K, int ldy, int ldx) {
+                                                       float * __restrict__ Y, int M, int N, int K, int ldy, int ldx,
+                                                       const conv_epi epi) {
 #if DENSE_F16_GFX11
     constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
     __shared__ __align__(16) _Float16 sA[BM][LDK64];
@@ -304,21 +316,66 @@ __global__ void __launch_bounds__(256) kernel_bk64_q8w(const _Float16 * __restri
             __syncthreads();
         }
     }
+    if constexpr (!conv) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int n = n0 + WN * wn + 16 * j + l16;
+                if (n >= N) continue;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                    if (m < M) Y[(size_t) m * ldy + n] = acc[i][j][e];
+                }
+            }
+    } else {
+        // A wave holds tokens span0 .. span0 + 63 of 64 channels: lane l16 and lane l16 + 16 share a channel and hold the
+        // even and the odd tokens. Each lane takes its partner's tokens, convolves its own parity from the window in
+        // registers, and keeps raw only the rows ggml_cuda_conv_edges_run reads. N % 256 == 0, so no lane leaves early.
+        const int span0 = m0 + 64 * wm;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int n = n0 + WN * wn + 16 * j + l16;
-            if (n >= N) continue;
+            const int     n  = n0 + WN * wn + 16 * j + l16;
+            const float * wc = epi.w + (size_t) n * epi.ws;
+            const float   w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+            // tokens 16 i - 3, - 2, - 1 of the previous 16-token block
+            float cm3 = 0.0f, cm2 = 0.0f, cm1 = 0.0f;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
-                if (m < M) Y[(size_t) m * ldy + n] = acc[i][j][e];
+            for (int i = 0; i < 4; ++i) {
+                float ev[8], od[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float own = acc[i][j][e];
+                    const float oth = __shfl_xor(own, 16, 32);
+                    ev[e] = hi ? oth : own;
+                    od[e] = hi ? own : oth;
+                    const int tl = 16 * i + 2 * e + hi, m = span0 + tl;
+                    if (m < M && (tl < 3 || tl >= GGML_CUDA_CONV_EDGE_SPAN - 3 || m >= M - 3)) {
+                        Y[(size_t) m * ldy + n] = own;
+                    }
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int tl = 16 * i + 2 * e + hi, m = span0 + tl;
+                    // token 16 i + 2 e - k for k = 1, 2, 3, from this block or the previous one
+                    const float em1 = e >= 1 ? ev[e >= 1 ? e - 1 : 0] : cm2;
+                    const float om1 = e >= 1 ? od[e >= 1 ? e - 1 : 0] : cm1;
+                    const float om2 = e >= 2 ? od[e >= 2 ? e - 2 : 0] : e == 1 ? cm1 : cm3;
+                    const float x0 = hi ? em1 : om2, x1 = hi ? om1 : em1, x2 = hi ? ev[e] : om1, x3 = hi ? od[e] : ev[e];
+                    if (tl >= 3 && m < M) {
+                        epi.out[(size_t) m * epi.ldo + n] = ggml_cuda_conv4_silu(x0, x1, x2, x3, w0, w1, w2, w3);
+                    }
+                }
+                cm3 = od[6];
+                cm2 = ev[7];
+                cm1 = od[7];
             }
         }
+    }
 #else
     GGML_UNUSED(X); GGML_UNUSED(W); GGML_UNUSED(Y); GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(K);
-    GGML_UNUSED(ldy); GGML_UNUSED(ldx);
+    GGML_UNUSED(ldy); GGML_UNUSED(ldx); GGML_UNUSED(epi);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1088,6 +1145,31 @@ static bool dense_w8a8_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
 }
 #endif // DENSE_F16_GFX11_HOST
 
+#if DENSE_F16_GFX11_HOST
+// the f16 activations at row stride ld for the strata GEMM: the producer's copy from the slot, else converted into x_f16
+static const _Float16 * strata_dense_x(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int64_t M, int64_t K,
+                                       int64_t ldx, int64_t ld, _Float16 * x_f16) {
+    cudaStream_t  stream = ctx.stream();
+    const int64_t n8     = M * K / 8;
+    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    if (strata_dense_q8act() && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K) {
+        sl.src = nullptr;
+        return sl.buf;
+    }
+    if (ggml_cuda_hc_xn_find(ctx.device, src1->data) != nullptr) {
+        GGML_ABORT("HC_XN_SKIP: the GEMM over xn did not get the f16 copy");
+    }
+    if (strata_dense_q8act()) {
+        cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                (const float *) src1->data, ldx, x_f16, (int) K, ld, n8);
+    } else {
+        cvt_f32_to_f16_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
+                (const float *) src1->data, ldx, x_f16, (int) K, ld, n8);
+    }
+    return x_f16;
+}
+#endif // DENSE_F16_GFX11_HOST
+
 bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !DENSE_F16_GFX11_HOST
     GGML_UNUSED(ctx);
@@ -1184,20 +1266,7 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
             dequant_q8_0_to_f16_ld<<<(unsigned) ((nblk + 255) / 256), 256, 0, stream>>>(
                     (const block_q8_0 *) src0->data, (_Float16 *) w_f16.get(), nblk, (int) (K / 32), ld);
         }
-        const int64_t n8 = M * K / 8;
-        dense_x_slot & sl = dense_x_slot_for(ctx.device);
-        if (strata_dense_q8act() && sl.src == src1->data && sl.M == M && sl.K == K && ldx == K) {
-            x_use  = sl.buf;
-            sl.src = nullptr;
-        } else if (ggml_cuda_hc_xn_find(ctx.device, src1->data) != nullptr) {
-            GGML_ABORT("HC_XN_SKIP: the GEMM over xn did not get the f16 copy");
-        } else if (strata_dense_q8act()) {
-            cvt_f32_to_f16_q8_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
-                    (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
-        } else {
-            cvt_f32_to_f16_ld<<<(unsigned) ((n8 + 255) / 256), 256, 0, stream>>>(
-                    (const float *) src1->data, ldx, (_Float16 *) x_f16.get(), (int) K, ld, n8);
-        }
+        x_use = strata_dense_x(ctx, src1, M, K, ldx, ld, (_Float16 *) x_f16.get());
     } else if (w_f32) {
         cvt_f32_to_f16<<<(unsigned) ((N * K + 255) / 256), 256, 0, stream>>>(
                 (const float *) src0->data, K, (_Float16 *) w_f16.get(), (int) K, N * K);
@@ -1227,8 +1296,9 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     } else if (q8w) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         dense_log("strata-dense", N, K, M, "bk64-q8w", grid);
-        pfg::kernel_bk64_q8w<<<grid, 256, 0, stream>>>(
-                x_use, (const block_q8_0 *) src0->data, (float *) dst->data, (int) M, (int) N, (int) K, (int) ldy, (int) ld);
+        pfg::kernel_bk64_q8w<false><<<grid, 256, 0, stream>>>(
+                x_use, (const block_q8_0 *) src0->data, (float *) dst->data, (int) M, (int) N, (int) K, (int) ldy, (int) ld,
+                pfg::conv_epi{});
     } else if (N >= 1024 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
         dense_log(strata ? "strata-dense" : "dense-f16", N, K, M, "bk64", grid);
@@ -1252,6 +1322,166 @@ bool ggml_cuda_mul_mat_dense_f16(ggml_backend_cuda_context & ctx, const ggml_ten
     CUDA_CHECK(cudaGetLastError());
     return true;
 #endif  // !DENSE_F16_GFX11_HOST
+}
+
+// GGML_HIP_GDN_INPROJ_CONV: 1 runs the qwen4exp GDN qkv GEMM with its state-form conv and silu in the epilogue,
+// 2 also runs the unfused kernels into scratch first and logs bit mismatches to stderr (default 0)
+int ggml_cuda_gdn_inproj_conv_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_HIP_GDN_INPROJ_CONV");
+        const int    v = e ? atoi(e) : 0;
+        return v == 1 || v == 2 ? v : 0;
+    }();
+    return mode;
+}
+
+// one line per reason, so a set flag that never fuses says why
+void ggml_cuda_gdn_inproj_conv_decline(const char * why) {
+    static const char * seen[16];
+    static int n_seen = 0;
+    for (int i = 0; i < n_seen; ++i) {
+        if (seen[i] == why) {
+            return;
+        }
+    }
+    if (n_seen < 16) {
+        seen[n_seen++] = why;
+    }
+    GGML_LOG_INFO("[gdn-inproj-conv] declined: %s\n", why);
+}
+
+#if DENSE_F16_GFX11_HOST
+// counts[0..1]: out values that differ / bit patterns that differ, counts[2..3] the same for the cells
+static __global__ void gdn_inproj_conv_cmp(const float * a, const float * b, int64_t n, const ggml_cuda_conv_edges e,
+                                           const float * cell_ref, unsigned long long * counts) {
+    const int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x;
+    if (i < n) {
+        if (a[i] != b[i]) atomicAdd(&counts[0], 1ull);
+        if (__float_as_uint(a[i]) != __float_as_uint(b[i])) atomicAdd(&counts[1], 1ull);
+    }
+    if (i < e.C * e.n_d) {
+        const int64_t c = i % e.C, j = i / e.C;
+        const int64_t off = e.idx ? c * e.cell_s0 + j * e.cell_s1 : j * e.cell_s0 + c * e.cell_s1;
+        if (e.cell[off] != cell_ref[off]) atomicAdd(&counts[2], 1ull);
+        if (__float_as_uint(e.cell[off]) != __float_as_uint(cell_ref[off])) atomicAdd(&counts[3], 1ull);
+    }
+}
+#endif // DENSE_F16_GFX11_HOST
+
+bool ggml_cuda_mul_mat_dense_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * conv, ggml_tensor * silu) {
+#if !DENSE_F16_GFX11_HOST
+    GGML_UNUSED(ctx); GGML_UNUSED(mm); GGML_UNUSED(conv); GGML_UNUSED(silu);
+    return false;
+#else
+    const int mode = ggml_cuda_gdn_inproj_conv_mode();
+    if (mode == 0) {
+        return false;
+    }
+    static const bool q8w_on = env_flag_on("GGML_HIP_DENSE_Q8W");
+    if (!strata_dense_enabled() || !strata_dense_q8act() || !q8w_on) {
+        ggml_cuda_gdn_inproj_conv_decline("needs GGML_HIP_STRATA_DENSE, STRATA_DENSE_Q8ACT and DENSE_Q8W");
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ctx.device].cc)) {
+        ggml_cuda_gdn_inproj_conv_decline("not RDNA3");
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
+            !ggml_is_matrix(src0) || !ggml_is_matrix(src1) || !ggml_is_matrix(mm)) {
+        ggml_cuda_gdn_inproj_conv_decline("types or shapes of the matmul");
+        return false;
+    }
+    const int64_t K = src0->ne[0], N = src0->ne[1], M = src1->ne[1];
+    const int64_t ldx = src1->nb[1] / sizeof(float);
+    const int64_t ldy = mm->nb[1] / sizeof(float);
+    const ggml_prec psrc1 = ggml_prec_get_src(mm, 1);
+    // the shapes the unfused matmul sends to kernel_bk64_q8w, so the accumulators are the same
+    if (K % 64 != 0 || N % 256 != 0 || N < 1024 || !strata_dense_route(N, K) || strata_dense_split(N, K) != 1 ||
+            (psrc1 != GGML_PREC_UNDEFINED && psrc1 != GGML_PREC_F16)) {
+        ggml_cuda_gdn_inproj_conv_decline("the matmul does not take kernel_bk64_q8w");
+        return false;
+    }
+    dense_x_slot & sl = dense_x_slot_for(ctx.device);
+    static const bool w8a8_all = env_flag_on("GGML_HIP_DENSE_W8A8_ALL");
+    if ((sl.tiled && sl.src == src1->data) || (dense_w8a8_enabled() && w8a8_all)) {
+        ggml_cuda_gdn_inproj_conv_decline("the matmul takes the W8A8 GEMM");
+        return false;
+    }
+    if (src0->nb[1] != ggml_row_size(GGML_TYPE_Q8_0, K) || src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float) != 0 ||
+            ldx < K || ldx % 8 != 0 || mm->nb[0] != sizeof(float) || ldy != N) {
+        ggml_cuda_gdn_inproj_conv_decline("matmul strides");
+        return false;
+    }
+    ggml_cuda_conv_edges e;
+    if (const char * why = ggml_cuda_conv_edges_from(conv, e)) {
+        ggml_cuda_gdn_inproj_conv_decline(why);
+        return false;
+    }
+    const ggml_tensor * x = conv->src[0];
+    if (x->data != mm->data || x->nb[1] != mm->nb[1] || e.C != N || e.n_t != M || !ggml_is_contiguous(silu) ||
+            silu->ne[0] != N || silu->ne[1] != M) {
+        ggml_cuda_gdn_inproj_conv_decline("the conv does not read the whole matmul");
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    const int64_t ld = K + 64;
+    ggml_cuda_pool_alloc<char> x_f16(ctx.pool(), M * ld * (int64_t) sizeof(_Float16));
+    const _Float16 * x_use = strata_dense_x(ctx, src1, M, K, ldx, ld, (_Float16 *) x_f16.get());
+    const unsigned grid = (unsigned) (((M + 127) / 128) * ((N + 255) / 256));
+
+    // mode 2: the unfused GEMM, conv and cells into scratch, before the fused path writes the cells past may alias
+    bool cmp = mode == 2;
+    if (cmp) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        cmp = status == cudaStreamCaptureStatusNone;
+    }
+    const int64_t cell_n = e.idx ? (e.C - 1) * e.cell_s0 + (e.n_d - 1) * e.cell_s1 + 1 : (e.n_d - 1) * e.cell_s0 + (e.C - 1) * e.cell_s1 + 1;
+    ggml_cuda_pool_alloc<float> raw_ref(ctx.pool()), out_ref(ctx.pool()), cell_ref(ctx.pool());
+    if (cmp) {
+        raw_ref.alloc(M * N);
+        out_ref.alloc(M * N);
+        cell_ref.alloc(cell_n);
+        pfg::kernel_bk64_q8w<false><<<grid, 256, 0, stream>>>(
+                x_use, (const block_q8_0 *) src0->data, raw_ref.get(), (int) M, (int) N, (int) K, (int) N, (int) ld, pfg::conv_epi{});
+        ggml_cuda_conv_edges_ref(e, raw_ref.get(), N, out_ref.get(), cell_ref.get(), stream);
+    }
+
+    dense_log("strata-dense", N, K, M, "bk64-q8w-conv", grid);
+    pfg::conv_epi epi;
+    epi.w   = e.w;
+    epi.ws  = (int) e.ws;
+    epi.out = (float *) silu->data;
+    epi.ldo = (int) N;
+    pfg::kernel_bk64_q8w<true><<<grid, 256, 0, stream>>>(
+            x_use, (const block_q8_0 *) src0->data, (float *) mm->data, (int) M, (int) N, (int) K, (int) ldy, (int) ld, epi);
+    ggml_cuda_conv_edges_run(e, (const float *) mm->data, ldy, (float *) silu->data, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (cmp) {
+        static int64_t calls = 0, bad_calls = 0;
+        ggml_cuda_pool_alloc<unsigned long long> counts(ctx.pool(), 4);
+        CUDA_CHECK(cudaMemsetAsync(counts.get(), 0, 4 * sizeof(unsigned long long), stream));
+        const int64_t n = std::max<int64_t>(M * N, e.C * e.n_d);
+        gdn_inproj_conv_cmp<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(
+                (const float *) silu->data, out_ref.get(), M * N, e, cell_ref.get(), counts.get());
+        unsigned long long h[4];
+        CUDA_CHECK(cudaMemcpyAsync(h, counts.get(), sizeof(h), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        calls++;
+        const bool bad = h[0] + h[1] + h[2] + h[3] != 0;
+        bad_calls += bad ? 1 : 0;
+        if ((bad && bad_calls <= 8) || calls <= 8 || calls % 256 == 0) {
+            fprintf(stderr, "[gdn-inproj-conv] compare call %lld (n_t %lld, %s past): out %llu values / %llu bits differ of %lld, "
+                    "cells %llu / %llu of %lld; calls with a difference %lld\n",
+                    (long long) calls, (long long) M, e.idx ? "history" : "time-major", h[0], h[1], (long long) (M * N),
+                    h[2], h[3], (long long) (e.C * e.n_d), (long long) bad_calls);
+        }
+    }
+    return true;
+#endif // !DENSE_F16_GFX11_HOST
 }
 
 // GGML_HIP_F32_SPLIT (off by default): an F32 x F32 MUL_MAT (the MoE router N 512, the GDN beta/alpha
