@@ -10471,7 +10471,13 @@ private:
             prompt_cache->prune_fetches();
             // every read that finished may have its own task waiting: pop that many, and the pop picks the tasks
             // whose bytes are here (a task still waiting for its read is not a candidate)
-            for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
+            // [defer-wake-all] tasks that share one read are all ready when it lands; a task that still finds no
+            // seat is deferred again, so the extra pops cost a defer each and nothing else
+            size_t n_fetched = prompt_cache->poll_fetches();
+            if (n_fetched > 0 && params_base.defer_wake_all) {
+                n_fetched = std::max(n_fetched, queue_tasks.n_deferred());
+            }
+            for (size_t i = n_fetched; i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
 
@@ -11532,12 +11538,18 @@ private:
         // step and 8 tokens at a 120 ms one). It replaces the count when both are set.
         const bool share_wall = params_base.decode_share_ms > 0;
         if ((share_wall || params_base.decode_per_prefill > 0) && !generating.empty()) {
-            bool prefill_pending = false;
+            bool    prefill_pending = false;
+            int64_t left_max        = 0;
             for (const auto & slot : slots) {
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     prefill_pending = true;
-                    break;
+                    left_max = std::max<int64_t>(left_max, slot.task ? slot.task->n_tokens() - slot.prompt.n_tokens() : INT32_MAX);
                 }
+            }
+            // [prefill-short] a short prompt costs the generating slots one small batch: holding it back for their
+            // share would add the whole share to its first token for almost nothing
+            if (prefill_pending && params_base.prefill_short > 0 && left_max <= params_base.prefill_short) {
+                prefill_pending = false;
             }
             if (prefill_pending) {
                 // [priority] pay the generating slots by the class of the holder waiting for them: while a batch
