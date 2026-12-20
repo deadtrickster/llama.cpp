@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "moe-f16.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #include "common-reduce.cuh"
@@ -542,12 +543,15 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // GGML_HIP_HC_NORM_INJECT: [HC_POST ->] grouped RMS_NORM -> MUL -> inject MUL_MAT -> SCALE for one token
 // per block. The norm reduces exactly like rms_norm_f32<1024, vpt 1>, so the residual and xn are
 // bit-identical; only the inject dot sums in another order.
-template <bool with_post, bool tiled>
+// MOE (GGML_HIP_MOE_SUM_IN_POST): the block output x is not read; it is the router-weighted sum of the token's 10 f16
+// expert rows mh plus shx * sig, in the products and order of moe_f16_reduce_h<10, true>
+template <bool with_post, bool tiled, bool MOE = false>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
         float * __restrict__ xn, float * __restrict__ inj, half * __restrict__ xh, int64_t ldh, float * __restrict__ rs,
-        half * __restrict__ x16,
+        half * __restrict__ x16, const _Float16 * __restrict__ mh, const float * __restrict__ mw,
+        const float * __restrict__ mshx, int64_t mshx_s1, const float * __restrict__ msig,
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
         int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
     constexpr int HC = DSV4_HC;
@@ -558,7 +562,29 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
     const bool    active = tid < n4;
 
     float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (with_post && active) {
+    if constexpr (MOE) {
+        if (active) {
+            typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+            const float w0 = mw[it * 10];
+            h4 v = reinterpret_cast<const h4 *>(mh + (it * 10) * (int64_t) n_embd)[tid];
+            xv = make_float4((float) v[0] * w0, (float) v[1] * w0, (float) v[2] * w0, (float) v[3] * w0);
+#pragma unroll
+            for (int e = 1; e < 10; ++e) {
+                const float we = mw[it * 10 + e];
+                v = reinterpret_cast<const h4 *>(mh + (it * 10 + e) * (int64_t) n_embd)[tid];
+                xv.x += (float) v[0] * we;
+                xv.y += (float) v[1] * we;
+                xv.z += (float) v[2] * we;
+                xv.w += (float) v[3] * we;
+            }
+            const float4 sh = reinterpret_cast<const float4 *>(mshx + it * mshx_s1)[tid];
+            const float  g  = msig[it];
+            xv.x = __fadd_rn(xv.x, __fmul_rn(sh.x, g));
+            xv.y = __fadd_rn(xv.y, __fmul_rn(sh.y, g));
+            xv.z = __fadd_rn(xv.z, __fmul_rn(sh.z, g));
+            xv.w = __fadd_rn(xv.w, __fmul_rn(sh.w, g));
+        }
+    } else if (with_post && active) {
         xv = ((const float4 *) (x + it*sx1))[tid];
     }
 
@@ -747,12 +773,25 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
 
     const dim3 grid((unsigned) nt, 1, 1);
     const bool tiled = xh != nullptr && ggml_cuda_dense_x_tiled(ctx.device);
-    auto k = post_node ? (tiled ? dsv4_hc_norm_inject<true, true> : dsv4_hc_norm_inject<true, false>)
+    // GGML_HIP_MOE_SUM_IN_POST: the block output is the deferred MoE sum
+    const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(ctx.device);
+    const bool moe = post_node && pd != nullptr && pd->key == x->data && pd->nt == nt && pd->M == n_embd &&
+                     x->nb[1] == (size_t) n_embd * sizeof(float);
+    ggml_cuda_moe_sum_pending mp;
+    if (moe) {
+        mp = *pd;
+        ggml_cuda_moe_sum_pending_clear(ctx.device);
+    } else if (pd != nullptr && post_node && pd->key == x->data) {
+        ggml_cuda_moe_sum_materialize(ctx);
+    }
+    auto k = moe ? (tiled ? dsv4_hc_norm_inject<true, true, true> : dsv4_hc_norm_inject<true, false, true>)
+           : post_node ? (tiled ? dsv4_hc_norm_inject<true, true> : dsv4_hc_norm_inject<true, false>)
                        : (tiled ? dsv4_hc_norm_inject<false, true> : dsv4_hc_norm_inject<false, false>);
     k<<<grid, 1024, 0, ctx.stream()>>>(
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
             post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
-            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, x16, (int) n_embd,
+            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, x16,
+            (const _Float16 *) mp.h, mp.w, mp.shx, mp.shx_s1, mp.sig, (int) n_embd,
             x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
             post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
             post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,

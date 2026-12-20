@@ -1167,6 +1167,31 @@ static bool moe_shexp_add_find(const ggml_cgraph * cgraph, int i, const ggml_cud
     return true;
 }
 
+// GGML_HIP_MOE_SUM_IN_POST: the HC post that is the one reader of the shared-expert ADD (the FFN's block output),
+// found within a few nodes after it; -1 when there is none
+static int moe_sum_post_find(const ggml_cgraph * cgraph, int k_add, const ggml_tensor * add) {
+    if (add->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return -1;
+    }
+    // LLAMA_QWEN4EXP_HC_POST_HOLD adds the block output to the norm's MUL and the inject's SCALE as unread sources
+    int post = -1, seen = 0;
+    for (int j = k_add + 1; j < std::min(cgraph->n_nodes, k_add + 16); ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (n->src[k] != add) {
+                continue;
+            }
+            ++seen;
+            if (post < 0 && n->op == GGML_OP_DSV4_HC_POST && k == 0) {
+                post = j;
+            } else if (post < 0 || !((n->op == GGML_OP_MUL && k >= 2) || (n->op == GGML_OP_SCALE && k >= 1))) {
+                return -1;
+            }
+        }
+    }
+    return post > 0 && seen == ggml_node_get_use_count(cgraph, k_add) ? post : -1;
+}
+
 // GGML_HIP_QSA_PAD_SKIP: a prompt's q PAD that adds no rows (the token count is a multiple of the QSA group) is a
 // copy. When its one reader is the permuted view the attention reads, that view is pointed at the PAD's source
 // instead and the copy is skipped; the source is kept allocated until the attention (alloc deps).
@@ -2908,6 +2933,26 @@ static int ggml_cuda_try_fuse_hc_pre_gemm(ggml_backend_cuda_context * cuda_ctx, 
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // GGML_HIP_MOE_SUM_IN_POST: the deferred sum is read only by the fused HC post + norm; any other reader gets it
+    // materialized first
+    if (const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(cuda_ctx->device)) {
+        bool reads = false;
+        for (int j = i; j < std::min(cgraph->n_nodes, i + 4) && !reads; ++j) {
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = cgraph->nodes[j]->src[k];
+                reads = reads || (src != nullptr && (src->data == pd->key || (src->view_src && src->view_src->data == pd->key)));
+            }
+        }
+        if (reads) {
+            if (int n = ggml_cuda_try_fuse_hc_norm_inject(cuda_ctx, cgraph, i)) {
+                if (ggml_cuda_moe_sum_pending_get(cuda_ctx->device) == nullptr) {
+                    return n;
+                }
+                GGML_ABORT("moe sum in post: the fused HC post ran without the deferred sum");
+            }
+            ggml_cuda_moe_sum_materialize(*cuda_ctx);
+        }
+    }
     // MUL_MAT(up), MUL_MAT(gate), GLU(swiglu): the shared expert's projections as one GEMM (GGML_HIP_DENSE_GU)
     if (i + 2 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
             cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
@@ -3062,7 +3107,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             if (moe_shexp_add_find(cgraph, i, match, sa)) {
                 const int out_idx = i + match.node_count + 2;
                 if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 3, &out_idx, 1, sa.shx)) {
-                    ggml_cuda_moe_f16_reduce_shexp(*cuda_ctx, node, match.weights, sa.shx, sa.sig, sa.add);
+                    bool defer = ggml_cuda_moe_sum_in_post_on() && sa.add->ne[1] >= 64 &&
+                                 moe_sum_post_find(cgraph, out_idx, sa.add) > 0;
+                    if (defer) {
+                        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+                        CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &status));
+                        defer = status == cudaStreamCaptureStatusNone;
+                    }
+                    if (defer) {
+                        ggml_cuda_moe_f16_reduce_shexp_defer(*cuda_ctx, node, match.weights, sa.shx, sa.sig, sa.add);
+                    } else {
+                        ggml_cuda_moe_f16_reduce_shexp(*cuda_ctx, node, match.weights, sa.shx, sa.sig, sa.add);
+                    }
                     return match.node_count + 2;
                 }
             }
@@ -3734,6 +3790,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), sa.add);
                 params->add_alloc_dep(params->user_data, sa.sig, sa.add);
                 params->add_alloc_dep(params->user_data, sa.shx, sa.add);
+                // GGML_HIP_MOE_SUM_IN_POST: the post computes the sum, so its inputs live until the post
+                const int post = ggml_cuda_moe_sum_in_post_on() ? moe_sum_post_find(cgraph, i + match.node_count + 2, sa.add) : -1;
+                if (post > 0) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), cgraph->nodes[post]);
+                    params->add_alloc_dep(params->user_data, sa.sig, cgraph->nodes[post]);
+                    params->add_alloc_dep(params->user_data, sa.shx, cgraph->nodes[post]);
+                }
                 i += match.node_count + 2;
                 continue;
             }
