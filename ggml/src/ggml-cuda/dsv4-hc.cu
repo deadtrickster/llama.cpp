@@ -550,7 +550,7 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
         float * __restrict__ xn, float * __restrict__ inj, half * __restrict__ xh, int64_t ldh, float * __restrict__ rs,
-        half * __restrict__ x16, const _Float16 * __restrict__ mh, const float * __restrict__ mw,
+        half * __restrict__ x16, const half * __restrict__ mh, const float * __restrict__ mw,
         const float * __restrict__ mshx, int64_t mshx_s1, const float * __restrict__ msig,
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
         int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
@@ -564,18 +564,24 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
     float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if constexpr (MOE) {
         if (active) {
-            typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+            // four f16 of expert row e for this thread, widened to f32
+            auto ld4 = [&](int e) {
+                const half2 * p = reinterpret_cast<const half2 *>(mh + (it * 10 + e) * (int64_t) n_embd) + 2 * tid;
+                const float2 a = __half22float2(p[0]);
+                const float2 b = __half22float2(p[1]);
+                return make_float4(a.x, a.y, b.x, b.y);
+            };
             const float w0 = mw[it * 10];
-            h4 v = reinterpret_cast<const h4 *>(mh + (it * 10) * (int64_t) n_embd)[tid];
-            xv = make_float4((float) v[0] * w0, (float) v[1] * w0, (float) v[2] * w0, (float) v[3] * w0);
+            float4 v = ld4(0);
+            xv = make_float4(v.x * w0, v.y * w0, v.z * w0, v.w * w0);
 #pragma unroll
             for (int e = 1; e < 10; ++e) {
                 const float we = mw[it * 10 + e];
-                v = reinterpret_cast<const h4 *>(mh + (it * 10 + e) * (int64_t) n_embd)[tid];
-                xv.x += (float) v[0] * we;
-                xv.y += (float) v[1] * we;
-                xv.z += (float) v[2] * we;
-                xv.w += (float) v[3] * we;
+                v = ld4(e);
+                xv.x += v.x * we;
+                xv.y += v.y * we;
+                xv.z += v.z * we;
+                xv.w += v.w * we;
             }
             const float4 sh = reinterpret_cast<const float4 *>(mshx + it * mshx_s1)[tid];
             const float  g  = msig[it];
@@ -791,7 +797,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
             post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
             (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, x16,
-            (const _Float16 *) mp.h, mp.w, mp.shx, mp.shx_s1, mp.sig, (int) n_embd,
+            (const half *) mp.h, mp.w, mp.shx, mp.shx_s1, mp.sig, (int) n_embd,
             x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
             post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
             post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,
