@@ -109,7 +109,8 @@ static __global__ void dsv4_hc_comb_f32(
 }
 
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
-template <bool gated, bool affine, typename T>
+// exact: the sum rounds each product and each add, as the unfused MUL/ADD chain does (no FMA contraction)
+template <bool gated, bool affine, typename T, bool exact = false>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -155,7 +156,11 @@ static __global__ void dsv4_hc_pre(
         } else {
             wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
         }
-        sum += xv * wv;
+        if constexpr (exact) {
+            sum = __fadd_rn(sum, __fmul_rn(xv, wv));
+        } else {
+            sum += xv * wv;
+        }
     }
 
     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
@@ -424,7 +429,11 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         }
     }
 
-    auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
+    // GGML_CUDA_HC_PRE_EXACT=1: the ungated sum rounds as the unfused MUL/ADD chain, so fusing changes no bit
+    static const bool exact = getenv("GGML_CUDA_HC_PRE_EXACT") != nullptr && atoi(getenv("GGML_CUDA_HC_PRE_EXACT")) != 0;
+    auto kernel = gated ? dsv4_hc_pre<true, false, T> :
+        (affine ? (exact ? dsv4_hc_pre<false, true, T, true> : dsv4_hc_pre<false, true, T>) :
+                  (exact ? dsv4_hc_pre<false, false, T, true> : dsv4_hc_pre<false, false, T>));
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
