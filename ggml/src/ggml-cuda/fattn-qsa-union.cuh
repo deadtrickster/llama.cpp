@@ -31,7 +31,7 @@
 // cell order) with each query's row of the F16 mask, not from block bitmasks over absolute positions. A
 // tile's cells and mask values pass through a 4-slot LDS ring one pipeline stage ahead of the K/V loads;
 // the sweep ends at the last listed cell. The mask is additive, the scale is the op's, and the sigmoid
-// output gate stays a separate graph op.
+// output gate is a separate graph op unless GGML_HIP_QSA_UNION_GATE folds it into the store (gate != nullptr).
 
 #pragma once
 
@@ -94,7 +94,8 @@ static __global__ void __launch_bounds__(kThreads, 2) attn(
         float * __restrict__ dst, const float scale, const int n_res, const int n_kv_heads,
         const int64_t q_s1, const int64_t q_s2, const int64_t q_s3,
         const int64_t k_s1, const int64_t k_s2, const int64_t v_s1, const int64_t v_s2,
-        const int64_t r_s1, const int64_t m_s1, const int64_t m_s3, const int ne33) {
+        const int64_t r_s1, const int64_t m_s1, const int64_t m_s3, const int ne33,
+        const float * __restrict__ gate, const int64_t g_s1, const int64_t g_s2, const int n_out) {
 #ifdef GGML_HIP_QSA_UNION_DEVICE
     constexpr int kRowBlocks     = (kQueries*kGqa + 15) / 16;
     constexpr int kSTiles        = kRowBlocks;
@@ -467,16 +468,26 @@ static __global__ void __launch_bounds__(kThreads, 2) attn(
             const int dim_tile = wave + t*8;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int   row = 2*i + half_id;
-                const float den = row_sum[rb*16 + row];
-                const int64_t o = ((slice*kQueries + row_query(rb, row))*n_head + row_head(rb, row))*kHeadDim + dim_tile*16 + sub;
-                dst[o] = den > 0.0f ? o_acc[rb][t][i] / den : 0.0f;
+                const int     row = 2*i + half_id;
+                const float   den = row_sum[rb*16 + row];
+                const int64_t tok = slice*kQueries + row_query(rb, row);
+                const int64_t o   = (tok*n_head + row_head(rb, row))*kHeadDim + dim_tile*16 + sub;
+                float v = den > 0.0f ? o_acc[rb][t][i] / den : 0.0f;
+                if (gate != nullptr) {
+                    // the output gate of the separate UNARY+MUL, in its arithmetic; padded tokens have no output row
+                    if (tok >= n_out) {
+                        continue;
+                    }
+                    const float g = gate[tok*g_s2 + row_head(rb, row)*g_s1 + dim_tile*16 + sub];
+                    v = v * (1.0f / (1.0f + expf(-g)));
+                }
+                dst[o] = v;
             }
         }
     }
 #else
     GGML_UNUSED_VARS(Q, K, V, rows, mask, dst, scale, n_res, n_kv_heads,
-        q_s1, q_s2, q_s3, k_s1, k_s2, v_s1, v_s2, r_s1, m_s1, m_s3, ne33);
+        q_s1, q_s2, q_s3, k_s1, k_s2, v_s1, v_s2, r_s1, m_s1, m_s3, ne33, gate, g_s1, g_s2, n_out);
     NO_DEVICE_CODE;
 #endif // GGML_HIP_QSA_UNION_DEVICE
 }

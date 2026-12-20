@@ -623,10 +623,14 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
     const int64_t qsa;      // > 0: QSA-shaped lists of qsa picked 4-cell blocks per query, see initialize_tensors
+    const int64_t n_gated;  // > 0: qwen4exp's output gate on the first n_gated queries, attn * sigmoid(gate) (GGML_HIP_QSA_UNION_GATE)
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
+        if (n_gated > 0) {
+            return VARS_TO_STR13(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa, n_gated);
+        }
         if (qsa > 0) {
             return VARS_TO_STR12(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa);
         }
@@ -647,9 +651,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false, int64_t qsa = 0)
+                                bool widening = false, int64_t qsa = 0, int64_t n_gated = 0)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening), qsa(qsa) {}
+          widening(widening), qsa(qsa), n_gated(n_gated) {}
 
     // like qsa_top_k_rows: the union of the slice's picked blocks in ascending cell order, mask 0 for the queries that
     // picked the block, then each query's 3 tail cells, then padding. 4/5 of the picks are shared by every query of
@@ -723,6 +727,18 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
         ggml_prec_set_acc(out, GGML_PREC_F32);
+
+        if (n_gated > 0) {
+            // as qwen4exp's build_layer_attn: the gate interleaved with the query in the projection, read in place
+            const int64_t n_head = nh*gqa;
+            ggml_tensor * proj = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*hs, n_head, n_gated);
+            ggml_set_name(proj, "proj");
+            ggml_tensor * gate = ggml_view_3d(ctx, proj, hs, n_head, n_gated, proj->nb[1], proj->nb[2], hs*sizeof(float));
+            out = ggml_reshape_2d(ctx, out, hs*n_head, nb*n_slices);
+            out = ggml_view_2d(ctx, out, out->ne[0], n_gated, out->nb[1], 0);
+            out = ggml_reshape_3d(ctx, out, hs, n_head, n_gated);
+            out = ggml_mul(ctx, out, ggml_sigmoid(ctx, gate));
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -1885,6 +1901,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, false, false, true));
+    // the output gate folded into the union kernel's store: whole groups, then a partial last group (padded queries)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 8, GGML_TYPE_F16, false, false, false, 512, 32));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 8, GGML_TYPE_F16, false, false, false, 512, 30));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, 4*2304, 4, 64, GGML_TYPE_F16, false, false, false, 512, 256));
 
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
