@@ -185,6 +185,7 @@ llama_build(test-memory-cells-free.cpp)
 llama_build(test-kv-resize-tensor.cpp)
 llama_build(test-n-ctx-resize.cpp)
 llama_build(test-kpool-resize.cpp)
+llama_build(test-skinny-bits.cpp)
 llama_build_and_test(test-state-buf-pool.cpp LABEL behavior)
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn

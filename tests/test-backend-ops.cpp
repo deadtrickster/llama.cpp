@@ -5906,6 +5906,105 @@ struct test_hc_dec : public test_case {
     }
 };
 
+// the router MUL_MAT and the top-k chain of build_moe_ffn (softmax gating, normalized weights), one launch under
+// GGML_HIP_ROUTE_FUSED. Logits are exact in F32 and F16 whatever the summation order: a rank term 1/64 apart per
+// expert (one of 4 orders per token) plus a sparse +-1/8192 term under half that step, so ids match the CPU exactly.
+struct test_route_fused : public test_case {
+    const ggml_type type_w;
+    const int64_t   n_embd;
+    const int64_t   n_expert;
+    const int64_t   n_expert_used;
+    const int64_t   n_tokens;
+    ggml_tensor *   w {};
+    ggml_tensor *   x {};
+    ggml_tensor *   selected_experts {};
+    ggml_tensor *   weights {};
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROUTE_FUSED";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_w, n_embd, n_expert, n_expert_used, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_route_fused(ggml_type type_w = GGML_TYPE_F16, int64_t n_embd = 2560, int64_t n_expert = 512, int64_t n_expert_used = 10,
+                     int64_t n_tokens = 5)
+        : type_w(type_w), n_embd(n_embd), n_expert(n_expert), n_expert_used(n_expert_used), n_tokens(n_tokens) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        std::default_random_engine         rng(std::random_device{}());
+        std::uniform_int_distribution<int> tern(-1, 1);
+        std::uniform_int_distribution<int> sparse(0, 63);
+        constexpr int n_orders = 4;
+
+        std::vector<float> wf(n_embd*n_expert, 0.0f);
+        std::vector<int>   perm(n_expert);
+        for (int o = 0; o < n_orders; ++o) {
+            for (int64_t e = 0; e < n_expert; ++e) {
+                perm[e] = (int) e;
+            }
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                wf[e*n_embd + n_embd - 1 - o] = perm[e] / 64.0f;
+            }
+        }
+        for (int64_t e = 0; e < n_expert; ++e) {
+            for (int64_t k = 0; k < n_embd - n_orders; ++k) {
+                wf[e*n_embd + k] = sparse(rng) == 0 ? (float) (tern(rng) | 1) : 0.0f;
+            }
+        }
+        std::vector<float> xf(n_embd*n_tokens, 0.0f);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t k = 0; k < n_embd - n_orders; ++k) {
+                xf[t*n_embd + k] = tern(rng) / 8192.0f;
+            }
+            xf[t*n_embd + n_embd - 1 - t % n_orders] = 1.0f;
+        }
+        ggml_backend_tensor_set(x, xf.data(), 0, ggml_nbytes(x));
+        if (type_w == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(w, wf.data(), 0, ggml_nbytes(w));
+        } else {
+            std::vector<uint8_t> buf(ggml_nbytes(w));
+            ggml_get_type_traits(type_w)->from_float_ref(wf.data(), buf.data(), (int64_t) wf.size());
+            ggml_backend_tensor_set(w, buf.data(), 0, buf.size());
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_2d(ctx, type_w, n_embd, n_expert);
+        ggml_set_name(w, "w");
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * logits = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(logits, "logits");
+        ggml_tensor * probs = ggml_soft_max(ctx, logits);
+        ggml_set_name(probs, "probs");
+        selected_experts = ggml_argsort_top_k(ctx, probs, n_expert_used);
+        ggml_set_name(selected_experts, "selected_experts");
+        weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), selected_experts);
+        weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_tokens);
+        ggml_tensor * sum = ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5, INFINITY);
+        weights = ggml_reshape_3d(ctx, ggml_div(ctx, weights, sum), 1, n_expert_used, n_tokens);
+        ggml_set_name(weights, "weights");
+        return weights;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> a2(a, a + n);
+        std::vector<float> b2(b, b + n);
+        std::sort(a2.begin(), a2.end());
+        std::sort(b2.begin(), b2.end());
+        return nmse(a2.data(), b2.data(), n);
+    }
+};
+
 // qwen3next-style shared-expert gate and FFN sum: MUL_MAT(f32 gate row) -> SIGMOID -> MUL -> ADD, one kernel under
 // GGML_HIP_SHEXP_TAIL
 struct test_shexp_tail : public test_case {
@@ -14525,6 +14624,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hc_pre_gemm(2560, 2048));
     test_cases.emplace_back(new test_hc_mix(2560, 2048));
     test_cases.emplace_back(new test_hc_mix(2560, 100));
+    // [skinny] batched verify widths (4 streams x 1-32 rows): HC_DEC_WIDE, SKINNY_M32, SKINNY_FLOAT, ROUTE_FUSED at the
+    // darwin shapes, DeepSeek's hc_fn and qwen4's router
+    for (int64_t nt : { 9, 12, 16, 20, 24, 32, 33, 64, 128 }) {
+        test_cases.emplace_back(new test_hc_dec(2560, nt, false));
+        test_cases.emplace_back(new test_hc_dec(2560, nt, true));
+    }
+    for (int64_t nt : { 1, 3, 5, 8, 9, 12, 16, 20, 24, 32, 48, 64, 128 }) {
+        for (std::array<int64_t, 2> kn : std::initializer_list<std::array<int64_t, 2>>{ { 2560, 10240 }, { 2560, 6144 },
+                { 2560, 12288 }, { 2560, 640 }, { 640, 2560 }, { 6144, 2560 }, { 2560, 512 }, { 2560, 2560 }, { 10240, 320 } }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, kn[1], nt, kn[0], { 1, 1 }, { 1, 1 }));
+        }
+        for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 512, nt, 2560, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 96, nt, 2560, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, nt, 2048, { 1, 1 }, { 1, 1 }));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, nt, 2560, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128, nt, 2560, { 1, 1 }, { 1, 1 }));
+        // DeepSeek V4.1: hc_fn, the router, the dense Q8_0 projections
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 24, nt, 20480, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 384, nt, 5120, { 1, 1 }, { 1, 1 }));
+        for (std::array<int64_t, 2> kn : std::initializer_list<std::array<int64_t, 2>>{ { 5120, 512 }, { 4096, 8192 },
+                { 8192, 5120 }, { 1280, 32768 }, { 5120, 2304 }, { 2304, 5120 } }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, kn[1], nt, kn[0], { 1, 1 }, { 1, 1 }));
+        }
+        for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_cases.emplace_back(new test_route_fused(t, 2560, 512, 10, nt));
+            test_cases.emplace_back(new test_route_fused(t, 2048, 256, 8, nt));
+        }
+    }
     test_cases.emplace_back(new test_shexp_gu(2560, 640, 2048));
     test_cases.emplace_back(new test_shexp_gu(2560, 640, 77));
     test_cases.emplace_back(new test_shexp_gu(512, 256, 300));
