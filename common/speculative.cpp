@@ -9,6 +9,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "spec-policy.h"
 
 #include <algorithm>
 #include <cassert>
@@ -175,6 +176,37 @@ bool common_speculative_are_compatible(
 
 using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
 
+// [spec-ctrl] LLAMA_DSPARK_GREEDY_CONF=1: the DSpark graph packs the argmax probability beside each greedy token
+static bool dspark_greedy_conf() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_DSPARK_GREEDY_CONF");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
+struct common_spec_ctrl_state;
+static void common_spec_ctrl_log(common_spec_ctrl_state & st, int32_t d);
+
+// [spec-ctrl] the evidence the draft-length controller and the copy ladder share: survival calibration per
+// regime (greedy, sampled) and the measured verify and draft-step costs
+struct common_spec_ctrl_state {
+    common_spec_calib calib[2];
+    common_spec_cost  cost;
+    bool              on = false;
+
+    uint64_t n_rounds = 0;
+    uint64_t n_trunc  = 0; // rounds the controller verified fewer tokens than were drafted
+    uint64_t n_depth[17] = {};
+
+    float survival(bool sampled, const std::vector<float> & conf, int32_t j) {
+        return calib[sampled ? 1 : 0].survival(j < (int32_t) conf.size() ? conf[j] : -1.0f, j);
+    }
+
+    // one round in 32 verifies the whole draft: a depth the estimate gave up on is never observed otherwise
+    bool explore() const { return n_rounds % 32 == 31; }
+};
+
 // state of an implementation of speculative decoding
 //
 // each implementation has a unique type and a state that is implementation-specific
@@ -202,6 +234,8 @@ struct common_speculative_impl {
     int64_t t_begin_us  = 0; // total time spent in refresh of this implementation in microseconds.
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
+
+    common_spec_ctrl_state * ctrl = nullptr; // [spec-ctrl] owned by common_speculative, set after init
 
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
 
@@ -479,6 +513,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
@@ -1510,6 +1547,9 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1742,6 +1782,9 @@ public:
                         q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                     }
                     result.push_back((llama_token) row[0]);
+                    if (dp.result_p && n_cand > 0) {
+                        dp.result_p->push_back(row[2 + n_cand]);
+                    }
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
@@ -1754,6 +1797,10 @@ public:
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                    // [spec-ctrl] LLAMA_DSPARK_GREEDY_CONF=1 packs the argmax probability beside the token
+                    if (dp.result_p && dspark_greedy_conf()) {
+                        dp.result_p->push_back(draws[(size_t) (beg + i) * n_embd_dec + 1]);
+                    }
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
@@ -1785,6 +1832,9 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -1932,6 +1982,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
+                    }
+                    if (dp.result_p) {
+                        dp.result_p->push_back(1.0f / sum);
                     }
                 }
                 if (sample) {
@@ -2517,6 +2570,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     } gate;
 
+    std::vector<bool> started; // [spec-ctrl] the sequences this round's chain began with
+
     // LLAMA_MTP_STEP_PROF=1: host/device split of the draft loop, printed every 64 rounds
     struct step_prof {
         bool    on = getenv("LLAMA_MTP_STEP_PROF") != nullptr;
@@ -2593,9 +2648,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int group_cap = group_depth_tab.empty() ? 0
                                                       : group_depth_tab[std::min<size_t>(n_drafting, group_depth_tab.size()) - 1];
 
+        // [spec-ctrl] the chain stops when one more step does not pay for the group, and the verified depth is picked
+        // after; the drafted sequences share that depth so their verifies stay one ubatch
+        const bool ctrl_on = ctrl != nullptr && ctrl->on;
+        const int64_t t_ctrl0 = ctrl_on ? ggml_time_us() : 0;
+        int32_t ctrl_ctx = 0;
+        if (ctrl_on) {
+            started = drafting;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (started[seq_id]) {
+                    ctrl_ctx = std::max<int32_t>(ctrl_ctx, dparams[seq_id].pos0);
+                }
+            }
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
+            const int64_t t_step0 = ctrl_on ? ggml_time_us() : 0;
+            const int     k_step  = n_drafting;
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
             // (prompt + accepted prefix) — nothing in the draft region yet. so reset the
@@ -2662,7 +2733,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 bool gate_stop = false;
-                if (group_equal) {
+                if (group_equal || ctrl_on) {
                     // drafts to n_max: a low-confidence proposal costs one verify row, a split costs a weight pass
                 } else if (gate.on) {
                     const int   depth = (int) dparams.at(seq_id).result->size();
@@ -2687,6 +2758,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    dp.result_p->push_back(cur_p->data[0].p);
+                }
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
@@ -2729,11 +2803,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 prof.t_sample += ggml_time_us() - t_p1;
             }
 
+            if (ctrl_on) {
+                const int64_t t_now = ggml_time_us();
+                ctrl->cost.add_draft_step(k_step, (float) (t_now - t_step0) / 1000.0f);
+                if (batch.size() > 0 && !ctrl->explore() && !ctrl_extend(dparams, started, drafting, ctrl_ctx, (double) (t_now - t_ctrl0) / 1000.0)) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        drafting[seq_id] = false;
+                    }
+                    n_drafting = 0;
+                    batch.clear();
+                }
+            }
+
             if (batch.size() == 0) {
                 break;
             }
 
             ++i;
+        }
+
+        if (ctrl_on) {
+            ctrl_cut(dparams, started, ctrl_ctx, (double) (ggml_time_us() - t_ctrl0) / 1000.0);
         }
 
         if (prof.on) {
@@ -2761,6 +2851,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result->clear();
             }
         }
+    }
+
+    // [spec-ctrl] survival of every token drafted so far, per started sequence
+    std::vector<std::vector<float>> ctrl_surv(const common_speculative_draft_params_vec & dparams, const std::vector<bool> & started) const {
+        std::vector<std::vector<float>> surv;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (!started[seq_id]) {
+                continue;
+            }
+            const auto & dp   = dparams[seq_id];
+            const bool   smp  = dp.result_q != nullptr;
+            const auto & conf = dp.result_p ? *dp.result_p : std::vector<float>();
+            std::vector<float> sv(dp.result->size());
+            for (size_t j = 0; j < sv.size(); ++j) {
+                sv[j] = ctrl->survival(smp, conf, (int32_t) j);
+            }
+            surv.push_back(std::move(sv));
+        }
+        return surv;
+    }
+
+    // one more step pays when its predicted tokens per ms beat the best depth drafted so far; a sequence's next
+    // token is predicted at its latest confidence
+    bool ctrl_extend(const common_speculative_draft_params_vec & dparams, const std::vector<bool> & started,
+            const std::vector<bool> & drafting, int32_t n_ctx, double spent_ms) const {
+        std::vector<std::vector<float>> surv = ctrl_surv(dparams, started);
+        std::vector<float> next;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (!started[seq_id]) {
+                continue;
+            }
+            const auto & dp = dparams[seq_id];
+            if (!drafting[seq_id] || !dp.result_p || dp.result_p->empty()) {
+                next.push_back(drafting[seq_id] ? ctrl->survival(dp.result_q != nullptr, {}, (int32_t) dp.result->size()) : -1.0f);
+                continue;
+            }
+            next.push_back(ctrl->calib[dp.result_q != nullptr ? 1 : 0].survival(dp.result_p->back(), (int32_t) dp.result->size()));
+        }
+        return common_spec_ctrl_extend(surv, next, ctrl->cost, n_ctx, spent_ms);
+    }
+
+    void ctrl_cut(common_speculative_draft_params_vec & dparams, const std::vector<bool> & started, int32_t n_ctx, double spent_ms) {
+        const auto surv = ctrl_surv(dparams, started);
+        int32_t d_max = 0;
+        for (const auto & sv : surv) {
+            d_max = std::max<int32_t>(d_max, (int32_t) sv.size());
+        }
+        if (surv.empty() || d_max == 0) {
+            return;
+        }
+        const int32_t d = ctrl->explore() ? d_max : common_spec_ctrl_pick(surv, d_max, ctrl->cost, n_ctx, spent_ms);
+        bool cut = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!started[seq_id] || (int32_t) dp.result->size() <= d) {
+                continue;
+            }
+            dp.result->resize(d);
+            if (dp.result_q && (int32_t) dp.result_q->size() > d) {
+                dp.result_q->resize(d);
+            }
+            if (dp.result_p && (int32_t) dp.result_p->size() > d) {
+                dp.result_p->resize(d);
+            }
+            cut = true;
+        }
+        ctrl->n_trunc += cut ? 1 : 0;
+        common_spec_ctrl_log(*ctrl, d);
     }
 
     // LLAMA_PLE_VERIFY_HINT=1: the verify batch [id_last, drafts...] has its PLE rows read during the draft, a
@@ -3331,7 +3489,22 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         int32_t      cooldown = 0;
         int32_t      ctx_cooldown = 0; // rounds without context matches after a context copy failed
         bool         last_ctx     = false;
+
+        // [spec-copy-agree] this round's best context match of at least the agreement minimum, 0 = none
+        size_t       agree_q = 0;
+        int32_t      agree_m = 0;
     };
+
+    const int32_t agree_min = common_spec_copy_agree_min();
+
+    // [spec-copy-wide] the length ladder and its evidence, shared by every sequence
+    common_spec_copy_width wide;
+    const common_spec_cost * cost = nullptr;
+    mutable int32_t wide_last = 0; // the widened length last logged
+    static constexpr int32_t wide_base = 16;
+
+    uint64_t n_agree_offered = 0; // agreement copies that replaced the drafter's draft
+    uint64_t n_agree_refused = 0; // candidates whose first token disagreed
 
     std::vector<seq_state> seqs;
 
@@ -3342,8 +3515,15 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         for (auto & s : seqs) {
             s.offer = this->params.n_first;
         }
-        LOG_INF("%s: adding speculative implementation 'copy': n_max %d, first offer %d, context match %d, from prompt %d\n",
-                __func__, this->params.n_max, this->params.n_first, this->params.min_match, this->params.from_prompt ? 1 : 0);
+        wide.max_len = std::min(common_spec_copy_width::env_max(), this->params.n_max);
+        LOG_INF("%s: adding speculative implementation 'copy': n_max %d, first offer %d, context match %d, from prompt %d, "
+                "agree match %d, wide %d\n",
+                __func__, this->params.n_max, this->params.n_first, this->params.min_match, this->params.from_prompt ? 1 : 0,
+                agree_min, wide.max_len);
+        if (common_spec_copy_width::env_max() > this->params.n_max) {
+            LOG_WRN("%s: [spec-copy-wide] LLAMA_SPEC_COPY_WIDE=%d is capped by --spec-copy-n-max %d\n",
+                    __func__, common_spec_copy_width::env_max(), this->params.n_max);
+        }
     }
 
     bool set_n_seq(uint32_t n_seq_new) override {
@@ -3409,7 +3589,8 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         if (n < 3) {
             return;
         }
-        if (params.from_prompt) {
+        s.agree_m = 0;
+        if (params.from_prompt || agree_min > 0) {
             // the trigram ending at the tail itself is not indexed: its next token is the one being drafted
             s.idx_ctx.extend(s.ctx, n);
         }
@@ -3450,7 +3631,9 @@ struct common_speculative_impl_copy : public common_speculative_impl {
                     continue;
                 }
                 const int32_t m = match_len(src, q, s.ctx);
-                if (m >= m_min && m > best_m) {
+                // [spec-copy-wide] an equal match further back has more text after it to copy
+                const bool longer = wide.max_len > 0 && best_src != nullptr && m == best_m && src.size() - q > best_src->size() - best_q;
+                if (m >= m_min && (m > best_m || longer)) {
                     best_m = m;
                     best_q = q;
                     best_src = &src;
@@ -3467,12 +3650,21 @@ struct common_speculative_impl_copy : public common_speculative_impl {
             scan(s.idx_ctx, s.ctx, params.min_match, n);
         }
         if (best_src == nullptr) {
+            // [spec-copy-agree] a shorter context match waits for the drafter's first token
+            if (agree_min > 0 && alone) {
+                const llama_tokens * keep_src = best_src;
+                scan(s.idx_ctx, s.ctx, agree_min, n);
+                if (best_src != nullptr) {
+                    s.agree_q = best_q;
+                    s.agree_m = best_m;
+                }
+                best_src = keep_src;
+            }
             return;
         }
 
-        const int32_t cap   = std::min<int32_t>(dp.n_max_copy > 0 ? dp.n_max_copy : dp.n_max, s.offer);
-        const size_t  avail = best_src->size() - best_q;
-        const int32_t len   = (int32_t) std::min<size_t>(avail, (size_t) std::max(0, cap));
+        const int32_t cap = std::min<int32_t>(dp.n_max_copy > 0 ? dp.n_max_copy : dp.n_max, s.offer);
+        const int32_t len = copy_len(s, dp, best_src->size() - best_q, best_m);
 
         // alone, a copy shorter than 4 is left to the drafter; in a group the copy must fill the group's depth, else
         // the verify ubatch splits
@@ -3485,13 +3677,69 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         s.last_ctx = best_src == &s.ctx;
     }
 
+    // the offer, raised along the [spec-copy-wide] ladder when the evidence pays for a longer verify
+    int32_t copy_len(const seq_state & s, const common_speculative_draft_params & dp, size_t avail, int32_t match) const {
+        int32_t cap = std::min<int32_t>(dp.n_max_copy > 0 ? dp.n_max_copy : dp.n_max, s.offer);
+        // with the ladder on, a full accept raises the offer to the narrow base only; every longer verify is priced
+        if (wide.max_len > 0) {
+            cap = std::min(cap, wide_base);
+        }
+        int32_t len = (int32_t) std::min<size_t>(avail, (size_t) std::max(0, cap));
+        if (wide.max_len > 0 && dp.n_max_copy > 0 && cost != nullptr) {
+            const int32_t w = wide.pick(len, (int32_t) std::min<size_t>(avail, (size_t) dp.n_max_copy), match, *cost, dp.pos0);
+            len = std::max(len, std::min(w, dp.n_max_copy));
+            if (len > cap && len != wide_last) {
+                LOG_INF("[spec-copy-wide] copy verify widened to %d tokens (offer %d, survival %.3f, streak %d)\n",
+                        len, cap, (double) wide.survival(), wide.streak);
+                wide_last = len;
+            }
+        }
+        return len;
+    }
+
+    // [spec-copy-agree] the drafter has drafted; this round's short context match replaces its draft when the
+    // match's first token is the drafter's first. Agreement is what makes a 3-4 token match safe to verify
+    bool agree_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
+        if (agree_min <= 0 || seq_id < 0 || seq_id >= (llama_seq_id) seqs.size() || dp.n_max_copy <= 0) {
+            return false;
+        }
+        auto & s = seqs[seq_id];
+        if (s.agree_m <= 0 || dp.result == nullptr || dp.result->empty()) {
+            return false;
+        }
+        const size_t  q   = s.agree_q;
+        const int32_t len = copy_len(s, dp, s.ctx.size() - q, s.agree_m);
+        if (len <= 0) {
+            return false;
+        }
+        const int32_t len_min = std::min(4, dp.n_max_copy);
+        if (!common_spec_copy_agrees(s.ctx.data() + q, len, dp.result->data(), (int32_t) dp.result->size(), len_min)) {
+            n_agree_refused += s.ctx[q] != (*dp.result)[0] ? 1 : 0;
+            return false;
+        }
+        dp.result->assign(s.ctx.begin() + q, s.ctx.begin() + q + len);
+        if (dp.result_q) {
+            dp.result_q->clear(); // the drafter's distributions do not describe the copy; it verifies by match
+        }
+        s.n_last   = len;
+        s.last_ctx = true;
+        n_agree_offered++;
+        // at powers of two, so a long run logs a dozen lines
+        if ((n_agree_offered & (n_agree_offered - 1)) == 0) {
+            LOG_INF("[spec-copy-agree] %llu agreement copies so far, %llu candidates refused, last %d tokens over a %d-token match\n",
+                    (unsigned long long) n_agree_offered, (unsigned long long) n_agree_refused, len, s.agree_m);
+        }
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) std::min<size_t>(dparams.size(), seqs.size()); ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
-            seqs[seq_id].n_last = 0;
+            seqs[seq_id].n_last  = 0;
+            seqs[seq_id].agree_m = 0;
             draft_one(seqs[seq_id], dp);
         }
     }
@@ -3504,6 +3752,7 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         if (s.n_last <= 0) {
             return;
         }
+        wide.observe(s.n_last, n_accepted);
         if (n_accepted >= s.n_last) {
             s.offer = params.n_max;
         } else {
@@ -3529,7 +3778,83 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // [spec-ctrl] per seq: the drafter's confidence per token of the last draft and whether it was sampled
+    std::vector<std::vector<float>> conf;
+    std::vector<uint8_t>            conf_sampled;
+
+    std::unique_ptr<common_spec_ctrl_state> ctrl;
+
+    // per-round scratch, kept so a round allocates nothing
+    std::vector<uint8_t> was_drafting;
+    std::vector<uint8_t> in_call;
 };
+
+static bool common_spec_ctrl_post_hoc(common_speculative_type t) {
+    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
+}
+
+static void common_spec_ctrl_log(common_spec_ctrl_state & st, int32_t d) {
+    st.n_rounds++;
+    st.n_depth[std::min(std::max(d, 0), 16)]++;
+    if (st.n_rounds % 1024 == 0) {
+        std::string h;
+        for (int i = 0; i <= 16; ++i) {
+            if (st.n_depth[i] > 0) {
+                h += string_format(" d%d:%" PRIu64, i, st.n_depth[i]);
+            }
+        }
+        SPC_INF("[spec-ctrl] %" PRIu64 " rounds, %" PRIu64 " cut short, depths%s\n", st.n_rounds, st.n_trunc, h.c_str());
+    }
+}
+
+// [spec-ctrl] one depth for every sequence the call drafted: their verifies share a ubatch, and equal depths keep
+// it whole. fixed_ms is the block already paid, so it weighs every depth alike
+static void common_spec_ctrl_truncate(common_speculative & spec, const std::vector<uint8_t> & in_call, double fixed_ms) {
+    auto & st = *spec.ctrl;
+    std::vector<std::vector<float>> surv;
+    std::vector<llama_seq_id>       ids;
+    int32_t d_max = 0;
+    int32_t n_ctx = 0;
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) spec.dparams.size(); ++seq_id) {
+        auto & dp = spec.dparams[seq_id];
+        if (!in_call[seq_id] || dp.result == nullptr || dp.result->empty()) {
+            continue;
+        }
+        const bool    sampled = dp.result_q != nullptr && !dp.result_q->empty();
+        const int32_t len     = (int32_t) dp.result->size();
+        std::vector<float> sv(len);
+        for (int32_t j = 0; j < len; ++j) {
+            sv[j] = st.survival(sampled, spec.conf[seq_id], j);
+        }
+        surv.push_back(std::move(sv));
+        ids.push_back(seq_id);
+        d_max = std::max(d_max, len);
+        n_ctx = std::max<int32_t>(n_ctx, dp.pos0);
+    }
+    if (ids.empty()) {
+        return;
+    }
+    const int32_t d = st.explore() ? d_max : common_spec_ctrl_pick(surv, d_max, st.cost, n_ctx, fixed_ms);
+    bool cut = false;
+    for (const llama_seq_id seq_id : ids) {
+        auto & dp = spec.dparams[seq_id];
+        if ((int32_t) dp.result->size() > d) {
+            dp.result->resize(d);
+            if (dp.result_q && (int32_t) dp.result_q->size() > d) {
+                dp.result_q->resize(d);
+            }
+            if ((int32_t) spec.conf[seq_id].size() > d) {
+                spec.conf[seq_id].resize(d);
+            }
+            cut = true;
+        }
+    }
+    st.n_trunc += cut ? 1 : 0;
+    common_spec_ctrl_log(st, d);
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -4140,7 +4465,40 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .conf        = */ {},
+        /* .conf_sampled= */ {},
+        /* .ctrl        = */ nullptr,
+        /* .was_drafting= */ {},
+        /* .in_call     = */ {},
     });
+
+    {
+        const auto & cfg = common_spec_ctrl_cfg::env();
+        result->ctrl = std::make_unique<common_spec_ctrl_state>();
+        result->ctrl->on   = cfg.on;
+        result->ctrl->cost = cfg.cost_prior;
+        for (auto & k : result->ctrl->calib) {
+            k.a = cfg.a;
+            k.b = cfg.b;
+            k.c = cfg.c;
+        }
+        result->conf.resize(n_seq);
+        result->conf_sampled.resize(n_seq, 0);
+        for (auto & impl : result->impls) {
+            impl->ctrl = result->ctrl.get();
+            if (impl->type == COMMON_SPECULATIVE_TYPE_COPY) {
+                static_cast<common_speculative_impl_copy *>(impl.get())->cost = &result->ctrl->cost;
+            }
+        }
+        if (cfg.on) {
+            SPC_INF("[spec-ctrl] on: prior a %.3f b %.3f c %.3f, cost prior %.1f + %.2f/row ms, draft step %.2f ms\n",
+                    cfg.a, cfg.b, cfg.c, cfg.cost_prior.c0, cfg.cost_prior.c_row, cfg.cost_prior.c_draft);
+        }
+        const auto & ad = common_spec_adapt_cfg::env();
+        if (ad.on()) {
+            SPC_INF("[spec-adapt] on: window %d rounds, threshold %.2f, serial %d tokens\n", ad.window, ad.thresh, ad.serial);
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -4207,6 +4565,8 @@ bool common_speculative_set_n_seq(common_speculative * spec, uint32_t n_seq) {
 
     spec->dparams.resize(n_seq);
     spec->impl_last.resize(n_seq, nullptr);
+    spec->conf.resize(n_seq);
+    spec->conf_sampled.resize(n_seq, 0);
 
     return true;
 }
@@ -4291,11 +4651,35 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    // [spec-ctrl] confidences land beside the draft; a drafter that reports none leaves them empty
+    auto & was_drafting = spec->was_drafting;
+    was_drafting.assign(dparams.size(), 0);
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        auto & dp = dparams[seq_id];
+        if (seq_id < (llama_seq_id) spec->conf.size()) {
+            spec->conf[seq_id].clear();
+            dp.result_p = &spec->conf[seq_id];
+        }
+        was_drafting[seq_id] = dp.drafting ? 1 : 0;
+    }
+
     for (auto & impl : spec->impls) {
+        auto & in_call = spec->in_call;
+        in_call.assign(dparams.size(), 0);
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            in_call[i] = dparams[i].drafting ? 1 : 0;
+        }
+        const int64_t t_call_us = ggml_time_us();
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        // [spec-ctrl] a block drafter drafts its block whole, and a draft model chains on its own: the depth is
+        // chosen after, with the draft paid. MTP chooses step by step inside its chain
+        if (spec->ctrl && spec->ctrl->on && common_spec_ctrl_post_hoc(impl->type)) {
+            common_spec_ctrl_truncate(*spec, in_call, (double) (ggml_time_us() - t_call_us) / 1000.0);
         }
 
         int n_drafting = 0;
@@ -4357,6 +4741,64 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+
+    // [spec-copy-agree] the copy drafter saw this round's context first; a drafter's draft whose first token it
+    // shares is replaced by the longer copy
+    common_speculative_impl_copy * copy = nullptr;
+    for (auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_COPY) {
+            copy = static_cast<common_speculative_impl_copy *>(impl.get());
+        }
+    }
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        auto & dp = dparams[seq_id];
+        if (!was_drafting[seq_id] || dp.result == nullptr || dp.result->empty() || seq_id >= (llama_seq_id) spec->impl_last.size()) {
+            continue;
+        }
+        common_speculative_impl * last = spec->impl_last[seq_id];
+        const size_t n_prev = dp.result->size();
+        if (copy != nullptr && last != nullptr && last->type != COMMON_SPECULATIVE_TYPE_COPY && copy->agree_one(seq_id, dp)) {
+            last->n_gen_drafts--;
+            last->n_gen_tokens -= std::min(last->n_gen_tokens, n_prev);
+            spec->impl_last[seq_id] = copy;
+            copy->n_gen_drafts++;
+            copy->n_gen_tokens += dp.result->size();
+            spec->conf[seq_id].clear();
+        }
+        // the calibration reads one confidence per verified token
+        if (spec->conf[seq_id].size() > dp.result->size()) {
+            spec->conf[seq_id].resize(dp.result->size());
+        }
+        spec->conf_sampled[seq_id] = dp.result_q != nullptr && !dp.result_q->empty() ? 1 : 0;
+    }
+    for (auto & dp : dparams) {
+        dp.result_p = nullptr;
+    }
+}
+
+void common_speculative_observe(common_speculative * spec, llama_seq_id seq_id, int32_t n_draft, int32_t n_accepted) {
+    if (spec == nullptr || !spec->ctrl || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || n_draft <= 0) {
+        return;
+    }
+    const common_speculative_impl * last = spec->impl_last[seq_id];
+    if (last == nullptr || last->type == COMMON_SPECULATIVE_TYPE_COPY) {
+        return; // copies keep their own evidence (the ladder), drafter confidences do not describe them
+    }
+    if (!spec->ctrl->on) {
+        return;
+    }
+    const auto & conf = spec->conf[seq_id];
+    spec->ctrl->calib[spec->conf_sampled[seq_id] ? 1 : 0].observe(conf.data(), (int32_t) conf.size(), n_draft, n_accepted);
+}
+
+void common_speculative_observe_verify(common_speculative * spec, int32_t rows, int32_t n_ctx, float ms) {
+    if (spec != nullptr && spec->ctrl) {
+        spec->ctrl->cost.add_verify(rows, n_ctx, ms);
+    }
+}
+
+bool common_speculative_wants_cost(const common_speculative * spec) {
+    return spec != nullptr && spec->ctrl && (spec->ctrl->on || common_spec_copy_width::env_max() > 0);
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
