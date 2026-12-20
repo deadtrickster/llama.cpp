@@ -12881,13 +12881,23 @@ private:
             }
         }
 
+        // one stream has no ubatch to keep whole, and its depths 2 and 3 are a near tie that flaps the graph shape
+        const int32_t k = (int32_t) gen.size();
+        if (k == 1) {
+            return n_max;
+        }
         for (const auto * s : gen) {
             if (s->gd_att.empty() || s->gd_att[0] < 4.0f) {
                 return n_max;
             }
         }
 
-        const int32_t k = (int32_t) gen.size();
+        // a chosen depth holds for 32 rounds while the group is the same size: a new verify width rebuilds the graph
+        if (k == gd_last_k && gd_last >= 0 && gd_last <= n_max && ++gd_dwell < 32) {
+            return gd_last;
+        }
+        gd_dwell = 0;
+
         std::vector<double> expect(n_max + 1, 0.0);
         for (const auto * s : gen) {
             double reach = 1.0;
@@ -12919,8 +12929,8 @@ private:
             }
         }
 
-        // every 16th shallow round drafts full depth, so the deeper positions keep being measured
-        if (best < n_max && ++gd_shallow_rounds % 16 == 0) {
+        // one round in about 128 at a shallow depth drafts full depth, so the deeper positions keep being measured
+        if (best < n_max && ++gd_shallow_rounds % 4 == 0) {
             return n_max;
         }
         if (best != gd_last || k != gd_last_k) {
@@ -12970,6 +12980,7 @@ private:
     int32_t gd_force       = -1;
     int64_t gd_force_t_ms  = 0;
     int32_t gd_shallow_rounds = 0;
+    int32_t gd_dwell          = 0;
     int32_t gd_last        = -1;
     int32_t gd_last_k      = 0;
 
