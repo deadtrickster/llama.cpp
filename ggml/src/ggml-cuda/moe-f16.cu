@@ -133,9 +133,12 @@ static __global__ void moe_f16_zero_skipped(const int32_t * __restrict__ ids, in
 
 // GGML_HIP_MOE_F16_D16: the router-weighted sum of a token's NE expert rows held in f16, four columns a thread,
 // in the products and order of moe_weighted_reduction_vec
-template <int NE>
+// SHX (GGML_HIP_MOE_SHEXP_ADD): then + shx * sig[t], the gated shared expert and the ffn_out ADD, rounded as the
+// separate MUL and ADD round them
+template <int NE, bool SHX = false>
 static __global__ void moe_f16_reduce_h(const _Float16 * __restrict__ h, const float * __restrict__ w,
-                                        float * __restrict__ dst, int M4) {
+                                        float * __restrict__ dst, int M4, const float * __restrict__ shx = nullptr,
+                                        int64_t shx_s1 = 0, const float * __restrict__ sig = nullptr) {
     const int64_t t = blockIdx.y;
     const int     col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= M4) {
@@ -156,6 +159,14 @@ static __global__ void moe_f16_reduce_h(const _Float16 * __restrict__ h, const f
         sum.y += (float) v[e][1] * we;
         sum.z += (float) v[e][2] * we;
         sum.w += (float) v[e][3] * we;
+    }
+    if constexpr (SHX) {
+        const float4 s = reinterpret_cast<const float4 *>(shx + t * shx_s1)[col];
+        const float  g = sig[t];
+        sum.x = __fadd_rn(sum.x, __fmul_rn(s.x, g));
+        sum.y = __fadd_rn(sum.y, __fmul_rn(s.y, g));
+        sum.z = __fadd_rn(sum.z, __fmul_rn(s.z, g));
+        sum.w = __fadd_rn(sum.w, __fmul_rn(s.w, g));
     }
     reinterpret_cast<float4 *>(dst + t * (int64_t) M4 * 4)[col] = sum;
 }
@@ -726,7 +737,8 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 // wts: the router weights [1, n_used, n_tokens]; with them dst is the weighted sum [M, n_tokens]
 static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_up,
                         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                        const ggml_tensor * wts = nullptr, bool d16 = false, bool glu_h16 = false) {
+                        const ggml_tensor * wts = nullptr, bool d16 = false, bool glu_h16 = false,
+                        const ggml_tensor * shx = nullptr, const ggml_tensor * sig = nullptr) {
     cudaStream_t stream = ctx.stream();
     const bool   gu     = src0_up != nullptr;
 
@@ -895,7 +907,13 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
     if (d16) {
         const int  M4 = M / 4;
         const dim3 rg((unsigned) ((M4 + 127) / 128), (unsigned) n_tokens, 1);
-        moe_f16_reduce_h<10><<<rg, 128, 0, stream>>>(h16.get(), (const float *) wts->data, (float *) dst->data, M4);
+        if (shx != nullptr) {
+            moe_f16_reduce_h<10, true><<<rg, 128, 0, stream>>>(h16.get(), (const float *) wts->data, (float *) dst->data,
+                                                               M4, (const float *) shx->data, shx->nb[1] / 4,
+                                                               (const float *) sig->data);
+        } else {
+            moe_f16_reduce_h<10><<<rg, 128, 0, stream>>>(h16.get(), (const float *) wts->data, (float *) dst->data, M4);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -941,6 +959,36 @@ bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * w
 void ggml_cuda_moe_f16_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
                               ggml_tensor * out) {
     moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, moe_f16_d16());
+}
+
+// GGML_HIP_MOE_SHEXP_ADD=1 (with the D16 sum): ffn_out = sum + shx * sig written by the sum itself. shx is the shared
+// expert [M, n_tokens] (f32, rows 16-byte aligned), sig its sigmoided gate [1, n_tokens]; out takes the sum's shape.
+bool ggml_cuda_moe_f16_shexp_add_ok(const ggml_tensor * down, const ggml_tensor * shx, const ggml_tensor * sig,
+                                    const ggml_tensor * out) {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_MOE_SHEXP_ADD");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!on || !moe_f16_d16()) {
+        return false;
+    }
+    const int64_t M = down->ne[0], n_tokens = down->src[1]->ne[2];
+    return shx->type == GGML_TYPE_F32 && sig->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32 &&
+           shx->ne[0] == M && shx->ne[1] == n_tokens && shx->ne[2] == 1 && shx->ne[3] == 1 &&
+           shx->nb[0] == 4 && shx->nb[1] % 16 == 0 && ((uintptr_t) shx->data) % 16 == 0 &&
+           sig->ne[0] == 1 && sig->ne[1] == n_tokens && ggml_is_contiguous(sig) &&
+           ggml_is_contiguous(out) && out->ne[0] == M && out->ne[1] == n_tokens && ggml_nelements(out) == M * n_tokens;
+}
+
+void ggml_cuda_moe_f16_reduce_shexp(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                                    const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out) {
+    static bool said = false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "moe-f16: GGML_HIP_MOE_SHEXP_ADD route, shared expert and ffn_out in the weighted sum (%lld tokens)\n",
+                (long long) out->ne[1]);
+    }
+    moe_f16_run(ctx, down->src[0], nullptr, down->src[1], down->src[2], out, weights, true, false, shx, sig);
 }
 
 // the down's own route conditions in moe_f16_run: gufo D16 with a Q5_1 / Q8_0 weight
@@ -1004,6 +1052,26 @@ void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * u
 bool ggml_cuda_moe_gufo_h16_down_ok(const ggml_tensor * down) {
     GGML_UNUSED(down);
     return false;
+}
+
+bool ggml_cuda_moe_f16_shexp_add_ok(const ggml_tensor * down, const ggml_tensor * shx, const ggml_tensor * sig,
+                                    const ggml_tensor * out) {
+    GGML_UNUSED(down);
+    GGML_UNUSED(shx);
+    GGML_UNUSED(sig);
+    GGML_UNUSED(out);
+    return false;
+}
+
+void ggml_cuda_moe_f16_reduce_shexp(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * weights,
+                                    const ggml_tensor * shx, const ggml_tensor * sig, ggml_tensor * out) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(down);
+    GGML_UNUSED(weights);
+    GGML_UNUSED(shx);
+    GGML_UNUSED(sig);
+    GGML_UNUSED(out);
+    GGML_ABORT("moe-f16 is HIP only");
 }
 
 #endif // GGML_USE_HIP

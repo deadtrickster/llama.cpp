@@ -1129,6 +1129,45 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     return true;
 }
 
+// GGML_HIP_MOE_SHEXP_ADD: the two nodes after a down's weighted sum are MUL(shx, sig) and ADD(sum, MUL) (the order
+// LLAMA_QWEN4EXP_SHEXP_FIRST builds), and nothing else reads the sum or the MUL
+struct moe_shexp_add_match {
+    ggml_tensor * shx = nullptr;
+    ggml_tensor * sig = nullptr;
+    ggml_tensor * add = nullptr;
+};
+
+static bool moe_shexp_add_find(const ggml_cgraph * cgraph, int i, const ggml_cuda_moe_weighted_reduction_match & match,
+                               moe_shexp_add_match & out) {
+    const int k = i + match.node_count;
+    if (k + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * mul = cgraph->nodes[k + 1];
+    ggml_tensor * add = cgraph->nodes[k + 2];
+    if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD || cgraph->nodes[k] != match.dst) {
+        return false;
+    }
+    if (!((add->src[0] == match.dst && add->src[1] == mul) || (add->src[1] == match.dst && add->src[0] == mul))) {
+        return false;
+    }
+    if (ggml_node_get_use_count(cgraph, k) != 1 || ggml_node_get_use_count(cgraph, k + 1) != 1 ||
+        (match.dst->flags & GGML_TENSOR_FLAG_OUTPUT) || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(mul, add) || !ggml_are_same_shape(mul->src[0], mul) || mul->src[1]->ne[0] != 1) {
+        return false;
+    }
+    if (!ggml_cuda_moe_f16_shexp_add_ok(cgraph->nodes[i], mul->src[0], mul->src[1], add)) {
+        return false;
+    }
+    out.shx = mul->src[0];
+    out.sig = mul->src[1];
+    out.add = add;
+    return true;
+}
+
+
 
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
@@ -2944,6 +2983,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == node &&
                 match.expert_scale == nullptr &&
                 ggml_cuda_moe_f16_reduce_ok(node, match.weights, match.dst, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            moe_shexp_add_match sa;
+            if (moe_shexp_add_find(cgraph, i, match, sa)) {
+                const int out_idx = i + match.node_count + 2;
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 3, &out_idx, 1, sa.shx)) {
+                    ggml_cuda_moe_f16_reduce_shexp(*cuda_ctx, node, match.weights, sa.shx, sa.sig, sa.add);
+                    return match.node_count + 2;
+                }
+            }
             const int output_idx = i + match.node_count;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count + 1, &output_idx, 1)) {
                 ggml_cuda_moe_f16_reduce(*cuda_ctx, node, match.weights, match.dst);
@@ -3599,6 +3646,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[j], match.dst);
             }
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
+            moe_shexp_add_match sa;
+            if (moe_shexp_add_find(cgraph, i, match, sa)) {
+                // the sum writes the ADD while it reads the down's inputs, the router weights and the gate
+                for (int j = 0; j < 3; ++j) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[j], sa.add);
+                }
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), sa.add);
+                params->add_alloc_dep(params->user_data, sa.sig, sa.add);
+                params->add_alloc_dep(params->user_data, sa.shx, sa.add);
+                i += match.node_count + 2;
+                continue;
+            }
             i += match.node_count;
             continue;
         }
