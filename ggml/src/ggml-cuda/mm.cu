@@ -1,6 +1,10 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+
+#include <mutex>
+#include <set>
+#include <string>
 #include "convert.cuh"
 #include "dense-f16.cuh"
 #include "dsv4-hc.cuh"
@@ -382,6 +386,19 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 
 // returns true if the GEMM applied the weight scale of dst
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // GGML_CUDA_LOG_CUBLAS=1: name each matmul shape that reaches cuBLAS once, on stderr
+    static const bool log_cublas = getenv("GGML_CUDA_LOG_CUBLAS") != nullptr;
+    if (log_cublas) {
+        static std::mutex mtx;
+        static std::set<std::string> seen;
+        const std::string key = std::string(dst->name) + " " + ggml_type_name(src0->type) + " [" +
+            std::to_string(src0->ne[0]) + "," + std::to_string(src0->ne[1]) + "] x [" + std::to_string(src1->ne[0]) + "," +
+            std::to_string(src1->ne[1]) + "," + std::to_string(src1->ne[2]) + "] dev " + std::to_string(ctx.device);
+        std::lock_guard<std::mutex> lock(mtx);
+        if (seen.insert(key).second) {
+            fprintf(stderr, "cublas-matmul: %s\n", key.c_str());
+        }
+    }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
