@@ -1726,6 +1726,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_GRID").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-no-sliver"},
+        "the schedule fallback counts from the checkpoint taken at the start of a batch, so a grid point does not cut "
+        "a 1-token batch after it (default: off)",
+        [](common_params & params) {
+            params.checkpoint_no_sliver = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_NO_SLIVER").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-tip-ubatch"},
+        "cap the near-end checkpoint offsets by n_ubatch instead of n_batch, so -b above -ub keeps the ubatch "
+        "partition and the tip checkpoints of -b = -ub (default: off)",
+        [](common_params & params) {
+            params.checkpoint_tip_ubatch = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_TIP_UBATCH").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1734,6 +1750,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_ram_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--prefill-short"}, "N",
+        string_format("[prefill-short] a prompt with at most N tokens left to prefill is not held back by "
+            "--decode-per-prefill or --decode-share-ms (default: %d, 0 = off). Such a prompt costs the generating "
+            "slots one small batch, and holding it back adds the whole decode share to its first token",
+            params.prefill_short),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-short must be >= 0");
+            }
+            params.prefill_short = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_SHORT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--seq-pack"},
+        string_format("[seq-pack] a new conversation takes the sequence id that keeps the running ids one consecutive "
+            "range (default: %s). Without a unified KV a DSV4 ubatch holds only consecutive ids, so generations "
+            "on ids 0 and 2 decode as two ubatches", params.seq_pack ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.seq_pack = true;
+        }
+    ).set_env("LLAMA_ARG_SEQ_PACK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--defer-wake-all"},
+        string_format("a finished disk-tier read re-offers every deferred task instead of one (default: %s). Two requests "
+            "waiting for the same record share one read, so one wake left the second deferred until a seat was "
+            "released - a whole generation later, with a seat free", params.defer_wake_all ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.defer_wake_all = true;
+        }
+    ).set_env("LLAMA_ARG_DEFER_WAKE_ALL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--slot-quantum"}, "N",
         string_format("[preempt] number of generated tokens after which a slot yields its seat to waiting work. The "
@@ -5477,6 +5524,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.device_round_lazy = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DEVICE_ROUND_LAZY"));
+    add_opt(common_arg(
+        {"--spec-group-rows"}, "N",
+        string_format("[spec] the most verify rows the generating sequences put in one round together, 0 = off (default: %d). "
+            "Each of k generating sequences drafts at most N/k - 1 tokens, the remainder going to the first ones. "
+            "A MoE verify reads the experts of every row, and past 8 rows the matvec gives way to a matmul that costs "
+            "as much at 12 rows as at 16", params.speculative.draft.group_rows),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.group_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_GROUP_ROWS"));
     add_opt(common_arg(
         {"--spec-cost-depth"}, "N",
         string_format("[spec] choose each round's draft depth by measured tokens per ms over 1..min(N, --spec-draft-n-max), "

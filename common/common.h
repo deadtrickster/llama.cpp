@@ -361,6 +361,10 @@ struct common_params_speculative_draft {
     // rows cross the matvec-to-matmul cliff the deepest draft is not the cheapest per token
     int32_t cost_depth_max = 0;
 
+    // [spec-group-rows] verify rows the generating group may put in one round (0 = off, see --spec-group-rows):
+    // each of k generating sequences drafts at most rows/k - 1 tokens
+    int32_t group_rows = 0;
+
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
@@ -728,6 +732,8 @@ struct common_params {
     // absolute placement: the schedule fallback measures from the last checkpoint, so its positions drift
     // (a chain of min_step + 1) and nothing about a conversation on disk says where a resume point sits
     int32_t checkpoint_grid     = 8192;  // take a context checkpoint at every multiple of N tokens, so a request that diverges from a restored conversation re-prefills at most N (0 = relative placement only)
+    bool    checkpoint_no_sliver = false; // the schedule fallback counts from a checkpoint taken at the batch start, so a grid point does not cut a 1-token batch
+    bool    checkpoint_tip_ubatch = false; // the near-end checkpoint offsets are capped by n_ubatch, not n_batch
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited
@@ -927,6 +933,9 @@ struct common_params {
     // after this many generated tokens a slot yields to waiting work, snapshotting its state so it
     // resumes identically. 0 = disabled (run-to-completion)
     int32_t slot_quantum = 0;
+    int32_t prefill_short  = 0;     // [prefill-short] a prompt with at most this many tokens left is never held back for decode; see --prefill-short
+    bool    defer_wake_all = false;
+    bool    seq_pack       = false; // [seq-pack] a new conversation takes the id that keeps the running ids consecutive; see --seq-pack // a finished disk read re-offers every deferred task, not one; see --defer-wake-all
 
     // a suspended task waiting longer than this resumes even when new work is still queued
     int32_t slot_resume_after_ms = 30000;

@@ -1431,10 +1431,16 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<320, 256, 32, type_K, type_V>(ctx, dst);
             }
             break;
-        case 512:
+        case 512: {
             GGML_ASSERT(V->ne[0] == 512);
+            // GGML_CUDA_FA_D512_NCOLS2=16: 16 Q heads share a K/V tile (DeepSeek V4: 64 heads, one K=V head), half the K/V reads of 8
+            static const int d512_ncols2 = getenv("GGML_CUDA_FA_D512_NCOLS2") ? atoi(getenv("GGML_CUDA_FA_D512_NCOLS2")) : 0;
+            if (d512_ncols2 == 16 && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8 && (Q->ne[2] / K->ne[2]) % 16 == 0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<512, 512, 16, type_K, type_V>(ctx, dst);
+                break;
+            }
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<512, 512, type_K, type_V>(ctx, dst);
-            break;
+        } break;
         case 576: {
             // For Deepseek, go straight to the ncols1 switch to avoid compiling unnecessary kernels.
             GGML_ASSERT(V->ne[0] == 512);

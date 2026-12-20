@@ -361,6 +361,7 @@ private:
 };
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
+    int64_t hp_t = llama_hp_active ? ggml_time_us() : 0;
     if (!engram_ids.empty()) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
@@ -372,15 +373,19 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             model.engram_hash((int) e, *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
+        llama_hp_lap(hp_t, "engram hash");
         if (model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
+        llama_hp_lap(hp_t, "engram prefetch");
         for (size_t e = 0; e < engram_ids.size(); ++e) {
             if (engram_ids[e]->buffer) {
                 ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
             }
         }
     }
+
+    llama_hp_lap(hp_t, "engram set");
 
     // embedding (image) tokens are hashed DEAD and get no Engram contribution (gate 0)
     if (engram_keep && engram_keep->buffer) {
@@ -397,6 +402,20 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         const int64_t n_blk = cand_pin->ne[0];
         const int64_t bs    = model.hparams.dsv41_cand_block_size;
         GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) ubatch->n_tokens);
+        // [input-threads] a host buffer is filled in place by row ranges, see llama_input_threads()
+        if (const int n_threads = llama_input_threads(); n_threads > 0 && ggml_backend_buffer_is_host(cand_pin->buffer)) {
+            float * data = (float *) cand_pin->data;
+            llama_parallel_rows(ubatch->n_tokens, n_threads, [&](int64_t r0, int64_t r1) {
+                std::fill_n(data + r0*n_blk, (r1 - r0)*n_blk, 0.0f);
+                for (int64_t i = r0; i < r1; ++i) {
+                    const int64_t nv = plan.n_visible[i];
+                    if (nv > 0) {
+                        GGML_ASSERT((nv - 1)/bs < n_blk);
+                        data[i*n_blk + (nv - 1)/bs] = 1e30f;
+                    }
+                }
+            });
+        } else {
         std::vector<float> pin(n_blk*ubatch->n_tokens, 0.0f);
         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
             const int64_t nv = plan.n_visible[i];
@@ -406,7 +425,10 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             }
         }
         ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
+        }
     }
+
+    llama_hp_lap(hp_t, "keep+cand_pin");
 
     if (out_k_idxs || out_raw_mask) {
         const int64_t n_stream       = mctx->get_csa_plan(*ubatch).n_stream;
@@ -491,6 +513,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             ggml_backend_tensor_set(out_raw_mask, packed.data(), 0, packed.size());
         }
     }
+    llama_hp_lap(hp_t, "pruned idxs+mask");
 }
 
 bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {

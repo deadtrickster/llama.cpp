@@ -5559,14 +5559,49 @@ private:
     // device has room (the ceiling grows); the LRU finished conversation's, which goes to the prompt cache; and
     // last a yielded generation's, whose state is copied out and back later - the price of having no room for
     // another id. -1 when even that is not allowed or possible.
+    // [seq-pack] does `id` keep the running sequences one consecutive range? A non-unified DSV4 ubatch holds only
+    // consecutive sequence ids, so two generations on ids 0 and 2 run as two ubatches, one weight pass each
+    bool seq_id_packs(llama_seq_id id) const {
+        llama_seq_id lo = id;
+        llama_seq_id hi = id;
+        int          n  = 1;
+        for (const auto & s : seqs) {
+            if (s.seq_id >= 0 && s.seq_id != id && seq_running(s)) {
+                lo = std::min(lo, s.seq_id);
+                hi = std::max(hi, s.seq_id);
+                n++;
+            }
+        }
+        return hi - lo + 1 == n;
+    }
+
     llama_seq_id seq_id_acquire(bool allow_offload, const char * why, bool urgent = false) {
         llama_seq_id id = seq_id_free();
+        if (id >= 0 && params_base.seq_pack && !seq_id_packs(id)) {
+            const uint32_t n = seq_ceiling();
+            for (uint32_t c = 0; c < n; ++c) {
+                if ((llama_seq_id) c != seq_id_reserved && seq_by_id(c) == nullptr && seq_id_packs(c)) {
+                    id = c;
+                    break;
+                }
+            }
+        }
         if (id >= 0) {
             return id;
         }
 
+        // [seq-pack] among equals, the ids that keep the running set consecutive go first; the order is kept inside
+        const auto evictable_ordered = [&]() {
+            auto res = seq_evictable();
+            if (params_base.seq_pack) {
+                std::stable_partition(res.begin(), res.end(),
+                    [&](const server_sequence * s) { return seq_id_packs(s->seq_id); });
+            }
+            return res;
+        };
+
         // an id holding nothing (a cleared or erased conversation) costs nothing to take back, and less than a raise
-        for (auto * s : seq_evictable()) {
+        for (auto * s : evictable_ordered()) {
             if (seq_prompt(*s).tokens.empty()) {
                 id = s->seq_id;
                 seq_evict(*s, /*force*/ true, why);
@@ -5583,7 +5618,7 @@ private:
         // a state the cache refuses is skipped on the first pass; if every candidate is refused the LRU one goes
         // anyway, as the launch path always did, because refusing the request is worse
         for (int pass = 0; pass < 2; ++pass) {
-            for (auto * s : seq_evictable()) {
+            for (auto * s : evictable_ordered()) {
                 id = s->seq_id;
                 if (seq_evict(*s, /*force*/ pass == 1, why)) {
                     return id;
@@ -6871,6 +6906,8 @@ private:
         // qualify then; one that has no seat does, it was pushed off some seat and is nobody's.
         if (params_base.slot_prompt_similarity != 0.0f) {
             float f_sim_best = 0;
+            float f_sim_pack = 0;
+            server_sequence * match_pack = nullptr;
 
             for (auto & s : seqs) {
                 if (s.offloaded() || s.mid_flight() || seq_running(s) || seq_installing(s)) {
@@ -6897,6 +6934,21 @@ private:
 
                     match = &s;
                 }
+
+                // [seq-pack] the best match among the ids that keep the running set consecutive
+                if (params_base.seq_pack && f_sim_cur > f_sim_pack && f_sim_cur > params_base.slot_prompt_similarity &&
+                        seq_id_packs(s.seq_id)) {
+                    f_sim_pack = f_sim_cur;
+                    match_pack = &s;
+                }
+            }
+
+            // [seq-pack] a match that keeps nearly as much is worth more than one that splits the round in two:
+            // a weak match (a shared system prompt) throws most of its sequence away either way
+            if (match != nullptr && match_pack != nullptr && match_pack != match &&
+                    f_sim_pack * task.tokens.size() + 256.0f >= f_sim_best * task.tokens.size()) {
+                match      = match_pack;
+                f_sim_best = f_sim_pack;
             }
 
             if (match != nullptr) {
@@ -8207,6 +8259,68 @@ private:
     // [checkpoint-exp] each retained checkpoint sits at least this many times further
     // from the tip than the one after it. 2 gives 8k/16k/32k/64k/128k on min-step 8192.
     static constexpr int64_t CHECKPOINT_EXP_FACTOR = 2;
+
+    // [preamble] the seat's whole state at the end of the shared head, as a prompt-cache entry of its own. A pin
+    // lives in one conversation and goes with it; this outlives the seat, so a new conversation of the same
+    // client resumes here from any seat, after an eviction or from disk. Taken before the batch at n_tokens runs
+    void save_preamble_entry(server_slot & slot, int64_t n_tokens, llama_pos pos_max) {
+        // a head shorter than this prefills faster than its state is copied out and back
+        static constexpr int64_t n_preamble_min = 1024;
+
+        if (!prompt_cache || n_tokens < n_preamble_min || pos_max != (llama_pos) n_tokens - 1
+                || slot.prompt.tokens.has_media() || slot.prompt.n_tokens() < n_tokens) {
+            return;
+        }
+
+        server_prompt head;
+        head.tokens = slot.prompt.tokens.clone();
+        head.tokens.keep_first(n_tokens);
+        head.lora = slot.prompt.lora;
+
+        if (prompt_cache->has_preamble(head.tokens)) {
+            return;
+        }
+
+        // only a head some other conversation also starts with: a system message of one conversation's own is
+        // that conversation's checkpoint, and an entry per conversation would push the shared ones out
+        bool shared = false;
+        for (const auto & other : slots) {
+            shared = shared || (&other != &slot && (int64_t) other.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+        }
+        for (const auto & st : prompt_cache->states) {
+            shared = shared || (!st.dropped && (int64_t) st.prompt.tokens.get_common_prefix(head.tokens) >= n_tokens);
+        }
+        if (!shared) {
+            return;
+        }
+
+        // a draft that has not reached the same depth cannot go into the entry, and an entry without one turns
+        // drafting off for every conversation installed from it
+        llama_context * dft = slot.spec_off ? nullptr : slot.ctx_dft;
+        if (dft != nullptr && llama_memory_seq_pos_max(llama_get_memory(dft), slot.seq_id) != pos_max) {
+            SLT_INF(slot, "no preamble entry at n_tokens = %" PRId64 ": the draft is not at the same depth\n", n_tokens);
+            return;
+        }
+
+        const auto flags = prompt_cache->state_flags();
+        const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, slot.seq_id, flags);
+        const size_t n_dft = dft ? llama_state_seq_get_size_ext(dft, slot.seq_id, flags) : 0;
+
+        auto * cur = prompt_cache->alloc(head, n_tgt, n_dft, /*refuse_when_full*/ true, /*preamble*/ true);
+        if (cur == nullptr) {
+            SLT_WRN(slot, "no preamble entry at n_tokens = %" PRId64 ": the prompt cache refused %.3f MiB\n",
+                    n_tokens, (n_tgt + n_dft) / (1024.0 * 1024.0));
+            return;
+        }
+
+        llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), n_tgt, slot.seq_id, flags);
+        if (dft) {
+            llama_state_seq_get_data_ext(dft, cur->data.drft.data(), n_dft, slot.seq_id, flags);
+        }
+
+        SLT_INF(slot, "saved the preamble state as a prompt-cache entry (n_tokens = %" PRId64 ", %.3f MiB)\n",
+                n_tokens, (n_tgt + n_dft) / (1024.0 * 1024.0));
+    }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // snap_row >= 0: the depth is inside the batch about to be decoded; the state is filled from the decode's
@@ -10114,7 +10228,13 @@ private:
             prompt_cache->prune_fetches();
             // every read that finished may have its own task waiting: pop that many, and the pop picks the tasks
             // whose bytes are here (a task still waiting for its read is not a candidate)
-            for (size_t i = prompt_cache->poll_fetches(); i > 0; --i) {
+            // [defer-wake-all] tasks that share one read are all ready when it lands; a task that still finds no
+            // seat is deferred again, so the extra pops cost a defer each and nothing else
+            size_t n_fetched = prompt_cache->poll_fetches();
+            if (n_fetched > 0 && params_base.defer_wake_all) {
+                n_fetched = std::max(n_fetched, queue_tasks.n_deferred());
+            }
+            for (size_t i = n_fetched; i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
 
@@ -10898,6 +11018,18 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // [spec-group-rows] how many sequences will verify this round, so each can be held to its share of the rows
+        const int32_t group_rows = spec ? params_base.speculative.draft.group_rows : 0;
+        int32_t n_gen_round = 0;
+        int32_t i_gen_round = 0;
+        if (group_rows > 0) {
+            for (const auto & slot : slots) {
+                if (slot.state == SLOT_STATE_GENERATING) {
+                    n_gen_round++;
+                }
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -10936,6 +11068,13 @@ private:
                 if (n_draft_max > 0 && params_base.speculative.draft.cost_depth_max > 0) {
                     n_draft_max = cost_pick_depth(slot, n_draft_max);
                 }
+
+                // [spec-group-rows] and its share of the group's verify rows: rows/k each, the remainder to the first
+                if (n_draft_max > 0 && group_rows > 0 && n_gen_round > 1) {
+                    const int32_t share = group_rows / n_gen_round + (i_gen_round < group_rows % n_gen_round ? 1 : 0);
+                    n_draft_max = std::min(n_draft_max, std::max(1, share - 1));
+                }
+                i_gen_round++;
 
                 // a draft starts from the last accepted token; without one the draft would read a junk id
                 if (n_draft_max > 0 && slot.sampled == LLAMA_TOKEN_NULL) {
@@ -11157,12 +11296,18 @@ private:
         // step and 8 tokens at a 120 ms one). It replaces the count when both are set.
         const bool share_wall = params_base.decode_share_ms > 0;
         if ((share_wall || params_base.decode_per_prefill > 0) && !generating.empty()) {
-            bool prefill_pending = false;
+            bool    prefill_pending = false;
+            int64_t left_max        = 0;
             for (const auto & slot : slots) {
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
                     prefill_pending = true;
-                    break;
+                    left_max = std::max<int64_t>(left_max, slot.task ? slot.task->n_tokens() - slot.prompt.n_tokens() : INT32_MAX);
                 }
+            }
+            // [prefill-short] a short prompt costs the generating slots one small batch: holding it back for their
+            // share would add the whole share to its first token for almost nothing
+            if (prefill_pending && params_base.prefill_short > 0 && left_max <= params_base.prefill_short) {
+                prefill_pending = false;
             }
             if (prefill_pending) {
                 // [priority] pay the generating slots by the class of the holder waiting for them: while a batch
@@ -11649,32 +11794,31 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
-                                if (reuse.n_past == 0 && !reuse.ckpt && !input_tokens.has_media()) {
-                                    // nothing on this seat can resume at or below the divergence, but another seat
-                                    // may hold a state at a depth the new prompt shares with ITS cached prompt:
-                                    // darwin-0 task 3780 re-prefilled 25478 tokens from 0 while another seat of the
-                                    // same server held the preamble pin. checkpoints are shared and immutable, so
-                                    // the borrow is a reference and the restore below is the seat's own, unchanged
+                                // the seat's own resume point when it is a checkpoint below the divergence
+                                const int own_depth = reuse.ckpt ? (int) reuse.ckpt->n_tokens : 0;
+
+                                if (((reuse.n_past == 0 && !reuse.ckpt) || (reuse.ckpt && own_depth < n_prefix))
+                                        && !input_tokens.has_media()) {
+                                    // this seat cannot resume at the divergence, but another seat or a cached
+                                    // conversation may hold a deeper state the new prompt shares with ITS prompt.
+                                    // checkpoints are shared and immutable, so the borrow is a reference
                                     std::shared_ptr<const common_prompt_checkpoint> donor_ckpt;
 
                                     int donor_id  = -1;
                                     int donor_lcp = 0;
 
-                                    for (auto & other : slots) {
-                                        if (&other == &slot || other.prompt.tokens.empty() || other.prompt.tokens.has_media()) {
-                                            continue;
-                                        }
-                                        if (!are_lora_equal(other.prompt.lora, slot.lora)) {
-                                            continue;
+                                    // the donor's depth is bounded by what the request shares with the DONOR, and by
+                                    // what it shares with this seat, so keep_first(n_past) below keeps only tokens the
+                                    // request really has
+                                    const auto consider = [&](const server_prompt & other, int id) {
+                                        if (other.tokens.empty() || other.tokens.has_media() || !are_lora_equal(other.lora, slot.lora)) {
+                                            return;
                                         }
 
-                                        // the donor's depth is bounded by what the request shares with the DONOR, and
-                                        // by what it shares with this seat, so keep_first(n_past) below keeps only
-                                        // tokens the request really has
-                                        const int lcp_donor = other.prompt.tokens.get_common_prefix(input_tokens);
+                                        const int lcp_donor = other.tokens.get_common_prefix(input_tokens);
 
-                                        for (const auto & ckpt : other.prompt.checkpoints) {
-                                            if (ckpt->empty() || ckpt->n_tokens <= 0
+                                        for (const auto & ckpt : other.checkpoints) {
+                                            if (ckpt->empty() || ckpt->n_tokens <= own_depth
                                                     || ckpt->n_tokens > n_prefix || ckpt->n_tokens > lcp_donor) {
                                                 continue;
                                             }
@@ -11697,8 +11841,23 @@ private:
 
                                             if (donor_ckpt == nullptr || ckpt->n_tokens > donor_ckpt->n_tokens) {
                                                 donor_ckpt = ckpt;
-                                                donor_id   = other.id;
+                                                donor_id   = id;
                                                 donor_lcp  = lcp_donor;
+                                            }
+                                        }
+                                    };
+
+                                    for (const auto & other : slots) {
+                                        if (&other != &slot) {
+                                            consider(other.prompt, other.id);
+                                        }
+                                    }
+
+                                    // a resident entry's checkpoints are in RAM too; a stub's are metadata only
+                                    if (prompt_cache) {
+                                        for (const auto & st : prompt_cache->states) {
+                                            if (!st.dropped && !st.broken && st.resident) {
+                                                consider(st.prompt, -1);
                                             }
                                         }
                                     }
@@ -11718,8 +11877,9 @@ private:
                                         if (reuse_borrow.ckpt == donor_ckpt && reuse_borrow.n_past > 0) {
                                             reuse = reuse_borrow;
 
-                                            SLT_INF(slot, "borrowed context checkpoint from seat %d at n_tokens = %" PRId64 " (shared %d with the donor's prompt, %d with this seat's)\n",
-                                                    donor_id, donor_ckpt->n_tokens, donor_lcp, n_prefix);
+                                            SLT_INF(slot, "borrowed context checkpoint from %s at n_tokens = %" PRId64 " (shared %d with the donor's prompt, %d with this seat's, own resume point %d)\n",
+                                                    donor_id >= 0 ? string_format("seat %d", donor_id).c_str() : "a cached conversation",
+                                                    donor_ckpt->n_tokens, donor_lcp, n_prefix, own_depth);
                                         } else {
                                             slot.prompt.checkpoints.remove(donor_ckpt);
                                         }
@@ -12193,6 +12353,12 @@ private:
                                     }
                                 }
                                 SLT_INF(slot, "pinned a context checkpoint at the end of the preamble (n_tokens = %" PRId64 ")\n", made);
+
+                                // the first system message is the head the client's other conversations send too; an
+                                // in-pass checkpoint has no state in the context yet
+                                if (!virt && !spans.lead_ends.empty() && made == spans.lead_ends.front()) {
+                                    save_preamble_entry(slot, made, pos_max);
+                                }
                             }
 
                             if (near_turn(made, last_user_pos) && !slot.prompt.checkpoints.empty()) {
@@ -12213,6 +12379,20 @@ private:
                         if (slot.reprefill_from > 0 && slot.prompt.n_tokens() > slot.reprefill_from) {
                             slot.reprefill_from = -1;
                         }
+                    };
+
+                    // [no-sliver] a checkpoint taken at this segment's start is the last one by the time the next
+                    // segment starts, so the fallback inside the segment counts from it. Otherwise a grid point is due
+                    // again one token later and that token gets a batch (or a segment) of its own
+                    const auto is_checkpoint_due_in_batch = [&](int n_tokens) {
+                        const bool ckpt_at_seg_start = params_base.checkpoint_no_sliver &&
+                            (is_grid_point((int) seg_start) || is_checkpoint_due((int) seg_start));
+                        if (!ckpt_at_seg_start) {
+                            return is_checkpoint_due(n_tokens);
+                        }
+                        const auto & checkpoints = slot.prompt.checkpoints;
+                        const int64_t last = std::max<int64_t>(checkpoints.empty() ? 0 : checkpoints.back()->n_tokens, seg_start);
+                        return params_base.checkpoint_min_step > 0 && n_tokens > last + params_base.checkpoint_min_step;
                     };
 
                     // add prompt tokens for processing in the current batch
@@ -12389,7 +12569,7 @@ private:
                         }
 
                         // break on the schedule fallback so that the next batch starts on a checkpoint
-                        if (do_checkpoint && is_checkpoint_due(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && is_checkpoint_due_in_batch(slot.prompt.n_tokens())) {
                             if (seg_break()) {
                                 break;
                             }
@@ -12435,9 +12615,12 @@ private:
                                 }
                             }
 
+                            // [tip-ubatch] capped by n_ubatch, so a batch of several ubatches cuts the tip where
+                            // -b = -ub does and the ubatch partition stays the same
+                            const int n_tip_cap = params_base.checkpoint_tip_ubatch ? std::min<int>(n_batch, n_ubatch) : n_batch;
                             bool should_break = false;
                             for (int i = 0; i < n_offsets; i++) {
-                                const int n_last = std::min(n_batch, checkpoint_offsets[i]);
+                                const int n_last = std::min(n_tip_cap, checkpoint_offsets[i]);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
                                     break;

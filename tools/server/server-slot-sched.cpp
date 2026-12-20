@@ -2652,7 +2652,9 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     // [wear] the disk already holds this conversation at least this deep: the copy in RAM repeats a state a record
     // has, and a restore of that record resumes as far. An entry holds a serialized state, not a sequence, so the
     // rows past it cannot be read out here - the release writes those, and this is the net for an older entry
-    if (covered_release) {
+    // a preamble entry is covered by every conversation that starts with it, and those serve it only through a
+    // checkpoint they can lose: it gets its own record
+    if (covered_release && !state.preamble) {
         const int n_cover = covered_by(state.prompt, &state).covered;
 
         // kept on the entry: an answer of "the disk holds it" does not change while the entry does, and the idle
@@ -4938,6 +4940,71 @@ void server_prompt_cache::poll_writes() {
         if (!it->broken) {
             release_superseded(*it);
         }
+
+        if (it->preamble) {
+            save_preamble_list();
+        }
+    }
+}
+
+std::string server_prompt_cache::preamble_list_path() const {
+    return disk_dir.empty() ? std::string() : disk_dir + "/preamble-" + model_key + ".list";
+}
+
+void server_prompt_cache::save_preamble_list() const {
+    const std::string path = preamble_list_path();
+    if (path.empty()) {
+        return;
+    }
+
+    std::string body;
+    for (const auto & st : states) {
+        if (st.preamble && !st.from_peer && !st.spill_path.empty()) {
+            body += std::filesystem::path(st.spill_path).filename().string() + "\n";
+        }
+    }
+
+    // written whole and renamed over the old one, so a crash leaves one list or the other
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f || !f.write(body.data(), (std::streamsize) body.size())) {
+            SRV_WRN(" - L2: could not write %s\n", tmp.c_str());
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        SRV_WRN(" - L2: could not rename %s: %s\n", tmp.c_str(), ec.message().c_str());
+    }
+}
+
+void server_prompt_cache::load_preamble_list() {
+    const std::string path = preamble_list_path();
+    if (path.empty()) {
+        return;
+    }
+
+    std::ifstream f(path);
+    std::set<std::string> names;
+    for (std::string line; std::getline(f, line);) {
+        if (!line.empty()) {
+            names.insert(line);
+        }
+    }
+
+    int n = 0;
+    for (auto & st : states) {
+        if (!st.from_peer && !st.spill_path.empty()
+                && names.count(std::filesystem::path(st.spill_path).filename().string()) > 0) {
+            st.preamble = true;
+            n++;
+        }
+    }
+
+    if (n > 0) {
+        SRV_INF(" - L2: %d preamble entr%s from %s\n", n, n == 1 ? "y" : "ies", path.c_str());
     }
 }
 
@@ -5058,7 +5125,7 @@ void server_prompt_cache::release_superseded(server_prompt_cache_state & state) 
     // here would unlink the file the entry that just landed points at - the write-through entry of a conversation
     // and the one its shutdown spill makes for the same tokens do occur, and the survivor would lose that path
     for (auto it = states.begin(); it != states.end();) {
-        if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer ||
+        if (&*it == &state || it->resident || !it->spilled() || it->writing || it->from_peer || it->preamble ||
             it->prompt.tokens.size() >= state.prompt.tokens.size()) {
             ++it;
             continue;
@@ -6234,6 +6301,13 @@ void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_stat
 // it leaves with them
 void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_state>::iterator it,
         server_prompt & prompt) {
+    if (it->preamble && it->resident) {
+        // the next new conversation needs the same state: the seat takes a copy and the entry stays resident
+        prompt = it->prompt.clone();
+        it->t_last_used = ggml_time_us();
+        return;
+    }
+
     if (it->spilled()) {
         // the state moved into the slot; the file keeps standing for the conversation until a longer
         // snapshot of it is on disk. the entry stays as an index of that file: tokens for the prefix
@@ -7152,7 +7226,7 @@ void server_prompt_cache::trim_disk() {
         const int64_t now       = ggml_time_us();
         const int64_t threshold = reap_seconds * 1000000;
         for (auto it = states.begin(); it != states.end(); ) {
-            if (it->spilled() && !it->resident && !it->from_peer && now - it->t_last_used > threshold) {
+            if (it->spilled() && !it->resident && !it->from_peer && !it->preamble && now - it->t_last_used > threshold) {
                 SRV_INF(" - L2: reaping spilled entry idle for %.0f s (%d tokens)\n",
                         (now - it->t_last_used) / 1e6, it->prompt.n_tokens());
                 it = erase(it);
@@ -7210,8 +7284,9 @@ void server_prompt_cache::trim_disk() {
     // still over the budget: now a conversation goes, oldest spilled first. Its groups become reclaimable only
     // when its entry is gone, so the punch after each eviction is what the budget actually gets back
     while (disk_size() > limit_disk) {
+        // a preamble entry is passed by: it is small and every new conversation of its client resumes from it
         auto it = lru_find(states, [](const server_prompt_cache_state & st) {
-            return st.spilled() && !st.resident && !st.from_peer;
+            return st.spilled() && !st.resident && !st.from_peer && !st.preamble;
         });
 
         if (it == states.end()) {
@@ -7881,6 +7956,8 @@ void server_prompt_cache::index_disk() {
         SRV_INF(" - L2: indexed %zu cache entries from disk (%zu tokens, %.3f MiB) in %s\n",
                 n_indexed, n_tokens_indexed, n_bytes / (1024.0 * 1024.0), disk_dir.c_str());
     }
+
+    load_preamble_list();
 }
 
 // adopt a peer's record into the index, as the scan at startup would have: the header names the tokens and the groups, and the entry holds those and the peer's path. Nothing is read past the header, and nothing is written
@@ -8227,9 +8304,10 @@ static size_t l2_slab_bytes(size_t n) {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft,
-                                                        bool refuse_when_full) {
-    // first check if the current state is contained fully in the cache
-    if (contains(prompt)) {
+                                                        bool refuse_when_full, bool preamble) {
+    // first check if the current state is contained fully in the cache. A preamble entry is wanted even then: a
+    // conversation that holds the same tokens serves them only through a checkpoint it may lose
+    if (!preamble && contains(prompt)) {
         SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
         return nullptr;
     }
@@ -8258,7 +8336,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    supersede_contained(prompt);
+    if (!preamble) {
+        supersede_contained(prompt);
+    }
 
     if (limit_size > 0) {
         // make room before allocating, measured as the slabs the tier maps: a buffer's capacity is what RSS sees
@@ -8329,11 +8409,54 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.spilled_ckpt_bytes  =*/ {},
     });
 
+    if (preamble) {
+        states.back().preamble = true;
+
+        // one flagged entry per client version is the working set; an older version's prefix ages out normally
+        int n_flagged = 0;
+        for (const auto & st : states) {
+            n_flagged += st.preamble ? 1 : 0;
+        }
+        while (n_flagged > std::max(1, n_preamble_max)) {
+            auto oldest = states.end();
+            for (auto it = states.begin(); it != states.end(); ++it) {
+                if (it->preamble && &*it != &states.back() && (oldest == states.end() || it->t_last_used < oldest->t_last_used)) {
+                    oldest = it;
+                }
+            }
+            if (oldest == states.end()) {
+                break;
+            }
+            oldest->preamble = false;
+            n_flagged--;
+            save_preamble_list();
+            SRV_INF(" - L2: the preamble entry of %d tokens is the oldest of %d: it ages like a conversation now\n",
+                    oldest->prompt.n_tokens(), n_preamble_max + 1);
+        }
+    }
+
     return &states.back();
+}
+
+bool server_prompt_cache::has_preamble(const server_tokens & tokens) {
+    for (auto & st : states) {
+        if (st.preamble && !st.dropped && !st.broken && st.prompt.tokens.size() == tokens.size()
+                && st.prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
+            st.t_last_used = ggml_time_us();
+            return true;
+        }
+    }
+    return false;
 }
 
 void server_prompt_cache::supersede_contained(const server_prompt & prompt) {
     for (auto it = states.begin(); it != states.end();) {
+        // a preamble entry is the head every conversation of a client shares: a longer one never replaces it
+        if (it->preamble) {
+            ++it;
+            continue;
+        }
+
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
@@ -8470,10 +8593,21 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp) / tokens_new.size();
 
-    // the depth the slot's own prompt can serve from: it is live, so as far as the request diverges from it.
-    // -1 for an empty slot, where an entry wins even holding nothing below the tip - load() still refuses those,
-    // and the refusal is the line that says why (see below)
+    // the depth the slot's own prompt can serve from. -1 for an empty slot, where an entry wins even holding
+    // nothing below the tip - load() still refuses those, and the refusal is the line that says why (see below).
+    // A recurrent state lives at one position: below its tip the seat resumes only at a checkpoint
     int restorable_best = is_empty ? -1 : lcp;
+    if (!is_empty && state_recurrent && lcp < (int) prompt.tokens.size()) {
+        restorable_best = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            if ((int) ckpt->n_tokens > restorable_best && (int) ckpt->n_tokens <= lcp) {
+                restorable_best = (int) ckpt->n_tokens;
+            }
+        }
+    }
+
+    // on equal depth the seat keeps its own state: a swap would save it and install the same depth back
+    bool best_is_seat = !is_empty;
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -8530,12 +8664,18 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             // rank by the depth the entry can serve from: the keep fraction asks how much of the *entry*
             // survives, which says nothing about how much of the *request* is already computed. On equal depth
             // the wider overlap wins, so two pure prefixes of different lengths still resolve to the longer one
+            // on equal depth among entries the smaller install wins: a 224k conversation with a checkpoint at the
+            // same depth as a short entry's tip resumes alike and reads many times the bytes
+            const bool smaller = it_best != states.cend() && it->prompt.tokens.size() < it_best->prompt.tokens.size();
+            const bool same    = it_best == states.cend() || it->prompt.tokens.size() == it_best->prompt.tokens.size();
+
             if (restorable_cur > restorable_best
-                    || (restorable_cur == restorable_best && f_sim_best < f_sim_cur)) {
+                    || (restorable_cur == restorable_best && !best_is_seat && (smaller || (same && f_sim_best < f_sim_cur)))) {
                 restorable_best = restorable_cur;
                 f_keep_best     = f_keep_cur;
                 f_sim_best      = f_sim_cur;
                 lcp             = lcp_cur;
+                best_is_seat    = false;
 
                 it_best = it;
             }

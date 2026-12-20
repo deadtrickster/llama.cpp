@@ -10,6 +10,9 @@
 #include <climits>
 #include <cstdarg>
 #include <cstring>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 struct llama_logger_state {
@@ -18,6 +21,37 @@ struct llama_logger_state {
 };
 
 static llama_logger_state g_logger_state;
+
+// LLAMA_PREFETCH_ASYNC=1: the readahead advice runs on a worker thread. It is advice only, so the caller does
+// not wait for the madvise calls (one per row range, about 60 ms for a 4096-token DS4.1 ubatch)
+static bool llama_prefetch_async() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_PREFETCH_ASYNC");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
+namespace {
+struct llama_prefetch_worker {
+    std::thread worker;
+    std::mutex  mtx;
+
+    void run(llama_memory_ranges mr) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (worker.joinable()) {
+            worker.join(); // one advice batch in flight; the previous one is long done at ubatch spacing
+        }
+        worker = std::thread([mr = std::move(mr)]() mutable { llama_prefetch(std::move(mr)); });
+    }
+
+    ~llama_prefetch_worker() {
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+}
 
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
@@ -36,6 +70,11 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
         mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
     }
 
+    if (llama_prefetch_async()) {
+        static llama_prefetch_worker worker;
+        worker.run(std::move(mr));
+        return;
+    }
     llama_prefetch(std::move(mr));
 }
 
@@ -200,4 +239,16 @@ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, size_t m
         default:
             return gguf_data_to_str(type, gguf_get_val_data(ctx_gguf, i), 0);
     }
+}
+
+thread_local bool        llama_hp_active = false;
+thread_local std::string llama_hp_detail;
+
+void llama_hp_lap(int64_t & t, const char * what) {
+    if (!llama_hp_active) {
+        return;
+    }
+    const int64_t now = ggml_time_us();
+    llama_hp_detail += format(" %s %.1f;", what, (now - t)/1e3);
+    t = now;
 }

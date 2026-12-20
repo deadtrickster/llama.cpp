@@ -502,10 +502,25 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
 
+        // LLAMA_OFFLOAD_PROF: upload time and bytes of the host experts in the current graph, per backend
+        int64_t prof_us[16]    = {};
+        size_t  prof_bytes[16] = {};
+        ggml_backend_t prof_backend[16] = {};
+        int     prof_n = 0;
+        bool    prof_on = false;
+        int     prof_reject = 0;
+        const char * prof_reject_op = nullptr;
+
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            for (int i = 0; i < prof_n; i++) {
+                prof_us[i]    = 0;
+                prof_bytes[i] = 0;
+            }
+            prof_reject    = 0;
+            prof_reject_op = nullptr;
         }
     };
 
@@ -620,6 +635,12 @@ private:
     mutable int64_t t_eval_us   = 0;
 
     mutable int64_t t_compute_start_us = 0;
+
+    // LLAMA_HOST_PROF: host time per phase of a large decode, and the time the caller held the thread before it
+    bool    hp_on      = false;
+    int64_t hp_exit_us = 0;
+    int64_t hp_us[8]   = {};
+    std::string hp_inputs;
     mutable int64_t n_queued_tokens    = 0;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)

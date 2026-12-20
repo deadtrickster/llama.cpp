@@ -197,6 +197,10 @@ struct server_prompt_cache_state {
     // supersedes nothing. A later record that lands whole clears it
     bool                        broken = false;
 
+    // [preamble] the state at the end of a client's shared system/tools block, saved on its own so a new
+    // conversation resumes there. A restore copies it and leaves it standing; nothing supersedes or reaps it
+    bool                        preamble = false;
+
     // data.main is the record's PARTIAL_ONLY payload rather than whole rows, so saving the entry again as a v4
     // record would write that partial as if it were the KV. Only a fresh snapshot from a seat puts whole rows
     // back, and it writes its own record - so nothing here clears this.
@@ -1262,7 +1266,20 @@ struct server_prompt_cache {
     // refuse_when_full: false when the caller cannot keep the conversation otherwise (a flush, a forced
     // eviction), where an entry over the pending bound is better than one the tier never saw
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft,
-                                      bool refuse_when_full = true);
+                                      bool refuse_when_full = true, bool preamble = false);
+
+    // [preamble] an entry flagged preamble already holds exactly these tokens. Touches it, so the newest stays
+    bool has_preamble(const server_tokens & tokens);
+
+    // [preamble] the flag lives in a list beside the records, read by index_disk(): a record format change for one
+    // bit would orphan every record already on disk
+    std::string preamble_list_path() const;
+    void        save_preamble_list() const;
+    void        load_preamble_list();
+
+    // [preamble] how many flagged entries are kept: one per prefix a client version sends. Past it the least
+    // recently used one is unflagged and ages like any conversation
+    int n_preamble_max = 4;
 
     // [suspended-flush] the same entry alloc() builds, from buffers the caller already holds: the payload is shared,
     // not copied (common_state_buf counts references), and the tier's limits are not consulted, because those bytes

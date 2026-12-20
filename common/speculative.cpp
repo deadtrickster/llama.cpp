@@ -1751,6 +1751,21 @@ public:
                 result.clear();
             }
         }
+
+        // [spec-cap] the block is drafted whole (every sequence shares one decode), but a sequence whose server-side
+        // cap (--spec-cost-depth, --spec-adaptive-n-max, --spec-group-rows) is shorter verifies only its first n_max
+        if (params.cost_depth_max > 0 || params.adaptive_n_max || params.group_rows > 0) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (i_block_beg[seq_id] < 0 || dp.n_max <= 0 || dp.result->size() <= (size_t) dp.n_max) {
+                    continue;
+                }
+                dp.result->resize(dp.n_max);
+                if (dp.result_q && dp.result_q->size() > (size_t) dp.n_max) {
+                    dp.result_q->resize(dp.n_max);
+                }
+            }
+        }
     }
 };
 

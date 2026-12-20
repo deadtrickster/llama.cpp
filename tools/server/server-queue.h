@@ -116,6 +116,11 @@ public:
     // task was queued is stale by the time a seat frees up
     void pop_deferred_task(int id_slot, const std::function<int(const server_task &)> & rank_fn = {});
 
+    size_t n_deferred() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return queue_tasks_deferred.size();
+    }
+
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()

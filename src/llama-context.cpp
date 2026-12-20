@@ -28,6 +28,9 @@
 #include <string>
 #include <unordered_map>
 
+static bool llama_offload_prof();
+static bool llama_host_prof();
+
 //
 // llama_context
 //
@@ -2603,6 +2606,15 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    int64_t hp_t = hp_on ? ggml_time_us() : 0;
+    const auto hp_lap = [&](int i) {
+        if (hp_on) {
+            const int64_t t = ggml_time_us();
+            hp_us[i] += t - hp_t;
+            hp_t = t;
+        }
+    };
+    bool hp_reused = false;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2659,12 +2671,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
     phase(acc.t_params);
+    hp_lap(3);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && (keep || gf_res_prev_active == res) && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        hp_reused = true;
     } else {
         // a kept graph leaves the graph of sched allocated
         if (!keep) {
@@ -2693,6 +2707,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+        hp_lap(4);
 
         if (!ggml_backend_sched_alloc_graph(sched_use, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -2750,17 +2765,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
     }
+    hp_lap(5);
 
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        if (hp_on) {
+            llama_hp_active = true;
+            llama_hp_detail.clear();
+            res->set_inputs(&ubatch, hp_inputs);
+            llama_hp_active = false;
+            hp_inputs += " |" + llama_hp_detail;
+        } else {
+            res->set_inputs(&ubatch);
+        }
         phase(acc.t_inputs);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+
+    hp_lap(6);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     phase(acc.t_compute);
@@ -2781,6 +2807,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+    hp_lap(7);
+    if (hp_on) {
+        LLAMA_LOG_WARN("host-prof: n_tokens %u, caller %.1f ms, batch %.1f, update %.1f, init_batch %.1f, apply+params %.1f, "
+            "build %.1f, alloc %.1f%s, set_inputs %.1f (%s), compute submit %.1f ms\n",
+            ubatch.n_tokens, hp_exit_us > 0 ? (ggml_time_us() - hp_exit_us - (hp_us[0]+hp_us[1]+hp_us[2]+hp_us[3]+hp_us[4]+hp_us[5]+hp_us[6]+hp_us[7]))/1e3 : -1.0,
+            hp_us[0]/1e3, hp_us[1]/1e3, hp_us[2]/1e3, hp_us[3]/1e3, hp_us[4]/1e3, hp_us[5]/1e3, hp_reused ? " (reused)" : "",
+            hp_us[6]/1e3, hp_inputs.c_str(), hp_us[7]/1e3);
+        std::fill(std::begin(hp_us), std::end(hp_us), 0);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -3168,6 +3203,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    const int64_t hp_t0 = ggml_time_us();
+    hp_on = batch_inp.tokens.size() >= 64 && llama_host_prof();
+    if (hp_on) {
+        std::fill(std::begin(hp_us), std::end(hp_us), 0);
+    }
+
     if (!balloc->init(batch_inp, vocab, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
@@ -3175,6 +3216,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+    if (hp_on) {
+        hp_us[0] = ggml_time_us() - hp_t0;
+    }
 
     if (output_all) {
         // require that all tokens are output
@@ -3233,6 +3277,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    const int64_t hp_t1 = ggml_time_us();
     llama_memory_context_ptr mctx;
 
     while (true) {
@@ -3279,6 +3324,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     dtime.mark(1);
+    if (hp_on) {
+        hp_us[1] = hp_t1 - hp_t0 - hp_us[0];
+        hp_us[2] = ggml_time_us() - hp_t1;
+    }
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
@@ -3605,6 +3654,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    hp_exit_us = ggml_time_us();
+    if (hp_on) {
+        LLAMA_LOG_WARN("host-prof: decode of %u tokens took %.1f ms on the host\n", n_tokens_all, (hp_exit_us - hp_t0)/1e3);
+    }
 
     return 0;
 }
@@ -4143,9 +4197,32 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    const bool prof = batched && llama_offload_prof();
+    copy_experts.prof_on = prof;
+    const int64_t prof_t0 = prof ? ggml_time_us() : 0;
+
     auto status = ggml_backend_sched_graph_compute_async(sched_cur(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (prof && batched) {
+        ggml_backend_sched_synchronize(sched_cur());
+        size_t bytes = 0;
+        int64_t us   = 0;
+        std::string per;
+        for (int i = 0; i < copy_experts.prof_n; i++) {
+            bytes += copy_experts.prof_bytes[i];
+            us    += copy_experts.prof_us[i];
+            per   += format(" %s %.2f GB in %.1f ms (%.1f GB/s);", ggml_backend_name(copy_experts.prof_backend[i]),
+                copy_experts.prof_bytes[i]/1e9, copy_experts.prof_us[i]/1e3,
+                copy_experts.prof_us[i] > 0 ? copy_experts.prof_bytes[i]/1e3/copy_experts.prof_us[i] : 0.0);
+        }
+        if (bytes > 0 || copy_experts.prof_reject > 0) {
+            LLAMA_LOG_WARN("offload-prof: graph %.1f ms, host expert uploads %.1f ms, %.2f GB, %d splits:%s %d copies not by the callback (first node %s)\n",
+                (ggml_time_us() - prof_t0)/1e3, us/1e3, bytes/1e9, ggml_backend_sched_get_n_splits(sched_cur()), per.c_str(),
+                copy_experts.prof_reject, copy_experts.prof_reject_op ? copy_experts.prof_reject_op : "-");
+        }
     }
 
     // stop polling while the other backends wrap up
@@ -4156,6 +4233,39 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+// LLAMA_HOST_PROF=1|<path>: log the host time of each phase of a decode of 64+ tokens (no synchronization)
+static bool llama_host_prof() {
+    static const char * env = getenv("LLAMA_HOST_PROF");
+    if (env == nullptr || *env == '\0') {
+        return false;
+    }
+    if (env[0] >= '0' && env[0] <= '9') {
+        return atoi(env) != 0;
+    }
+    FILE * f = fopen(env, "r");
+    if (f != nullptr) {
+        fclose(f);
+    }
+    return f != nullptr;
+}
+
+// LLAMA_OFFLOAD_PROF=1: time the uploads of the host experts and each graph that has them (synchronizes the backends)
+// LLAMA_OFFLOAD_PROF=<path>: the same while the file exists
+static bool llama_offload_prof() {
+    static const char * env = getenv("LLAMA_OFFLOAD_PROF");
+    if (env == nullptr || *env == '\0') {
+        return false;
+    }
+    if (env[0] >= '0' && env[0] <= '9') {
+        return atoi(env) != 0;
+    }
+    FILE * f = fopen(env, "r");
+    if (f != nullptr) {
+        fclose(f);
+    }
+    return f != nullptr;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -4174,6 +4284,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        if (st.prof_on) {
+            st.prof_reject++;
+            st.prof_reject_op = ggml_op_desc(node);
+        }
         return false;
     }
 
@@ -4190,6 +4304,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    const bool prof = st.prof_on;
+    int64_t prof_t0 = 0;
+    if (prof) {
+        ggml_backend_synchronize(backend);
+        prof_t0 = ggml_time_us();
+    }
+    size_t prof_bytes = 0;
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
@@ -4199,8 +4321,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+                // -1: a slot computed by another device (LLAMA_OFFLOAD_SPLIT)
+                GGML_ASSERT(id >= -1 && id < n_expert);
+                if (id >= 0) {
+                    st.used[id] = true;
+                }
             }
         }
 
@@ -4229,6 +4354,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
+            prof_bytes += next < e ? (e - next)*expert_size : 0;
             e   += n;
             next = e;
         }
@@ -4240,12 +4366,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
+        prof_bytes += size;
 
         first = last + 1;
     }
 
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
+    }
+
+    if (prof) {
+        ggml_backend_synchronize(backend);
+        int i = 0;
+        while (i < st.prof_n && st.prof_backend[i] != backend) {
+            i++;
+        }
+        if (i == st.prof_n && i < 16) {
+            st.prof_backend[st.prof_n++] = backend;
+        }
+        if (i < 16) {
+            st.prof_us[i]    += ggml_time_us() - prof_t0;
+            st.prof_bytes[i] += prof_bytes;
+        }
     }
 
     return true;
