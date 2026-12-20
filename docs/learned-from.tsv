@@ -1,0 +1,8 @@
+name	url	pinned	pinned_date	license	studied_for
+sushi	https://github.com/beamivalice/sushi	4dc9cd56c68593027aaa61c1f3f53908f48c1a49	2026-12-07	MIT	cache datapath, scheduling, decode speed (SUSHI-DATAPATH/SUSHI-SPEED studies)
+strata	https://github.com/niko1221/strata	3f72fa282604d2405e00a73c928c5076bc0c0df0	2026-12-08	MIT	Strix Halo gfx1151 expert residency, prefill, MTP; CUDA-transferable speedups
+talus	https://github.com/nsbradley88/talus-public	e5edb0e9eb2b505e3f936702706a344b6abb81b6	2026-11-13	MIT	Strata fork for gfx1151; prompt-processing settings
+radiance	https://codeberg.org/StillDeadcode/radiance	9daa52a91e309dd98982d2e9cb3209eae2bbc734	2026-12-05	Apache-2.0	RDNA4 gfx1201 kernels, MoE scheduling, tensor-parallel split (qwen4 on 2x R9700)
+superroc	https://github.com/kingjones30/superroc	6800ca99bac3	2026-12-20	MIT	Flash-Next decode fusions (FN_* switches); GGML_HIP_FN_FUSE follows FN_MIX_FP4Q8/FN_GDN_FP4Q8 (q8_1 rows written by the producer)
+ciru-super	https://github.com/DuragonYama/qwen4-ciru-super	e294582cb428134714b497ebfea0fbcd566d237a	2026-12-20	none found (ideas only, no code)	row-bucketed verify kernels (GGML_HIP_SKINNY_M32, HC_DEC_WIDE), fused router + top-k with a last-block selection (GGML_HIP_ROUTE_FUSED)
+gufo	https://github.com/gufo-org/gufo	8cfa8604d756e9534deb9d75520ab0e606d0fd34	2026-12-19	MIT	HC residual kept BF16 between the combines of a wide prefill pass (bf16_prefill_residual, Bf16Bits rounding) and the deferring attention-side combine settled by the next one (HcCombineF16 defer_w, HcCombineMoeF16 prior_out), ported as GGML_HIP_HC_RES_BF16 and GGML_HIP_HC_RES_DEFER
