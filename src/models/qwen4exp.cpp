@@ -1769,8 +1769,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // pad the queries to whole groups, the padding rows see no cells and are dropped
         // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
         // where a view of q in place of the pad would let q's memory be reused before the attention reads it
-        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
-        cb(q, "q_qsa", il);
+        // LLAMA_QSA_PAD_ELIDE=1: a prompt of whole groups attends q itself, the reserved prompt graph has no pad either,
+        // so no graph reuses an allocation planned with one. Default off
+        static const bool pad_elide = [] {
+            const char * e = getenv("LLAMA_QSA_PAD_ELIDE");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        const int64_t n_pad = n_group*sel_rows->ne[1] - n_tokens;
+        if (!(pad_elide && n_pad == 0 && n_tokens > 64)) {
+            q = ggml_pad(ctx0, q, 0, 0, n_pad, 0);
+            cb(q, "q_qsa", il);
+        }
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
