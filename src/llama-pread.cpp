@@ -123,6 +123,22 @@ void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
         return;
     }
 
+    // per-thread scratch: the ids' order
+    thread_local std::vector<int32_t> ord;
+
+    ord.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] < 0 || (int64_t) ids[i] >= n_rows) {
+            GGML_ABORT("%s: row id %d is outside the table of %zu rows", __func__, ids[i], (size_t) n_rows);
+        }
+        ord[i] = (int32_t) i;
+    }
+    std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return ids[a] < ids[b]; });
+    gather_sorted(ids, ord.data(), 0, n, dst);
+}
+
+// positions ord[i0..i1) of a gather whose order is sorted by row id: each distinct row is read once
+void llama_pread_rows::gather_sorted(const int32_t * ids, const int32_t * ord, size_t i0, size_t n, float * dst) {
     // the same dequantizer the CPU get_rows kernel uses, so the floats match a resident gather bit for bit
     // (F32 has no to_float in the traits table - a row copy is the dequantization there)
     const ggml_to_float_t to_float = ggml_get_type_traits(type)->to_float;
@@ -135,8 +151,7 @@ void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
         }
     };
 
-    // per-thread scratch: the ids' order, staging for merged runs, and the aligned O_DIRECT bounce
-    thread_local std::vector<int32_t> ord;
+    // per-thread scratch: staging for merged runs and the aligned O_DIRECT bounce
     thread_local std::vector<uint8_t> runbuf;
     // freed at thread exit: the prefetch and split gathers run on short-lived threads
     struct bounce_buf {
@@ -148,22 +163,13 @@ void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
     uint8_t * & bounce     = bb.p;
     size_t    & bounce_cap = bb.cap;
 
-    ord.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        if (ids[i] < 0 || (int64_t) ids[i] >= n_rows) {
-            GGML_ABORT("%s: row id %d is outside the table of %zu rows", __func__, ids[i], (size_t) n_rows);
-        }
-        ord[i] = (int32_t) i;
-    }
-    std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return ids[a] < ids[b]; });
-
     const lazy_pread_io io_mode = lazy_pread_io_mode();
 
     if (lazy_pread_willneed() && io_mode != lazy_pread_io::direct) {
         const size_t page = 4096;
         size_t       hint_lo = 0, hint_hi = 0; // the pending page span, merged while runs touch it
-        for (size_t k = 0; k < n; ++k) {
-            if (k > 0 && ids[ord[k]] == ids[ord[k - 1]]) {
+        for (size_t k = i0; k < n; ++k) {
+            if (k > i0 && ids[ord[k]] == ids[ord[k - 1]]) {
                 continue;
             }
             const size_t offs = base_offs + (size_t) ids[ord[k]] * row_bytes;
@@ -183,7 +189,7 @@ void llama_pread_rows::gather_f32(const int32_t * ids, size_t n, float * dst) {
         }
     }
 
-    size_t i = 0;
+    size_t i = i0;
     while (i < n) {
         // one read covers a run of consecutive table rows; later positions of a repeated row are
         // copied from the same slice, so each distinct row is read at most once
@@ -278,6 +284,44 @@ void llama_pread_rows::gather_f32_par(const int32_t * ids, size_t n, float * dst
         const char * e = std::getenv("LLAMA_PLE_GATHER_THREADS");
         return e ? std::max(1, std::atoi(e)) : 1;
     }();
+    // LLAMA_PLE_GATHER_SORTED=N (default off): one sort, then N threads over contiguous ranges of distinct rows,
+    // so no row is read twice and each thread reads ascending offsets
+    static const int n_sorted = [] {
+        const char * e = std::getenv("LLAMA_PLE_GATHER_SORTED");
+        return e ? std::max(1, std::atoi(e)) : 1;
+    }();
+#ifndef _WIN32
+    if (n_sorted > 1 && n >= 1024) {
+        std::vector<int32_t> ord(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (ids[i] < 0 || (int64_t) ids[i] >= n_rows) {
+                GGML_ABORT("%s: row id %d is outside the table of %zu rows", __func__, ids[i], (size_t) n_rows);
+            }
+            ord[i] = (int32_t) i;
+        }
+        std::sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return ids[a] < ids[b]; });
+        std::vector<size_t> cut(n_sorted + 1, n);
+        cut[0] = 0;
+        for (int t = 1; t < n_sorted; ++t) {
+            size_t c = std::max(cut[t - 1], (size_t) t * n / n_sorted);
+            while (c > 0 && c < n && ids[ord[c]] == ids[ord[c - 1]]) {
+                ++c;
+            }
+            cut[t] = c;
+        }
+        std::vector<std::thread> th;
+        for (int t = 1; t < n_sorted; ++t) {
+            if (cut[t] < cut[t + 1]) {
+                th.emplace_back([this, ids, &ord, &cut, t, dst] { gather_sorted(ids, ord.data(), cut[t], cut[t + 1], dst); });
+            }
+        }
+        gather_sorted(ids, ord.data(), cut[0], cut[1], dst);
+        for (auto & x : th) {
+            x.join();
+        }
+        return;
+    }
+#endif
     if (n_threads == 1 || n < 1024) {
         gather_f32(ids, n, dst);
         return;
