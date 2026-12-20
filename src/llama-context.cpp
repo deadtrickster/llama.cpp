@@ -5235,6 +5235,61 @@ size_t llama_context::state_seq_get_data_span(llama_seq_id seq_id, uint8_t * dst
     }
 }
 
+bool llama_context::state_seq_get_spans(llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts) {
+    if (n == 0) {
+        return true;
+    }
+
+    try {
+        if (dsts == nullptr) {
+            std::vector<llama_io_write_dummy> ios(n, llama_io_write_dummy(false));
+            std::vector<llama_io_write_i *>   ptrs(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                ptrs[i] = &ios[i];
+            }
+
+            memory->state_write_spans(ptrs.data(), n, seq_id, p0, win);
+
+            for (uint32_t i = 0; i < n; ++i) {
+                sizes[i] = ios[i].n_bytes();
+            }
+
+            return true;
+        }
+
+        synchronize(); // as state_seq_get_data_span
+
+        std::vector<size_t> got(n);
+        {
+            // the hosts' destructors run the deferred tensor reads, so they go out of scope before the sizes count
+            std::vector<std::unique_ptr<llama_io_write_host>> ios;
+            std::vector<llama_io_write_i *>                   ptrs(n);
+            ios.reserve(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                ios.push_back(std::make_unique<llama_io_write_host>(dsts[i], sizes[i]));
+                ptrs[i] = ios.back().get();
+            }
+
+            memory->state_write_spans(ptrs.data(), n, seq_id, p0, win);
+
+            for (uint32_t i = 0; i < n; ++i) {
+                got[i] = ios[i]->n_bytes();
+            }
+        }
+
+        for (uint32_t i = 0; i < n; ++i) {
+            if (got[i] != sizes[i]) {
+                return false;
+            }
+        }
+
+        return true;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting span states: %s\n", __func__, err.what());
+        return false;
+    }
+}
+
 size_t llama_context::state_seq_set_data_span(llama_seq_id seq_id, const uint8_t * src, size_t size) {
     synchronize(); // as state_set_data
 
@@ -6579,6 +6634,12 @@ size_t llama_state_seq_get_data_span(llama_context * ctx, uint8_t * dst, size_t 
     ctx->synchronize();
 
     return ctx->state_seq_get_data_span(seq_id, dst, size, p0, p1);
+}
+
+bool llama_state_seq_get_spans(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos win, uint32_t n, size_t * sizes, uint8_t * const * dsts) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_spans(seq_id, p0, win, n, sizes, dsts);
 }
 
 size_t llama_state_seq_set_data_span(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
