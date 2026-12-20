@@ -437,6 +437,44 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+static bool ggml_cuda_skinny_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                   ggml_tensor * dst, int cc, int warp_size) {
+    static const size_t max_bytes = [] {
+        const char * e = getenv("GGML_HIP_SKINNY_SPLIT");
+        return e != nullptr ? (size_t) atoi(e) << 20 : (size_t) 0;
+    }();
+    const int64_t n = src1->ne[1];
+    if (max_bytes == 0 || n <= MMVQ_MAX_BATCH_SIZE || n > 32 || ggml_nbytes(src0) > max_bytes) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const bool q = ggml_is_quantized(src0->type);
+    if (q ? !ggml_cuda_should_use_mmvq(src0->type, cc, MMVQ_MAX_BATCH_SIZE)
+          : !ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, MMVF_MAX_BATCH_SIZE, false, 1)) {
+        return false;
+    }
+    for (int64_t j = 0; j < n; j += MMVQ_MAX_BATCH_SIZE) {
+        const int64_t c = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, n - j);
+        ggml_tensor s1 = *src1;
+        ggml_tensor d  = *dst;
+        s1.ne[1] = c;
+        s1.data  = (char *) src1->data + j * src1->nb[1];
+        s1.nb[2] = s1.nb[3] = s1.nb[1] * c;
+        d.ne[1]  = c;
+        d.data   = (char *) dst->data + j * dst->nb[1];
+        d.nb[2]  = d.nb[3] = d.nb[1] * c;
+        if (q) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, nullptr, &d, nullptr);
+        } else {
+            ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -466,6 +504,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // GGML_HIP_SKINNY_SPLIT=<MiB>: a 9-32 column MUL_MAT over a weight of at most MiB runs as column chunks of <= 8 on
+    // the vector kernels. A batched verify of several streams lands here; the GEMM paths price these small weights at
+    // a few dozen GB/s, three vector passes over a few MB cost less
+    if (ggml_cuda_skinny_split(ctx, src0, src1, dst, cc, warp_size)) {
+        return false;
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);

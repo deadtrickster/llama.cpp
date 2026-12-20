@@ -984,9 +984,26 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         const int  M4 = M / 4;
         const dim3 rg((unsigned) ((M4 + 127) / 128), (unsigned) n_tokens, 1);
         if (shx != nullptr) {
-            moe_f16_reduce_h<10, true><<<rg, 128, 0, stream>>>(h16p, (const float *) wts->data, (float *) dst->data,
-                                                               M4, (const float *) shx->data, shx->nb[1] / 4,
-                                                               (const float *) sig->data);
+            const float * pw = (const float *) wts->data;
+            const float * ps = (const float *) sig->data;
+            const float * px = (const float *) shx->data;
+            // GGML_HIP_MOE_SHEXP_ADD=2 (diagnostic): the sum's small inputs and shx are copied aside first, so an
+            // output allocated over one of them cannot change what the sum reads
+            static const int sa_copy = [] {
+                const char * e = getenv("GGML_HIP_MOE_SHEXP_ADD");
+                return e != nullptr ? atoi(e) : 0;
+            }();
+            if (sa_copy == 2) {
+                const size_t nw = (size_t) n_tokens * 10, ns = (size_t) n_tokens, nx = (size_t) n_tokens * (shx->nb[1] / 4);
+                float * c = (float *) moe_sum_buf_aux(ctx, (nw + ns + nx) * sizeof(float));
+                CUDA_CHECK(cudaMemcpyAsync(c, pw, nw * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c + nw, ps, ns * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(c + nw + ns, px, nx * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                pw = c;
+                ps = c + nw;
+                px = c + nw + ns;
+            }
+            moe_f16_reduce_h<10, true><<<rg, 128, 0, stream>>>(h16p, pw, (float *) dst->data, M4, px, shx->nb[1] / 4, ps);
         } else {
             moe_f16_reduce_h<10><<<rg, 128, 0, stream>>>(h16p, (const float *) wts->data, (float *) dst->data, M4);
         }
