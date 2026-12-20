@@ -1000,8 +1000,19 @@ static __global__ void mul_mat_vec_q(
     }
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*(blockIdx.x - block0);
+              int row0 = rows_per_cuda_block*(blockIdx.x - block0);
     const     int blocks_per_row_x = ncols_x / qk;
+
+    // [lm-head-2stage] a block computes rows of a listed row group at the position the full launch would give them,
+    // so each written row is bit-identical to the unlisted kernel's
+    if (fusion.row_groups != nullptr) {
+        const int per_group = fusion.row_group_rows / rows_per_cuda_block;
+        const int g         = blockIdx.x / per_group;
+        if (g >= fusion.row_groups[0]) {
+            return;
+        }
+        row0 = fusion.row_groups[1 + g]*(int) fusion.row_group_rows + (blockIdx.x - g*per_group)*rows_per_cuda_block;
+    }
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
     // rows past the end of a group matrix read its last row, their results are not written
@@ -1556,6 +1567,22 @@ static void mul_mat_vec_q_switch_fusion(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+
+    // [lm-head-2stage] one launch over the listed row groups, the count is on the device
+    if (fusion.row_groups != nullptr) {
+        GGML_ASSERT(!has_fusion && ids == nullptr && block_nums.y == 1 && block_nums.z == 1);
+        const int rpb = calc_rows_per_block(type, c_ncols_dst, get_device_table_id(ggml_cuda_info().devices[ggml_cuda_get_device()].cc),
+                small_k, (int) block_dims.y);
+        GGML_ASSERT(fusion.row_group_rows % rpb == 0 && nrows_x % fusion.row_group_rows == 0);
+        const int  cap = (int) std::min<uint32_t>(fusion.row_groups_cap, nrows_x / fusion.row_group_rows);
+        const dim3 block_nums_rows((unsigned) (cap*(fusion.row_group_rows/rpb)), 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums_rows, block_dims, nbytes_shared, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
+            vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+            channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+            sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, 0);
+        return;
+    }
 
     // narrow output, long K: split K across blocks so the launch covers the GPU.
     // plain MUL_MAT only (no ids, no fusion, one sample) - those paths write dst directly.
@@ -2876,6 +2903,12 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        if (fusion->row_groups) {
+            GGML_ASSERT(!ids && fusion->row_groups->type == GGML_TYPE_I32 && fusion->row_group_rows > 0);
+            fusion_local.row_groups     = (const int32_t *) fusion->row_groups->data;
+            fusion_local.row_group_rows = (uint32_t) fusion->row_group_rows;
+            fusion_local.row_groups_cap = (uint32_t) (fusion->row_groups->ne[0] - 1);
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

@@ -14,6 +14,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // [lm-head-2stage] I32 [1 + cap]: a count, then ids of row groups of row_group_rows rows; only those rows are written
+    const ggml_tensor * row_groups = nullptr;
+    int row_group_rows = 0;
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -29,6 +32,9 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    const int32_t * row_groups = nullptr; // [lm-head-2stage] see ggml_cuda_mm_fusion_args_host
+    uint32_t row_group_rows = 0;
+    uint32_t row_groups_cap = 0;          // host side only: the grid covers this many groups
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

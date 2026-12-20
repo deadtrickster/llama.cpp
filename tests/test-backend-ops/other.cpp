@@ -4183,6 +4183,153 @@ struct test_qsa_live_picks : public test_case {
     }
 };
 
+// [lm-head-2stage] GGML_OP_CUSTOM "ggml_internal_lm_head_blocks": the union of each row's B best row groups by group max
+struct test_lm_head_blocks : public test_case {
+    const int64_t n_vocab;
+    const int64_t n_rows;
+    const int32_t G;
+    const int32_t B;
+
+    std::string vars() override { return VARS_TO_STR4(n_vocab, n_rows, G, B); }
+
+    test_lm_head_blocks(int64_t n_vocab = 248320, int64_t n_rows = 5, int32_t G = 128, int32_t B = 64)
+        : n_vocab(n_vocab), n_rows(n_rows), G(G), B(B) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * screen = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, n_rows);
+        ggml_set_name(screen, "screen");
+        const int64_t cap = std::min<int64_t>((int64_t) B*n_rows, n_vocab/G);
+        ggml_tensor * args[] = { screen };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_I32, 1 + cap, 1, 1, 1, args, 1, nullptr, 1,
+                const_cast<char *>("ggml_internal_lm_head_blocks"));
+        const int32_t params[2] = { G, B };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// [lm-head-2stage] GGML_OP_CUSTOM "ggml_internal_lm_head_rows": the listed row groups of W*h, a fill elsewhere
+struct test_lm_head_rows : public test_case {
+    const ggml_type type;
+    const int64_t   k;
+    const int64_t   n_vocab;
+    const int64_t   n_rows;
+    const int32_t   G;
+    const int64_t   n_list;
+
+    std::string vars() override { return VARS_TO_STR6(type, k, n_vocab, n_rows, G, n_list); }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_lm_head_rows(ggml_type type = GGML_TYPE_Q8_0, int64_t k = 2560, int64_t n_vocab = 248320, int64_t n_rows = 5,
+            int32_t G = 128, int64_t n_list = 200)
+        : type(type), k(k), n_vocab(n_vocab), n_rows(n_rows), G(G), n_list(n_list) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, n_vocab);
+        ggml_set_name(w, "w");
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_rows);
+        ggml_set_name(h, "h");
+        ggml_tensor * groups = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1 + n_list + 3); // 3 spare slots past the count
+        ggml_set_name(groups, "groups");
+        ggml_tensor * args[] = { w, h, groups };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, n_vocab, n_rows, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_lm_head_rows"));
+        const float fill = 0.0f; // finite, so the error measure sees the listed rows
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS + 0], &G, sizeof(G));
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS + 1], &fill, sizeof(fill));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            // a count, then distinct groups in ascending order, then junk the count excludes
+            const int64_t n_groups = n_vocab/G;
+            std::vector<int32_t> all(n_groups);
+            for (int64_t i = 0; i < n_groups; ++i) {
+                all[i] = (int32_t) i;
+            }
+            std::shuffle(all.begin(), all.end(), std::default_random_engine(1234));
+            const int64_t n = std::min(n_list, n_groups);
+            std::sort(all.begin(), all.begin() + n);
+            std::vector<int32_t> data(ggml_nelements(t), 0);
+            data[0] = (int32_t) n;
+            for (int64_t i = 0; i < n; ++i) {
+                data[1 + i] = all[i];
+            }
+            for (int64_t i = 1 + n; i < (int64_t) data.size(); ++i) {
+                data[i] = (int32_t) (n_groups - 1);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+    }
+};
+
+// [lm-head-2stage] GGML_OP_CUSTOM "ggml_internal_lm_head_check": argmax and top-K coverage, bit differences
+struct test_lm_head_check : public test_case {
+    const int64_t n_vocab;
+    const int64_t n_rows;
+    const int32_t G;
+    const int32_t K;
+    const int64_t n_list;
+
+    std::string vars() override { return VARS_TO_STR5(n_vocab, n_rows, G, K, n_list); }
+
+    test_lm_head_check(int64_t n_vocab = 248320, int64_t n_rows = 5, int32_t G = 128, int32_t K = 20, int64_t n_list = 300)
+        : n_vocab(n_vocab), n_rows(n_rows), G(G), K(K), n_list(n_list) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, n_rows);
+        ggml_set_name(full, "full");
+        ggml_tensor * two = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, n_rows);
+        ggml_set_name(two, "two");
+        ggml_tensor * groups = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1 + n_list);
+        ggml_set_name(groups, "groups");
+        ggml_tensor * args[] = { full, two, groups };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_I32, 4, n_rows, 1, 1, args, 3, nullptr, 1,
+                const_cast<char *>("ggml_internal_lm_head_check"));
+        const int32_t params[2] = { G, K };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> full_data;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                const int64_t n_groups = n_vocab/G;
+                std::vector<int32_t> data(ggml_nelements(t), 0);
+                const int64_t n = std::min(n_list, n_groups);
+                data[0] = (int32_t) n;
+                for (int64_t i = 0; i < n; ++i) {
+                    data[1 + i] = (int32_t) (i*n_groups/n);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+                continue;
+            }
+            if (strcmp(t->name, "full") == 0) {
+                init_tensor_uniform(t);
+                full_data.resize(ggml_nelements(t));
+                ggml_backend_tensor_get(t, full_data.data(), 0, ggml_nbytes(t));
+                continue;
+            }
+            // the two-stage logits equal the full ones except every 1000th
+            std::vector<float> d(full_data);
+            for (size_t i = 0; i < d.size(); i += 1000) {
+                d[i] += 1.0f;
+            }
+            ggml_backend_tensor_set(t, d.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -5308,6 +5455,26 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+    // [lm-head-2stage] darwin's head: 248320 x 2560 Q8_0, verify widths 1-5 (8 at most), groups of 128
+    for (int64_t n_rows : {1, 2, 5, 8}) {
+        test_cases.emplace_back(new test_lm_head_blocks(248320, n_rows, 128, 64));
+        test_cases.emplace_back(new test_lm_head_blocks(248320, n_rows, 128, 32));
+    }
+    test_cases.emplace_back(new test_lm_head_blocks(4096, 3, 16, 8));
+    test_cases.emplace_back(new test_lm_head_blocks(4096, 3, 16, 300)); // every group
+    for (int64_t n_rows : {1, 5}) {
+        test_cases.emplace_back(new test_lm_head_rows(GGML_TYPE_Q8_0, 2560, 248320, n_rows, 128, 64*n_rows));
+    }
+    for (int64_t n_rows : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        test_cases.emplace_back(new test_lm_head_rows(GGML_TYPE_Q8_0, 2560, 16384, n_rows, 128, 17));
+    }
+    test_cases.emplace_back(new test_lm_head_rows(GGML_TYPE_Q4_0, 2560, 16384, 1, 64, 40));
+    test_cases.emplace_back(new test_lm_head_rows(GGML_TYPE_Q4_0, 2560, 16384, 5, 64, 40));
+    for (int64_t n_rows : {1, 5}) {
+        test_cases.emplace_back(new test_lm_head_check(248320, n_rows, 128, 20, 300));
+    }
+    test_cases.emplace_back(new test_lm_head_check(4096, 3, 16, 20, 256)); // every group listed
+
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
