@@ -749,3 +749,48 @@ def test_a_deferred_restore_after_a_wake_is_not_dropped_and_reread():
     assert "dropped a staged read nobody will install" not in text, (
         "a read a deferred task was waiting for was dropped:\n"
         + _evidence(text, "dropped a staged read", "off the loop", "wake"))
+
+
+@pytest.mark.parametrize("wake_all", [False, True])
+def test_two_requests_sharing_one_read_both_start(wake_all):
+    """Two requests whose best record is the same spilled conversation share one disk read. A finished read woke
+    one deferred task, so the second stayed deferred with a seat free until a seat was released - a whole
+    generation later. --defer-wake-all re-offers every deferred task when a read lands."""
+    log = server_log_path()
+    disk = take_tmpdir("llama-wakeall-")
+    env = {"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "5"}
+    if wake_all:
+        env["LLAMA_ARG_DEFER_WAKE_ALL"] = "1"
+    sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+             env=env)
+    sp.parallel_max = 2
+    sp.slot_quantum = None
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        prompt = _spill_conversation(sp, "Shared. " + _long_prompt(sp, 600), n_neighbours=12)
+        out, sent = {}, {}
+
+        def send(tag):
+            sent[tag] = time.time()
+            _stream(sp, prompt, 7000, out, tag)
+
+        ts = [threading.Thread(target=send, args=(tag,)) for tag in ("a", "b")]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=600)
+        text = _log_text(log)
+    finally:
+        sp.stop()
+
+    assert "off the loop" in text, "precondition: the record was not read from disk:\n" + _evidence(text, "spilled")
+    first, second = sorted(("a", "b"), key=lambda t: out[t]["t_first"])
+    gen_s = out[first]["stamps"][-1] - out[first]["t_first"]
+    wait_s = out[second]["t_first"] - out[first]["t_first"]
+    print(f"wake_all={wake_all}: the second request started {wait_s * 1000:.0f} ms after the first, "
+          f"the first generated for {gen_s * 1000:.0f} ms")
+    if wake_all:
+        assert wait_s < 0.5 * gen_s, (
+            f"the second request waited {wait_s:.2f} s against a {gen_s:.2f} s generation: it waited for a seat "
+            "release with a seat free")

@@ -895,6 +895,8 @@ struct common_params {
     // after this many generated tokens a slot yields to waiting work, snapshotting its state so it
     // resumes identically. 0 = disabled (run-to-completion)
     int32_t slot_quantum = 0;
+    int32_t prefill_short  = 0;     // [prefill-short] a prompt with at most this many tokens left is never held back for decode; see --prefill-short
+    bool    defer_wake_all = false; // a finished disk read re-offers every deferred task, not one; see --defer-wake-all
 
     // a suspended task waiting longer than this resumes even when new work is still queued
     int32_t slot_resume_after_ms = 30000;

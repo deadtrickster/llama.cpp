@@ -1751,6 +1751,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--prefill-short"}, "N",
+        string_format("[prefill-short] a prompt with at most N tokens left to prefill is not held back by "
+            "--decode-per-prefill or --decode-share-ms (default: %d, 0 = off). Such a prompt costs the generating "
+            "slots one small batch, and holding it back adds the whole decode share to its first token",
+            params.prefill_short),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-short must be >= 0");
+            }
+            params.prefill_short = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_SHORT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--defer-wake-all"},
+        string_format("a finished disk-tier read re-offers every deferred task instead of one (default: %s). Two requests "
+            "waiting for the same record share one read, so one wake left the second deferred until a seat was "
+            "released - a whole generation later, with a seat free", params.defer_wake_all ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.defer_wake_all = true;
+        }
+    ).set_env("LLAMA_ARG_DEFER_WAKE_ALL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-quantum"}, "N",
         string_format("[preempt] number of generated tokens after which a slot yields its seat to waiting work. The "
             "cells stay where they are, so it resumes producing an identical continuation from its own KV "
