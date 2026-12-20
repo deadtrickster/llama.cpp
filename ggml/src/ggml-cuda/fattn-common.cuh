@@ -1023,7 +1023,9 @@ void launch_fattn(
             // Round down to a multiple of ntiles_dst so that each output tile gets the same number of blocks (avoids fixup).
             // Only do this if the occupancy loss from rounding is acceptable.
             const int nblocks_stream_k_rounded = (nblocks_stream_k_raw / ntiles_dst) * ntiles_dst;
-            const int max_efficiency_loss_percent = 5;
+            // GGML_CUDA_FA_SK_MAX_LOSS=<percent>: a larger loss keeps the per-tile fixup instead of the general one, which
+            // launches nblocks x ncols1 x ncols2 blocks (DeepSeek V4 decode: 188 x 4 x 16, 29 us after a 38 us kernel)
+            static const int max_efficiency_loss_percent = getenv("GGML_CUDA_FA_SK_MAX_LOSS") ? atoi(getenv("GGML_CUDA_FA_SK_MAX_LOSS")) : 5;
             const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
                 ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
                 : 100;
