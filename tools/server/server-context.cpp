@@ -2297,6 +2297,30 @@ private:
     int32_t snap_max_n = -1;
     bool    snap_locked = false;
 
+    // [chunk] the smallest capped prefill chunk: n_ubatch, because the near-end checkpoint 4 + n_ubatch tokens from
+    // the tip must stay reachable. LLAMA_PREFILL_CHUNK_BELOW_UB=1 lets --prefill-chunk go below a big -ub where that
+    // checkpoint is not taken (a checkpoint grid, no in-pass snapshots, no LLAMA_SERVER_CKPT_UB_TAIL). Default off.
+    int32_t prefill_chunk_floor() {
+        static const bool below_ub = [] {
+            const char * e = getenv("LLAMA_PREFILL_CHUNK_BELOW_UB");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        static const bool ub_tail = getenv("LLAMA_SERVER_CKPT_UB_TAIL") != nullptr;
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_tgt);
+        if (!below_ub) {
+            return n_ubatch;
+        }
+        const bool ok = params_base.prefill_chunk > 0 && params_base.checkpoint_grid > 0 && !ub_tail && snap_max() == 0;
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            SRV_INF("[chunk] LLAMA_PREFILL_CHUNK_BELOW_UB: %s (prefill chunk %d, n_ubatch %d, grid %d, ub tail %d, "
+                    "in-pass snapshots %d)\n", ok ? "chunks may be smaller than n_ubatch" : "declined",
+                    params_base.prefill_chunk, n_ubatch, params_base.checkpoint_grid, (int) ub_tail, snap_max());
+        }
+        return ok ? std::min(n_ubatch, params_base.prefill_chunk) : n_ubatch;
+    }
+
     int32_t snap_max() {
         if (snap_max_n >= 0) {
             return snap_max_n;
@@ -11412,7 +11436,7 @@ private:
         // started at what a capped chunk can actually be - the cap is clamped to n_ubatch, so a budget of the raw
         // --prefill-chunk would be the smaller of the two and undo the clamp
         int32_t prefill_budget = params_base.prefill_chunk > 0
-            ? std::max(params_base.prefill_chunk, (int32_t) llama_n_ubatch(ctx_tgt))
+            ? std::max(params_base.prefill_chunk, prefill_chunk_floor())
             : INT32_MAX;
         // [wall] --decode-share-ms pays the generating slots in ms of forward time rather than in batches: the
         // same count is a different share once drafting changes the step time (8 batches are 8 tokens at a 20 ms
@@ -12344,7 +12368,9 @@ private:
                         const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
                         SLT_DBG(slot, "prompt batch: n_tokens_start = %d, n_tokens_cur = %d\n", (int) n_tokens_start, (int) n_tokens_cur);
 
-                        const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                        // [chunk] with chunks below n_ubatch the last n_ubatch tokens span several passes, and each
+                        // would take a checkpoint: the floor is the near end then
+                        const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + prefill_chunk_floor();
 
                         const bool is_user_start = spans.is_user_start(n_tokens_start);
                         // a turn's boundary comes from the template's render (chat.cpp), which tokenizes the prefix on
@@ -12546,7 +12572,7 @@ private:
                     const bool may_chunk = slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
                     if (params_base.prefill_chunk > 0 && watching && may_chunk) {
                         n_chunk_max = std::min(n_chunk_max,
-                                std::max(params_base.prefill_chunk, (int32_t) n_ubatch));
+                                std::max(params_base.prefill_chunk, prefill_chunk_floor()));
                     }
                     // and the cap is for the pass, not for the slot: two prefills in one tick each paying
                     // the whole cap would put twice as many tokens in front of the generating slots
@@ -12560,7 +12586,7 @@ private:
                         }
                     }
                     if (capped) {
-                        if (prefill_budget < (int32_t) n_ubatch) {
+                        if (prefill_budget < prefill_chunk_floor()) {
                             // nothing worth starting: a sliver of a chunk is a batch for a handful of tokens, and
                             // the near-end checkpoint offsets are a ubatch wide
                             return;
