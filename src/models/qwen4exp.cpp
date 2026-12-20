@@ -1722,8 +1722,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
-    cb(gate, "gate_reshaped", il);
+    // LLAMA_QWEN4EXP_GATE_VIEW: a prompt's sigmoid gate reads its rows in place from the projection output, where
+    // the fused sigmoid+mul takes row strides, instead of a contiguous copy first. Default off.
+    static const bool gate_view = [] {
+        const char * e = getenv("LLAMA_QWEN4EXP_GATE_VIEW");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool gate_strided = gate_view && n_tokens > 8;
+    if (!gate_strided) {
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+        cb(gate, "gate_reshaped", il);
+    }
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
@@ -1753,11 +1762,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
-    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
-    cb(gate_sigmoid, "gate_sigmoid", il);
+    if (gate_strided && ggml_is_contiguous(cur) && ggml_nelements(cur) == n_embd_head * n_head * n_tokens) {
+        ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+        cb(gate_sigmoid, "gate_sigmoid", il);
+        cur = ggml_mul(ctx0, cur3, gate_sigmoid);
+        cb(cur, "attn_gated", il);
+        cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+    } else {
+        if (gate_strided) {
+            gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+            cb(gate, "gate_reshaped", il);
+        }
+        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+        cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
-    cb(cur, "attn_gated", il);
+        cur = ggml_mul(ctx0, cur, gate_sigmoid);
+        cb(cur, "attn_gated", il);
+    }
 
     cur = build_lora_mm(model.layers[il].wo, cur);
     cb(cur, "attn_output", il);
