@@ -2922,10 +2922,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // per-thread scratch: input filling can run on several threads, and the lists keep their capacity between ubatches
+    thread_local std::vector<std::vector<uint32_t>> seq_idxs(LLAMA_MAX_SEQ);
+
     for (uint32_t s = 0; s < n_stream; ++s) {
-        // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
-        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence:
+        // the row a sequence's mask was first built in (UINT32_MAX: not yet), and its cell list
+        uint32_t seq_srct[LLAMA_MAX_SEQ];
+        std::fill(seq_srct, seq_srct + LLAMA_MAX_SEQ, UINT32_MAX);
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
@@ -2960,7 +2964,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             auto & idxs = seq_idxs[seq_id];
 
             if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
+                if (seq_srct[seq_id] != UINT32_MAX) {
                     const uint32_t srct = seq_srct[seq_id];
 
                     const uint64_t idst_prev = n_kv*srct;
