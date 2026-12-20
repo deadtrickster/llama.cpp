@@ -3476,6 +3476,15 @@ private:
         SRV_INF("seats: floor %u, cap %u (ceiling cap %u, %d per seat in a batch of %d)\n",
                 seat_floor(), seat_cap(), seq_ceiling_cap(), seat_tokens_per_batch(), llama_n_batch(ctx_tgt));
 
+        // [seq-max] LLAMA_SEQ_CEILING_FLOOR: the ids paid for at load and never given back, so a new conversation
+        // does not wait for a resize and a compute re-reserve (2.3 s on Strix) when the ceiling had shrunk
+        while (seq_ceiling() < seq_ceiling_floor()) {
+            if (!seq_ceiling_raise()) {
+                SRV_WRN("sequence ceiling floor %u not reached, staying at %u\n", seq_ceiling_floor(), seq_ceiling());
+                break;
+            }
+        }
+
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
             trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
@@ -4094,6 +4103,14 @@ private:
     }
 
     // how far the ceiling may be raised: --seq-max when given, else the library maximum
+    static uint32_t seq_ceiling_floor() {
+        static const uint32_t floor = [] {
+            const char * e = std::getenv("LLAMA_SEQ_CEILING_FLOOR");
+            return e != nullptr ? (uint32_t) std::max(0, std::atoi(e)) : 0u;
+        }();
+        return floor;
+    }
+
     uint32_t seq_ceiling_cap() const {
         return params_base.n_seq_max > 0 ? (uint32_t) params_base.n_seq_max : (uint32_t) llama_max_parallel_sequences();
     }
@@ -5011,7 +5028,8 @@ private:
         }
 
         const uint32_t n_cur = seq_ceiling();
-        const uint32_t n_new = std::max<uint32_t>((uint32_t) params_base.n_parallel, (uint32_t) (seq_id_highest() + 1));
+        const uint32_t n_new = std::max<uint32_t>({ (uint32_t) params_base.n_parallel, (uint32_t) (seq_id_highest() + 1),
+                                                    seq_ceiling_floor() });
         if (n_new >= n_cur) {
             return false;
         }
