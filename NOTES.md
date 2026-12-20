@@ -638,3 +638,18 @@ What this means for us:
   decides.
 - Left: a per-op nsys breakdown of the verify round at 1-4 streams (`--cuda-graph-trace=node`), CUDA MoE kernels for
   2-16 rows per expert, copy drafting with `prediction`, and longer verify windows for copy drafts.
+
+## Integration 2: strix-rel24 (2026-12-20)
+
+`f76a17105` merges `ik/strix-mtp` `434a01c8e` (strix-rel24 plus the default-off MOE_SUM_IN_POST and PAD_SKIP work).
+The merge was clean and touched only HIP-gated files under `ggml-cuda`. `1ca987a2e` (strix-mtp) fixes the CUDA build:
+`dsv4-hc.cu` used a `_Float16` vector in device code. `glm-all` was fast-forwarded to `508c0d0ed`. The Strix text
+gate against rel24 is identical (see `/build/tmp/strix-mtp/NOTES.md`, rel25 round).
+
+After it, on `ik/fleet-int`, all default off:
+
+- `e565055d3` adds `LLAMA_MTP_GROUP_EQUAL` (MTP drafts every sequence to n_max when several draft, so a hybrid verify
+  stays one ubatch) and `LLAMA_UBATCH_STATS`.
+- `2ee390152` adds `GGML_HIP_SKINNY_SPLIT`.
+
+The DeepSeek CUDA paths are unchanged unless these are set.
