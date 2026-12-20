@@ -12219,6 +12219,7 @@ private:
                         const auto n_tokens_cur = seg_len;
 
                         const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+                        SLT_DBG(slot, "prompt batch: n_tokens_start = %d, n_tokens_cur = %d\n", (int) n_tokens_start, (int) n_tokens_cur);
 
                         const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
