@@ -1554,6 +1554,20 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             tmp.push_back(decoder_start_token_id);
         }
         if (llama_model_has_decoder(model)) {
+            if (params.warmup_ubatch) {
+                // one ubatch at the prefill width: pools and buffers grow here, not under the first user's prompt
+                const uint32_t n_seq_ctx = std::max<uint32_t>(1, llama_n_ctx(lctx) / std::max<uint32_t>(1, llama_n_seq_max(lctx)));
+                const size_t n = std::min<size_t>({ (size_t) llama_n_ubatch(lctx), (size_t) n_seq_ctx, (size_t) params.n_batch });
+                const int64_t t0 = ggml_time_us();
+                std::vector<llama_token> full(std::max<size_t>(n, 1), tmp.back());
+                common_batch batch = common_batch_get_one(lctx, full);
+                std::vector<float> zeros;
+                common_batch_set_zero_state(batch, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                llama_synchronize(lctx);
+                COM_INF("[prefault] warmup decoded %zu tokens in %.1f ms\n", full.size(), (ggml_time_us() - t0) / 1000.0);
+                llama_memory_clear(llama_get_memory(lctx), true);
+            }
             tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;

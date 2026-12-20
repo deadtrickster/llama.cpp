@@ -3011,6 +3011,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_RETRIEVAL, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_DEBUG}));
     add_opt(common_arg(
+        {"--warmup-ubatch"},
+        "[prefault] warm up with a full ubatch of dummy tokens instead of one or two, so the device pool, the compute "
+        "and input buffers and the backend libraries reach their prefill size before the first long prompt (default: off)",
+        [](common_params & params) {
+            params.warmup_ubatch = true;
+        }
+    ).set_env("LLAMA_ARG_WARMUP_UBATCH").set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--spm-infill"},
         string_format(
             "use Suffix/Prefix/Middle pattern for infill (instead of Prefix/Suffix/Middle) as some models prefer this. (default: %s)",
