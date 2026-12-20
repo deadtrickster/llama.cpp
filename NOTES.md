@@ -765,6 +765,17 @@ Gates as production on deploy-4, 0 `failed to restore`, restore-equivalence 14/1
 `--spec-copy`, `--seq-pack-all`. Production gates caf87a5cbc6d / 7dafc97b1cc7 with the same top-5, 0 `failed to
 restore`. Rollback: remove `zz-sx-batch2.conf`, daemon-reload, restart.
 
+### OEA speed (deploy-4 with the production flags plus `LLAMA_MOE_OEA=4,12,9`, one load)
+
+| | code 1 / 2 / 3 / 4 | prose 1 / 2 / 3 / 4 | mix 1 / 2 / 3 / 4 |
+|---|---|---|---|
+| OEA | 108-133 / 176-192 / 225-236 / 231-255 | 79-87 / 118-120 / 140-142 / 146-179 | 128-140 / 139-143 / 125-142 / 164-174 |
+| off (trial e, fresh loads with `--seq-pack-all`) | 137-151 / 186-223 / 229-255 / 244-271 | 89-100 / 119-138 / 136-154 / 161-183 | 136-140 / 146-150 / 137-148 / 161-178 |
+
+No gain at 4 streams: a verify holds at most 16 rows, the union of their top-4s already covers most of what ranks
+5-12 offer. Mia's +8.7-16% was at 16 streams. Gate replies change with OEA (88a65a63d27c and eefc29e3b214 on two runs
+of the same prompt) and gate2's top-5 moves (`-` -0.0193, Here -4.54). Not enabled.
+
 ## Integration 2: strix-rel24 (2026-12-20)
 
 `f76a17105` merges `ik/strix-mtp` `434a01c8e` (strix-rel24 plus the default-off MOE_SUM_IN_POST and PAD_SKIP work).
