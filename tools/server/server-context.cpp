@@ -3295,6 +3295,15 @@ private:
         const uint32_t n_seq_max = llama_n_seq_max(ctx_tgt);
         GGML_ASSERT(n_seq_max >= (uint32_t) params_base.n_parallel);
 
+        // the context starts with a default backend chain bound to every sequence id (common_init). Seats bind ids
+        // as they need them, and an id no task bound kept sampling with that default chain on the device
+        if (params_base.sampling.backend_sampling && getenv("LLAMA_SERVER_BS_UNBIND_IDLE") != nullptr &&
+                atoi(getenv("LLAMA_SERVER_BS_UNBIND_IDLE")) != 0) {
+            for (uint32_t s = 0; s < n_seq_max; ++s) {
+                llama_set_sampler(ctx_tgt, (llama_seq_id) s, nullptr);
+            }
+        }
+
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_seq_max = %u, n_ctx_slot = %d, kv_unified = '%s', kv_vmm = '%s'\n",
                 params_base.n_parallel, n_seq_max, n_ctx_slot(), params_base.kv_unified ? "true" : "false",
