@@ -2118,6 +2118,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+    // [moe-grouped] the grouped MUL_MAT_ID (GGML_CUDA_MOE_GROUPED=1) up to 16 token rows
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_MXFP4, GGML_TYPE_Q8_0}) {
+        for (int n_tok : {2, 5, 9, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, false, 256, n_tok, 512));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, true,  512, n_tok, 256));
+        }
+    }
     // darwin POCKET-Darwin-180B's expert GEMMs (512 experts, top-10, n_embd 2560, expert n_ff 640):
     // gate/up on Q4_K / Q5_K with a broadcast src1, down on Q5_1 / Q8_0 with one src1 row per slot.
     // Opt-in (GGML_TEST_MOE_DARWIN=1): the CPU reference at n=8192 is minutes of work and 470 MB of
@@ -2131,6 +2138,42 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // the MTP verify window (2-8 rows) of the darwin MoE: 64 experts so the rows share experts as
+    // drafted tokens do, gate/up types with their down types, skipped slots included
+    for (const int64_t n_tok : {2, 3, 5, 8}) {
+        for (ggml_type type : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 64, 10, false, 2560, n_tok, 640));
+        }
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 64, 10, false, 640, n_tok, 2560));
+        }
+    }
+
+    // [skinny] batched verify widths: SKINNY_M32, SKINNY_FLOAT at the darwin shapes, DeepSeek's hc_fn and qwen4's router
+    for (int64_t nt : { 1, 3, 5, 8, 9, 12, 16, 20, 24, 32, 48, 64, 128 }) {
+        for (std::array<int64_t, 2> kn : std::initializer_list<std::array<int64_t, 2>>{ { 2560, 10240 }, { 2560, 6144 },
+                { 2560, 12288 }, { 2560, 640 }, { 640, 2560 }, { 6144, 2560 }, { 2560, 512 }, { 2560, 2560 }, { 10240, 320 } }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, kn[1], nt, kn[0], { 1, 1 }, { 1, 1 }));
+        }
+        for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 512, nt, 2560, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 96, nt, 2560, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, nt, 2048, { 1, 1 }, { 1, 1 }));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, nt, 2560, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128, nt, 2560, { 1, 1 }, { 1, 1 }));
+        // DeepSeek V4.1: hc_fn, the router, the dense Q8_0 projections
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 24, nt, 20480, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 384, nt, 5120, { 1, 1 }, { 1, 1 }));
+        for (std::array<int64_t, 2> kn : std::initializer_list<std::array<int64_t, 2>>{ { 5120, 512 }, { 4096, 8192 },
+                { 8192, 5120 }, { 1280, 32768 }, { 5120, 2304 }, { 2304, 5120 } }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, kn[1], nt, kn[0], { 1, 1 }, { 1, 1 }));
+        }
+    }
+    // GGML_HIP_DENSE_W8A8: hc_down, the shared expert down and gate/up with partial 128-token tiles
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 333, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2560, 4096, 640, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, 333, 10240, {1, 1}, {1, 1}));
     // GGML_HIP_F32_SKINNY: the GDN beta / alpha projections (F32, N 48)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 4096, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 333, 2560, {1, 1}, {1, 1}));
@@ -2259,10 +2302,6 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, true,  640, n_tok, 2560));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 512, 10, false, 2560, n_tok, 640));
         }
-        for (const int64_t n_tok : { 2048, 3072, 4096, 6144, 8192 }) {
-            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, 512, 10, n_tok, 0));
-        }
-        test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, 2560, 640, 512, 10, 8192, 0));
     }
 
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
@@ -2281,6 +2320,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    // [moe-grouped] DeepSeek V4.1 Flash expert shapes (384 experts, 6 used) at the token rows of 1-4 streams' verifies
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_MXFP4}) {
+        for (int n_tok : {1, 2, 4, 8, 12, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 384, 6, false, 2304, n_tok, 5120));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 384, 6, true,  5120, n_tok, 2304));
+        }
+    }
+
     // darwin dense Q8_0 projections at prefill ubatches (N x K), opt-in like the MoE shapes
     if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
         const int64_t shapes[][2] = { {10240, 2560}, {12288, 2560}, {6144, 2560}, {2560, 6144}, {640, 2560},
@@ -2291,11 +2339,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    if (getenv("GGML_TEST_MOE_DARWIN") != nullptr) {
+        for (const int64_t n_tok : {2048, 4096}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, n_tok, 2560, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 96, n_tok, 2560, {1, 1}, {1, 1}));
+        }
+    }
     // darwin MTP verify window: 512 experts (random routing, ~all distinct) and 64 (rows share experts)
     for (const int n_mats : {512, 64}) {
         for (const int64_t n_tok : {1, 2, 3, 5, 8}) {
-            test_cases.emplace_back(new test_moe_ffn_chain(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 2560, 640, n_mats, 10, n_tok));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, n_mats, 10, false, 640, n_tok, 2560));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, n_mats, 10, false, 2560, n_tok, 640));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, 10, false, 2560, n_tok, 640));
