@@ -336,6 +336,30 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     // Token-level fields (require vocab)
     //
 
+    add((new field_json("prediction"))
+        ->set_desc("OpenAI predicted output: {\"type\": \"content\", \"content\": string or text parts}. With --spec-copy the copy drafter proposes it")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            GGML_ASSERT(ctx.vocab != nullptr);
+            const json & pred = data.at("prediction");
+            if (!pred.is_object() || json_value(pred, "type", std::string("content")) != "content" || !pred.contains("content")) {
+                throw std::invalid_argument("prediction must be {\"type\": \"content\", \"content\": ...}");
+            }
+            const json & c = pred.at("content");
+            std::string text;
+            if (c.is_string()) {
+                text = c.get<std::string>();
+            } else if (c.is_array()) {
+                for (const auto & part : c) {
+                    if (part.is_object() && json_value(part, "type", std::string()) == "text") {
+                        text += json_value(part, "text", std::string());
+                    }
+                }
+            } else {
+                throw std::invalid_argument("prediction.content must be a string or an array of text parts");
+            }
+            ctx.params.prediction = common_tokenize(ctx.vocab, text, false, false);
+        }));
+
     add((new field_json("preserved_tokens"))
         ->set_desc("List of token strings that must not be split during tokenization")
         ->set_handler([&](field_eval_context & ctx, const json & data) {

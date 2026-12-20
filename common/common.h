@@ -195,6 +195,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_COPY,           // [spec-copy] copies the request's prediction (and optionally its context) ahead of the drafter
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -403,6 +404,14 @@ struct common_params_speculative_ngram_mod {
     int32_t n_min = 48;
 };
 
+// [spec-copy] drafts by copying: the OpenAI `prediction` of the request, and with from_prompt the prompt and the reply
+struct common_params_speculative_copy {
+    int32_t n_max       = 16;    // longest copy draft; only a lone generating sequence drafts past the group depth
+    int32_t n_first     = 8;     // first offer after a miss; a fully accepted draft raises the offer to n_max
+    int32_t min_match   = 6;     // tokens a context match must share with the tail (a prediction match needs 3)
+    bool    from_prompt = false; // also copy from the prompt and the reply, not only from a prediction
+};
+
 struct common_params_speculative_ngram_map {
     uint16_t size_n   = 12; // ngram size for lookup
     uint16_t size_m   = 48; // mgram size for speculative tokens
@@ -439,6 +448,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    common_params_speculative_copy copy;
 
     bool has_dft() const {
         return !draft.mparams.empty();
