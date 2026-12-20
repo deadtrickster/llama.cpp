@@ -3496,7 +3496,7 @@ bool server_prompt_cache::groups_enabled(llama_context * ctx_tgt) const {
 namespace {
 struct wt_prof {
     bool    on = false;
-    int64_t t0 = 0, pre = 0, size = 0, wsize = 0, alloc = 0, wdata = 0, hash = 0, store = 0, part = 0, ckpt = 0, tail = 0;
+    int64_t t0 = 0, pre = 0, pre_pin = 0, pre_prefix = 0, pre_ext = 0, pre_sel = 0, size = 0, wsize = 0, alloc = 0, wdata = 0, hash = 0, store = 0, part = 0, ckpt = 0, tail = 0;
     int     n_win = 0;
 
     static bool enabled() {
@@ -3514,9 +3514,9 @@ struct wt_prof {
         if (!on) {
             return;
         }
-        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: pre %.1f, sizes %.1f, window size %.1f, alloc %.1f, window data %.1f, hash %.1f, "
+        SRV_INF(" - L2: wt-prof %.1f MiB in %.1f ms: pre %.1f (pin %.1f, prefix %.1f, ext %.1f, select %.1f), sizes %.1f, window size %.1f, alloc %.1f, window data %.1f, hash %.1f, "
                 "store %.1f, partial+draft %.1f, ckpt %.1f, tail+rest %.1f ms, %d window(s)\n",
-                bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, pre / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
+                bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0, pre / 1000.0, pre_pin / 1000.0, pre_prefix / 1000.0, pre_ext / 1000.0, pre_sel / 1000.0, size / 1000.0, wsize / 1000.0, alloc / 1000.0,
                 wdata / 1000.0, hash / 1000.0, store / 1000.0, part / 1000.0, ckpt / 1000.0, tail / 1000.0, n_win);
     }
 };
@@ -3605,6 +3605,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     if (packs && forward.empty()) {
         // one step, both halves: the groups the store has are held as they are counted. Asking first and pinning
         // after would leave a window for a punch to take exactly what the answer said was there
+        wt_prof::lap lp(prof, prof.pre_pin);
         const size_t gone = packs->pin_missing(groups, held) + packs->pin_missing(draft_in, held);
 
         if (gone > 0) {
@@ -3688,11 +3689,21 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const int n_snap = tail ? n_tokens : n_groups * group_tokens;
 
     server_prompt prefix;
+    std::vector<char> packed;
+
+    int64_t t_pre = prof.on ? ggml_time_us() : 0;
+    const auto pre_lap = [&](int64_t & acc) {
+        if (prof.on) {
+            const int64_t t = ggml_time_us();
+            acc += t - t_pre;
+            t_pre = t;
+        }
+    };
+
     if (!l2_prefix_at(prompt, n_snap, prefix)) {
         return 0;
     }
 
-    std::vector<char> packed;
     try {
         packed = prefix.tokens.serialize();
     } catch (const std::exception & err) {
@@ -3704,6 +3715,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // sizes, because the draft's rows are groups only in a record that can name them
     uint32_t version = l2_record_version(packs_ckpt != nullptr, state_dtype);
 
+    pre_lap(prof.pre_prefix);
+
     // the state a span does not carry: the recurrent half of a hybrid's sequence state, and 8 bytes of framing
     // for a pure attention model. the rows themselves are the groups. The draft context's rows are groups too when
     // its serializer can produce a window; otherwise its whole state rides in the record, as before v9
@@ -3714,6 +3727,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         ? llama_state_seq_get_size_ext(ctx_dft, seq_id, state_flags(draft_rows ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE))
         : 0;
 
+    pre_lap(prof.pre_ext);
+
     // [wear] the seat's cursor only moves with write-through, so a release with it off counted from 0 and the gate
     // never closed. The store knows what this conversation has; inside the interval its states are named
     const bool ckpt_gate = ckpt_tokens > 0 && packs_ckpt != nullptr;
@@ -3722,6 +3737,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_store,
                                                   ckpt_tokens, ckpt_from, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                   ckpt_interval_names);
+
+    pre_lap(prof.pre_sel);
 
     // sizes before allocations, as in the whole-state path: the windows are walked twice, and the second walk
     // is the one that copies rows
@@ -3848,7 +3865,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     // `list`, and the payload staged unless the store already holds it. A window holding no rows is named by an
     // id with no hash so the cursor still advances and the record says "nothing here" rather than "not covered
     // yet" - the difference is what tells a restore to skip it instead of retry it
-    const auto name_window = [&](llama_pos p0, const common_state_buf & slab, size_t off, size_t sz, std::vector<cache_group_id> & list) {
+    const auto name_window = [&](llama_pos p0, const common_state_buf & slab, size_t off, size_t sz,
+                                 const std::pair<uint64_t, uint64_t> & h, std::vector<cache_group_id> & list) {
         cache_group_id id;
         id.key.pos_lo   = p0;
         id.key.n_window = group_tokens;
@@ -3860,11 +3878,8 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             return;
         }
 
-        {
-            wt_prof::lap lp(prof, prof.hash);
-            const common_state_buf & cs = slab;
-            cache_pack_store::hash128(cs.data() + off, sz, id.hash_hi, id.hash_lo);
-        }
+        id.hash_hi = h.first;
+        id.hash_lo = h.second;
 
         list.push_back(id);
 
@@ -3949,17 +3964,53 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             return 0;
         }
 
+        // the windows' hashes on a few threads: each is a read of its own range of the slab
+        std::vector<std::pair<uint64_t, uint64_t>> h_win(2 * (size_t) n_win, { 0, 0 });
+        {
+            wt_prof::lap lp(prof, prof.hash);
+            const common_state_buf & cs = slab;
+            const auto hash_one = [&](size_t j) {
+                const int    w   = (int) (j % (size_t) n_win);
+                const bool   dft = j >= (size_t) n_win;
+                const size_t sz  = dft ? sz_dft[w0 + w] : sz_tgt[w0 + w];
+                if (sz > 0) {
+                    cache_pack_store::hash128(cs.data() + (dft ? off_dft[w] : off_tgt[w]), sz, h_win[j].first, h_win[j].second);
+                }
+            };
+            const size_t n_jobs    = 2 * (size_t) n_win;
+            const size_t n_threads = std::min<size_t>(8, std::max<size_t>(1, slab_bytes / (16u << 20)));
+            if (n_threads <= 1) {
+                for (size_t j = 0; j < n_jobs; ++j) {
+                    hash_one(j);
+                }
+            } else {
+                std::atomic<size_t>      next{0};
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t t = 0; t < n_threads; ++t) {
+                    workers.emplace_back([&]() {
+                        for (size_t j = next++; j < n_jobs; j = next++) {
+                            hash_one(j);
+                        }
+                    });
+                }
+                for (auto & th : workers) {
+                    th.join();
+                }
+            }
+        }
+
         // window for window, the target's then the draft's, as the two lists name them
         for (int w = 0; w < n_win; ++w) {
             const llama_pos p0 = p_first + (llama_pos) w * group_tokens;
 
-            name_window(p0, slab, off_tgt[w], sz_tgt[w0 + w], groups_out);
+            name_window(p0, slab, off_tgt[w], sz_tgt[w0 + w], h_win[w], groups_out);
 
             // the draft's rows for the same window, so a record's two lists stay window for window. A draft
             // serializer that cannot produce a window leaves the list empty and the record carries the whole
             // draft state instead
             if (draft_rows) {
-                name_window(p0, slab, off_dft[w], sz_dft[w0 + w], draft_out);
+                name_window(p0, slab, off_dft[w], sz_dft[w0 + w], h_win[n_win + w], draft_out);
             }
         }
 
