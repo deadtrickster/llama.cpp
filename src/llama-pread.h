@@ -32,6 +32,8 @@ struct llama_pread_rows {
     void gather_f32_par(const int32_t * ids, size_t n, float * dst);
 
 private:
+    void gather_sorted(const int32_t * ids, const int32_t * ord, size_t i0, size_t i1, float * dst);
+
     int    fd        = -1; // buffered
     int    fd_direct = -1; // O_DIRECT, -1 when the platform or the filesystem refuses
     size_t align     = 0;  // O_DIRECT alignment
