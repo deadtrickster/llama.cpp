@@ -547,6 +547,7 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
         float * __restrict__ xn, float * __restrict__ inj, half * __restrict__ xh, int64_t ldh, float * __restrict__ rs,
+        half * __restrict__ x16,
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
         int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
     constexpr int HC = DSV4_HC;
@@ -596,6 +597,12 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
             o.w *= m.w;
             if (rs == nullptr) {
                 ((float4 *) (xn + s*sn1 + it*sn2))[tid] = o;
+            }
+            if (x16 != nullptr) {
+                // GGML_HIP_HC_UPMIX_XN=1: xn as plain f16 rows for the upmix
+                half2 * d16 = (half2 *) (x16 + it*(int64_t) (HC*n_embd) + (int64_t) s*n_embd + 4*tid);
+                d16[0] = __halves2half2(__float2half(o.x), __float2half(o.y));
+                d16[1] = __halves2half2(__float2half(o.z), __float2half(o.w));
             }
             if (xh != nullptr) {
                 // the STRATA_DENSE_Q8ACT conversion of xn: per 32 values (8 lanes) d = amax/127, f16(d*round(x/d))
@@ -714,6 +721,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
 
     // GGML_HIP_HC_XN_SKIP: xn stays unwritten, its readers recompute it from the residual and the rsqrt scales
     float * rs = nullptr;
+    half *  x16 = nullptr;
     if (skip_xn && xh != nullptr) {
         rs = ggml_cuda_hc_xn_rs(ctx, nt);
         ggml_cuda_hc_xn_skip sk;
@@ -725,6 +733,13 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
         sk.w      = (const float *) w_norm->data;
         sk.n_embd = n_embd;
         sk.nt     = nt;
+        const int xnm = ggml_cuda_hc_upmix_xn_mode();
+        if (xnm == 1) {
+            x16    = (half *) ggml_cuda_hc_xn_f16(ctx, nt, n_embd*hc);
+            sk.x16 = x16;
+        } else if (xnm == 2 && ggml_cuda_dense_x_tiled(ctx.device)) {
+            sk.q8t = xh;
+        }
         ggml_cuda_hc_xn_set(ctx.device, sk);
     } else {
         ggml_cuda_hc_xn_set(ctx.device, {});
@@ -737,7 +752,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     k<<<grid, 1024, 0, ctx.stream()>>>(
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
             post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
-            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, (int) n_embd,
+            (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, x16, (int) n_embd,
             x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
             post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
             post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,
