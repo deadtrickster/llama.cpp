@@ -338,7 +338,7 @@ same places.
 
 ## Fifth round: decode variance and concurrency (2026-12-20)
 
-Operator: "decode fluctuates and parallelism is shit". Harness `bench/dsconc.py` copy in the scratchpad: streamed
+Operator: "decode fluctuates and parallelism is shit". Harness `/build/tmp/ds-prefill/bench/dsconc.py` (logs in `bench/dec-logs/`): streamed
 requests, temperature 0, unique prompts per stream, requests_processing watched for strangers. ms per round is
 `predicted_ms / (n - accepted)`. All rows are tok/s; concurrency is always stated.
 
