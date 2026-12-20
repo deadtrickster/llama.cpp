@@ -627,6 +627,12 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     std::vector<int32_t> rows;
 
+    // the gated graph ends in a MUL: keep it under the attention's name
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
     std::string vars() override {
         if (n_gated > 0) {
             return VARS_TO_STR13(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa, n_gated);
