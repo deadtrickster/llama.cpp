@@ -5859,8 +5859,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-copy-n-max"}, "N",
         string_format("[spec-copy] longest copy draft (default: %d)", params.speculative.copy.n_max),
         [](common_params & params, int value) {
-            if (value < 1 || value > 64) {
-                throw std::invalid_argument("--spec-copy-n-max must be between 1 and 64");
+            if (value < 1 || value > 128) {
+                throw std::invalid_argument("--spec-copy-n-max must be between 1 and 128");
             }
             params.speculative.copy.n_max = value;
         }

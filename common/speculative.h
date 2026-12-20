@@ -91,6 +91,9 @@ struct common_speculative_draft_params {
 
     // [spec-copy] the cap of the copy drafter, which may draft past n_max when its sequence verifies alone (-1 = n_max)
     int32_t n_max_copy = -1;
+
+    // [spec-ctrl] the drafter's top-1 probability per drafted token, set by common_speculative_draft
+    std::vector<float> * result_p = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -111,6 +114,16 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// [spec-ctrl] [spec-copy-wide] one verified round as drafted (not a replay): n_accepted of the n_draft tokens the
+// verify carried. Feeds the survival calibration and the copy ladder
+void common_speculative_observe(common_speculative * spec, llama_seq_id seq_id, int32_t n_draft, int32_t n_accepted);
+
+// [spec-ctrl] [spec-copy-wide] the price of a pure-decode verify of `rows` rows at context depth n_ctx
+void common_speculative_observe_verify(common_speculative * spec, int32_t rows, int32_t n_ctx, float ms);
+
+// whether the controller or the copy ladder wants verify prices
+bool common_speculative_wants_cost(const common_speculative * spec);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, common_state_buf & data);
