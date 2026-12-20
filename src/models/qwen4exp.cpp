@@ -1083,6 +1083,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
         ggml_tensor * weights,
         ggml_tensor * gate,
         int           layer) {
+    // GGML_CUDA_NORM_GATE (a backend fusion of norm, weight, sigmoid and gate): it needs the four nodes adjacent, so the
+    // gate's own projection goes into the graph before the norm instead of between. Order only, same values
+    static const bool gate_first = [] {
+        const char * e = getenv("GGML_CUDA_NORM_GATE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (gate_first) {
+        ggml_build_forward_expand(gf, gate);
+    }
     // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
@@ -1227,6 +1236,10 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+
+    // LLAMA_QSA_SEL_CHUNK: pool_mask copied once by a compute node, so the chunks' row views live where the indexer
+    // runs. A view of the input itself is placed with the input on the CPU and each chunk becomes a split of its own
+    ggml_tensor * pool_mask_dev = nullptr;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -1560,7 +1573,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     ggml_tensor * score = nullptr;
     ggml_tensor * top_k = nullptr;
     if (qsa_sel_chunk() > 0 && inp_kpool->n_group > 1 && n_tokens > qsa_sel_chunk() && !gather_last) {
-        top_k = qsa_top_k_chunked(ctx0, q, pooled, weights, inp_kpool->pool_mask, n_top_pool, qsa_sel_chunk(), il);
+        if (inp_kpool->pool_mask_dev == nullptr) {
+            inp_kpool->pool_mask_dev = ggml_cont(ctx0, inp_kpool->pool_mask);
+            ggml_format_name(inp_kpool->pool_mask_dev, "pool_mask_dev");
+        }
+        top_k = qsa_top_k_chunked(ctx0, q, pooled, weights, inp_kpool->pool_mask_dev, n_top_pool, qsa_sel_chunk(), il);
         // the dead picks are -1 in top_k already: every pick the zero score leaves is live
         ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pool), 0.0f);
         score = ggml_view_2d(ctx0, zero, n_pool, n_tokens, 0, 0); // one row for every token

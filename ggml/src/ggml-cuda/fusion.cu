@@ -2674,10 +2674,20 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
 // GGML_CUDA_NORM_GATE: RMS_NORM -> MUL(weight) -> UNARY(SIGMOID, z) -> MUL, qwen4exp's GDN output norm, in one kernel
 // (norm-gated.cu). Views between the weight MUL and the sigmoid are skipped, any other node declines. Default off.
 static int ggml_cuda_try_fuse_norm_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static const bool on = [] {
+    // 2: also log the first declines of an RMS_NORM -> MUL with the reason
+    static const int on = [] {
         const char * e = getenv("GGML_CUDA_NORM_GATE");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr ? atoi(e) : 0;
     }();
+    static int n_said = 0;
+    auto decline = [&](int why) {
+        if (on >= 2 && n_said < 8) {
+            ++n_said;
+            GGML_LOG_INFO("%s: declined (%d) at %s (%s)\n", __func__, why, cgraph->nodes[i]->name,
+                    i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1]->name : "-");
+        }
+        return 0;
+    };
     ggml_tensor * rms = cgraph->nodes[i];
     if (!on || rms->op != GGML_OP_RMS_NORM || i + 3 >= cgraph->n_nodes) {
         return 0;
@@ -2686,34 +2696,49 @@ static int ggml_cuda_try_fuse_norm_gate(ggml_backend_cuda_context * cuda_ctx, gg
     if (mul_w->op != GGML_OP_MUL || (mul_w->src[0] != rms && mul_w->src[1] != rms)) {
         return 0;
     }
+    if (rms->ne[0] > 4096) {
+        return 0;
+    }
     int u = i + 2;
     while (u < cgraph->n_nodes && u < i + 8 && ggml_cuda_is_view_or_noop(cgraph->nodes[u])) {
         ++u;
     }
     if (u + 1 >= cgraph->n_nodes) {
-        return 0;
+        return decline(1);
     }
     ggml_tensor * sig = cgraph->nodes[u];
     ggml_tensor * mul = cgraph->nodes[u + 1];
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
             !((mul->src[0] == mul_w && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mul_w))) {
+        // the gate's MUL further on: some other node sits between, say which
+        for (int j = u; j < cgraph->n_nodes && j < i + 12; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_MUL && (t->src[0] == mul_w || t->src[1] == mul_w)) {
+                if (on >= 2 && n_said < 8) {
+                    ++n_said;
+                    GGML_LOG_INFO("%s: declined (2), node %d after the norm is %s %s\n", __func__, u - i,
+                            ggml_op_desc(cgraph->nodes[u]), cgraph->nodes[u]->name);
+                }
+                break;
+            }
+        }
         return 0;
     }
     // the views between are of z or of something else: nothing to compute, and none of them reads the fused nodes
     for (int j = i + 2; j < u; ++j) {
         const ggml_tensor * v = cgraph->nodes[j];
         if (v->view_src == rms || v->view_src == mul_w) {
-            return 0;
+            return decline(3);
         }
     }
     int idxs[4] = { i, i + 1, u, u + 1 };
     const ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
     int out = u + 1;
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1)) {
-        return 0;
+        return decline(4);
     }
     if (!ggml_cuda_op_rms_norm_gate(*cuda_ctx, rms, mul_w, sig, mul)) {
-        return 0;
+        return decline(5);
     }
     static bool logged = false;
     if (!logged) {
