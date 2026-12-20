@@ -545,7 +545,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // bit-identical; only the inject dot sums in another order.
 // MOE (GGML_HIP_MOE_SUM_IN_POST): the block output x is not read; it is the router-weighted sum of the token's 10 f16
 // expert rows mh plus shx * sig, in the products and order of moe_f16_reduce_h<10, true>
-template <bool with_post, bool tiled, bool MOE = false>
+// PF (GGML_HIP_HC_NI_PREFETCH): the four streams' residual rows and post weights are loaded before the first
+// reduction, so a block has them all in flight; the values and every sum are the same as without
+template <bool with_post, bool tiled, bool MOE = false, bool PF = false>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
@@ -594,14 +596,37 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         xv = ((const float4 *) (x + it*sx1))[tid];
     }
 
+    [[maybe_unused]] float4 rpf[HC];
+    [[maybe_unused]] float  ppf[HC];
+    if constexpr (PF) {
+        if (active) {
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                rpf[s] = ((const float4 *) (residual + s*sr1 + it*sr2))[tid];
+                if constexpr (with_post) {
+                    ppf[s] = post[s*sp0 + it*sp1];
+                }
+            }
+        }
+    }
+
     float acc[HC] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
         float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (active) {
-            r = ((const float4 *) (residual + s*sr1 + it*sr2))[tid];
+            if constexpr (PF) {
+                r = rpf[s];
+            } else {
+                r = ((const float4 *) (residual + s*sr1 + it*sr2))[tid];
+            }
             if constexpr (with_post) {
-                float p = post[s*sp0 + it*sp1];
+                float p;
+                if constexpr (PF) {
+                    p = ppf[s];
+                } else {
+                    p = post[s*sp0 + it*sp1];
+                }
                 p = gate_out * (1.0f / (1.0f + expf(-(gate_in * p))));
                 r.x = xv.x * p + r.x;
                 r.y = xv.y * p + r.y;
@@ -790,7 +815,13 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     } else if (pd != nullptr && post_node && pd->key == x->data) {
         ggml_cuda_moe_sum_materialize(ctx);
     }
+    static const bool pf = [] {
+        const char * e = getenv("GGML_HIP_HC_NI_PREFETCH");
+        return e != nullptr && atoi(e) != 0;
+    }();
     auto k = moe ? (tiled ? dsv4_hc_norm_inject<true, true, true> : dsv4_hc_norm_inject<true, false, true>)
+           : pf ? (post_node ? (tiled ? dsv4_hc_norm_inject<true, true, false, true> : dsv4_hc_norm_inject<true, false, false, true>)
+                             : (tiled ? dsv4_hc_norm_inject<false, true, false, true> : dsv4_hc_norm_inject<false, false, false, true>))
            : post_node ? (tiled ? dsv4_hc_norm_inject<true, true> : dsv4_hc_norm_inject<true, false>)
                        : (tiled ? dsv4_hc_norm_inject<false, true> : dsv4_hc_norm_inject<false, false>);
     k<<<grid, 1024, 0, ctx.stream()>>>(

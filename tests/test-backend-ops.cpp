@@ -19077,6 +19077,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 2048, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
+    // ik/strix-prefill at -ub 4096: GGML_HIP_HC_NI_PREFETCH, GGML_CUDA_NORM_GATE, GGML_HIP_QSA_UNION_GATE (32k, 1024 groups)
+    test_cases.emplace_back(new test_hc_norm_inject(2560, 4096, true));
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 4*2304, 4, 1024, GGML_TYPE_F16, false, false, false, 512, 4096));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
     test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
     // hyper-connection coefficient chain (mul, add, sigmoid, scale on a [4, n_tokens] view): fused into one launch on CUDA
