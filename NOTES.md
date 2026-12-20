@@ -174,3 +174,95 @@ Survey: `/tmp/claude-1000/s/635762326915/scratchpad/mia-research/` (clones, noth
   - It needs pruned ids set to -1, which the MoE cache lookup (`get_rows` on the slot map) cannot take.
   - It would need operator approval plus a KL check to turn on.
 - TP over RDMA (`PF_OVERLAP`, `KV_SPLIT`, patch 0020, RoCE patches): not applicable.
+
+## Third round: host time at the ubatch boundary (2026-12-20)
+
+`LLAMA_HOST_PROF` (new, file-toggled like `LLAMA_OFFLOAD_PROF`, no synchronization) logs the host time of each
+phase of a decode of 64+ tokens, per input in `set_inputs`, and the DS4.1 input sub-phases. Per 4096-token ubatch
+of a 36k prefill on deploy-3 (production code, idle server):
+
+| phase | ms |
+|---|---|
+| batch split + `init_batch` (slot search in the 524k pool) | 5 |
+| graph build | 0.8 |
+| sched alloc | 1.8 |
+| `set_inputs` | 78-100 |
+| - Engram `llama_prefetch_rows` (one `madvise(WILLNEED)` per row range) | 44-65 |
+| - raw SWA mask | 15-19 |
+| - HCA + CSA masks | 2-16, grows with depth |
+| - `cand_pin` | 1-14, grows with depth |
+| - Engram hash, pruned rows, others | 1-2 |
+| graph compute (the CPU expert splits make it synchronous) | 1,230-1,340 |
+
+`set_inputs` runs after the previous ubatch is done and before any copy of the next one, so all of it is GPU idle.
+It is the 101-122 ms boundary gap the a37t nsys capture shows (no CUDA call in it, then the 80 MB + 34 MB + 2 x 96 MB
+input uploads). Graph build, alloc, scheduling and the server loop are 1-10 ms. Graph reuse would save under 3 ms,
+because `n_kv` changes every ubatch, and it is not worth the risk.
+
+The 8-token ubatch in the first deploy-5 trial was another user's generation, batched with the prefill (the
+operator saw 2 tok/s during it). An idle prefill splits 4096 tokens as one ubatch.
+
+### Flags (all default off)
+
+- `--checkpoint-no-sliver` (`LLAMA_ARG_CHECKPOINT_NO_SLIVER`): the schedule fallback inside a batch counts from a
+  checkpoint taken at the batch start. Without it a grid point is due again one token later (the last checkpoint is
+  still the previous grid point when the batch is filled), so 8193, 16385 and 24577 each got a 1-token batch. The
+  checkpoints land on the same positions with the flag; `test_no_sliver_keeps_placements_and_drops_one_token_batches`
+  checks placements, output and batch sizes. The restore-equivalence gate passes with it (14/14).
+- `LLAMA_INPUT_THREADS=N`: the DS4 compressed masks, the raw SWA mask (row ranges, each with its own reuse
+  bookkeeping) and `cand_pin` are filled by N threads with `fill_n`. Same bytes; tiny DS4.1, gemma3, gemma4-moe and
+  llama give identical temperature-0 text and top-5 logprobs with 0 and 8.
+- `LLAMA_PREFETCH_ASYNC=1`: the Engram readahead advice runs on a worker thread. It is advice only, so nothing waits
+  for it.
+
+### Results (same rules: idle-gated, one load per row, quiet 10 min before each restart)
+
+36k: four runs per load (the last two with host profiling on, which does not synchronize). 142k: one run.
+Decode: one run per prompt at temperature 0.6, so differences under about 8% are noise.
+
+| config | 36k prefill | 142k prefill | decode code / prose / ru | DSpark acceptance |
+|---|---|---|---|---|
+| production (deploy-3), run A | 2480 / 2721 / 2716 / 2686 | - | 133 / 79 / 95 | 0.91 / 0.38 / 0.51 |
+| production (deploy-3), run B | 2490 / 2701 / 2707 / 2698 | 2270 | 135 / 82 / 93 | 0.91 / 0.42 / 0.49 |
+| hp2: deploy-6, flags off | 2386 / 2692 / 2706 / 2716 | - | 134 / 88 / 93 | 0.93 / 0.48 / 0.51 |
+| hp2s: + `--checkpoint-no-sliver` | 2500 / 2725 / 2736 / 2739 | - | 130 / 85 / 92 | 0.90 / 0.43 / 0.49 |
+| it: + `LLAMA_INPUT_THREADS=8` + `LLAMA_PREFETCH_ASYNC=1` | 2543 / 2845 / 2859 / 2854 | 2382 | 131 / 88 / 93 | 0.93 / 0.47 / 0.49 |
+
+- The first 36k run of each load is cold (2386-2543). Warm, `it` is +5.4% over production (2853 vs 2705 mean) and
+  142k is +4.9%. No-sliver alone is +1%: it removes three 1-token batches, about 0.15 s of a 13.4 s prefill.
+- Gate: every row gives the same `gate` reply (`caf87a5cbc6d`), the same `gate2` reply (`7dafc97b1cc7`) and the same
+  first-token top-5 logprobs to the fourth decimal (`'-'` -0.0215, `'Here'` -4.4331, `'1'` -4.8168). The flags do not
+  change the math.
+- Host time per 4096-token ubatch with `it`: `set_inputs` 8-20 ms (was 78-100). What is left: HCA mask 2-9 ms (grows
+  with depth), CSA mask 1-4, raw mask 3, `cand_pin` 1-2, Engram hash 1, `init_batch` 5, alloc 2, build 1.
+
+### nsys before/after (two 36k prefills each, `nsys/prefill-prod3` and `nsys/prefill-it`, `bench/nsys_gaps.py`)
+
+A boundary gap is a GPU-idle gap of 20+ ms that the next ubatch's input upload (an H2D copy of 30+ MB) ends.
+
+| | production (deploy-3) | `it` (deploy-7 + flags) |
+|---|---|---|
+| boundary gap, median (min-max) | 112 ms (102-124) | 38.5 ms (31-53) |
+| boundary gaps, total over 18 ubatches | 2,007 ms | 707 ms |
+| GPU busy per ubatch, including its boundary gap | 65-75% | 69-79% |
+| GPU busy over the whole window | 63.0% | 66.8% |
+
+The rest of the per-ubatch idle time is not host overhead: three gaps of 60-75 ms while the CPU computes the host
+experts of the pruned rows of layers 37-39, and about 25 ms around layers 20-23.
+
+### Decisions
+
+- Deployed `zz-dsprefill2.conf` (deploy-7 with the three flags and the host-prof toggle). It sorts after and
+  overrides `zz-dsprefill.conf`, which is untouched. Rollback: remove `zz-dsprefill2.conf`, daemon-reload, restart.
+- The checkpoint grid was not the 1.5 s the second round estimated. The three 1-token batches cost about 0.15 s; the
+  rest of that estimate was the per-ubatch host time above, which every ubatch pays. The near-end chunks (3653 + 443
+  before 32768, then 26 and 4) are the `4 + n_ubatch`, 30 and 4 tip offsets: they decide where the tip checkpoints
+  sit, so they stay.
+- Snapshot inside a ubatch: not built. A checkpoint is the SWA, compressor and indexer state after a token, and the
+  graph would have to emit that state at an inner row. No-sliver gets the measurable part without it.
+- Graph reuse across prefill ubatches: not built. Build plus alloc is under 3 ms, and `n_kv` changes every ubatch.
+- Not done: building ubatch N+1's inputs while N computes. What is left of `set_inputs` (8-20 ms, mostly the HCA
+  mask, which grows with depth) plus `init_batch` (5 ms) is the remaining 30-50 ms boundary gap. It needs the next
+  ubatch's memory context before the current one finishes, so the server loop would have to hand over two batches.
+- `test_turn_start_checkpoints_survive_pressure` fails on deploy-3 as well (edit restored at 17, expected near the
+  turn start). Not caused by this branch.
