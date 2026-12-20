@@ -266,3 +266,72 @@ experts of the pruned rows of layers 37-39, and about 25 ms around layers 20-23.
   ubatch's memory context before the current one finishes, so the server loop would have to hand over two batches.
 - `test_turn_start_checkpoints_survive_pressure` fails on deploy-3 as well (edit restored at 17, expected near the
   turn start). Not caused by this branch.
+
+## Fourth round: run the pruned layers once per 8192 tokens (2026-12-20)
+
+The tail rows that layers 21-39 compute are kept relative to the end of the batch, not of the ubatch: `output_pos`
+falls back to the batch's last position. So in a batch of two 4096-token ubatches the first one keeps 0 rows. It
+takes the `n_slice_rows == 0` path: it stops after layer 20, copies the compressed rows and gives DSpark zero
+features. Only the batch-final ubatch runs layers 21-39 on its last 132 rows. That covers both gaps of the third
+round for every other ubatch: no CPU experts (37-39), no 4080 hop (21-23), and no layer-21+ inputs.
+
+The grid cuts a batch at every multiple of 8192, so `-b 8192` is the largest batch that helps. `-b 16384` cuts at the
+same places.
+
+### Flag (default off)
+
+- `--checkpoint-tip-ubatch` (`LLAMA_ARG_CHECKPOINT_TIP_UBATCH`): the near-end checkpoint offsets are capped by
+  `n_ubatch` instead of `n_batch`.
+  - With `-b 4096 -ub 4096`, `4 + n_ubatch` is capped to 4096. With `-b 8192` it would be 4100, so the tip cut moves by
+    4 tokens and with it the ubatch partition (tiny DS4.1: logprobs move by 1e-4).
+  - With the flag every batch is a run of the `-b = -ub` batches, and the checkpoints sit at the same positions.
+  - `test_tip_ubatch_keeps_the_partition_of_one_ubatch_batches` checks this. Tiny DS4.1 (2,896 tokens, grid 1024,
+    `-b 1024 -ub 512` vs `-b 512`) gives identical text and top-5 logprobs. The restore-equivalence gate passes on
+    deploy-8 (14/14).
+
+### Results (same rules; deploy-8, `zz-pf-b8k`)
+
+| config | 36k prefill | 142k prefill | decode code / prose / ru | DSpark acceptance |
+|---|---|---|---|---|
+| `it` (deploy-7, production before) | 2543 / 2845 / 2859 / 2854 | 2382 | 131 / 88 / 93 | 0.93 / 0.47 / 0.49 |
+| b8k: + `-b 8192` + `--checkpoint-tip-ubatch` | 2862 / 3137 / 3192 / 3187 | 2587 | 129 / 80 / 84 | 0.88 / 0.44 / 0.47 |
+
+- 36k warm is +11.3% (3172 vs 2853 mean) and 142k is +8.6%. The 36k host decode is 2.24-2.35 s per 8192 tokens, where
+  it was 2 x 1.41 s.
+- Gate: same `gate` reply (`caf87a5cbc6d`), same `gate2` reply (`7dafc97b1cc7`) and the same first-token top-5
+  logprobs (`'-'` -0.0215, `'Here'` -4.4331, `'1'` -4.8168, `'#'` -7.0497, `'Based'` -7.8663).
+- DSpark acceptance is within the earlier spread. The draft injects only the last `swa_bound` rows of each batch, so
+  the tip batches it reads are unchanged. Decode is one run at temperature 0.6.
+- VRAM after load: CUDA0 3.2 GB free, CUDA1 2.1 GB free (the layer-input buffer is sized by `n_batch`).
+- `failed to restore` is 0 since the load.
+
+### What is left, measured
+
+- In-batch boundary: the second ubatch shows `alloc` at 38-63 ms. The two graphs differ in topology (pruned vs full),
+  so `ggml_gallocr_alloc_graph` re-plans, and `ggml_backend_sched_alloc_splits` synchronizes every backend first. The
+  host waits there for the first ubatch, so `set_inputs` (9-16 ms), the CPU split and the 12 ms input upload are
+  still GPU idle. Skipping that sync when no buffer grows is not safe enough: a re-plan can put ubatch N+1's first
+  CUDA0 tensors where a peer copy of ubatch N still reads. Not built. It is about 35 ms per 8192 tokens.
+- Batch boundary (every 8192 tokens): unchanged at about 35 ms host plus the 12 ms input upload.
+  - 83.9 MB of the upload is the token embeddings and 2 x 100.7 MB the Engram rows, all f32 from the CPU split.
+  - Sending them as f16 changes the bytes (a q8_0 value `d * q` needs up to 18 mantissa bits). Not done.
+- CPU experts of 37-39 on the batch-final ubatch: still 3 x 60-75 ms per 8192 tokens.
+  - 132 rows x 6 of 384 experts touch about 70-87% of each 5.2 GB layer. A 16-thread AVX-512 read of 4 GB runs at
+    53-56 GB/s here (8 threads 56, 32 threads 50), so 65 ms is the DRAM read of what is touched.
+  - Thread count, affinity and a faster `iq3_xxs` vec_dot cannot beat that. Not done.
+  - GPU staging of just the selected experts moves the same 3.6-4.5 GB over PCIe (28 GB/s pinned: 130-160 ms).
+    Slower than the CPU. Dropped.
+  - Overlap with the next batch's layers 0-20 would need two graphs in flight across `llama_decode` calls. Not built.
+    The RTX PRO 4000s remove this cost.
+- Keeping 0 tail rows at a batch end that has no outputs would also skip the batch-final 21-39. But the draft window
+  reads the tail features of the last batches, and a checkpoint restored at a grid point would carry zero draft
+  features. That changes DSpark state. Not built.
+
+### Decisions
+
+- Deployed `zz-dsprefill3.conf` (deploy-8, `-b 8192`, `LLAMA_ARG_CHECKPOINT_TIP_UBATCH=1`, the third-round flags). It
+  sorts after and overrides `zz-dsprefill2.conf`, which is untouched.
+  - The trial load is the production load: the drop-in replaced `zz-pf-b8k.conf` without a restart, and the unit's
+    environment is identical to the running process.
+  - Rollback: remove `zz-dsprefill3.conf`, daemon-reload, quiet-gated restart.
+- `bench/nstrial.sh` now waits 10 quiet minutes before the restore restart, as every other restart does.
