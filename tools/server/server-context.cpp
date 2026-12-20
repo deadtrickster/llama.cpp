@@ -5156,14 +5156,49 @@ private:
     // device has room (the ceiling grows); the LRU finished conversation's, which goes to the prompt cache; and
     // last a yielded generation's, whose state is copied out and back later - the price of having no room for
     // another id. -1 when even that is not allowed or possible.
+    // [seq-pack] does `id` keep the running sequences one consecutive range? A non-unified DSV4 ubatch holds only
+    // consecutive sequence ids, so two generations on ids 0 and 2 run as two ubatches, one weight pass each
+    bool seq_id_packs(llama_seq_id id) const {
+        llama_seq_id lo = id;
+        llama_seq_id hi = id;
+        int          n  = 1;
+        for (const auto & s : seqs) {
+            if (s.seq_id >= 0 && s.seq_id != id && seq_running(s)) {
+                lo = std::min(lo, s.seq_id);
+                hi = std::max(hi, s.seq_id);
+                n++;
+            }
+        }
+        return hi - lo + 1 == n;
+    }
+
     llama_seq_id seq_id_acquire(bool allow_offload, const char * why, bool urgent = false) {
         llama_seq_id id = seq_id_free();
+        if (id >= 0 && params_base.seq_pack && !seq_id_packs(id)) {
+            const uint32_t n = seq_ceiling();
+            for (uint32_t c = 0; c < n; ++c) {
+                if ((llama_seq_id) c != seq_id_reserved && seq_by_id(c) == nullptr && seq_id_packs(c)) {
+                    id = c;
+                    break;
+                }
+            }
+        }
         if (id >= 0) {
             return id;
         }
 
+        // [seq-pack] among equals, the ids that keep the running set consecutive go first; the order is kept inside
+        const auto evictable_ordered = [&]() {
+            auto res = seq_evictable();
+            if (params_base.seq_pack) {
+                std::stable_partition(res.begin(), res.end(),
+                    [&](const server_sequence * s) { return seq_id_packs(s->seq_id); });
+            }
+            return res;
+        };
+
         // an id holding nothing (a cleared or erased conversation) costs nothing to take back, and less than a raise
-        for (auto * s : seq_evictable()) {
+        for (auto * s : evictable_ordered()) {
             if (seq_prompt(*s).tokens.empty()) {
                 id = s->seq_id;
                 seq_evict(*s, /*force*/ true, why);
@@ -5180,7 +5215,7 @@ private:
         // a state the cache refuses is skipped on the first pass; if every candidate is refused the LRU one goes
         // anyway, as the launch path always did, because refusing the request is worse
         for (int pass = 0; pass < 2; ++pass) {
-            for (auto * s : seq_evictable()) {
+            for (auto * s : evictable_ordered()) {
                 id = s->seq_id;
                 if (seq_evict(*s, /*force*/ pass == 1, why)) {
                     return id;
