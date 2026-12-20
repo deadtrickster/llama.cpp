@@ -1825,6 +1825,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SEQ_PACK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--seq-relocate"},
+        string_format("[seq-relocate] a returning conversation resident on a sequence id that splits the running ids "
+            "goes through the prompt cache to a free id that keeps them consecutive (default: %s). The state is "
+            "copied out and back once, instead of every round of its generation running as a second ubatch",
+            params.seq_relocate ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.seq_relocate = true;
+        }
+    ).set_env("LLAMA_ARG_SEQ_RELOCATE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--defer-wake-all"},
         string_format("a finished disk-tier read re-offers every deferred task instead of one (default: %s). Two requests "
             "waiting for the same record share one read, so one wake left the second deferred until a seat was "
