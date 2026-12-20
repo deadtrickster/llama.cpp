@@ -412,7 +412,7 @@ struct common_params_speculative_ngram_mod {
 struct common_params_speculative_copy {
     int32_t n_max       = 16;    // longest copy draft; only a lone generating sequence drafts past the group depth
     int32_t n_first     = 8;     // first offer after a miss; a fully accepted draft raises the offer to n_max
-    int32_t min_match   = 6;     // tokens a context match must share with the tail (a prediction match needs 3)
+    int32_t min_match   = 12;    // tokens a context match must share with the tail (a prediction match needs 3)
     bool    from_prompt = false; // also copy from the prompt and the reply, not only from a prediction
 };
 
