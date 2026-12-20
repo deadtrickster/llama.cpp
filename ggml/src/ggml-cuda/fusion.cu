@@ -1178,15 +1178,17 @@ static bool qsa_pad_skip_on() {
     return on;
 }
 
-// the index of the node that reads view nodes[i + 1] of PAD nodes[i], or -1 when the skip does not apply
-static int qsa_pad_skip_match(const ggml_cgraph * cgraph, int i) {
+// the index of the attention that reads, through a chain of views nodes[i + 1 ..] of PAD nodes[i] (VIEW, PERMUTE),
+// the PAD's rows as its q, or -1 when the skip does not apply. *n_views gets the chain length.
+static int qsa_pad_skip_match(const ggml_cgraph * cgraph, int i, int * n_views = nullptr) {
     const ggml_tensor * pad = cgraph->nodes[i];
     if (!qsa_pad_skip_on() || pad->op != GGML_OP_PAD || i + 1 >= cgraph->n_nodes) {
         return -1;
     }
     const ggml_tensor * src = pad->src[0];
     if (src == nullptr || src->type != pad->type || !ggml_are_same_shape(src, pad) || !ggml_is_contiguous(src) ||
-        !ggml_is_contiguous(pad) || (pad->flags & GGML_TENSOR_FLAG_OUTPUT) || pad->ne[2] <= 8) {
+        !ggml_is_contiguous(pad) || (pad->flags & GGML_TENSOR_FLAG_OUTPUT) || pad->ne[2] <= 8 ||
+        ggml_node_get_use_count(cgraph, i) != 1) {
         return -1;
     }
     for (int k = 0; k < GGML_MAX_OP_PARAMS / (int) sizeof(int32_t); ++k) {
@@ -1194,24 +1196,38 @@ static int qsa_pad_skip_match(const ggml_cgraph * cgraph, int i) {
             return -1;
         }
     }
-    const ggml_tensor * view = cgraph->nodes[i + 1];
-    if (view->op != GGML_OP_PERMUTE || view->src[0] != pad || view->view_src != pad || ggml_node_get_use_count(cgraph, i) != 1) {
+    int j = i + 1;
+    const ggml_tensor * prev = pad;
+    for (; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if ((n->op != GGML_OP_VIEW && n->op != GGML_OP_PERMUTE) || n->src[0] != prev || n->view_src != pad ||
+            (n->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1) {
+            break;
+        }
+        prev = n;
+    }
+    if (prev == pad || prev->op != GGML_OP_PERMUTE) {
         return -1;
     }
-    for (int j = i + 2; j < cgraph->n_nodes; ++j) {
+    const int n_chain = j - (i + 1);
+    for (; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         bool reads = false;
         for (int k = 0; k < GGML_MAX_SRC; ++k) {
-            reads = reads || n->src[k] == view;
+            reads = reads || n->src[k] == prev;
         }
         if (reads) {
-            return n->op == GGML_OP_FLASH_ATTN_EXT && n->src[0] == view && ggml_node_get_use_count(cgraph, i + 1) == 1 ? j : -1;
+            if (n->op != GGML_OP_FLASH_ATTN_EXT || n->src[0] != prev) {
+                return -1;
+            }
+            if (n_views) {
+                *n_views = n_chain;
+            }
+            return j;
         }
     }
     return -1;
 }
-
-
 
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
@@ -3110,9 +3126,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (node->op == GGML_OP_PAD && qsa_pad_skip_match(cgraph, i) > 0) {
-        ggml_tensor * view = cgraph->nodes[i + 1];
-        view->data = (char *) node->src[0]->data + ((char *) view->data - (char *) node->data);
+    int qsa_pad_views = 0;
+    if (node->op == GGML_OP_PAD && qsa_pad_skip_match(cgraph, i, &qsa_pad_views) > 0) {
+        for (int v = 1; v <= qsa_pad_views; ++v) {
+            ggml_tensor * view = cgraph->nodes[i + v];
+            view->data = (char *) node->src[0]->data + ((char *) view->data - (char *) node->data);
+        }
         static bool said = false;
         if (!said) {
             said = true;
