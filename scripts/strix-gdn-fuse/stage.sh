@@ -7,7 +7,7 @@ set -euo pipefail
 HOST=${1:-lubuntu3}
 SRC=${SRC:-/build/tmp/strix-gdn-fuse}
 BUILD_HOST=${BUILD_HOST:-dead@192.168.1.163}
-BUILD_DIR=${BUILD_DIR:-strix-ports/ik/strix-gdn-fuse/build-hip/bin}
+BUILD_SRC=${BUILD_SRC:-strix-ports/ik/strix-gdn-fuse}
 STAGE=${STAGE:-/build/tmp/strix-gdn-fuse-stage}
 DST=darwin-fork/strix-gdn-fuse
 KEYS=$HOME/.config/letibot/keys
@@ -16,8 +16,10 @@ SSH_OPTS="-o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.co
 mkdir -p "$STAGE"
 # shellcheck disable=SC2086 # SSH_OPTS is a word list on purpose
 rsync -W -a -e "ssh $SSH_OPTS -i $KEYS/lab1x3" \
-    "$BUILD_HOST:$BUILD_DIR/"{llama-server,llama-perplexity,test-backend-ops,'*.so*'} "$STAGE/"
-git -C "$SRC" rev-parse --short HEAD >"$STAGE/COMMIT"
+    "$BUILD_HOST:$BUILD_SRC/build-hip/bin/"{llama-server,llama-perplexity,test-backend-ops,'*.so*'} "$STAGE/"
+# the revision the build host compiled, written there when the sources were synced
+# shellcheck disable=SC2086
+ssh $SSH_OPTS -i "$KEYS/lab1x3" "$BUILD_HOST" "cat $BUILD_SRC/SOURCE_REV" >"$STAGE/COMMIT"
 (cd "$STAGE" && md5sum llama-server llama-perplexity test-backend-ops ./*.so* >MD5SUMS)
 
 # shellcheck disable=SC2086

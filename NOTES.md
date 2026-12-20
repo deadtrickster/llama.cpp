@@ -961,6 +961,8 @@ Not ported: Gufo's GEMM also produces z (m 16384, z tiles on a second stream); o
 ### Status
 
 - Built for gfx1151 on lab1x3. No GPU run yet (lubuntu1/3 bench queues, lubuntu2 production).
+- Compiler resource report (`-Rpass-analysis=kernel-resource-usage`): `kernel_bk64_q8w<true>` uses 242 VGPRs, no
+  scratch, 4 waves/SIMD and 55,296 B LDS, the same as `kernel_bk64_q8w<false>`. The epilogue adds no spills.
 - The lane mapping and the edge coverage were checked by a host emulation (every row's window, every raw row the
   edge kernel and the cells read, for n_t 64-4099). Not a GPU result.
 - `test-backend-ops -o GDN_INPROJ_CONV`: ub 4096 and 2048 with the replay history, 515 (a partial span), 130, 64,
