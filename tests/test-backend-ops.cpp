@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -13455,6 +13456,113 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// LLAMA_QSA_SEL_CHUNK (qwen4exp): per chunk of rows the picks whose score is -inf become -1, the chunks are concatenated
+// pairwise and the group lists are built once from a broadcast zero score. The graph of qsa_top_k_chunked after the
+// indexer, compared exactly.
+struct test_qsa_live_picks : public test_case {
+    const int64_t n_pool;
+    const int64_t n_top;
+    const int64_t n_tokens;
+    const int64_t chunk;
+    const int64_t n_group;
+
+    static constexpr int64_t n_blk   = 4;
+    static constexpr int64_t n_extra = 3;
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_pool, n_top, n_tokens, chunk, n_group);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    test_qsa_live_picks(int64_t n_pool = 256, int64_t n_top = 16, int64_t n_tokens = 96, int64_t chunk = 32, int64_t n_group = 4)
+        : n_pool(n_pool), n_top(n_top), n_tokens(n_tokens), chunk(chunk), n_group(n_group) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_tokens);
+        ggml_set_name(score, "score");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pool);
+        ggml_set_name(blocks, "blocks");
+        ggml_tensor * extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, n_tokens);
+        ggml_set_name(extra, "extra");
+
+        std::vector<ggml_tensor *> parts;
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
+            const int64_t nt = std::min(chunk, n_tokens - t0);
+            ggml_tensor * s_c = ggml_view_2d(ctx, score, n_pool, nt, score->nb[1], t0*score->nb[1]);
+            ggml_tensor * k_c = ggml_view_2d(ctx, top_k, n_top, nt, top_k->nb[1], t0*top_k->nb[1]);
+            ggml_tensor * top_score = ggml_get_rows(ctx, ggml_reshape_3d(ctx, s_c, 1, n_pool, nt), k_c);
+            ggml_tensor * live = ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_reshape_2d(ctx, top_score, n_top, nt), 1.0f, 1.0f), 0.0f, 1.0f);
+            ggml_tensor * pick = ggml_scale_bias(ctx, ggml_cast(ctx, k_c, GGML_TYPE_F32), 1.0f, 1.0f);
+            pick = ggml_scale_bias(ctx, ggml_mul(ctx, pick, live), 1.0f, -1.0f);
+            parts.push_back(ggml_cast(ctx, pick, GGML_TYPE_I32));
+        }
+        while (parts.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+                next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 1));
+            }
+            if (parts.size() % 2 != 0) {
+                next.push_back(parts.back());
+            }
+            parts = std::move(next);
+        }
+
+        ggml_tensor * zero  = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_pool), 0.0f);
+        ggml_tensor * bcast = ggml_view_2d(ctx, zero, n_pool, n_tokens, 0, 0);
+
+        const int64_t n_res  = std::min(n_pool, n_group*n_top)*n_blk + n_group*n_extra;
+        const int64_t n_grp1 = (n_tokens + n_group - 1)/n_group;
+        ggml_tensor * args[] = { parts[0], bcast, blocks, extra };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_I32, n_res, n_grp1, 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        const int32_t params[2] = { (int32_t) (n_pool*n_blk), (int32_t) n_group };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5E1C);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            std::vector<int32_t> idata(ggml_nelements(t));
+            if (strcmp(t->name, "score") == 0) {
+                // the rectified sums are >= 0, a block a row cannot see is -inf
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(0.0f, 4.0f);
+                for (auto & v : data) {
+                    v = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                continue;
+            }
+            if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> order(n_pool);
+                for (int64_t r = 0; r < n_tokens; ++r) {
+                    std::iota(order.begin(), order.end(), 0);
+                    std::shuffle(order.begin(), order.end(), gen);
+                    std::copy(order.begin(), order.begin() + n_top, idata.begin() + r*n_top);
+                }
+            } else if (strcmp(t->name, "blocks") == 0) {
+                std::iota(idata.begin(), idata.end(), 0);
+            } else if (strcmp(t->name, "extra") == 0) {
+                std::uniform_int_distribution<int32_t> cell(0, (int32_t) (n_pool*n_blk));
+                for (auto & c : idata) {
+                    c = cell(gen);
+                }
+            } else {
+                init_tensor_uniform(t);
+                continue;
+            }
+            ggml_backend_tensor_set(t, idata.data(), 0, idata.size()*sizeof(int32_t));
+        }
+    }
+};
+
 // Flash attention over a top-k selection. The CUDA sparse path can take its index list either from a
 // scan of the dense mask rows or from the selection's own lists, and both have to match the reference.
 struct test_flash_attn_ext_top_k : public test_case {
@@ -14676,6 +14784,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
     }
+
+    // LLAMA_QSA_SEL_CHUNK: a partial last chunk and group, then darwin's prompt shape at 32k (8192 pools, top 512,
+    // groups of 4) in 2048-row chunks
+    test_cases.emplace_back(new test_qsa_live_picks());
+    test_cases.emplace_back(new test_qsa_live_picks(256, 16, 90, 64, 4));
+    test_cases.emplace_back(new test_qsa_live_picks(1001, 70, 200, 64, 8));
+    test_cases.emplace_back(new test_qsa_live_picks(8192, 512, 4096, 2048, 4));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
