@@ -59,5 +59,6 @@ struct ggml_cuda_gdn_dec8_args {
 // GGML_HIP_GDN_DEC8=1 (HIP only, default off): see ggml_cuda_try_fuse_gdn_dec8
 bool ggml_cuda_gdn_dec8_enabled();
 
+// in_place: pk, pv, pg, pb are the rows st[] writes; the stores of a row then wait for its readers
 // returns false, and launches nothing, when the device or the stream cannot run it
-bool ggml_cuda_gdn_dec8_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_dec8_args & args, int n_seqs);
+bool ggml_cuda_gdn_dec8_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_dec8_args & args, int n_seqs, bool in_place);

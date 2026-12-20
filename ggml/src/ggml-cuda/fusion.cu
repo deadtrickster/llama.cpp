@@ -2336,9 +2336,68 @@ static int ggml_cuda_next_real_node(const ggml_cgraph * cgraph, int j) {
     return j;
 }
 
+// [gdn-dec8] whether the gathers at gi[0..2] feed only the gdn at gdn_idx: every reader of a gather, directly or
+// through views, is in [lo, gdn_idx] and is a view, an empty node or the gdn. Then skipping them is dead code.
+static bool ggml_cuda_gdn_dec8_gathers_dead(const ggml_cgraph * cgraph, int lo, int gdn_idx, const int gi[3]) {
+    constexpr int max_r = 64;
+    int r[max_r];
+    int n_r = 0;
+    const auto in_r = [&](const ggml_tensor * t) {
+        for (int k = 0; k < n_r; ++k) {
+            if (cgraph->nodes[r[k]] == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int j = lo; j < gdn_idx; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        const bool gather = j == gi[0] || j == gi[1] || j == gi[2];
+        const bool view   = !ggml_is_empty(t) && ggml_cuda_is_view_or_noop(t) && (in_r(t->view_src) || in_r(t->src[0]));
+        if (gather || view) {
+            if (n_r == max_r) {
+                return false;
+            }
+            r[n_r++] = j;
+        }
+    }
+    for (int k = 0; k < n_r; ++k) {
+        const ggml_tensor * x = cgraph->nodes[r[k]];
+        int uses = 0;
+        for (int j = lo; j <= gdn_idx; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            int n_src = 0;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                n_src += t->src[s] == x;
+            }
+            if (n_src > 0 && j != gdn_idx && !ggml_is_empty(t) && !in_r(t)) {
+                return false;
+            }
+            uses += n_src;
+        }
+        if (uses != ggml_node_get_use_count(cgraph, r[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // [gdn-dec8] the group of ggml_cuda_try_fuse_gdn_prologue at a verify width, with the gated norm of the output
 // (build_norm_gated) after it: VIEW(gdn) -> RMS_NORM -> MUL(w), SIGMOID(z) -> MUL. One kernel instead of three.
-static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// Entered at the first of the gathers of the pending rows (build_recurrent_attn_replay), the group also takes them:
+// the kernel then reads the pending rows of the cells in place and orders its stores after the reads.
+static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int entry) {
+    // the gathers sit right before the prologue run (ggml_cuda_gather_gdn_prologue moves it to the gdn)
+    int i = entry;
+    if (cgraph->nodes[entry]->op == GGML_OP_GET_ROWS) {
+        while (i < cgraph->n_nodes && (ggml_cuda_is_view_or_noop(cgraph->nodes[i]) || cgraph->nodes[i]->op == GGML_OP_GET_ROWS)) {
+            ++i;
+        }
+        if (i >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+            return 0;
+        }
+    }
+
     ggml_cuda_gdn_prologue_match m;
     const char * why = nullptr;
     if (!ggml_cuda_match_gdn_prologue(cuda_ctx, cgraph, i, m, &why)) {
@@ -2468,6 +2527,39 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
     const ggml_tensor * pgb = gdn->src[8];
     const int n_pend = ggml_get_op_params_i32(gdn, 1);
 
+    // in place: the three gathers are in [entry, i), they read the rows the stores write, and the state is read from
+    // the cache (llama_memory_recurrent_context::get_rs_in_place: then the gathered rows are the cells of the ubatch)
+    bool in_place = false;
+    if (entry < i) {
+        const int gdn_idx = i + 9;
+        int gi[3] = { -1, -1, -1 };
+        bool ok = ggml_cuda_view_root(gdn->src[5])->op == GGML_OP_NONE;
+        for (int s = 0; s < 3 && ok; ++s) {
+            const ggml_tensor * g = ggml_cuda_view_root(gdn->src[6 + s]);
+            gi[s] = g->op == GGML_OP_GET_ROWS ? ggml_cuda_node_idx(cgraph, g, entry, i) : -1;
+            ok = gi[s] >= 0 && g->type == GGML_TYPE_F32 && g->src[0]->type == GGML_TYPE_F32 && g->src[1]->type == GGML_TYPE_I32;
+            if (ok) {
+                // the stores of this input write into the rows the gather reads
+                const ggml_tensor * rows = ggml_cuda_view_root(g->src[0]);
+                const char *        lo   = (const char *) rows->data;
+                const char *        hi   = lo + ggml_nbytes(rows);
+                for (int c : s == 2 ? std::initializer_list<int>{ 2, 3 } : std::initializer_list<int>{ s }) {
+                    const char * d = (const char *) m.cache.in_dst[c];
+                    ok = ok && rows->op == GGML_OP_NONE && d >= lo && d < hi &&
+                         (int64_t) g->src[0]->nb[1] == m.cache.in_nb3[c]*(int64_t) sizeof(float);
+                }
+            }
+        }
+        if (gi[0] < 0 || gi[0] != entry) {
+            return 0; // not the gathers of this gdn: they run, and the group is tried again at the prologue
+        }
+        if (!ok || !ggml_cuda_gdn_dec8_gathers_dead(cgraph, entry, gdn_idx, gi)) {
+            ggml_cuda_gdn_dec8_no("the pending gathers are not in place or are read outside the gdn");
+            return 0;
+        }
+        in_place = true;
+    }
+
     if (m.pro.q->type != GGML_TYPE_F32 || m.pro.k->type != GGML_TYPE_F32) {
         ggml_cuda_gdn_dec8_no("q or k is not F32");
         return 0;
@@ -2500,25 +2592,46 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
     a.H_k       = (int) q->ne[1];
     a.n_tokens  = (int) n_tokens;
 
-    a.pk    = (const float *) pk->data;
-    a.pv    = (const float *) pv->data;
-    a.pg    = (const float *) pgb->data;
-    a.pb    = (const float *) pgb->data + n_pend*(pgb->nb[2]/sizeof(float));
     a.n_rep = (const int32_t *) gdn->src[9]->data;
-    a.pk1   = pk->nb[1]/sizeof(float);
-    a.pk2   = pk->nb[2]/sizeof(float);
-    a.pk3   = pk->nb[3]/sizeof(float);
-    a.pv1   = pv->nb[1]/sizeof(float);
-    a.pv2   = pv->nb[2]/sizeof(float);
-    a.pv3   = pv->nb[3]/sizeof(float);
-    a.pg1   = pgb->nb[1]/sizeof(float);
-    a.pg2   = pgb->nb[2]/sizeof(float);
-    a.pg3   = pgb->nb[3]/sizeof(float);
     a.keep  = ggml_get_op_params_i32(gdn, 2) != 0;
     for (int c = 0; c < 4; ++c) {
         a.st[c]  = m.cache.in_dst[c];
         a.st2[c] = m.cache.in_nb2[c];
         a.st3[c] = m.cache.in_nb3[c];
+    }
+    if (in_place) {
+        // the rows of the cells, with the layout the stores write
+        a.pk  = a.st[0];
+        a.pv  = a.st[1];
+        a.pg  = a.st[2];
+        a.pb  = a.st[3];
+        a.pk1 = S;
+        a.pk2 = a.st2[0];
+        a.pk3 = a.st3[0];
+        a.pv1 = S;
+        a.pv2 = a.st2[1];
+        a.pv3 = a.st3[1];
+        a.pg1 = 1;
+        a.pg2 = a.st2[2];
+        a.pg3 = a.st3[2];
+        if (a.st2[3] != a.st2[2] || a.st3[3] != a.st3[2]) {
+            ggml_cuda_gdn_dec8_no("the pending gates and betas have different strides");
+            return 0;
+        }
+    } else {
+        a.pk  = (const float *) pk->data;
+        a.pv  = (const float *) pv->data;
+        a.pg  = (const float *) pgb->data;
+        a.pb  = (const float *) pgb->data + n_pend*(pgb->nb[2]/sizeof(float));
+        a.pk1 = pk->nb[1]/sizeof(float);
+        a.pk2 = pk->nb[2]/sizeof(float);
+        a.pk3 = pk->nb[3]/sizeof(float);
+        a.pv1 = pv->nb[1]/sizeof(float);
+        a.pv2 = pv->nb[2]/sizeof(float);
+        a.pv3 = pv->nb[3]/sizeof(float);
+        a.pg1 = pgb->nb[1]/sizeof(float);
+        a.pg2 = pgb->nb[2]/sizeof(float);
+        a.pg3 = pgb->nb[3]/sizeof(float);
     }
 
     a.attn     = (float *) gdn->data;
@@ -2530,7 +2643,7 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
     a.w        = (const float *) w->data;
     a.eps_norm = ggml_get_op_params_f32(rn, 0);
 
-    if (!ggml_cuda_gdn_dec8_launch(*cuda_ctx, a, (int) n_seqs)) {
+    if (!ggml_cuda_gdn_dec8_launch(*cuda_ctx, a, (int) n_seqs, in_place)) {
         ggml_cuda_gdn_dec8_no("the device is not wave32, or no counter slot is free for this stream");
         return 0;
     }
@@ -2541,12 +2654,17 @@ static int ggml_cuda_try_fuse_gdn_dec8(ggml_backend_cuda_context * cuda_ctx, ggm
         GGML_LOG_INFO("[gdn-dec8] GGML_HIP_GDN_DEC8 engaged: %lld tokens x %lld heads, %lld seqs, gated norm fused\n",
                       (long long) n_tokens, (long long) H, (long long) n_seqs);
     }
+    static bool said_in_place = false;
+    if (in_place && !said_in_place) {
+        said_in_place = true;
+        GGML_LOG_INFO("[gdn-dec8] the pending rows are read in place, their gathers are skipped\n");
+    }
 
     int last = last_group;
     for (int k = 0; k < 5; ++k) {
         last = std::max(last, ext_idx[k]);
     }
-    return last - i;
+    return last - entry;
 }
 
 // gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
@@ -2650,117 +2768,6 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
     ggml_cuda_op_dsv4_hc_weights(*cuda_ctx, x, scale_in, base, dst);
     return idxs[3] - i;
-}
-
-// NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
-static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
-        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA;
-}
-
-// a MUL_MAT that an MMVQ group may take, by checks that do not depend on the batch size or GGML_TENSOR_FLAG_COMPUTE
-static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
-    if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[1]->type != GGML_TYPE_F32) {
-        return false;
-    }
-    for (int s = 2; s < GGML_MAX_SRC; ++s) {
-        if (node->src[s]) {
-            return false;
-        }
-    }
-    const ggml_tensor * src0 = node->src[0];
-    // a view gets its buffer at allocation, so take the buffer of the tensor it views
-    const ggml_backend_buffer_t buf = (src0->view_src ? src0->view_src : src0)->buffer;
-    return ggml_cuda_mul_mat_vec_q_group_supports_type(src0->type) && ggml_is_matrix(src0) && buf &&
-        ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
-}
-
-// whether an ADD or GLU in the next two nodes reads node i, a superset of the bias and gate/up fusions of ggml_cuda_try_fuse
-static bool ggml_cuda_mul_mat_fused_with_next(const ggml_cgraph * cgraph, int i) {
-    for (int k = i + 1; k < std::min(i + 3, cgraph->n_nodes); ++k) {
-        const ggml_tensor * next = cgraph->nodes[k];
-        if (next->op != GGML_OP_ADD && next->op != GGML_OP_GLU) {
-            continue;
-        }
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (next->src[s] == cgraph->nodes[i]) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// whether node j can run before nodes [first, j): it reads none of them and none of them may write memory that it reads
-static bool ggml_cuda_can_move_before(const ggml_cgraph * cgraph, int first, int j) {
-    const ggml_tensor * node = cgraph->nodes[j];
-    for (int k = first; k < j; ++k) {
-        const ggml_tensor * t = cgraph->nodes[k];
-        // these ops can write srcs that their result does not view (e.g. ggml_internal_cache_fill writes src[1], OPT_STEP_ADAMW writes m and v)
-        if (t->op == GGML_OP_CUSTOM || t->op == GGML_OP_OPT_STEP_ADAMW) {
-            return false;
-        }
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = node->src[s];
-            if (src && (t == src || (!ggml_op_is_empty(t->op) && t->view_src && t->view_src == (src->view_src ? src->view_src : src)))) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// whether node is a MUL_MAT on src1 that ggml_cuda_mul_mat runs with MMVQ, in the form the group takes (the caller checks that src1 is contiguous and 2D)
-static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const ggml_tensor * src1, const int cc) {
-    if (node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
-            !ggml_cuda_mul_mat_vec_q_group_candidate(node)) {
-        return false;
-    }
-    const ggml_tensor * src0 = node->src[0];
-    // the shape checks matter for graphs not built by ggml_mul_mat (ggml-rpc); the row bound keeps a launch's summed row blocks and the kernel's int row indices within INT32_MAX
-    if (!ggml_is_contiguous(node) || src0->nb[0] != ggml_type_size(src0->type) || src0->ne[0] != src1->ne[0] ||
-            node->ne[0] != src0->ne[1] || node->ne[1] != src1->ne[1] || node->ne[0] > INT32_MAX / MMVQ_MAX_GROUP_SIZE) {
-        return false;
-    }
-    // the order of ggml_cuda_mul_mat for a quantized weight: few-row MMQ, then MMVQ
-    return ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
-}
-
-// consecutive MUL_MATs on one src1 in the MMVQ path: src1 is quantized once, the MUL_MATs of each weight type run in one launch
-static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-
-    ggml_tensor * const * nodes = cgraph->nodes + i;
-    const ggml_tensor *   src1  = nodes[0]->src[1];
-    // no group with concurrent events: their nodes run on other streams
-    if (!ggml_cuda_mul_mat_vec_q_group_supported(cc) || !cuda_ctx->stream_context().concurrent_events.empty() ||
-            !ggml_is_contiguous(src1) || src1->ne[1] > MMVQ_MAX_GROUP_BATCH_SIZE || src1->ne[2] != 1 || src1->ne[3] != 1) {
-        return 0;
-    }
-
-    int n = 0;
-    while (n < MMVQ_MAX_GROUP_SIZE && i + n < cgraph->n_nodes && ggml_cuda_mul_mat_vec_q_groupable(nodes[n], src1, cc)) {
-        ++n;
-    }
-    // the last members stay out when a bias or gate/up + GLU fusion after the group reads them
-    while (n > 0 && ggml_cuda_mul_mat_fused_with_next(cgraph, i + n - 1)) {
-        --n;
-    }
-    if (n < 2) {
-        return 0;
-    }
-
-    int out_nodes[MMVQ_MAX_GROUP_SIZE];
-    for (int k = 0; k < n; ++k) {
-        out_nodes[k] = i + k;
-    }
-    // src0 can share memory with a member's output on an RPC server (no buffer is marked COMPUTE there); src1 is read only as q8_1 rows
-    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, out_nodes, n, src1, /*check_inputs =*/ true)) {
-        return 0;
-    }
-
-    ggml_cuda_mul_mat_vec_q_group(*cuda_ctx, nodes, n);
-    return n - 1;
 }
 
 
@@ -3847,6 +3854,123 @@ static int ggml_cuda_try_fuse_inproj_conv(ggml_backend_cuda_context * cuda_ctx, 
     return k + 1 - i;
 }
 
+// NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
+// GGML_CUDA_DISABLE_MMVQ_GROUP=1 turns the groups and their reorder off
+static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_MMVQ_GROUP") != nullptr;
+    return !disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
+        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA;
+}
+
+// a MUL_MAT that an MMVQ group may take, by checks that do not depend on the batch size or GGML_TENSOR_FLAG_COMPUTE
+static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    for (int s = 2; s < GGML_MAX_SRC; ++s) {
+        if (node->src[s]) {
+            return false;
+        }
+    }
+    const ggml_tensor * src0 = node->src[0];
+    // a view gets its buffer at allocation, so take the buffer of the tensor it views
+    const ggml_backend_buffer_t buf = (src0->view_src ? src0->view_src : src0)->buffer;
+    return ggml_cuda_mul_mat_vec_q_group_supports_type(src0->type) && ggml_is_matrix(src0) && buf &&
+        ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+}
+
+// whether an ADD or GLU in the next two nodes reads node i, a superset of the bias and gate/up fusions of ggml_cuda_try_fuse
+static bool ggml_cuda_mul_mat_fused_with_next(const ggml_cgraph * cgraph, int i) {
+    for (int k = i + 1; k < std::min(i + 3, cgraph->n_nodes); ++k) {
+        const ggml_tensor * next = cgraph->nodes[k];
+        if (next->op != GGML_OP_ADD && next->op != GGML_OP_GLU) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (next->src[s] == cgraph->nodes[i]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// whether node j can run before nodes [first, j): it reads none of them and none of them may write memory that it reads
+static bool ggml_cuda_can_move_before(const ggml_cgraph * cgraph, int first, int j) {
+    const ggml_tensor * node = cgraph->nodes[j];
+    for (int k = first; k < j; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        // these ops can write srcs that their result does not view (e.g. ggml_internal_cache_fill writes src[1], OPT_STEP_ADAMW writes m and v)
+        if (t->op == GGML_OP_CUSTOM || t->op == GGML_OP_OPT_STEP_ADAMW) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = node->src[s];
+            if (src && (t == src || (!ggml_op_is_empty(t->op) && t->view_src && t->view_src == (src->view_src ? src->view_src : src)))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// whether node is a MUL_MAT on src1 that ggml_cuda_mul_mat runs with MMVQ, in the form the group takes (the caller checks that src1 is contiguous and 2D)
+static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const ggml_tensor * src1, const int cc) {
+    if (node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
+            !ggml_cuda_mul_mat_vec_q_group_candidate(node)) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    // the shape checks matter for graphs not built by ggml_mul_mat (ggml-rpc); the row bound keeps a launch's summed row blocks and the kernel's int row indices within INT32_MAX
+    if (!ggml_is_contiguous(node) || src0->nb[0] != ggml_type_size(src0->type) || src0->ne[0] != src1->ne[0] ||
+            node->ne[0] != src0->ne[1] || node->ne[1] != src1->ne[1] || node->ne[0] > INT32_MAX / MMVQ_MAX_GROUP_SIZE) {
+        return false;
+    }
+    // a MUL_MAT that alone takes the MMVQ split-K path keeps it
+    if (ggml_cuda_mul_mat_vec_q_group_keeps_split_k(node, ggml_cuda_get_device())) {
+        return false;
+    }
+    // the order of ggml_cuda_mul_mat for a quantized weight: few-row MMQ, then MMVQ
+    return ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
+}
+
+// consecutive MUL_MATs on one src1 in the MMVQ path: src1 is quantized once, the MUL_MATs of each weight type run in one launch
+static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+
+    ggml_tensor * const * nodes = cgraph->nodes + i;
+    const ggml_tensor *   src1  = nodes[0]->src[1];
+    // no group with concurrent events: their nodes run on other streams
+    if (!ggml_cuda_mul_mat_vec_q_group_supported(cc) || !cuda_ctx->stream_context().concurrent_events.empty() ||
+            !ggml_is_contiguous(src1) || src1->ne[1] > MMVQ_MAX_GROUP_BATCH_SIZE || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+
+    int n = 0;
+    while (n < MMVQ_MAX_GROUP_SIZE && i + n < cgraph->n_nodes && ggml_cuda_mul_mat_vec_q_groupable(nodes[n], src1, cc)) {
+        ++n;
+    }
+    // the last members stay out when a bias or gate/up + GLU fusion after the group reads them
+    while (n > 0 && ggml_cuda_mul_mat_fused_with_next(cgraph, i + n - 1)) {
+        --n;
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    int out_nodes[MMVQ_MAX_GROUP_SIZE];
+    for (int k = 0; k < n; ++k) {
+        out_nodes[k] = i + k;
+    }
+    // src0 can share memory with a member's output on an RPC server (no buffer is marked COMPUTE there); src1 is read only as q8_1 rows
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, out_nodes, n, src1, /*check_inputs =*/ true)) {
+        return 0;
+    }
+
+    ggml_cuda_mul_mat_vec_q_group(*cuda_ctx, nodes, n);
+    return n - 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // GGML_HIP_MOE_SUM_IN_POST: the deferred sum is read only by the fused HC post + norm; any other reader gets it
@@ -3934,6 +4058,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
+        if (ggml_cuda_gdn_dec8_enabled()) {
+            if (int n = ggml_cuda_try_fuse_gdn_dec8(cuda_ctx, cgraph, i)) {
+                return n;
+            }
+        }
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }
