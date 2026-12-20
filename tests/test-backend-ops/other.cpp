@@ -2477,6 +2477,63 @@ struct test_argsort : public test_case {
     }
 };
 
+// GGML_OP_MOE_ROUTE
+struct test_moe_route : public test_case {
+    const int64_t n_expert;
+    const int64_t n_cand;
+    const int64_t n_rows;
+    const int n_used;
+    const int out;
+    const int oea_keep;
+    const int oea_min_rows;
+    const float topp;
+    const int topp_min;
+
+    std::string vars() override {
+        return VARS_TO_STR9(n_expert, n_cand, n_rows, n_used, out, oea_keep, oea_min_rows, topp, topp_min);
+    }
+
+    test_moe_route(int64_t n_expert = 384, int64_t n_cand = 12, int64_t n_rows = 16, int n_used = 6, int out = 0,
+            int oea_keep = 4, int oea_min_rows = 9, float topp = 0.0f, int topp_min = 3)
+        : n_expert(n_expert), n_cand(n_cand), n_rows(n_rows), n_used(n_used), out(out), oea_keep(oea_keep),
+          oea_min_rows(oea_min_rows), topp(topp), topp_min(topp_min) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cand = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_cand, n_rows);
+        ggml_set_name(cand, "cand");
+        ggml_tensor * probs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_rows);
+        ggml_set_name(probs, "probs");
+        ggml_tensor * res = ggml_moe_route(ctx, cand, probs, n_used, out, oea_keep, oea_min_rows, topp, topp_min, true);
+        ggml_set_name(res, "out");
+        return res;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "cand") == 0) {
+                // a few experts are popular, so the rows overlap as a real routing does
+                std::vector<int32_t> perm(n_expert);
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    for (int64_t i = 0; i < n_expert; i++) {
+                        perm[i] = (int32_t) i;
+                    }
+                    std::shuffle(perm.begin(), perm.begin() + std::min<int64_t>(n_expert, 24), rng);
+                    std::shuffle(perm.begin() + 4, perm.end(), rng);
+                    ggml_backend_tensor_set(t, perm.data(), r * t->nb[1], n_cand * sizeof(int32_t));
+                }
+            } else if (strcmp(t->name, "probs") == 0) {
+                std::uniform_real_distribution<float> d(0.01f, 1.0f);
+                std::vector<float> data(ggml_nelements(t));
+                for (float & v : data) {
+                    v = d(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
