@@ -361,6 +361,10 @@ struct common_params_speculative_draft {
     // rows cross the matvec-to-matmul cliff the deepest draft is not the cheapest per token
     int32_t cost_depth_max = 0;
 
+    // [spec-group-rows] verify rows the generating group may put in one round (0 = off, see --spec-group-rows):
+    // each of k generating sequences drafts at most rows/k - 1 tokens
+    int32_t group_rows = 0;
+
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
