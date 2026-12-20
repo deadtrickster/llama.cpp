@@ -109,6 +109,9 @@ struct task_params {
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
 
+    // [spec-copy] the OpenAI `prediction` content, tokenized; seeds the copy drafter when --spec-copy is on
+    llama_tokens prediction;
+
     // response formatting
     bool               verbose  = false;
     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
