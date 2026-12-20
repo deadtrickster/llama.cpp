@@ -776,6 +776,9 @@ No gain at 4 streams: a verify holds at most 16 rows, the union of their top-4s 
 5-12 offer. Mia's +8.7-16% was at 16 streams. Gate replies change with OEA (88a65a63d27c and eefc29e3b214 on two runs
 of the same prompt) and gate2's top-5 moves (`-` -0.0193, Here -4.54). Not enabled.
 
+- Left: split sequence ids on fresh loads (`--seq-pack-all`, next), OEA speed, the eval subset (the 12-19 eval ran
+  4 h, not cheap).
+
 ## Integration 2: strix-rel24 (2026-12-20)
 
 `f76a17105` merges `ik/strix-mtp` `434a01c8e` (strix-rel24 plus the default-off MOE_SUM_IN_POST and PAD_SKIP work).
@@ -1089,3 +1092,83 @@ Built for gfx1151 on lab1x3. No GPU run yet: `scripts/strix-qsa-sel/stage.sh` (l
 perf, node timing at ub 4096, pp8k/pp32k/chat_32k over 3 interleaved loads vs rel26, KL vs Q8 at 24 x 2048 (the flag
 cannot fire there: 576 pools at most), the r24dg depth checks (KL on vs off at 16k/32k must be 0, PPL, F texts, both
 needles) and greedy texts. The saving is unmeasured.
+
+# Shared-expert fusion race on Strix (ik/strix-shexp-race, 2026-12-21)
+
+Branch `ik/strix-shexp-race` from `ik/strix-prefill` `bcbd66bfe`, worktree `/build/tmp/strix-shexp-race`, gfx1151
+build on lab1x3 `~/strix-ports/ik/strix-shexp-race/build-hip`. No GPU run yet: everything below that is not a code
+reading is for `scripts/strix-shexp-race.sh` to measure.
+
+## What the strix-mtp NOTES had
+
+- `GGML_HIP_MOE_SHEXP_ADD` (with `LLAMA_QWEN4EXP_SHEXP_FIRST`): -24 ms/2048 router + shared, KL 0.027478-0.027485 run
+  to run, texts vary per request. Copying the sum's inputs aside (`=2`) does not change it.
+- SHEXP_FIRST alone with GUFO_H16=1: 0.027638, 0.027635, 0.027634, 0.027634. With GUFO_H16=0: 0.027637 twice.
+  Without SHEXP_FIRST (production, H16=1): 0.027634 every run.
+
+## Code reading
+
+- The H16 path is bit-identical to the H16=0 path when it works: the paired gate/up rounds its SwiGLU to f16 in
+  LDS either way. `pair_kernel<.., false>` widens that half to the F32 GLU and the down's `moe_f16_cvt_q8<false>`
+  narrows it back exactly. `kOutH` stores the half. So if H16=0 is repeatable (2 runs so far), every H16=1 run
+  above that differs from its 0.027637 read rows that were not the ones its gate/up wrote, or read memory the
+  run did not write.
+- Within one stream the handoff is ordered. `fusion.cu`'s reader check and the down's dispatch agree (same
+  range checks), the down's rows are the gate/up's slot rows (`sdst` = `sact` = `es + t * n_used`), and every
+  routed row is written. Nothing found by reading explains run-to-run differences in a single context.
+- Found, and fixed here: the stash was one buffer and one key per device (`moe_h16_for(device)`), shared by
+  every backend context on that device. Each `llama_context` has its own `ggml_backend` and streams, so a
+  second context interleaves with the first. Examples are the MTP draft context in the server, or a second
+  thread. When that happens:
+  - on the host, one context's gate/up finds the other's key pending (the assert) or takes over its key;
+  - on the GPU, its gate/up overwrites rows that the first context's queued down has not read yet;
+  - the growth path syncs only the caller's stream, then `cudaFree`s a buffer another stream may still read.
+  The server overlaps the target and the MTP draft only through events (`ev_h_nextn_written`/`_read`), so
+  whether production hit this is not established.
+- Also found: a pending key was checked only at the next H16 gate/up. If a down took another route, it read the
+  F32 GLU that was never written. The key then stayed set, and a later down whose GLU landed at the same
+  address would read the old rows. Both cases are silent.
+- Same per-device pattern, not changed here: `moe_sum_buf`/`moe_sum_buf_aux` (`MOE_SUM_IN_POST`,
+  `SHEXP_ADD=2`), `dense_x_slot` (`HC_NORM_XF16`), the `HC_XN_SKIP` slot.
+
+## Commits
+
+- `3f053a2d5` `GGML_CUDA_DET_HASH=<path>`: an order-free hash of every computed node's output per graph. Diff
+  two runs to get the first node whose output differs. Eager graphs only (`GGML_CUDA_DISABLE_GRAPHS=1`).
+- `77f07e083` `tests/test-moe-h16-det.cpp`: four darwin MoE layers in the SHEXP_FIRST order, run N times, output
+  hash compared. `--poison` refills the compute buffers between runs, so a read of unwritten memory changes the
+  output. `--contexts 2` puts two backend instances on their own threads.
+- `c34c5174e` the fix: one stash per stream (a mutex-guarded registry). The stash is keyed by the GLU tensor and its
+  data. Any down that runs while rows are pending and is not their reader aborts, with names, and so does a
+  graph that ends with rows pending. `GGML_HIP_MOE_GUFO_H16_SHARED=1` (diagnostic) restores the shared stash
+  for the red control. With `GGML_CUDA_DET_HASH` the stash is hashed when written (`h16-stash-written`) and
+  again just before the down reads it (`h16-stash-read`). Different hashes for one layer mean the rows were
+  overwritten in between.
+
+## Running it
+
+Stage `~/strix-ports/ik/strix-shexp-race/build-hip/bin/{llama-server,llama-perplexity,test-moe-h16-det,*.so*}` from
+lab1x3 into `~/darwin-fork/strix-shexp-race/bin` on lubuntu1. The preflight `ldd`s the server and warns when
+libggml resolves outside that directory. Then run `scripts/strix-shexp-race.sh <tag>`. It stops darwin-fork and
+starts it again on exit, as `gate.sh` does, and writes `~/darwin-fork/strix-mtp/results/shexp-<tag>/summary.txt`.
+`OLD_PPL=<pre-fix llama-perplexity>` adds a red control to `det`.
+
+## Red / green (to run, `scripts/strix-shexp-race.sh <tag>` step `unit`)
+
+| case | expected |
+| --- | --- |
+| `test-moe-h16-det --contexts 2` with `GGML_HIP_MOE_GUFO_H16_SHARED=1` (the old layout) | red: abort or differing hashes |
+| `--contexts 2`, `--runs 5`, `--poison` | green |
+| `GGML_HIP_MOE_GUFO_H16=0` vs `=1` output hash | identical |
+
+If `--runs 5` or `--poison` is red, or the 5 saved-logit perplexity runs (step `det`) differ, then the race
+is in a single context and these fixes do not cover it. In that case step `hash` diffs two
+`GGML_CUDA_DET_HASH` runs and names the first node that differs.
+
+## Left
+
+- Run the script on lubuntu1 (KL reference there). MOE_SHEXP_ADD ships only if `det` is bit-identical in 5
+  runs and the KL matches the flag-off run within noise.
+- The per-device buffers listed above, before `GGML_CUDA_SHEXP_STREAM` (Ciru T3) puts the shared expert on a
+  second stream.
+- The CUDA build of `det-hash.cu` and the `moe-f16.cu` stub is not compiled here (no builds on lab2x1).
