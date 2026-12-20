@@ -13250,12 +13250,15 @@ private:
                 // now, so a later eviction of this entry has nothing left to write. With it off that write is a
                 // wear decision of its own (--cache-write-at-reply-end): a turn that is followed by another one
                 // would write the conversation twice for nothing
+                // the response goes first: the staging reads only the seat's KV and the prompt, which nothing
+                // changes before the release, so the client does not wait on a copy it does not need
+                slot.print_timings();
+                send_final_response(slot);
+
                 if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
                     prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
                 }
 
-                slot.print_timings();
-                send_final_response(slot);
                 slot.release();
 
                 return;
@@ -13538,12 +13541,14 @@ private:
                 if (!more) {
                     // the reply is done, the rows are final: through to disk before the seat lets go, on the same
                     // switch as above
+                    slot.print_timings();
+                    send_final_response(slot);
+
+                    // after the response, as above
                     if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
                         prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
                     }
 
-                    slot.print_timings();
-                    send_final_response(slot);
                     slot.release();
 
                     return;
