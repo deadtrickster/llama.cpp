@@ -793,3 +793,74 @@ After it, on `ik/fleet-int`, all default off:
 - `2ee390152` adds `GGML_HIP_SKINNY_SPLIT`.
 
 The DeepSeek CUDA paths are unchanged unless these are set.
+
+## strix-qsa-sel: the QSA indexer score and top-k in one pass (ik/strix-qsa-sel, 2026-12-21)
+
+Branch from `ik/strix-prefill` bcbd66bfe. Flag `GGML_HIP_QSA_SEL_FUSED`, default off. Nothing measured on a GPU yet:
+the gate is `scripts/strix-qsa-sel/run.sh`.
+
+### What the selection costs today
+
+Node timing at ub 4096, `/build/tmp/strix-prefill-work/nt/ux2.log` (strix-prefill build, rel24-26 env), cumulative
+at its last dump: 36 ubatches, 432 QSA layer-ubatches, 147,456 tokens. Per 2048 = total x 2048 / 147,456.
+
+| node | ms/ea | ms per 2048 |
+|---|---|---|
+| LIGHTNING_INDEXER (WMMA), n_pool 1088 / 4160 / 8256 | 0.51 / 1.79 / 3.52 | 11.2 (all depths) |
+| TOP_K `[512,4096]` (LDS radix) | 1.41 (mean over depths) | 8.5 |
+| CUSTOM top_k_rows F16 mask / I32 lists | 1.00 / 0.72 | 10.4 |
+
+The score is n_pool x 4096 x 4 B per layer (135 MB at n_pool 8256), written by the indexer and read back by TOP_K.
+The fusion can remove TOP_K and that round trip; the indexer's WMMA work and the two list ops stay.
+
+### Design
+
+- `qsa_sel_fused_kernel` (qsa-sel-fused.cu): the WMMA indexer's tile (8 waves x 4 tokens x 4 heads, f16 hi + lo
+  queries, f32 keys as hi + lo), with the same operations in the same order, so each score has the unfused bits.
+  Instead of storing a score, each wave keeps per token a list of keys `(ordered score << 16) | (0xFFFF - column)`
+  above a running threshold. These keys are distinct and sort the way TOP_K chooses (higher score, then lower
+  column), so "the k best keys" is exactly TOP_K's set, ties included.
+- Keys are scanned newest chunk first, so the threshold rises early. When a list could overflow in the next chunk it
+  is cut to its k best by a wave radix select (8-bit digits, early exit when the chosen bin holds exactly the rank)
+  and the k-th key becomes the threshold.
+- The lists live in the score's own rows (n_pool/2 eight-byte entries per row). The QSA list ops read the score only
+  at the picks, so the rest of the row is free.
+- A block covers 32 tokens x one of up to 4 key splits (n_kv / 2048, fewer when a split's share of the row is under
+  k + one chunk). `qsa_sel_merge_kernel` (one wave per row) selects the k best of the splits' lists, writes TOP_K's
+  picks and each pick's score into the row.
+- Matcher (fusion.cu): LIGHTNING_INDEXER followed by its TOP_K, and every other reader of the score is a
+  `ggml_internal_top_k_rows` of that TOP_K (counted against the graph's use count). The launcher declines unless the
+  unfused indexer takes the WMMA route (`GGML_HIP_INDEXER_WMMA`, 4 heads, 64+ tokens, f16/f32 keys) and TOP_K takes
+  a route whose set is "above the k-th, then the lowest-column ties" (radix or LDS, not the bitonic sort under 1025
+  columns); k <= 512, n_pool <= 65536, and a list must hold k + one chunk. The first ubatch of a prompt (n_pool
+  1088) declines on that last rule. `GGML_HIP_QSA_SEL_FUSED=2` logs launches and declines.
+- The picks come out in split order, not column order. Nothing downstream reads the order: the list kernels rank the
+  picks by column.
+
+### Proof
+
+- Host emulation of the selection (admission, compaction, radix select with the early exit, split merge) against
+  TOP_K's rule: 399 randomized rows, 0 differences, including all-tied rows, paired keys, rising scores and rows that
+  see fewer than k keys. Not in the tree.
+- `test-backend-ops -o QSA_SEL_FUSED`: the graph twice, A as the model builds it and B with a SCALE(1) after the
+  indexer that no fusion matches; the output is A - B of the group lists and of the pick sets as membership masks.
+  Zero on the CPU by construction, zero on the GPU only if the fused picks are the unfused ones. Keys repeat in
+  pairs and every 37th query row is zero, so ties land on the k-th score. `GGML_TEST_QSA_DEPTH=1` adds ub 4096 at
+  8k, 32k and 128k depth and a first ubatch, both key types. `GGML_HIP_QSA_SEL_FUSED_BREAK=1` moves one pick per row,
+  and the test must then fail.
+- `-o QSA_SEL` (perf only): the model's selection subgraph at ub 4096, 8k/32k/128k, for the flag's A/B.
+
+Resource usage on gfx1151 (`-Rpass-analysis=kernel-resource-usage`): scoring kernel 240 VGPRs, 6 waves/SIMD, LDS
+35,072 B, 4-6 VGPRs spilled outside the WMMA loop; merge kernel 114 VGPRs, 6 waves/SIMD, LDS 40,960 B. The unfused
+WMMA indexer: 208-210 VGPRs, 6 waves/SIMD, LDS 34,816 B. The fused grid has a 32-token tile per block and 1-4 key
+splits (128-512 blocks at ub 4096) where the unfused indexer has one block per 32 tokens per 1024 keys (1,152 blocks
+at n_pool 8256): fewer, longer blocks, so the tail of the grid costs more. Whether that eats the saving is what the
+perf and node-timing steps measure.
+
+### Status
+
+Built for gfx1151 on lab1x3. No GPU run yet: `scripts/strix-qsa-sel/stage.sh` (lab2x1) copies the build and
+`run.sh` to a Strix box; `run.sh` runs test-backend-ops (exactness, the failing control, the replaced ops), kernel
+perf, node timing at ub 4096, pp8k/pp32k/chat_32k over 3 interleaved loads vs rel26, KL vs Q8 at 24 x 2048 (the flag
+cannot fire there: 576 pools at most), the r24dg depth checks (KL on vs off at 16k/32k must be 0, PPL, F texts, both
+needles) and greedy texts. The saving is unmeasured.
