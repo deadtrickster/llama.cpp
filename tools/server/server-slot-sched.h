@@ -681,7 +681,7 @@ struct server_prompt_cache {
     // restore, so an entry is read at most once per generation
     std::shared_ptr<l2_fetch_job> find_fetch(const server_prompt_cache_state & state) const;
     // start reading this entry's record off the loop. Returns the job, in flight or already done
-    std::shared_ptr<l2_fetch_job> submit_fetch(const server_prompt_cache_state & state);
+    std::shared_ptr<l2_fetch_job> submit_fetch(const server_prompt_cache_state & state, int want_depth = -1);
     // the same, for a caller that only needs the key (0: no room in the staging, the read stays on the loop)
     uint64_t submit_fetch_key(const server_prompt_cache_state & state);
     // how many fetches finished since the last call (server thread): each one may have a deferred task
@@ -723,6 +723,10 @@ struct server_prompt_cache {
 
     // [shard] --cache-peer-ckpt-lcp: the states fetched are the ones at or below the request's divergence
     bool peer_ckpt_lcp = false;
+
+    // [shard] --cache-peer-whole: whole-state records (no row groups) follow the shard rules too - forward to the
+    // owner, takeover release, divergence-picked states on a staged fetch
+    bool peer_whole = false;
 
     // [shard] --cache-peer-fallback: a forward the owner does not take makes this box the owner
     bool        peer_fallback = false;
@@ -906,7 +910,8 @@ struct server_prompt_cache {
     // the whole-state form, one file. `from_seat` is the caller that has no RAM tier to hold the state and reads it
     // straight out of the seat: with write-through off nothing else writes this shape
     size_t write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-                         int ckpt_tokens = -1, int recorded_ckpt = 0, int * chosen_ckpt = nullptr, bool from_seat = false);
+                         int ckpt_tokens = -1, int recorded_ckpt = 0, int * chosen_ckpt = nullptr, bool from_seat = false,
+                         int trigger = L2_WEAR_PER_TURN);
 
     // the group form of the above: the groups past `groups_in` go through the position-window serializer into
     // the pack store and the record names them; an empty hash in `groups_out` is a window that held no rows.
