@@ -544,6 +544,20 @@ llama_context::llama_context(
             }
         }
 
+        // LLAMA_DRAFT_CUBLAS_EARLY=1: a DFlash/DSpark draft context creates its cuBLAS handles now. Its blocks of
+        // several streams reach cuBLAS (hc_mixes past 3 rows) only mid-run, when the card can be full
+        static const bool draft_cublas_early = getenv("LLAMA_DRAFT_CUBLAS_EARLY") != nullptr && atoi(getenv("LLAMA_DRAFT_CUBLAS_EARLY")) != 0;
+        if (draft_cublas_early && model.arch == LLM_ARCH_DFLASH) {
+            for (auto & backend : backends) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                auto * fn = reg ? (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_reserve_cublas") : nullptr;
+                if (fn) {
+                    fn(backend.get());
+                }
+            }
+        }
+
         // add ACCEL backends (such as BLAS)
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);

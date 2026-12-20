@@ -5286,8 +5286,18 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// creates the backend's cuBLAS handle and workspace now (a draft context asks at init, see LLAMA_DRAFT_CUBLAS_EARLY)
+static void ggml_backend_cuda_reserve_cublas(ggml_backend_t backend) {
+    if (backend != nullptr && ggml_backend_is_cuda(backend)) {
+        ((ggml_backend_cuda_context *) backend->context)->cublas_handle();
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_reserve_cublas") == 0) {
+        return (void *)ggml_backend_cuda_reserve_cublas;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
