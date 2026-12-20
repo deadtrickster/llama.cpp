@@ -1048,7 +1048,9 @@ static __global__ void qsa_union_diff(const float * a, const float * b, int64_t 
     atomicMax(worst, ((unsigned long long) __float_as_uint(mx) << 32) | (unsigned long long) imx);
 }
 
-static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// gate, out: GGML_HIP_QSA_UNION_GATE, the store multiplies by sigmoid(gate) and writes the n_out real tokens of out
+static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * gate = nullptr, ggml_tensor * out = nullptr) {
     const ggml_tensor * Q       = dst->src[0];
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * V       = dst->src[2];
@@ -1070,11 +1072,17 @@ static void ggml_cuda_flash_attn_ext_qsa_union(ggml_backend_cuda_context & ctx, 
 
     qsa_union::attn<<<n_slices*K->ne[2], qsa_union::kThreads, 0, stream>>>(
         (const float *) Q->data, (const half *) K->data, (const half *) V->data,
-        (const int32_t *) kv_rows->data, (const half *) mask->data, (float *) dst->data, scale, int(n_res), int(K->ne[2]),
+        (const int32_t *) kv_rows->data, (const half *) mask->data, (float *) (out ? out->data : dst->data), scale,
+        int(n_res), int(K->ne[2]),
         Q->nb[1]/sizeof(float), Q->nb[2]/sizeof(float), Q->nb[3]/sizeof(float),
         K->nb[1]/sizeof(half), K->nb[2]/sizeof(half), V->nb[1]/sizeof(half), V->nb[2]/sizeof(half),
-        kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]));
+        kv_rows->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), mask->nb[3]/sizeof(half), int(mask->ne[3]),
+        gate ? (const float *) gate->data : nullptr, gate ? gate->nb[1]/sizeof(float) : 0, gate ? gate->nb[2]/sizeof(float) : 0,
+        gate ? int(gate->ne[2]) : 0);
     CUDA_CHECK(cudaGetLastError());
+    if (gate != nullptr) {
+        return;
+    }
 
     // GGML_HIP_QSA_UNION_CHECK=1 (diagnostic, syncs): also run the kv_rows MMA kernel and log the difference
     static const bool check = [] {
@@ -1998,6 +2006,39 @@ void ggml_cuda_qsa_mask_materialize(ggml_backend_cuda_context & ctx, const ggml_
     }
     GGML_LOG_DEBUG("%s: the dispatch does not build its list from the ids, writing the selection's rows back\n", __func__);
     ggml_cuda_op_top_k_mask(ctx, const_cast<ggml_tensor *>(sel));
+}
+
+bool ggml_cuda_flash_attn_ext_qsa_union_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gate,
+        ggml_tensor * out) {
+#ifdef GGML_USE_HIP
+    ggml_cuda_set_device(ctx.device);
+    if (!ggml_cuda_hip_qsa_union(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const int64_t n_head = Q->ne[2];
+    const int64_t n_rows = Q->ne[1]*Q->ne[3];
+    if (gate->type != GGML_TYPE_F32 || gate->nb[0] != sizeof(float) || gate->ne[0] != Q->ne[0] || gate->ne[1] != n_head ||
+            gate->ne[2] > n_rows || gate->ne[3] != 1 || gate->nb[1] % sizeof(float) != 0 || gate->nb[2] % sizeof(float) != 0 ||
+            out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || out->ne[0] != Q->ne[0] || out->ne[1] != n_head ||
+            out->ne[2] != gate->ne[2] || out->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * mask = dst->src[3];
+    if (ggml_cuda_qsa_mask_pending(mask) && !ggml_cuda_qsa_ids_will_run(ggml_cuda_get_device(), dst)) {
+        ggml_cuda_qsa_mask_materialize(ctx, mask);
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_HIP_QSA_UNION_GATE route, %lld tokens\n", __func__, (long long) out->ne[2]);
+    }
+    ggml_cuda_flash_attn_ext_qsa_union(ctx, dst, gate, out);
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, dst, gate, out);
+    return false;
+#endif // GGML_USE_HIP
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
