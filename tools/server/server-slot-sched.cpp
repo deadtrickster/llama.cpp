@@ -3387,7 +3387,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 // is still running. unlike a spill the seat keeps its KV, so the job holds a copy and the entry this creates is
 // only the index entry that names the file. 0 = skipped: the caller leaves its cursor where it is
 size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_tokens, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id,
-        int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt, bool from_seat) {
+        int ckpt_tokens, int recorded_ckpt, int * chosen_ckpt, bool from_seat, int trigger) {
     // auto prices a grouped snapshot against its rows; a whole-state snapshot has no rows term to
     // price it against, so the default that means "on where it is cheap" means "off here". The seat save of a
     // context with no RAM tier is not a boundary decision and is not priced: it is the only write that shape has
@@ -3426,7 +3426,12 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // the checkpoints the snapshot can resume from, sized before the permit is weighed: a
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
-    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, packs_ckpt.get(),
+    // [shard] --cache-peer-whole: a conversation another box owns goes there, as a grouped record would, and what
+    // that box holds is what is named
+    const std::string forward    = peer_whole ? forward_of(prompt) : std::string();
+    cache_pack_store * ckpt_dedup = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
+
+    const auto ckpt_bytes = l2_select_ckpt_state(prefix, spill_ckpt_bytes, spill_ckpt_max, ckpt_dedup,
                                                    ckpt_tokens, recorded_ckpt, chosen_ckpt, carry_ckpt_trail, ckpt_band_tokens,
                                                    ckpt_interval_names);
     const size_t bytes_all = bytes + l2_sum(ckpt_bytes);
@@ -3441,12 +3446,20 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     }
 
     auto job = std::make_shared<l2_write_job>();
-    job->path    = record_dir() + "/" + l2_spill_name(model_key, n_tokens, packed);
+    job->path    = (forward.empty() ? record_dir() : forward) + "/" + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
     job->version = l2_record_version(packs_ckpt != nullptr, state_dtype);
+    job->forward = forward;
+    if (!forward.empty()) {
+        job->seq = seq_id;
+    }
+    if (peer_whole) {
+        job->release       = next_release;
+        job->tip_adoptable = !next_release.owner.empty();
+    }
 
     job->n_ckpt_states = l2_stage_ckpt_state(prefix, ckpt_bytes,
-                                              job->version >= L2_SPILL_VERSION_NAMED ? packs_ckpt.get() : nullptr, *job);
+                                              job->version >= L2_SPILL_VERSION_NAMED ? ckpt_dedup : nullptr, *job);
 
     {
         server_prompt_cache_state hdr_state;
@@ -3493,7 +3506,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     job->bytes    = bytes;
     job->n_tokens = n_tokens;
     job->t_start  = ggml_time_us();
-    job->trigger  = L2_WEAR_PER_TURN;
+    job->trigger  = trigger;
 
     // charged what was staged: a checkpoint state the store already holds copied nothing
     const size_t bytes_staged = bytes + job->ckpt.size() + job->bytes_ckpt;
@@ -4525,7 +4538,8 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::find_fet
     return nullptr;
 }
 
-std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_fetch(const server_prompt_cache_state & st) {
+std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_fetch(const server_prompt_cache_state & st,
+                                                                                    int want_depth) {
     if (auto job = find_fetch(st)) {
         return job;
     }
@@ -4547,6 +4561,9 @@ std::shared_ptr<server_prompt_cache::l2_fetch_job> server_prompt_cache::submit_f
     auto job = std::make_shared<l2_fetch_job>();
     job->meta  = l2_record_meta::of(st);
     job->key   = fetch_key(st);
+    if (peer_whole) {
+        job->meta.want_depth = want_depth;
+    }
     job->bytes = need;
 
     {
@@ -8972,6 +8989,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.preamble_pin        =*/ prompt.preamble_pin,
             /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
             /*.deep_reuse          =*/ prompt.deep_reuse,
+            // [shard] --cache-peer-whole: the entry keeps its owner, so its eviction is forwarded, not written here
+            /*.owner               =*/ peer_whole ? prompt.owner : std::string(),
         },
         /*.data        =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -9462,7 +9481,12 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         if (it_best->spilled() && !it_best->resident && it_best->groups.empty()) {
             staged = find_fetch(*it_best);
             if (staged == nullptr) {
-                staged = submit_fetch(*it_best);
+                // [shard] where this request leaves the record, as the in-loop read below computes it
+                const int rec_tokens = (int) it_best->prompt.tokens.size();
+                const int want_depth = lcp_best < rec_tokens || (int) tokens_new.size() <= rec_tokens
+                    ? std::min(lcp_best, (int) tokens_new.size() - 1)
+                    : -1;
+                staged = submit_fetch(*it_best, want_depth);
                 if (staged != nullptr) {
                     SRV_INF(" - L2: reading %s off the loop (%zu tokens)\n",
                             it_best->spill_path.c_str(), tokens_new.size());

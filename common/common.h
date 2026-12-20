@@ -877,7 +877,8 @@ struct common_params {
     bool cache_record_at_tip = false;
     // [shard] "path": records are keyed by the model's path and mtime. "content": by the GGUF headers and sampled
     // tensor bytes (or a <model>.cache-id sidecar), so a copy at another path or mtime reads the same records.
-    // Records under the path key stay readable
+    // Records under the path key stay readable. "portable": content plus the --shard files, without n_ctx and the
+    // slot count
     std::string cache_model_key = "path";
     // [shard] read-only record endpoints for peers, one listener per HOST:PORT (a Thunderbolt address)
     std::vector<std::string> cache_serve;
@@ -893,6 +894,9 @@ struct common_params {
     int32_t cache_peer_mbps = 0;
     // [shard] a network restore fetches the named checkpoint states at or below the request's divergence, not the deepest
     bool cache_peer_ckpt_lcp = false;
+    // [shard] whole-state records (a model with no row groups) forward to their owner, release on a takeover and
+    // fetch divergence-picked states like grouped ones
+    bool cache_peer_whole = false;
     // [shard] a forward the owner does not take is written here instead, and this box becomes the owner
     bool cache_peer_fallback = false;
     // [wire] byte-shuffle + zstd-1 on fetches between boxes, negotiated per request (both sides)
