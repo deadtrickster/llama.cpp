@@ -2461,6 +2461,8 @@ public:
     json        live_slots        = json::array();
     int         live_n_idle_slots = 0;
     int         live_n_processing = 0;
+    int64_t     live_slots_t_us         = 0;  // when live_slots was last rebuilt
+    int         live_slots_n_processing = -1; // the processing count it was rebuilt at
     int         live_n_deferred   = 0;
 
 private:
@@ -10227,20 +10229,26 @@ private:
         live_n_processing = 0;
         live_n_idle_slots = 0;
 
-        if (params_base.endpoint_slots) {
-            live_slots = json::array();
-        }
-
         for (server_slot & slot : slots) {
             if (slot.is_processing()) {
                 live_n_processing++;
             } else {
                 live_n_idle_slots++;
             }
+        }
 
-            if (params_base.endpoint_slots) {
+        // the per-slot JSON is ~100 allocations per slot; --slots-live-ms bounds how often a busy loop pays it
+        const int64_t t_now = ggml_time_us();
+        const bool rebuild = params_base.endpoint_slots && (params_base.slots_live_ms <= 0 ||
+            live_slots_n_processing != live_n_processing ||
+            t_now - live_slots_t_us >= (int64_t) params_base.slots_live_ms * 1000);
+        if (rebuild) {
+            live_slots = json::array();
+            for (server_slot & slot : slots) {
                 live_slots.push_back(slot.to_json(slots_debug == 0));
             }
+            live_slots_t_us         = t_now;
+            live_slots_n_processing = live_n_processing;
         }
 
     }

@@ -417,6 +417,14 @@ private:
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
 
+    // prepare()'s recovery stack, kept for its capacity
+    struct prepare_state {
+        slot_info                               sinfo;
+        std::vector<uint32_t>                   v_heads_old;
+        std::vector<llama_kv_cells::snapshot>   v_cells;
+    };
+    std::vector<prepare_state> prepare_states;
+
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
