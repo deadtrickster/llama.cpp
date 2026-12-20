@@ -915,6 +915,18 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 }
 
+// whether ggml_cuda_lightning_indexer scores dst (keys in src[1], no fused gather) on the 4-head WMMA kernel; mirrors
+// its dispatch, so a fused caller can promise the same scores
+bool ggml_cuda_lightning_indexer_wmma_route(const ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+
+    return q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] >= 64 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32) &&
+        lightning_indexer_wmma_enabled() && GGML_CUDA_CC_IS_RDNA3(cc) && (k->nb[2] % 16) == 0 && (k->nb[3] % 16) == 0 &&
+        (q->nb[1] % 16) == 0 && (q->nb[2] % 16) == 0 && (q->nb[3] % 16) == 0;
+}
+
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
     GGML_UNUSED(device);
 
