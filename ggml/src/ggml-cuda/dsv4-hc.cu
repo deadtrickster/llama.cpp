@@ -8,6 +8,8 @@
 #include "dense-f16.cuh"
 #include "fusion.cuh"
 #include "mmvq.cuh"
+#include "hc-wide.cuh"
+#include "skinny.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -1286,7 +1288,7 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t hc     = R->ne[1];
     const int64_t nt     = R->ne[2];
     const int64_t n_lo   = w_down->ne[1];
-    if (hc != DSV4_HC || nt < 1 || nt > 8 || R->ne[3] != 1 || n_embd % 128 != 0 || n_embd > 4096) {
+    if (hc != DSV4_HC || nt < 1 || nt > ggml_cuda_hc_dec_max_rows() || R->ne[3] != 1 || n_embd % 128 != 0 || n_embd > 4096) {
         return hc_dec_reject(1);
     }
     for (const ggml_tensor * t : { R, w_norm, mul, down_mm, up_mm, inj_sc, (const ggml_tensor *) pre }) {
@@ -1330,6 +1332,10 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_tensors_overlap(mul, R)) {
         return hc_dec_reject(9);
     }
+    // the wide path reads hc_up rows packed and its own 8-channel blocks
+    if (nt > 8 && (w_up->nb[1] != (size_t) (n_lo/QK8_0)*sizeof(block_q8_0) || n_embd % 8 != 0 || w_down->nb[1] % 2 != 0)) {
+        return hc_dec_reject(10);
+    }
 
     const int64_t k_pad = GGML_PAD(n_embd*hc, MATRIX_ROW_PADDING);
     const int64_t l_pad = GGML_PAD(n_lo, MATRIX_ROW_PADDING);
@@ -1363,7 +1369,17 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_pool_alloc<float> dpart(ctx.pool());
     const float * down = (const float *) down_mm->data;
     int64_t sdown = down_mm->nb[1]/4, sslab = 0;
-    if (nsplit > 1) {
+    if (nt > 8) {
+        // GGML_HIP_HC_DEC_WIDE: the skinny kernel reads hc_down once for up to 32 rows; its K split is its own
+        nsplit = ggml_cuda_skinny_q8_0_nsplit(n_lo, n_embd*hc/QK8_0);
+        if (nsplit > 1) {
+            dpart.alloc((size_t) nsplit*nt*n_lo);
+            ggml_cuda_skinny_q8_0(stream, w_down, qx.get(), k_pad/QK8_1, nt, dpart.get(), 0, nsplit);
+            down = dpart.get(); sdown = n_lo; sslab = nt*n_lo;
+        } else {
+            ggml_cuda_skinny_q8_0(stream, w_down, qx.get(), k_pad/QK8_1, nt, (float *) down_mm->data, down_mm->nb[1]/4, 1);
+        }
+    } else if (nsplit > 1) {
         dpart.alloc((size_t) nsplit*nt*n_lo);
         nsplit = ggml_cuda_mul_mat_vec_q8_0_preq_splitk(ctx, w_down, qx.get(), nt, k_pad/QK8_1, dpart.get(), nsplit);
         down = dpart.get(); sdown = n_lo; sslab = nt*n_lo;
@@ -1379,6 +1395,11 @@ bool ggml_cuda_op_dsv4_hc_dec(ggml_backend_cuda_context & ctx, const ggml_tensor
         const char * e = getenv("GGML_HIP_HC_DEC_UP");
         return e != nullptr && atoi(e) != 0;
     }();
+    if (nt > 8) {
+        ggml_cuda_hc_dec_wide_up(stream, (const char *) w_up->data, w_up->nb[1], ql.get(), l_pad/QK8_1, (int) n_lo,
+                (const float *) mul->data, (int) n_embd, (float *) pre->data, pre->nb[1]/4, ggml_get_op_params_f32(pre, 0), (int) nt);
+        return true;
+    }
     if (own_up && n_embd % HCD_UCB == 0 && w_up->nb[1] == (size_t) (n_lo/QK8_0)*sizeof(block_q8_0)) {
         const dim3 gu((unsigned) (n_embd / HCD_UCB), 1, 1);
 #define HCD_UP(N) case N: dsv4_hc_dec_up<N><<<gu, 256, 0, stream>>>((const char *) w_up->data, w_up->nb[1], ql.get(), \
