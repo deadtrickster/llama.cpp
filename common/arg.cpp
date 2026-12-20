@@ -1783,6 +1783,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SEQ_RELOCATE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--seq-pack-all"},
+        string_format("[seq-pack-all] a task seated on a sequence id that splits the running ids, by any path (an LRU "
+            "seat, a re-seat, a weak prompt match), moves to a free id beside them before it starts; a sequence with "
+            "state goes through the prompt cache (default: %s)", params.seq_pack_all ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.seq_pack_all = true;
+        }
+    ).set_env("LLAMA_ARG_SEQ_PACK_ALL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--defer-wake-all"},
         string_format("a finished disk-tier read re-offers every deferred task instead of one (default: %s). Two requests "
             "waiting for the same record share one read, so one wake left the second deferred until a seat was "

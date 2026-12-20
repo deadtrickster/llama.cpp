@@ -951,6 +951,7 @@ struct common_params {
     int32_t prefill_short  = 0;     // [prefill-short] a prompt with at most this many tokens left is never held back for decode; see --prefill-short
     bool    defer_wake_all = false;
     bool    seq_relocate   = false; // [seq-relocate] a returning conversation on an id that splits the running set moves to one that keeps it; see --seq-relocate
+    bool    seq_pack_all   = false; // [seq-pack-all] any seating that splits the running ids moves the task beside them; see --seq-pack-all
     bool    seq_pack       = false; // [seq-pack] a new conversation takes the id that keeps the running ids consecutive; see --seq-pack // a finished disk read re-offers every deferred task, not one; see --defer-wake-all
 
     // a suspended task waiting longer than this resumes even when new work is still queued
