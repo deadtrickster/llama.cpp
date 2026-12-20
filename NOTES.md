@@ -971,3 +971,50 @@ Not ported: Gufo's GEMM also produces z (m 16384, z tiles on a second stream); o
 - Run script: `scripts/strix-gdn-fuse/run.sh` (staged by `stage.sh`): test-backend-ops off/on/compare, kernel perf,
   node timing at ub 4096 (R26/off/on), pp8k/pp32k/chat_32k over 3 interleaved loads, KL vs Q8 24 x 2048 (off/on/
   compare), and the r24dg depth checks.
+
+# strix-hc-res (2026-12-21, ik/strix-hc-res from ik/strix-prefill bcbd66bfe)
+
+Darwin's hyper-connection residual traffic in prefill. HC read is 207-232 ms/2048 at 32k against Gufo's 179
+(strix-mtp NOTES). Nothing here is measured on a GPU yet: `scripts/strix-hc-res.sh` is the gate.
+
+## Alloc deps and PAD_SKIP: the allocator was not at fault
+
+- `test-alloc`: `test_graph_optimize_alloc_dep_small_view` keeps a 16-byte tensor, read later through a RESHAPE,
+  allocated to a later node (the MOE_SUM_IN_POST router-weights shape), with and without a reserve first.
+  `test_graph_optimize_alloc_dep_pad_source` keeps a PAD's source to the attention. Both pass, and both fail
+  without the dep, so the check sees an overlap when there is one.
+- `GGML_HIP_QSA_PAD_SKIP` repointed the views from their current `data`. llama reuses a graph without a new
+  allocation (every same-shape ubatch, so chunks 2-24 of llama-perplexity's 24 x 2048), and each evaluation moved
+  the views again by `source - pad`. That is KL 1.40, and the aborts with the other flags (the pointer leaves the
+  buffer). `test-qsa-pad-skip` was red (eval 1 off by `source - pad`). The repoint now comes from `view_offs`
+  (735a6c378), green. `test-backend-ops -o QSA_PAD_SKIP` computes the same graph twice on the GPU.
+- Still open: MOE_SUM_IN_POST's router weights and gate are overwritten before the post. The same dep shape holds in
+  test-alloc, so the cause is elsewhere. It is not found.
+
+## Flags (default off, `[hc-res]`)
+
+| flag | what |
+| --- | --- |
+| `GGML_HIP_HC_RES_DEFER=1` | prompt graphs (64+ tokens) give the FFN-side combine its own copy of the attention-side one. The fused attention-side kernel stops writing the residual its norm alone reads. The fused FFN-side kernel computes the copy in registers from the layer input. Exact by construction. Saves one 40 KB/token write per layer. |
+| `GGML_HIP_HC_RES_BF16=1` (with DEFER) | the fused FFN-side kernel writes the layer residual as BF16 when only fused combines read it (Gufo `bf16_prefill_residual`). Halves the three 40 KB/token residual passes per layer. Changes numerics. |
+
+Brief estimates, not measurements: DEFER about -16 ms/2048 at 32k, BF16 about -44 ms/2048.
+
+## Tests
+
+- CPU (lab1x3): test-alloc, test-qsa-pad-skip, test-backend-ops `-b CPU` for QSA_PAD_SKIP, HC_RES_DEFER,
+  HC_RES_BF16.
+- GPU, in the run script: `QSA_PAD_SKIP` (small, and darwin's 24/2 heads x 256 at 2048 tokens);
+  `HC_RES_DEFER` / `HC_RES_BF16` (two layers of combines at 2560 x 4 streams, 64 and 4096 tokens, the same
+  graph computed again); `HC_NORM_INJECT` with DEFER.
+
+## Run
+
+From lab2x1, `scripts/strix-hc-res-stage.sh lubuntu2` copies the lab1x3 build and the script. On the box:
+`systemd-run --user --unit hc-res -p LimitMEMLOCK=infinity ~/darwin-fork/strix-hc-res/strix-hc-res.sh <tag>`.
+Steps: tbo, kl, speed, nt, texts, depth. The summary goes to `~/darwin-fork/strix-mtp/results/hc-res-<tag>/summary.txt`.
+Expected:
+- KL off 0.027707 +- 0.000605.
+- DEFER and PAD_SKIP give every KL statistic equal to off.
+- rel26's llama-perplexity with PAD_SKIP is near 1.40 with graph reuse and near 0.0277 without it.
+- D texts for DEFER equal the branch with the flags off.
