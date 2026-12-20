@@ -8163,6 +8163,86 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
 
+// [lookahead] a decode chain of the darwin q8_0 shapes, weights in a weight buffer as a model loads them.
+// GGML_HIP_LOOKAHEAD only reads the weights, so the result must not depend on it: run with it on and off
+// under GGML_TEST_OPS_PRINT_ERR=1 and compare the errors
+struct test_lookahead_chain : public test_case {
+    const ggml_type type;
+    const int64_t   n;      // token rows
+    const int       layers;
+    const bool      moe;    // a routed q4_K expert read in each layer, known only after its ids
+
+    static constexpr int64_t n_embd = 2560;
+    static constexpr int64_t n_mats = 64;
+    static constexpr int64_t n_used = 8;
+
+    test_lookahead_chain(ggml_type type = GGML_TYPE_Q8_0, int64_t n = 1, int layers = 2, bool moe = false)
+        : type(type), n(n), layers(layers), moe(moe) {}
+
+    std::string op_desc(ggml_tensor *) override { return "LOOKAHEAD_CHAIN"; }
+
+    std::string vars() override { return VARS_TO_STR4(type, n, layers, moe); }
+
+    bool run_whole_graph() override { return true; }
+
+    bool use_weight_context() override { return true; }
+
+    // ten chained matmuls of a q8_1-rounded activation, each within the single-matmul 5e-4
+    double max_nmse_err() override { return 5e-3; }
+
+    bool deterministic(ggml_backend_t backend) override {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "ROCm") == 0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_w) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * ids = nullptr;
+        if (moe) {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        const auto weight = [&](int64_t k, int64_t rows, int l, const char * name) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx_w, type, k, rows);
+            ggml_format_name(w, "%s.%d", name, l);
+            return w;
+        };
+        const auto mm = [&](ggml_tensor * w, ggml_tensor * a) {
+            return ggml_mul_mat(ctx, w, ggml_rms_norm(ctx, a, 1e-6f));
+        };
+
+        for (int l = 0; l < layers; ++l) {
+            ggml_tensor * a = mm(weight(n_embd, 6144,   l, "w_n6144k2560"),  x);
+            ggml_tensor * b = mm(weight(6144,   n_embd, l, "w_n2560k6144"),  a);
+            ggml_tensor * c = mm(weight(n_embd, 640,    l, "w_n640k2560"),   b);
+            if (moe) {
+                ggml_tensor * we = ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q4_K, n_embd, 640, n_mats);
+                ggml_format_name(we, "w_exp.%d", l);
+                ggml_tensor * bn = ggml_reshape_3d(ctx, ggml_rms_norm(ctx, b, 1e-6f), n_embd, 1, n);
+                ggml_tensor * e  = ggml_mul_mat_id(ctx, we, bn, ids);
+                c = ggml_add(ctx, c, ggml_cont(ctx, ggml_view_2d(ctx, e, 640, n, e->nb[2], 0)));
+            }
+            ggml_tensor * d = mm(weight(640,    n_embd, l, "w_n2560k640"),   c);
+            ggml_tensor * f = mm(weight(n_embd, 10240,  l, "w_n10240k2560"), d);
+            x = ggml_add(ctx, d, ggml_view_2d(ctx, f, n_embd, n, f->nb[1], 0));
+        }
+        ggml_set_name(x, "out");
+        return x;
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -14573,6 +14653,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
+    // [lookahead] decode and verify widths, with and without a routed expert between the dense reads
+    for (int64_t n : {1, 5}) {
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 2, false));
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 2, true));
+    }
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -18857,6 +18942,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // [lookahead] the decode chain replayed from a captured graph, for a GGML_HIP_LOOKAHEAD on/off A/B
+    for (int64_t n : {1, 5}) {
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 6, false));
+        test_cases.emplace_back(new test_lookahead_chain(GGML_TYPE_Q8_0, n, 6, true));
+    }
 
     // [moe-grouped] DeepSeek V4.1 Flash expert shapes (384 experts, 6 used) at the token rows of 1-4 streams' verifies
     for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_MXFP4}) {
