@@ -829,6 +829,73 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 }
 
+// LLAMA_GRAPH_SIZE_DUMP=N: the N largest compute tensors of each reserved prompt graph, by name across layers, so
+// the term that limits a bigger -ub is visible without a device. Sizes, not liveness: the peak is below the sum.
+static void llama_graph_size_dump(ggml_cgraph * gf, uint32_t n_tokens) {
+    static const int n_top = [] {
+        const char * e = getenv("LLAMA_GRAPH_SIZE_DUMP");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (n_top <= 0) {
+        return;
+    }
+    struct entry {
+        std::string name;
+        ggml_op     op       = GGML_OP_NONE;
+        int         count    = 0;
+        size_t      max      = 0;
+        size_t      sum      = 0;
+        bool        is_input = false;
+    };
+    std::unordered_map<std::string, entry> by_name;
+    std::set<const ggml_tensor *> seen;
+    size_t total = 0;
+    auto add = [&](const ggml_tensor * t) {
+        if (t == nullptr || t->buffer != nullptr || t->data != nullptr || t->view_src != nullptr || !seen.insert(t).second) {
+            return;
+        }
+        std::string name = t->name;
+        const size_t dash = name.rfind('-');
+        if (dash != std::string::npos && dash + 1 < name.size() &&
+                name.find_first_not_of("0123456789", dash + 1) == std::string::npos) {
+            name.resize(dash);
+        }
+        if (name.empty()) {
+            name = std::string("(") + ggml_op_desc(t) + ")";
+        }
+        const size_t nb = ggml_nbytes(t);
+        entry & e = by_name[name];
+        e.name      = name;
+        e.op        = t->op;
+        e.count    += 1;
+        e.max       = std::max(e.max, nb);
+        e.sum      += nb;
+        e.is_input |= (t->flags & GGML_TENSOR_FLAG_INPUT) != 0;
+        total      += nb;
+    };
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        add(node);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            add(node->src[j]);
+        }
+    }
+    std::vector<entry> v;
+    v.reserve(by_name.size());
+    for (auto & kv : by_name) {
+        v.push_back(kv.second);
+    }
+    std::sort(v.begin(), v.end(), [](const entry & a, const entry & b) { return a.max > b.max; });
+    fprintf(stderr, "%s: [size-dump] n_tokens %u, %zu tensors, sum %.1f MiB (not the peak)\n", __func__, n_tokens,
+            seen.size(), total/1048576.0);
+    for (int i = 0; i < n_top && i < (int) v.size(); ++i) {
+        const entry & e = v[i];
+        fprintf(stderr, "%s: [size-dump] %-28s %-16s x%-4d max %9.1f MiB  %8.1f KiB/token  sum %9.1f MiB%s\n", __func__,
+                e.name.c_str(), ggml_op_name(e.op), e.count, e.max/1048576.0, e.max/1024.0/n_tokens, e.sum/1048576.0,
+                e.is_input ? "  input" : "");
+    }
+}
+
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> users;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
@@ -4111,6 +4178,10 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    if (gf && n_tokens > n_seqs) {
+        llama_graph_size_dump(gf, n_tokens);
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
