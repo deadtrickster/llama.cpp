@@ -14587,6 +14587,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, true,  512, n_tok, 256));
         }
     }
+    // the fused gate/up + GLU on the grouped kernel (GGML_CUDA_MOE_GROUPED_FUSE=1), the down after it
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        for (int n_tok : {4, 9, 16}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(t, GGML_TYPE_IQ3_XXS, 512, 256, 64, 6, n_tok));
+            test_cases.emplace_back(new test_moe_ffn_chain(t, GGML_TYPE_IQ3_XXS, 512, 256, 64, 6, n_tok, true));
+        }
+    }
 
     for (int out : {0, 1}) {
         for (int64_t n_rows : {1, 4, 9, 16, 64, 4096}) {

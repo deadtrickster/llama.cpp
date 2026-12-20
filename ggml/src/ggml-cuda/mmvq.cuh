@@ -7,6 +7,9 @@
 // [moe-grouped] token rows up to which GGML_CUDA_MOE_GROUPED runs a MUL_MAT_ID through MMVQ's grouped kernel, 0 = off
 int ggml_cuda_moe_grouped_nv_max_cols();
 
+// [moe-grouped] GGML_CUDA_MOE_GROUPED_FUSE=1: the grouped kernel also takes a fused gate/up + GLU past the per-pair limit
+bool ggml_cuda_moe_grouped_fuse_ok(const ggml_tensor * up);
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,

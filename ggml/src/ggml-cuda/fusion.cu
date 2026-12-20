@@ -204,7 +204,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool has_bi
     }
 
     if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
-        return false;
+        // the grouped kernel takes a fused gate/up when it takes the unfused MUL_MAT_IDs (GGML_CUDA_MOE_GROUPED_FUSE)
+        return !has_bias_or_scale && use_mul_mat_vec_q && ggml_cuda_moe_grouped_fuse_ok(tensor);
     }
 
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat_id
