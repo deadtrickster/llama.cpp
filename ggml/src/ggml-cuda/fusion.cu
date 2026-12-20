@@ -20,6 +20,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "norm-gated.cuh"
+#include "qsa-sel-fused.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2838,6 +2839,60 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     return j - i;
 }
 
+// GGML_HIP_QSA_SEL_FUSED: LIGHTNING_INDEXER -> TOP_K of its score in one pass that writes the score at the picks only.
+// Fuses when the score's other readers are ggml_internal_top_k_rows of this TOP_K, which read it at the picks alone.
+// 2: also log the first declines with the reason
+static int ggml_cuda_try_fuse_qsa_sel(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const int on = [] {
+        const char * e = getenv("GGML_HIP_QSA_SEL_FUSED");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (!on || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * li = cgraph->nodes[i];
+    ggml_tensor * tk = cgraph->nodes[i + 1];
+    if (li->op != GGML_OP_LIGHTNING_INDEXER) {
+        return 0;
+    }
+    static int n_said = 0;
+    auto decline = [&](const char * why) {
+        if (on >= 2 && n_said < 8) {
+            ++n_said;
+            GGML_LOG_INFO("%s: declined at %s: %s\n", __func__, li->name, why);
+        }
+        return 0;
+    };
+    if (tk->op != GGML_OP_TOP_K || tk->src[0] != li) {
+        return decline("the next node is not its TOP_K");
+    }
+    if (li->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return decline("the score is a graph output");
+    }
+    const int32_t uses = ggml_node_get_use_count(cgraph, i);
+    int found = 1;
+    for (int j = i + 2; j < cgraph->n_nodes && found < uses; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (n->src[s] != li) {
+                continue;
+            }
+            const char * id = ggml_internal_op_id(n);
+            if (s != 1 || n->src[0] != tk || id == nullptr || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                return decline("another node reads the score");
+            }
+            ++found;
+        }
+    }
+    if (found != uses) {
+        return decline("a reader of the score is outside this graph");
+    }
+    if (!ggml_cuda_qsa_sel_fused(*cuda_ctx, li, tk)) {
+        return decline("shape or route");
+    }
+    return 1;
+}
+
 // GGML_CUDA_NORM_GATE: RMS_NORM -> MUL(weight) -> UNARY(SIGMOID, z) -> MUL, qwen4exp's GDN output norm, in one kernel
 // (norm-gated.cu). Views between the weight MUL and the sigmoid are skipped, any other node declines. Default off.
 static int ggml_cuda_try_fuse_norm_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -3522,6 +3577,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
     if (int n = ggml_cuda_try_fuse_indexer_gather(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_qsa_sel(cuda_ctx, cgraph, i)) {
         return n;
     }
 
