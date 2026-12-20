@@ -222,9 +222,12 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
-    // whether split_equal puts every sequence of an embd_all batch whole into its ubatch: single, uncoupled
-    // sequences of equal length that fit n_ubatch together (DSpark draft blocks); LLAMA_EMBD_ALL_SPLIT_EQUAL=1
+    // whether an embd_all batch can be split into ubatches of whole sequences (split_whole): single, uncoupled
+    // sequences of equal length (DSpark draft blocks); LLAMA_EMBD_ALL_SPLIT_EQUAL=N, N > 1 caps a ubatch at N tokens
     bool embd_all_split_equal(uint32_t n_ubatch) const;
+
+    // ubatches of up to n_tokens_max tokens made of whole consecutive-id sequences of equal length
+    llama_ubatch split_whole(uint32_t n_tokens_max);
 
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
