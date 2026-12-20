@@ -2071,11 +2071,15 @@ static bool moe_grouped_launch(ggml_cuda_pool & pool,
         const int n_experts, const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ids_stride, const int warp_size, cudaStream_t stream) {
-    // GGML_CUDA_MOE_GROUPED_RPB=4: 4 weight rows per warp instead of 2
-    static const int rpb_env = []() {
-        const char * env = getenv("GGML_CUDA_MOE_GROUPED_RPB");
-        return env != nullptr && atoi(env) == 4 ? 4 : 2;
-    }();
+    // GGML_CUDA_MOE_GROUPED_RPB=4|8: weight rows per warp (default 2); GGML_CUDA_MOE_GROUPED_RPB_SHORTK the same for a
+    // matrix of at most 16 quant blocks per row (the down projection), where a warp has few loads in flight
+    static const auto rpb_of = [](const char * name) {
+        const char * env = getenv(name);
+        const int v = env != nullptr ? atoi(env) : 0;
+        return v == 4 || v == 8 ? v : 0;
+    };
+    static const int rpb_all   = rpb_of("GGML_CUDA_MOE_GROUPED_RPB");
+    static const int rpb_short = rpb_of("GGML_CUDA_MOE_GROUPED_RPB_SHORTK");
     // GGML_CUDA_MOE_GROUPED_NC=4|8: the widest pair pass; an expert with more pairs runs further passes
     static const int nc_cap = []() {
         const char * env = getenv("GGML_CUDA_MOE_GROUPED_NC");
@@ -2083,7 +2087,8 @@ static bool moe_grouped_launch(ggml_cuda_pool & pool,
         return v <= 4 ? 4 : v <= 8 ? 8 : MOE_GROUPED_MAX_COLS;
     }();
     constexpr int nwarps         = 4;
-    const int rows_per_block_rt = nrows_x % rpb_env == 0 ? rpb_env : 2;
+    const int  rpb_want          = rpb_short != 0 && (int) (ncols_x / ggml_blck_size(type)) <= 16 ? rpb_short : rpb_all;
+    const int  rows_per_block_rt = rpb_want != 0 && nrows_x % rpb_want == 0 ? rpb_want : 2;
     const int P = nchannels_dst * (int) ncols_dst;
     if (P > MOE_GROUPED_PREP_NT || nrows_x % 2 != 0 || n_experts <= 0 ||
         (size_t) n_experts * sizeof(int) > 32768) {
@@ -2118,7 +2123,9 @@ static bool moe_grouped_launch(ggml_cuda_pool & pool,
         }
     };
     auto run = [&](auto nc) {
-        if (rows_per_block_rt == 4) {
+        if (rows_per_block_rt == 8) {
+            run_rpb(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{});
+        } else if (rows_per_block_rt == 4) {
             run_rpb(nc, std::integral_constant<int, 4>{});
         } else {
             run_rpb(nc, std::integral_constant<int, 2>{});
