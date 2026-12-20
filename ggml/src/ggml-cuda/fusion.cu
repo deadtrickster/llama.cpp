@@ -3279,7 +3279,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     n_match++;
                     n_declined += !sa_ranges_ok;
                     if (n_match % 256 == 0) {
-                        GGML_LOG_INFO("moe shexp add: %ld matched, %ld declined by the range check (last: %lld tokens)\n",
+                        fprintf(stderr, "moe shexp add: %ld matched, %ld declined by the range check (last: %lld tokens)\n",
                                       n_match, n_declined, (long long) sa.add->ne[1]);
                     }
                 }
