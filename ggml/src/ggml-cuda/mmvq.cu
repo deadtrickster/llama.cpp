@@ -383,6 +383,21 @@ int ggml_cuda_moe_grouped_nv_max_cols() {
     return ggml_cuda_moe_grouped_nv() ? n : 0;
 }
 
+bool ggml_cuda_moe_grouped_fuse_ok(const ggml_tensor * up) {
+    static const bool on = []() {
+        const char * env = getenv("GGML_CUDA_MOE_GROUPED_FUSE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    const ggml_tensor * src0 = up->src[0];
+    const ggml_tensor * src1 = up->src[1];
+    const ggml_tensor * ids  = up->src[2];
+    // the conditions under which ggml_cuda_mul_mat_id sends an unfused MUL_MAT_ID to the grouped kernel
+    return on && up->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_NVFP4 &&
+        src1->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && up->ne[2] <= ggml_cuda_moe_grouped_nv_max_cols() &&
+        up->ne[2] >= ggml_cuda_moe_grouped_nv_min_cols() && ids->ne[0]*up->ne[2] <= 256 && src0->ne[1] % 4 == 0 &&
+        src0->ne[2] <= 8192;
+}
+
 static bool ggml_cuda_moe_grouped() {
     static const bool on = []() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -2146,10 +2161,21 @@ static bool moe_grouped_launch(ggml_cuda_pool & pool,
         const int n_experts, const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ids_stride, const int warp_size, cudaStream_t stream) {
-    constexpr int rows_per_block = 2;
+    // GGML_CUDA_MOE_GROUPED_RPB=4: 4 weight rows per warp instead of 2
+    static const int rpb_env = []() {
+        const char * env = getenv("GGML_CUDA_MOE_GROUPED_RPB");
+        return env != nullptr && atoi(env) == 4 ? 4 : 2;
+    }();
+    // GGML_CUDA_MOE_GROUPED_NC=4|8: the widest pair pass; an expert with more pairs runs further passes
+    static const int nc_cap = []() {
+        const char * env = getenv("GGML_CUDA_MOE_GROUPED_NC");
+        const int v = env != nullptr ? atoi(env) : MOE_GROUPED_MAX_COLS;
+        return v <= 4 ? 4 : v <= 8 ? 8 : MOE_GROUPED_MAX_COLS;
+    }();
     constexpr int nwarps         = 4;
+    const int rows_per_block_rt = nrows_x % rpb_env == 0 ? rpb_env : 2;
     const int P = nchannels_dst * (int) ncols_dst;
-    if (P > MOE_GROUPED_PREP_NT || nrows_x % rows_per_block != 0 || n_experts <= 0 ||
+    if (P > MOE_GROUPED_PREP_NT || nrows_x % 2 != 0 || n_experts <= 0 ||
         (size_t) n_experts * sizeof(int) > 32768) {
         return false;
     }
@@ -2168,22 +2194,31 @@ static bool moe_grouped_launch(ggml_cuda_pool & pool,
     moe_grouped_prep<<<1, MOE_GROUPED_PREP_NT, n_experts * sizeof(int), stream>>>(ids, nchannels_dst, (int) ncols_dst,
         (int) ids_stride, nch_y, stride_channel_y, stride_col_y, stride_channel_dst, stride_col_dst, n_experts,
         info, used_expert, pair_base, pair_y, pair_dst, skip_dst);
-    const dim3 grid((nrows_x + rows_per_block*nwarps - 1) / (rows_per_block*nwarps), P);
     const dim3 block(warp_size, nwarps);
-    auto run = [&](auto nc) {
-        constexpr int NC = decltype(nc)::value;
+    auto run_rpb = [&](auto nc, auto rpb) {
+        constexpr int NC  = decltype(nc)::value;
+        constexpr int RPB = decltype(rpb)::value;
+        const dim3 grid((nrows_x + RPB*nwarps - 1) / (RPB*nwarps), P);
         if (fusion.gate != nullptr) {
-            mul_mat_vec_q_moe_grouped<type, rows_per_block, nwarps, true, NC><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
+            mul_mat_vec_q_moe_grouped<type, RPB, nwarps, true, NC><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
                 pair_base, pair_y, pair_dst, skip_dst, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x);
         } else {
-            mul_mat_vec_q_moe_grouped<type, rows_per_block, nwarps, false, NC><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
+            mul_mat_vec_q_moe_grouped<type, RPB, nwarps, false, NC><<<grid, block, 0, stream>>>(vx, vy, info, used_expert,
                 pair_base, pair_y, pair_dst, skip_dst, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_channel_x);
         }
     };
+    auto run = [&](auto nc) {
+        if (rows_per_block_rt == 4) {
+            run_rpb(nc, std::integral_constant<int, 4>{});
+        } else {
+            run_rpb(nc, std::integral_constant<int, 2>{});
+        }
+    };
     // most experts take one or two tokens, so a narrow pass wastes no registers; NC 16 only for a wide batch
-    if (ncols_dst <= 4) {
+    const int nc_need = std::min((int) ncols_dst, nc_cap);
+    if (nc_need <= 4) {
         run(std::integral_constant<int, 4>{});
-    } else if (ncols_dst <= 8) {
+    } else if (nc_need <= 8) {
         run(std::integral_constant<int, 8>{});
     } else {
         run(std::integral_constant<int, MOE_GROUPED_MAX_COLS>{});

@@ -6259,6 +6259,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 100, false, true));
+    // the fused gate/up + GLU on the grouped kernel (GGML_CUDA_MOE_GROUPED_FUSE=1), the down after it
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        for (int n_tok : {4, 9, 16}) {
+            test_cases.emplace_back(new test_moe_ffn_chain(t, GGML_TYPE_IQ3_XXS, 512, 256, 64, 6, n_tok));
+            test_cases.emplace_back(new test_moe_ffn_chain(t, GGML_TYPE_IQ3_XXS, 512, 256, 64, 6, n_tok, true));
+        }
+    }
     // the top-k mask selection feeding flash attention, whose sparse index list may come from the selection
     test_cases.emplace_back(new test_flash_attn_ext_top_k());
     test_cases.emplace_back(new test_flash_attn_ext_top_k(256, 256, 8, 1, 3));
