@@ -701,6 +701,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
+        // [moe-grouped] past the per-pair MMVQ limit, the grouped kernel instead of MMQ (GGML_CUDA_MOE_GROUPED)
+        if (ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                ne2 <= ggml_cuda_moe_grouped_nv_max_cols() && src0->type != GGML_TYPE_NVFP4 &&
+                ids->ne[0]*ne2 <= 256 && src0->ne[1] % 2 == 0 && src0->ne[2] <= 8192) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, nullptr);
+            return false;
+        }
+
         if (ggml_cuda_moe_f16_ok(dst, cc)) {
             ggml_cuda_mul_mat_id_moe_f16(ctx, dst);
             return false;

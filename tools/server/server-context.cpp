@@ -7094,6 +7094,48 @@ private:
             return nullptr;
         }
 
+        // [seq-pack-all] whatever path seated the task (an LRU seat, a re-seat, a weak match), an id that splits the
+        // running ones moves before the task starts: its sequence goes through the prompt cache to a free id beside
+        // them, or the task takes a fresh id there. The rest of a split costs a second ubatch every round
+        if (params_base.seq_pack_all && task.id_slot == -1 && ret->bound() && !seq_id_packs(ret->seq_id)) {
+            llama_seq_id to = -1;
+            for (uint32_t c = 0; c < seq_ceiling(); ++c) {
+                if ((llama_seq_id) c != seq_id_reserved && seq_by_id(c) == nullptr && seq_id_packs(c)) {
+                    to = c;
+                    break;
+                }
+            }
+            if (to < 0) {
+                for (auto * e : seq_evictable()) {
+                    if (e->slot != ret && e->seq_id != seq_id_reserved && seq_id_packs(e->seq_id)) {
+                        const llama_seq_id id = e->seq_id;
+                        if (seq_evict(*e, /*force*/ false, "[seq-pack-all] to free an id beside the running ones")) {
+                            to = id;
+                        }
+                        break;
+                    }
+                }
+            }
+            server_sequence * cur = seq_by_id(ret->seq_id);
+            if (to >= 0 && cur != nullptr && !seq_running(*cur) && !cur->offloaded() && !cur->mid_flight() && !seq_installing(*cur)) {
+                const llama_seq_id from = cur->seq_id;
+                const bool had_tokens = !seq_prompt(*cur).tokens.empty();
+                if (!had_tokens || seq_evict(*cur, /*force*/ false, "[seq-pack-all] its id splits the running ones")) {
+                    if (ret->bound()) {
+                        ret->seat_release();
+                    }
+                    if (seq_new_for(*ret, "[seq-pack-all] an id beside the running ones") != nullptr) {
+                        SLT_INF(*ret, "[seq-pack-all] sequence %d split the running ids: the task runs on id %d%s\n",
+                                from, ret->seq_id, had_tokens ? " (its state went through the prompt cache)" : "");
+                        update_cache = false;
+                    } else {
+                        SLT_ERR(*ret, "%s", "[seq-pack-all] no id after the move\n");
+                        return nullptr;
+                    }
+                }
+            }
+        }
+
         if (ret && io) {
             io->update_cache = update_cache;
             io->f_keep_sel   = f_keep_sel;
@@ -11074,6 +11116,16 @@ private:
         // [spec-group-depth] one draft depth for every generating sequence, so the verify ubatch never splits
         const int32_t group_depth = spec && params_base.speculative.draft.group_depth ? group_pick_depth() : -1;
 
+        // [spec-copy] a lone generating sequence may verify a copy past the group's depth: no other sequence's
+        // rows share its ubatch, so a longer verify splits nothing
+        int32_t n_generating = 0;
+        const bool spec_copy = spec && common_speculative_has_copy(spec.get());
+        if (spec_copy) {
+            for (const auto & slot : slots) {
+                n_generating += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -11102,6 +11154,8 @@ private:
                 // [draft-state] a seat restored without its draft drafts nothing: every proposal over the hole in
                 // its draft KV is rejected, so the call is the only cost speculation still has (see prompt_load)
                 int n_draft_max = slot.spec_off ? 0 : slot.get_n_draft_max();
+                const int n_draft_copy = spec_copy && n_generating == 1 ?
+                    std::min(n_draft_max, params_base.speculative.copy.n_max) : -1;
 
                 // [spec-adaptive] and the cap this sequence's recent acceptance earned (0 = uncapped)
                 if (n_draft_max > 0 && slot.spec_adapt_cap > 0) {
@@ -11165,12 +11219,33 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        common_speculative_get_draft_params(spec.get(), slot.seq_id).n_max_copy = n_draft_copy;
 
                         drafting.push_back(&slot);
                     }
                 }
             }
         });
+
+        // [seq-split] rounds whose generating ids are not one consecutive range run as more than one ubatch
+        if (generating.size() > 1 && !params_base.kv_unified) {
+            llama_seq_id lo = INT32_MAX, hi = -1;
+            for (const auto * g : generating) {
+                lo = std::min(lo, g->seq_id);
+                hi = std::max(hi, g->seq_id);
+            }
+            if (hi - lo + 1 != (llama_seq_id) generating.size()) {
+                static uint64_t n_split = 0;
+                if (n_split++ % 256 == 0) {
+                    std::string ids;
+                    for (const auto * g : generating) {
+                        ids += string_format(" %d", g->seq_id);
+                    }
+                    SRV_INF("[seq-split] %llu round(s) so far with split generating ids, now:%s\n",
+                            (unsigned long long) n_split, ids.c_str());
+                }
+            }
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
@@ -13245,6 +13320,7 @@ private:
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.seq_id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_set_prediction(spec.get(), slot.seq_id, slot.task->params.prediction);
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
