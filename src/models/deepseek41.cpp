@@ -402,6 +402,20 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         const int64_t n_blk = cand_pin->ne[0];
         const int64_t bs    = model.hparams.dsv41_cand_block_size;
         GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) ubatch->n_tokens);
+        // [input-threads] a host buffer is filled in place by row ranges, see llama_input_threads()
+        if (const int n_threads = llama_input_threads(); n_threads > 0 && ggml_backend_buffer_is_host(cand_pin->buffer)) {
+            float * data = (float *) cand_pin->data;
+            llama_parallel_rows(ubatch->n_tokens, n_threads, [&](int64_t r0, int64_t r1) {
+                std::fill_n(data + r0*n_blk, (r1 - r0)*n_blk, 0.0f);
+                for (int64_t i = r0; i < r1; ++i) {
+                    const int64_t nv = plan.n_visible[i];
+                    if (nv > 0) {
+                        GGML_ASSERT((nv - 1)/bs < n_blk);
+                        data[i*n_blk + (nv - 1)/bs] = 1e30f;
+                    }
+                }
+            });
+        } else {
         std::vector<float> pin(n_blk*ubatch->n_tokens, 0.0f);
         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
             const int64_t nv = plan.n_visible[i];
@@ -411,6 +425,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             }
         }
         ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
+        }
     }
 
     llama_hp_lap(hp_t, "keep+cand_pin");
