@@ -1,3 +1,4 @@
+#include <array>
 #include <deque>
 #include <list>
 #include <map>
@@ -1286,6 +1287,10 @@ struct server_slot {
     // divided by the steps that ran at another depth, so the two counters travel together
     std::vector<uint64_t> n_draft_pos_attempt;
 
+    // [spec-group-depth] decayed per-position offers and acceptances, for the depth the whole group drafts at
+    std::vector<float> gd_att;
+    std::vector<float> gd_acc;
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
     // [metrics-live] called from print_timings_tg() with the window of generation
@@ -1372,6 +1377,8 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        gd_att.clear();
+        gd_acc.clear();
         next_yield_at = 0;
         n_gen_floor   = 0;
         t_last_chunk_ms = 0;
@@ -11343,6 +11350,9 @@ private:
             }
         }
 
+        // [spec-group-depth] one draft depth for every generating sequence, so the verify ubatch never splits
+        const int32_t group_depth = spec && params_base.speculative.draft.group_depth ? group_pick_depth() : -1;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -11380,6 +11390,10 @@ private:
                 // [--spec-cost-depth] and the depth this seat can afford at the shape its rounds run at
                 if (n_draft_max > 0 && params_base.speculative.draft.cost_depth_max > 0) {
                     n_draft_max = cost_pick_depth(slot, n_draft_max);
+                }
+
+                if (n_draft_max > 0 && group_depth >= 0) {
+                    n_draft_max = std::min(n_draft_max, group_depth);
                 }
 
                 // [spec-group-rows] and its share of the group's verify rows: rows/k each, the remainder to the first
@@ -13144,6 +13158,88 @@ private:
         return best;
     }
 
+    // [spec-group-depth] the depth d that maximises the group's expected tokens per round over the round's price
+    // c0 + c_row * (rows - 1) + c_draft * k, rows = k * (d + 1), d = 0 skipping the draft pass. A sequence's
+    // expectation is 1 + the sum of its per-position survival. A sequence without a measured window drafts at the
+    // full depth, and so does every 16th round at depth 0, so acceptance keeps being measured
+    int32_t group_pick_depth() {
+        int32_t n_max = INT32_MAX;
+        std::vector<const server_slot *> gen;
+        for (const auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.spec_off) {
+                continue;
+            }
+            const int32_t m = slot.get_n_draft_max();
+            if (m <= 0) {
+                continue;
+            }
+            n_max = std::min(n_max, std::min(m, common_speculative_n_max(spec.get())));
+            gen.push_back(&slot);
+        }
+        if (gen.empty()) {
+            return -1;
+        }
+        for (const auto * s : gen) {
+            if (s->gd_att.empty() || s->gd_att[0] < 4.0f) {
+                return n_max;
+            }
+        }
+
+        static const std::array<double, 3> c = [] {
+            std::array<double, 3> v = { 15.0, 2.9, 2.3 };
+            if (const char * e = getenv("LLAMA_SPEC_GROUP_COST")) {
+                sscanf(e, "%lf,%lf,%lf", &v[0], &v[1], &v[2]);
+            }
+            return v;
+        }();
+
+        std::vector<double> expect(n_max + 1, 0.0);
+        for (const auto * s : gen) {
+            double reach = 1.0;
+            double ratio = 1.0;
+            expect[0] += 1.0;
+            double e = 1.0;
+            for (int32_t d = 1; d <= n_max; ++d) {
+                const size_t i = d - 1;
+                // a position offered too rarely to measure keeps the previous position's rate, a little lower
+                if (i < s->gd_att.size() && s->gd_att[i] >= 1.0f) {
+                    ratio = std::min(1.0, (double) s->gd_acc[i] / s->gd_att[i]);
+                } else {
+                    ratio *= 0.9;
+                }
+                reach *= ratio;
+                e += reach;
+                expect[d] += e;
+            }
+        }
+
+        const int32_t k = (int32_t) gen.size();
+        int32_t best = n_max;
+        double  best_score = -1.0;
+        for (int32_t d = 0; d <= n_max; ++d) {
+            const double cost  = c[0] + c[1] * (k * (d + 1) - 1) + (d > 0 ? c[2] * k : 0.0);
+            const double score = expect[d] / cost;
+            if (score > best_score) {
+                best_score = score;
+                best = d;
+            }
+        }
+
+        if (best == 0 && ++gd_zero_rounds % 16 == 0) {
+            best = n_max;
+        }
+        if (best != gd_last || k != gd_last_k) {
+            SRV_INF("[spec-group-depth] %d generating: depth %d -> %d (expected %.2f tok over %.1f ms)\n", k, gd_last, best,
+                    expect[best], c[0] + c[1] * (k * (best + 1) - 1) + (best > 0 ? c[2] * k : 0.0));
+            gd_last   = best;
+            gd_last_k = k;
+        }
+        return best;
+    }
+    int32_t gd_zero_rounds = 0;
+    int32_t gd_last        = -1;
+    int32_t gd_last_k      = 0;
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -13700,6 +13796,17 @@ private:
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
+            }
+
+            if (params_base.speculative.draft.group_depth) {
+                const size_t n_pos = n_accepted_per_pos.size();
+                slot.gd_att.resize(n_pos, 0.0f);
+                slot.gd_acc.resize(n_pos, 0.0f);
+                const size_t n_acc = std::min(n_accepted, n_draft);
+                for (size_t i = 0; i < n_pos; ++i) {
+                    slot.gd_att[i] = slot.gd_att[i] * 0.95f + (i < n_draft ? 1.0f : 0.0f);
+                    slot.gd_acc[i] = slot.gd_acc[i] * 0.95f + (i < n_acc ? 1.0f : 0.0f);
+                }
             }
 
             if (params_base.speculative.draft.cost_depth_max > 0) {
