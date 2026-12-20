@@ -3353,6 +3353,8 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         int32_t      offer    = 0;
         int32_t      n_last   = 0;
         int32_t      cooldown = 0;
+        int32_t      ctx_cooldown = 0; // rounds without context matches after a context copy failed
+        bool         last_ctx     = false;
     };
 
     std::vector<seq_state> seqs;
@@ -3384,9 +3386,10 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         auto & s = seqs[seq_id];
         s.idx_ctx.clear();
         s.ctx.clear();
-        s.offer    = params.n_first;
-        s.n_last   = 0;
-        s.cooldown = 0;
+        s.offer        = params.n_first;
+        s.n_last       = 0;
+        s.cooldown     = 0;
+        s.ctx_cooldown = 0;
     }
 
     void set_prediction(llama_seq_id seq_id, const llama_tokens & pred) override {
@@ -3451,6 +3454,9 @@ struct common_speculative_impl_copy : public common_speculative_impl {
             s.cooldown--;
             return;
         }
+        if (s.ctx_cooldown > 0) {
+            s.ctx_cooldown--;
+        }
 
         const uint64_t k = index::key(s.ctx[n - 3], s.ctx[n - 2], s.ctx[n - 1]);
 
@@ -3478,7 +3484,10 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         if (!s.pred.empty()) {
             scan(s.idx_pred, s.pred, 3, s.pred.size());
         }
-        if (params.from_prompt) {
+        // a group verifies at the drafter's depth, where a context match has little to gain over the drafter and a
+        // false one costs every stream its round: only the prediction there
+        const bool alone = dp.n_max_copy > 0;
+        if (params.from_prompt && alone && s.ctx_cooldown == 0) {
             scan(s.idx_ctx, s.ctx, params.min_match, n);
         }
         if (best_src == nullptr) {
@@ -3496,7 +3505,8 @@ struct common_speculative_impl_copy : public common_speculative_impl {
             return;
         }
         dp.result->assign(best_src->begin() + best_q, best_src->begin() + best_q + len);
-        s.n_last = len;
+        s.n_last   = len;
+        s.last_ctx = best_src == &s.ctx;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -3524,6 +3534,9 @@ struct common_speculative_impl_copy : public common_speculative_impl {
             s.offer = std::max<int32_t>(params.n_first / 2, n_accepted + 1);
             if (n_accepted == 0) {
                 s.cooldown = 4;
+            }
+            if (s.last_ctx && 2*n_accepted < s.n_last) {
+                s.ctx_cooldown = 16;
             }
         }
         s.n_last = 0;
