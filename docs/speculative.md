@@ -265,6 +265,21 @@ Example Video:
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
 
+## Draft policies (`[spec-policy]`, default off)
+
+Environment flags. The math is in `common/spec-policy.cpp` and tested by `tests/test-spec-policy.cpp`; the server
+wiring by `tools/server/tests/unit/test_spec_policy.py`.
+
+| flag | what it does |
+|---|---|
+| `LLAMA_SPEC_COPY_AGREE=N` | With `--spec-copy`, a context match of at least N tokens (3-4) replaces the drafter's draft when its first token equals the drafter's first and it is longer. Lone generating sequence only. |
+| `LLAMA_SPEC_ADAPT=window,thresh,serial` (`1` = `32,0.35,64`) | A window of `window` drafted rounds that accepts under `thresh` of its drafted tokens decodes serially for `serial` tokens. Lone generating sequence only. |
+| `LLAMA_SPEC_CTRL=1` | Draft depth per round by expected tokens per ms. Survival per token comes from the drafter's confidence through `sigmoid(a logit(g) + b + c j)`, corrected online per position and confidence bin. Cost comes from verify times measured by rows (a line per context bucket) and draft-step times. MTP decides step by step; block drafters (DFlash family, DSpark) and draft models cut after drafting. Several drafting sequences share one depth. One round in 32 verifies the whole draft. |
+| `LLAMA_SPEC_CTRL_PRIOR=a,b,c` | Survival prior, default `0.68,-0.10,-0.045`. |
+| `LLAMA_SPEC_CTRL_COST=c0,c_row,c_draft[,1]` | Cost prior in ms, default `40,5.5,1.9`. A trailing `1` pins it and ignores measurements. |
+| `LLAMA_DSPARK_GREEDY_CONF=1` | The DSpark graph packs the argmax probability beside each greedy token so `LLAMA_SPEC_CTRL` has a confidence. Adds a softmax over the vocab per block position. |
+| `LLAMA_SPEC_COPY_WIDE=N` | Copies verify up to N tokens (with `--spec-copy-n-max` at least N, at most 128). The offer stops at 16. Longer copies need a 16-token match and 3 full accepts in a row, and take the length from {15,31,63,95,127} with the most expected tokens per verify ms. |
+
 ## Command-Line Options
 
 If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
