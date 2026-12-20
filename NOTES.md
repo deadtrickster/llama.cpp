@@ -439,3 +439,75 @@ catches up after the prefill. Prefill alone is unchanged: 36k 3011-3073, 142k 25
   between streams, or a gathered stream view in the DSV4 graph, would fix it). A group-wide draft depth chosen from
   acceptance (equal depth for all, so the ubatch stays whole) would win 10-50% for prose at 3 streams. A 4th seat
   needs VRAM (CUDA1 has 1.1 GB).
+
+## Integration (fleet-int, 2026-12-20)
+
+`ik/fleet-int` = origin/glm-all `e4496fde1` + `ik/strix-mtp` at `fdb4d9353` (Strix rel20-23, shard cache, write-through
+staging) + `ik/ds-prefill-offload` at `7d907c137`. Worktree `/build/tmp/fleet-int`, deploy copy `deploy-1`
+(`448b521b0`), harness `/build/tmp/fleet-int-bench`.
+
+### Merge resolutions (`723e42eae`)
+
+- `generate_cu_files.py`: ncols2 16/32 instances for head sizes 192, 256, 320, 512 and 576. strix-mtp added 256 (Qwen
+  QSA), ds-prefill added 512 (DeepSeek); both kept.
+- `llama-context.cpp`: strix-mtp's phase timers (`phase(acc.t_*)`, `dtime.mark`) and ds-prefill's host-time profile
+  (`hp_lap`, `hp_us`) both kept. The offload profile reads `sched_cur()`, not `sched.get()`, since strix-mtp can
+  switch schedulers.
+- `server-context.cpp`: strix-mtp's segment loop wins. ds-prefill's no-sliver batch-start rule moved to the segment
+  start (`ckpt_at_seg_start`), and its in-batch due check (`is_checkpoint_due_in_batch`) is kept. The preamble entry
+  save from strix-mtp stays.
+- Fixes after the merge: `699f65d6c` (the HIP-only F32 split kernel left out of CUDA builds), `fc72f4b49`
+  (`test-cache-pack` links cache-vfs), `e044de83e` (the prompt batch debug line the schedule tests read), `448b521b0`
+  (tip cut tests set `LLAMA_SERVER_CKPT_UB_TAIL`).
+
+### `LLAMA_SERVER_CKPT_UB_TAIL`
+
+strix-mtp `00db7d036` drops the `4 + n_ubatch` tip checkpoint when the checkpoint grid is on and there are no
+in-pass snapshots: the grid already bounds the depth, and the extra cut is a weight-bound pass per prompt.
+deploy-13 still cuts it. `LLAMA_SERVER_CKPT_UB_TAIL=1` keeps it, so the DeepSeek prompt schedule and the restored
+checkpoint depths stay as deploy-13 has them. Without it DeepSeek runs one ubatch fewer per prompt, and the deepest
+restorable checkpoint sits 30 tokens from the tip instead of `n_ubatch + 4`. That has not been measured here.
+
+### Checks
+
+- restore-equivalence 14/14. Cache-tier and DS suites: 109 passed, 3 failed, and the same 3 fail on both parents.
+  test-backend-ops passes on CUDA0 and CUDA2 (FLASH_ATTN_EXT hsk=512 with and without `GGML_CUDA_FA_D512_NCOLS2=16`,
+  TOPK_MOE, MUL_MAT_ID, ARGSORT, TOP_K). HIP gfx1151 and gfx1201 compile.
+
+### Results (`:8090` production deploy-13 = A, `:8091` trials; tok/s, two reps per row unless stated)
+
+B = deploy-1 with production flags + `LLAMA_SERVER_CKPT_UB_TAIL=1`. C = B + `--cache-tip-records`,
+`LLAMA_STATE_BUF_PIN_MIB=4096`, `LLAMA_WT_PROF=1`.
+
+| | A deploy-13 | B fleet-int | C fleet-int + tip/pin |
+|---|---|---|---|
+| gate / gate2 | caf87a5cbc6d / 7dafc97b1cc7 | same | same |
+| gate2 top-5 | `-`:-0.0215 Here:-4.4331 1:-4.8168 #:-7.0497 Based:-7.8663 | same | same |
+| single code / prose / ru (warm runs) | 144-145 / 87-93 / 100-104 | 152 / 87-93 / 100-104 | 149-151 / 84-92 / 100-104 |
+| conc 1 / 2 / 3 code | 141-151 / 200-201 / 211-213 | 142-151 / 200-201 / 212-235 | 141-151 / 199-200 / 211-234 |
+| conc 1 / 2 / 3 prose | 97-100 / 125-127 / 124-130 | 96-102 / 124-131 / 131 | 97-101 / 122-131 / 130-131 |
+| conc 1 / 2 / 3 mix | 144-148 / 154-155 / 134-135 | 144-151 / 156-157 / 134-137 | 143-149 / 147-154 / 132-134 |
+| decode during a 30k prefill (chunks/s, max gap) | 17.6-17.7, 1.50-1.73 s | 16.3-18.0, 1.51-1.65 s | 17.1-17.4, 1.51-1.63 s |
+| prefill 36k / 142k | 3016-3095 / 2619 | 3045-3095 / 2609 | 3014-3096 / 2596 |
+| wear (MiB/token) | 0.0036 | 0.0035 | 0.0032 |
+| `failed to restore` | 0 | 0 | 0 |
+
+- The model key stays `deepseek_v4.1_flash-0ed66b20f0342121` (C indexed 152 entries, deployed load 158).
+- Greedy text of a stream batched with two others differs from the same prompt alone on all three (batched matmul
+  rounding), as before.
+- Restore check (`rc.py`: a 7.5k prompt saved, restart, the same prompt restored from the 7496-token checkpoint):
+  A text same, top-5 tail order differs (max |dlogprob| 1.68). C text same (0.85). B and one earlier C run: text
+  differs at token 19, which is a three-way tie (` killing` -1.32 to -1.45, ` can` -1.23 to -1.53, ` /` -1.58 to
+  -1.70 across loads). The first answer of the prompt is not stable across loads either, so the check cannot tell
+  these builds apart. A better restore check needs a prompt without near-ties.
+- Reply-end staging: DeepSeek has no row groups, so write-through is off, and there is no `wrote through` or
+  `wt-prof` line to read. Tip records wrote 0 MiB in C. All of C's disk writes were the idle trigger (1057.9 MiB),
+  plus 49 MiB at shutdown.
+
+### Decisions
+
+- Deployed `zz-fleet.conf`: deploy-1, `LLAMA_SERVER_CKPT_UB_TAIL=1`, `--cache-tip-records`,
+  `LLAMA_STATE_BUF_PIN_MIB=4096`, `LLAMA_WT_PROF=1`. It sorts after `zz-dsx-decode.conf`, which is untouched. Gates
+  match deploy-13 when the server is idle, with 0 `failed to restore`. Rollback: remove `zz-fleet.conf`,
+  daemon-reload, restart.
+- strix-mtp from `9cc002e29` on (rel24) is not merged. Another agent is still working on it.
