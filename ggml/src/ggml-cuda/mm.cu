@@ -495,6 +495,32 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+// a skinny F32 MUL_MAT (at most 32 columns) of a context marked f32_skinny_mmvf runs on MMVF in chunks of 8 columns
+static bool ggml_cuda_f32_skinny_mmvf(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                      ggml_tensor * dst, int cc, int warp_size) {
+    const int64_t n = src1->ne[1];
+    if (!ctx.f32_skinny_mmvf || src0->type != GGML_TYPE_F32 || n > 32 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
+            ggml_get_src_scale(dst, 0) != nullptr ||
+            !ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, 1, false, 1)) {
+        return false;
+    }
+    for (int64_t j = 0; j < n; j += MMVF_MAX_BATCH_SIZE) {
+        const int64_t c = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, n - j);
+        ggml_tensor s1 = *src1;
+        ggml_tensor d  = *dst;
+        s1.ne[1] = c;
+        s1.data  = (char *) src1->data + j * src1->nb[1];
+        s1.nb[2] = s1.nb[3] = s1.nb[1] * c;
+        d.ne[1]  = c;
+        d.data   = (char *) dst->data + j * dst->nb[1];
+        d.nb[2]  = d.nb[3] = d.nb[1] * c;
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
+    }
+    return true;
+}
+
 static bool ggml_cuda_skinny_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                    ggml_tensor * dst, int cc, int warp_size) {
     static const size_t max_bytes = [] {
@@ -647,6 +673,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (ggml_cuda_mul_mat_f32_skinny(ctx, src0, src1, dst)) {
+        return false;
+    }
+    if (ggml_cuda_f32_skinny_mmvf(ctx, src0, src1, dst, cc, warp_size)) {
         return false;
     }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
