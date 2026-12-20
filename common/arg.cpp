@@ -2816,6 +2816,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_STATE_BUF_POOL_MAX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--slots-live-ms"}, "N",
+        string_format("[fast-read] rebuild the per-slot JSON that /slots answers with while the loop is busy at most every "
+            "N ms instead of after every loop pass; a slot starting or finishing still rebuilds it. 0 = every pass (default: %d)",
+            params.slots_live_ms),
+        [](common_params & params, int value) {
+            params.slots_live_ms = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_SLOTS_LIVE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--state-buf-pool-idle-seconds"}, "N",
         string_format("[state-buf-pool] a freed state-buffer slab that no save has reused for N seconds is unmapped "
             "back to the OS, whatever the byte cap. 0 = off (default: %d)", params.state_buf_pool_idle_s),
