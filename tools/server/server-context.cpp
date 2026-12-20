@@ -7312,6 +7312,48 @@ private:
             return nullptr;
         }
 
+        // [seq-pack-all] whatever path seated the task (an LRU seat, a re-seat, a weak match), an id that splits the
+        // running ones moves before the task starts: its sequence goes through the prompt cache to a free id beside
+        // them, or the task takes a fresh id there. The rest of a split costs a second ubatch every round
+        if (params_base.seq_pack_all && task.id_slot == -1 && ret->bound() && !seq_id_packs(ret->seq_id)) {
+            llama_seq_id to = -1;
+            for (uint32_t c = 0; c < seq_ceiling(); ++c) {
+                if ((llama_seq_id) c != seq_id_reserved && seq_by_id(c) == nullptr && seq_id_packs(c)) {
+                    to = c;
+                    break;
+                }
+            }
+            if (to < 0) {
+                for (auto * e : seq_evictable()) {
+                    if (e->slot != ret && e->seq_id != seq_id_reserved && seq_id_packs(e->seq_id)) {
+                        const llama_seq_id id = e->seq_id;
+                        if (seq_evict(*e, /*force*/ false, "[seq-pack-all] to free an id beside the running ones")) {
+                            to = id;
+                        }
+                        break;
+                    }
+                }
+            }
+            server_sequence * cur = seq_by_id(ret->seq_id);
+            if (to >= 0 && cur != nullptr && !seq_running(*cur) && !cur->offloaded() && !cur->mid_flight() && !seq_installing(*cur)) {
+                const llama_seq_id from = cur->seq_id;
+                const bool had_tokens = !seq_prompt(*cur).tokens.empty();
+                if (!had_tokens || seq_evict(*cur, /*force*/ false, "[seq-pack-all] its id splits the running ones")) {
+                    if (ret->bound()) {
+                        ret->seat_release();
+                    }
+                    if (seq_new_for(*ret, "[seq-pack-all] an id beside the running ones") != nullptr) {
+                        SLT_INF(*ret, "[seq-pack-all] sequence %d split the running ids: the task runs on id %d%s\n",
+                                from, ret->seq_id, had_tokens ? " (its state went through the prompt cache)" : "");
+                        update_cache = false;
+                    } else {
+                        SLT_ERR(*ret, "%s", "[seq-pack-all] no id after the move\n");
+                        return nullptr;
+                    }
+                }
+            }
+        }
+
         if (ret && io) {
             io->update_cache = update_cache;
             io->f_keep_sel   = f_keep_sel;
@@ -11497,6 +11539,26 @@ private:
                 }
             }
         });
+
+        // [seq-split] rounds whose generating ids are not one consecutive range run as more than one ubatch
+        if (generating.size() > 1 && !params_base.kv_unified) {
+            llama_seq_id lo = INT32_MAX, hi = -1;
+            for (const auto * g : generating) {
+                lo = std::min(lo, g->seq_id);
+                hi = std::max(hi, g->seq_id);
+            }
+            if (hi - lo + 1 != (llama_seq_id) generating.size()) {
+                static uint64_t n_split = 0;
+                if (n_split++ % 256 == 0) {
+                    std::string ids;
+                    for (const auto * g : generating) {
+                        ids += string_format(" %d", g->seq_id);
+                    }
+                    SRV_INF("[seq-split] %llu round(s) so far with split generating ids, now:%s\n",
+                            (unsigned long long) n_split, ids.c_str());
+                }
+            }
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
