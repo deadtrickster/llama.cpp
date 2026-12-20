@@ -31,8 +31,12 @@ constexpr int NZ  = S / (CPW * NW); // CTAs per head
 // them zero. Device memory of the module, so nothing is allocated while a graph is captured
 constexpr int CNT_HEADS = 4096; // n_seqs*H of one section
 constexpr int CNT_SLOTS = 8;
+constexpr int CNT_NORM  = 0;           // per seq and v head: the rows of the head are written
+constexpr int CNT_G     = CNT_HEADS;   // per seq and v head: its pending gates and betas are read
+constexpr int CNT_K     = 2*CNT_HEADS; // per seq and k head: its pending k rows are read
+constexpr int CNT_SLOT  = 3*CNT_HEADS;
 
-__device__ unsigned int gdn_dec8_cnt[CNT_SLOTS][CNT_HEADS];
+__device__ unsigned int gdn_dec8_cnt[CNT_SLOTS][CNT_SLOT];
 
 unsigned int * gdn_dec8_counters(int device, cudaStream_t stream) {
     static std::mutex     mtx;
@@ -60,7 +64,7 @@ unsigned int * gdn_dec8_counters(int device, cudaStream_t stream) {
             owner[device][s] = stream;
         }
         if (owner[device][s] == stream) {
-            return base[device] + s*CNT_HEADS;
+            return base[device] + s*CNT_SLOT;
         }
     }
     return nullptr;
@@ -96,6 +100,9 @@ __device__ __forceinline__ bool dec8_arrive_last(unsigned int * cnt, const unsig
 
 // The recurrence is gated_delta_net_cuda<float, 128, false, false, true, 4, true> (gated_delta_net.cu) statement for
 // statement, so the state and the attention output keep their bits. A column is owned by LPC lanes of one warp.
+// in_place: the pending rows are the rows the new inputs are stored into, so the stores of a row wait until every
+// CTA that replays from it has read it: the last reader stores. A v column is read and stored by the same lanes.
+template <bool in_place>
 __global__ void __launch_bounds__(32*NW, 2) gdn_dec8_kernel(const ggml_cuda_gdn_dec8_args p, unsigned int * cnt) {
     const int h    = blockIdx.x;
     const int seq  = blockIdx.y;
@@ -160,9 +167,18 @@ __global__ void __launch_bounds__(32*NW, 2) gdn_dec8_kernel(const ggml_cuda_gdn_
         }
     }
 
-    const bool first   = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
-    const bool store_k = first && h < p.H_k;
-    const bool store_g = first && lane_in_col == 0;
+    bool store_k;
+    bool store_g;
+    if constexpr (in_place) {
+        const bool last_k = dec8_arrive_last(cnt + CNT_K + seq*p.H_k + kh, gridDim.z*(p.H/p.H_k), &s_flag);
+        const bool last_g = dec8_arrive_last(cnt + CNT_G + seq*p.H + h, gridDim.z, &s_flag);
+        store_k = last_k && threadIdx.y == 0 && col_in_warp == 0;
+        store_g = last_g && threadIdx.y == 0 && col_in_warp == 0 && lane_in_col == 0;
+    } else {
+        const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+        store_k = first && h < p.H_k;
+        store_g = first && lane_in_col == 0;
+    }
 
     for (int t = 0; t < p.n_tokens; t++) {
         const float * q_t = p.q + seq*p.sq3 + t*p.sq2 + kh*p.sq1;
@@ -247,7 +263,7 @@ __global__ void __launch_bounds__(32*NW, 2) gdn_dec8_kernel(const ggml_cuda_gdn_
     }
 
     // the gated norm needs the whole row of a head: the last of its NZ CTAs reads what the others wrote
-    if (!dec8_arrive_last(cnt + seq*p.H + h, NZ, &s_flag)) {
+    if (!dec8_arrive_last(cnt + CNT_NORM + seq*p.H + h, NZ, &s_flag)) {
         return;
     }
 
@@ -277,7 +293,7 @@ __global__ void __launch_bounds__(32*NW, 2) gdn_dec8_kernel(const ggml_cuda_gdn_
 
 } // namespace
 
-bool ggml_cuda_gdn_dec8_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_dec8_args & args, const int n_seqs) {
+bool ggml_cuda_gdn_dec8_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_dec8_args & args, const int n_seqs, const bool in_place) {
     if (ggml_cuda_info().devices[ctx.device].warp_size != 32 || args.n_tokens < 1 ||
             args.n_tokens > GGML_CUDA_GDN_DEC8_MAX_TOKENS || (int64_t) n_seqs*args.H > CNT_HEADS) {
         return false;
@@ -290,6 +306,10 @@ bool ggml_cuda_gdn_dec8_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_
     const dim3 grid(args.H, n_seqs, NZ);
     const dim3 block(32, NW, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());
-    ggml_cuda_kernel_launch(gdn_dec8_kernel, launch_params, args, cnt);
+    if (in_place) {
+        ggml_cuda_kernel_launch(gdn_dec8_kernel<true>, launch_params, args, cnt);
+    } else {
+        ggml_cuda_kernel_launch(gdn_dec8_kernel<false>, launch_params, args, cnt);
+    }
     return true;
 }
