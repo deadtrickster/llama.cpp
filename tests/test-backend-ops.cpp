@@ -10183,6 +10183,63 @@ struct test_argsort : public test_case {
 };
 
 // GGML_OP_TOP_K
+// GGML_OP_MOE_ROUTE
+struct test_moe_route : public test_case {
+    const int64_t n_expert;
+    const int64_t n_cand;
+    const int64_t n_rows;
+    const int n_used;
+    const int out;
+    const int oea_keep;
+    const int oea_min_rows;
+    const float topp;
+    const int topp_min;
+
+    std::string vars() override {
+        return VARS_TO_STR9(n_expert, n_cand, n_rows, n_used, out, oea_keep, oea_min_rows, topp, topp_min);
+    }
+
+    test_moe_route(int64_t n_expert = 384, int64_t n_cand = 12, int64_t n_rows = 16, int n_used = 6, int out = 0,
+            int oea_keep = 4, int oea_min_rows = 9, float topp = 0.0f, int topp_min = 3)
+        : n_expert(n_expert), n_cand(n_cand), n_rows(n_rows), n_used(n_used), out(out), oea_keep(oea_keep),
+          oea_min_rows(oea_min_rows), topp(topp), topp_min(topp_min) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cand = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_cand, n_rows);
+        ggml_set_name(cand, "cand");
+        ggml_tensor * probs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_rows);
+        ggml_set_name(probs, "probs");
+        ggml_tensor * res = ggml_moe_route(ctx, cand, probs, n_used, out, oea_keep, oea_min_rows, topp, topp_min, true);
+        ggml_set_name(res, "out");
+        return res;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "cand") == 0) {
+                // a few experts are popular, so the rows overlap as a real routing does
+                std::vector<int32_t> perm(n_expert);
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    for (int64_t i = 0; i < n_expert; i++) {
+                        perm[i] = (int32_t) i;
+                    }
+                    std::shuffle(perm.begin(), perm.begin() + std::min<int64_t>(n_expert, 24), rng);
+                    std::shuffle(perm.begin() + 4, perm.end(), rng);
+                    ggml_backend_tensor_set(t, perm.data(), r * t->nb[1], n_cand * sizeof(int32_t));
+                }
+            } else if (strcmp(t->name, "probs") == 0) {
+                std::uniform_real_distribution<float> d(0.01f, 1.0f);
+                std::vector<float> data(ggml_nelements(t));
+                for (float & v : data) {
+                    v = d(rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 struct test_top_k : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -14523,6 +14580,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [moe-grouped] the grouped MUL_MAT_ID (GGML_CUDA_MOE_GROUPED=1) up to 16 token rows
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_MXFP4, GGML_TYPE_Q8_0}) {
+        for (int n_tok : {2, 5, 9, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, false, 256, n_tok, 512));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, true,  512, n_tok, 256));
+        }
+    }
+
+    for (int out : {0, 1}) {
+        for (int64_t n_rows : {1, 4, 9, 16, 64, 4096}) {
+            test_cases.emplace_back(new test_moe_route(384, 12, n_rows, 6, out, 4, 9, 0.0f, 3));
+            test_cases.emplace_back(new test_moe_route(384, 6, n_rows, 6, out, 0, 0, 0.85f, 3));
+            test_cases.emplace_back(new test_moe_route(384, 12, n_rows, 6, out, 4, 9, 0.85f, 3));
+        }
+    }
+
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
         test_cases.emplace_back(new test_top_k_mask(type));
@@ -18784,6 +18857,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // [moe-grouped] DeepSeek V4.1 Flash expert shapes (384 experts, 6 used) at the token rows of 1-4 streams' verifies
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_MXFP4}) {
+        for (int n_tok : {1, 2, 4, 8, 12, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 384, 6, false, 2304, n_tok, 5120));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 384, 6, true,  5120, n_tok, 2304));
+        }
+    }
 
     // qwen4exp hc_up + gated HC_PRE at prefill ubatches (GGML_HIP_HC_PRE_GEMM / GGML_HIP_HC_UPMIX)
     for (const int64_t n_tok : {2048, 4096}) {
