@@ -241,6 +241,28 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+
+    // GGML_CUDA_SHEXP_STREAM: each graph with stream regions keeps its own context, keyed by its node count and
+    // first and last node; graph_compute selects it. One shared context, reset by every graph_optimize, made a
+    // replayed graph run with the regions and fusion barriers of whichever graph was optimized last
+    struct graph_sig {
+        const void * first;
+        const void * last;
+        int          n_nodes;
+        bool operator==(const graph_sig & o) const { return first == o.first && last == o.last && n_nodes == o.n_nodes; }
+    };
+    struct graph_sig_hash {
+        size_t operator()(const graph_sig & s) const {
+            return std::hash<const void *>()(s.first) ^ (std::hash<const void *>()(s.last) * 31) ^ (size_t) s.n_nodes;
+        }
+    };
+    struct graph_stream_ctx {
+        std::unique_ptr<ggml_cuda_stream_context> ctx;
+        uint64_t                                  used = 0;
+    };
+    std::unordered_map<graph_sig, graph_stream_ctx, graph_sig_hash> graph_stream_ctxs;
+    uint64_t                   graph_stream_tick = 0;
+    ggml_cuda_stream_context * stream_ctx_cur    = nullptr;   // nullptr = concurrent_stream_context
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
@@ -255,7 +277,7 @@ struct ggml_backend_cuda_context {
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
 
-    ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
+    ggml_cuda_stream_context & stream_context() { return stream_ctx_cur != nullptr ? *stream_ctx_cur : *concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {

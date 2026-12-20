@@ -3737,6 +3737,45 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     return GGML_STATUS_SUCCESS;
 }
 
+static ggml_backend_cuda_context::graph_sig ggml_cuda_graph_sig_of(const ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes == 0) {
+        return { nullptr, nullptr, 0 };
+    }
+    return { cgraph->nodes[0], cgraph->nodes[cgraph->n_nodes - 1], cgraph->n_nodes };
+}
+
+// the stream context of this graph: its own when it has regions, else the shared one, kept empty. A graph's first
+// and last nodes are never inside a region, so the reordering inside regions does not move its key
+static void ggml_cuda_shexp_select_stream_ctx(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, bool create) {
+    static constexpr size_t max_graphs = 64;
+
+    const auto sig = ggml_cuda_graph_sig_of(cgraph);
+    auto       it  = cuda_ctx->graph_stream_ctxs.find(sig);
+
+    if (it == cuda_ctx->graph_stream_ctxs.end() && create) {
+        if (cuda_ctx->graph_stream_ctxs.size() >= max_graphs) {
+            auto lru = cuda_ctx->graph_stream_ctxs.begin();
+            for (auto jt = cuda_ctx->graph_stream_ctxs.begin(); jt != cuda_ctx->graph_stream_ctxs.end(); ++jt) {
+                if (jt->second.used < lru->second.used) {
+                    lru = jt;
+                }
+            }
+            cuda_ctx->graph_stream_ctxs.erase(lru);
+        }
+        it = cuda_ctx->graph_stream_ctxs.emplace(sig, ggml_backend_cuda_context::graph_stream_ctx{
+                std::make_unique<ggml_cuda_stream_context>(), 0 }).first;
+    }
+
+    if (it == cuda_ctx->graph_stream_ctxs.end()) {
+        cuda_ctx->stream_ctx_cur = nullptr;
+        cuda_ctx->stream_context().reset();
+        return;
+    }
+
+    it->second.used          = ++cuda_ctx->graph_stream_tick;
+    cuda_ctx->stream_ctx_cur = it->second.ctx.get();
+}
+
 // A captured graph of a few thousand nodes costs the host ~0.13 us per node in cudaGraphLaunch, and the
 // device starts on the first kernel only once the call returns: measured 300 us of idle GPU per device
 // per decode step on a 2200-node layer split. Launching the split as consecutive chunks on the same
@@ -3752,6 +3791,17 @@ static int ggml_cuda_graph_chunk_nodes() {
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     const int chunk = ggml_cuda_graph_chunk_nodes();
+
+    {
+        static const bool shexp_stream = ggml_cuda_env_flag("GGML_CUDA_SHEXP_STREAM");
+        static const bool graph_opt    = [] {
+            const char * env = getenv("GGML_CUDA_GRAPH_OPT");
+            return env != nullptr && atoi(env) == 1;
+        }();
+        if (shexp_stream && !graph_opt) {
+            ggml_cuda_shexp_select_stream_ctx((ggml_backend_cuda_context *) backend->context, cgraph, /*create*/ false);
+        }
+    }
 
 #ifdef USE_CUDA_GRAPH
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
@@ -3964,8 +4014,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!enable_graph_optimization) {
         static const bool shexp_stream = ggml_cuda_env_flag("GGML_CUDA_SHEXP_STREAM");
         if (shexp_stream) {
+            ggml_cuda_shexp_select_stream_ctx(cuda_ctx, cgraph, /*create*/ true);
             cuda_ctx->stream_context().reset();
             ggml_cuda_shexp_stream_regions(cuda_ctx, cgraph, params);
+            if (cuda_ctx->stream_context().concurrent_events.empty()) {
+                // no region: the graph runs on the shared, empty context, and keeps no entry
+                cuda_ctx->graph_stream_ctxs.erase(ggml_cuda_graph_sig_of(cgraph));
+                cuda_ctx->stream_ctx_cur = nullptr;
+                cuda_ctx->stream_context().reset();
+            }
         }
         return;
     }
