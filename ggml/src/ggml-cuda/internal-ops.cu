@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
+#include "lm-head.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
@@ -665,6 +666,9 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_lm_head_blocks", ggml_cuda_lm_head_blocks_supported,     ggml_cuda_op_lm_head_blocks     },
+    { "ggml_internal_lm_head_rows",   ggml_cuda_lm_head_rows_supported,       ggml_cuda_op_lm_head_rows       },
+    { "ggml_internal_lm_head_check",  ggml_cuda_lm_head_check_supported,      ggml_cuda_op_lm_head_check      },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
