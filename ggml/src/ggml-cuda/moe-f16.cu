@@ -674,6 +674,20 @@ static _Float16 * moe_sum_buf(ggml_backend_cuda_context & ctx, size_t need) {
     return (_Float16 *) buf[ctx.device];
 }
 
+static void * moe_sum_buf_aux(ggml_backend_cuda_context & ctx, size_t need) {
+    static void * buf[GGML_CUDA_MAX_DEVICES] = {};
+    static size_t cap[GGML_CUDA_MAX_DEVICES] = {};
+    if (cap[ctx.device] < need) {
+        if (buf[ctx.device]) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            CUDA_CHECK(cudaFree(buf[ctx.device]));
+        }
+        CUDA_CHECK(cudaMalloc(&buf[ctx.device], need));
+        cap[ctx.device] = need;
+    }
+    return buf[ctx.device];
+}
+
 static moe_h16_stash & moe_h16_for(int device) {
     static moe_h16_stash st[GGML_CUDA_MAX_DEVICES];
     return st[device];
@@ -939,6 +953,31 @@ static void moe_f16_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src
         pd.shx    = (const float *) shx->data;
         pd.shx_s1 = shx->nb[1] / 4;
         pd.sig    = (const float *) sig->data;
+        // GGML_HIP_MOE_SUM_IN_POST=2 (diagnostic): the sum's inputs are copied aside, so the post cannot see them
+        // overwritten by nodes between the down and the post
+        // =1: the router weights and the gate (n_tokens x 11 floats) are copied aside; held by alloc deps alone they
+        // were overwritten before the post (KL 0.528). shx is not copied (42 MB) and is held by its alloc dep only.
+        static const int copy_in = [] {
+            const char * e = getenv("GGML_HIP_MOE_SUM_IN_POST");
+            return e != nullptr ? atoi(e) : 0;
+        }();
+        if (copy_in == 1 || copy_in == 3) {
+            const size_t nw = (size_t) n_tokens * 10, ns = (size_t) n_tokens;
+            float * c = (float *) moe_sum_buf_aux(ctx, (nw + ns) * sizeof(float));
+            CUDA_CHECK(cudaMemcpyAsync(c, pd.w, nw * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c + nw, pd.sig, ns * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            pd.w   = c;
+            pd.sig = c + nw;
+        } else if (copy_in == 2) {
+            const size_t nw = (size_t) n_tokens * 10, ns = (size_t) n_tokens, nx = (size_t) n_tokens * pd.shx_s1;
+            float * c = (float *) moe_sum_buf_aux(ctx, (nw + ns + nx) * sizeof(float));
+            CUDA_CHECK(cudaMemcpyAsync(c, pd.w, nw * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c + nw, pd.sig, ns * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(c + nw + ns, pd.shx, nx * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            pd.w   = c;
+            pd.sig = c + nw;
+            pd.shx = c + nw + ns;
+        }
         pd.M      = M;
         pd.nt     = n_tokens;
     } else if (d16) {
