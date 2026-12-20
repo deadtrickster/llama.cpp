@@ -639,6 +639,109 @@ What this means for us:
 - Left: a per-op nsys breakdown of the verify round at 1-4 streams (`--cuda-graph-trace=node`), CUDA MoE kernels for
   2-16 rows per expert, copy drafting with `prediction`, and longer verify windows for copy drafts.
 
+## Seventh round: batching and parallelism on ik/ds-batch2 (2026-12-20)
+
+Harness `/build/tmp/ds-batch2-bench` (`scaling2.py`, `edit.py`, `nsys_ops.py`, `kl/run.sh`, logs in `logs/`, traces in
+`nsys/`). Trials on 8091 in windows with rollback, benches whenever requests_processing is 0. 4 x 256k seats
+(`zz-seat4.conf`). Aggregate tok/s, per-stream in brackets, two reps.
+
+The request field `speculative.n_max` is ignored by the server (its schema entry is `#if 0`), so earlier "DSpark
+off" rows measured through `SPEC_OFF` were DSpark on. Off is measured through `LLAMA_SPEC_GROUP_FORCE_FILE` (depth 0).
+
+### Per-op breakdown of a verify round (`nsys_ops.py`, production deploy-6 under `--cuda-graph-trace=node`)
+
+ms per round, summed over GPUs, code prompts. nsys adds 0-25% to the round; the proportions hold.
+
+| streams | round | MoE | dense | small kernels | DSpark draft | attention | no GPU busy | kernels |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 28.3 | 8.9 | 8.2 | 6.1 | 2.2 | 1.3 | 5.7 | 2960 |
+| 2 | 40.3 | 16.8 | 9.3 | 6.3 | 4.3 | 1.5 | 7.4 | 3330 |
+| 4 | 64.3 | 31.7 | 9.7 | 6.6 | 8.4 | 2.8 | 10.7 | 4200 |
+
+- The expert union is what each stream adds: +7.9 ms at 2 streams, +23 ms at 4. At 16 rows the experts go through
+  MMQ at about 250 us per matmul on sm_120 (0.9 TB/s), 453 us on the 4080.
+- The draft grows 2 ms per stream. Dense weights, the ~1720 small kernels and attention are nearly flat.
+- No GPU busy (the CPU expert layers 37-39, sampling, scheduling) grows 1-1.7 ms per stream.
+
+### Flags (all default off)
+
+- `GGML_CUDA_MOE_GROUPED=1` (`_MIN_COLS` 2, `_MAX_COLS` 16): the HIP grouped MUL_MAT_ID ported to NVIDIA, up to 16
+  token rows. One block row per distinct expert, its weights read once for every token routed to it, pairs taken in
+  passes of 4/8/16. Past the per-pair MMVQ limit it replaces MMQ. test-backend-ops 68/68 on CUDA0 and CUDA2.
+- `LLAMA_DFLASH_INJECT_BATCH=1`: one DSpark feature-inject pass for all sequences. No gain (draft 8.4 ms/round at 4
+  streams either way); the draft pass itself is what scales.
+- `--spec-copy`: copy drafter ahead of DSpark. Trigram index over the request's OpenAI `prediction` (now parsed:
+  string or text parts) and, with `--spec-copy-prompt`, over prompt and reply. The candidate with the longest matching
+  tail is copied; first offer 8, 16 after a full accept. A stream that generates alone may verify up to
+  `--spec-copy-n-max` (16); past `n_rs_seq` the target checkpoint and replay handle the rollback. In a group the copy
+  must fill the group's depth, and only the prediction is used. `LLAMA_SPEC_COPY_TEST=1` forces garbage copies: the
+  tiny DS4.1 gives the same greedy text with and without at 1 and 4 streams.
+- `LLAMA_MOE_OEA=keep,rank,min_rows`, `LLAMA_MOE_TOPP=p,min` (new op `MOE_ROUTE`, CPU + CUDA): Mia's OEA and
+  EXPERT_TOPP for DeepSeek V4. A top-p dropped slot repeats the row's top expert with weight 0 (no new expert read,
+  MoE cache safe); kept weights are scaled back to the full sum. OEA keys on rows only, not on sessions.
+
+### Scaling (a = this branch with every flag off, b = grouped + batched inject, d = b + copy)
+
+| | code 1 / 2 / 3 / 4 | prose 1 / 2 / 3 / 4 | mix 1 / 2 / 3 / 4 |
+|---|---|---|---|
+| production (deploy-6) | 135-142 / 195-199 / 208-223 / 235-255 | 91-101 / 126-127 / 139-146 / 160-163 | 143-146 / 151-152 / 128-140 / 156-164 |
+| a | 132-149 / 137-138* / 164-167* / 221-225 | 94-101 / 126-131 / 132-154 / 166-170 | 141-149 / 144-148 / 132-135 / 157-167 |
+| b | 129-152 / 137-139* / 219-249 / 255-263 | 95-106 / 127-134 / 155 / 164-175 | 144-149 / 141-144 / 127-148 / 160-169 |
+| d | 133-146 / 200-217 / 234-243 / 240-250 | 89-100 / 125-136 / 149-155 / 153-172 | 136-140 / 146-150 / 137 / 161-167 |
+| b, DSpark off | 69-70 / 109-112 / 139-146 / 174-175 | 65-70 / 108-109 / 130-136 / 150-164 | 62-69 / 90-93 / 112-116 / 113-118 |
+
+\* two streams on split sequence ids (54 ms rounds). A fresh load reseats a weak LCP match (f_keep 0.008) on an id
+that splits the running ones; `--seq-pack`/`--seq-relocate` do not catch it. Seen in 2 of 4 fresh loads, not caused
+by these flags.
+
+nsys with the grouped kernel (same capture as above): MoE 8.9 -> 8.2 (1 stream), 16.8 -> 14.3 (2), 31.7 -> 26.3 (4)
+ms per round; round 64.3 -> 57.7 ms at 4 streams.
+
+### Edit workloads (`edit.py`: a file plus "change X", the answer repeats the file; 1 stream, temperature 0)
+
+| task (answer tokens) | DSpark only (b) | copy from prompt (d) | prediction = the file (d) |
+|---|---|---|---|
+| rename a class, lazy.py (3081) | 126-141 | 224-244 | 246-247 |
+| docstrings, test_seq_pack.py (1349) | 129-142 | 187-196 | 217-219 |
+| log prefix, check-requirements.sh (1348) | 130-142 | 221-230 | 237-240 |
+| code chat, no prediction (600) | 139-150 | 135-146 (acceptance 0.90 vs 0.92) | - |
+| 2 edits + 2 chats at 4 streams, aggregate | 146-162 | - | 184 |
+
+DSpark alone already accepts 0.94-0.97 on these; copy wins by drafting 16 instead of 3. The first context-copy version
+(any stream, match 6) cut code chat to 100-119 tok/s at acceptance 0.64; it now needs a lone stream, a 12-token match,
+and backs off after a failed copy. Context copy changes the greedy text of normal chat run to run (verify shapes).
+
+### OEA / EXPERT_TOPP accuracy (`kl/run.sh`: llama-perplexity, 12k tokens of llama.cpp docs, `-ub 16`)
+
+| arm | mean KLD | 99% KLD | max KLD | same top | PPL ratio |
+|---|---|---|---|---|---|
+| A/A | 0.000000 | 0.000033 | 0.00006 | 100% | 1.0001 |
+| OEA 4,12,9 | 0.0138 | 0.175 | 0.73 | 97.2% | 1.0051 +- 0.0027 |
+| TOPP 0.85,3 | 0.0234 | 0.321 | 1.97 | 96.0% | 1.0145 +- 0.0036 |
+| both | 0.0282 | 0.379 | 1.84 | 95.2% | 1.0145 +- 0.0038 |
+
+Not enabled; the operator decides. Gate replies and speed with them on are not measured.
+
+### Correctness
+
+- gate caf87a5cbc6d and gate2 7dafc97b1cc7 with the same top-5 on a, b, c, d; 0 `failed to restore` on every load.
+- restore-equivalence 14/14 on deploy-2. DSpark acceptance unchanged (code 0.88-0.94, prose 0.43-0.70).
+- test-backend-ops perf for the DS expert shapes was dropped: it quantizes 384 random IQ2 experts on the CPU for
+  every case (about 40 s each).
+
+### Decisions
+
+- Deployed `zz-sx-batch2.conf` (sorts after `zz-seat4.conf`, before the `zz-zb-*` trials): deploy-3 (`69cd7fd24`,
+  this branch merged with glm-all `508c0d0ed`), `GGML_CUDA_MOE_GROUPED=1`, `--spec-copy` (prediction only; a request
+  without `prediction` drafts as before). Trial e on deploy-3: gates as production, code 137-151 / 195-218 / 243 at
+  1-3 streams, edits with a prediction 206-249, 0 `failed to restore`; production gates after install the same.
+  restore-equivalence 14/14 on deploy-3. Rollback: remove `zz-sx-batch2.conf`, daemon-reload, restart.
+- With a prediction the greedy text of one edit differed between two reps (verify shapes change the rounding).
+- Default off and not deployed: `--spec-copy-prompt`, `LLAMA_DFLASH_INJECT_BATCH`, `LLAMA_MOE_OEA`, `LLAMA_MOE_TOPP`.
+- FP8 KV not built (operator ruling).
+- Left: split sequence ids on fresh loads (`--seq-pack-all`, next), OEA speed, the eval subset (the 12-19 eval ran
+  4 h, not cheap).
+
 ## Integration 2: strix-rel24 (2026-12-20)
 
 `f76a17105` merges `ik/strix-mtp` `434a01c8e` (strix-rel24 plus the default-off MOE_SUM_IN_POST and PAD_SKIP work).
