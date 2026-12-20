@@ -3065,116 +3065,212 @@ static bool hc_xn_readers_ok(const ggml_cgraph * cgraph, int last, const ggml_te
     return n_down == 1 && n_pre == 1;
 }
 
-static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_hc_norm_inject_on()) {
-        return 0;
+// a matched [UNARY sigmoid -> SCALE -> HC_POST ->] RMS_NORM -> MUL -> MUL_MAT -> SCALE group; under [hc-res] the
+// attention-side UNARY -> SCALE -> HC_POST (dsig, dgsc, dpost) may stand in front, the residual of the post
+struct hc_ni_group {
+    int           idxs[10] = {};
+    int           n_ops    = 0;
+    ggml_tensor * dsig = nullptr, * dgsc = nullptr, * dpost = nullptr;
+    ggml_tensor * sig  = nullptr, * gsc  = nullptr, * post  = nullptr;
+    ggml_tensor * rms  = nullptr, * mul  = nullptr, * mm    = nullptr, * sc = nullptr;
+    bool          xn_alias = false;
+
+    int last() const { return idxs[n_ops - 1]; }
+};
+
+// t is read only by the group's norm (src 0) and by LLAMA_QWEN4EXP_HC_POST_HOLD's unread sources (a MUL past
+// src 1, a SCALE past src 0); no view of it is read
+static bool hc_res_held_only(const ggml_cgraph * cgraph, int t_idx, const ggml_tensor * reader) {
+    const ggml_tensor * t = cgraph->nodes[t_idx];
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
     }
+    int left = ggml_node_get_use_count(cgraph, t_idx);
+    for (int j = t_idx + 1; j < cgraph->n_nodes && left > 0; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (n->src[k] != t) {
+                continue;
+            }
+            --left;
+            const bool held = (n->op == GGML_OP_MUL && k >= 2) || (n->op == GGML_OP_SCALE && k >= 1);
+            if (!held && !(n == reader && k == (reader->op == GGML_OP_RMS_NORM ? 0 : 1))) {
+                return false;
+            }
+        }
+    }
+    return left == 0;
+}
+
+// the group starting at i, structure and aliasing only; 0 or the reason it does not fuse (hc_ni_fail codes)
+static int hc_ni_find(const ggml_cgraph * cgraph, int i, bool deferred, hc_ni_group & g) {
     const bool with_post = cgraph->nodes[i]->op == GGML_OP_UNARY;
-    const ggml_op ops_post[8] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE };
-    const ggml_op * ops = with_post ? ops_post : ops_post + 3;
-    const int n_ops = with_post ? 7 : 4;
-    if (ops[0] != cgraph->nodes[i]->op) {
-        return hc_ni_fail(2, with_post);
+    if (deferred && !with_post) {
+        return 2;
     }
-    int idxs[8];
+    static const ggml_op ops_def[10] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_UNARY, GGML_OP_SCALE,
+                                         GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE };
+    const ggml_op * ops = deferred ? ops_def : with_post ? ops_def + 3 : ops_def + 6;
+    const int n_ops = deferred ? 10 : with_post ? 7 : 4;
+    if (ops[0] != cgraph->nodes[i]->op) {
+        return 2;
+    }
     int j = i;
     for (int k = 0; k < n_ops; ++k, ++j) {
         while (k > 0 && j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
             ++j;
         }
         if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
-            static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
-            static int n_dbg = 0;
-            if (dbg && with_post && k >= 3 && n_dbg++ < 4) {
-                std::string seq;
-                for (int q = i; q < std::min(cgraph->n_nodes, i + 10); ++q) {
-                    seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
-                }
-                GGML_LOG_INFO("hc_norm_inject: op %d mismatch: %s\n", k, seq.c_str());
-            }
-            return hc_ni_fail(3, with_post);
+            return 3;
         }
-        idxs[k] = j;
+        g.idxs[k] = j;
     }
-    const int b = with_post ? 3 : 0;
-    ggml_tensor * sig  = with_post ? cgraph->nodes[idxs[0]] : nullptr;
-    ggml_tensor * gsc  = with_post ? cgraph->nodes[idxs[1]] : nullptr;
-    ggml_tensor * post = with_post ? cgraph->nodes[idxs[2]] : nullptr;
-    ggml_tensor * rms  = cgraph->nodes[idxs[b + 0]];
-    ggml_tensor * mul  = cgraph->nodes[idxs[b + 1]];
-    ggml_tensor * mm   = cgraph->nodes[idxs[b + 2]];
-    ggml_tensor * sc   = cgraph->nodes[idxs[b + 3]];
+    g.n_ops = n_ops;
+    const int d = deferred ? 3 : 0;          // the post's first op
+    const int b = deferred ? 6 : with_post ? 3 : 0;
+    if (deferred) {
+        g.dsig  = cgraph->nodes[g.idxs[0]];
+        g.dgsc  = cgraph->nodes[g.idxs[1]];
+        g.dpost = cgraph->nodes[g.idxs[2]];
+    }
+    if (with_post) {
+        g.sig  = cgraph->nodes[g.idxs[d + 0]];
+        g.gsc  = cgraph->nodes[g.idxs[d + 1]];
+        g.post = cgraph->nodes[g.idxs[d + 2]];
+    }
+    g.rms = cgraph->nodes[g.idxs[b + 0]];
+    g.mul = cgraph->nodes[g.idxs[b + 1]];
+    g.mm  = cgraph->nodes[g.idxs[b + 2]];
+    g.sc  = cgraph->nodes[g.idxs[b + 3]];
 
     if (with_post) {
-        if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || gsc->src[0] != sig || post->src[2] != gsc ||
-                ggml_get_op_params_f32(gsc, 1) != 0.0f || rms->src[0] != post) {
-            return hc_ni_fail(4, with_post);
+        if (ggml_get_unary_op(g.sig) != GGML_UNARY_OP_SIGMOID || g.gsc->src[0] != g.sig || g.post->src[2] != g.gsc ||
+                ggml_get_op_params_f32(g.gsc, 1) != 0.0f || g.rms->src[0] != g.post) {
+            return 4;
         }
     }
-    if (mul->src[0] != rms || mm->src[0]->type != GGML_TYPE_F32 || sc->src[0] != mm) {
-        return hc_ni_fail(5, with_post);
+    if (deferred) {
+        // the post's residual is the attention-side combine, read by nothing else
+        if (ggml_get_unary_op(g.dsig) != GGML_UNARY_OP_SIGMOID || g.dgsc->src[0] != g.dsig || g.dpost->src[2] != g.dgsc ||
+                ggml_get_op_params_f32(g.dgsc, 1) != 0.0f || g.post->src[1] != g.dpost ||
+                !hc_res_held_only(cgraph, g.idxs[2], g.post)) {
+            return 14;
+        }
+    }
+    if (g.mul->src[0] != g.rms || g.mm->src[0]->type != GGML_TYPE_F32 || g.sc->src[0] != g.mm) {
+        return 5;
     }
     // MUL_MAT reads a reshape of the MUL output
-    const ggml_tensor * x1 = mm->src[1];
-    if (x1 != mul && !(x1->view_src == mul && x1->view_offs == 0 && ggml_is_contiguous(x1) && ggml_is_contiguous(mul))) {
-        return hc_ni_fail(6, with_post);
+    const ggml_tensor * x1 = g.mm->src[1];
+    if (x1 != g.mul && !(x1->view_src == g.mul && x1->view_offs == 0 && ggml_is_contiguous(x1) && ggml_is_contiguous(g.mul))) {
+        return 6;
     }
-    int outs_post[3] = { idxs[2], idxs[b + 1], idxs[b + 3] };
-    int outs_nopost[2] = { idxs[b + 1], idxs[b + 3] };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_ops, ops, with_post ? outs_post : outs_nopost, with_post ? 3 : 2)) {
-        return hc_ni_fail(7, with_post);
+    int outs[3]  = { g.idxs[d + 2], g.idxs[b + 1], g.idxs[b + 3] };
+    const int n_outs = with_post ? 3 : 2;
+    if (!with_post) {
+        outs[0] = g.idxs[b + 1];
+        outs[1] = g.idxs[b + 3];
     }
-    // inputs read while the outputs are written
-    const ggml_tensor * res_in = with_post ? post->src[1] : rms->src[0];
-    bool xn_alias = false;
-    for (const ggml_tensor * out : { (const ggml_tensor *) mul, (const ggml_tensor *) sc }) {
-        if (ggml_cuda_tensors_overlap(out, res_in) || ggml_cuda_tensors_overlap(out, mul->src[1]) ||
-                ggml_cuda_tensors_overlap(out, mm->src[0]) || (with_post && (ggml_cuda_tensors_overlap(out, post->src[0]) ||
-                ggml_cuda_tensors_overlap(out, sig->src[0]) || ggml_cuda_tensors_overlap(out, post)))) {
+    if (!ggml_can_fuse_subgraph_ext(cgraph, g.idxs, n_ops, ops, outs, n_outs)) {
+        return 7;
+    }
+    // inputs read while the outputs are written; the residual read is the deferred combine's
+    const ggml_tensor * res_in = deferred ? g.dpost->src[1] : with_post ? g.post->src[1] : g.rms->src[0];
+    const ggml_tensor * xa     = deferred ? g.dpost->src[0] : nullptr;
+    const ggml_tensor * pa     = deferred ? g.dsig->src[0] : nullptr;
+    auto overlaps = [](const ggml_tensor * out, const ggml_tensor * in) {
+        return in != nullptr && ggml_cuda_tensors_overlap(out, in);
+    };
+    for (const ggml_tensor * out : { (const ggml_tensor *) g.mul, (const ggml_tensor *) g.sc }) {
+        if (overlaps(out, res_in) || overlaps(out, g.mul->src[1]) || overlaps(out, g.mm->src[0]) ||
+                (with_post && (overlaps(out, g.post->src[0]) || overlaps(out, g.sig->src[0]) || overlaps(out, g.post) ||
+                               overlaps(out, xa) || overlaps(out, pa)))) {
             // GGML_HIP_HC_POST_XN_ALIAS: in a prompt the allocator puts xn over the dead block output; the post form
             // still fuses when the kernel leaves xn unwritten (HC_XN_SKIP), checked where that is decided
-            if (out == mul && with_post && ggml_cuda_hc_post_xn_alias_on() && !ggml_cuda_tensors_overlap(mul, res_in) &&
-                    !ggml_cuda_tensors_overlap(mul, mul->src[1]) && !ggml_cuda_tensors_overlap(mul, mm->src[0])) {
-                xn_alias = true;
+            if (out == g.mul && with_post && ggml_cuda_hc_post_xn_alias_on() && !overlaps(g.mul, res_in) &&
+                    !overlaps(g.mul, g.mul->src[1]) && !overlaps(g.mul, g.mm->src[0])) {
+                g.xn_alias = true;
                 continue;
             }
-            return hc_ni_fail(out == mul ? 8 : 12, with_post);
+            return out == g.mul ? 8 : 12;
         }
     }
-    if (ggml_cuda_tensors_overlap(mul, sc)) {
-        return hc_ni_fail(9, with_post);
+    if (ggml_cuda_tensors_overlap(g.mul, g.sc)) {
+        return 9;
     }
     if (with_post) {
-        // the residual may be updated in place, anything else must not alias it
-        const bool in_place = post->data == res_in->data && post->nb[1] == res_in->nb[1] && post->nb[2] == res_in->nb[2];
-        if ((!in_place && ggml_cuda_tensors_overlap(post, res_in)) || ggml_cuda_tensors_overlap(post, post->src[0]) ||
-                ggml_cuda_tensors_overlap(post, sig->src[0])) {
-            return hc_ni_fail(10, with_post);
+        // the residual may be updated in place, anything else must not alias it; a deferred post writes away from
+        // every input (its BF16 rows are not where the F32 rows of the same token are)
+        const bool in_place = !deferred && g.post->data == res_in->data && g.post->nb[1] == res_in->nb[1] &&
+                              g.post->nb[2] == res_in->nb[2];
+        if ((!in_place && overlaps(g.post, res_in)) || overlaps(g.post, g.post->src[0]) || overlaps(g.post, g.sig->src[0]) ||
+                overlaps(g.post, xa) || overlaps(g.post, pa)) {
+            return 10;
         }
     }
-    const bool skip_xn = ggml_cuda_hc_xn_skip_on() && !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-        hc_xn_readers_ok(cgraph, idxs[n_ops - 1], mul, ggml_cuda_info().devices[cuda_ctx->device].cc);
-    if (xn_alias && !skip_xn) {
+    return 0;
+}
+
+static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_hc_norm_inject_on()) {
+        return 0;
+    }
+    const bool with_post = cgraph->nodes[i]->op == GGML_OP_UNARY;
+    hc_ni_group g;
+    bool deferred = false;
+    if (with_post && ggml_cuda_hc_res_defer_on()) {
+        deferred = hc_ni_find(cgraph, i, true, g) == 0;
+        if (!deferred) {
+            g = {};
+        }
+    }
+    if (!deferred) {
+        if (const int why = hc_ni_find(cgraph, i, false, g)) {
+            if (why == 3) {
+                static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
+                static int n_dbg = 0;
+                if (dbg && with_post && n_dbg++ < 4) {
+                    std::string seq;
+                    for (int q = i; q < std::min(cgraph->n_nodes, i + 10); ++q) {
+                        seq += std::string(ggml_op_desc(cgraph->nodes[q])) + "(" + cgraph->nodes[q]->name + ") ";
+                    }
+                    GGML_LOG_INFO("hc_norm_inject: op mismatch: %s\n", seq.c_str());
+                }
+            }
+            return hc_ni_fail(why, with_post);
+        }
+    }
+    const bool skip_xn = ggml_cuda_hc_xn_skip_on() && !(g.mul->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        hc_xn_readers_ok(cgraph, g.last(), g.mul, ggml_cuda_info().devices[cuda_ctx->device].cc);
+    if (g.xn_alias && !skip_xn) {
         return hc_ni_fail(13, with_post);
     }
-    if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, post, gsc, rms, mul, mm, sc, skip_xn, xn_alias)) {
+    // [hc-res] the attention-side residual is left unwritten when only the norm reads it
+    ggml_cuda_hc_res_opts ro;
+    if (with_post && ggml_cuda_hc_res_defer_on()) {
+        ro.def_post           = g.dpost;
+        ro.def_gate_scale_out = g.dgsc;
+        ro.res_unread         = !deferred && hc_res_held_only(cgraph, g.idxs[2], g.rms);
+    }
+    if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, g.post, g.gsc, g.rms, g.mul, g.mm, g.sc, skip_xn, g.xn_alias, ro)) {
         return hc_ni_fail(11, with_post);
     }
-    if (with_post && mul->ne[2] >= 64) {
+    if (with_post && g.mul->ne[2] >= 64) {
         static bool said = false;
         if (!said) {
             said = true;
-            fprintf(stderr, "hc_norm_inject: HC_POST fused into the norm, %d tokens\n", (int) mul->ne[2]);
+            fprintf(stderr, "hc_norm_inject: HC_POST fused into the norm, %d tokens\n", (int) g.mul->ne[2]);
         }
     }
     {
         static const bool dbg = getenv("GGML_HIP_HC_NORM_INJECT_DEBUG") != nullptr;
         static int n_ok[2] = {};
         if (dbg && n_ok[with_post]++ < 2) {
-            GGML_LOG_INFO("hc_norm_inject: fused, with_post %d, T %d\n", (int) with_post, (int) mul->ne[2]);
+            GGML_LOG_INFO("hc_norm_inject: fused, with_post %d, deferred %d, T %d\n", (int) with_post, (int) deferred,
+                          (int) g.mul->ne[2]);
         }
     }
-    return idxs[n_ops - 1] - i;
+    return g.last() - i;
 }
 
 // MUL_MAT(hc_up) -> (views) -> DSV4_HC_PRE gated over its output: one GEMM with the stream mean as epilogue
