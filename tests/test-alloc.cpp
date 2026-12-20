@@ -683,6 +683,109 @@ static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(!graph_reuses_allocation(true));
 }
 
+// the dep test_backend_graph_optimize_keep adds: test_keep[0] is kept allocated until test_keep[1] is computed
+static ggml_tensor * test_keep[2];
+
+static void test_backend_graph_optimize_keep(ggml_backend_t /*backend*/, ggml_cgraph * /*graph*/, ggml_backend_graph_optimize_params * params) {
+    params->add_alloc_dep(params->user_data, test_keep[0], test_keep[1]);
+}
+
+static bool tensors_overlap(const ggml_tensor * a, const ggml_tensor * b);
+
+// a small tensor read later through a view, held only by an alloc dep (the router weights a deferred MoE sum reads
+// at the HC post): no node computed before `until` may share its memory. Returns whether one does.
+static bool small_view_kept_overlaps(bool add_dep, bool reserve_first) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * a  = make_input_with_size(ctx, 16);
+    ggml_tensor * c  = make_input_with_size(ctx, 16);
+    ggml_tensor * w  = ggml_cont(ctx, a);
+    ggml_tensor * wv = ggml_reshape_2d(ctx, w, 2, 2);
+    ggml_tensor * r  = ggml_cont(ctx, wv); // the last reader the graph knows of
+    ggml_tensor * s[3];
+    s[0] = ggml_cont(ctx, c);
+    s[1] = ggml_cont(ctx, s[0]);
+    s[2] = ggml_cont(ctx, s[1]);
+    ggml_tensor * post = ggml_add(ctx, r, ggml_reshape_2d(ctx, s[2], 2, 2)); // r and w come first in the graph
+    assign_names(ctx);
+    ggml_set_output(post);
+    ggml_build_forward_expand(graph, post);
+
+    test_keep[0] = wv;
+    test_keep[1] = post;
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    if (add_dep) {
+        backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_keep;
+    }
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 32, false, true));
+    if (reserve_first) {
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    }
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    check_all_allocated(graph);
+
+    bool overlap = false;
+    for (ggml_tensor * t : s) {
+        overlap = overlap || tensors_overlap(w, t);
+    }
+    return overlap;
+}
+
+static void test_graph_optimize_alloc_dep_small_view() {
+    // without the dep the freed block is taken, so the check can fail
+    GGML_ASSERT(small_view_kept_overlaps(false, false));
+    GGML_ASSERT(!small_view_kept_overlaps(true, false));
+    // the allocation planned by a reserve is reused as is
+    GGML_ASSERT(!small_view_kept_overlaps(true, true));
+}
+
+// GGML_HIP_QSA_PAD_SKIP: the attention reads the PAD's source through a repointed view of the PAD; the source is
+// held only by the dep to the attention. Returns whether a node computed before the attention shares its memory.
+static bool pad_source_kept_overlaps(bool add_dep) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * in_q = make_input_with_size(ctx, 64);
+    ggml_tensor * in_k = make_input_with_size(ctx, 64);
+    ggml_tensor * q    = ggml_cont(ctx, ggml_reshape_3d(ctx, in_q, 2, 2, 4));
+    ggml_tensor * pad  = ggml_pad(ctx, q, 0, 0, 0, 0);
+    ggml_tensor * qv   = ggml_permute(ctx, ggml_view_3d(ctx, pad, 2, 2, 4, pad->nb[1], pad->nb[2], 0), 0, 2, 1, 3);
+    ggml_tensor * k    = ggml_cont(ctx, ggml_reshape_3d(ctx, in_k, 2, 4, 2));
+    ggml_tensor * kk   = ggml_cont(ctx, k);
+    ggml_tensor * attn = ggml_add(ctx, ggml_cont(ctx, qv), kk);
+    assign_names(ctx);
+    ggml_set_output(attn);
+    ggml_build_forward_expand(graph, attn);
+
+    test_keep[0] = q;
+    test_keep[1] = attn;
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    if (add_dep) {
+        backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_keep;
+    }
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 32, false, true));
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    check_all_allocated(graph);
+
+    bool overlap = false;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * t = graph->nodes[i];
+        if (t != q && t->view_src == nullptr && t->op != GGML_OP_NONE && tensors_overlap(q, t)) {
+            overlap = true;
+        }
+    }
+    return overlap;
+}
+
+static void test_graph_optimize_alloc_dep_pad_source() {
+    GGML_ASSERT(pad_source_kept_overlaps(false));
+    GGML_ASSERT(!pad_source_kept_overlaps(true));
+}
+
 // scratch tensors requested by test_backend_graph_optimize_scratch
 static ggml_tensor * test_scratch[2];
 
@@ -1422,6 +1525,8 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_graph_optimize_alloc_dep_small_view", test_graph_optimize_alloc_dep_small_view);
+    run("test_graph_optimize_alloc_dep_pad_source", test_graph_optimize_alloc_dep_pad_source);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_sched_share_buffers", test_sched_share_buffers);

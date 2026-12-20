@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include "qsa-pad-skip.h"
 #include <cstdlib>
 #include "graph.cuh"
 #include "dsv4-hc.cuh"
@@ -3149,8 +3150,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     int qsa_pad_views = 0;
     if (node->op == GGML_OP_PAD && qsa_pad_skip_match(cgraph, i, &qsa_pad_views) > 0) {
         for (int v = 1; v <= qsa_pad_views; ++v) {
-            ggml_tensor * view = cgraph->nodes[i + v];
-            view->data = (char *) node->src[0]->data + ((char *) view->data - (char *) node->data);
+            ggml_cuda_qsa_pad_skip_repoint(cgraph->nodes[i + v], node);
         }
         static bool said = false;
         if (!said) {
