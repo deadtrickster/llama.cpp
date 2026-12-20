@@ -729,6 +729,7 @@ struct common_params {
     // (a chain of min_step + 1) and nothing about a conversation on disk says where a resume point sits
     int32_t checkpoint_grid     = 8192;  // take a context checkpoint at every multiple of N tokens, so a request that diverges from a restored conversation re-prefills at most N (0 = relative placement only)
     bool    checkpoint_no_sliver = false; // the schedule fallback counts from a checkpoint taken at the batch start, so a grid point does not cut a 1-token batch
+    bool    checkpoint_tip_ubatch = false; // the near-end checkpoint offsets are capped by n_ubatch, not n_batch
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited

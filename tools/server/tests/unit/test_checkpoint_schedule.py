@@ -85,10 +85,12 @@ def test_checkpoints_follow_min_step_without_user_boundaries():
 BATCH = re.compile(r"prompt batch: n_tokens_start = (\d+), n_tokens_cur = (\d+)")
 
 
-def _grid_run(no_sliver: bool):
+def _grid_run(no_sliver: bool, n_batch: int = N_BATCH, tip_ubatch: bool = False):
     global server
     server.checkpoint_grid = MIN_STEP
     server.checkpoint_no_sliver = no_sliver
+    server.n_batch = n_batch
+    server.checkpoint_tip_ubatch = tip_ubatch
     server.start(timeout_seconds=300)
     log = LogReader(server.log_path)
     log.drain()
@@ -114,6 +116,20 @@ def test_no_sliver_keeps_placements_and_drops_one_token_batches():
     assert not any(c == 1 and s < n - 8 for s, c in batches_on), batches_on
     assert len(batches_on) < len(batches_off)
 
+
+
+def test_tip_ubatch_keeps_the_partition_of_one_ubatch_batches():
+    # -b 2x -ub: the tip offsets are capped by n_batch, so 4 + n_ubatch moves the tip cut and the ubatch
+    # partition. With the flag every batch is a run of the -b = -ub batches and the checkpoints sit where they did
+    content_ref, placed_ref, batches_ref, n = _grid_run(True)
+    _, placed_off, _, _ = _grid_run(True, 2 * N_BATCH)
+    content_on, placed_on, batches_on, _ = _grid_run(True, 2 * N_BATCH, True)
+    print(f"prompt_n = {n}\n ref: {placed_ref} {batches_ref}\n off: {placed_off}\n on:  {placed_on} {batches_on}")
+    assert placed_off != placed_ref, "the case no longer moves the tip cut"
+    assert placed_on == placed_ref
+    assert content_on == content_ref
+    assert {s for s, _ in batches_on} <= {s for s, _ in batches_ref}
+    assert any(c > N_BATCH for _, c in batches_on), "no batch of two ubatches"
 
 CACHE_RAM_MIB = 56   # calibrated: big enough for this 4-turn entry alone, small enough that saving the newcomer
                      # puts the tier over its limit and our entry goes to the disk tier
