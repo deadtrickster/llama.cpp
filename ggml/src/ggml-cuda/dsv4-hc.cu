@@ -537,6 +537,9 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+    if (dst->src[1]->data != nullptr && dst->src[1]->data == ggml_cuda_hc_res16_get(ctx.device)) {
+        GGML_ABORT("[hc-res] %s reads %s at %p, a BF16 residual, as F32", dst->name, dst->src[1]->name, dst->src[1]->data);
+    }
     switch (dst->type) {
         case GGML_TYPE_F32:
             dsv4_hc_post_cuda<float>(ctx, dst, gate_scale_in, gate_scale_out);
@@ -556,10 +559,10 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // expert rows mh plus shx * sig, in the products and order of moe_f16_reduce_h<10, true>
 // PF (GGML_HIP_HC_NI_PREFETCH): the four streams' residual rows and post weights are loaded before the first
 // reduction, so a block has them all in flight; the values and every sum are the same as without
-// RES ([hc-res], GGML_HIP_HC_RES_DEFER): HC_RES_DEFER first applies the attention-side combine the residual stands for
-// (block output ra.xa, post weights ra.pa), in the same products as the kernel that would have written it. res_out
-// null: the residual is not written.
-enum { HC_RES_DEFER = 1 };
+// RES ([hc-res], GGML_HIP_HC_RES_DEFER / _BF16): HC_RES_DEFER first applies the attention-side combine the residual
+// stands for (block output ra.xa, post weights ra.pa), in the same products as the kernel that would have written it;
+// HC_RES_IN16 / HC_RES_OUT16 read / write the residual as BF16 at the F32 element offsets. res_out null: not written.
+enum { HC_RES_DEFER = 1, HC_RES_IN16 = 2, HC_RES_OUT16 = 4 };
 struct hc_res_args {
     const float * xa     = nullptr;
     int64_t       sxa1   = 0;
@@ -568,6 +571,33 @@ struct hc_res_args {
     int64_t       spa1   = 0;
     float         gout_a = 1.0f;
 };
+
+// BF16 bits of x, rounded to nearest even (Gufo's Bf16Bits, MIT)
+static __device__ __forceinline__ uint32_t hc_res_bf16_bits(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+template <bool bf16>
+static __device__ __forceinline__ float4 hc_res_load4(const float * base, int64_t off) {
+    if constexpr (bf16) {
+        const uint2 u = *(const uint2 *) ((const uint16_t *) base + off);
+        return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                           __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+    } else {
+        return *(const float4 *) (base + off);
+    }
+}
+
+template <bool bf16>
+static __device__ __forceinline__ void hc_res_store4(float * base, int64_t off, float4 v) {
+    if constexpr (bf16) {
+        *(uint2 *) ((uint16_t *) base + off) = make_uint2(hc_res_bf16_bits(v.x) | (hc_res_bf16_bits(v.y) << 16),
+                                                          hc_res_bf16_bits(v.z) | (hc_res_bf16_bits(v.w) << 16));
+    } else {
+        *(float4 *) (base + off) = v;
+    }
+}
 
 template <bool with_post, bool tiled, bool MOE = false, bool PF = false, int RES = 0>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
@@ -579,8 +609,10 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
         int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale,
         hc_res_args ra) {
-    static_assert(RES == 0 || (with_post && !MOE && !PF), "hc-res: the deferred residual form takes a plain post");
+    static_assert(RES == 0 || (with_post && !MOE && !PF), "hc-res: the deferred and BF16 residual forms take a plain post");
     constexpr bool DEFER = (RES & HC_RES_DEFER) != 0;
+    constexpr bool IN16  = (RES & HC_RES_IN16) != 0;
+    constexpr bool OUT16 = (RES & HC_RES_OUT16) != 0;
     constexpr int HC = DSV4_HC;
     __shared__ float s_sum[32];
     const int     tid    = threadIdx.x;
@@ -649,7 +681,7 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
             if constexpr (PF) {
                 r = rpf[s];
             } else {
-                r = ((const float4 *) (residual + s*sr1 + it*sr2))[tid];
+                r = hc_res_load4<IN16>(residual, s*sr1 + it*sr2 + 4*tid);
             }
             if constexpr (DEFER) {
                 // the attention-side combine, as the kernel that wrote its residual computes it
@@ -673,7 +705,7 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
                 r.z = xv.z * p + r.z;
                 r.w = xv.w * p + r.w;
                 if (res_out != nullptr) {
-                    ((float4 *) (res_out + s*so1 + it*so2))[tid] = r;
+                    hc_res_store4<OUT16>(res_out, s*so1 + it*so2 + 4*tid, r);
                 }
             }
         }
@@ -757,12 +789,35 @@ static bool hc_ni_reject(int why) {
     return false;
 }
 
+namespace {
+const void * & hc_res16_slot(int device) {
+    static const void * slots[GGML_CUDA_MAX_DEVICES] = {};
+    return slots[device];
+}
+} // namespace
+
 bool ggml_cuda_hc_res_defer_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_HC_RES_DEFER");
         return e != nullptr && atoi(e) != 0;
     }();
     return on;
+}
+
+bool ggml_cuda_hc_res_bf16_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_HC_RES_BF16");
+        return ggml_cuda_hc_res_defer_on() && e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+const void * ggml_cuda_hc_res16_get(int device) {
+    return hc_res16_slot(device);
+}
+
+void ggml_cuda_hc_res16_reset(int device) {
+    hc_res16_slot(device) = nullptr;
 }
 
 // 0 when ggml_cuda_op_dsv4_hc_norm_inject can take the group, else the reject reason
@@ -848,6 +903,12 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     const int64_t hc     = res->ne[1];
     const int64_t nt     = res->ne[2];
 
+    // [hc-res] a residual a fused combine left as BF16 is read as BF16; only a post reads it
+    const bool in16 = res->data == ggml_cuda_hc_res16_get(ctx.device);
+    if (in16 && !post_node) {
+        GGML_ABORT("[hc-res] the norm without a post reads %s at %p, a BF16 residual", res->name, res->data);
+    }
+
     float gate_in = 1.0f, gate_out = 1.0f;
     if (post_node) {
         gate_out = ggml_get_op_params_f32(gate_scale_out, 0);
@@ -900,9 +961,10 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
         ggml_cuda_hc_xn_set(ctx.device, {});
     }
 
-    // [hc-res] the residual is not written when no node reads it
+    // [hc-res] what is written of the residual: nothing when no node reads it, BF16 when only fused combines do
     const bool write_res = post_node && (!ro.res_unread || upmix_reads_r);
-    const int  res_mode  = def_post ? HC_RES_DEFER : 0;
+    const bool out16     = write_res && ro.res16 && !upmix_reads_r;
+    const int  res_mode  = (def_post ? HC_RES_DEFER : 0) | (in16 ? HC_RES_IN16 : 0) | (out16 ? HC_RES_OUT16 : 0);
 
     const dim3 grid((unsigned) nt, 1, 1);
     const bool tiled = xh != nullptr && ggml_cuda_dense_x_tiled(ctx.device);
@@ -926,8 +988,14 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
                              : (tiled ? dsv4_hc_norm_inject<false, true, false, true> : dsv4_hc_norm_inject<false, false, false, true>))
            : post_node ? (tiled ? dsv4_hc_norm_inject<true, true> : dsv4_hc_norm_inject<true, false>)
                        : (tiled ? dsv4_hc_norm_inject<false, true> : dsv4_hc_norm_inject<false, false>);
-    if (res_mode == HC_RES_DEFER) {
-        k = hc_ni_res_kernel<HC_RES_DEFER>(tiled);
+    switch (res_mode) {
+        case 0: break;
+        case HC_RES_IN16:                                 k = hc_ni_res_kernel<HC_RES_IN16>(tiled); break;
+        case HC_RES_DEFER:                                k = hc_ni_res_kernel<HC_RES_DEFER>(tiled); break;
+        case HC_RES_DEFER | HC_RES_IN16:                  k = hc_ni_res_kernel<HC_RES_DEFER | HC_RES_IN16>(tiled); break;
+        case HC_RES_DEFER | HC_RES_OUT16:                 k = hc_ni_res_kernel<HC_RES_DEFER | HC_RES_OUT16>(tiled); break;
+        case HC_RES_DEFER | HC_RES_IN16 | HC_RES_OUT16:   k = hc_ni_res_kernel<HC_RES_DEFER | HC_RES_IN16 | HC_RES_OUT16>(tiled); break;
+        default: GGML_ABORT("[hc-res] residual mode %d has no kernel", res_mode);
     }
     hc_res_args ra;
     if (def_post) {
@@ -952,12 +1020,19 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
             eps, gate_in, gate_out, inj_scale, ra);
     CUDA_CHECK(cudaGetLastError());
 
-    if (def_post || !write_res) {
-        static bool said[2] = {};
-        if (!said[def_post != nullptr]) {
-            said[def_post != nullptr] = true;
-            GGML_LOG_INFO("[hc-res] fused HC combine: %s, %d tokens\n",
-                          def_post ? "the deferred attention-side residual in registers" : "attention-side residual not written", (int) nt);
+    // the deferred combine was the last reader of its residual; this kernel's residual is BF16 from here on or not
+    if (def_post) {
+        hc_res16_slot(ctx.device) = out16 ? post_node->data : nullptr;
+    }
+    if (def_post || !write_res || in16) {
+        static bool said[8] = {};
+        const int key = (def_post ? 1 : 0) | (in16 ? 2 : 0) | (out16 ? 4 : 0);
+        if (!said[key]) {
+            said[key] = true;
+            GGML_LOG_INFO("[hc-res] fused HC combine: %s%s%s, %d tokens\n",
+                          def_post ? "the deferred attention-side residual in registers" :
+                          write_res ? "attention side" : "attention-side residual not written",
+                          in16 ? ", BF16 in" : "", out16 ? ", BF16 out" : "", (int) nt);
         }
     }
     return true;

@@ -3211,6 +3211,63 @@ static int hc_ni_find(const ggml_cgraph * cgraph, int i, bool deferred, hc_ni_gr
     return 0;
 }
 
+// [hc-res] GGML_HIP_HC_RES_BF16: the residual t at t_idx may go out as BF16 when every reader is a fused combine that
+// reads it as such (an attention-side post of a fused norm, or the deferred combine of a fused FFN-side post) or a
+// HC_POST_HOLD source that is never read
+static bool hc_res16_readers_ok(const ggml_cgraph * cgraph, int t_idx, int group_last) {
+    const ggml_tensor * t = cgraph->nodes[t_idx];
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    int left = ggml_node_get_use_count(cgraph, t_idx);
+    int n_combines = 0;
+    for (int j = t_idx + 1; j < cgraph->n_nodes && left > 0; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (n->src[k] != t) {
+                continue;
+            }
+            --left;
+            // the writing group's own norm reads the F32 values in registers
+            if (j <= group_last || (n->op == GGML_OP_MUL && k >= 2) || (n->op == GGML_OP_SCALE && k >= 1)) {
+                continue;
+            }
+            if (n->op != GGML_OP_DSV4_HC_POST || k != 1 || n->src[2] == nullptr || n->src[2]->src[0] == nullptr) {
+                return false;
+            }
+            // the group starts at the post's sigmoid, a few nodes back
+            const ggml_tensor * sig = n->src[2]->src[0];
+            int q = j - 1;
+            while (q > t_idx && j - q < 8 && cgraph->nodes[q] != sig) {
+                --q;
+            }
+            if (cgraph->nodes[q] != sig) {
+                return false;
+            }
+            hc_ni_group g;
+            // an aliased xn fuses only when the kernel leaves it unwritten, which is decided later: not counted
+            if (hc_ni_find(cgraph, q, true, g) == 0 && g.dpost == n && !g.xn_alias &&
+                    ggml_cuda_dsv4_hc_norm_inject_ok(g.post, g.gsc, g.rms, g.mul, g.mm, g.sc, g.dpost, g.dgsc)) {
+                ++n_combines;
+                continue;
+            }
+            g = {};
+            if (hc_ni_find(cgraph, q, false, g) == 0 && g.post == n && !g.xn_alias &&
+                    ggml_cuda_dsv4_hc_norm_inject_ok(g.post, g.gsc, g.rms, g.mul, g.mm, g.sc)) {
+                // the deferred form is tried first at q, so this group must not be one
+                hc_ni_group gd;
+                if (hc_ni_find(cgraph, q, true, gd) != 0) {
+                    ++n_combines;
+                    continue;
+                }
+            }
+            return false;
+        }
+    }
+    // with no reader in the graph, whoever reads it afterwards reads F32
+    return left == 0 && n_combines > 0;
+}
+
 static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_hc_norm_inject_on()) {
         return 0;
@@ -3245,12 +3302,16 @@ static int ggml_cuda_try_fuse_hc_norm_inject(ggml_backend_cuda_context * cuda_ct
     if (g.xn_alias && !skip_xn) {
         return hc_ni_fail(13, with_post);
     }
-    // [hc-res] the attention-side residual is left unwritten when only the norm reads it
+    // [hc-res] the attention-side residual is left unwritten when only the norm reads it; the FFN-side one goes out
+    // as BF16 when only fused combines read it
     ggml_cuda_hc_res_opts ro;
     if (with_post && ggml_cuda_hc_res_defer_on()) {
+        const int post_idx = g.idxs[deferred ? 5 : 2];
         ro.def_post           = g.dpost;
         ro.def_gate_scale_out = g.dgsc;
-        ro.res_unread         = !deferred && hc_res_held_only(cgraph, g.idxs[2], g.rms);
+        ro.res_unread         = !deferred && hc_res_held_only(cgraph, post_idx, g.rms);
+        ro.res16              = deferred && ggml_cuda_hc_res_bf16_on() && g.post->ne[2] >= 64 &&
+                                hc_res16_readers_ok(cgraph, post_idx, g.last());
     }
     if (!ggml_cuda_op_dsv4_hc_norm_inject(*cuda_ctx, g.post, g.gsc, g.rms, g.mul, g.mm, g.sc, skip_xn, g.xn_alias, ro)) {
         return hc_ni_fail(11, with_post);

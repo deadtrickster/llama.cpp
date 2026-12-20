@@ -3250,6 +3250,8 @@ static void ggml_cuda_dump_graph_once(const ggml_cgraph * cgraph) {
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph_key graph_key) {
     ggml_cuda_dump_graph_once(cgraph);
+    // [hc-res] a BF16 residual lives within one graph
+    ggml_cuda_hc_res16_reset(cuda_ctx->device);
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
