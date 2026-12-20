@@ -1110,6 +1110,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "DSV4_HC_READ",
     "TOP_K_MASK",
+    "MOE_ROUTE",
 
     "UNARY",
 
@@ -1131,7 +1132,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1227,6 +1228,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "moe_route(cand, probs)",
 
     "unary(x)",
 
@@ -1248,7 +1250,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6995,6 +6997,41 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_moe_route
+
+struct ggml_tensor * ggml_moe_route(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cand,
+        struct ggml_tensor  * probs,
+        int                   n_used,
+        int                   out,
+        int                   oea_keep,
+        int                   oea_min_rows,
+        float                 topp,
+        int                   topp_min,
+        bool                  norm) {
+    GGML_ASSERT(cand->type == GGML_TYPE_I32 && probs->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(cand) && ggml_is_contiguous_rows(probs));
+    GGML_ASSERT(ggml_nrows(cand) == cand->ne[1] && probs->ne[1] == cand->ne[1] && ggml_nrows(probs) == probs->ne[1]);
+    GGML_ASSERT(n_used > 0 && n_used <= cand->ne[0] && n_used <= GGML_MOE_ROUTE_MAX_USED);
+    GGML_ASSERT(oea_keep >= 0 && oea_keep <= n_used);
+    GGML_ASSERT(out == 0 || out == 1);
+
+    struct ggml_tensor * result = out == 0 ?
+        ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, cand->ne[1]) :
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, cand->ne[1]);
+
+    const int32_t params[7] = { n_used, out, oea_keep, oea_min_rows, topp_min, norm ? 1 : 0, 0 };
+    ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_f32(result, 6, topp);
+
+    result->op     = GGML_OP_MOE_ROUTE;
+    result->src[0] = cand;
+    result->src[1] = probs;
 
     return result;
 }
