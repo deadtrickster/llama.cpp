@@ -16,6 +16,8 @@ bool ggml_cuda_moe_f16_gu_ok(const ggml_tensor * up, const ggml_tensor * gate, c
 bool ggml_cuda_moe_gufo_h16_down_ok(const ggml_tensor * down);
 void ggml_cuda_moe_f16_gu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
                           ggml_tensor * glu, bool h16 = false);
+// a stream's f16 GLU rows must be read by their down inside the graph that wrote them
+void ggml_cuda_moe_gufo_h16_graph_end(ggml_backend_cuda_context & ctx);
 
 // the down MUL_MAT_ID plus the router-weighted expert sum (fusion.cu, GGML_HIP_MOE_F16_REDUCE=1)
 bool ggml_cuda_moe_f16_reduce_ok(const ggml_tensor * down, const ggml_tensor * weights, const ggml_tensor * out, int cc);

@@ -36,6 +36,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/moe-f16.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -3525,6 +3526,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 
         if (!use_cuda_graph) {
+            ggml_cuda_moe_gufo_h16_graph_end(*cuda_ctx);
             ggml_cuda_det_hash_flush(*cuda_ctx);
         }
 
