@@ -6502,7 +6502,7 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_ple_hint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos0, const llama_token * tokens, int32_t n_tokens, int32_t n_lead) {
     const llama_model & model = ctx->get_model();
-    if (model.ple_prefetch && model.arch == LLM_ARCH_QWEN4EXP) {
+    if ((model.ple_prefetch || model.ple_cache) && model.arch == LLM_ARCH_QWEN4EXP) {
         llama_qwen4exp_ple_hint(model, seq_id, pos0, tokens, n_tokens, n_lead);
     }
 }
@@ -6512,6 +6512,7 @@ void llama_ple_launch(llama_context * ctx) {
     if (model.ple_prefetch) {
         model.ple_prefetch->launch();
     }
+    model.ple_launch();
 }
 
 void llama_synchronize(llama_context * ctx) {
