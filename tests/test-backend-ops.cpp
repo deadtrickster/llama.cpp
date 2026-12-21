@@ -18823,6 +18823,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 130, 1, 1}, 512, true));
     }
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8256, 64, 2, 1}, 1));
+    // decode/verify rows (GGML_HIP_TOPK_LDS_FEW) at the widest LDS row: keys alone fill CUDA's default 48 KB
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {12288, 5, 1, 1}, 512));
 
     // a sparse-attention indexer during prefill: a microbatch of rows each selecting 2048 of n_kv keys
     for (int nrows : {32, 512}) {
