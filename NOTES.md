@@ -793,3 +793,104 @@ After it, on `ik/fleet-int`, all default off:
 - `2ee390152` adds `GGML_HIP_SKINNY_SPLIT`.
 
 The DeepSeek CUDA paths are unchanged unless these are set.
+## Eighth round: draft, small kernels and MoE at 16 rows (ik/ds-batch3, 2026-12-20/21)
+
+Harness `/build/tmp/ds-batch3-bench` (`mx.py`, `mx-run.sh`, `night.sh`, `configs3.txt`, `mxsum.py`, `mkpairs.py`,
+results in `results.jsonl`, the table in `/build/tmp/ds-batch3/flag-matrix.md`). One load per config on 8090, a
+warm-up run per shape, two reps. A restart waits for 30 min without a request, and the first user request during a
+trial ends the night (operator, 12-20 after nine restarts in 23 min).
+
+### Where the round went (nsys, production deploy-4 at 4 streams, 57.7 ms)
+
+- Draft, 8.5 ms: the DSpark context attends non-causally, so `llama_kv_cache_iswa::init_batch` split every batch
+  with `split_seq`, one sequence per ubatch. Four streams ran the draft decode four times (kernels per round 247 at
+  1 stream, 961 at 4) and the four inject passes too. This is also why `LLAMA_DFLASH_INJECT_BATCH` gained nothing:
+  its one batch was split again. The draft never ran from CUDA graphs: its inject and decode graphs alternate, and
+  it shares the target's compute buffers (d316259b1).
+- Small kernels: the fused DSV4 HC pre was off for the whole model. Its probe saw layer 20's HC pre on CUDA0 (it
+  reads layer 19's output) and disabled the op everywhere. Every layer ran each pre as 4 MUL + 3 ADD, twice:
+  about 520 of the ~1,720 small kernels per round.
+- Dense, per layer on one GPU at 16 rows: MMQ `mul_mat_q` 188 blocks 22 us (2 per layer), the F32 router on MMF
+  with 12 blocks 34 us (0.23 TB/s), `mul_mat_q_few` 320 blocks 22-33 us, hc mixes on cuBLAS TF32 11 us x 2.
+- Attention: 38 us per layer plus 29 us of `flash_attn_stream_k_fixup_general` (188 x 4 x 16 blocks): 188 stream-k
+  blocks over 16 tiles round to 176 at 6.4% loss, over the fixed 5%.
+- MoE (grouped, per layer on GPU0): gate 209 us, up 224 us, swiglu, down 399 us. Down reads 2304 columns, 9 quant
+  blocks per row: about 0.8 TB/s against 1.3 for gate/up. Gate and up were never fused past the per-pair limit
+  (7-8 rows), so a 16-row layer ran two grouped calls, two preps and a GLU.
+
+### Flags (all default off)
+
+- `LLAMA_EMBD_ALL_SPLIT_EQUAL=N`: a non-causal batch of single, equal-length sequences splits into ubatches of whole
+  consecutive sequences, at most N tokens (1 = no cap). Needs `LLAMA_DRAFT_F32_MMVF` past 3 rows, see below.
+- `LLAMA_DRAFT_F32_MMVF=1`: a DFlash/DSpark draft context runs its skinny F32 matmuls (hc mixes) as MMVF in 8-column
+  chunks (FP32 instead of TF32). Without it, 6 or 12 draft rows reach cuBLAS mid-run, and `cublasCreate` on CUDA1
+  failed with the card full (two crashes). Dropped on the way: `GGML_CUDA_CUBLAS_EARLY` (every context makes its
+  handle at init: the target's pool then ran out in a 7k prefill) and `LLAMA_DRAFT_CUBLAS_EARLY` (the draft's
+  handles only: the same OOM). `GGML_CUDA_LOG_CUBLAS=1` names each matmul shape that reaches cuBLAS.
+- `LLAMA_MOE_CACHE_IF_REQUIRED=1`: no MoE cache for a model with every expert in device memory (the draft inherits
+  `--moe-cache-mib`; a context with one keeps no width-cache graphs).
+- `LLAMA_GRAPH_WIDTH_CACHE=16` on DeepSeek: 40 ms rounds at 1 stream instead of 25.5. The kept draft graphs share
+  the compute buffers with the target, so each one reallocates. Not usable here.
+- `GGML_CUDA_MOE_GROUPED_FUSE=1`: the gate/up + GLU of 9-16 rows is fused on the grouped kernel.
+- `GGML_CUDA_MOE_GROUPED_NC=4|8`, `_RPB=4|8`, `_RPB_SHORTK=4|8`: pass width, weight rows per warp, rows per warp for
+  matrices of at most 16 quant blocks per row (the down projection).
+- `LLAMA_FUSED_HC_PRE_BOUNDARY=1`: the HC-pre probe accepts placement on the previous layer's device.
+  `GGML_CUDA_HC_PRE_EXACT=1` rounds the fused sum like the MUL/ADD chain (no FMA), so fusing changes no bit.
+- `GGML_CUDA_FA_SK_MAX_LOSS=<percent>`: the stream-k rounding loss that still takes the per-tile fixup.
+- Existing, now measured on DeepSeek: `GGML_HIP_SKINNY_SPLIT=<MiB>` (9-32 column MUL_MATs as 8-column vector passes).
+
+test-backend-ops: grouped MoE, fused chains and RPB variants 32/32 MUL_MAT_ID and 18/18 new MOE_FFN_CHAIN on CUDA0
+and CUDA2; DSV4_HC_PRE 21/21 with and without exact; FLASH_ATTN_EXT hsk=512 41/41 at loss 5 and 25. The 8
+MOE_FFN_CHAIN q8_0 reduce=1 failures are on the parent too. restore-equivalence 14/14 on deploy-11, flags off and on.
+
+### Merged into ik/ds-batch3
+
+- `ik/spec-policy` 1fc610448 (`LLAMA_SPEC_COPY_AGREE`, `LLAMA_SPEC_ADAPT`, `LLAMA_SPEC_CTRL`, `LLAMA_DSPARK_GREEDY_CONF`,
+  `LLAMA_SPEC_COPY_WIDE`). test-spec-policy ok, test_spec_policy.py 9/9 on the CPU. The arms' cost pin
+  `LLAMA_SPEC_CTRL_COST=14,2,4,1` fits the 1-stream round table (depth 0-3: 14/20/23/26 ms) exactly.
+- `ik/mem-audit` 3b5f88dc0 (`--backend-sampling`, `GGML_CUDA_BATCH_COPY_REUSE`, `--slots-live-ms`, `--warmup-ubatch`).
+
+### `--backend-sampling` and the idle sequence ids
+
+common_init binds a default backend chain to every sequence id. The server binds and unbinds chains per seat, and
+seats take ids as they need them, so an id that no task had bound kept the default chain. Under `-bs`, a greedy
+request with logprobs came back with no top logprobs (`test_backend_sampling_idle.py`), and restore-equivalence
+failed its concurrent-generation case (a top logprob moved 4.77). `LLAMA_SERVER_BS_UNBIND_IDLE=1` unbinds every id
+at load: the new test fails at 0 and passes at 1, restore-equivalence 14/14 with `-bs`.
+
+### Prefill variance (production deploy-4, from the log, a /proc sampler and 10 min of LLAMA_HOST_PROF)
+
+- Engram reads are not the cause. The table is 194.6 GB with 4.1 GB cached, and the server takes 5-35k major
+  faults per 2 s while busy, but 25 prefills since 21:32 saw 2-60 faults each and no tok/s pattern. The faults
+  come from decode.
+- A pass costs about 330 ms plus 0.48 ms per token at 84-95k depth (119 tok 386 ms, 464 tok 626 ms, 1450 tok 1032
+  ms). Host phases take under 25 ms; the rest is compute. Past ~100 rows the MoE touches nearly every expert: the
+  CPU layers 37-39 read about 11 GB from RAM per pass and the GPU layers fall back to MMQ.
+- The near-end checkpoints cut a short turn into several passes. A 10-token turn ran as 4 passes (14210, 14211,
+  14216, 14220), so turns of 10-500 tokens cost 400-900 ms. `LLAMA_SERVER_CKPT_SHORT_TURN=N` takes no near-end
+  checkpoints below N uncached tokens. restore-equivalence 14/14. test_checkpoint_schedule: two placement asserts
+  change by design, and `test_turn_start_checkpoints_survive_pressure` fails on production deploy-4 too.
+- `LLAMA_PREFETCH_TOUCH=N`: N threads fault a batch's Engram rows in before the graph (same text on the tiny DS4.1).
+- Task 4991 (915 tok at 70k in 7.6 s, nothing else in the log) predates the sampler. Not explained yet.
+
+### Results (flag-matrix.md)
+
+The night window (01:30-02:22, 30 quiet minutes before every restart) measured P and eas8m before the first user
+request stopped it. Production deploy-4 was restored at 02:44.
+- eas8m (`LLAMA_EMBD_ALL_SPLIT_EQUAL=8`, `LLAMA_DRAFT_F32_MMVF=1`): same gates and top-5, same acceptance. Aggregate
+  at 4 streams 260/187/183 tok/s (code/prose/ru) against 253/170/179, 1 stream unchanged.
+- `GGML_CUDA_MOE_GROUPED` off costs 4-17% at 4 streams.
+- `LLAMA_GRAPH_WIDTH_CACHE=16`: 35-40% slower, and the gate2 top-5 moves at the 3rd decimal.
+- Not measured yet: grouped fuse, NC/RPB/SHORTK, HC pre, FA stream-k loss, skinny split, inject batch, mem-audit
+  arms, the prefill-variance row, the spec-policy arms, leave-one-out. `mx-run2.sh` / `night2.sh` wait 30 quiet
+  minutes once and stop at any request, about 60 configs per night.
+
+### Decisions
+
+- Nothing deployed: eas8m is one run against a one-run band; it needs a repeat in the next window and the GPU-build
+  restore-equivalence before production.
+- Dropped, kept default-off: `GGML_CUDA_CUBLAS_EARLY`, `LLAMA_DRAFT_CUBLAS_EARLY`, `LLAMA_GRAPH_WIDTH_CACHE` for the
+  DeepSeek draft.
+- Left: CUDA graphs for the draft (inject and decode alternate in shared buffers), a skinny F32 kernel for the target's
+  hc mixes (cuBLAS TF32, 77 calls per round), the inject pass per stream (unequal lengths), overlapping the GPUs' MoE
+  (pipeline, not attempted), the 4080's own MoE tuning (453 us per matmul against 250 on sm_120, not attempted).
