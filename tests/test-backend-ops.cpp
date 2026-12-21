@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -12341,10 +12342,20 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
     const int64_t qsa;      // > 0: QSA-shaped lists of qsa picked 4-cell blocks per query, see initialize_tensors
+    const int64_t n_gated;  // > 0: qwen4exp's output gate on the first n_gated queries, attn * sigmoid(gate) (GGML_HIP_QSA_UNION_GATE)
 
     std::vector<int32_t> rows;
 
+    // the gated graph ends in a MUL: keep it under the attention's name
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
     std::string vars() override {
+        if (n_gated > 0) {
+            return VARS_TO_STR13(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa, n_gated);
+        }
         if (qsa > 0) {
             return VARS_TO_STR12(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, qsa);
         }
@@ -12357,9 +12368,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false, int64_t qsa = 0)
+                                bool widening = false, int64_t qsa = 0, int64_t n_gated = 0)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening), qsa(qsa) {}
+          widening(widening), qsa(qsa), n_gated(n_gated) {}
 
     // like qsa_top_k_rows: the union of the slice's picked blocks in ascending cell order, mask 0 for the queries that
     // picked the block, then each query's 3 tail cells, then padding. 4/5 of the picks are shared by every query of
@@ -12433,6 +12444,18 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
         ggml_prec_set_acc(out, GGML_PREC_F32);
+
+        if (n_gated > 0) {
+            // as qwen4exp's build_layer_attn: the gate interleaved with the query in the projection, read in place
+            const int64_t n_head = nh*gqa;
+            ggml_tensor * proj = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*hs, n_head, n_gated);
+            ggml_set_name(proj, "proj");
+            ggml_tensor * gate = ggml_view_3d(ctx, proj, hs, n_head, n_gated, proj->nb[1], proj->nb[2], hs*sizeof(float));
+            out = ggml_reshape_2d(ctx, out, hs*n_head, nb*n_slices);
+            out = ggml_view_2d(ctx, out, out->ne[0], n_gated, out->nb[1], 0);
+            out = ggml_reshape_3d(ctx, out, hs, n_head, n_gated);
+            out = ggml_mul(ctx, out, ggml_sigmoid(ctx, gate));
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -13452,6 +13475,150 @@ struct test_top_k_rows : public test_top_k_mask {
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+// GGML_CUDA_NORM_GATE (qwen4exp's GDN output norm): RMS_NORM -> MUL(weight) -> MUL(SIGMOID(z)), z a view into a wider
+// projection as the model's z is
+struct test_rms_norm_gate : public test_case {
+    const std::array<int64_t, 3> ne;
+    const int64_t z_pad; // extra columns per row of z's source tensor, 0: z is contiguous
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, z_pad);
+    }
+
+    test_rms_norm_gate(std::array<int64_t, 3> ne = {128, 4, 7}, int64_t z_pad = 0) : ne(ne), z_pad(z_pad) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(w, "w");
+        ggml_tensor * zs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0] + z_pad, ne[1], ne[2]);
+        ggml_set_name(zs, "zs");
+        ggml_tensor * z = z_pad ? ggml_view_3d(ctx, zs, ne[0], ne[1], ne[2], zs->nb[1], zs->nb[2], z_pad*sizeof(float)) : zs;
+
+        ggml_tensor * n = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * out = ggml_mul(ctx, n, ggml_sigmoid(ctx, z));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// LLAMA_QSA_SEL_CHUNK (qwen4exp): per chunk of rows the picks whose score is -inf become -1, the chunks are concatenated
+// pairwise and the group lists are built once from a broadcast zero score. The graph of qsa_top_k_chunked after the
+// indexer, compared exactly.
+struct test_qsa_live_picks : public test_case {
+    const int64_t n_pool;
+    const int64_t n_top;
+    const int64_t n_tokens;
+    const int64_t chunk;
+    const int64_t n_group;
+
+    static constexpr int64_t n_blk   = 4;
+    static constexpr int64_t n_extra = 3;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_LIVE_PICKS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_pool, n_top, n_tokens, chunk, n_group);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    test_qsa_live_picks(int64_t n_pool = 256, int64_t n_top = 16, int64_t n_tokens = 96, int64_t chunk = 32, int64_t n_group = 4)
+        : n_pool(n_pool), n_top(n_top), n_tokens(n_tokens), chunk(chunk), n_group(n_group) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_tokens);
+        ggml_set_name(score, "score");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pool);
+        ggml_set_name(blocks, "blocks");
+        ggml_tensor * extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, n_tokens);
+        ggml_set_name(extra, "extra");
+
+        std::vector<ggml_tensor *> parts;
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
+            const int64_t nt = std::min(chunk, n_tokens - t0);
+            ggml_tensor * s_c = ggml_view_2d(ctx, score, n_pool, nt, score->nb[1], t0*score->nb[1]);
+            ggml_tensor * k_c = ggml_view_2d(ctx, top_k, n_top, nt, top_k->nb[1], t0*top_k->nb[1]);
+            ggml_tensor * top_score = ggml_get_rows(ctx, ggml_reshape_3d(ctx, s_c, 1, n_pool, nt), k_c);
+            ggml_tensor * live = ggml_clamp(ctx, ggml_scale_bias(ctx, ggml_reshape_2d(ctx, top_score, n_top, nt), 1.0f, 1.0f), 0.0f, 1.0f);
+            ggml_tensor * pick = ggml_scale_bias(ctx, ggml_cast(ctx, k_c, GGML_TYPE_F32), 1.0f, 1.0f);
+            pick = ggml_scale_bias(ctx, ggml_mul(ctx, pick, live), 1.0f, -1.0f);
+            parts.push_back(ggml_cast(ctx, pick, GGML_TYPE_I32));
+        }
+        while (parts.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+                next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 1));
+            }
+            if (parts.size() % 2 != 0) {
+                next.push_back(parts.back());
+            }
+            parts = std::move(next);
+        }
+
+        ggml_tensor * zero  = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_pool), 0.0f);
+        ggml_tensor * bcast = ggml_view_2d(ctx, zero, n_pool, n_tokens, 0, 0);
+
+        const int64_t n_res  = std::min(n_pool, n_group*n_top)*n_blk + n_group*n_extra;
+        const int64_t n_grp1 = (n_tokens + n_group - 1)/n_group;
+        ggml_tensor * args[] = { parts[0], bcast, blocks, extra };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_I32, n_res, n_grp1, 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows"));
+        const int32_t params[2] = { (int32_t) (n_pool*n_blk), (int32_t) n_group };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5E1C);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            // the chunk views and the broadcast zero score (row stride 0) share their sources' memory
+            if (t->view_src) {
+                continue;
+            }
+            std::vector<int32_t> idata(ggml_nelements(t));
+            if (strcmp(t->name, "score") == 0) {
+                // the rectified sums are >= 0, a block a row cannot see is -inf
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(0.0f, 4.0f);
+                for (auto & v : data) {
+                    v = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                continue;
+            }
+            if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> order(n_pool);
+                for (int64_t r = 0; r < n_tokens; ++r) {
+                    std::iota(order.begin(), order.end(), 0);
+                    std::shuffle(order.begin(), order.end(), gen);
+                    std::copy(order.begin(), order.begin() + n_top, idata.begin() + r*n_top);
+                }
+            } else if (strcmp(t->name, "blocks") == 0) {
+                std::iota(idata.begin(), idata.end(), 0);
+            } else if (strcmp(t->name, "extra") == 0) {
+                std::uniform_int_distribution<int32_t> cell(0, (int32_t) (n_pool*n_blk));
+                for (auto & c : idata) {
+                    c = cell(gen);
+                }
+            } else {
+                init_tensor_uniform(t);
+                continue;
+            }
+            ggml_backend_tensor_set(t, idata.data(), 0, idata.size()*sizeof(int32_t));
+        }
     }
 };
 
@@ -14683,6 +14850,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
     }
+
+    // LLAMA_QSA_SEL_CHUNK: a partial last chunk and group, then darwin's prompt shape at 32k (8192 pools, top 512,
+    // groups of 4) in 2048-row chunks
+    // GGML_CUDA_NORM_GATE: a small row, a z view, rows of 512 (another block size), darwin's GDN shape
+    test_cases.emplace_back(new test_rms_norm_gate());
+    test_cases.emplace_back(new test_rms_norm_gate({128, 4, 7}, 128));
+    test_cases.emplace_back(new test_rms_norm_gate({512, 3, 5}, 64));
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
+    test_cases.emplace_back(new test_qsa_live_picks());
+    test_cases.emplace_back(new test_qsa_live_picks(256, 16, 90, 64, 4));
+    test_cases.emplace_back(new test_qsa_live_picks(1001, 70, 200, 64, 8));
+    test_cases.emplace_back(new test_qsa_live_picks(8192, 512, 4096, 2048, 4));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -18099,6 +18278,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 4, GGML_TYPE_F16, false, false, true));
+    // the output gate folded into the union kernel's store: whole groups, then a partial last group (padded queries)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 8, GGML_TYPE_F16, false, false, false, 512, 32));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 4*2304, 4, 8, GGML_TYPE_F16, false, false, false, 512, 30));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, 4*2304, 4, 64, GGML_TYPE_F16, false, false, false, 512, 256));
 
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
@@ -18916,6 +19099,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 48, 2048, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, true));
     test_cases.emplace_back(new test_hc_norm_inject(2560, 2048, false));
+    // ik/strix-prefill at -ub 4096: GGML_HIP_HC_NI_PREFETCH, GGML_CUDA_NORM_GATE, GGML_HIP_QSA_UNION_GATE (32k, 1024 groups)
+    test_cases.emplace_back(new test_hc_norm_inject(2560, 4096, true));
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 33024, 4*2304, 4, 1024, GGML_TYPE_F16, false, false, false, 512, 4096));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
     test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
     // hyper-connection coefficient chain (mul, add, sigmoid, scale on a [4, n_tokens] view): fused into one launch on CUDA

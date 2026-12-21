@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "graph.cuh"
 #include "dsv4-hc.cuh"
+#include "fattn.cuh"
 #include "dense-f16.cuh"
 #include "binbcast.cuh"
 #include "fp8.cuh"
@@ -16,6 +17,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "norm-gated.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2670,6 +2672,137 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     return j - i;
 }
 
+// GGML_CUDA_NORM_GATE: RMS_NORM -> MUL(weight) -> UNARY(SIGMOID, z) -> MUL, qwen4exp's GDN output norm, in one kernel
+// (norm-gated.cu). Views between the weight MUL and the sigmoid are skipped, any other node declines. Default off.
+static int ggml_cuda_try_fuse_norm_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // 2: also log the first declines of an RMS_NORM -> MUL with the reason
+    static const int on = [] {
+        const char * e = getenv("GGML_CUDA_NORM_GATE");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    static int n_said = 0;
+    auto decline = [&](int why) {
+        if (on >= 2 && n_said < 8) {
+            ++n_said;
+            GGML_LOG_INFO("%s: declined (%d) at %s (%s)\n", __func__, why, cgraph->nodes[i]->name,
+                    i + 1 < cgraph->n_nodes ? cgraph->nodes[i + 1]->name : "-");
+        }
+        return 0;
+    };
+    ggml_tensor * rms = cgraph->nodes[i];
+    if (!on || rms->op != GGML_OP_RMS_NORM || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mul_w = cgraph->nodes[i + 1];
+    if (mul_w->op != GGML_OP_MUL || (mul_w->src[0] != rms && mul_w->src[1] != rms)) {
+        return 0;
+    }
+    if (rms->ne[0] > 4096) {
+        return 0;
+    }
+    int u = i + 2;
+    while (u < cgraph->n_nodes && u < i + 8 && ggml_cuda_is_view_or_noop(cgraph->nodes[u])) {
+        ++u;
+    }
+    if (u + 1 >= cgraph->n_nodes) {
+        return decline(1);
+    }
+    ggml_tensor * sig = cgraph->nodes[u];
+    ggml_tensor * mul = cgraph->nodes[u + 1];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
+            !((mul->src[0] == mul_w && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mul_w))) {
+        // the gate's MUL further on: some other node sits between, say which
+        for (int j = u; j < cgraph->n_nodes && j < i + 12; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_MUL && (t->src[0] == mul_w || t->src[1] == mul_w)) {
+                if (on >= 2 && n_said < 8) {
+                    ++n_said;
+                    GGML_LOG_INFO("%s: declined (2), node %d after the norm is %s %s\n", __func__, u - i,
+                            ggml_op_desc(cgraph->nodes[u]), cgraph->nodes[u]->name);
+                }
+                break;
+            }
+        }
+        return 0;
+    }
+    // the views between are of z or of something else: nothing to compute, and none of them reads the fused nodes
+    for (int j = i + 2; j < u; ++j) {
+        const ggml_tensor * v = cgraph->nodes[j];
+        if (v->view_src == rms || v->view_src == mul_w) {
+            return decline(3);
+        }
+    }
+    int idxs[4] = { i, i + 1, u, u + 1 };
+    const ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    int out = u + 1;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1)) {
+        return decline(4);
+    }
+    if (!ggml_cuda_op_rms_norm_gate(*cuda_ctx, rms, mul_w, sig, mul)) {
+        return decline(5);
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_CUDA_NORM_GATE route, rows of %lld\n", __func__, (long long) rms->ne[0]);
+    }
+    return u + 1 - i;
+}
+
+// GGML_HIP_QSA_UNION_GATE: FLASH_ATTN_EXT (QSA union route) -> VIEW -> RESHAPE, UNARY(SIGMOID, gate) -> MUL: the union
+// kernel multiplies by the gate as it stores and writes the MUL's output; the attention output is never written.
+// Views in between are skipped, any other node declines. Default off.
+static int ggml_cuda_try_fuse_qsa_union_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_QSA_UNION_GATE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * fa = cgraph->nodes[i];
+    if (!on || fa->op != GGML_OP_FLASH_ATTN_EXT || fa->type != GGML_TYPE_F32 || fa->src[5] == nullptr) {
+        return 0;
+    }
+    int idxs[16];
+    ggml_op ops[16];
+    int n = 0;
+    idxs[n] = i;
+    ops[n++] = fa->op;
+    int u = -1;
+    int m = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && j < i + 12 && m < 0; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (u < 0 && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SIGMOID) {
+            u = j;
+        } else if (u >= 0 && t->op == GGML_OP_MUL) {
+            m = j;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            return 0;
+        } else if (t->view_src != fa) {
+            // a view of something else (the gate's view of the projection): nothing to compute, not in the subgraph
+            continue;
+        }
+        idxs[n] = j;
+        ops[n++] = t->op;
+    }
+    if (u < 0 || m < 0) {
+        return 0;
+    }
+    ggml_tensor * sig = cgraph->nodes[u];
+    ggml_tensor * mul = cgraph->nodes[m];
+    ggml_tensor * att = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] != sig && mul->src[1] != sig) || att->view_src != fa || att->view_offs != 0 ||
+            !ggml_is_contiguous(att) || !ggml_are_same_shape(att, mul) || !ggml_are_same_shape(sig, mul) ||
+            mul->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &m, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_flash_attn_ext_qsa_union_gated(*cuda_ctx, fa, sig->src[0], mul)) {
+        return 0;
+    }
+    return m - i;
+}
+
 // GGML_HIP_HC_POST_XN_ALIAS: see ggml_cuda_try_fuse_hc_norm_inject. Default off.
 // GGML_HIP_MOE_GUFO_H16: the GLU at glu_idx may stay unwritten when its one reader is the next MUL_MAT_ID, a down
 // that the weighted-sum fusion hands to moe-f16's gufo D16 route (the same checks that fusion makes)
@@ -2980,6 +3113,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
 
+    if (int n = ggml_cuda_try_fuse_qsa_union_gate(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_norm_gate(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_indexer_gather(cuda_ctx, cgraph, i)) {
         return n;
     }
