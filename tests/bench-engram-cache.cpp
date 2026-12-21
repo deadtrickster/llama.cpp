@@ -3,7 +3,8 @@
 //
 // bench-engram-cache --file F --offs O --row-bytes B [--rows N] --mode mmap|willneed|direct --tokens T
 //     [--ids-per-token 48] [--batches K] [--passes P] [--threads 16] [--cache-rows C] [--bulk-pct 25] [--io uring|pool]
-//     [--qd 64] [--ids FILE] [--cold] [--seed S] [--demand-tokens 32]
+//     [--qd 128] [--ids FILE] [--cold] [--seed S] [--demand-tokens 32] [--gap-ms G] [--keepalive-ms K]
+// --gap-ms: idle time before each batch, as between decode steps; not counted in the latency.
 // --ids FILE: int32 row ids, ids-per-token per token, replayed instead of uniform random rows.
 
 #include "llama-engram-cache.h"
@@ -76,7 +77,8 @@ int main(int argc, char ** argv) {
     std::string file, mode = "direct", io = "auto", ids_file;
     size_t offs = 0, row_bytes = 0;
     long long n_rows = 0, cache_rows = 524288;
-    int tokens = 1, ids_per_token = 48, batches = 200, passes = 1, threads = 16, bulk_pct = 25, qd = 64, demand_tokens = 32;
+    int tokens = 1, ids_per_token = 48, batches = 200, passes = 1, threads = 16, bulk_pct = 25, qd = 128, demand_tokens = 32;
+    int gap_ms = 0, keepalive_ms = 0;
     bool cold = false;
     unsigned seed = 1;
     for (int i = 1; i < argc; ++i) {
@@ -100,6 +102,8 @@ int main(int argc, char ** argv) {
         else if (a == "--cold")          cold = true;
         else if (a == "--seed")          seed = (unsigned) atoi(nx());
         else if (a == "--demand-tokens") demand_tokens = atoi(nx());
+        else if (a == "--gap-ms")        gap_ms = atoi(nx());
+        else if (a == "--keepalive-ms")  keepalive_ms = atoi(nx());
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (file.empty() || row_bytes == 0) {
@@ -168,6 +172,7 @@ int main(int argc, char ** argv) {
         p.io        = io == "uring" ? 1 : io == "pool" ? 2 : 0;
         p.qd        = qd;
         p.n_threads = threads > 0 ? std::max(threads, 32) : 32;
+        p.keepalive_ms = keepalive_ms;
         cache = llama_engram_cache::create(p);
         if (!cache) {
             return 1;
@@ -189,7 +194,12 @@ int main(int argc, char ** argv) {
         const long mf0 = majflt();
         const auto st0 = cache ? cache->stats() : llama_engram_cache_stats{};
         const double t0 = now_s();
+        double t_gap = 0.0;
         for (int b = 0; b < batches; ++b) {
+            if (gap_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+                t_gap += gap_ms / 1e3;
+            }
             const double tb = now_s();
             memcpy(ids.data(), stream.data() + (size_t) b * per_batch, per_batch * sizeof(int32_t));
             const uint8_t * src = map;
@@ -210,7 +220,7 @@ int main(int argc, char ** argv) {
             });
             lat[b] = now_s() - tb;
         }
-        const double dt = now_s() - t0;
+        const double dt = now_s() - t0 - t_gap;
         const long long rb1 = io_read_bytes();
         const auto st1 = cache ? cache->stats() : llama_engram_cache_stats{};
         std::vector<double> s = lat;
