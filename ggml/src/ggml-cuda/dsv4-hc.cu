@@ -537,6 +537,9 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+    if (dst->src[1]->data != nullptr && dst->src[1]->data == ggml_cuda_hc_res16_get(ctx.device)) {
+        GGML_ABORT("[hc-res] %s reads %s at %p, a BF16 residual, as F32", dst->name, dst->src[1]->name, dst->src[1]->data);
+    }
     switch (dst->type) {
         case GGML_TYPE_F32:
             dsv4_hc_post_cuda<float>(ctx, dst, gate_scale_in, gate_scale_out);
@@ -556,7 +559,47 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // expert rows mh plus shx * sig, in the products and order of moe_f16_reduce_h<10, true>
 // PF (GGML_HIP_HC_NI_PREFETCH): the four streams' residual rows and post weights are loaded before the first
 // reduction, so a block has them all in flight; the values and every sum are the same as without
-template <bool with_post, bool tiled, bool MOE = false, bool PF = false>
+// RES ([hc-res], GGML_HIP_HC_RES_DEFER / _BF16): HC_RES_DEFER first applies the attention-side combine the residual
+// stands for (block output ra.xa, post weights ra.pa), in the same products as the kernel that would have written it;
+// HC_RES_IN16 / HC_RES_OUT16 read / write the residual as BF16 at the F32 element offsets. res_out null: not written.
+enum { HC_RES_DEFER = 1, HC_RES_IN16 = 2, HC_RES_OUT16 = 4 };
+struct hc_res_args {
+    const float * xa     = nullptr;
+    int64_t       sxa1   = 0;
+    const float * pa     = nullptr;
+    int64_t       spa0   = 0;
+    int64_t       spa1   = 0;
+    float         gout_a = 1.0f;
+};
+
+// BF16 bits of x, rounded to nearest even (Gufo's Bf16Bits, MIT)
+static __device__ __forceinline__ uint32_t hc_res_bf16_bits(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+template <bool bf16>
+static __device__ __forceinline__ float4 hc_res_load4(const float * base, int64_t off) {
+    if constexpr (bf16) {
+        const uint2 u = *(const uint2 *) ((const uint16_t *) base + off);
+        return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xFFFF0000u),
+                           __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xFFFF0000u));
+    } else {
+        return *(const float4 *) (base + off);
+    }
+}
+
+template <bool bf16>
+static __device__ __forceinline__ void hc_res_store4(float * base, int64_t off, float4 v) {
+    if constexpr (bf16) {
+        *(uint2 *) ((uint16_t *) base + off) = make_uint2(hc_res_bf16_bits(v.x) | (hc_res_bf16_bits(v.y) << 16),
+                                                          hc_res_bf16_bits(v.z) | (hc_res_bf16_bits(v.w) << 16));
+    } else {
+        *(float4 *) (base + off) = v;
+    }
+}
+
+template <bool with_post, bool tiled, bool MOE = false, bool PF = false, int RES = 0>
 static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         const float * __restrict__ x, const float * __restrict__ residual, const float * __restrict__ post,
         float * res_out, const float * __restrict__ w_norm, const float * __restrict__ w_inj,
@@ -564,7 +607,12 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
         half * __restrict__ x16, const half * __restrict__ mh, const float * __restrict__ mw,
         const float * __restrict__ mshx, int64_t mshx_s1, const float * __restrict__ msig,
         int n_embd, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t so1, int64_t so2,
-        int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale) {
+        int64_t sn1, int64_t sn2, int64_t si1, float eps, float gate_in, float gate_out, float inj_scale,
+        hc_res_args ra) {
+    static_assert(RES == 0 || (with_post && !MOE && !PF), "hc-res: the deferred and BF16 residual forms take a plain post");
+    constexpr bool DEFER = (RES & HC_RES_DEFER) != 0;
+    constexpr bool IN16  = (RES & HC_RES_IN16) != 0;
+    constexpr bool OUT16 = (RES & HC_RES_OUT16) != 0;
     constexpr int HC = DSV4_HC;
     __shared__ float s_sum[32];
     const int     tid    = threadIdx.x;
@@ -604,6 +652,12 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
     } else if (with_post && active) {
         xv = ((const float4 *) (x + it*sx1))[tid];
     }
+    [[maybe_unused]] float4 xa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (DEFER) {
+        if (active) {
+            xa = ((const float4 *) (ra.xa + it*ra.sxa1))[tid];
+        }
+    }
 
     [[maybe_unused]] float4 rpf[HC];
     [[maybe_unused]] float  ppf[HC];
@@ -627,7 +681,16 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
             if constexpr (PF) {
                 r = rpf[s];
             } else {
-                r = ((const float4 *) (residual + s*sr1 + it*sr2))[tid];
+                r = hc_res_load4<IN16>(residual, s*sr1 + it*sr2 + 4*tid);
+            }
+            if constexpr (DEFER) {
+                // the attention-side combine, as the kernel that wrote its residual computes it
+                float pa = ra.pa[s*ra.spa0 + it*ra.spa1];
+                pa = ra.gout_a * (1.0f / (1.0f + expf(-(gate_in * pa))));
+                r.x = xa.x * pa + r.x;
+                r.y = xa.y * pa + r.y;
+                r.z = xa.z * pa + r.z;
+                r.w = xa.w * pa + r.w;
             }
             if constexpr (with_post) {
                 float p;
@@ -641,7 +704,9 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_norm_inject(
                 r.y = xv.y * p + r.y;
                 r.z = xv.z * p + r.z;
                 r.w = xv.w * p + r.w;
-                ((float4 *) (res_out + s*so1 + it*so2))[tid] = r;
+                if (res_out != nullptr) {
+                    hc_res_store4<OUT16>(res_out, s*so1 + it*so2 + 4*tid, r);
+                }
             }
         }
         float tmp = 0.0f;
@@ -724,10 +789,42 @@ static bool hc_ni_reject(int why) {
     return false;
 }
 
-bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
-        const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
-        const ggml_tensor * scale_node, bool skip_xn, bool xn_alias) {
-    const ggml_tensor * res    = post_node ? post_node->src[1] : rms->src[0];
+namespace {
+const void * & hc_res16_slot(int device) {
+    static const void * slots[GGML_CUDA_MAX_DEVICES] = {};
+    return slots[device];
+}
+} // namespace
+
+bool ggml_cuda_hc_res_defer_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_HC_RES_DEFER");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool ggml_cuda_hc_res_bf16_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_HC_RES_BF16");
+        return ggml_cuda_hc_res_defer_on() && e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+const void * ggml_cuda_hc_res16_get(int device) {
+    return hc_res16_slot(device);
+}
+
+void ggml_cuda_hc_res16_reset(int device) {
+    hc_res16_slot(device) = nullptr;
+}
+
+// 0 when ggml_cuda_op_dsv4_hc_norm_inject can take the group, else the reject reason
+static int hc_ni_check(const ggml_tensor * post_node, const ggml_tensor * gate_scale_out, const ggml_tensor * rms,
+        const ggml_tensor * mul, const ggml_tensor * mm, const ggml_tensor * scale_node, const ggml_tensor * def_post,
+        const ggml_tensor * def_gso) {
+    const ggml_tensor * res    = def_post ? def_post->src[1] : post_node ? post_node->src[1] : rms->src[0];
     const ggml_tensor * x      = post_node ? post_node->src[0] : nullptr;
     const ggml_tensor * post   = post_node ? gate_scale_out->src[0]->src[0] : nullptr;
     const ggml_tensor * w_norm = mul->src[1];
@@ -737,33 +834,83 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     const int64_t hc     = res->ne[1];
     const int64_t nt     = res->ne[2];
     if (hc != DSV4_HC || n_embd % 4 != 0 || n_embd / 4 <= 512 || n_embd / 4 > 1024 || res->ne[3] != 1) {
-        return hc_ni_reject(1);
+        return 1;
     }
     if (w_norm->ne[0] != n_embd || w_norm->ne[1] != hc || !ggml_is_contiguous(w_norm) ||
             w_inj->ne[0] != n_embd*hc || w_inj->ne[1] != hc || !ggml_is_contiguous(w_inj) ||
             mm->ne[0] != hc || mm->ne[1] != nt || scale_node->nb[0] != sizeof(float)) {
-        return hc_ni_reject(2);
+        return 2;
     }
     if (ggml_get_op_params_f32(scale_node, 1) != 0.0f) {
-        return hc_ni_reject(3);
+        return 3;
     }
     for (const ggml_tensor * t : { res, mul, (const ggml_tensor *) w_norm, w_inj, scale_node }) {
         if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || ((uintptr_t) t->data) % 16 != 0) {
-            return hc_ni_reject(4);
+            return 4;
         }
     }
     if (res->nb[1] % 16 != 0 || res->nb[2] % 16 != 0 || mul->nb[1] % 16 != 0 || mul->nb[2] % 16 != 0 ||
             !ggml_are_same_shape(res, mul)) {
-        return hc_ni_reject(5);
+        return 5;
     }
-    float gate_in = 1.0f, gate_out = 1.0f;
     if (post_node) {
         if (post_node->src[3] != nullptr || x->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
                 post_node->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
                 ((uintptr_t) x->data) % 16 != 0 || post_node->nb[1] % 16 != 0 || post_node->nb[2] % 16 != 0 ||
                 ((uintptr_t) post_node->data) % 16 != 0 || !ggml_are_same_shape(post_node, res)) {
-            return hc_ni_reject(6);
+            return 6;
         }
+    }
+    if (def_post) {
+        const ggml_tensor * xa = def_post->src[0];
+        const ggml_tensor * pa = def_gso->src[0]->src[0];
+        if (!post_node || post_node->src[1] != def_post || def_post->src[3] != nullptr || xa->type != GGML_TYPE_F32 ||
+                pa->type != GGML_TYPE_F32 || xa->nb[0] != sizeof(float) || xa->nb[1] % 16 != 0 ||
+                ((uintptr_t) xa->data) % 16 != 0 || !ggml_are_same_shape(xa, x) || !ggml_are_same_shape(pa, post) ||
+                !ggml_are_same_shape(def_post, res)) {
+            return 8;
+        }
+    }
+    return 0;
+}
+
+bool ggml_cuda_dsv4_hc_norm_inject_ok(const ggml_tensor * post_node, const ggml_tensor * gate_scale_out,
+        const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm, const ggml_tensor * scale_node,
+        const ggml_tensor * def_post, const ggml_tensor * def_gate_scale_out) {
+    return hc_ni_check(post_node, gate_scale_out, rms, mul, mm, scale_node, def_post, def_gate_scale_out) == 0;
+}
+
+template <int RES>
+static auto hc_ni_res_kernel(bool tiled) {
+    return tiled ? dsv4_hc_norm_inject<true, true, false, false, RES> : dsv4_hc_norm_inject<true, false, false, false, RES>;
+}
+
+bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * post_node,
+        const ggml_tensor * gate_scale_out, const ggml_tensor * rms, const ggml_tensor * mul, const ggml_tensor * mm,
+        const ggml_tensor * scale_node, bool skip_xn, bool xn_alias, const ggml_cuda_hc_res_opts & ro) {
+    const ggml_tensor * def_post = post_node ? ro.def_post : nullptr;
+    if (const int why = hc_ni_check(post_node, gate_scale_out, rms, mul, mm, scale_node, def_post, ro.def_gate_scale_out)) {
+        return hc_ni_reject(why);
+    }
+    // the residual the kernel reads: the deferred combine's when there is one
+    const ggml_tensor * res    = def_post ? def_post->src[1] : post_node ? post_node->src[1] : rms->src[0];
+    const ggml_tensor * x      = post_node ? post_node->src[0] : nullptr;
+    const ggml_tensor * post   = post_node ? gate_scale_out->src[0]->src[0] : nullptr;
+    const ggml_tensor * w_norm = mul->src[1];
+    const ggml_tensor * w_inj  = mm->src[0];
+
+    const int64_t n_embd = res->ne[0];
+    const int64_t hc     = res->ne[1];
+    const int64_t nt     = res->ne[2];
+
+    // [hc-res] a residual a fused combine left as BF16 is read as BF16; only a post reads it
+    const bool in16 = res->data == ggml_cuda_hc_res16_get(ctx.device);
+    if (in16 && !post_node) {
+        GGML_ABORT("[hc-res] the norm without a post reads %s at %p, a BF16 residual", res->name, res->data);
+    }
+
+    float gate_in = 1.0f, gate_out = 1.0f;
+    if (post_node) {
         gate_out = ggml_get_op_params_f32(gate_scale_out, 0);
     }
 
@@ -788,6 +935,7 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
     // GGML_HIP_HC_XN_SKIP: xn stays unwritten, its readers recompute it from the residual and the rsqrt scales
     float * rs = nullptr;
     half *  x16 = nullptr;
+    bool upmix_reads_r = false;
     if (skip_xn && xh != nullptr) {
         rs = ggml_cuda_hc_xn_rs(ctx, nt);
         ggml_cuda_hc_xn_skip sk;
@@ -806,17 +954,24 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
         } else if (xnm == 2 && ggml_cuda_dense_x_tiled(ctx.device)) {
             sk.q8t = xh;
         }
+        // the plain upmix recomputes xn from the F32 residual this kernel writes
+        upmix_reads_r = sk.x16 == nullptr && sk.q8t == nullptr;
         ggml_cuda_hc_xn_set(ctx.device, sk);
     } else {
         ggml_cuda_hc_xn_set(ctx.device, {});
     }
 
+    // [hc-res] what is written of the residual: nothing when no node reads it, BF16 when only fused combines do
+    const bool write_res = post_node && (!ro.res_unread || upmix_reads_r);
+    const bool out16     = write_res && ro.res16 && !upmix_reads_r;
+    const int  res_mode  = (def_post ? HC_RES_DEFER : 0) | (in16 ? HC_RES_IN16 : 0) | (out16 ? HC_RES_OUT16 : 0);
+
     const dim3 grid((unsigned) nt, 1, 1);
     const bool tiled = xh != nullptr && ggml_cuda_dense_x_tiled(ctx.device);
     // GGML_HIP_MOE_SUM_IN_POST: the block output is the deferred MoE sum
     const ggml_cuda_moe_sum_pending * pd = ggml_cuda_moe_sum_pending_get(ctx.device);
-    const bool moe = post_node && pd != nullptr && pd->key == x->data && pd->nt == nt && pd->M == n_embd &&
-                     x->nb[1] == (size_t) n_embd * sizeof(float);
+    const bool moe = res_mode == 0 && post_node && pd != nullptr && pd->key == x->data && pd->nt == nt &&
+                     pd->M == n_embd && x->nb[1] == (size_t) n_embd * sizeof(float);
     ggml_cuda_moe_sum_pending mp;
     if (moe) {
         mp = *pd;
@@ -833,17 +988,53 @@ bool ggml_cuda_op_dsv4_hc_norm_inject(ggml_backend_cuda_context & ctx, const ggm
                              : (tiled ? dsv4_hc_norm_inject<false, true, false, true> : dsv4_hc_norm_inject<false, false, false, true>))
            : post_node ? (tiled ? dsv4_hc_norm_inject<true, true> : dsv4_hc_norm_inject<true, false>)
                        : (tiled ? dsv4_hc_norm_inject<false, true> : dsv4_hc_norm_inject<false, false>);
+    switch (res_mode) {
+        case 0: break;
+        case HC_RES_IN16:                                 k = hc_ni_res_kernel<HC_RES_IN16>(tiled); break;
+        case HC_RES_DEFER:                                k = hc_ni_res_kernel<HC_RES_DEFER>(tiled); break;
+        case HC_RES_DEFER | HC_RES_IN16:                  k = hc_ni_res_kernel<HC_RES_DEFER | HC_RES_IN16>(tiled); break;
+        case HC_RES_DEFER | HC_RES_OUT16:                 k = hc_ni_res_kernel<HC_RES_DEFER | HC_RES_OUT16>(tiled); break;
+        case HC_RES_DEFER | HC_RES_IN16 | HC_RES_OUT16:   k = hc_ni_res_kernel<HC_RES_DEFER | HC_RES_IN16 | HC_RES_OUT16>(tiled); break;
+        default: GGML_ABORT("[hc-res] residual mode %d has no kernel", res_mode);
+    }
+    hc_res_args ra;
+    if (def_post) {
+        const ggml_tensor * xa  = def_post->src[0];
+        const ggml_tensor * pa  = ro.def_gate_scale_out->src[0]->src[0];
+        ra.xa     = (const float *) xa->data;
+        ra.sxa1   = (int64_t) (xa->nb[1]/4);
+        ra.pa     = (const float *) pa->data;
+        ra.spa0   = (int64_t) (pa->nb[0]/4);
+        ra.spa1   = (int64_t) (pa->nb[1]/4);
+        ra.gout_a = ggml_get_op_params_f32(ro.def_gate_scale_out, 0);
+    }
     k<<<grid, 1024, 0, ctx.stream()>>>(
             x ? (const float *) x->data : nullptr, (const float *) res->data, post ? (const float *) post->data : nullptr,
-            post_node ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
+            write_res ? (float *) post_node->data : nullptr, (const float *) w_norm->data, (const float *) w_inj->data,
             (float *) mul->data, (float *) scale_node->data, (half *) xh, ldh, rs, x16,
             (const half *) mp.h, mp.w, mp.shx, mp.shx_s1, mp.sig, (int) n_embd,
             x ? (int64_t) (x->nb[1]/4) : 0, (int64_t) (res->nb[1]/4), (int64_t) (res->nb[2]/4),
             post ? (int64_t) (post->nb[0]/4) : 0, post ? (int64_t) (post->nb[1]/4) : 0,
             post_node ? (int64_t) (post_node->nb[1]/4) : 0, post_node ? (int64_t) (post_node->nb[2]/4) : 0,
             (int64_t) (mul->nb[1]/4), (int64_t) (mul->nb[2]/4), (int64_t) (scale_node->nb[1]/4),
-            eps, gate_in, gate_out, inj_scale);
+            eps, gate_in, gate_out, inj_scale, ra);
     CUDA_CHECK(cudaGetLastError());
+
+    // the deferred combine was the last reader of its residual; this kernel's residual is BF16 from here on or not
+    if (def_post) {
+        hc_res16_slot(ctx.device) = out16 ? post_node->data : nullptr;
+    }
+    if (def_post || !write_res || in16) {
+        static bool said[8] = {};
+        const int key = (def_post ? 1 : 0) | (in16 ? 2 : 0) | (out16 ? 4 : 0);
+        if (!said[key]) {
+            said[key] = true;
+            GGML_LOG_INFO("[hc-res] fused HC combine: %s%s%s, %d tokens\n",
+                          def_post ? "the deferred attention-side residual in registers" :
+                          write_res ? "attention side" : "attention-side residual not written",
+                          in16 ? ", BF16 in" : "", out16 ? ", BF16 out" : "", (int) nt);
+        }
+    }
     return true;
 }
 

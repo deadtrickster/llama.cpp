@@ -813,6 +813,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // [hc-res] GGML_HIP_HC_RES_DEFER=1 (default 0): in a prompt the attention-side residual is never written; the
+    // FFN-side combine of the HIP backend applies both updates from the layer's input residual
+    static const bool hc_res_defer_env = [] {
+        const char * e = getenv("GGML_HIP_HC_RES_DEFER");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool hc_res_defer = hc_res_defer_env && cparams.fused_dsv4_hc_post && n_tokens >= 64;
+
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
@@ -859,6 +867,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
+        // the inputs of the attention-side combine, which a deferred FFN-side combine reads again
+        ggml_tensor * attn_res = res_hc;
+        ggml_tensor * attn_out = cur;
+        ggml_tensor * attn_inj = attn_mix.inject;
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
@@ -873,7 +885,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 
-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        if (hc_res_defer) {
+            // the FFN-side combine reads its own copy of the attention-side one, so the first copy is read only by the
+            // FFN norm and the fused kernels compute the second from attn_res in registers
+            ggml_tensor * res_attn = build_hc_combine(attn_res, attn_out, attn_inj, il);
+            cb(res_attn, "hc_combine_defer", il);
+            res_hc = build_hc_combine(res_attn, cur, ffn_mix.inject, il);
+        } else {
+            res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        }
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
