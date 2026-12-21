@@ -459,6 +459,36 @@ static void top_k_argsort_cuda(
     }
 }
 
+// mirrors the route choice of ggml_cuda_op_top_k
+bool ggml_cuda_top_k_lowest_column_ties(const ggml_tensor * dst) {
+    const ggml_tensor * src0  = dst->src[0];
+    const int64_t       ncols = src0->ne[0];
+    const int64_t       nrows = ggml_nrows(src0);
+    const int           device = ggml_cuda_get_device();
+
+#ifdef CUB_TOP_K_AVAILABLE
+    const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+#else
+    const bool bitonic_short    = ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+#endif // CUB_TOP_K_AVAILABLE
+    const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
+                                  ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS &&
+                                  nrows <= ggml_cuda_info().devices[device].nsm;
+    if ((bitonic_short || bitonic_few_rows) && next_power_of_2(ncols) * sizeof(int) <= ggml_cuda_info().devices[device].smpb) {
+        return false;
+    }
+    if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD || (top_k_lds_few_enabled() && nrows >= 1 && ncols <= TOP_K_LDS_MAXCOLS)) {
+        return true;
+    }
+#if defined(CUB_TOP_K_AVAILABLE)
+    return false;
+#elif defined(GGML_CUDA_USE_CUB)
+    return ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT;
+#else
+    return true;
+#endif // CUB_TOP_K_AVAILABLE
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;

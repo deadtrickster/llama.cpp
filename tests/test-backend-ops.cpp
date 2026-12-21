@@ -13867,6 +13867,173 @@ struct test_qsa_pad_skip : public test_case {
     }
 };
 
+// GGML_HIP_QSA_SEL_FUSED (qwen4exp prompt block selection): LIGHTNING_INDEXER -> TOP_K -> ggml_internal_top_k_rows.
+// exact: the graph twice, A as the model builds it (fused when the flag is on) and B with a SCALE(1) after the indexer,
+// which no fusion matches. The output is A - B for the group lists and for the pick sets as membership masks: zero on
+// the CPU by construction, zero on a GPU only if the fused picks are the unfused ones, ties included. The keys repeat
+// in pairs and some query rows are zero, so ties fall at the k-th score.
+// perf (QSA_SEL): A alone, for an A/B of the flag.
+struct test_qsa_sel_fused : public test_case {
+    const int64_t   n_pool;  // pooled keys, the indexer's n_kv
+    const int64_t   n_real;  // the keys any row can see, the rest is padding
+    const int64_t   n_prior; // keys every row sees, then one more per kpool rows
+    const int64_t   nb;      // rows (tokens)
+    const ggml_type type_K;
+    const bool      exact;
+
+    static constexpr int64_t n_top   = 512;
+    static constexpr int64_t n_blk   = 4;
+    static constexpr int64_t n_extra = 3;
+    static constexpr int64_t n_group = 4;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return exact ? "QSA_SEL_FUSED" : "QSA_SEL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_pool, n_real, n_prior, nb, type_K);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            result = std::max(result, (double) fabsf(a[i] - b[i]));
+        }
+        return result;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return (2*128 + 2)*4*n_pool*nb;
+    }
+
+    test_qsa_sel_fused(int64_t n_pool = 2112, int64_t n_real = 2048, int64_t n_prior = 1024, int64_t nb = 256,
+            ggml_type type_K = GGML_TYPE_F32, bool exact = true)
+        : n_pool(n_pool), n_real(n_real), n_prior(n_prior), nb(nb), type_K(type_K), exact(exact) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, nb);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_K, 128, 1, n_pool);
+        ggml_set_name(k, "k");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, nb);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, nb);
+        ggml_set_name(m, "m");
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pool);
+        ggml_set_name(blocks, "blocks");
+        ggml_tensor * extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, nb);
+        ggml_set_name(extra, "extra");
+
+        const int64_t n_kv   = n_pool*n_blk;
+        const int64_t n_res  = n_group*GGML_PAD(n_blk*n_top + n_extra, 256);
+        const int64_t n_grp1 = (nb + n_group - 1)/n_group;
+
+        auto lists = [&](ggml_tensor * top_k, ggml_tensor * score) {
+            ggml_tensor * args[] = { top_k, score, blocks, extra };
+            ggml_tensor * r = ggml_custom_4d(ctx, GGML_TYPE_I32, n_res, n_grp1, 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_top_k_rows"));
+            const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+            memcpy(&r->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+            return r;
+        };
+
+        ggml_tensor * s_a = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * t_a = ggml_top_k(ctx, s_a, n_top);
+        ggml_tensor * r_a = lists(t_a, s_a);
+        if (!exact) {
+            ggml_set_name(r_a, "out");
+            return r_a;
+        }
+
+        ggml_tensor * s_b = ggml_scale(ctx, ggml_lightning_indexer(ctx, q, k, w, m), 1.0f);
+        ggml_tensor * t_b = ggml_top_k(ctx, s_b, n_top);
+        ggml_tensor * r_b = lists(t_b, s_b);
+
+        auto members = [&](ggml_tensor * top_k) {
+            ggml_tensor * zero = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_pool, nb), 0.0f);
+            ggml_tensor * one  = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_top, nb), 1.0f);
+            return ggml_set_rows(ctx, zero, one, top_k);
+        };
+
+        ggml_tensor * d_lists = ggml_sub(ctx, ggml_cast(ctx, r_a, GGML_TYPE_F32), ggml_cast(ctx, r_b, GGML_TYPE_F32));
+        ggml_tensor * d_picks = ggml_sub(ctx, members(t_a), members(t_b));
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, d_lists, ggml_nelements(d_lists)),
+                ggml_reshape_1d(ctx, d_picks, ggml_nelements(d_picks)), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5E1F);
+        std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "q") == 0) {
+                // every 37th row scores 0 on every visible key: its picks are all ties
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    data[i] = (i / (128*4)) % 37 == 5 ? 0.0f : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
+                // key j copies key j - 1 for odd j: every score is tied with a neighbour's
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t j = 0; j < n_pool; ++j) {
+                    for (int64_t d = 0; d < 128; ++d) {
+                        data[j*128 + d] = j % 2 == 1 ? data[(j - 1)*128 + d] : dis(gen);
+                    }
+                }
+                if (type_K == GGML_TYPE_F32) {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                } else {
+                    std::vector<ggml_fp16_t> h(data.size());
+                    ggml_fp32_to_fp16_row(data.data(), h.data(), (int64_t) data.size());
+                    ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                }
+            } else if (strcmp(t->name, "w") == 0) {
+                // the model sums the rectified heads scaled by 1/sqrt(head_dim)
+                std::vector<float> data(ggml_nelements(t), 1.0f/sqrtf(128.0f));
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "m") == 0) {
+                // a prompt ubatch: row r sees the prior keys and the blocks its own tokens complete
+                std::vector<ggml_fp16_t> data(ggml_nelements(t));
+                const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+                const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+                for (int64_t r = 0; r < nb; ++r) {
+                    const int64_t vis = std::min(n_real, n_prior + (r + 1)/n_blk);
+                    for (int64_t j = 0; j < n_pool; ++j) {
+                        data[r*n_pool + j] = j < vis ? zero : ninf;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "blocks") == 0 || strcmp(t->name, "extra") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                if (strcmp(t->name, "blocks") == 0) {
+                    std::iota(data.begin(), data.end(), 0);
+                } else {
+                    std::uniform_int_distribution<int32_t> cell(0, (int32_t) (n_pool*n_blk));
+                    for (auto & c : data) {
+                        c = cell(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Flash attention over a top-k selection. The CUDA sparse path can take its index list either from a
 // scan of the dense mask rows or from the selection's own lists, and both have to match the reference.
 struct test_flash_attn_ext_top_k : public test_case {
@@ -15114,6 +15281,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_pad_skip());
     test_cases.emplace_back(new test_qsa_pad_skip(256, 24, 2, 2048, 2048)); // darwin's attention heads, a 2048-token prompt
     test_cases.emplace_back(new test_qsa_live_picks(8192, 512, 4096, 2048, 4));
+    // GGML_HIP_QSA_SEL_FUSED: token and split tails, dead picks (rows that see fewer than 512 keys), both key types
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_qsa_sel_fused(2112, 2048, 1024, 256, type_K));
+        test_cases.emplace_back(new test_qsa_sel_fused(2112, 2048, 0, 2100, type_K));
+        test_cases.emplace_back(new test_qsa_sel_fused(4160, 4096, 3000, 1000, type_K));
+        test_cases.emplace_back(new test_qsa_sel_fused(8256, 8192, 7000, 96, type_K));
+    }
+    // GGML_TEST_QSA_DEPTH=1: production shapes, a 4096-row ubatch at 8k, 32k and 128k depth and a first ubatch. The
+    // 128k case holds ~5 GB per backend
+    if (getenv("GGML_TEST_QSA_DEPTH") != nullptr && atoi(getenv("GGML_TEST_QSA_DEPTH")) != 0) {
+        for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_cases.emplace_back(new test_qsa_sel_fused(2112, 2048, 1024, 4096, type_K));
+            test_cases.emplace_back(new test_qsa_sel_fused(2112, 2048, 0, 4096, type_K));
+            // a first ubatch: too few keys for the lists, the flag must decline and leave the unfused path
+            test_cases.emplace_back(new test_qsa_sel_fused(1088, 1024, 0, 4096, type_K));
+            test_cases.emplace_back(new test_qsa_sel_fused(8256, 8192, 7168, 4096, type_K));
+            test_cases.emplace_back(new test_qsa_sel_fused(32832, 32768, 31744, 4096, type_K));
+        }
+    }
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -20285,6 +20471,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                     }
                 }
             }
+        }
+    }
+
+    // QSA block selection of a 4096-row prompt ubatch (indexer, top-k, group lists) at 8k, 32k, 128k depth: run with
+    // GGML_HIP_QSA_SEL_FUSED=0 and =1
+    for (auto [n_pool, n_prior] : { std::pair<int64_t, int64_t>{2112, 1024}, std::pair<int64_t, int64_t>{8256, 7168},
+                                    std::pair<int64_t, int64_t>{32832, 31744} }) {
+        for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_cases.emplace_back(new test_qsa_sel_fused(n_pool, n_pool - 64, n_prior, 4096, type_K, false));
         }
     }
 
