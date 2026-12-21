@@ -163,3 +163,17 @@ Prefill in tok/s, decode in tok/s per stream with MTP. A has two figures, from t
 - Greedy texts: exact_32k is the same text in every arm. exact_short and exact_8k already give two different texts
   across A's own two loads (MTP and batching), so they cannot compare arms; bit-exactness rests on the synthetic
   tests above.
+
+## Deployed: darwin on spark2 (2026-12-21)
+
+`LLAMA_ENGRAM_DIRECT=1 LLAMA_ENGRAM_WARM=1 LLAMA_ENGRAM_CACHE_MIB=2048 LLAMA_ENGRAM_BULK_PCT=100` on
+`--load-mode none` (`scripts/engram-direct/spark2-start.sh`; the box has about 11 GB available, so 2 GiB rather than
+lubuntu3's 8). Fresh chat requests (`ttft.py`, random nonce), two each:
+
+| prompt | before: TTFT / prefill | after |
+|---|---|---|
+| 8k | 6.06-6.41 s / 1429-1464 tok/s | 6.01-6.09 s / 1454-1455 tok/s |
+| 32k | 22.78-22.98 s / 1464-1469 tok/s | 23.08-23.22 s / 1455-1458 tok/s |
+
+Both needles answer correctly. The PLE byte range of shard 2 holds 0 MiB of page cache after the runs (`pcached.c`).
+RssAnon 4.46 GB.
