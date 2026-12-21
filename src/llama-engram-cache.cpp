@@ -250,6 +250,41 @@ struct uring {
 };
 #endif
 
+// zero-filled address space: an element costs memory only once written, so a large cache's bookkeeping grows
+// with the rows it holds, not with its capacity
+template <typename T>
+struct lazy_array {
+    T *    p  = nullptr;
+    size_t sz = 0;
+
+    lazy_array() = default;
+    lazy_array(const lazy_array &) = delete;
+    lazy_array & operator=(const lazy_array &) = delete;
+    ~lazy_array() {
+        if (p) {
+            munmap(p, sz);
+        }
+    }
+
+    bool init(size_t n) {
+        sz = std::max<size_t>((n*sizeof(T) + 4095) & ~(size_t) 4095, 4096);
+        void * m = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) {
+            return false;
+        }
+        p = (T *) m;
+        return true;
+    }
+
+    T &       operator[](size_t i)       { return p[i]; }
+    const T & operator[](size_t i) const { return p[i]; }
+
+    void swap(lazy_array & o) {
+        std::swap(p, o.p);
+        std::swap(sz, o.sz);
+    }
+};
+
 constexpr size_t COALESCE_MAX = 128*1024; // one request covers at most this much of the file
 constexpr int64_t STATS_PERIOD_US = 60*1000*1000;
 
@@ -270,19 +305,30 @@ struct llama_engram_cache::impl {
 
     // slot state; lists are LRU, head = most recent. a row is resident in exactly one list
     enum : uint8_t { L_FREE = 0, L_DEMAND = 1, L_BULK = 2 };
-    std::vector<int32_t>  row_of;
-    std::vector<int32_t>  prv, nxt;
-    std::vector<uint8_t>  list_of;
-    std::vector<uint32_t> used;    // epoch of the last map() that used the slot
-    std::vector<int32_t>  free_slots;
+    // row, links and table entries are stored plus one, so an untouched (zero) element reads as none
+    lazy_array<int32_t>  row_b;
+    lazy_array<int32_t>  prv_b, nxt_b;
+    lazy_array<uint8_t>  list_of;
+    lazy_array<uint32_t> used;    // epoch of the last map() that used the slot
+    std::vector<int32_t> recycled; // released slots; never-used ones come from fresh
+    int64_t fresh = 0;
     int32_t head[3] = { -1, -1, -1 }, tail[3] = { -1, -1, -1 };
     int64_t size[3] = { 0, 0, 0 };
     uint32_t epoch = 2;
 
-    // open addressing, linear probing: slot ids keyed by row_of[slot]
-    std::vector<int32_t> table;
-    uint64_t tmask  = 0;
-    int      tshift = 0;
+    // open addressing, linear probing: slot ids keyed by row(slot)
+    // grows with the rows it holds: a hash touches a random page per entry, so a table sized for a large cache
+    // would be resident long before the cache fills
+    lazy_array<int32_t> table_b;
+    uint64_t tmask   = 0;
+    int      tshift  = 0;
+    int      tbits   = 0;
+    int64_t  n_table = 0;
+
+    int32_t row(int32_t s) const { return row_b[s] - 1; }
+    int32_t prv(int32_t s) const { return prv_b[s] - 1; }
+    int32_t nxt(int32_t s) const { return nxt_b[s] - 1; }
+    int32_t tab(uint64_t i) const { return table_b[i] - 1; }
 
     struct request {
         uint64_t a_off;
@@ -323,7 +369,7 @@ struct llama_engram_cache::impl {
     int64_t t_last_stats = 0;
 
     // warm: rows announced for a coming batch are read on a worker; their slots are pending until the read lands
-    std::vector<uint8_t>     pending;
+    lazy_array<uint8_t>      pending;
     int64_t                  n_pending = 0;
     std::condition_variable  cv_ready;
     std::thread              warm_thread;
@@ -393,55 +439,81 @@ struct llama_engram_cache::impl {
 
     int32_t find(int32_t r) const {
         for (uint64_t i = home(r);; i = (i + 1) & tmask) {
-            const int32_t s = table[i];
+            const int32_t s = tab(i);
             if (s < 0) {
                 return -1;
             }
-            if (row_of[s] == r) {
+            if (row(s) == r) {
                 return s;
             }
         }
     }
 
+    bool set_table_bits(int bits) {
+        lazy_array<int32_t> t;
+        if (!t.init((size_t) 1 << bits)) {
+            return false;
+        }
+        t.swap(table_b);
+        const size_t n_old = tmask ? tmask + 1 : 0;
+        tbits  = bits;
+        tmask  = ((uint64_t) 1 << bits) - 1;
+        tshift = 64 - bits;
+        n_table = 0;
+        for (size_t i = 0; i < n_old; ++i) {
+            if (t[i] > 0) {
+                insert(t[i] - 1);
+            }
+        }
+        return true;
+    }
+
     void insert(int32_t s) {
-        uint64_t i = home(row_of[s]);
-        while (table[i] >= 0) {
+        // half full at most, so probes stay short
+        if (2*(n_table + 1) > (int64_t) tmask + 1 && !set_table_bits(tbits + 1) && n_table + 1 >= (int64_t) tmask) {
+            GGML_ABORT("[engram-direct] cannot grow the row table past %lld entries", (long long) n_table);
+        }
+        uint64_t i = home(row(s));
+        while (tab(i) >= 0) {
             i = (i + 1) & tmask;
         }
-        table[i] = s;
+        table_b[i] = s + 1;
+        ++n_table;
     }
 
     void erase(int32_t s) {
-        uint64_t i = home(row_of[s]);
-        while (table[i] != s) {
+        uint64_t i = home(row(s));
+        while (tab(i) != s) {
             i = (i + 1) & tmask;
         }
         // backward shift: no tombstones, so a probe for a missing row stays short
-        for (uint64_t j = (i + 1) & tmask; table[j] >= 0; j = (j + 1) & tmask) {
-            const uint64_t k = home(row_of[table[j]]);
+        for (uint64_t j = (i + 1) & tmask; tab(j) >= 0; j = (j + 1) & tmask) {
+            const uint64_t k = home(row(tab(j)));
             const bool move = i <= j ? (k <= i || k > j) : (k <= i && k > j);
             if (move) {
-                table[i] = table[j];
+                table_b[i] = table_b[j];
                 i = j;
             }
         }
-        table[i] = -1;
+        table_b[i] = 0;
+        --n_table;
     }
 
     void unlink(int32_t s) {
         const uint8_t l = list_of[s];
-        if (prv[s] >= 0) { nxt[prv[s]] = nxt[s]; } else { head[l] = nxt[s]; }
-        if (nxt[s] >= 0) { prv[nxt[s]] = prv[s]; } else { tail[l] = prv[s]; }
-        prv[s] = nxt[s] = -1;
+        const int32_t a = prv(s), b = nxt(s);
+        if (a >= 0) { nxt_b[a] = b + 1; } else { head[l] = b; }
+        if (b >= 0) { prv_b[b] = a + 1; } else { tail[l] = a; }
+        prv_b[s] = nxt_b[s] = 0;
         --size[l];
         list_of[s] = L_FREE;
     }
 
     void push_head(uint8_t l, int32_t s) {
         list_of[s] = l;
-        prv[s] = -1;
-        nxt[s] = head[l];
-        if (head[l] >= 0) { prv[head[l]] = s; } else { tail[l] = s; }
+        prv_b[s] = 0;
+        nxt_b[s] = head[l] + 1;
+        if (head[l] >= 0) { prv_b[head[l]] = s + 1; } else { tail[l] = s; }
         head[l] = s;
         ++size[l];
     }
@@ -454,8 +526,8 @@ struct llama_engram_cache::impl {
     void release(int32_t s) {
         unlink(s);
         erase(s);
-        row_of[s] = -1;
-        free_slots.push_back(s);
+        row_b[s] = 0;
+        recycled.push_back(s);
         ++st.evictions;
     }
 
@@ -472,15 +544,18 @@ struct llama_engram_cache::impl {
 
     // -1 when every slot is pinned
     int32_t try_alloc() {
-        if (free_slots.empty()) {
+        if (recycled.empty()) {
+            if (fresh < n_slots) {
+                return (int32_t) fresh++; // low slots first, so the touched span stays small
+            }
             const int32_t v = victim();
             if (v < 0) {
                 return -1;
             }
             release(v);
         }
-        const int32_t s = free_slots.back();
-        free_slots.pop_back();
+        const int32_t s = recycled.back();
+        recycled.pop_back();
         return s;
     }
 
@@ -528,10 +603,19 @@ struct llama_engram_cache::impl {
     }
 
     // one request, synchronously: O_DIRECT, then buffered row by row if the device refuses
-    void read_sync(io_ctx & io, request & q) {
+    void copy_out(const io_ctx & io, const request & q, const uint8_t * buf) {
+        for (uint32_t k = q.k0; k < q.k1; ++k) {
+            const int32_t  s   = io.miss[k];
+            const uint64_t off = prm.base_offs + (uint64_t) row(s)*prm.row_bytes;
+            memcpy(slots + (size_t) s*prm.row_bytes, buf + (off - q.a_off), prm.row_bytes);
+        }
+    }
+
+    // one request into buf, synchronously: O_DIRECT, then buffered row by row if the device refuses
+    void read_sync(const io_ctx & io, request & q, uint8_t * buf) {
         size_t done = 0;
         while (done < q.len) {
-            const ssize_t r = pread(fd_direct, io.stage + q.stage + done, q.len - done, (off_t) (q.a_off + done));
+            const ssize_t r = pread(fd_direct, buf + done, q.len - done, (off_t) (q.a_off + done));
             if (r < 0 && errno == EINTR) {
                 continue;
             }
@@ -547,31 +631,55 @@ struct llama_engram_cache::impl {
             q.res = (int32_t) done;
             return;
         }
-        read_buffered(io, q);
+        read_buffered(io, q, buf);
     }
 
-    void read_buffered(io_ctx & io, request & q) {
-        const auto & miss = io.miss;
+    void read_buffered(const io_ctx & io, request & q, uint8_t * buf) {
         for (uint32_t k = q.k0; k < q.k1; ++k) {
-            const uint64_t off = prm.base_offs + (uint64_t) row_of[miss[k]]*prm.row_bytes;
-            uint8_t * dst = io.stage + q.stage + (off - q.a_off);
+            const int32_t  r   = row(io.miss[k]);
+            const uint64_t off = prm.base_offs + (uint64_t) r*prm.row_bytes;
+            uint8_t * dst = buf + (off - q.a_off);
             size_t done = 0;
             while (done < prm.row_bytes) {
-                const ssize_t r = pread(fd_buf, dst + done, prm.row_bytes - done, (off_t) (off + done));
-                if (r < 0 && errno == EINTR) {
+                const ssize_t n = pread(fd_buf, dst + done, prm.row_bytes - done, (off_t) (off + done));
+                if (n < 0 && errno == EINTR) {
                     continue;
                 }
-                if (r <= 0) {
+                if (n <= 0) {
                     GGML_ABORT("[engram-direct] read of table row %d at offset %llu of '%s' failed: %s",
-                            row_of[miss[k]], (unsigned long long) off, prm.path.c_str(), r == 0 ? "end of file" : strerror(errno));
+                            r, (unsigned long long) off, prm.path.c_str(), n == 0 ? "end of file" : strerror(errno));
                 }
-                done += (size_t) r;
+                done += (size_t) n;
             }
         }
         q.res = (int32_t) q.need;
     }
 
-    // reads the rows of io.miss into their slots; called with or without mtx, the slots are pinned either way
+    // requests [i0, n) on the pool, each into its thread's own buffer
+    void read_pool_from(io_ctx & io, size_t i0) {
+        io.pool->run(io.reqs.size() - i0, [this, &io, i0](size_t i) {
+            struct tbuf {
+                uint8_t * p = nullptr;
+                ~tbuf() { free(p); }
+            };
+            thread_local tbuf tb;
+            if (!tb.p) {
+                void * m = nullptr;
+                if (posix_memalign(&m, 4096, COALESCE_MAX) != 0) {
+                    GGML_ABORT("[engram-direct] cannot allocate a %zu-byte read buffer", COALESCE_MAX);
+                }
+                tb.p = (uint8_t *) m;
+            }
+            request & q = io.reqs[i0 + i];
+            if (q.res == 0) {
+                read_sync(io, q, tb.p);
+                copy_out(io, q, tb.p);
+            }
+        });
+    }
+
+    // reads the rows of io.miss into their slots; called with or without mtx, the slots are pinned either way.
+    // staging is bounded: qd buffers of COALESCE_MAX on io_uring, one per thread on the pool
     io_result read_all(io_ctx & io) {
         io_result res;
         auto & miss = io.miss;
@@ -581,12 +689,12 @@ struct llama_engram_cache::impl {
         }
         const int64_t t0 = now_us();
 
-        std::sort(miss.begin(), miss.end(), [&](int32_t a, int32_t b) { return row_of[a] < row_of[b]; });
+        std::sort(miss.begin(), miss.end(), [&](int32_t a, int32_t b) { return row(a) < row(b); });
 
         reqs.clear();
         uint64_t total = 0;
         for (uint32_t k = 0; k < (uint32_t) miss.size(); ++k) {
-            const uint64_t off = prm.base_offs + (uint64_t) row_of[miss[k]]*prm.row_bytes;
+            const uint64_t off = prm.base_offs + (uint64_t) row(miss[k])*prm.row_bytes;
             const uint64_t a0  = off & ~(uint64_t) (align - 1);
             const uint64_t a1  = (off + prm.row_bytes + align - 1) & ~(uint64_t) (align - 1);
             if (!reqs.empty()) {
@@ -605,15 +713,6 @@ struct llama_engram_cache::impl {
             reqs.push_back({ a0, (uint32_t) (a1 - a0), (uint32_t) (off + prm.row_bytes - a0), 0, k, k + 1, 0 });
             total += a1 - a0;
         }
-        const size_t step = std::max(align, mem_align);
-        uint64_t at = 0;
-        for (auto & q : reqs) {
-            q.stage = at;
-            at += (q.len + step - 1) / step * step;
-        }
-        if (!ensure_stage(io, at)) {
-            GGML_ABORT("[engram-direct] cannot allocate %llu bytes of read staging", (unsigned long long) at);
-        }
 
         bool done = false;
 #if defined(LLAMA_ENGRAM_URING)
@@ -623,15 +722,7 @@ struct llama_engram_cache::impl {
         }
 #endif
         if (!done) {
-            io.pool->run(reqs.size(), [this, &io](size_t i) { read_sync(io, io.reqs[i]); });
-        }
-
-        for (const auto & q : reqs) {
-            for (uint32_t k = q.k0; k < q.k1; ++k) {
-                const int32_t  s   = miss[k];
-                const uint64_t off = prm.base_offs + (uint64_t) row_of[s]*prm.row_bytes;
-                memcpy(slots + (size_t) s*prm.row_bytes, io.stage + q.stage + (off - q.a_off), prm.row_bytes);
-            }
+            read_pool_from(io, 0);
         }
 
         last_io.store(now_us(), std::memory_order_relaxed);
@@ -645,24 +736,36 @@ struct llama_engram_cache::impl {
     void read_uring(io_ctx & io) {
         auto & reqs = io.reqs;
         auto & ring = io.ring;
+        const size_t qd = (size_t) prm.qd;
+        if (!ensure_stage(io, qd*COALESCE_MAX)) {
+            GGML_ABORT("[engram-direct] cannot allocate %zu bytes of read staging", qd*COALESCE_MAX);
+        }
+        std::vector<uint32_t> free_buf(qd);
+        for (size_t b = 0; b < qd; ++b) {
+            free_buf[b] = (uint32_t) (qd - 1 - b);
+        }
         size_t next = 0, inflight = 0, n_done = 0;
-        std::vector<size_t> retry;
         while (n_done < reqs.size()) {
             unsigned queued = 0;
-            while (next < reqs.size() && inflight < (size_t) prm.qd) {
+            while (next < reqs.size() && !free_buf.empty()) {
                 request & q = reqs[next];
-                if (!ring->prep_read(fd_direct, io.stage + q.stage, q.len, q.a_off, next)) {
+                q.stage = free_buf.back();
+                if (!ring->prep_read(fd_direct, io.stage + q.stage*COALESCE_MAX, q.len, q.a_off, next)) {
                     break;
                 }
+                free_buf.pop_back();
                 ++next;
                 ++inflight;
                 ++queued;
             }
             if (ring->enter(queued, inflight > 0 ? 1 : 0) < 0) {
-                // the ring stopped working: what it holds is unknown, so finish everything synchronously
+                // the ring stopped working: what it holds is unknown, so its buffers are left alone and every
+                // request not finished is read again on the pool
                 LLAMA_LOG_WARN("[engram-direct] io_uring_enter failed (%s), reading with pread from now on\n", strerror(errno));
                 ring.reset();
-                io.pool->run(reqs.size(), [this, &io](size_t i) { read_sync(io, io.reqs[i]); });
+                io.stage    = nullptr; // the kernel may still write the old staging; it is leaked, not reused
+                io.stage_sz = 0;
+                read_pool_from(io, 0);
                 return;
             }
             unsigned h = *ring->cq_head;
@@ -670,17 +773,17 @@ struct llama_engram_cache::impl {
             for (; h != t; ++h) {
                 const io_uring_cqe & c = ring->cqes[h & *ring->cq_mask];
                 request & q = reqs[c.user_data];
+                uint8_t * buf = io.stage + q.stage*COALESCE_MAX;
                 q.res = c.res;
                 if (c.res < 0 || (uint32_t) c.res < q.need) {
-                    retry.push_back(c.user_data);
+                    read_sync(io, q, buf);
                 }
+                copy_out(io, q, buf);
+                free_buf.push_back((uint32_t) q.stage);
                 --inflight;
                 ++n_done;
             }
             __atomic_store_n(ring->cq_head, h, __ATOMIC_RELEASE);
-        }
-        for (size_t i : retry) {
-            read_sync(io, reqs[i]);
         }
     }
 #endif
@@ -745,7 +848,7 @@ struct llama_engram_cache::impl {
                 }
             } else {
                 s = alloc_slot(lk);
-                row_of[s] = r;
+                row_b[s] = r + 1;
                 insert(s);
                 push_head(l_new, s);
                 used[s] = epoch;
@@ -829,7 +932,7 @@ struct llama_engram_cache::impl {
                     if (s < 0) {
                         break;
                     }
-                    row_of[s] = r;
+                    row_b[s] = r + 1;
                     insert(s);
                     push_head(L_BULK, s);
                     used[s] = epoch;
@@ -922,23 +1025,15 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
     p->slots = (uint8_t *) m;
 
     const size_t ns = (size_t) p->n_slots;
-    p->row_of.assign(ns, -1);
-    p->prv.assign(ns, -1);
-    p->nxt.assign(ns, -1);
-    p->list_of.assign(ns, impl::L_FREE);
-    p->used.assign(ns, 0);
-    p->pending.assign(ns, 0);
-    p->free_slots.resize(ns);
-    for (size_t i = 0; i < ns; ++i) {
-        p->free_slots[i] = (int32_t) (ns - 1 - i); // low slots first, so the touched span stays small
-    }
     int bits = 4;
-    while (((uint64_t) 1 << bits) < 2*(uint64_t) ns) {
+    while (((uint64_t) 1 << bits) < std::min<uint64_t>(2*(uint64_t) ns, 2*(uint64_t) prm.n_batch)) {
         ++bits;
     }
-    p->table.assign((size_t) 1 << bits, -1);
-    p->tmask  = ((uint64_t) 1 << bits) - 1;
-    p->tshift = 64 - bits;
+    if (!p->row_b.init(ns) || !p->prv_b.init(ns) || !p->nxt_b.init(ns) || !p->list_of.init(ns) || !p->used.init(ns) ||
+            !p->pending.init(ns) || !p->set_table_bits(bits)) {
+        LLAMA_LOG_WARN("[engram-direct] cannot reserve the row cache's bookkeeping, keeping the mapped table\n");
+        return nullptr;
+    }
 
 #if defined(LLAMA_ENGRAM_URING)
     if (prm.io != 2) {
