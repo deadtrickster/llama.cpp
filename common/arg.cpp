@@ -2367,13 +2367,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RECORD_AT_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-model-key"}, "{path,content}",
+        {"--cache-model-key"}, "{path,content,portable}",
         "[shard] what the cache key names the model by: its path and mtime, or its content (GGUF headers and "
-        "sampled tensor bytes, or a <model>.cache-id sidecar). Records written under the path key stay readable "
-        "(default: path)",
+        "sampled tensor bytes, or a <model>.cache-id sidecar). portable is content plus the --shard files, without "
+        "the context size and slot count, so boxes of different memory sizes share records. Records written under "
+        "the path key stay readable (default: path)",
         [](common_params & params, const std::string & value) {
-            if (value != "path" && value != "content") {
-                throw std::invalid_argument("cache-model-key must be path or content");
+            if (value != "path" && value != "content" && value != "portable") {
+                throw std::invalid_argument("cache-model-key must be path, content or portable");
             }
             params.cache_model_key = value;
         }
@@ -2434,6 +2435,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_peer_ckpt_lcp = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-peer-whole"},
+        "[shard] whole-state records (a model with no row groups, e.g. DeepSeek V4) follow the shard rules too: "
+        "write-through goes to the conversation's owner, a takeover writes its tip record here and releases the old "
+        "copy, and a staged fetch takes --cache-peer-ckpt-lcp states (default: disabled)",
+        [](common_params & params) {
+            params.cache_peer_whole = true;
+        }
+    ).set_env("LLAMA_ARG_CACHE_PEER_WHOLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-peer-fallback"},
         "[shard] when the owner does not take a forwarded record (down, timeout, refused), write the conversation "
