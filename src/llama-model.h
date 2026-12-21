@@ -19,6 +19,7 @@ struct llama_ubatch;
 struct llama_model_loader;
 struct llama_pread_rows;
 struct llama_pread_prefetch;
+struct llama_engram_cache;
 struct llama_model;
 
 // available models
@@ -1024,6 +1025,24 @@ struct llama_model {
     // LLAMA_PLE_PREFETCH_NEXT: rows of announced positions gathered ahead of their ubatch (with ple_pread only)
     std::unique_ptr<llama_pread_prefetch> ple_prefetch;
 
+    // [engram-direct] LLAMA_ENGRAM_DIRECT: the PLE/Engram table's rows are read into this cache and the graph
+    // gathers from ple_cache_t, a tensor over the cache slots; set_input maps table rows to slots (ple_map)
+    std::unique_ptr<llama_engram_cache> ple_cache;
+    ggml_tensor * ple_cache_t = nullptr;
+
+    // the tensor a PLE/Engram get_rows reads: the cache when it is on, else the table
+    ggml_tensor * ple_rows_src() const { return ple_cache_t ? ple_cache_t : per_layer_tok_embd; }
+
+    // rewrites table row ids to cache slots for a ubatch of n_tokens; no-op without the cache
+    void ple_map(int32_t * ids, size_t n, int64_t n_tokens) const;
+
+    // throws when a ubatch of n_tokens would carry more ids than the cache can pin
+    void ple_check(int64_t n_ids) const;
+
+    // rows a coming ubatch will map, read ahead once ple_launch() runs; no-op without the cache
+    void ple_warm(const int32_t * ids, size_t n) const;
+    void ple_launch() const;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1163,6 +1182,9 @@ struct llama_model_base : public llama_model {
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
 
+    // helper: [engram-direct] open the PLE/Engram table for the row cache and make ple_cache_t
+    void init_ple_cache(llama_model_loader & ml);
+
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
 
@@ -1208,3 +1230,6 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 // llama_ple_hint for qwen4exp: computes the announced positions' table rows and queues their gather
 void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead);
+
+// llama_ple_hint for deepseek41 with LLAMA_ENGRAM_DIRECT: the announced positions' rows are read ahead into the row cache
+void llama_deepseek41_ple_hint(const llama_model & model, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead);

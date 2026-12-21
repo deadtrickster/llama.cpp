@@ -2323,7 +2323,7 @@ static void qwen4exp_ple_ids(const llama_hparams & hparams, llama_token tok, con
 
 void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead) {
     auto * pf = model.ple_prefetch.get();
-    if (!pf || n <= 0) {
+    if ((!pf && !model.ple_cache) || n <= 0) {
         return;
     }
     const auto & hparams = model.hparams;
@@ -2343,7 +2343,11 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
         }
         qwen4exp_ple_ids(hparams, tokens[i], prev.data(), ids.data() + (size_t) (i - first) * n_heads);
     }
-    pf->announce(seq, pos0 + (int32_t) first, std::move(ids), n - first);
+    if (pf) {
+        pf->announce(seq, pos0 + (int32_t) first, std::move(ids), n - first);
+    } else {
+        model.ple_warm(ids.data(), ids.size()); // [engram-direct] read while the current batch computes
+    }
 }
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -2452,8 +2456,10 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
+        if (model.ple_cache) {
+            model.ple_map(idx.data(), idx.size(), n_tokens); // [engram-direct] the ids become cache slots
+            model.ple_launch();                              // the next batch's announced rows, read during this one
+        } else if (model.can_prefetch.count(ple)) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
 
@@ -2597,11 +2603,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         ggml_set_input(emb);
         ple_inp->emb = emb;
     } else {
+        model.ple_check(n_heads * n_tokens);
         ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
         ggml_set_input(ple_inp->rows);
 
         // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, ple_inp->rows);
+        emb = ggml_get_rows(ctx0, model.ple_rows_src(), ple_inp->rows);
     }
     res->add_input(std::move(ple_inp));
 
