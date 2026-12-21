@@ -32,6 +32,8 @@
 #include "strata-moe.cuh"
 #include "moe-f16.cuh"
 #include "topk-moe.cuh"
+#include "skinny.cuh"
+#include "hc-wide.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -2506,7 +2508,7 @@ static int ggml_cuda_try_fuse_hc_dec(ggml_backend_cuda_context * cuda_ctx, ggml_
         return 0;
     }
     ggml_tensor * rms = cgraph->nodes[i_rms];
-    if (rms->src[0]->ne[2] > 8 || rms->src[0]->ne[1] != 4 || rms->src[0]->ne[3] != 1) {
+    if (rms->src[0]->ne[2] > ggml_cuda_hc_dec_max_rows() || rms->src[0]->ne[1] != 4 || rms->src[0]->ne[3] != 1) {
         return 0;
     }
     auto is_of = [](const ggml_tensor * t, const ggml_tensor * base) {
@@ -2586,6 +2588,54 @@ static int ggml_cuda_try_fuse_hc_dec(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     return last - i;
+}
+
+// GGML_HIP_ROUTE_FUSED: the router MUL_MAT -> SOFT_MAX|SIGMOID -> RESHAPE -> ARGSORT -> VIEW -> GET_ROWS [-> norm]
+// [-> SCALE] chain, the one topk_moe fuses after the router, as one launch (ggml_cuda_skinny_route)
+static int ggml_cuda_try_fuse_route(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_route_fused_on() || i + 1 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    ggml_tensor * mm   = cgraph->nodes[i];
+    ggml_tensor * gate = cgraph->nodes[i + 1];
+    if ((gate->op != GGML_OP_SOFT_MAX && !(gate->op == GGML_OP_UNARY && ggml_get_unary_op(gate) == GGML_UNARY_OP_SIGMOID)) ||
+            gate->src[0] != mm) {
+        return 0;
+    }
+    ggml_cuda_topk_moe_args args;
+    if (!ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) || args.delayed_softmax || args.prob_bias || args.n_groups > 0 ||
+            args.sqrt_softplus) {
+        return 0;
+    }
+    std::vector<ggml_op> ops = { GGML_OP_MUL_MAT, gate->op, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS };
+    int out_nodes[2];
+    out_nodes[0] = i + 4;
+    ggml_tensor * ids   = cgraph->nodes[i + 4];
+    ggml_tensor * denom = nullptr;
+    ggml_tensor * scale = nullptr;
+    if (args.norm) {
+        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV,
+                                GGML_OP_RESHAPE });
+        denom = cgraph->nodes[i + ops.size() - 3];
+    }
+    if (args.scale) {
+        ops.push_back(GGML_OP_SCALE);
+        scale = cgraph->nodes[i + ops.size() - 1];
+    }
+    if (i + (int) ops.size() > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * weights = cgraph->nodes[i + ops.size() - 1];
+    out_nodes[1] = i + ops.size() - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) ||
+            !ggml_cuda_should_use_topk_moe(gate, mm, weights, ids) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, nullptr)) {
+        return 0;
+    }
+    if (!ggml_cuda_skinny_route(*cuda_ctx, mm, weights, ids, denom, scale, args)) {
+        return 0;
+    }
+    return (int) ops.size() - 1;
 }
 
 // GGML_HIP_SHEXP_TAIL: MUL_MAT(f32 [n, 1] gate) -> SIGMOID -> MUL(shexp) -> ADD(moe) of a graph of up to 8 rows
@@ -3409,6 +3459,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (int n = ggml_cuda_try_fuse_norm_gate(cuda_ctx, cgraph, i)) {
         return n;
     }
+    if (int n = ggml_cuda_try_fuse_route(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     if (int n = ggml_cuda_try_fuse_indexer_gather(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -4428,9 +4482,12 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (info.last < 0) {
             continue;
         }
-        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        // sized for the largest MMVQ batch, so the size does not depend on the batch size; GGML_HIP_FN_FUSE & 1: for
+        // the widest skinny matmul
+        const int64_t max_rows   = (ggml_cuda_fn_fuse_mask() & 1) ? std::max<int64_t>(MMVQ_MAX_BATCH_SIZE, ggml_cuda_skinny_q8_max_cols())
+                                                                  : MMVQ_MAX_BATCH_SIZE;
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        const size_t  nbytes     = (size_t) max_rows * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);

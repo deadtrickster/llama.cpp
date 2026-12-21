@@ -11,6 +11,7 @@
 #include "fp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
+#include "skinny.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -553,6 +554,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // GGML_HIP_SKINNY_SPLIT=<MiB>: a 9-32 column MUL_MAT over a weight of at most MiB runs as column chunks of <= 8 on
     // the vector kernels. A batched verify of several streams lands here; the GEMM paths price these small weights at
     // a few dozen GB/s, three vector passes over a few MB cost less
+    // [skinny] GGML_HIP_SKINNY_M32 / GGML_HIP_SKINNY_FLOAT: the same widths with one weight read per 32 columns
+    if (ggml_cuda_mul_mat_skinny_q8(ctx, src0, src1, dst) || ggml_cuda_mul_mat_skinny_f(ctx, src0, src1, dst)) {
+        return false;
+    }
     if (ggml_cuda_skinny_split(ctx, src0, src1, dst, cc, warp_size)) {
         return false;
     }

@@ -187,6 +187,7 @@ llama_build(test-kv-resize-tensor.cpp)
 llama_build(test-moe-h16-det.cpp)
 llama_build(test-n-ctx-resize.cpp)
 llama_build(test-kpool-resize.cpp)
+llama_build(test-skinny-bits.cpp)
 llama_build_and_test(test-state-buf-pool.cpp LABEL behavior)
 llama_build_and_test(test-spec-policy.cpp LABEL behavior)
 
