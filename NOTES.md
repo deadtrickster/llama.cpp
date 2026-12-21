@@ -894,3 +894,18 @@ request stopped it. Production deploy-4 was restored at 02:44.
 - Left: CUDA graphs for the draft (inject and decode alternate in shared buffers), a skinny F32 kernel for the target's
   hc mixes (cuBLAS TF32, 77 calls per round), the inject pass per stream (unequal lengths), overlapping the GPUs' MoE
   (pipeline, not attempted), the 4080's own MoE tuning (453 us per matmul against 250 on sm_120, not attempted).
+
+### Day window 2026-12-21 (port 8099) and the deploy
+
+Results in `flag-matrix.md`. The deployed set is `zz-sy-batch3.conf`, deploy-19 b71d51d95:
+- EAS 8 + draft F32 MMVF;
+- HC pre boundary + exact;
+- `-bs` with `LLAMA_SERVER_BS_UNBIND_IDLE`;
+- `GGML_CUDA_BATCH_COPY_REUSE`;
+- `LLAMA_SERVER_CKPT_SHORT_TURN=1024`.
+
+Against the P band at 4 streams +9%, at 1 stream +3-6%, short turns -33%. Gates and top-5 are identical on trial
+servers. Rejected because they change the gate: FA stream-k loss, the HC pre with FMA, skinny split (also 30-45%
+slower), spec arms A1 and A3. Crashes found on the live model and fixed: the fused MUL_MAT_ID assert (ed81270a5) and
+the skinny-split chunk reading its producer's convert scratch (b71d51d95). The RTX PRO 4000 dropped off the bus
+(Xid 154) before its arms; they run tonight if it is back.
