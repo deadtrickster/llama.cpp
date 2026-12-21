@@ -472,6 +472,9 @@ llama_build(test-backend-ops/main.cpp
             LINK ggml Threads::Threads)
 # every test case must be registered from the file of its group
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+# batched-verify MUL_MATs over rows rewritten in place between two reads, on the skinny split
+llama_test(test-backend-ops NAME test-backend-ops-skinny-rewrite LABEL "main backend" ARGS -o MUL_MAT_REWRITE)
+set_tests_properties(test-backend-ops-skinny-rewrite PROPERTIES ENVIRONMENT "GGML_HIP_SKINNY_SPLIT=8")
 unset(LLAMA_TEST_NAME)
 llama_build(test-dec-perf.cpp LINK ggml)
 llama_build(test-backend-allreduce.cpp LINK ggml)
