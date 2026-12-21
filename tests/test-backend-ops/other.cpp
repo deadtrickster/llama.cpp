@@ -4303,7 +4303,14 @@ struct test_lm_head_check : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::vector<float> full_data;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_I32) {
+            // the I32 output is in this context too, and is smaller than the group list
+            if (strcmp(t->name, "groups") != 0 && strcmp(t->name, "full") != 0 && strcmp(t->name, "two") != 0) {
+                if (t->type != GGML_TYPE_I32) {
+                    init_tensor_uniform(t);
+                }
+                continue;
+            }
+            if (strcmp(t->name, "groups") == 0) {
                 const int64_t n_groups = n_vocab/G;
                 std::vector<int32_t> data(ggml_nelements(t), 0);
                 const int64_t n = std::min(n_list, n_groups);
