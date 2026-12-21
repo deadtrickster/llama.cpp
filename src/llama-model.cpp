@@ -2544,6 +2544,7 @@ void llama_model_base::init_ple_cache(llama_model_loader & ml) {
     prm.qd           = env.qd;
     prm.n_threads    = env.n_threads;
     prm.keepalive_ms = env.keepalive_ms;
+    prm.warm         = env.warm;
 
     auto cache = llama_engram_cache::create(prm);
     if (!cache) {
@@ -2574,6 +2575,18 @@ void llama_model_base::init_ple_cache(llama_model_loader & ml) {
 void llama_model::ple_map(int32_t * ids, size_t n, int64_t n_tokens) const {
     if (ple_cache) {
         ple_cache->map(ids, n, n_tokens > llama_engram_env::get().demand_tokens);
+    }
+}
+
+void llama_model::ple_warm(const int32_t * ids, size_t n) const {
+    if (ple_cache) {
+        ple_cache->warm(ids, n);
+    }
+}
+
+void llama_model::ple_launch() const {
+    if (ple_cache) {
+        ple_cache->launch();
     }
 }
 

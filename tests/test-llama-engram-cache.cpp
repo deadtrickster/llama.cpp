@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -148,6 +150,14 @@ static void run(const table_file & t, int io, int64_t n_cache, int bulk_pct, uin
         }
         std::vector<int32_t> slots = rows;
         const bool bulk = rng() % 2;
+        if (rng() % 2) {
+            // announced ahead, as llama_ple_hint does: read on the warm worker, the map may catch it mid-read
+            c->warm(rows.data(), n);
+            c->launch();
+            if (rng() % 2) {
+                std::this_thread::sleep_for(std::chrono::microseconds(rng() % 2000));
+            }
+        }
         c->map(slots.data(), n, bulk);
         for (size_t i = 0; i < n; ++i) {
             if (memcmp(c->data() + (size_t) slots[i] * t.row_bytes, t.bytes.data() + (size_t) rows[i] * t.row_bytes, t.row_bytes) != 0) {
@@ -175,7 +185,7 @@ static void run(const table_file & t, int io, int64_t n_cache, int bulk_pct, uin
     CHECK(n_bad == 0, "%d rows differ from the table", n_bad);
     CHECK(n_bad_prev == 0, "%d rows of the previous batch were overwritten", n_bad_prev);
     CHECK(n_bad_f == 0, "%d get_rows outputs differ from the table's", n_bad_f);
-    CHECK(st.resident <= std::max<int64_t>(n_cache, 0) + 2 * 6000, "resident %lld over the bound", (long long) st.resident);
+    CHECK(st.resident <= std::max<int64_t>(n_cache, 0) + 4 * 6000, "resident %lld over the bound", (long long) st.resident);
 }
 
 // a prefill streams more rows than the cache holds; the decode working set stays resident
@@ -208,6 +218,36 @@ static void demand_first(const table_file & t, int io) {
     CHECK(after.resident <= 4000 + 3000, "resident %lld", (long long) after.resident);
 }
 
+// rows warmed ahead are hits when their batch maps, and hold the file's bytes
+static void warm_ahead(const table_file & t) {
+    llama_engram_cache_params p;
+    p.path = t.path; p.base_offs = t.offs; p.row_bytes = t.row_bytes; p.n_rows = t.n_rows;
+    p.n_cache = 100000; p.n_batch = 4000; p.io = 1; p.qd = 32; p.n_threads = 4;
+    auto c = llama_engram_cache::create(p);
+    std::mt19937 rng(9);
+    std::vector<int32_t> rows(4000);
+    for (auto & r : rows) {
+        r = (int32_t) (rng() % t.n_rows);
+    }
+    c->warm(rows.data(), rows.size());
+    c->launch();
+    for (int i = 0; i < 2000 && c->stats().warmed == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto before = c->stats();
+    std::vector<int32_t> s = rows;
+    c->map(s.data(), s.size(), true);
+    const auto after = c->stats();
+    int bad = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        bad += memcmp(c->data() + (size_t) s[i] * t.row_bytes, t.bytes.data() + (size_t) rows[i] * t.row_bytes, t.row_bytes) != 0;
+    }
+    printf("  warm ahead %s: %llu rows warmed, %llu of %zu ids read by the map\n", c->io_name(),
+            (unsigned long long) after.warmed, (unsigned long long) (after.misses - before.misses), rows.size());
+    CHECK(bad == 0, "%d warmed rows differ from the table", bad);
+    CHECK(after.warmed > 0 && after.misses == before.misses, "the map read %llu rows the warm had", (unsigned long long) (after.misses - before.misses));
+}
+
 int main() {
     const char * d = getenv("LLAMA_TEST_TMPDIR");
     const std::string dir = d ? d : ".";
@@ -223,6 +263,7 @@ int main() {
             run(*t, io, 50000, 0, 13);
             run(*t, io, 524288, 100, 14);
         }
+        warm_ahead(*t);
         demand_first(*t, 1);
         demand_first(*t, 2);
         const size_t pc = pages_cached(t->path);

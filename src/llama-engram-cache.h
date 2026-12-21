@@ -22,6 +22,7 @@ struct llama_engram_cache_params {
     int     qd        = 128; // reads in flight
     int     n_threads = 32; // pread pool size
     int     keepalive_ms = 0;
+    bool    warm      = true; // a worker thread reads announced rows ahead of their batch
 };
 
 struct llama_engram_cache_stats {
@@ -32,6 +33,7 @@ struct llama_engram_cache_stats {
     uint64_t reads     = 0; // I/O requests after coalescing
     uint64_t bytes     = 0; // bytes read from the device
     uint64_t evictions = 0;
+    uint64_t warmed    = 0; // rows read ahead by warm()
     uint64_t pings     = 0; // keepalive reads
     int64_t  t_read_us = 0; // time map() waited for reads
     int64_t  t_map_us  = 0; // all of map()
@@ -48,6 +50,11 @@ struct llama_engram_cache {
     // batch's new rows under the bulk cap. the slots of this call and the previous one stay valid
     // until the call after next, so one consumer may still read the previous batch.
     void map(int32_t * ids, size_t n, bool bulk);
+
+    // rows a coming batch will map: queued now, read on the warm worker after launch(), as bulk rows. a map that
+    // finds a row still being read waits for it. at most one batch of ids is queued; the rest is dropped
+    void warm(const int32_t * ids, size_t n);
+    void launch();
 
     uint8_t * data() const;
     int64_t   n_slots() const;
@@ -74,6 +81,7 @@ struct llama_engram_env {
     int     qd         = 128;    // LLAMA_ENGRAM_QD
     int     n_threads  = 32;     // LLAMA_ENGRAM_THREADS
     int     keepalive_ms = 0;    // LLAMA_ENGRAM_KEEPALIVE_MS
+    bool    warm       = true;   // LLAMA_ENGRAM_WARM: read announced rows ahead (llama_ple_hint)
     int     max_ubatch = 8192;   // LLAMA_ENGRAM_MAX_UBATCH: sizes the slots a batch may pin
     int     demand_tokens = 32;  // LLAMA_ENGRAM_DEMAND_TOKENS: a ubatch of more tokens is bulk
 
