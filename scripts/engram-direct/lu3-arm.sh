@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lu3-arm.sh <arm> <tag> <mode>: one darwin load on lubuntu3 with the production flags (launcher copy), the
 # engram-direct build, client.py in <mode> (pp or decode), then stop. Arms: A = PLE through the production pread
-# path, E = LLAMA_ENGRAM_DIRECT=1, F = E with an 8 GiB cache that prefill may fill. The PLE shard leaves the page cache before the load, so the first request is
+# path, E = LLAMA_ENGRAM_DIRECT=1 without warm, W = with warm, F = W with an 8 GiB cache that prefill may fill. The PLE shard leaves the page cache before the load, so the first request is
 # cold. Takes gpu.lock for this step only; the caller must not hold it and must have stopped darwin-fork.
 set -uo pipefail
 
@@ -11,7 +11,7 @@ MODE=${3:?mode}
 ROOT=$HOME/darwin-fork
 W=$ROOT/engram-direct
 SM=$ROOT/strix-mtp
-BIN=$W/build/bin/llama-server
+BIN=$W/${ED_BUILD:-build}/bin/llama-server
 PORT=18096
 RES=$W/results
 PLE=$ROOT/model/POCKET-Darwin-180B-UD-Q4_K_XL-00002-of-00004.gguf
@@ -24,8 +24,9 @@ pc_mib() { fincore -b -n -o RES "$PLE" | awk '{print int($1/1048576)}'; }
 
 case $ARM in
 A) envs=(LLAMA_ENGRAM_DIRECT=0) ;;
-E) envs=(LLAMA_ENGRAM_DIRECT=1 LLAMA_ENGRAM_QD=128) ;;
-F) envs=(LLAMA_ENGRAM_DIRECT=1 LLAMA_ENGRAM_QD=128 LLAMA_ENGRAM_CACHE_MIB=8192 LLAMA_ENGRAM_BULK_PCT=100) ;;
+E) envs=(LLAMA_ENGRAM_DIRECT=1 LLAMA_ENGRAM_QD=128 LLAMA_ENGRAM_WARM=0) ;;
+W) envs=(LLAMA_ENGRAM_DIRECT=1) ;;
+F) envs=(LLAMA_ENGRAM_DIRECT=1 LLAMA_ENGRAM_CACHE_MIB=8192 LLAMA_ENGRAM_BULK_PCT=100) ;;
 *)
     echo "unknown arm $ARM" >&2
     exit 2
