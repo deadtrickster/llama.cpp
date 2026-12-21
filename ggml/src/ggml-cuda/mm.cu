@@ -547,6 +547,8 @@ static bool ggml_cuda_skinny_split(ggml_backend_cuda_context & ctx, const ggml_t
         s1.ne[1] = c;
         s1.data  = (char *) src1->data + j * src1->nb[1];
         s1.nb[2] = s1.nb[3] = s1.nb[1] * c;
+        // a column chunk is not the producer of a convert scratch: the chunk quantizes its own rows
+        s1.extra = nullptr;
         d.ne[1]  = c;
         d.data   = (char *) dst->data + j * dst->nb[1];
         d.nb[2]  = d.nb[3] = d.nb[1] * c;
