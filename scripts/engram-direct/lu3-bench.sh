@@ -10,7 +10,7 @@ for s in "1 400" "4 300" "16 200" "512 20" "2048 8" "4096 6"; do
     read -r tok nb <<<"$s"
     for a in "mmap" "willneed" "direct --io uring --qd 128"; do
         # shellcheck disable=SC2086 # the arm is a flag list
-        nice -n 10 "$W/build/bin/bench-engram-cache" --file "$ple" --offs 682453280 --row-bytes 90 --rows 320001536 \
+        nice -n 10 "${ED_BIN_DIR:-$W/build/bin}/bench-engram-cache" --file "$ple" --offs 682453280 --row-bytes 90 --rows 320001536 \
             --ids-per-token 16 --tokens "$tok" --batches "$nb" --passes 2 --threads 16 --cold --mode $a 2>/dev/null |
             tail -n +2 >>"$out"
     done

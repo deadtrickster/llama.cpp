@@ -88,3 +88,40 @@ slot. The batch slots are address space and only become resident when a batch th
 - `scripts/engram-direct/server-warm.sh`: llama-server on the synthetic qwen4exp at `-b 16`, so every prompt
   chunk announces the next; greedy text equals the mapped table with warm on and off, and warm reads rows ahead.
 - `bench-engram-cache`: the reader alone on a real table, mmap faults vs `madvise(WILLNEED)` vs the cache.
+
+## Reader measurements
+
+### DGX Spark, DeepSeek V4.1 Engram shard (209 GB, 272-byte rows, internal NVMe, 512-byte blocks)
+
+`bench-engram-cache`, 48 ids per token (2 modules x 24), uniform random rows (no reuse inside a pass), 16 copy
+threads. Every arm starts with the shard dropped from the page cache. Pass 1 is cold; pass 2 replays the same ids
+(warm). mmap = page faults at `MADV_RANDOM`, as the lazy table runs today; willneed = `madvise(WILLNEED)` per row
+first, synchronously, then the copy; direct = the row cache, io_uring qd 64 (the default is now 128, see the qd
+table), 524288 rows, bulk 25%. p50 per batch:
+
+| batch | ids | mmap cold | willneed cold | direct cold | mmap warm | direct warm | device MiB mmap / direct |
+|---|---|---|---|---|---|---|---|
+| decode, 1 token | 48 | 4.21 ms | 0.38 ms | 0.37 ms | 0.006 ms | 0.002 ms | 80 / 14 (400 batches) |
+| verify, 4 tokens | 192 | 2.05 ms | 0.98 ms | 1.22 ms | 0.26 ms | 0.27 ms | 240 / 42 (300) |
+| 4 streams x 4 | 768 | 7.24 ms | 3.24 ms | 3.64 ms | 0.55 ms | 0.29 ms | 637 / 113 (200) |
+| prefill 512 | 24576 | 261 ms | 97 ms | 109 ms | 0.41 ms | 108 ms | 2030 / 360 (20) |
+| prefill 4096 | 196608 | 2015 ms | 794 ms | 833 ms | 2.1 ms | 822 ms | 4838 / 863 (6) |
+
+- A row costs 4 KiB plus readahead through mmap, 512-1024 bytes direct: 5.6x fewer device bytes, no page cache.
+- Cold, direct at qd 64 is 1.7-11x faster than faults and trails synchronous WILLNEED advice by 5-24% (except at
+  1 token). At qd 128 the prefill batches take 718 and 97 ms, against WILLNEED's 794 and 97. The device tops out
+  near 270k reads/s.
+- Warm prefill passes miss in the cache by design: 20 x 24576 ids is past the 131072-row bulk share. mmap warm is
+  the page cache holding 2-5 GB of the shard. Under a 4 GiB memory limit (`systemd-run -p MemoryMax=4G`) mmap's
+  warm 4096 pass reads the 4.8 GB again (2102 ms); direct is unchanged (823 ms).
+
+io_uring queue depth, cold (`spark-qd.sh`), p50 per batch:
+
+| ids | qd 32 | 64 | 128 | 256 | 512 | 1024 | pread pool 64 | 128 |
+|---|---|---|---|---|---|---|---|---|
+| 196608 | 1259 ms | 830 | 718 | 722 | 723 | 729 | 878 | 739 |
+| 24576 | 163 ms | 109 | 97 | 97 | 97 | 98 | 114 | 99 |
+| 768 | 5.1 ms | 3.8 | 3.6 | 3.8 | 3.8 | 3.7 | 5.8 | 5.9 |
+
+Keepalive, 48-id cold batches after an idle gap (APST on, `default_ps_max_latency_us` 100000): 200 ms gap, p50
+2.29 ms without and 0.54 ms with `LLAMA_ENGRAM_KEEPALIVE_MS=25`; 30 ms gap 0.53 / 0.48; no gap 0.39 / 0.39.
