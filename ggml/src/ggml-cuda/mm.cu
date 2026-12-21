@@ -16,6 +16,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "quantize.cuh"
 #include "strata-moe.cuh"
 #include "moe-f16.cuh"
 
@@ -500,6 +501,32 @@ static bool ggml_cuda_skinny_split(ggml_backend_cuda_context & ctx, const ggml_t
           : !ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, MMVF_MAX_BATCH_SIZE, false, 1)) {
         return false;
     }
+    if (q) {
+        // mmvq clears the padding of a compute-buffer src0 itself; the pre-quantized path below does not
+        if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
+        // all columns are quantized once and each chunk reads its rows of that copy. A chunk must not go through
+        // ggml_cuda_mul_mat_vec_q: it is a stack copy of src1, so every chunk has the same address, and the q8_1
+        // cache keyed by tensor address hands a chunk the rows of an earlier tensor that lived at the same data
+        const int64_t ne10        = src1->ne[0];
+        const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+        const int64_t s11         = ne10_padded / QK8_1;
+        const char *  y           = (const char *) ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+        ggml_cuda_pool_alloc<char> y_q8_1(ctx.pool());
+        if (y == nullptr) {
+            y_q8_1.alloc(n * s11 * sizeof(block_q8_1));
+            quantize_row_q8_1_cuda(src1->data, src1->type, y_q8_1.get(), ne10, src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float),
+                                   src1->nb[3] / sizeof(float), ne10_padded, n, 1, 1, ctx.stream());
+            y = y_q8_1.get();
+        }
+        for (int64_t j = 0; j < n; j += MMVQ_MAX_BATCH_SIZE) {
+            const int64_t c = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, n - j);
+            ggml_cuda_mul_mat_vec_q_preq(ctx, src0, y + j * s11 * sizeof(block_q8_1), c, s11,
+                                         (float *) ((char *) dst->data + j * dst->nb[1]), dst->nb[1] / sizeof(float));
+        }
+        return true;
+    }
     for (int64_t j = 0; j < n; j += MMVQ_MAX_BATCH_SIZE) {
         const int64_t c = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, n - j);
         ggml_tensor s1 = *src1;
@@ -507,16 +534,11 @@ static bool ggml_cuda_skinny_split(ggml_backend_cuda_context & ctx, const ggml_t
         s1.ne[1] = c;
         s1.data  = (char *) src1->data + j * src1->nb[1];
         s1.nb[2] = s1.nb[3] = s1.nb[1] * c;
-        // a column chunk is not the producer of a convert scratch: the chunk quantizes its own rows
         s1.extra = nullptr;
         d.ne[1]  = c;
         d.data   = (char *) dst->data + j * dst->nb[1];
         d.nb[2]  = d.nb[3] = d.nb[1] * c;
-        if (q) {
-            ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, nullptr, &d, nullptr);
-        } else {
-            ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
-        }
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
     }
     return true;
 }
