@@ -240,6 +240,17 @@ int llama_model_deepseek41::engram_index(int il) const {
 }
 
 void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const {
+    const int64_t n_prev = hparams.ple_ngram_size - 1;
+    const int64_t n_cols = hparams.ple_n_heads;
+
+    out.resize(ubatch.n_tokens*n_cols);
+    for (int64_t i = 0; i < ubatch.n_tokens; ++i) {
+        const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
+        engram_hash_one(e, is_embd ? -1 : ubatch.token[i], prev.data() + i*n_prev, ubatch.pos[i], out.data() + i*n_cols);
+    }
+}
+
+void llama_model_deepseek41::engram_hash_one(int e, llama_token tok, const llama_token * prev, llama_pos pos, int32_t * out) const {
     const int64_t n_gram = hparams.ple_ngram_size;
     const int64_t n_prev = n_gram - 1;
     const int64_t n_head = hparams.ple_heads_per_ngram;
@@ -254,29 +265,51 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
         return t < 0 || t >= (llama_token) engram_token_map.size() ? DSV41_ENGRAM_DEAD : engram_token_map[t];
     };
 
-    out.resize(ubatch.n_tokens*n_cols);
-    std::vector<uint64_t> toks(n_gram);
-    for (int64_t i = 0; i < ubatch.n_tokens; ++i) {
-        // shift 0 is the token itself; once a shift is blocked (sequence start or dead token) every longer one is too
-        const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
-        int64_t c = is_embd ? DSV41_ENGRAM_DEAD : cid(ubatch.token[i]);
-        bool blocked = c == DSV41_ENGRAM_DEAD;
-        toks[0] = blocked ? pad : c;
-        for (int64_t s = 1; s < n_gram; ++s) {
-            c = ubatch.pos[i] - s < 0 ? DSV41_ENGRAM_DEAD : cid(prev[i*n_prev + (n_prev - s)]);
-            blocked = blocked || c == DSV41_ENGRAM_DEAD;
-            toks[s] = blocked ? pad : c;
-        }
+    uint64_t toks[LLAMA_MAX_PLE_NGRAM];
+    GGML_ASSERT(n_gram <= LLAMA_MAX_PLE_NGRAM);
+    // shift 0 is the token itself; once a shift is blocked (sequence start or dead token) every longer one is too
+    int64_t c = cid(tok);
+    bool blocked = c == DSV41_ENGRAM_DEAD;
+    toks[0] = blocked ? pad : c;
+    for (int64_t s = 1; s < n_gram; ++s) {
+        c = pos - s < 0 ? DSV41_ENGRAM_DEAD : cid(prev[n_prev - s]);
+        blocked = blocked || c == DSV41_ENGRAM_DEAD;
+        toks[s] = blocked ? pad : c;
+    }
 
-        uint64_t rolling = toks[0]*mult[0];
-        for (int64_t o = 1; o < n_gram; ++o) {
-            rolling ^= toks[o]*mult[o];
-            for (int64_t h = 0; h < n_head; ++h) {
-                const int64_t col = (o - 1)*n_head + h;
-                out[i*n_cols + col] = (int32_t) (rolling % primes[col] + offs[col]);
-            }
+    uint64_t rolling = toks[0]*mult[0];
+    for (int64_t o = 1; o < n_gram; ++o) {
+        rolling ^= toks[o]*mult[o];
+        for (int64_t h = 0; h < n_head; ++h) {
+            const int64_t col = (o - 1)*n_head + h;
+            out[col] = (int32_t) (rolling % primes[col] + offs[col]);
         }
     }
+}
+
+// [engram-direct] llama_ple_hint for deepseek41: the announced positions' rows of every module, read ahead
+void llama_deepseek41_ple_hint(const llama_model & model, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead) {
+    const auto & m = static_cast<const llama_model_deepseek41 &>(model);
+    const int64_t n_prev = m.hparams.ple_ngram_size - 1;
+    const int64_t n_cols = m.hparams.ple_n_heads;
+    // a position needs its predecessors in the hint, unless they fall before the sequence start
+    const int64_t first = std::max<int64_t>(n_lead, pos0 == 0 ? 0 : n_prev);
+    if (n_cols == 0 || first >= n) {
+        return;
+    }
+    std::vector<int32_t>     ids((size_t) (n - first) * n_cols * m.hparams.ple_n_modules);
+    std::vector<llama_token> prev(n_prev);
+    size_t at = 0;
+    for (int e = 0; e < (int) m.hparams.ple_n_modules; ++e) {
+        for (int64_t i = first; i < n; ++i) {
+            for (int64_t s = 1; s <= n_prev; ++s) {
+                prev[n_prev - s] = i - s >= 0 ? tokens[i - s] : LLAMA_TOKEN_NULL;
+            }
+            m.engram_hash_one(e, tokens[i], prev.data(), pos0 + (llama_pos) i, ids.data() + at);
+            at += n_cols;
+        }
+    }
+    model.ple_warm(ids.data(), ids.size());
 }
 
 static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context * mctx, int64_t keep_window) {
@@ -382,6 +415,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                 std::copy_n(all.data() + at, v.size(), v.data());
                 at += v.size();
             }
+            model.ple_launch(); // the next batch's announced rows, read during this one
         } else if (model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
