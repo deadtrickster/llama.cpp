@@ -125,3 +125,41 @@ io_uring queue depth, cold (`spark-qd.sh`), p50 per batch:
 
 Keepalive, 48-id cold batches after an idle gap (APST on, `default_ps_max_latency_us` 100000): 200 ms gap, p50
 2.29 ms without and 0.54 ms with `LLAMA_ENGRAM_KEEPALIVE_MS=25`; 30 ms gap 0.53 / 0.48; no gap 0.39 / 0.39.
+
+### lubuntu3 (Strix Halo), darwin's PLE table (28.8 GB, 90-byte rows, LUKS root NVMe)
+
+Reader alone (`lu3-bench.sh`, 16 ids per token, production stopped, cold pass, p50 per batch): 1 token 3.10 ms mmap,
+0.34 willneed, 0.34 direct; 512 tokens 101 / 69 / 97 ms; 2048 tokens 366 / 241 / 250 ms. The drive serves about
+130k random reads/s in short bursts and drops to about 20k/s in long ones (4096-token batches: willneed and direct
+3.3-3.7 s), so on this box what matters is how many rows reach the device at all.
+
+Server A/B (`lu3-run.sh`, `lu3-run-w.sh`): production flags from the launcher (`--load-mode none`, so arm A is the
+pread gather with `LLAMA_PLE_PREFETCH_NEXT`, `LLAMA_PREAD_WILLNEED`, `LLAMA_PLE_GATHER_SORTED=8`,
+`LLAMA_PLE_VERIFY_HINT`), `--cache-ram 0 --cache-disk 0`, the PLE shard dropped from the page cache before each
+load, `client.py` pp and decode modes, arms interleaved, 2 loads each, medians.
+
+| request | A pread | E cache, no warm | W cache + warm | F W, 8 GiB cache, bulk 100% |
+|---|---|---|---|---|
+| pp8k first (cold) | 1021 / 1259 | 1127 | 1199 | 1280 |
+| pp8k second | 1285 / 1334 | 1349 | 1313 | 1325 |
+| pp32k first | 1334 / 1338 | 1259 | 1335 | 1335 |
+| pp32k second | 1328 / 1337 | 1235 | 1320 | 1332 |
+| chat_32k prefill | 1295 / 1284 | 1204 | 1288 | 1300 |
+| decode chat_short | 44.1 / 45.9 | 45.1 | 47.7 | 48.3 |
+| decode chat_8k | 45.0 / 44.8 | 47.3 | 42.6 | 43.5 |
+| decode chat_32k | 41.8 / 38.3 | 34.0 | 51.3 | 52.5 |
+| decode exact_32k | 51.1 / 50.3 | 48.7 | 49.4 | 50.6 |
+
+Prefill in tok/s, decode in tok/s per stream with MTP. A has two figures, from the E window and the W/F window.
+
+- Without warm the cache lost 5-7% at 32k (the reads sat on the critical path that prefetch-next hides). With warm
+  it is at parity; F is within 1% of A or above it in every prefill row.
+- Page cache held by the PLE shard after a load: A 268-1115 MiB, W and F 0-12 MiB.
+- W read 619 MiB from the device per pp load (93.5% of ids hit, 928k rows warmed ahead); F 159 MiB (97.7% hit).
+- RssAnon: A 5.0-5.2 GB, W 5.0-5.3, F 8.1-8.3. F's extra 3 GB was bookkeeping sized for the 95M-slot capacity,
+  fixed afterwards (8716154ba); the A/B binaries predate that fix.
+- decode: within the ±5% noise except chat_32k, where W and F run 51-52 against A's 38-42 in both windows. Two
+  loads per arm, so this is a lead, not a result.
+- Greedy texts: exact_32k is the same text in every arm. exact_short and exact_8k already give two different texts
+  across A's own two loads (MTP and batching), so they cannot compare arms; bit-exactness rests on the synthetic
+  tests above.
