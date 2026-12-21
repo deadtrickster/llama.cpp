@@ -462,7 +462,10 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
         info.default_tensor_split[id] = total_vram;
         total_vram += device_vram;
-        info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
+        // Temporarily disabled due to issues with corrupted output (e.g. #15034). GGML_CUDA_INTEGRATED=1 (test only)
+        // turns it back on for an integrated GPU, so host buffers on UMA are used in place instead of staged
+        info.devices[id].integrated = prop.integrated && getenv("GGML_CUDA_INTEGRATED") != nullptr &&
+                                      atoi(getenv("GGML_CUDA_INTEGRATED")) != 0;
         info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
         info.devices[id].nsm        = prop.multiProcessorCount;
         info.devices[id].smpb       = prop.sharedMemPerBlock;
