@@ -6279,6 +6279,44 @@ struct test_mul_mat_rewrite : public test_case {
     }
 };
 
+// narrow long-K mat-vecs in one graph, each a CUDA split-K launch and its reduce. One reduce that reads
+// its slabs before the split kernel finished is a wrong sum; many of them make that race near-certain
+struct test_mul_mat_split_k_sum : public test_case {
+    const ggml_type type_a;
+    const int64_t   m, n, k;
+    const int       n_mats;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SPLIT_K_SUM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, n_mats);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_split_k_sum(ggml_type type_a = GGML_TYPE_Q4_0, int64_t m = 24, int64_t n = 8, int64_t k = 4096, int n_mats = 16)
+        : type_a(type_a), m(m), n(n), k(k), n_mats(n_mats) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * out = nullptr;
+        for (int i = 0; i < n_mats; ++i) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_set_name(w, ("w" + std::to_string(i)).c_str());
+            ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+            out = out ? ggml_add(ctx, out, y) : y;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a whole qwen4exp hyper-connection read: norm + inject, hc_down, silu, hc_up, gated HC_PRE (xn read by nothing else),
 // the chain GGML_HIP_HC_XN_SKIP runs without writing xn
 struct test_hc_mix : public test_case {
@@ -15709,6 +15747,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
         for (int64_t nt : { 9, 20, 32 }) {
             test_cases.emplace_back(new test_mul_mat_rewrite(t, 512, nt, 2560));
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS }) {
+        for (int64_t nt : { 1, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_split_k_sum(t, 24, nt, 4096));
+            test_cases.emplace_back(new test_mul_mat_split_k_sum(t, 25, nt, 16384));
         }
     }
     test_cases.emplace_back(new test_shexp_gu(2560, 640, 2048));
