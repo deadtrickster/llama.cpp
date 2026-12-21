@@ -85,7 +85,7 @@ def test_checkpoints_follow_min_step_without_user_boundaries():
 BATCH = re.compile(r"prompt batch: n_tokens_start = (\d+), n_tokens_cur = (\d+)")
 
 
-def _grid_run(no_sliver: bool, n_batch: int = N_BATCH, tip_ubatch: bool = False):
+def _grid_run(no_sliver: bool, n_batch: int = N_BATCH, tip_ubatch: bool = False, short_turn: int = 0):
     global server
     server.checkpoint_grid = MIN_STEP
     server.checkpoint_no_sliver = no_sliver
@@ -93,6 +93,8 @@ def _grid_run(no_sliver: bool, n_batch: int = N_BATCH, tip_ubatch: bool = False)
     server.checkpoint_tip_ubatch = tip_ubatch
     # the n_ubatch-deep tip cut is what these cases move; with the grid on it is kept only under this switch
     server.env = {**(server.env or {}), "LLAMA_SERVER_CKPT_UB_TAIL": "1"}
+    # these cases move the near-end cuts, which LLAMA_SERVER_CKPT_SHORT_TURN drops for a prompt this short
+    server.env["LLAMA_SERVER_CKPT_SHORT_TURN"] = str(short_turn)
     server.start(timeout_seconds=300)
     log = LogReader(server.log_path)
     log.drain()
@@ -132,6 +134,19 @@ def test_tip_ubatch_keeps_the_partition_of_one_ubatch_batches():
     assert content_on == content_ref
     assert {s for s, _ in batches_on} <= {s for s, _ in batches_ref}
     assert any(c > N_BATCH for _, c in batches_on), "no batch of two ubatches"
+
+def test_short_turn_takes_no_near_end_checkpoints():
+    # LLAMA_SERVER_CKPT_SHORT_TURN: a prompt with fewer uncached tokens than N gets no near-end cuts, so it runs in
+    # fewer batches; the grid checkpoints below the tip and the answer stay the same
+    content_ref, placed_ref, batches_ref, n = _grid_run(True)
+    content_on, placed_on, batches_on, _ = _grid_run(True, short_turn=4 * n)
+    print(f"prompt_n = {n}\n ref: {placed_ref} {batches_ref}\n on:  {placed_on} {batches_on}")
+    assert content_on == content_ref
+    assert len(batches_on) < len(batches_ref)
+    assert [p for p in placed_on if p % MIN_STEP == 0] == [p for p in placed_ref if p % MIN_STEP == 0]
+    assert any(n - 31 <= p < n and p % MIN_STEP for p in placed_ref), "the case no longer has near-end checkpoints"
+    assert not any(n - 31 <= p < n and p % MIN_STEP for p in placed_on), f"a near-end checkpoint under the flag: {placed_on}"
+
 
 CACHE_RAM_MIB = 56   # calibrated: big enough for this 4-turn entry alone, small enough that saving the newcomer
                      # puts the tier over its limit and our entry goes to the disk tier
