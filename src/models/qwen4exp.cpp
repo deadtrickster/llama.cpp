@@ -2323,7 +2323,7 @@ static void qwen4exp_ple_ids(const llama_hparams & hparams, llama_token tok, con
 
 void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead) {
     auto * pf = model.ple_prefetch.get();
-    if (!pf || n <= 0) {
+    if ((!pf && !model.ple_cache) || n <= 0) {
         return;
     }
     const auto & hparams = model.hparams;
@@ -2343,7 +2343,11 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
         }
         qwen4exp_ple_ids(hparams, tokens[i], prev.data(), ids.data() + (size_t) (i - first) * n_heads);
     }
-    pf->announce(seq, pos0 + (int32_t) first, std::move(ids), n - first);
+    if (pf) {
+        pf->announce(seq, pos0 + (int32_t) first, std::move(ids), n - first);
+    } else {
+        model.ple_warm(ids.data(), ids.size()); // [engram-direct] read while the current batch computes
+    }
 }
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -2454,6 +2458,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         if (model.ple_cache) {
             model.ple_map(idx.data(), idx.size(), n_tokens); // [engram-direct] the ids become cache slots
+            model.ple_launch();                              // the next batch's announced rows, read during this one
         } else if (model.can_prefetch.count(ple)) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }

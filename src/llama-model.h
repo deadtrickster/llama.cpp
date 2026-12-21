@@ -1039,6 +1039,10 @@ struct llama_model {
     // throws when a ubatch of n_tokens would carry more ids than the cache can pin
     void ple_check(int64_t n_ids) const;
 
+    // rows a coming ubatch will map, read ahead once ple_launch() runs; no-op without the cache
+    void ple_warm(const int32_t * ids, size_t n) const;
+    void ple_launch() const;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 

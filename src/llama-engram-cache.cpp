@@ -41,6 +41,7 @@ const llama_engram_env & llama_engram_env::get() {
         e.qd            = (int) std::clamp<int64_t>(num("LLAMA_ENGRAM_QD", e.qd), 1, 4096);
         e.n_threads     = (int) std::clamp<int64_t>(num("LLAMA_ENGRAM_THREADS", e.n_threads), 0, 512);
         e.keepalive_ms  = (int) std::max<int64_t>(0, num("LLAMA_ENGRAM_KEEPALIVE_MS", 0));
+        e.warm          = num("LLAMA_ENGRAM_WARM", 1) != 0;
         e.max_ubatch    = (int) std::max<int64_t>(1, num("LLAMA_ENGRAM_MAX_UBATCH", e.max_ubatch));
         e.demand_tokens = (int) std::max<int64_t>(0, num("LLAMA_ENGRAM_DEMAND_TOKENS", e.demand_tokens));
         const char * io = getenv("LLAMA_ENGRAM_IO");
@@ -283,7 +284,6 @@ struct llama_engram_cache::impl {
     uint64_t tmask  = 0;
     int      tshift = 0;
 
-    // per-map scratch, kept across calls
     struct request {
         uint64_t a_off;
         uint32_t len;
@@ -292,20 +292,47 @@ struct llama_engram_cache::impl {
         uint32_t k0, k1; // range in miss
         int32_t  res;    // bytes read, or -errno
     };
-    std::vector<int32_t> miss;
-    std::vector<request> reqs;
-    uint8_t * stage    = nullptr;
-    size_t    stage_sz = 0;
-
-    std::unique_ptr<read_pool> pool;
+    // a reader's scratch, kept across calls: map() and the warm worker have one each, so they share no buffers
+    struct io_ctx {
+        std::vector<int32_t> miss; // slots to fill
+        std::vector<request> reqs;
+        uint8_t * stage    = nullptr;
+        size_t    stage_sz = 0;
+        std::unique_ptr<read_pool> pool;
 #if defined(LLAMA_ENGRAM_URING)
-    std::unique_ptr<uring> ring;
+        std::unique_ptr<uring> ring;
 #endif
+        io_ctx() = default;
+        io_ctx(const io_ctx &) = delete;
+        io_ctx & operator=(const io_ctx &) = delete;
+        ~io_ctx() {
+            pool.reset();
+            free(stage);
+        }
+    };
+    struct io_result {
+        uint64_t reads = 0;
+        uint64_t bytes = 0;
+        int64_t  us    = 0;
+    };
+    io_ctx io_map, io_warm;
     const char * io_name = "pread";
 
     std::mutex mtx;
     llama_engram_cache_stats st;
     int64_t t_last_stats = 0;
+
+    // warm: rows announced for a coming batch are read on a worker; their slots are pending until the read lands
+    std::vector<uint8_t>     pending;
+    int64_t                  n_pending = 0;
+    std::condition_variable  cv_ready;
+    std::thread              warm_thread;
+    std::mutex               warm_mtx;
+    std::condition_variable  warm_cv;
+    std::vector<int32_t>     warm_queued; // announced, waiting for launch()
+    std::vector<int32_t>     warm_ready;  // launched, waiting for the worker
+    bool                     warm_stop = false;
+    std::atomic<uint64_t>    pings{0};
 
     // keepalive: while maps keep arriving, one small direct read whenever the device has been idle this long
     std::thread              ka_thread;
@@ -317,6 +344,14 @@ struct llama_engram_cache::impl {
     uint8_t *                ka_buf   = nullptr;
 
     ~impl() {
+        if (warm_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(warm_mtx);
+                warm_stop = true;
+            }
+            warm_cv.notify_all();
+            warm_thread.join();
+        }
         if (ka_thread.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(ka_mtx);
@@ -326,12 +361,9 @@ struct llama_engram_cache::impl {
             ka_thread.join();
         }
         log_stats("final");
-        pool.reset(); // joins before the fds and buffers go
-#if defined(LLAMA_ENGRAM_URING)
-        ring.reset();
-#endif
+        io_map.pool.reset(); // joins before the fds and buffers go
+        io_warm.pool.reset();
         free(ka_buf);
-        free(stage);
         if (slots) {
             munmap(slots, slots_sz);
         }
@@ -348,11 +380,11 @@ struct llama_engram_cache::impl {
             return;
         }
         LLAMA_LOG_INFO("[engram-direct] %s: %llu maps, %llu ids, %.1f%% hit, %llu rows read in %llu reads (%.1f MiB), "
-                "%llu evicted, %lld resident, %.1f ms reading, %.1f ms mapping, %llu pings\n", what,
+                "%llu evicted, %lld resident, %.1f ms reading, %.1f ms mapping, %llu rows warmed, %llu pings\n", what,
                 (unsigned long long) st.maps, (unsigned long long) st.ids,
                 st.ids ? 100.0*st.hits/st.ids : 0.0, (unsigned long long) st.misses, (unsigned long long) st.reads,
                 st.bytes/1048576.0, (unsigned long long) st.evictions, (long long) (size[L_DEMAND] + size[L_BULK]),
-                st.t_read_us/1e3, st.t_map_us/1e3, (unsigned long long) st.pings);
+                st.t_read_us/1e3, st.t_map_us/1e3, (unsigned long long) st.warmed, (unsigned long long) pings.load());
     }
 
     uint64_t home(int32_t r) const {
@@ -414,9 +446,9 @@ struct llama_engram_cache::impl {
         ++size[l];
     }
 
-    // used by this map or the previous one: a consumer may still read it
+    // used by this map or the previous one (a consumer may still read it), or still being read by the warm worker
     bool pinned(int32_t s) const {
-        return used[s] + 1 >= epoch;
+        return used[s] + 1 >= epoch || pending[s];
     }
 
     void release(int32_t s) {
@@ -438,18 +470,32 @@ struct llama_engram_cache::impl {
         return -1;
     }
 
-    int32_t alloc_slot() {
+    // -1 when every slot is pinned
+    int32_t try_alloc() {
         if (free_slots.empty()) {
             const int32_t v = victim();
             if (v < 0) {
-                GGML_ABORT("[engram-direct] all %lld slots are held by the last two batches (%lld rows cached, "
-                        "batch limit %lld ids)", (long long) n_slots, (long long) prm.n_cache, (long long) prm.n_batch);
+                return -1;
             }
             release(v);
         }
         const int32_t s = free_slots.back();
         free_slots.pop_back();
         return s;
+    }
+
+    int32_t alloc_slot(std::unique_lock<std::mutex> & lk) {
+        for (;;) {
+            const int32_t s = try_alloc();
+            if (s >= 0) {
+                return s;
+            }
+            if (n_pending == 0) {
+                GGML_ABORT("[engram-direct] all %lld slots are held by the batches in flight (%lld rows cached, "
+                        "batch limit %lld ids)", (long long) n_slots, (long long) prm.n_cache, (long long) prm.n_batch);
+            }
+            cv_ready.wait(lk); // a warm read holds the tail; its slots unpin when it lands
+        }
     }
 
     void trim() {
@@ -466,26 +512,26 @@ struct llama_engram_cache::impl {
         }
     }
 
-    bool ensure_stage(size_t need) {
-        if (need <= stage_sz) {
+    bool ensure_stage(io_ctx & io, size_t need) {
+        if (need <= io.stage_sz) {
             return true;
         }
-        const size_t sz = std::max(need, stage_sz*2);
+        const size_t sz = std::max(need, io.stage_sz*2);
         void * p = nullptr;
         if (posix_memalign(&p, std::max<size_t>(mem_align, 4096), sz) != 0) {
             return false;
         }
-        free(stage);
-        stage    = (uint8_t *) p;
-        stage_sz = sz;
+        free(io.stage);
+        io.stage    = (uint8_t *) p;
+        io.stage_sz = sz;
         return true;
     }
 
     // one request, synchronously: O_DIRECT, then buffered row by row if the device refuses
-    void read_sync(request & q) {
+    void read_sync(io_ctx & io, request & q) {
         size_t done = 0;
         while (done < q.len) {
-            const ssize_t r = pread(fd_direct, stage + q.stage + done, q.len - done, (off_t) (q.a_off + done));
+            const ssize_t r = pread(fd_direct, io.stage + q.stage + done, q.len - done, (off_t) (q.a_off + done));
             if (r < 0 && errno == EINTR) {
                 continue;
             }
@@ -501,13 +547,14 @@ struct llama_engram_cache::impl {
             q.res = (int32_t) done;
             return;
         }
-        read_buffered(q);
+        read_buffered(io, q);
     }
 
-    void read_buffered(request & q) {
+    void read_buffered(io_ctx & io, request & q) {
+        const auto & miss = io.miss;
         for (uint32_t k = q.k0; k < q.k1; ++k) {
             const uint64_t off = prm.base_offs + (uint64_t) row_of[miss[k]]*prm.row_bytes;
-            uint8_t * dst = stage + q.stage + (off - q.a_off);
+            uint8_t * dst = io.stage + q.stage + (off - q.a_off);
             size_t done = 0;
             while (done < prm.row_bytes) {
                 const ssize_t r = pread(fd_buf, dst + done, prm.row_bytes - done, (off_t) (off + done));
@@ -524,9 +571,13 @@ struct llama_engram_cache::impl {
         q.res = (int32_t) q.need;
     }
 
-    void read_all() {
+    // reads the rows of io.miss into their slots; called with or without mtx, the slots are pinned either way
+    io_result read_all(io_ctx & io) {
+        io_result res;
+        auto & miss = io.miss;
+        auto & reqs = io.reqs;
         if (miss.empty()) {
-            return;
+            return res;
         }
         const int64_t t0 = now_us();
 
@@ -560,44 +611,47 @@ struct llama_engram_cache::impl {
             q.stage = at;
             at += (q.len + step - 1) / step * step;
         }
-        if (!ensure_stage(at)) {
+        if (!ensure_stage(io, at)) {
             GGML_ABORT("[engram-direct] cannot allocate %llu bytes of read staging", (unsigned long long) at);
         }
 
         bool done = false;
 #if defined(LLAMA_ENGRAM_URING)
-        if (ring) {
-            read_uring();
+        if (io.ring) {
+            read_uring(io);
             done = true;
         }
 #endif
         if (!done) {
-            pool->run(reqs.size(), [this](size_t i) { read_sync(reqs[i]); });
+            io.pool->run(reqs.size(), [this, &io](size_t i) { read_sync(io, io.reqs[i]); });
         }
 
         for (const auto & q : reqs) {
             for (uint32_t k = q.k0; k < q.k1; ++k) {
                 const int32_t  s   = miss[k];
                 const uint64_t off = prm.base_offs + (uint64_t) row_of[s]*prm.row_bytes;
-                memcpy(slots + (size_t) s*prm.row_bytes, stage + q.stage + (off - q.a_off), prm.row_bytes);
+                memcpy(slots + (size_t) s*prm.row_bytes, io.stage + q.stage + (off - q.a_off), prm.row_bytes);
             }
         }
 
-        st.reads += reqs.size();
-        st.bytes += total;
         last_io.store(now_us(), std::memory_order_relaxed);
-        st.t_read_us += now_us() - t0;
+        res.reads = reqs.size();
+        res.bytes = total;
+        res.us    = now_us() - t0;
+        return res;
     }
 
 #if defined(LLAMA_ENGRAM_URING)
-    void read_uring() {
+    void read_uring(io_ctx & io) {
+        auto & reqs = io.reqs;
+        auto & ring = io.ring;
         size_t next = 0, inflight = 0, n_done = 0;
         std::vector<size_t> retry;
         while (n_done < reqs.size()) {
             unsigned queued = 0;
             while (next < reqs.size() && inflight < (size_t) prm.qd) {
                 request & q = reqs[next];
-                if (!ring->prep_read(fd_direct, stage + q.stage, q.len, q.a_off, next)) {
+                if (!ring->prep_read(fd_direct, io.stage + q.stage, q.len, q.a_off, next)) {
                     break;
                 }
                 ++next;
@@ -608,7 +662,7 @@ struct llama_engram_cache::impl {
                 // the ring stopped working: what it holds is unknown, so finish everything synchronously
                 LLAMA_LOG_WARN("[engram-direct] io_uring_enter failed (%s), reading with pread from now on\n", strerror(errno));
                 ring.reset();
-                pool->run(reqs.size(), [this](size_t i) { read_sync(reqs[i]); });
+                io.pool->run(reqs.size(), [this, &io](size_t i) { read_sync(io, io.reqs[i]); });
                 return;
             }
             unsigned h = *ring->cq_head;
@@ -626,7 +680,7 @@ struct llama_engram_cache::impl {
             __atomic_store_n(ring->cq_head, h, __ATOMIC_RELEASE);
         }
         for (size_t i : retry) {
-            read_sync(reqs[i]);
+            read_sync(io, reqs[i]);
         }
     }
 #endif
@@ -646,7 +700,7 @@ struct llama_engram_cache::impl {
                 const ssize_t r = pread(fd_direct, ka_buf, 4096, 0);
                 lk.lock();
                 last_io.store(now_us(), std::memory_order_relaxed);
-                st.pings += r == 4096;
+                pings += r == 4096;
                 continue;
             }
             ka_cv.wait_for(lk, std::chrono::microseconds(std::min(due, ka_until) - now));
@@ -654,7 +708,7 @@ struct llama_engram_cache::impl {
     }
 
     void map(int32_t * ids, size_t n, bool bulk) {
-        std::lock_guard<std::mutex> lk(mtx);
+        std::unique_lock<std::mutex> lk(mtx);
         const int64_t t0 = now_us();
         if ((int64_t) n > prm.n_batch) {
             GGML_ABORT("[engram-direct] a batch of %zu ids is over the limit of %lld (LLAMA_ENGRAM_MAX_UBATCH)",
@@ -669,7 +723,9 @@ struct llama_engram_cache::impl {
         }
 
         ++epoch;
+        auto & miss = io_map.miss;
         miss.clear();
+        bool wait_warm = false;
         const uint8_t l_new = bulk ? L_BULK : L_DEMAND;
         for (size_t i = 0; i < n; ++i) {
             const int32_t r = ids[i];
@@ -679,6 +735,7 @@ struct llama_engram_cache::impl {
             int32_t s = find(r);
             if (s >= 0) {
                 ++st.hits;
+                wait_warm = wait_warm || pending[s];
                 if (used[s] != epoch) {
                     used[s] = epoch;
                     // a demand hit promotes a bulk row; otherwise the row moves to the head of its list
@@ -687,7 +744,7 @@ struct llama_engram_cache::impl {
                     push_head(l, s);
                 }
             } else {
-                s = alloc_slot();
+                s = alloc_slot(lk);
                 row_of[s] = r;
                 insert(s);
                 push_head(l_new, s);
@@ -700,7 +757,22 @@ struct llama_engram_cache::impl {
         st.ids    += n;
         ++st.maps;
 
-        read_all();
+        const io_result r = read_all(io_map);
+        st.reads     += r.reads;
+        st.bytes     += r.bytes;
+        st.t_read_us += r.us;
+        if (wait_warm) {
+            const int64_t tw = now_us();
+            cv_ready.wait(lk, [&] {
+                for (size_t i = 0; i < n; ++i) {
+                    if (pending[ids[i]]) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+            st.t_read_us += now_us() - tw;
+        }
         trim();
 
         const int64_t t1 = now_us();
@@ -710,6 +782,74 @@ struct llama_engram_cache::impl {
                 log_stats("stats");
             }
             t_last_stats = t1;
+        }
+    }
+
+    void warm(const int32_t * ids, size_t n) {
+        std::lock_guard<std::mutex> lk(warm_mtx);
+        // one batch ahead at most: an announcement past that would pin slots no map needs yet
+        const size_t room = (size_t) prm.n_batch > warm_queued.size() ? (size_t) prm.n_batch - warm_queued.size() : 0;
+        warm_queued.insert(warm_queued.end(), ids, ids + std::min(n, room));
+    }
+
+    void launch() {
+        {
+            std::lock_guard<std::mutex> lk(warm_mtx);
+            if (warm_queued.empty()) {
+                return;
+            }
+            warm_ready.insert(warm_ready.end(), warm_queued.begin(), warm_queued.end());
+            warm_queued.clear();
+        }
+        warm_cv.notify_one();
+    }
+
+    void warm_main() {
+        std::vector<int32_t> job;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(warm_mtx);
+                warm_cv.wait(lk, [&] { return warm_stop || !warm_ready.empty(); });
+                if (warm_stop) {
+                    return;
+                }
+                job.swap(warm_ready);
+                warm_ready.clear();
+            }
+            auto & miss = io_warm.miss;
+            miss.clear();
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                for (const int32_t r : job) {
+                    if (r < 0 || (int64_t) r >= prm.n_rows || find(r) >= 0) {
+                        continue;
+                    }
+                    // never forces an eviction a map would refuse: stops at the first pinned tail
+                    const int32_t s = try_alloc();
+                    if (s < 0) {
+                        break;
+                    }
+                    row_of[s] = r;
+                    insert(s);
+                    push_head(L_BULK, s);
+                    used[s] = epoch;
+                    pending[s] = 1;
+                    miss.push_back(s);
+                }
+                n_pending += (int64_t) miss.size();
+            }
+            const io_result res = read_all(io_warm);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                for (const int32_t s : miss) {
+                    pending[s] = 0;
+                }
+                n_pending    -= (int64_t) miss.size();
+                st.warmed    += miss.size();
+                st.reads     += res.reads;
+                st.bytes     += res.bytes;
+            }
+            cv_ready.notify_all();
         }
     }
 };
@@ -749,10 +889,10 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
 #endif
     // probe one aligned read; a device with 4 KiB logical blocks refuses 512
     for (;;) {
-        if (!p->ensure_stage(4096)) {
+        if (!p->ensure_stage(p->io_map, 4096)) {
             return nullptr;
         }
-        const ssize_t r = pread(p->fd_direct, p->stage, p->align, 0);
+        const ssize_t r = pread(p->fd_direct, p->io_map.stage, p->align, 0);
         if (r >= 0) {
             break;
         }
@@ -766,7 +906,8 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
         return nullptr;
     }
 
-    p->n_slots  = prm.n_cache + 2*prm.n_batch;
+    // the current and the previous batch, plus up to two warm batches, may be pinned at once
+    p->n_slots  = prm.n_cache + 4*prm.n_batch;
     if (p->n_slots > INT32_MAX) {
         LLAMA_LOG_WARN("[engram-direct] %lld slots do not fit int32 ids, keeping the mapped table\n", (long long) p->n_slots);
         return nullptr;
@@ -786,6 +927,7 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
     p->nxt.assign(ns, -1);
     p->list_of.assign(ns, impl::L_FREE);
     p->used.assign(ns, 0);
+    p->pending.assign(ns, 0);
     p->free_slots.resize(ns);
     for (size_t i = 0; i < ns; ++i) {
         p->free_slots[i] = (int32_t) (ns - 1 - i); // low slots first, so the touched span stays small
@@ -805,8 +947,10 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
             n <<= 1;
         }
         auto r = std::make_unique<uring>();
-        if (r->init(n)) {
-            p->ring = std::move(r);
+        auto w = std::make_unique<uring>();
+        if (r->init(n) && w->init(n)) {
+            p->io_map.ring  = std::move(r);
+            p->io_warm.ring = std::move(w);
             p->io_name = "io_uring";
         } else if (prm.io == 1) {
             LLAMA_LOG_WARN("[engram-direct] io_uring is unavailable (%s), using the pread pool\n", strerror(errno));
@@ -815,11 +959,17 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
 #endif
     // the pool also serves retries and the fallback when the ring fails mid-run
     #if defined(LLAMA_ENGRAM_URING)
-    const bool has_ring = p->ring != nullptr;
+    const bool has_ring = p->io_map.ring != nullptr;
 #else
     const bool has_ring = false;
 #endif
-    p->pool = std::make_unique<read_pool>(has_ring ? std::min(prm.n_threads, 4) : prm.n_threads);
+    const int n_pool = has_ring ? std::min(prm.n_threads, 4) : prm.n_threads;
+    p->io_map.pool  = std::make_unique<read_pool>(n_pool);
+    p->io_warm.pool = std::make_unique<read_pool>(n_pool);
+    if (prm.warm) {
+        impl * ip = p.get();
+        p->warm_thread = std::thread([ip] { ip->warm_main(); });
+    }
 
     if (prm.keepalive_ms > 0) {
         void * kb = nullptr;
@@ -831,10 +981,10 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
     }
 
     LLAMA_LOG_INFO("[engram-direct] '%s': %lld rows of %zu bytes at offset %zu, %s (qd %d), O_DIRECT alignment %zu, "
-            "%lld cached rows (%.1f MiB) + %lld for batches in flight, bulk keeps %d%%, keepalive %d ms\n",
+            "%lld cached rows (%.1f MiB) + %lld for batches in flight, bulk keeps %d%%, warm %s, keepalive %d ms\n",
             prm.path.c_str(), (long long) prm.n_rows, prm.row_bytes, prm.base_offs, p->io_name, prm.qd, p->align,
-            (long long) prm.n_cache, prm.n_cache*prm.row_bytes/1048576.0, (long long) (2*prm.n_batch), prm.bulk_pct,
-            prm.keepalive_ms);
+            (long long) prm.n_cache, prm.n_cache*prm.row_bytes/1048576.0, (long long) (4*prm.n_batch), prm.bulk_pct,
+            prm.warm ? "on" : "off", prm.keepalive_ms);
 
     return std::unique_ptr<llama_engram_cache>(new llama_engram_cache(std::move(p)));
 }
@@ -844,6 +994,18 @@ llama_engram_cache::~llama_engram_cache() = default;
 
 void llama_engram_cache::map(int32_t * ids, size_t n, bool bulk) {
     p->map(ids, n, bulk);
+}
+
+void llama_engram_cache::warm(const int32_t * ids, size_t n) {
+    if (p->warm_thread.joinable()) {
+        p->warm(ids, n);
+    }
+}
+
+void llama_engram_cache::launch() {
+    if (p->warm_thread.joinable()) {
+        p->launch();
+    }
 }
 
 uint8_t * llama_engram_cache::data() const { return p->slots; }
@@ -856,6 +1018,7 @@ llama_engram_cache_stats llama_engram_cache::stats() const {
     std::lock_guard<std::mutex> lk(p->mtx);
     llama_engram_cache_stats s = p->st;
     s.resident = p->size[impl::L_DEMAND] + p->size[impl::L_BULK];
+    s.pings    = p->pings.load();
     return s;
 }
 
@@ -871,6 +1034,8 @@ std::unique_ptr<llama_engram_cache> llama_engram_cache::create(const llama_engra
 llama_engram_cache::llama_engram_cache(std::unique_ptr<impl> p) : p(std::move(p)) {}
 llama_engram_cache::~llama_engram_cache() = default;
 void llama_engram_cache::map(int32_t *, size_t, bool) { GGML_ABORT("[engram-direct] not supported"); }
+void llama_engram_cache::warm(const int32_t *, size_t) {}
+void llama_engram_cache::launch() {}
 uint8_t * llama_engram_cache::data() const { return nullptr; }
 int64_t llama_engram_cache::n_slots() const { return 0; }
 int64_t llama_engram_cache::n_batch() const { return 0; }
