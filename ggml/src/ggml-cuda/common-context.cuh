@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
@@ -359,10 +360,19 @@ struct ggml_backend_cuda_context {
         return *q8_1_pools[curr_stream_no];
     }
 
-    void q8_1_cache_clear() {
+    // only tensors of the graph being computed are cached: a caller's stack copy of a tensor (a column
+    // chunk, a mul_mat_id expert slice) takes the same address and data as an earlier, different one
+    const ggml_cgraph * q8_1_cache_graph = nullptr;
+    std::unordered_set<const ggml_tensor *> q8_1_cache_members;
+
+    bool q8_1_cache_graph_tensor(const ggml_tensor * t);
+
+    void q8_1_cache_clear(const ggml_cgraph * graph = nullptr) {
         // the pool is a stack: release newest first
         while (!q8_1_cache.empty()) {
             q8_1_cache.pop_back();
         }
+        q8_1_cache_graph = graph;
+        q8_1_cache_members.clear();
     }
 };

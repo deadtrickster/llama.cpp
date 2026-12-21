@@ -3676,6 +3676,23 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
     }
 }
 
+bool ggml_backend_cuda_context::q8_1_cache_graph_tensor(const ggml_tensor * t) {
+    if (q8_1_cache_graph == nullptr) {
+        return false;
+    }
+    if (q8_1_cache_members.empty()) {
+        const ggml_cgraph * g = q8_1_cache_graph;
+        q8_1_cache_members.reserve(g->n_nodes + g->n_leafs);
+        for (int i = 0; i < g->n_nodes; ++i) {
+            q8_1_cache_members.insert(g->nodes[i]);
+        }
+        for (int i = 0; i < g->n_leafs; ++i) {
+            q8_1_cache_members.insert(g->leafs[i]);
+        }
+    }
+    return q8_1_cache_members.count(t) != 0;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const bool    stats_on = ggml_cuda_graph_stats_get().every > 0;
@@ -3685,7 +3702,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     ggml_cuda_set_device(cuda_ctx->device);
 
     // [TAG_Q8_1_CACHE] quantized activations live for one compute
-    cuda_ctx->q8_1_cache_clear();
+    cuda_ctx->q8_1_cache_clear(cgraph);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
