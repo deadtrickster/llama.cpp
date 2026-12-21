@@ -1252,6 +1252,9 @@ static __global__ void mul_mat_vec_q_split_k_reduce(
         const float * GGML_CUDA_RESTRICT partial, void * GGML_CUDA_RESTRICT dst, const ggml_type type_dst,
         const uint32_t nsplit, const uint32_t nrows, const uint32_t ncols_dst, const uint32_t nchannels,
         const uint32_t stride_col_dst, const uint32_t stride_channel_dst) {
+    // launched with PDL right behind the split kernel: wait for its slabs before reading them
+    ggml_cuda_pdl_sync();
+
     const uint32_t n   = nchannels*ncols_dst*nrows;
     const uint32_t idx = blockIdx.x*blockDim.x + threadIdx.x;
     if (idx >= n) {
