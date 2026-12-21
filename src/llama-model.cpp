@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-pread.h"
+#include "llama-engram-cache.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -1510,6 +1511,10 @@ struct llama_model::impl {
     std::atomic<bool> lazy_pin_stop{false};
     std::thread       lazy_pin_thread;
 
+    // [engram-direct] the tensor over the row cache's slots (ple_cache_t) and its host buffer
+    ggml_context_ptr        ple_cache_ctx;
+    ggml_backend_buffer_ptr ple_cache_buf;
+
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
@@ -2267,7 +2272,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
-    if (ml.lazy.pread_mode && per_layer_tok_embd) {
+    // [engram-direct] LLAMA_ENGRAM_DIRECT=1: the archs whose PLE/Engram gather is a ggml_get_rows on the table
+    // read its rows through a bounded row cache with O_DIRECT; the table itself is never read
+    if (llama_engram_env::get().enabled && per_layer_tok_embd
+            && (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_QWEN4EXP)) {
+        init_ple_cache(ml);
+    }
+
+    if (ml.lazy.pread_mode && per_layer_tok_embd && !ple_cache) {
         // the table is neither resident nor mapped: its rows come from the split that holds it, per batch
         const auto & w = ml.require_weight(per_layer_tok_embd->name);
         const std::string & fname = ml.files.at(w.idx)->fname();
@@ -2294,7 +2306,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // faults per step on a 54 GB n-gram table, 1.2-2.6 ms of a 19 ms step), and the page cache will not keep
     // the table on its own: the just-uploaded GPU weights sit ahead of it in the LRU. so pin the lazy ranges
     // in the background, chunk by chunk, while the model already serves
-    if (use_mlock && use_mmap_buffer && ml.lazy.any() && !ml.lazy.pread_mode) {
+    if (use_mlock && use_mmap_buffer && ml.lazy.any() && !ml.lazy.pread_mode && !ple_cache) {
         auto ranges = ml.lazy.all();
         auto * impl = pimpl.get();
         size_t total = 0;
@@ -2507,6 +2519,71 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
 // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
+void llama_model_base::init_ple_cache(llama_model_loader & ml) {
+    const auto & env = llama_engram_env::get();
+    const auto & w   = ml.require_weight(per_layer_tok_embd->name);
+    const std::string & fname = ml.files.at(w.idx)->fname();
+    if (fname.empty() || fname.front() == '(') {
+        LLAMA_LOG_WARN("[engram-direct] %s is not in a file on disk, keeping the table\n", per_layer_tok_embd->name);
+        return;
+    }
+
+    // a ubatch maps every head of every Engram module at once
+    const int64_t ids_per_token = (int64_t) hparams.ple_n_heads * std::max<uint32_t>(1, hparams.ple_n_modules);
+    const size_t  row_bytes     = ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]);
+
+    llama_engram_cache_params prm;
+    prm.path         = fname;
+    prm.base_offs    = w.offs;
+    prm.row_bytes    = row_bytes;
+    prm.n_rows       = per_layer_tok_embd->ne[1];
+    prm.n_cache      = env.cache_mib >= 0 ? (int64_t) ((env.cache_mib << 20) / row_bytes) : env.cache_rows;
+    prm.n_batch      = ids_per_token * env.max_ubatch;
+    prm.bulk_pct     = env.bulk_pct;
+    prm.io           = env.io;
+    prm.qd           = env.qd;
+    prm.n_threads    = env.n_threads;
+    prm.keepalive_ms = env.keepalive_ms;
+
+    auto cache = llama_engram_cache::create(prm);
+    if (!cache) {
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), per_layer_tok_embd->type, per_layer_tok_embd->ne[0], cache->n_slots());
+    ggml_format_name(t, "%s.cache", per_layer_tok_embd->name);
+    ggml_backend_buffer_ptr buf { ggml_backend_cpu_buffer_from_ptr(cache->data(), ggml_nbytes(t)) };
+    if (!buf || ggml_backend_tensor_alloc(buf.get(), t, cache->data()) != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_WARN("[engram-direct] cannot wrap the row cache in a host buffer, keeping the table\n");
+        return;
+    }
+
+    pimpl->ple_cache_ctx = std::move(ctx);
+    pimpl->ple_cache_buf = std::move(buf);
+    ple_cache   = std::move(cache);
+    ple_cache_t = t;
+    can_prefetch.erase(per_layer_tok_embd); // nothing reads the mapped rows, so no readahead advice either
+}
+
+void llama_model::ple_map(int32_t * ids, size_t n, int64_t n_tokens) const {
+    if (ple_cache) {
+        ple_cache->map(ids, n, n_tokens > llama_engram_env::get().demand_tokens);
+    }
+}
+
+void llama_model::ple_check(int64_t n_ids) const {
+    if (ple_cache && n_ids > ple_cache->n_batch()) {
+        throw std::runtime_error(::format("[engram-direct] a ubatch needs %lld table rows, the row cache pins at most %lld"
+                " per batch: raise LLAMA_ENGRAM_MAX_UBATCH", (long long) n_ids, (long long) ple_cache->n_batch()));
+    }
+}
+
 void llama_model_base::load_tensors_hadamard() {
     if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
         return;
