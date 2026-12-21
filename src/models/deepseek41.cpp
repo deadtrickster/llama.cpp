@@ -374,7 +374,15 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
         llama_hp_lap(hp_t, "engram hash");
-        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
+        if (model.ple_cache) {
+            // [engram-direct] every module's rows in one batch of reads; the ids become cache slots
+            model.ple_map(all.data(), all.size(), ubatch->n_tokens);
+            size_t at = 0;
+            for (auto & v : ids) {
+                std::copy_n(all.data() + at, v.size(), v.data());
+                at += v.size();
+            }
+        } else if (model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
         llama_hp_lap(hp_t, "engram prefetch");
@@ -1022,6 +1030,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
     std::vector<ggml_tensor *> engram_rows;
+    if (ubatch.token && hparams.ple_n_heads > 0) {
+        model.ple_check((int64_t) hparams.ple_n_heads*hparams.ple_n_modules*n_tokens);
+    }
     for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
         if (!hparams.is_ple(il)) {
             continue;
@@ -1031,7 +1042,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_set_input(ids);
         inp41->engram_ids.push_back(ids);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+        ggml_tensor * rows = ggml_get_rows(ctx0, model.ple_rows_src(), ids);
         rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
