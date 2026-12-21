@@ -1,5 +1,6 @@
 #include "llama-pread.h"
 #include "llama-context.h"
+#include "llama-kv-cache-dsv4.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1185,6 +1186,18 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    }
+
+    // [ub-depth] a full-depth seat runs smaller ubatches over the whole view: reserve that shape too, the pp reserve
+    // above only reaches the capped depth. before the MoE cache borrow: it must see the larger buffer
+    if (const auto * dsv4 = dynamic_cast<const llama_kv_cache_dsv4 *>(memory.get())) {
+        const uint32_t n_ub_full = dsv4->get_ub_full_depth();
+        if (n_ub_full < n_tokens) {
+            auto * gf = graph_reserve(n_ub_full, std::min(n_seqs, n_ub_full), std::min(n_ub_full, n_outputs_pp), mctx.get(), model.no_alloc());
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute buffers for the full-depth ubatch");
+            }
+        }
     }
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
