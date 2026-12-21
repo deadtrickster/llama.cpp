@@ -6233,6 +6233,52 @@ struct test_shexp_gu : public test_case {
     }
 };
 
+// two batched-verify MUL_MATs read one activation buffer whose rows are rewritten in place between them. With
+// GGML_HIP_SKINNY_SPLIT the second must quantize the new rows, not reuse the first one's q8_1 copy of that address
+struct test_mul_mat_rewrite : public test_case {
+    const ggml_type type_a;
+    const int64_t   m, n, k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_REWRITE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, m, n, k);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    test_mul_mat_rewrite(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 512, int64_t n = 20, int64_t k = 2560)
+        : type_a(type_a), m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w0 = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(w0, "w0");
+        ggml_tensor * w1 = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(w1, "w1");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * dx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(dx, "dx");
+
+        ggml_tensor * y0 = ggml_mul_mat(ctx, w0, x);
+        ggml_set_name(y0, "y0");
+        // a zero computed from y0 orders the in-place write after the first read
+        ggml_tensor * after = ggml_scale(ctx, ggml_sum(ctx, y0), 0.0f);
+        ggml_tensor * x1 = ggml_add_inplace(ctx, x, ggml_add(ctx, dx, after));
+        ggml_set_name(x1, "x1");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x1);
+        ggml_set_name(y1, "y1");
+        ggml_tensor * out = ggml_add(ctx, y0, y1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a whole qwen4exp hyper-connection read: norm + inject, hc_down, silu, hc_up, gated HC_PRE (xn read by nothing else),
 // the chain GGML_HIP_HC_XN_SKIP runs without writing xn
 struct test_hc_mix : public test_case {
@@ -15658,6 +15704,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
             test_cases.emplace_back(new test_route_fused(t, 2560, 512, 10, nt));
             test_cases.emplace_back(new test_route_fused(t, 2048, 256, 8, nt));
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+        for (int64_t nt : { 9, 20, 32 }) {
+            test_cases.emplace_back(new test_mul_mat_rewrite(t, 512, nt, 2560));
         }
     }
     test_cases.emplace_back(new test_shexp_gu(2560, 640, 2048));

@@ -460,6 +460,9 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# batched-verify MUL_MATs over rows rewritten in place between two reads, on the skinny split
+llama_test(test-backend-ops NAME test-backend-ops-skinny-rewrite LABEL "main backend" ARGS -o MUL_MAT_REWRITE)
+set_tests_properties(test-backend-ops-skinny-rewrite PROPERTIES ENVIRONMENT "GGML_HIP_SKINNY_SPLIT=8")
 llama_build(test-dec-perf.cpp LINK ggml)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
