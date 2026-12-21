@@ -426,15 +426,20 @@ static bool top_k_lds_cuda(const float * src, int * dst, int ncols, int64_t nrow
         logged = true;
         GGML_LOG_INFO("%s: GGML_HIP_TOPK_LDS route, %lld rows x %d columns, k %d\n", __func__, (long long) nrows, ncols, k);
     }
-    // Dynamic keys plus the static hist/scan arrays must fit the device's opt-in limit; CUDA caps dynamic shared
-    // memory at 48 KB unless the kernel raises it. Static size bounded with a 32-wide warp (the most warps per block).
-    const size_t nbytes_static = ((size_t) (TOP_K_LDS_BLOCK / 32) * 256 + TOP_K_LDS_BLOCK) * sizeof(int) + 2 * sizeof(int);
-    const size_t nbytes_keys   = (size_t) ncols * sizeof(uint32_t);
-    const size_t smpbo         = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
-    if (nbytes_keys + nbytes_static > smpbo) {
+    // CUDA caps dynamic shared memory at 48 KB unless the kernel raises it; the static hist/scan arrays come on top.
+    // Raise it once to what the widest allowed row needs, and fall back when keys plus static do not fit the device.
+    const size_t nbytes_keys = (size_t) ncols * sizeof(uint32_t);
+#if !defined(GGML_USE_HIP)
+    static const size_t nbytes_static = [] {
+        cudaFuncAttributes attr;
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, top_k_lds_kernel<TOP_K_LDS_BLOCK>));
+        return (size_t) attr.sharedSizeBytes;
+    }();
+    if (nbytes_keys + nbytes_static > ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo) {
         return false;
     }
-    CUDA_SET_SHARED_MEMORY_LIMIT((top_k_lds_kernel<TOP_K_LDS_BLOCK>), smpbo - nbytes_static);
+    CUDA_SET_SHARED_MEMORY_LIMIT((top_k_lds_kernel<TOP_K_LDS_BLOCK>), TOP_K_LDS_MAXCOLS * sizeof(uint32_t));
+#endif
     top_k_lds_kernel<TOP_K_LDS_BLOCK><<<(unsigned) nrows, TOP_K_LDS_BLOCK, nbytes_keys, stream>>>(src, dst, ncols, k);
     CUDA_CHECK(cudaGetLastError());
     return true;

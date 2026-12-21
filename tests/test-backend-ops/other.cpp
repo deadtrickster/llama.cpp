@@ -4412,7 +4412,6 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
-    // qwen4exp prefill shapes: the HC_VEC paths
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, false));
@@ -4432,18 +4431,6 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
-
-    // LLAMA_QSA_SEL_CHUNK: a partial last chunk and group, then darwin's prompt shape at 32k (8192 pools, top 512,
-    // groups of 4) in 2048-row chunks
-    // GGML_CUDA_NORM_GATE: a small row, a z view, rows of 512 (another block size), darwin's GDN shape
-    test_cases.emplace_back(new test_rms_norm_gate());
-    test_cases.emplace_back(new test_rms_norm_gate({128, 4, 7}, 128));
-    test_cases.emplace_back(new test_rms_norm_gate({512, 3, 5}, 64));
-    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
-    test_cases.emplace_back(new test_qsa_live_picks());
-    test_cases.emplace_back(new test_qsa_live_picks(256, 16, 90, 64, 4));
-    test_cases.emplace_back(new test_qsa_live_picks(1001, 70, 200, 64, 8));
-    test_cases.emplace_back(new test_qsa_live_picks(8192, 512, 4096, 2048, 4));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -5171,6 +5158,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 130, 1, 1}, 512, true));
     }
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8256, 64, 2, 1}, 1));
+    // decode/verify rows (GGML_HIP_TOPK_LDS_FEW) at the widest LDS row: keys alone fill CUDA's default 48 KB
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {12288, 5, 1, 1}, 512));
 
     // a sparse-attention indexer during prefill: a microbatch of rows each selecting 2048 of n_kv keys
     for (int nrows : {32, 512}) {
@@ -5462,6 +5451,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    for (int out : {0, 1}) {
+        for (int64_t n_rows : {1, 4, 9, 16, 64, 4096}) {
+            test_cases.emplace_back(new test_moe_route(384, 12, n_rows, 6, out, 4, 9, 0.0f, 3));
+            test_cases.emplace_back(new test_moe_route(384, 6, n_rows, 6, out, 0, 0, 0.85f, 3));
+            test_cases.emplace_back(new test_moe_route(384, 12, n_rows, 6, out, 4, 9, 0.85f, 3));
+        }
+    }
+
     // [lm-head-2stage] darwin's head: 248320 x 2560 Q8_0, verify widths 1-5 (8 at most), groups of 128
     for (int64_t n_rows : {1, 2, 5, 8}) {
         test_cases.emplace_back(new test_lm_head_blocks(248320, n_rows, 128, 64));
@@ -5481,16 +5479,23 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_lm_head_check(248320, n_rows, 128, 20, 300));
     }
     test_cases.emplace_back(new test_lm_head_check(4096, 3, 16, 20, 256)); // every group listed
-
+    // LLAMA_QSA_SEL_CHUNK: a partial last chunk and group, then darwin's prompt shape at 32k (8192 pools, top 512,
+    // groups of 4) in 2048-row chunks
+    // GGML_CUDA_NORM_GATE: a small row, a z view, rows of 512 (another block size), darwin's GDN shape
+    test_cases.emplace_back(new test_rms_norm_gate());
+    test_cases.emplace_back(new test_rms_norm_gate({128, 4, 7}, 128));
+    test_cases.emplace_back(new test_rms_norm_gate({512, 3, 5}, 64));
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
+    test_cases.emplace_back(new test_qsa_live_picks());
+    test_cases.emplace_back(new test_qsa_live_picks(256, 16, 90, 64, 4));
+    test_cases.emplace_back(new test_qsa_live_picks(1001, 70, 200, 64, 8));
+    test_cases.emplace_back(new test_qsa_live_picks(8192, 512, 4096, 2048, 4));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
-    // qwen4exp prefill hyper-connection ops at -ub 2048
-    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
-    test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
@@ -5753,6 +5758,11 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
     }
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 2048, true, true, false));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, 2048, true));
     // SSM conv state concat, the non-contiguous dim-0 case (transposed tokens) from GLM-5.3-Flash KDA layers
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 24576, 1, 1}, 3, 0, 2));
+
+    // ik/strix-prefill at -ub 4096: GGML_HIP_HC_NI_PREFETCH, GGML_CUDA_NORM_GATE, GGML_HIP_QSA_UNION_GATE (32k, 1024 groups)
+    test_cases.emplace_back(new test_rms_norm_gate({128, 48, 4096}, 128));
 }
