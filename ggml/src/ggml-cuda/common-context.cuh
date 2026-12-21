@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "lookahead.cuh"
 
 #include <array>
 #include <memory>
@@ -267,6 +268,10 @@ struct ggml_backend_cuda_context {
     uint64_t                   graph_stream_tick = 0;
     ggml_cuda_stream_context * stream_ctx_cur    = nullptr;   // nullptr = concurrent_stream_context
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+#if defined(GGML_USE_HIP)
+    ggml_cuda_la_pub      la_pub;              // [lookahead] what the kernels of the node being dispatched publish
+    ggml_cuda_lookahead * lookahead = nullptr; // [lookahead] created on first use, freed with the context
+#endif
 
     ~ggml_backend_cuda_context();
 

@@ -1092,6 +1092,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+#if defined(GGML_USE_HIP)
+    ggml_cuda_lookahead_free(lookahead);
+#endif
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3314,14 +3317,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            ggml_cuda_lookahead_begin(*cuda_ctx, cgraph, 0);
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    ggml_cuda_lookahead_end(*cuda_ctx);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    ggml_cuda_lookahead_begin(*cuda_ctx, cgraph, i);
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
@@ -3366,6 +3373,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+                ggml_cuda_lookahead_node(*cuda_ctx, cgraph, i);
 
                 // a fusion must not run past the end of a stream segment
                 ggml_cgraph * fuse_graph = cgraph;
@@ -3479,6 +3487,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            ggml_cuda_lookahead_end(*cuda_ctx);
         }
 
         if (!use_cuda_graph) {
@@ -3732,6 +3741,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     if (ggml_cuda_node_timing_on()) {
         use_cuda_graph = false;
     }
+
+    // [lookahead] before the capture: building a plan may upload and sync
+    ggml_cuda_lookahead_prepare(*cuda_ctx, cgraph, graph_key, !use_cuda_graph || cuda_graph_update_required);
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture

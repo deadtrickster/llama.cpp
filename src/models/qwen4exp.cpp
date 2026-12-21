@@ -3,6 +3,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-pread.h"
 #include "llama-memory-recurrent.h"
+#include "llama-lm-head.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -930,7 +931,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         head_w = qwen4exp_shared_model(cparams, model, "output.weight").output;
         GGML_ASSERT(head_w && "QWEN4EXP MTP: the target model has no LM head to borrow");
     }
-    cur = build_lora_mm(head_w, cur);
+    // [lm-head-2stage] only for a plain head: no LoRA, scales or Hadamard-folded input
+    ggml_tensor * two = nullptr;
+    if (loras->empty() && get_weight_scale(head_w) == nullptr && get_input_scale(head_w) == nullptr &&
+            build_hadamard_input(head_w, cur) == cur) {
+        two = llama_lm_head_2stage_build(ctx0, gf, head_w, cur, false, cparams.lm_head_2stage);
+    }
+    cur = two != nullptr ? two : build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1057,15 +1064,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
     // one draft row: the subset's logits scattered into a full row of -1e30, so the sampler is unchanged
     const qwen4exp_draft_vocab * dv = cur->ne[1] == 1 ? qwen4exp_draft_vocab_for(head_w) : nullptr;
+    // [lm-head-2stage] the draft only proposes, so a shortlist is always allowed
+    const bool plain = loras->empty() && get_weight_scale(head_w) == nullptr && get_input_scale(head_w) == nullptr &&
+            build_hadamard_input(head_w, cur) == cur;
+    ggml_tensor * two = plain ? llama_lm_head_2stage_build(ctx0, gf, dv != nullptr ? dv->w : head_w, cur, true, true) : nullptr;
     if (dv != nullptr && dv->ids == nullptr) {
-        cur = build_lora_mm(dv->w, cur);
+        cur = two != nullptr ? two : build_lora_mm(dv->w, cur);
     } else if (dv != nullptr) {
-        ggml_tensor * sub  = build_lora_mm(dv->w, cur);
+        ggml_tensor * sub  = two != nullptr ? two : build_lora_mm(dv->w, cur);
         ggml_tensor * full = ggml_reshape_2d(ctx0, ggml_dup(ctx0, dv->neg), 1, dv->neg->ne[0]);
         full = ggml_set_rows(ctx0, full, ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]), dv->ids);
         cur  = ggml_reshape_2d(ctx0, full, dv->neg->ne[0], 1);
     } else {
-        cur = build_lora_mm(head_w, cur);
+        cur = two != nullptr ? two : build_lora_mm(head_w, cur);
     }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
