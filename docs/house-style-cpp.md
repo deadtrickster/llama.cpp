@@ -142,6 +142,8 @@ same line, `<class>_<method>` names). The deviations are listed in [Deviations f
   allocation per insert. The ggml-cuda maps (`ggml/src/ggml-cuda/ggml-cuda.cu:3894`, `:4044`) are built once per
   graph optimize and `reserve(n_nodes)` first. Cost on our hot paths: unmeasured. [mem-audit] Count: the mask
   fill built two maps per stream per ubatch, ~16 allocations per 4-stream round, now arrays (7a0391db1). The draft host step is 0.23-0.3 ms of 2.2 ms
+
+  graph optimize and `reserve(n_nodes)` first. Cost on our hot paths: unmeasured. The draft host step is 0.23-0.3 ms of 2.2 ms
   (/build/tmp/strix-dec2/NOTES.md round 3), so measure before optimising one.
 - **Prefer a bitmap over a sorted candidate list on the device.** Ex: 95d207797 (16.67 vs 43.86 us, same list).
 - **`std::list` only where an iterator must survive other inserts and erases.** Upstream's prompt cache holds
