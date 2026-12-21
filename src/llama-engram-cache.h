@@ -19,7 +19,7 @@ struct llama_engram_cache_params {
     int64_t n_batch   = 0;  // most ids one map() call may carry
     int     bulk_pct  = 25; // share of n_cache that bulk (prefill) batches may keep
     int     io        = 0;  // 0 auto, 1 io_uring, 2 pread pool
-    int     qd        = 64; // reads in flight
+    int     qd        = 128; // reads in flight
     int     n_threads = 32; // pread pool size
     int     keepalive_ms = 0;
 };
@@ -71,7 +71,7 @@ struct llama_engram_env {
     int64_t cache_mib  = -1;
     int     bulk_pct   = 25;     // LLAMA_ENGRAM_BULK_PCT
     int     io         = 0;      // LLAMA_ENGRAM_IO=uring|pool
-    int     qd         = 64;     // LLAMA_ENGRAM_QD
+    int     qd         = 128;    // LLAMA_ENGRAM_QD
     int     n_threads  = 32;     // LLAMA_ENGRAM_THREADS
     int     keepalive_ms = 0;    // LLAMA_ENGRAM_KEEPALIVE_MS
     int     max_ubatch = 8192;   // LLAMA_ENGRAM_MAX_UBATCH: sizes the slots a batch may pin
