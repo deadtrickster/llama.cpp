@@ -1606,6 +1606,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
     void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
 
+    // module e's row ids of one token at pos; prev[n_prev - s] is the token s positions back, tok < 0 for an embedding
+    void engram_hash_one(int e, llama_token tok, const llama_token * prev, llama_pos pos, int32_t * out) const;
+
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);
         // helpers only (no graph built): base of graph_dsv41

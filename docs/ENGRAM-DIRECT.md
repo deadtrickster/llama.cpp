@@ -44,14 +44,19 @@ code is ours.
 - Two LRU lists. A ubatch of more than `LLAMA_ENGRAM_DEMAND_TOKENS` tokens is bulk (prefill): its new rows enter
   the bulk list, which keeps at most `LLAMA_ENGRAM_BULK_PCT` of the cache and is evicted first. Decode rows enter
   the demand list, and a decode hit promotes a bulk row. So a long prefill cannot flush the decode working set.
-- The slots of the current and the previous `map()` are pinned. The slot array is sized for the cache plus two
-  batches of `LLAMA_ENGRAM_MAX_UBATCH` tokens; graph build refuses a larger ubatch.
+- The slots of the current and the previous `map()`, and of warm reads in flight, are pinned. The slot array is
+  sized for the cache plus four batches of `LLAMA_ENGRAM_MAX_UBATCH` tokens; graph build refuses a larger ubatch.
+- Warm (`LLAMA_ENGRAM_WARM`, on with the cache): `llama_ple_hint` (the server's next prompt chunk, the draft's
+  verify batch) queues the announced ids; after the current batch's map they are read on a worker with its own
+  io_uring into bulk slots marked pending. A map that finds a pending row waits for it. Warm never evicts a pinned
+  row and queues at most one batch. Wired for qwen4exp, where the hint already exists; DeepSeek has no hint yet,
+  so its reads stay synchronous in `set_input`.
 - `LLAMA_ENGRAM_KEEPALIVE_MS`: while batches keep arriving (250 ms hold), one 4 KiB O_DIRECT read whenever the
   device has been idle that long, so NVMe APST does not put it to sleep between decode steps.
 - The consumer is the CPU `get_rows`, so the slots are plain host memory. Pinning them would only help a device
   gather, which neither model uses.
 - One INFO line at load, one a minute while reading, one at exit:
-  `[engram-direct] stats: maps, ids, hit %, rows read, reads, MiB, evicted, resident, ms reading`.
+  `[engram-direct] stats: maps, ids, hit %, rows read, reads, MiB, evicted, resident, ms reading, rows warmed`.
 
 | env | default | meaning |
 |---|---|---|
@@ -63,6 +68,7 @@ code is ours.
 | `LLAMA_ENGRAM_IO` | auto | `uring` or `pool` |
 | `LLAMA_ENGRAM_QD` | 128 | io_uring reads in flight |
 | `LLAMA_ENGRAM_THREADS` | 32 | pread pool size (4 when io_uring works, for retries) |
+| `LLAMA_ENGRAM_WARM` | 1 | read announced rows ahead (qwen4exp) |
 | `LLAMA_ENGRAM_KEEPALIVE_MS` | 0 | keepalive interval, 0 = off |
 | `LLAMA_ENGRAM_MAX_UBATCH` | 8192 | largest ubatch the slots can pin |
 
@@ -76,7 +82,9 @@ slot. The batch slots are address space and only become resident when a batch th
   3000, 50000 and 524288 rows. Every slot equals the file bytes, the previous batch's slots survive the next map,
   CPU `get_rows` over the slots equals `get_rows` over the table, no decode row is re-read after 60000 prefill rows,
   and the file has 0 pages in the page cache afterwards.
-- `e2e.sh` (in the branch's NOTES record, run on the Spark CPU build): synthetic deepseek41-moe and qwen4exp-moe
+- `scripts/engram-direct/e2e.sh` (run on the Spark CPU build): synthetic deepseek41-moe and qwen4exp-moe
   from `test-llama-archs`. Perplexity logits and a 64-token greedy completion are byte-identical to the mapped table
   for every arm; a copy with the table zeroed changes the logits.
+- `scripts/engram-direct/server-warm.sh`: llama-server on the synthetic qwen4exp at `-b 16`, so every prompt
+  chunk announces the next; greedy text equals the mapped table with warm on and off, and warm reads rows ahead.
 - `bench-engram-cache`: the reader alone on a real table, mmap faults vs `madvise(WILLNEED)` vs the cache.
