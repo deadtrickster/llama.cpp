@@ -825,11 +825,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            // LLAMA_FUSED_HC_PRE_BOUNDARY=1: the HC pre of the first layer on a device reads the previous layer's output
-            // and is placed on that layer's device; the op is supported, only its placement differs
+            // LLAMA_FUSED_HC_PRE_BOUNDARY=1: the HC pre at a device boundary is placed with its input on the other GPU;
+            // the op is supported there, only its placement differs from the layer's
             static const bool hc_pre_boundary = getenv("LLAMA_FUSED_HC_PRE_BOUNDARY") != nullptr && atoi(getenv("LLAMA_FUSED_HC_PRE_BOUNDARY")) != 0;
-            if (hc_pre_boundary && probe.op == LLM_FUSED_OP_DSV4_HC_PRE && node.il > 0 && device_fused != nullptr &&
-                    device_fused == model.dev_layer(node.il - 1)) {
+            if (hc_pre_boundary && probe.op == LLM_FUSED_OP_DSV4_HC_PRE && device_fused != nullptr &&
+                    ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 continue;
             }
 
