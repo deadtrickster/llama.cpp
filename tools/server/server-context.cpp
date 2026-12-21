@@ -1258,8 +1258,24 @@ struct server_slot {
     };
     std::vector<snap_pending_t> snap_pending;
 
+    // [balanced ub] the batch layout the unbalanced flow would take, carried across batches so that every
+    // checkpoint decision sees the segment it would have seen. Valid only while prompt.n_tokens() == at
+    struct bal_state_t {
+        int     id_task   = -1;
+        int64_t at        = -1;
+        int64_t g_start   = 0;  // start of the unbalanced batch
+        int64_t g_fill    = 0;  // where it would end full
+        int32_t g_virt    = 0;  // its in-pass breaks so far
+        int64_t g_seg     = 0;  // start of the current checkpoint segment
+        int64_t next      = -1; // end of a segment already decided: the next boundary
+        bool    next_phys = false;
+    };
+    bal_state_t bal;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
+
+        bal = {};
 
         spec_is_replay = false;
         prefill_resumed = false;
@@ -8472,8 +8488,11 @@ private:
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // snap_row >= 0: the depth is inside the batch about to be decoded; the state is filled from the decode's
     // snapshot of the token at that batch row (fill_snap_checkpoints)
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int32_t snap_row = -1) {
+    // n_tokens_end >= 0: the segment end the decision is taken at, when the batch stops short of it
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, int32_t snap_row = -1,
+            int64_t n_tokens_end = -1) {
         const int id_task = slot.task->id;
+        const int64_t n_end = n_tokens_end >= 0 ? n_tokens_end : (int64_t) slot.prompt.n_tokens();
 
         // thin checkpoints exponentially by distance from the tip rather than spacing them uniformly.
         //
@@ -8490,7 +8509,7 @@ private:
         // the last kept one would otherwise exceed it, bounding that re-prefill at the cost of one
         // checkpoint per gap of history. 0 leaves the rule alone
         {
-            const int64_t tip     = slot.prompt.n_tokens();
+            const int64_t tip     = n_end;
             const int64_t step    = std::max<int64_t>(1, params_base.checkpoint_min_step);
             const int64_t max_gap = params_base.checkpoint_max_gap;
 
@@ -8580,7 +8599,7 @@ private:
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            const int64_t n_tokens_new = n_end - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -8599,7 +8618,7 @@ private:
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+        cur.update_pos(n_end - n_tokens_cur, pos_min, pos_max);
 
         if (snap_row >= 0) {
             slot.snap_pending.push_back({ ckpt, pos_max, snap_row });
@@ -12424,17 +12443,20 @@ private:
 
                     // the checkpoint decision for a batch starting at seg_start, taken when that batch's tokens are in:
                     // a segment of this batch when the in-pass checkpoints split it (virt), else the batch itself
+                    // [balanced ub] the segment may end past the tokens in the batch: its end is then the boundary
+                    // the unbalanced flow reaches next, and the decision is the one it takes there
                     const auto decide = [&](int64_t seg_start, int64_t seg_len, bool virt) {
-                        GGML_ASSERT(seg_start + seg_len == slot.prompt.n_tokens());
+                        const int64_t seg_end = seg_start + seg_len;
+                        GGML_ASSERT(seg_start <= slot.prompt.n_tokens() && seg_end >= slot.prompt.n_tokens());
                         // the number of tokens of the segment
                         const auto n_tokens_cur = seg_len;
 
-                        const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+                        const auto n_tokens_start = seg_start;
                         SLT_DBG(slot, "prompt batch: n_tokens_start = %d, n_tokens_cur = %d\n", (int) n_tokens_start, (int) n_tokens_cur);
 
                         // [chunk] with chunks below n_ubatch the last n_ubatch tokens span several passes, and each
                         // would take a checkpoint: the floor is the near end then
-                        const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + prefill_chunk_floor();
+                        const bool near_prompt_end = slot.task->n_tokens() < seg_end + prefill_chunk_floor();
 
                         const bool is_user_start = spans.is_user_start(n_tokens_start);
                         // a turn's boundary comes from the template's render (chat.cpp), which tokenizes the prefix on
@@ -12459,7 +12481,7 @@ private:
 
                         bool do_ck = do_checkpoint;
 
-                        if (slot.prompt.n_tokens() != slot.task->n_tokens()) {
+                        if (seg_end != slot.task->n_tokens()) {
                             // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                             // message, is due on the checkpoint_min_step schedule, sits on the grid, or we are near the
                             // end of the prompt
@@ -12513,7 +12535,7 @@ private:
                         //       yet processed and therefore it is not part of the checkpoint.
                         if (do_ck) {
                             create_checkpoint(slot, n_tokens_cur, pos_min, pos_max,
-                                    virt ? (int32_t) (n_tokens_prev + n_tokens_start - 1 - batch_start) : -1);
+                                    virt ? (int32_t) (n_tokens_prev + n_tokens_start - 1 - batch_start) : -1, seg_end);
 
                             if (is_divergence_start && !slot.prompt.checkpoints.empty()) {
                                 // checkpoints are shared and immutable, so the pin lives on the prompt
@@ -12587,10 +12609,10 @@ private:
                             }
                         }
 
-                        if (is_divergence_start || slot.prompt.n_tokens() > slot.divergence_n) {
+                        if (is_divergence_start || seg_end > slot.divergence_n) {
                             slot.divergence_n = -1;
                         }
-                        if (slot.reprefill_from > 0 && slot.prompt.n_tokens() > slot.reprefill_from) {
+                        if (slot.reprefill_from > 0 && seg_end > slot.reprefill_from) {
                             slot.reprefill_from = -1;
                         }
                     };
@@ -12669,6 +12691,260 @@ private:
                         n_chunk_max -= tail_absorb;
                     }
                     int32_t n_chunk = std::min(n_chunk_max, slot.task->n_tokens() - slot.prompt.n_tokens());
+
+                    // every place the unbalanced flow ends a checkpoint segment, for a prompt at n tokens
+                    // last_ck >= 0 stands in for the depth of the last checkpoint, for a plan that looks ahead
+                    const auto is_break_at = [&](int64_t n, int64_t last_ck = -1) -> bool {
+                        if (!do_checkpoint) {
+                            return false;
+                        }
+                        const auto & cks = slot.prompt.checkpoints;
+                        const int64_t ck_last = last_ck >= 0 ? last_ck : (cks.empty() ? -1 : cks.back()->n_tokens);
+                        // [preamble] break where the system/tools block ends, so the next batch starts on it and
+                        // the checkpoint is taken there: the pin's depth is not a user start, so the break below
+                        // (keyed on those) never reached it
+                        if (preamble_pos > 0 && n == preamble_pos) {
+                            return true;
+                        }
+                        // [fold] and where the next variant of this prompt diverges: the prefix this one shared
+                        // with what was cached
+                        if (slot.reprefill_from > 0 && n == slot.reprefill_from) {
+                            return true;
+                        }
+                        for (const auto at : spans.lead_ends) {
+                            if (n == at) {
+                                return true;
+                            }
+                        }
+                        // break at the last user message, or at user messages at least min step past the last checkpoint
+                        if (spans.is_user_start(n)) {
+                            if (n == last_user_pos || n == first_user_pos || ck_last < 0 ||
+                                n > ck_last + params_base.checkpoint_min_step) {
+                                return true;
+                            }
+                        }
+                        // break on the schedule fallback so that the next batch starts on a checkpoint
+                        if (last_ck >= 0 ? (params_base.checkpoint_min_step > 0 && n > last_ck + params_base.checkpoint_min_step)
+                                         : is_checkpoint_due_in_batch((int) n)) {
+                            return true;
+                        }
+                        // break on the grid, for the same reason: the checkpoint is taken at the start of the
+                        // next batch, so the batch has to end on the multiple for the checkpoint to land on it
+                        if (is_grid_point(n)) {
+                            return true;
+                        }
+                        // [divergence-checkpoint] break where the prompt diverged from the cached one
+                        if (slot.divergence_n > 0 && n == slot.divergence_n) {
+                            return true;
+                        }
+                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
+                        // create checkpoints that many tokens before the end of the prompt:
+                        //  - 4 + n_ubatch
+                        //  - 4
+                        //  - 30, with the grid on: the tip checkpoint sits above a request that diverges inside
+                        //    the last few tokens, which then cannot use it and falls back to the last grid point
+                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                        // with the grid on and no in-pass checkpoints, the n_ubatch-deep one is a whole extra
+                        // weight-bound pass per prompt for a depth the grid already bounds; LLAMA_SERVER_CKPT_UB_TAIL=1
+                        // keeps it
+                        // LLAMA_SERVER_CKPT_SHORT_TURN=N: a prompt with fewer than N uncached tokens takes no near-end
+                        // checkpoints. Each one is a pass of its own, and on DeepSeek a pass of 100+ rows costs ~300 ms
+                        // (the host experts of layers 37-39), so a 10-token turn ran as 4 passes; the checkpoint at the
+                        // start of the last user turn still bounds a regenerate to this short turn
+                        static const int short_turn = getenv("LLAMA_SERVER_CKPT_SHORT_TURN") ? atoi(getenv("LLAMA_SERVER_CKPT_SHORT_TURN")) : 0;
+                        const bool tip_skip = short_turn > 0 && slot.task->n_tokens() - slot.stats.n_prompt_cached < short_turn;
+                        if (tip_skip) {
+                            return false;
+                        }
+                        static const bool ub_tail = getenv("LLAMA_SERVER_CKPT_UB_TAIL") != nullptr;
+                        int checkpoint_offsets[3] = { 4 + n_ubatch, 4, 0 };
+                        int n_offsets = 2;
+                        if (params_base.checkpoint_grid > 0) {
+                            checkpoint_offsets[n_offsets++] = 30;
+                            if (!ub_tail && snap_max() == 0) {
+                                checkpoint_offsets[0] = 30;
+                                n_offsets--;
+                            }
+                        }
+                        // [tip-ubatch] capped by n_ubatch, so a batch of several ubatches cuts the tip where
+                        // -b = -ub does and the ubatch partition stays the same
+                        const int n_tip_cap = params_base.checkpoint_tip_ubatch ? std::min<int>(n_batch, n_ubatch) : n_batch;
+                        for (int i = 0; i < n_offsets; i++) {
+                            const int n_last = std::min(n_tip_cap, checkpoint_offsets[i]);
+                            if (slot.task->n_tokens() == n + n_last) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    // [balanced ub] LLAMA_SERVER_BALANCED_UB=<granularity>, 1 = 256: a prompt that needs k passes runs
+                    // as k passes of near-equal size, not k-1 full ones and a short tail - a tail pass costs the
+                    // weight reads of a full one. Checkpoints keep the depths the unbalanced flow takes
+                    static const int32_t bal_gran = [] {
+                        const char * e = getenv("LLAMA_SERVER_BALANCED_UB");
+                        const int v = e ? atoi(e) : 0;
+                        return v == 1 ? 256 : std::max(0, v);
+                    }();
+                    // the k passes a prompt of n_rest needs at a cap of n_cap, near-equal, rounded up to the granularity
+                    const auto bal_size = [](int32_t n_rest, int32_t n_cap) -> int32_t {
+                        if (n_cap <= 0 || n_rest <= n_cap) {
+                            return std::min(n_rest, n_cap);
+                        }
+                        const int32_t k = (n_rest + n_cap - 1) / n_cap;
+                        const int32_t n_even = ((n_rest + k - 1) / k + bal_gran - 1) / bal_gran * bal_gran;
+                        return std::min(n_cap, n_even);
+                    };
+                    // passes are evened out only where a boundary inside one costs nothing: in-pass checkpoints, or
+                    // none at all. Otherwise every boundary ends the pass and the unbalanced flow runs as it is, except
+                    // that a segment decided early by the last balanced pass is finished first
+                    const bool bal_elig = bal_gran > 0 && slot.can_split() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        !has_mtmd && !wait_shared && alora_scale <= 0.0f;
+                    const bool bal_even = bal_elig && (snap_mode || !do_checkpoint);
+                    const bool bal_pending = slot.bal.id_task == slot.task->id && slot.bal.at == batch_start && slot.bal.next >= 0;
+                    const bool bal_on = bal_elig && (bal_even || bal_pending);
+
+                    // the unbalanced flow is simulated with the snapshots per decode it has (LLAMA_SERVER_BALANCED_FLOW_SNAP,
+                    // default 4, the llama default), while a balanced pass straddles more breaks and may use all of
+                    // LLAMA_SNAPSHOT_MAX
+                    static const int32_t snap_flow_env = [] {
+                        const char * e = getenv("LLAMA_SERVER_BALANCED_FLOW_SNAP");
+                        return e ? std::max(0, atoi(e)) : 4;
+                    }();
+                    const int32_t snap_flow = std::min(snap_max(), snap_flow_env);
+                    // the first pass of a plan for the rest of the prompt from cur: the fewest passes of at most n_cap,
+                    // each with no more boundaries inside than the decode has snapshots for, and of these the plan whose
+                    // shortest pass is longest. Pass ends are multiples of the granularity or boundaries. The boundaries
+                    // are the unbalanced flow's with the checkpoints as they are now; a checkpoint taken later only
+                    // removes breaks, so the real count is at most the planned one
+                    static constexpr int32_t BAL_PLAN_PASSES = 3;
+                    const auto bal_plan = [&](int64_t cur, int32_t n_cap) -> int32_t {
+                        const int64_t n_end = slot.task->n_tokens();
+                        const int64_t rest  = n_end - cur;
+                        // only the last few passes are planned: earlier ones run full, as unbalanced, and the scan
+                        // below stays a few passes long however deep the prompt is
+                        if (n_cap > 0 && rest > (int64_t) BAL_PLAN_PASSES * n_cap) {
+                            return n_cap;
+                        }
+                        const int32_t fallback = bal_size((int32_t) rest, n_cap);
+                        if (n_cap <= 0 || !do_checkpoint || !snap_mode) {
+                            return fallback;
+                        }
+                        // the simulated batch run forward: where it fills up depends on where it broke before
+                        const bool valid = slot.bal.id_task == slot.task->id && slot.bal.at == cur;
+                        int64_t gs = valid ? slot.bal.g_start : cur;
+                        int64_t gf = valid ? slot.bal.g_fill  : cur + std::min<int64_t>(n_chunk_max, rest);
+                        int32_t gv = valid ? slot.bal.g_virt  : 0;
+                        int64_t nx = valid ? slot.bal.next    : -1;
+                        const bool nx_phys = valid && slot.bal.next_phys;
+                        // and as if every segment it ends takes its checkpoint, for the breaks keyed on the last one
+                        int64_t seg  = valid ? slot.bal.g_seg : cur;
+                        int64_t last = -1;
+                        std::vector<int64_t> bnd;
+                        for (int64_t q = cur + 1; q < n_end; ++q) {
+                            bool b = false, ph = false;
+                            if (nx >= 0) {
+                                if (q != nx) {
+                                    continue;
+                                }
+                                b  = true;
+                                ph = nx_phys;
+                                nx = -1;
+                            } else if (q == gf) {
+                                b  = true;
+                                ph = true;
+                            } else if (is_break_at(q, last)) {
+                                const int64_t room = std::min(gf - q, n_end - q);
+                                b  = true;
+                                ph = gv >= snap_flow || q - gs + room <= 16 || room <= 0;
+                            }
+                            if (!b) {
+                                continue;
+                            }
+                            bnd.push_back(q);
+                            if (seg > 0) {
+                                last = std::max<int64_t>(last, seg);
+                            }
+                            seg = q;
+                            if (ph) {
+                                gs = q;
+                                gv = 0;
+                                gf = q + std::min<int64_t>(n_chunk_max, n_end - q);
+                            } else {
+                                gv++;
+                            }
+                        }
+                        std::vector<int64_t> cand;
+                        for (int64_t q = cur + bal_gran; q < n_end; q += bal_gran) {
+                            cand.push_back(q);
+                        }
+                        cand.insert(cand.end(), bnd.begin(), bnd.end());
+                        cand.push_back(n_end);
+                        std::sort(cand.begin(), cand.end());
+                        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+                        cand.insert(cand.begin(), cur);
+                        const int32_t smax = snap_max();
+                        const size_t  np   = cand.size();
+                        // boundaries strictly inside (s, e)
+                        const auto inside = [&](int64_t s, int64_t e) {
+                            return (int64_t) (std::lower_bound(bnd.begin(), bnd.end(), e) - std::upper_bound(bnd.begin(), bnd.end(), s));
+                        };
+                        const int32_t k_min = (int32_t) ((rest + n_cap - 1) / n_cap);
+                        for (int32_t k = k_min; k <= k_min + 2; ++k) {
+                            // f[j][i]: the longest shortest pass over j passes from cur to cand[i]; prev for the first pass
+                            std::vector<std::vector<int64_t>> f(k + 1, std::vector<int64_t>(np, -1));
+                            std::vector<std::vector<int32_t>> from(k + 1, std::vector<int32_t>(np, -1));
+                            f[0][0] = INT64_MAX;
+                            for (int32_t j = 1; j <= k; ++j) {
+                                for (size_t i = 1; i < np; ++i) {
+                                    for (size_t h = i; h-- > 0;) {
+                                        const int64_t len = cand[i] - cand[h];
+                                        if (len > n_cap) {
+                                            break;
+                                        }
+                                        if (f[j - 1][h] < 0 || inside(cand[h], cand[i]) > smax) {
+                                            continue;
+                                        }
+                                        const int64_t v = std::min(f[j - 1][h], len);
+                                        if (v > f[j][i]) {
+                                            f[j][i] = v;
+                                            from[j][i] = (int32_t) h;
+                                        }
+                                    }
+                                }
+                            }
+                            if (f[k][np - 1] > 0) {
+                                size_t i = np - 1;
+                                for (int32_t j = k; j > 1; --j) {
+                                    i = (size_t) from[j][i];
+                                }
+                                SLT_TRC(slot, "pass plan from %" PRId64 ": %d pass(es), the first %" PRId64 ", the shortest %" PRId64 ", %zu boundaries\n",
+                                        cur, k, cand[i] - cur, f[k][np - 1], bnd.size());
+                                return (int32_t) (cand[i] - cur);
+                            }
+                        }
+                        SLT_TRC(slot, "pass plan from %" PRId64 ": none within %d passes, %zu boundaries\n", cur, k_min + 2, bnd.size());
+                        return fallback;
+                    };
+                    if (bal_on) {
+                        auto & b = slot.bal;
+                        if (b.id_task != slot.task->id || b.at != batch_start) {
+                            b = {};
+                            b.g_start = batch_start;
+                            b.g_fill  = batch_start + std::min<int64_t>(n_chunk_max, slot.task->n_tokens() - batch_start);
+                            b.g_seg   = batch_start;
+                        }
+                        if (bal_even) {
+                            n_chunk = bal_plan(batch_start, n_chunk_max);
+                        }
+                    } else {
+                        if (slot.bal.next >= 0 && slot.bal.id_task == slot.task->id) {
+                            SLT_WRN(slot, "balanced batches off mid-prompt at %d: the segment to %" PRId64 " was decided early\n",
+                                    slot.prompt.n_tokens(), slot.bal.next);
+                        }
+                        // a later balanced pass starts its own simulated batch here, as the unbalanced flow would
+                        slot.bal = {};
+                    }
                     if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
                         return;
                     }
@@ -12700,6 +12976,31 @@ private:
                         n_virt++;
                         return false;
                     };
+
+                    // [balanced ub] the unbalanced flow's batch, simulated: would it end at a break at n
+                    auto & bs = slot.bal;
+                    const int64_t n_prompt = slot.task->n_tokens();
+                    const auto g_phys_at = [&](int64_t n) -> bool {
+                        const int64_t room = std::min(bs.g_fill - n, n_prompt - n);
+                        return !snap_mode || bs.g_virt >= snap_flow || n - bs.g_start + room <= 16 || room <= 0;
+                    };
+                    // a segment boundary of the unbalanced flow at n: take its decision, advance its batch
+                    const auto g_boundary = [&](int64_t n, bool phys, bool decided) {
+                        if (!decided) {
+                            decide(bs.g_seg, n - bs.g_seg, bs.g_seg != batch_start);
+                        }
+                        bs.g_seg = n;
+                        if (phys) {
+                            bs.g_start = n;
+                            bs.g_virt  = 0;
+                            bs.g_fill  = n + std::min<int64_t>(n_chunk_max, n_prompt - n);
+                        } else {
+                            bs.g_virt++;
+                        }
+                    };
+                    int32_t n_bal_virt = 0;
+                    bool    bal_at_bnd = true;
+
                     while (n_chunk-- > 0 && slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -12736,121 +13037,80 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // [preamble] break where the system/tools block ends, so the next batch starts on it and
-                        // the checkpoint is taken there: the pin's depth is not a user start, so the break below
-                        // (keyed on those) never reached it
-                        if (do_checkpoint && preamble_pos > 0 && slot.prompt.n_tokens() == preamble_pos) {
-                            if (seg_break()) {
+                        const int64_t cur = slot.prompt.n_tokens();
+
+                        if (!bal_on) {
+                            if (is_break_at(cur) && seg_break()) {
                                 break;
                             }
                             continue;
                         }
 
-                        // [fold] and where the next variant of this prompt diverges: the prefix this one shared
-                        // with what was cached
-                        if (do_checkpoint && slot.reprefill_from > 0 && slot.prompt.n_tokens() == slot.reprefill_from) {
-                            if (seg_break()) {
-                                break;
+                        // [balanced ub] the boundaries are the unbalanced flow's; this batch only decides where
+                        // the pass ends. A boundary inside it is a snapshot, or the end of the pass when the
+                        // decode has no snapshot left for it
+                        bool bnd = false, phys = false, decided = false;
+                        if (bs.next >= 0) {
+                            if (cur == bs.next) {
+                                bnd = true;
+                                phys = bs.next_phys;
+                                decided = true;
+                                bs.next = -1;
                             }
+                        } else if (cur == bs.g_fill) {
+                            bnd = true;
+                            phys = true;
+                        } else if (is_break_at(cur)) {
+                            bnd = true;
+                            phys = g_phys_at(cur);
+                        }
+                        bal_at_bnd = bnd;
+                        if (!bnd) {
                             continue;
                         }
-
-                        if (do_checkpoint) {
-                            bool at_lead_end = false;
-                            for (const auto at : spans.lead_ends) {
-                                at_lead_end = at_lead_end || slot.prompt.n_tokens() == at;
-                            }
-                            if (at_lead_end) {
-                                if (seg_break()) {
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
-                            const auto pos = slot.prompt.n_tokens();
-                            const auto & checkpoints = slot.prompt.checkpoints;
-
-                            if (pos == last_user_pos || pos == first_user_pos || checkpoints.empty() ||
-                                pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                if (seg_break()) {
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-
-                        // break on the schedule fallback so that the next batch starts on a checkpoint
-                        if (do_checkpoint && is_checkpoint_due_in_batch(slot.prompt.n_tokens())) {
-                            if (seg_break()) {
+                        g_boundary(cur, phys, decided);
+                        if (cur < n_prompt && n_chunk > 0) {
+                            if (do_checkpoint && (!snap_mode || n_bal_virt >= snap_max() || cur - batch_start + n_chunk <= 16)) {
                                 break;
                             }
-                            continue;
-                        }
-
-                        // break on the grid, for the same reason: the checkpoint is taken at the start of the
-                        // next batch, so the batch has to end on the multiple for the checkpoint to land on it
-                        if (do_checkpoint && is_grid_point(slot.prompt.n_tokens())) {
-                            if (seg_break()) {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        // [divergence-checkpoint] break where the prompt diverged from the cached one
-                        if (do_checkpoint && slot.divergence_n > 0 && slot.prompt.n_tokens() == slot.divergence_n) {
-                            if (seg_break()) {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        //  - 30, with the grid on: the tip checkpoint sits above a request that diverges inside
-                        //    the last few tokens, which then cannot use it and falls back to the last grid point
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        // with the grid on and no in-pass checkpoints, the n_ubatch-deep one is a whole extra
-                        // weight-bound pass per prompt for a depth the grid already bounds; LLAMA_SERVER_CKPT_UB_TAIL=1
-                        // keeps it
-                        // LLAMA_SERVER_CKPT_SHORT_TURN=N: a prompt with fewer than N uncached tokens takes no near-end
-                        // checkpoints. Each one is a pass of its own, and on DeepSeek a pass of 100+ rows costs ~300 ms
-                        // (the host experts of layers 37-39), so a 10-token turn ran as 4 passes; the checkpoint at the
-                        // start of the last user turn still bounds a regenerate to this short turn
-                        static const int short_turn = getenv("LLAMA_SERVER_CKPT_SHORT_TURN") ? atoi(getenv("LLAMA_SERVER_CKPT_SHORT_TURN")) : 0;
-                        const bool tip_skip = short_turn > 0 && slot.task->n_tokens() - slot.stats.n_prompt_cached < short_turn;
-                        if (do_checkpoint && !tip_skip) {
-                            static const bool ub_tail = getenv("LLAMA_SERVER_CKPT_UB_TAIL") != nullptr;
-                            int checkpoint_offsets[3] = { 4 + n_ubatch, 4, 0 };
-                            int n_offsets = 2;
-                            if (params_base.checkpoint_grid > 0) {
-                                checkpoint_offsets[n_offsets++] = 30;
-                                if (!ub_tail && snap_max() == 0) {
-                                    checkpoint_offsets[0] = 30;
-                                    n_offsets--;
-                                }
-                            }
-
-                            // [tip-ubatch] capped by n_ubatch, so a batch of several ubatches cuts the tip where
-                            // -b = -ub does and the ubatch partition stays the same
-                            const int n_tip_cap = params_base.checkpoint_tip_ubatch ? std::min<int>(n_batch, n_ubatch) : n_batch;
-                            bool should_break = false;
-                            for (int i = 0; i < n_offsets; i++) {
-                                const int n_last = std::min(n_tip_cap, checkpoint_offsets[i]);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
-                                    break;
-                                }
-                            }
-                            if (should_break && seg_break()) {
-                                break;
-                            }
+                            n_bal_virt++;
                         }
                     }
+
+                    // [balanced ub] the pass ends inside a segment: its decision is taken now, at the boundary the
+                    // unbalanced flow reaches next and with the checkpoints it would have then (none is taken in
+                    // between), and the next pass runs to that boundary without breaking
+                    if (bal_on && !bal_at_bnd && slot.prompt.n_tokens() == n_prompt) {
+                        SLT_WRN(slot, "balanced batches: the prompt end %" PRId64 " was not a boundary\n", n_prompt);
+                        decide(bs.g_seg, n_prompt - bs.g_seg, bs.g_seg != batch_start);
+                    }
+                    if (bal_on && !bal_at_bnd && bs.next < 0 && slot.prompt.n_tokens() < n_prompt) {
+                        const int64_t cur = slot.prompt.n_tokens();
+                        int64_t e = n_prompt;
+                        bool e_phys = true;
+                        for (int64_t p = cur + 1; p <= n_prompt; ++p) {
+                            if (p == bs.g_fill) {
+                                e = p;
+                                e_phys = true;
+                                break;
+                            }
+                            if (is_break_at(p)) {
+                                e = p;
+                                e_phys = g_phys_at(p);
+                                break;
+                            }
+                        }
+                        decide(bs.g_seg, e - bs.g_seg, bs.g_seg != batch_start);
+                        bs.next      = e;
+                        bs.next_phys = e_phys;
+                    }
+                    if (bal_on) {
+                        bs.id_task = slot.task->id;
+                        bs.at      = slot.prompt.n_tokens();
+                    }
+                    SLT_TRC(slot, "prompt pass %" PRId64 " -> %d (%" PRId64 " tokens), %zu snapshot(s)%s\n", batch_start,
+                            slot.prompt.n_tokens(), (int64_t) slot.prompt.n_tokens() - batch_start, slot.snap_pending.size(),
+                            bal_even ? ", balanced" : bal_on ? ", finishing a balanced segment" : "");
 
                     // the next chunk of this prompt, so a lazily read embedding table can gather its rows while
                     // this batch runs; 16 tokens before it carry the n-gram predecessors. has_mtmd only says a
@@ -12858,7 +13118,9 @@ private:
                     if (!input_tokens.has_media() && slot.prompt.n_tokens() < slot.task->n_tokens()) {
                         const int32_t p_next = slot.prompt.n_tokens();
                         const int32_t p_lead = std::max<int32_t>(0, p_next - 16);
-                        const int32_t p_end  = std::min<int32_t>(slot.task->n_tokens(), p_next + n_batch);
+                        // [balanced ub] the next pass is shorter than n_batch: announce what it will read
+                        const int32_t n_ahead = bal_even ? bal_plan(p_next, n_chunk_max) : n_batch;
+                        const int32_t p_end  = std::min<int32_t>(slot.task->n_tokens(), p_next + n_ahead);
                         std::vector<llama_token> ahead;
                         ahead.reserve(p_end - p_lead);
                         for (int32_t p = p_lead; p < p_end && input_tokens[p] != LLAMA_TOKEN_NULL; ++p) {
@@ -12888,7 +13150,9 @@ private:
                         slot.init_sampler();
                     }
 
-                    decide(seg_start, slot.prompt.n_tokens() - seg_start, seg_start != batch_start);
+                    if (!bal_on) {
+                        decide(seg_start, slot.prompt.n_tokens() - seg_start, seg_start != batch_start);
+                    }
                     if (!slot.snap_pending.empty()) {
                         snap_locked = true; // the snapshots are of one sequence, so the batch is this slot's alone
                     }
