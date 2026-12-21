@@ -2549,7 +2549,8 @@ void ggml_cuda_mul_mat_vec_q(
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+        // past the per-pair limit only the grouped kernel takes a fused MUL_MAT_ID (GGML_CUDA_MOE_GROUPED_FUSE)
+        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) || dst->ne[2] <= ggml_cuda_moe_grouped_nv_max_cols());
         GGML_ASSERT(  ids || dst->ne[1] <= MMVQ_MAX_BATCH_SIZE);
         // the kernel's bias prologue indexes per output column, which only MUL_MAT_ID's per-expert
         // biases have; a batched plain MUL_MAT fuses the gate only
