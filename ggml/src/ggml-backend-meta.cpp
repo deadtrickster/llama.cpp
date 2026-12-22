@@ -2362,20 +2362,13 @@ static void ggml_backend_meta_stats_count(bool comm_ok, const ggml_tensor * t) {
     }
 }
 
-static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
-    if (ggml_backend_meta_stats_on()) {
-        static int64_t n_gc = 0, n_rebuild = 0;
-        n_rebuild += needs_rebuild;
-        if (++n_gc % 500 == 0) {
-            GGML_LOG_WARN("meta stats: %lld graph computes, %lld rebuilt the subgraphs\n", (long long) n_gc, (long long) n_rebuild);
-        }
-    }
 
     bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
@@ -2909,6 +2902,26 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
     }
     return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    if (!ggml_backend_meta_stats_on()) {
+        return ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    }
+    const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) backend->context;
+    const bool rebuild = cgraph->uid == 0 || cgraph->uid != backend_ctx->uid;
+    const int64_t t0 = ggml_time_us();
+    const ggml_status st = ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    static int64_t n[2] = {0, 0}, us[2] = {0, 0}, nodes = 0;
+    n[rebuild]++;
+    us[rebuild] += ggml_time_us() - t0;
+    nodes += cgraph->n_nodes;
+    if ((n[0] + n[1]) % 500 == 0) {
+        GGML_LOG_WARN("meta stats: %lld graph computes (avg %lld nodes, %zu subgraphs), reuse %lld x %.0f us, rebuild %lld x %.0f us\n",
+            (long long) (n[0] + n[1]), (long long) (nodes / (n[0] + n[1])), backend_ctx->n_subgraphs,
+            (long long) n[0], n[0] ? (double) us[0] / n[0] : 0.0, (long long) n[1], n[1] ? (double) us[1] / n[1] : 0.0);
+    }
+    return st;
 }
 
 static void ggml_backend_meta_graph_optimize(
