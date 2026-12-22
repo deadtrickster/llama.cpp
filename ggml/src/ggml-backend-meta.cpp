@@ -2335,9 +2335,9 @@ static void ggml_backend_meta_stats_count(bool comm_ok, const ggml_tensor * t) {
         fallback[key]++;
     }
     if (n_all % 2000 == 0) {
-        GGML_LOG_INFO("meta stats: %lld all-reduces, %lld via communicator\n", (long long) n_all, (long long) n_comm);
+        GGML_LOG_WARN("meta stats: %lld all-reduces, %lld via communicator\n", (long long) n_all, (long long) n_comm);
         for (const auto & kv : fallback) {
-            GGML_LOG_INFO("  fallback %lld x %s\n", (long long) kv.second, kv.first.c_str());
+            GGML_LOG_WARN("  fallback %lld x %s\n", (long long) kv.second, kv.first.c_str());
         }
     }
 }
@@ -2353,7 +2353,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         static int64_t n_gc = 0, n_rebuild = 0;
         n_rebuild += needs_rebuild;
         if (++n_gc % 500 == 0) {
-            GGML_LOG_INFO("meta stats: %lld graph computes, %lld rebuilt the subgraphs\n", (long long) n_gc, (long long) n_rebuild);
+            GGML_LOG_WARN("meta stats: %lld graph computes, %lld rebuilt the subgraphs\n", (long long) n_gc, (long long) n_rebuild);
         }
     }
 
