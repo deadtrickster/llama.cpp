@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Greedy tokens with top-k logprobs from llama-server /completion, and a comparison of two dumps.
+# Greedy tokens with top-k logprobs from llama-server chat completions, and a comparison of two dumps.
 #   lp.py dump <base url> <prompts dir> <out.json>
 #   lp.py cmp <a.json> <b.json>
 import json
@@ -12,17 +12,20 @@ N_PREDICT = 64
 
 
 def complete(url, text):
-    body = {"prompt": text, "n_predict": N_PREDICT, "temperature": 0.0, "top_k": 1, "n_probs": 5,
-            "cache_prompt": False, "post_sampling_probs": False}
-    req = urllib.request.Request(url + "/completion", data=json.dumps(body).encode(),
+    # chat endpoint: a raw prompt without the template degenerates on long inputs
+    body = {"messages": [{"role": "user", "content": text}], "max_tokens": N_PREDICT, "temperature": 0.0,
+            "top_k": 1, "logprobs": True, "top_logprobs": 5, "cache_prompt": False}
+    req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3600) as r:
         d = json.load(r)
+    ch = d["choices"][0]
     toks = []
-    for p in d.get("completion_probabilities", []):
-        toks.append({"id": p.get("id"), "logprob": p.get("logprob"),
-                     "top": [[t.get("id"), t.get("logprob")] for t in p.get("top_logprobs", [])]})
-    return {"text": d.get("content", ""), "tokens": toks}
+    for p in (ch.get("logprobs") or {}).get("content") or []:
+        toks.append({"id": p.get("token"), "logprob": p.get("logprob"),
+                     "top": [[t.get("token"), t.get("logprob")] for t in p.get("top_logprobs", [])]})
+    msg = ch.get("message", {})
+    return {"text": (msg.get("reasoning_content") or "") + (msg.get("content") or ""), "tokens": toks}
 
 
 def dump(url, pdir, out):
