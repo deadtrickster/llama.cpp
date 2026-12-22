@@ -42,6 +42,7 @@ set(LLAMA_CORE_SOURCES
     llama-model.cpp
     llama-pread.cpp
     llama-engram-cache.cpp
+    llama-par-load.cpp
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp
