@@ -83,12 +83,23 @@ cleanup() {
     for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null; done
     # shellcheck disable=SC2016 # expands on the peer
     peer 'f=$HOME/logs/tp2-rpc1.pid; [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; sleep 2; [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null; rm -f "$f"'
+    # anchored at the binary path, so neither pkill matches the shell that runs it
+    pkill -9 -u "$USER" -f "^$BIN/ggml-rpc-server" 2>/dev/null
+    peer "pkill -9 -u \$USER -f '^$BIN/ggml-rpc-server'"
     scp -q "$PEER:logs/tp2-rpc1.log" "$OUT/rpc1.log"
     ((was_local)) && systemctl --user start --no-block darwin && log "darwin start queued on spark1"
     ((was_peer)) && peer systemctl --user start --no-block darwin && log "darwin start queued on spark2"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+# runs in the background and waits, so a TERM reaches the trap even while the child hangs
+bounded() { # seconds cmd...
+    local secs=$1
+    shift
+    timeout -k 10 "$secs" "$@" &
+    wait $!
+}
 
 mem_avail_gib() { awk '/MemAvailable/ {printf "%d", $2/1048576}' /proc/meminfo; }
 peer_mem_avail_gib() { peer "awk '/MemAvailable/ {printf \"%d\", \$2/1048576}' /proc/meminfo"; }
@@ -112,9 +123,9 @@ start_rpc() {
 if [[ $MODE == comm ]]; then
     start_rpc
     log "all-reduce correctness, then f32 latency/throughput by size (elements)"
-    "$BIN/test-backend-allreduce" test --rpc "$rpc" -d RPC0,RPC1 -t f32 -m native,generic
-    "$BIN/test-backend-allreduce" perf --rpc "$rpc" -d RPC0,RPC1 -t f32 -m native,generic -s 2048,8192,32768,131072,1048576
-    grep -hE 'NET/IB|NET/Socket|Using network|communicator' "$OUT/rpc0.log" | head -8 || true
+    bounded 300 "$BIN/test-backend-allreduce" test --rpc "$rpc" -d RPC0,RPC1 -t f32 -m native,generic
+    bounded 300 "$BIN/test-backend-allreduce" perf --rpc "$rpc" -d RPC0,RPC1 -t f32 -m native,generic -s 2048,8192,32768,131072,1048576
+    grep -hE 'Using network|communicator' "$OUT/rpc0.log" | head -8 || true
     exit 0
 fi
 
@@ -152,8 +163,8 @@ measure() { # tag pid
         echo "spark1 MemAvailable $(mem_avail_gib) GiB, spark2 $(peer_mem_avail_gib) GiB"
         curl -s "http://127.0.0.1:$PORT/props" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("props", {k: d.get(k) for k in ("total_slots","n_ctx","seats","n_seq_max") if k in d})' || true
     } | tee -a "$OUT/memory.txt"
-    python3 "$SRC/lp.py" dump "http://127.0.0.1:$PORT" "$BENCH/prompts" "$OUT/lp-$tag.json"
-    CMP_LEVELS="1 4" python3 "$BENCH/spark-cmp.py" "http://127.0.0.1:$PORT" darwin "$BENCH/prompts" "$OUT/cmp-$tag.json"
+    bounded 1800 python3 "$SRC/lp.py" dump "http://127.0.0.1:$PORT" "$BENCH/prompts" "$OUT/lp-$tag.json"
+    CMP_LEVELS="1 4" bounded 3600 python3 "$BENCH/spark-cmp.py" "http://127.0.0.1:$PORT" darwin "$BENCH/prompts" "$OUT/cmp-$tag.json"
     kill "$pid"
     wait "$pid" || true
 }
@@ -180,7 +191,7 @@ fi
 if [[ $MODE == all || $MODE == tp2 ]]; then
     log "phase tp2: rpc-server on both boxes, -sm tensor"
     start_rpc
-    "$BIN/llama-server" --rpc "$rpc" --list-devices 2>/dev/null | tee "$OUT/devices.txt"
+    bounded 60 "$BIN/llama-server" --rpc "$rpc" --list-devices 2>/dev/null | tee "$OUT/devices.txt"
     devs=$(grep -oE '^ *RPC[0-9]+\[[^]]+\]' "$OUT/devices.txt" | tr -d ' ' | paste -sd, -)
     [[ -n $devs ]] || devs=RPC0,RPC1
     log "devices $devs"
