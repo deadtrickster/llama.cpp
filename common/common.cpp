@@ -2645,7 +2645,8 @@ struct state_buf_pool {
 
     // Cap on how much this process will keep locked. mlock competes with the
     // page cache, so an unbounded pool would be antisocial on a shared box.
-    static constexpr size_t LOCKED_CAP  = 24ull<<30;   // 24 GiB
+    // locked pages cannot be swapped: never lock more than half of what was free at first use
+    const size_t            locked_cap  = std::min<size_t>(24ull<<30, host_mem_available() / 2);
     static constexpr size_t MAX_SLABS   = 12;
 
     // Cap on how many BYTES the free slabs may hold, on top of the count. Measured 2026-09-18 on lab2x1:
@@ -2657,7 +2658,23 @@ struct state_buf_pool {
         if (const char * v = std::getenv("LLAMA_STATE_BUF_POOL_MIB")) {
             return (size_t) std::strtoull(v, nullptr, 10) << 20;
         }
-        return 32ull<<30;
+        // a fixed 32 GiB outgrew a box with ~20 GB beside its weights: an eighth of what was free at first use
+        return std::min<size_t>(32ull<<30, host_mem_available() / 8);
+    }
+
+    // MemAvailable at first use, i.e. after the weights are in; SIZE_MAX when it cannot be read
+    static size_t host_mem_available() {
+        size_t kib = 0;
+        if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+        return kib ? kib << 10 : SIZE_MAX;
     }
 
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
@@ -2803,7 +2820,7 @@ struct state_buf_pool {
             std::lock_guard<std::mutex> lk(mtx);
             live_total += need;
             n_live++;
-            if (locked_total + need <= LOCKED_CAP && mlock(p, need) == 0) {
+            if (locked_total + need <= locked_cap && mlock(p, need) == 0) {
                 locked_total += need;        // pinned: the 4x
             }
             // If the cap is reached or mlock is refused, the mapping is still

@@ -831,6 +831,9 @@ struct common_params {
     // copy is written down and given back; if that yields nothing the copy is taken over the ceiling and never
     // refused. 0 = off, which is exactly today's behaviour
     int32_t pool_suspend_host_max_mib = 0;
+    // [pool-suspend] a client can leave without the server seeing a cancel, so a host copy not resumed within this
+    // many seconds is written down to the disk tier, or dropped with an error when it cannot be. 0 = never
+    int32_t pool_suspend_abandon_s = 600;
     // [wear] keep a superseded record's checkpoint states for the longer record that replaced it, up to N depths,
     // newest first. A dead record is the only namer of the states it named, so they become punchable, and the
     // conversation's next record writes the same state again to name that depth (measured: 148 of 311 states written
@@ -945,7 +948,7 @@ struct common_params {
     // is what the pool did before these flags
     int32_t state_buf_pool_max_mib = 0;  // pooled bytes above N MiB are unmapped back to the OS
     int32_t slots_live_ms          = 0;  // [fast-read] rebuild the /slots fallback snapshot at most every N ms, 0 = every pass
-    int32_t state_buf_pool_idle_s  = 0;  // a slab untouched for N seconds is unmapped whatever the cap
+    int32_t state_buf_pool_idle_s  = 300; // a slab untouched for N seconds is unmapped whatever the cap
 
     // llama-connect params
     bool        server_connect      = false;
