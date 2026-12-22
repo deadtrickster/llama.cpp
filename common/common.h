@@ -582,6 +582,11 @@ struct common_params {
     // offload params
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
+    // --tp-devices: each group becomes one tensor-parallel meta device TP<g>, layers split over [TP0, TP1, .., rest]
+    std::vector<std::vector<ggml_backend_dev_t>> tp_groups;
+    std::vector<ggml_backend_dev_t> tp_devices;      // model device list built from tp_groups, nullptr-terminated
+    std::vector<int32_t>            tp_device_groups; // group of each entry of tp_devices
+
     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
@@ -1392,6 +1397,7 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
+void                        common_build_tp_devices       (      common_params & params); // fills tp_devices from tp_groups
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
 // --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, load mode, threads, ubatch)
