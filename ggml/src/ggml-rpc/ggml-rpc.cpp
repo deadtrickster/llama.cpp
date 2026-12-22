@@ -279,6 +279,7 @@ struct rpc_msg_comm_init_req {
     char     host[64];  // rank > 0: rank 0's host
 };
 
+// ok: 0 failed, 1 pairwise exchange, 2 backend communicator (e.g. NCCL)
 struct rpc_msg_comm_init_rsp {
     uint8_t ok;
 };
@@ -2443,7 +2444,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     const uint32_t dev_id = request.device;
     comm_state & state = comm_states[dev_id];
     if (state.allreduce_fn != nullptr) {
-        response.ok = 1;
+        response.ok = state.backend_comm_ctx != nullptr ? 2 : 1;
         return true;
     }
 
@@ -2530,7 +2531,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
         // The sockets have done their job; the collective runs between the backends from here on.
         state.peers.clear();
         LOG_INFO("[%s] device %u using backend communicator, rank %u/%u\n", __func__, dev_id, request.rank, request.world);
-        response.ok = 1;
+        response.ok = 2;
         return true;
     }
 
@@ -3252,8 +3253,10 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
         }
         return nullptr;
     }
-    LOG_INFO("%s: pairwise communicator initialized (%s <-> %s)\n", __func__,
-             ranks[0].endpoint.c_str(), ranks[1].endpoint.c_str());
+    // the servers agree on one kind, so rank 0's answer names it for all
+    LOG_INFO("%s: %s communicator initialized across %zu ranks (%s <-> %s)\n", __func__,
+             responses[0].ok == 2 ? "backend (NCCL)" : "pairwise", n_backends,
+             ranks[0].endpoint.c_str(), ranks[n_backends - 1].endpoint.c_str());
     return new ggml_backend_rpc_comm_context{std::move(ranks)};
 }
 
