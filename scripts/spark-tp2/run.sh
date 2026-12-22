@@ -2,7 +2,8 @@
 # Darwin with tensor parallelism across spark1 + spark2 (two rpc-servers, NCCL all-reduce over the CX7),
 # measured against the same build on one box. Run on spark1. Stops the darwin unit on both Sparks and
 # starts it again on exit, if it was running.
-#   run.sh [all|single|tp2|link]
+#   run.sh [all|single|tp2|link|comm]
+# link: RoCE perftest only. comm: cross-box all-reduce through the two rpc-servers, darwin keeps running.
 set -euo pipefail
 
 MODE=${1:-all}
@@ -29,8 +30,8 @@ NCCL_ENV=(
     NCCL_DEBUG_SUBSYS="${NCCL_DEBUG_SUBSYS:-INIT,NET}"
 )
 
-case $MODE in all | single | tp2 | link) ;; *)
-    echo "usage: $0 [all|single|tp2|link]" >&2
+case $MODE in all | single | tp2 | link | comm) ;; *)
+    echo "usage: $0 [all|single|tp2|link|comm]" >&2
     exit 2
     ;;
 esac
@@ -68,8 +69,10 @@ fi
 
 was_local=0
 was_peer=0
-systemctl --user is-active -q darwin && was_local=1
-peer systemctl --user is-active -q darwin && was_peer=1
+if [[ $MODE != comm ]]; then
+    systemctl --user is-active -q darwin && was_local=1
+    peer systemctl --user is-active -q darwin && was_peer=1
+fi
 pids=()
 
 cleanup() {
@@ -97,6 +100,23 @@ printf '#!/bin/sh\nenv > "$TP2_ENV_OUT"\n' >"$OUT/envdump.sh"
 chmod +x "$OUT/envdump.sh"
 env "${UNIT_ENV[@]}" LLAMA_BIN="$OUT/envdump.sh" TP2_ENV_OUT="$OUT/launcher.env" "$LAUNCHER" >/dev/null
 mapfile -t GGML_ENV < <(grep -E '^GGML_' "$OUT/launcher.env")
+
+start_rpc() {
+    peer "mkdir -p ~/logs; nohup env ${GGML_ENV[*]@Q} ${NCCL_ENV[*]@Q} $BIN/ggml-rpc-server -H $R1 -p $RPC_PORT >~/logs/tp2-rpc1.log 2>&1 & echo \$! >~/logs/tp2-rpc1.pid"
+    env "${GGML_ENV[@]}" "${NCCL_ENV[@]}" "$BIN/ggml-rpc-server" -H "$R0" -p "$RPC_PORT" >"$OUT/rpc0.log" 2>&1 &
+    pids+=($!)
+    sleep 5
+    rpc="$R0:$RPC_PORT,$R1:$RPC_PORT"
+}
+
+if [[ $MODE == comm ]]; then
+    start_rpc
+    log "all-reduce correctness, then f32 latency/throughput by size (elements)"
+    "$BIN/test-backend-allreduce" test --rpc "$rpc" -d RPC0,RPC1 -t f32 -m native,generic
+    "$BIN/test-backend-allreduce" perf --rpc "$rpc" -d RPC0,RPC1 -t f32 -m native,generic -s 2048,8192,32768,131072,1048576
+    grep -hE 'NET/IB|NET/Socket|Using network|communicator' "$OUT/rpc0.log" | head -8 || true
+    exit 0
+fi
 
 log "stopping darwin (spark1 was $was_local, spark2 was $was_peer)"
 systemctl --user stop darwin || true
@@ -159,11 +179,7 @@ fi
 
 if [[ $MODE == all || $MODE == tp2 ]]; then
     log "phase tp2: rpc-server on both boxes, -sm tensor"
-    peer "mkdir -p ~/logs; nohup env ${GGML_ENV[*]@Q} ${NCCL_ENV[*]@Q} $BIN/ggml-rpc-server -H $R1 -p $RPC_PORT >~/logs/tp2-rpc1.log 2>&1 & echo \$! >~/logs/tp2-rpc1.pid"
-    env "${GGML_ENV[@]}" "${NCCL_ENV[@]}" "$BIN/ggml-rpc-server" -H "$R0" -p "$RPC_PORT" >"$OUT/rpc0.log" 2>&1 &
-    pids+=($!)
-    sleep 5
-    rpc="$R0:$RPC_PORT,$R1:$RPC_PORT"
+    start_rpc
     "$BIN/llama-server" --rpc "$rpc" --list-devices 2>/dev/null | tee "$OUT/devices.txt"
     devs=$(grep -oE '^ *RPC[0-9]+\[[^]]+\]' "$OUT/devices.txt" | tr -d ' ' | paste -sd, -)
     [[ -n $devs ]] || devs=RPC0,RPC1
