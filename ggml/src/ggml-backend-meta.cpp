@@ -2331,6 +2331,37 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+// GGML_META_STATS=1: every 2000 all-reduces, how many went through the backend communicator and why the rest fell back
+static bool ggml_backend_meta_stats_on() {
+    static const bool on = getenv("GGML_META_STATS") != nullptr;
+    return on;
+}
+
+static const ggml_tensor * nodes_last(const ggml_backend_meta_context * backend_ctx, size_t i) {
+    const ggml_cgraph * g = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main;
+    return g->nodes[g->n_nodes - 1];
+}
+
+static void ggml_backend_meta_stats_count(bool comm_ok, const ggml_tensor * t) {
+    static std::map<std::string, int64_t> fallback;
+    static int64_t n_comm = 0, n_all = 0;
+    n_all++;
+    if (comm_ok) {
+        n_comm++;
+    } else {
+        char key[160];
+        snprintf(key, sizeof(key), "%s %s ne0=%lld flags=%d contig=%d", t->name, ggml_type_name(t->type), (long long) t->ne[0],
+                 (int) t->flags, (int) ggml_is_contiguous(t));
+        fallback[key]++;
+    }
+    if (n_all % 2000 == 0) {
+        GGML_LOG_INFO("meta stats: %lld all-reduces, %lld via communicator\n", (long long) n_all, (long long) n_comm);
+        for (const auto & kv : fallback) {
+            GGML_LOG_INFO("  fallback %lld x %s\n", (long long) kv.second, kv.first.c_str());
+        }
+    }
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
@@ -2338,6 +2369,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+    if (ggml_backend_meta_stats_on()) {
+        static int64_t n_gc = 0, n_rebuild = 0;
+        n_rebuild += needs_rebuild;
+        if (++n_gc % 500 == 0) {
+            GGML_LOG_INFO("meta stats: %lld graph computes, %lld rebuilt the subgraphs\n", (long long) n_gc, (long long) n_rebuild);
+        }
+    }
 
     bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
@@ -2859,6 +2897,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
             }
 
+            if (ggml_backend_meta_stats_on()) {
+                ggml_backend_meta_stats_count(backend_allreduce_success, nodes_last(backend_ctx, i));
+            }
             if (!backend_allreduce_success) {
                 const ggml_status status = allreduce_fallback(i);
                 if (status != GGML_STATUS_SUCCESS) {

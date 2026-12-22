@@ -2,8 +2,9 @@
 # Darwin with tensor parallelism across spark1 + spark2 (two rpc-servers, NCCL all-reduce over the CX7),
 # measured against the same build on one box. Run on spark1. Stops the darwin unit on both Sparks and
 # starts it again on exit, if it was running.
-#   run.sh [all|single|tp2|link|comm]
+#   run.sh [all|single|tp2|link|comm|serve]
 # link: RoCE perftest only. comm: cross-box all-reduce through the two rpc-servers, darwin keeps running.
+# serve: TP2 on :$TP2_PORT for TP2_SERVE_S seconds (default 3600), no measurements. TP2_RPC_ENV adds rpc-server env.
 set -euo pipefail
 
 MODE=${1:-all}
@@ -15,6 +16,9 @@ PORT=${TP2_PORT:-18191}
 BIN=${TP2_BIN:-$HOME/src/tp2/build-tp2/bin}
 BENCH=${TP2_BENCH:-$HOME/darwin/bench}
 LAUNCHER=${TP2_LAUNCHER:-$HOME/bin/darwin-spark-server}
+# fork paths the meta backend cannot split yet; both phases run them off so they compare like for like
+read -r -a TP2_OFF <<<"${TP2_ENV-GGML_HIP_GDN_CONV_DIRECT=0}"
+read -r -a RPC_EXTRA <<<"${TP2_RPC_ENV-}"
 OUT=${TP2_OUT:-$HOME/darwin/results/tp2-$(date +%Y%m%d-%H%M%S)}
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -30,8 +34,8 @@ NCCL_ENV=(
     NCCL_DEBUG_SUBSYS="${NCCL_DEBUG_SUBSYS:-INIT,NET}"
 )
 
-case $MODE in all | single | tp2 | link | comm) ;; *)
-    echo "usage: $0 [all|single|tp2|link|comm]" >&2
+case $MODE in all | single | tp2 | link | comm | serve) ;; *)
+    echo "usage: $0 [all|single|tp2|link|comm|serve]" >&2
     exit 2
     ;;
 esac
@@ -77,6 +81,9 @@ pids=()
 
 cleanup() {
     set +e
+    # a signal to the process group also kills tee; writing into its pipe would end the cleanup early
+    trap '' PIPE
+    exec >>"$OUT/run.log" 2>&1
     log "cleanup"
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
     sleep 2
@@ -113,8 +120,8 @@ env "${UNIT_ENV[@]}" LLAMA_BIN="$OUT/envdump.sh" TP2_ENV_OUT="$OUT/launcher.env"
 mapfile -t GGML_ENV < <(grep -E '^GGML_' "$OUT/launcher.env")
 
 start_rpc() {
-    peer "mkdir -p ~/logs; nohup env ${GGML_ENV[*]@Q} ${NCCL_ENV[*]@Q} $BIN/ggml-rpc-server -H $R1 -p $RPC_PORT >~/logs/tp2-rpc1.log 2>&1 & echo \$! >~/logs/tp2-rpc1.pid"
-    env "${GGML_ENV[@]}" "${NCCL_ENV[@]}" "$BIN/ggml-rpc-server" -H "$R0" -p "$RPC_PORT" >"$OUT/rpc0.log" 2>&1 &
+    peer "mkdir -p ~/logs; nohup env ${GGML_ENV[*]@Q} ${NCCL_ENV[*]@Q} ${RPC_EXTRA[*]@Q} $BIN/ggml-rpc-server -H $R1 -p $RPC_PORT >~/logs/tp2-rpc1.log 2>&1 & echo \$! >~/logs/tp2-rpc1.pid"
+    env "${GGML_ENV[@]}" "${NCCL_ENV[@]}" "${RPC_EXTRA[@]}" "$BIN/ggml-rpc-server" -H "$R0" -p "$RPC_PORT" >"$OUT/rpc0.log" 2>&1 &
     pids+=($!)
     sleep 5
     rpc="$R0:$RPC_PORT,$R1:$RPC_PORT"
@@ -173,7 +180,7 @@ launch() { # tag extra-args...
     local tag=$1
     shift
     mkdir -p "$OUT/kv-$tag"
-    env "${UNIT_ENV[@]}" LLAMA_BIN="$BIN/llama-server" PORT="$PORT" DARWIN_CACHE_DIR="$OUT/kv-$tag" \
+    env "${UNIT_ENV[@]}" "${TP2_OFF[@]}" LLAMA_BIN="$BIN/llama-server" PORT="$PORT" DARWIN_CACHE_DIR="$OUT/kv-$tag" \
         DARWIN_MMPROJ=0 LLAMA_EXTRA="--fit off $*" "$LAUNCHER" >"$OUT/server-$tag.log" 2>&1 &
     LAUNCH_PID=$!
     pids+=("$LAUNCH_PID")
@@ -188,7 +195,7 @@ if [[ $MODE == all || $MODE == single ]]; then
     measure single "$pid"
 fi
 
-if [[ $MODE == all || $MODE == tp2 ]]; then
+if [[ $MODE == all || $MODE == tp2 || $MODE == serve ]]; then
     log "phase tp2: rpc-server on both boxes, -sm tensor"
     start_rpc
     bounded 60 "$BIN/llama-server" --rpc "$rpc" --list-devices 2>/dev/null | tee "$OUT/devices.txt"
@@ -200,7 +207,13 @@ if [[ $MODE == all || $MODE == tp2 ]]; then
     wait_ready "$pid" tp2
     log "tp2 ready; NCCL transport:"
     grep -hE 'NET/IB|NET/Socket|Using network|comm .* rank|pairwise|communicator' "$OUT/rpc0.log" "$OUT/server-tp2.log" | head -8 || true
-    measure tp2 "$pid"
+    if [[ $MODE == serve ]]; then
+        log "serving on :$PORT for ${TP2_SERVE_S:-3600} s"
+        sleep "${TP2_SERVE_S:-3600}" &
+        wait $! || true
+    else
+        measure tp2 "$pid"
+    fi
 fi
 
 if [[ -f $OUT/lp-single.json && -f $OUT/lp-tp2.json ]]; then
