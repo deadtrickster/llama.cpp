@@ -1449,8 +1449,9 @@ void server_prompt_cache::scan_foreign(bool reap) {
 #if !defined(_WIN32)
     std::set<std::string> accounted;
     for (const auto & st : states) {
+        // by name: the directory may be spelled with or without a trailing slash
         if (st.spilled() && !st.from_peer) {
-            accounted.insert(st.spill_path);
+            accounted.insert(std::filesystem::path(st.spill_path).filename().string());
         }
     }
 
@@ -1488,7 +1489,7 @@ void server_prompt_cache::scan_foreign(bool reap) {
             if (!key.empty() && is_ours(key)) {
                 // an indexed record and an open store's packs are charged by their own accounting; a .tmp is a
                 // write in flight that lands under its final name
-                if (accounted.count(path) != 0 || ends(name, ".tmp") ||
+                if (accounted.count(name) != 0 || ends(name, ".tmp") ||
                     (key == model_key && ends(name, ".pack") && (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0))) {
                     continue;
                 }
