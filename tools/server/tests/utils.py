@@ -340,6 +340,7 @@ class ServerProcess:
     pool_restore_evict: bool = False  # [pool-restore-evict] --pool-restore-evict
     pool_restore_wait_ms: int | None = None  # [pool-restore-wait] --pool-restore-wait-ms
     pool_suspend_host_max_mib: int | None = None  # [pool-suspend] a ceiling on the host copies of suspended generations
+    pool_suspend_abandon_s: int | None = None  # [pool-suspend] seconds a suspended copy may wait for its resume
     state_buf_pool_max_mib: int | None = None      # [state-buf-pool] pooled bytes above N go back to the OS
     state_buf_pool_idle_seconds: int | None = None  # [state-buf-pool] a slab no save reused for N s goes back
     env: dict[str, str] | None = None # extra environment for the server process (a self-test hook, say)
@@ -447,6 +448,9 @@ class ServerProcess:
             env["LLAMA_HOME"] = os.path.abspath(self.llama_home)
         if self.env:
             env.update(self.env)
+        if self.external_server:
+            print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
+            return
         if self.server_path is not None:
             server_path = self.server_path
         elif "LLAMA_SERVER_BIN_PATH" in os.environ:
@@ -498,7 +502,7 @@ class ServerProcess:
             server_args.extend(["--ubatch-size", self.n_ubatch])
         if self.n_threads:
             server_args.extend(["--threads", self.n_threads])
-        if self.n_gpu_layer is not None:   # 0 is a request too: keep the model on the CPU
+        if self.n_gpu_layer is not None:
             server_args.extend(["--n-gpu-layers", self.n_gpu_layer])
         if self.no_op_offload:
             server_args.append("--no-op-offload")
@@ -784,6 +788,8 @@ class ServerProcess:
             server_args.extend(["--pool-restore-wait-ms", self.pool_restore_wait_ms])
         if self.pool_suspend_host_max_mib is not None:
             server_args.extend(["--pool-suspend-host-max-mib", self.pool_suspend_host_max_mib])
+        if self.pool_suspend_abandon_s is not None:
+            server_args.extend(["--pool-suspend-abandon-s", self.pool_suspend_abandon_s])
         if self.state_buf_pool_max_mib is not None:
             server_args.extend(["--state-buf-pool-max-mib", self.state_buf_pool_max_mib])
         if self.state_buf_pool_idle_seconds is not None:

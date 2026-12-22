@@ -2632,6 +2632,7 @@ private:
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
+    int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
     int     n_host_ram_over       = 0; // [host-ram] consecutive passes over the budget: one spike must not shed
     bool    n_host_ram_stalled    = false; // [host-ram] the last over-budget pass could give nothing back
     int64_t t_last_suspend_over_ms = 0; // [pool-suspend] a slot at the wall asks every tick; say so once a second
@@ -4623,12 +4624,14 @@ private:
                 }
             }
 
+            const bool disk_tier = prompt_cache != nullptr && !prompt_cache->disk_dir.empty();
+            if (oldest == nullptr && disk_tier) {
+                return;   // nothing older to give back: pool_suspend_settle() writes this copy down once it exists
+            }
             if (oldest == nullptr || seq_write_down(*oldest) == 0) {
                 // a slot at the wall asks on every tick, so the line is once a second
-                const bool disk_tier = prompt_cache != nullptr && !prompt_cache->disk_dir.empty();
-                const char * reason  = !disk_tier         ? "there is no disk tier to write a copy to"
-                                     : oldest == nullptr  ? "there is no older copy in RAM to write down"
-                                                          : "the write-down did not land";
+                const char * reason  = !disk_tier ? "there is no disk tier to write a copy to"
+                                                  : "the write-down did not land";
                 const int64_t now = ggml_time_ms();
                 if (t_last_suspend_over_ms == 0 || now - t_last_suspend_over_ms >= 1000) {
                     t_last_suspend_over_ms = now;
@@ -4645,6 +4648,109 @@ private:
         if (wrote) {
             SRV_INF("[pool-suspend] a copy of %.1f MiB fits %.1f MiB of a %d MiB ceiling: the oldest was written down\n",
                     need / 1048576.0, held / 1048576.0, params_base.pool_suspend_host_max_mib);
+        }
+    }
+
+    // [pool-suspend] free a suspended copy's RAM. A copy read back from its record for a resume that failed is
+    // still on disk, so its bytes are simply dropped; any other copy is written down first
+    size_t seq_give_back(server_sequence & s) {
+        if (s.cache_uid == 0) {
+            return seq_write_down(s);
+        }
+        const size_t held = s.data_tgt.capacity() + s.data_dft.capacity();
+        s.data_tgt.clear();
+        s.data_tgt.shrink_to_fit();
+        s.data_dft.clear();
+        s.data_dft.shrink_to_fit();
+        return held;
+    }
+
+    static bool seq_holds_copy(const server_sequence & s) {
+        return s.mid_flight() && s.offloaded() && !s.data_tgt.empty();
+    }
+
+    // [pool-suspend] after a copy is taken: the admit check runs before the copy exists, so a copy alone over the
+    // ceiling had nothing older to write down. Write copies down, oldest first, until the held bytes fit
+    void pool_suspend_settle() {
+        if (params_base.pool_suspend_host_max_mib <= 0) {
+            return;
+        }
+        const size_t cap = (size_t) params_base.pool_suspend_host_max_mib << 20;
+        while (seq_copies_bytes() > cap) {
+            server_sequence * oldest = nullptr;
+            for (auto & c : seqs) {
+                if (!seq_holds_copy(c)) {
+                    continue;
+                }
+                if (oldest == nullptr || c.t_suspended_ms < oldest->t_suspended_ms) {
+                    oldest = &c;
+                }
+            }
+            if (oldest == nullptr || seq_give_back(*oldest) == 0) {
+                const int64_t now = ggml_time_ms();
+                if (oldest != nullptr && (t_last_suspend_over_ms == 0 || now - t_last_suspend_over_ms >= 1000)) {
+                    t_last_suspend_over_ms = now;
+                    SRV_WRN("[pool-suspend] over the %d MiB ceiling (%.1f held) after taking a copy: keeping it in RAM, "
+                            "the write-down did not land\n",
+                            params_base.pool_suspend_host_max_mib, seq_copies_bytes() / 1048576.0);
+                }
+                return;
+            }
+        }
+    }
+
+    // [pool-suspend] a client can drop a session without closing its connection, and then no cancel ever arrives.
+    // A host copy not resumed within --pool-suspend-abandon-s is written down, or answered with an error and freed.
+    // The ms env override is for tests
+    int64_t pool_suspend_abandon_ms() const {
+        if (const char * v = std::getenv("LLAMA_SERVER_POOL_SUSPEND_ABANDON_MS")) {
+            const int64_t n = std::strtoll(v, nullptr, 10);
+            if (n > 0) {
+                return n;
+            }
+        }
+        return (int64_t) params_base.pool_suspend_abandon_s * 1000;
+    }
+
+    static bool pool_suspend_abandoned(const server_sequence & s, int64_t now, int64_t age_ms) {
+        return age_ms > 0 && seq_holds_copy(s) && now - s.t_suspended_ms >= age_ms;
+    }
+
+    // the queue's idle wait does not run update_slots(): a quiet server is exactly where an abandoned copy sits
+    bool pool_suspend_abandon_due() const {
+        const int64_t age_ms = pool_suspend_abandon_ms();
+        const int64_t now    = ggml_time_ms();
+        for (const auto & s : seqs) {
+            if (pool_suspend_abandoned(s, now, age_ms)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void pool_suspend_abandon_pass() {
+        const int64_t age_ms = pool_suspend_abandon_ms();
+        const int64_t now    = ggml_time_ms();
+        std::vector<server_sequence *> stale;
+        for (auto & s : seqs) {
+            if (pool_suspend_abandoned(s, now, age_ms)) {
+                stale.push_back(&s);
+            }
+        }
+
+        for (auto * s : stale) {
+            const size_t  held    = s->data_tgt.capacity() + s->data_dft.capacity();
+            const int     id_task = s->task->id;
+            const int64_t age     = now - s->t_suspended_ms;
+            if (seq_give_back(*s) > 0) {
+                SRV_WRN("[pool-suspend] task %d was not resumed in %" PRId64 " ms: its %.1f MiB copy is on disk now\n",
+                        id_task, age, held / 1048576.0);
+                continue;
+            }
+            SRV_WRN("[pool-suspend] task %d was not resumed in %" PRId64 " ms and its %.1f MiB copy cannot be written "
+                    "down: dropping it\n", id_task, age, held / 1048576.0);
+            send_error(*s->task, "the suspended generation was not resumed in time and was dropped", ERROR_TYPE_SERVER);
+            seq_erase(*s);
         }
     }
 
@@ -4688,6 +4794,7 @@ private:
                     "back without the draft\n",
                     s.seq_id, s.n_cells_dft, n_cells_tgt);
             s.data_dft.clear();
+            s.data_dft.shrink_to_fit();   // clear() alone keeps the mapping, and the copy figure with it
             s.n_cells_dft = 0;
         }
 
@@ -4695,6 +4802,8 @@ private:
                 s.seq_id, s.task->id, seq_prompt(s).tokens.size(), sz_tgt / 1048576.0, s.data_dft.size() / 1048576.0, s.n_cells_dft);
 
         s.seq_id = -1;
+
+        pool_suspend_settle();
     }
 
     // [host-ram] rung 2: a suspended generation's copy is the largest class with no ceiling of its own, and it is
@@ -10900,6 +11009,16 @@ private:
         }
         spec_round_lap(__LINE__);
 
+        // [pool-suspend] copies whose client may be gone, once a second
+        {
+            const int64_t now = ggml_time_ms();
+            if (now - t_last_abandon_ms >= 1000) {
+                t_last_abandon_ms = now;
+                pool_suspend_abandon_pass();
+            }
+        }
+        spec_round_lap(__LINE__);
+
         // [mem] once a minute: where the process's memory is. Measured 2026-09-19: the server was OOM-killed
         // at 163 GB while the prompt cache reported 36.2 GB used / 36.7 GB mapped - ~100 GB had no owner in any
         // log line. RSS is split into the state-buffer slabs in use (the cache's, the slots' checkpoints, the
@@ -11007,7 +11126,7 @@ private:
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu\n",
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu, sequence copies %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
                         slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
@@ -11017,7 +11136,7 @@ private:
                         st_anon / G, st_shmem / G, st_lck / G, st_swap / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
-                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0);
+                        cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
             }
         }
         spec_round_lap(__LINE__);
@@ -14847,12 +14966,12 @@ void server_context::start_loop() {
             return live + pooled > budget;
         };
     }
-    std::function<bool()> periodic_wake = [restore_wait_wake, resume_backoff_wake]() {
-        return restore_wait_wake() || resume_backoff_wake();
+    std::function<bool()> periodic_wake = [impl = impl.get(), restore_wait_wake, resume_backoff_wake]() {
+        return restore_wait_wake() || resume_backoff_wake() || impl->pool_suspend_abandon_due();
     };
     if (pool_wake) {
-        periodic_wake = [pool_wake, restore_wait_wake, resume_backoff_wake]() {
-            return pool_wake() || restore_wait_wake() || resume_backoff_wake();
+        periodic_wake = [impl = impl.get(), pool_wake, restore_wait_wake, resume_backoff_wake]() {
+            return pool_wake() || restore_wait_wake() || resume_backoff_wake() || impl->pool_suspend_abandon_due();
         };
     }
     if (host_budget_wake) {
