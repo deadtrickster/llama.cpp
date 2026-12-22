@@ -1135,11 +1135,18 @@ static std::string get_tmp_gguf_path() {
     return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
 }
 
+// tensor-parallel groups of a hybrid split: one group per device (-1 = plain) and the layer split over the result
+struct hybrid_layout {
+    std::vector<int32_t> groups;
+    std::vector<float>   tensor_split;
+};
+
 static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        const hybrid_layout * hybrid = nullptr) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1148,6 +1155,13 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    std::vector<float> tensor_split(llama_max_devices(), 0.0f);
+    if (hybrid != nullptr) {
+        GGML_ASSERT(hybrid->groups.size() == devs.size());
+        model_params.device_tp_groups = hybrid->groups.data();
+        std::copy(hybrid->tensor_split.begin(), hybrid->tensor_split.end(), tensor_split.begin());
+        model_params.tensor_split = tensor_split.data();
+    }
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1163,8 +1177,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
+        const hybrid_layout * hybrid = nullptr) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, hybrid);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1638,6 +1653,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
         size_t                          moe_cache_size;
         float                           moe_cache_cpu_share;
+        hybrid_layout                   hybrid; // empty groups: not a hybrid split
+        const llama_model_tensor_buft_override * hybrid_overrides = nullptr;
+
+        bool is_tp() const { return split_mode == LLAMA_SPLIT_MODE_TENSOR || !hybrid.groups.empty(); }
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
                 float moe_cache_cpu_share = 0.0f)
@@ -1677,6 +1696,33 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
         if (target_backend == nullptr) {
             dev_configs.emplace_back(devices_meta, "Meta", LLAMA_SPLIT_MODE_TENSOR);
+        }
+
+        // hybrid split: two devices form TP0, the next one takes the later layers as a plain device
+        if (target_backend == nullptr && devices_meta.size() >= 3) {
+            const std::vector<ggml_backend_dev_t> devs3(devices_meta.begin(), devices_meta.begin() + 3);
+            dev_configs.emplace_back(devs3, "Hybrid TP0+1", LLAMA_SPLIT_MODE_LAYER);
+            dev_configs.back().hybrid = { { 0, 0, -1 }, { 1.0f, 1.0f } };
+            max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+
+            // experts of layer 0 (a TP0 layer) on the plain device, all other experts on TP0
+            static const std::string ovr_pattern_l0 = std::string("blk\\.0") + LLM_FFN_EXPS_REGEX;
+            static llama_model_tensor_buft_override hybrid_ovr[] = {
+                { ovr_pattern_l0.c_str(), ggml_backend_dev_buffer_type(devices_meta[2]) },
+                { LLM_FFN_EXPS_REGEX, llama_tp_group_buft(0) },
+                { nullptr, nullptr },
+            };
+            dev_configs.emplace_back(devs3, "Hybrid TP0+1 -ot", LLAMA_SPLIT_MODE_LAYER);
+            dev_configs.back().hybrid = { { 0, 0, -1 }, { 1.0f, 1.0f } };
+            dev_configs.back().hybrid_overrides = hybrid_ovr;
+            max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+        }
+        // two groups, the layout of two pairs of cards
+        if (target_backend == nullptr && devices_meta.size() >= 4) {
+            const std::vector<ggml_backend_dev_t> devs4(devices_meta.begin(), devices_meta.begin() + 4);
+            dev_configs.emplace_back(devs4, "Hybrid TP0+TP1", LLAMA_SPLIT_MODE_LAYER);
+            dev_configs.back().hybrid = { { 0, 0, 1, 1 }, { 1.0f, 1.0f } };
+            max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
 
         // the ops that use the experts are offloaded to the first device and the scheduler copies the used experts
@@ -1766,7 +1812,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (dc.experts && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
-                const llama_model_tensor_buft_override * overrides = dc.experts;
+                const llama_model_tensor_buft_override * overrides = dc.hybrid_overrides ? dc.hybrid_overrides : dc.experts;
+                const hybrid_layout * hybrid = dc.hybrid.groups.empty() ? nullptr : &dc.hybrid;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
@@ -1780,7 +1827,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char nmse_str[12] = {0};
                 char mixed_str[12] = {0};
 
-                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
+                bool skip = !arch_supported(arch) || (dc.is_tp() && dc.devs.empty()) ||
                     (dc.experts == non_host_experts_overrides && !supports_moe_cache(dc.devs[0]));
                 bool test_executed = false;
                 bool test_ok = true;
@@ -1793,9 +1840,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
-                    if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
+                    if (!dc.is_tp() || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, hybrid);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1861,7 +1908,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
-                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                                 arch == LLM_ARCH_NEMOCHONK) && !dc.is_tp()) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
@@ -1872,7 +1919,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
                     }
 
-                    if (llama_arch_supports_save(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                    if (llama_arch_supports_save(arch) && !dc.is_tp()) {
                         test_executed = true;
                         GGML_ASSERT(model_and_ctx_dev.first && model_and_ctx_dev.second);
                         // FIXME: when adding a tensor to a gguf_context a copy is made, this changes the pointer which the meta backend
