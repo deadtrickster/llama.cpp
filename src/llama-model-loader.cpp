@@ -2266,14 +2266,16 @@ bool llama_model_loader::load_parallel(
     }
 
     uint64_t total = 0;
+    size_t n_kind[3] = { 0, 0, 0 };
     for (const job & j : jobs) {
         total += ggml_nbytes(j.t);
+        n_kind[j.kind]++;
     }
     size_done += total;
     tensors = std::move(rest);
     const double s = (ggml_time_us() - t0)/1e6;
-    LLAMA_LOG_INFO("[par-load] %zu tensors, %.2f GiB in %.2f s (%.2f GB/s), %s qd %d, %s, chunk %zu KiB\n",
-            jobs.size(), total/1073741824.0, s, s > 0 ? total/s/1e9 : 0.0, reader->io_name(), reader->n_stages(),
+    LLAMA_LOG_INFO("[par-load] %zu tensors (host %zu, upload %zu, whole %zu), %.2f GiB in %.2f s (%.2f GB/s), %s qd %d, %s, chunk %zu KiB\n",
+            jobs.size(), n_kind[K_HOST], n_kind[K_UPLOAD], n_kind[K_WHOLE], total/1073741824.0, s, s > 0 ? total/s/1e9 : 0.0, reader->io_name(), reader->n_stages(),
             a > 1 ? format("O_DIRECT align %zu/%zu", a, reader->mem_align()).c_str() : "buffered", chunk >> 10);
     return true;
 }
