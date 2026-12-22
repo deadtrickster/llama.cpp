@@ -1768,6 +1768,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+    // the server never lets a slot past this many cells, so the compute reserve need not cover a deeper sequence
+    cparams.n_ctx_seq_max     = params.kv_unified && params.kv_unified_per_slot > 0 ? params.kv_unified_per_slot : 0;
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
     cparams.n_threads         = params.cpuparams.n_threads;
