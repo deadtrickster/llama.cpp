@@ -197,6 +197,10 @@ llama_build_and_test(test-cache-pack.cpp ${PROJECT_SOURCE_DIR}/tools/server/cach
 target_include_directories(test-cache-pack PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 target_link_libraries(test-cache-pack PRIVATE vendor::hash cpp-httplib)
 
+# [rt-sched] the decode scheduler's policy against a simulated device, no model
+llama_build_and_test(test-rt-sched.cpp ${PROJECT_SOURCE_DIR}/tools/server/server-rt-sched.cpp LABEL behavior)
+target_include_directories(test-rt-sched PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
