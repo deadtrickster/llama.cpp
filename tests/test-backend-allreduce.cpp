@@ -485,6 +485,7 @@ static void usage(char ** argv) {
     printf("  -t <type,...>      tensor types: f32, f16, bf16 (default: all)\n");
     printf("  -s <ne,...>        number of elements per tensor (default: depends on mode)\n");
     printf("  --perf-time <ms>   target time per perf case (default: 200)\n");
+    printf("  --rpc <host:port,...> add the devices of these RPC servers\n");
     printf("  --list             list devices and exit\n\n");
     printf("Examples:\n");
     printf("  %s\n", argv[0]);
@@ -501,6 +502,7 @@ int main(int argc, char ** argv) {
     std::vector<int64_t>     sizes;
     double                   perf_time_ms = 200.0;
     bool                     list_only    = false;
+    std::vector<std::string> rpc_servers;
 
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
@@ -542,6 +544,8 @@ int main(int argc, char ** argv) {
             }
         } else if (arg == "--perf-time" && has_value) {
             perf_time_ms = std::stod(argv[++i]);
+        } else if (arg == "--rpc" && has_value) {
+            rpc_servers = split_list(argv[++i]);
         } else if (arg == "--list") {
             list_only = true;
         } else {
@@ -561,6 +565,25 @@ int main(int argc, char ** argv) {
 
     ggml_time_init();
     ggml_backend_load_all();
+
+    // RPC servers on other hosts, so the cross-host communicator can be measured without a model
+    if (!rpc_servers.empty()) {
+        ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+        typedef ggml_backend_reg_t (*add_server_t)(const char * endpoint);
+        add_server_t add_server = rpc_reg ? (add_server_t) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_add_server") : nullptr;
+        if (add_server == nullptr) {
+            fprintf(stderr, "error: RPC backend not available\n");
+            return 1;
+        }
+        for (const std::string & ep : rpc_servers) {
+            ggml_backend_reg_t reg = add_server(ep.c_str());
+            if (reg == nullptr) {
+                fprintf(stderr, "error: cannot reach RPC server %s\n", ep.c_str());
+                return 1;
+            }
+            ggml_backend_register(reg);
+        }
+    }
 
     std::vector<ggml_backend_dev_t> devs;
     if (dev_names.empty()) {
