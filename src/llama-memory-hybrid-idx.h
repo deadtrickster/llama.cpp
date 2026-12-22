@@ -124,6 +124,17 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // Most cells one sequence holds (0 = the cache size). A ubatch scores only its own sequences' pools,
+    // so this, not the cache size, bounds the reserve's pool count per sequence.
+    void     set_n_seq_cells_max(uint32_t n) { n_seq_cells_max = n; }
+    uint32_t get_n_seq_pools_max() const;
+
+    // Pools a reserve graph holds: n_seqs sequences of at most get_n_seq_pools_max() pools each.
+    uint32_t get_n_pool_reserve(uint32_t n_seqs) const;
+
+    // Pools one ubatch can re-pool: each new pool has its own rep cell.
+    uint32_t get_n_new_max() const;
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
@@ -176,6 +187,8 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    uint32_t n_seq_cells_max = 0;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
