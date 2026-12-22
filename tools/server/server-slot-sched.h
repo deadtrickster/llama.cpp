@@ -440,6 +440,17 @@ struct server_prompt_cache {
     // also collapses the size_per_token estimate that drives limit_tokens
     size_t limit_disk = 0;
 
+    // bytes in our directories that no indexed entry or open store accounts for: other keys, journals, torn
+    // records. Charged to limit_disk so the cap bounds the directory, not just what this key indexed
+    size_t  foreign_bytes   = 0;
+    int64_t t_foreign_scan  = 0;
+    // files of this model under another key whose newest file is older than this are removed; 0 = keep them
+    int64_t stale_key_seconds = 3600;
+    int     key_lock_fd     = -1;
+
+    // rescan the directories for foreign_bytes; with reap, remove stale keys of this model no live server holds
+    void scan_foreign(bool reap);
+
     // an entry with t_last_used newer than this many seconds is "active" and stays resident while older
     // entries spill first; 0 = every resident entry is active (LRU decides)
     int64_t active_seconds = 0;
