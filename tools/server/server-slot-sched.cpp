@@ -30,6 +30,8 @@
 #include <process.h>
 #define getpid _getpid
 #else
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -1994,7 +1996,133 @@ size_t server_prompt_cache::disk_size() const {
         res += packs_ckpt->stats().bytes_payload;
     }
 
-    return res;
+    return res + foreign_bytes;
+}
+
+// a cache file's key, "<tag>-<16 hex>", or "" for a name that is not one of ours
+static std::string l2_file_key(const std::string & name) {
+    static const char * kinds[] = { "l2p-", "pkp-", "pkc-", "preamble-", "lock-" };
+
+    for (const char * k : kinds) {
+        const size_t n = strlen(k);
+        if (name.compare(0, n, k) != 0) {
+            continue;
+        }
+        const size_t dash = name.find('-', n);
+        if (dash == std::string::npos || dash == n || name.size() < dash + 18) {
+            return "";
+        }
+        for (size_t i = dash + 1; i < dash + 17; ++i) {
+            if (!isxdigit((unsigned char) name[i])) {
+                return "";
+            }
+        }
+        const char end = name[dash + 17];
+        return end == '-' || end == '.' ? name.substr(n, dash + 17 - n) : "";
+    }
+    return "";
+}
+
+void server_prompt_cache::scan_foreign(bool reap) {
+    t_foreign_scan = ggml_time_us();
+
+#if !defined(_WIN32)
+    std::set<std::string> accounted;
+    for (const auto & st : states) {
+        if (st.spilled() && !st.from_peer) {
+            accounted.insert(st.spill_path);
+        }
+    }
+
+    const std::string tag = model_key.substr(0, model_key.rfind('-'));
+    const auto is_ours = [&](const std::string & key) {
+        return key == model_key || std::find(model_key_aliases.begin(), model_key_aliases.end(), key) != model_key_aliases.end();
+    };
+    const auto ends = [](const std::string & name, const char * suf) {
+        const size_t n = strlen(suf);
+        return name.size() > n && name.compare(name.size() - n, n, suf) == 0;
+    };
+
+    struct stale_key {
+        std::vector<std::string> paths;
+        size_t  bytes  = 0;
+        int64_t newest = 0;
+    };
+    std::map<std::string, stale_key> stale;
+
+    size_t foreign = 0;
+
+    for (const auto & dir : own_dirs()) {
+        std::error_code ec;
+        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string path = entry.path().string();
+            const std::string name = entry.path().filename().string();
+
+            struct stat sb;
+            if (::stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) {
+                continue;
+            }
+            const size_t bytes = (size_t) sb.st_blocks * 512;
+            const std::string key = l2_file_key(name);
+
+            if (!key.empty() && is_ours(key)) {
+                // an indexed record and an open store's packs are charged by their own accounting; a .tmp is a
+                // write in flight that lands under its final name
+                if (accounted.count(path) != 0 || ends(name, ".tmp") ||
+                    (key == model_key && ends(name, ".pack") && (name.rfind("pkp-", 0) == 0 || name.rfind("pkc-", 0) == 0))) {
+                    continue;
+                }
+            } else if (!key.empty() && key.compare(0, tag.size() + 1, tag + "-") == 0) {
+                auto & sk = stale[key];
+                sk.paths.push_back(path);
+                sk.bytes += bytes;
+                sk.newest = std::max<int64_t>(sk.newest, (int64_t) sb.st_mtime);
+                continue;
+            }
+
+            foreign += bytes;
+        }
+    }
+
+    const int64_t now = (int64_t) time(nullptr);
+
+    for (auto & [key, sk] : stale) {
+        bool gone = false;
+
+        if (reap && stale_key_seconds > 0 && now - sk.newest > stale_key_seconds) {
+            // another geometry of this model is unreadable here; it goes once nothing holds its key lock
+            const std::string lock_path = l2_join(disk_dir, "lock-" + key);
+            const int fd = ::open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
+            const bool free = fd < 0 ? errno == ENOENT : ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+
+            if (free) {
+                size_t n = 0;
+                for (const auto & path : sk.paths) {
+                    n += path != lock_path && unlink_own(path, "a stale key of this model") ? 1 : 0;
+                }
+                unlink_own(lock_path, "a stale key's lock");
+                SRV_WRN(" - L2: removed %zu file(s), %.3f GiB, of %s: this model under another key, unused for %lld s\n",
+                        n, sk.bytes / (1024.0 * 1024.0 * 1024.0), key.c_str(), (long long) (now - sk.newest));
+                gone = true;
+            }
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+
+        if (!gone) {
+            foreign += sk.bytes;
+        }
+    }
+
+    if (foreign_bytes != foreign && (foreign > foreign_bytes + (1ull << 30) || foreign + (1ull << 30) < foreign_bytes)) {
+        SRV_INF(" - L2: %.3f GiB in the cache directories are not this key's records or packs; charged to --cache-disk\n",
+                foreign / (1024.0 * 1024.0 * 1024.0));
+    }
+    foreign_bytes = foreign;
+#else
+    GGML_UNUSED(reap);
+#endif
 }
 
 // group space no record names, in either store: what a punch can give back without losing a conversation
@@ -7817,6 +7945,10 @@ size_t server_prompt_cache::n_tokens_largest_resident() const {
 // enforce the disk cap by dropping the least-recently-used spilled entries, file and all.
 // shared by update(), spill_all() and index_disk()
 void server_prompt_cache::trim_disk() {
+    if (!disk_dir.empty() && ggml_time_us() - t_foreign_scan > 60ll * 1000000) {
+        scan_foreign(/*reap*/ true);
+    }
+
     // first reap entries that have aged past reap_seconds: a spill nobody has touched for that long is dead,
     // whatever the size budget says
     if (reap_seconds > 0) {
@@ -8170,6 +8302,22 @@ void server_prompt_cache::index_disk() {
     if (disk_dir.empty()) {
         return;
     }
+
+#if !defined(_WIN32)
+    // a shared lock per key for the life of the process: scan_foreign() reaps another key only when it can take
+    // this lock exclusively, so a live server's files are never removed under it
+    if (key_lock_fd < 0) {
+        key_lock_fd = ::open(l2_join(disk_dir, "lock-" + model_key).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (key_lock_fd >= 0 && ::flock(key_lock_fd, LOCK_SH | LOCK_NB) != 0) {
+            SRV_WRN(" - L2: cannot share the key lock of %s: %s\n", model_key.c_str(), strerror(errno));
+        }
+    }
+#endif
+
+    struct scan_at_exit {
+        server_prompt_cache * c;
+        ~scan_at_exit() { c->scan_foreign(/*reap*/ true); }
+    } scan_guard { this };
 
     const std::string prefix = std::string(L2_SPILL_PREFIX) + model_key + "-";
 
@@ -8870,6 +9018,11 @@ server_prompt_cache::~server_prompt_cache() {
         l2_cv.notify_all();
         l2_thread.join();
     }
+#if !defined(_WIN32)
+    if (key_lock_fd >= 0) {
+        close(key_lock_fd);
+    }
+#endif
 }
 
 bool server_prompt_cache::contains(const server_prompt & prompt) const {
