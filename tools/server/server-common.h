@@ -1,5 +1,6 @@
 #pragma once
 
+#include "server-rt-sched.h"
 #include "common.h"
 #include "log.h"
 #include "llama.h"
@@ -658,6 +659,8 @@ struct server_prompt_cache_disk_stats {
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_metrics {
     int64_t t_start = 0;
+
+    server_rt_stats rt; // [rt-sched] per-class token rates and gaps, refreshed by the loop
 
     server_l2_wear l2_wear; // cumulative since process start, filled from the cache where the figures are read
 

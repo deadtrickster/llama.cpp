@@ -1875,6 +1875,40 @@ std::string server_task_result_metrics::to_metrics() {
                << "llamacpp:prefill_tokens_queued{priority=\"interactive\"} " << prefill_queued_interactive << "\n"
                << "llamacpp:prefill_tokens_queued{priority=\"batch\"} "       << prefill_queued_batch << "\n";
 
+    // [rt-sched] per class: tokens, a sequence's recent rate, and its gaps - per token and per emission (a
+    // speculative step emits several tokens at once, the reader sees the gap). Recorded with --rt-sched off too
+    {
+        const auto & rt = metrics.rt;
+        static const char * const cls[2] = { "interactive", "background" };
+        prometheus << "# HELP llamacpp:rt_tokens_total Generated tokens emitted, by priority class\n"
+                   << "# TYPE llamacpp:rt_tokens_total counter\n";
+        for (int c = 0; c < 2; c++) {
+            prometheus << "llamacpp:rt_tokens_total{priority=\"" << cls[c] << "\"} " << rt.tokens[c] << "\n";
+        }
+        prometheus << "# HELP llamacpp:rt_tokens_per_second One sequence's generation rate over the last 30 s, by class\n"
+                   << "# TYPE llamacpp:rt_tokens_per_second gauge\n";
+        for (int c = 0; c < 2; c++) {
+            prometheus << "llamacpp:rt_tokens_per_second{priority=\"" << cls[c] << "\"} " << rt.tps[c] << "\n";
+        }
+        prometheus << "# HELP llamacpp:rt_itl_ms Inter-token latency over the last 30 s, ms per token, by class\n"
+                   << "# TYPE llamacpp:rt_itl_ms gauge\n";
+        for (int c = 0; c < 2; c++) {
+            prometheus << "llamacpp:rt_itl_ms{priority=\"" << cls[c] << "\",quantile=\"0.5\"} "  << rt.itl_p50[c] << "\n"
+                       << "llamacpp:rt_itl_ms{priority=\"" << cls[c] << "\",quantile=\"0.95\"} " << rt.itl_p95[c] << "\n";
+        }
+        prometheus << "# HELP llamacpp:rt_gap_ms Time between two emissions of one sequence over the last 30 s, by class\n"
+                   << "# TYPE llamacpp:rt_gap_ms gauge\n";
+        for (int c = 0; c < 2; c++) {
+            prometheus << "llamacpp:rt_gap_ms{priority=\"" << cls[c] << "\",quantile=\"0.5\"} "  << rt.gap_p50[c] << "\n"
+                       << "llamacpp:rt_gap_ms{priority=\"" << cls[c] << "\",quantile=\"0.95\"} " << rt.gap_p95[c] << "\n";
+        }
+        prometheus << "# HELP llamacpp:rt_steps_total Steps while a split was possible: fast left the slow set out, full carried it, merged did not pay to split\n"
+                   << "# TYPE llamacpp:rt_steps_total counter\n"
+                   << "llamacpp:rt_steps_total{kind=\"fast\"} "   << rt.steps_fast   << "\n"
+                   << "llamacpp:rt_steps_total{kind=\"full\"} "   << rt.steps_full   << "\n"
+                   << "llamacpp:rt_steps_total{kind=\"merged\"} " << rt.steps_merged << "\n";
+    }
+
     // [l2-wear] the disk tier's bytes by what they are and by what made them be written, plus what the tier wrote
     // that no restore ever read. Cumulative from process start, so a scrape gap loses nothing, and labelled rather
     // than one name per case so a query can sum a whole axis
