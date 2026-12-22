@@ -91,6 +91,22 @@ size_t llama_max_tensor_buft_overrides() {
     return 4096;
 }
 
+// placeholders compared by address only, never dereferenced
+static int32_t llama_tp_placeholders[16];
+
+ggml_backend_buffer_type_t llama_tp_group_buft(int32_t group) {
+    GGML_ASSERT(group >= 0 && group < (int32_t) std::size(llama_tp_placeholders));
+    return reinterpret_cast<ggml_backend_buffer_type_t>(&llama_tp_placeholders[group]);
+}
+
+int32_t llama_tp_group_of_buft(ggml_backend_buffer_type_t buft) {
+    const auto * p = reinterpret_cast<const int32_t *>(buft);
+    if (p >= llama_tp_placeholders && p < llama_tp_placeholders + std::size(llama_tp_placeholders)) {
+        return (int32_t) (p - llama_tp_placeholders);
+    }
+    return -1;
+}
+
 bool llama_supports_mmap(void) {
     return llama_mmap::SUPPORTED;
 }
@@ -155,9 +171,85 @@ int64_t llama_time_us(void) {
 }
 
 // returns true on success
+// hybrid split: each tensor-parallel group becomes one meta device at the position of its first member,
+// the plain devices stay as they are, and the layers are split over the resulting list
+static bool llama_prepare_hybrid_devices(const llama_model_params & params, llama_model * model) {
+    if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+        LLAMA_LOG_ERROR("%s: tensor-parallel groups need split mode layer\n", __func__);
+        return false;
+    }
+    size_t n_devs = 0;
+    while (params.devices[n_devs]) {
+        n_devs++;
+    }
+    int32_t n_groups = 0;
+    for (size_t i = 0; i < n_devs; ++i) {
+        const int32_t g = params.device_tp_groups[i];
+        if (g < -1) {
+            LLAMA_LOG_ERROR("%s: invalid tensor-parallel group %d for device %s\n", __func__, g, ggml_backend_dev_name(params.devices[i]));
+            return false;
+        }
+        n_groups = std::max(n_groups, g + 1);
+    }
+    std::vector<std::vector<ggml_backend_dev_t>> members(n_groups);
+    for (size_t i = 0; i < n_devs; ++i) {
+        const int32_t g = params.device_tp_groups[i];
+        if (g < 0) {
+            continue;
+        }
+        ggml_backend_dev_t dev = params.devices[i];
+        if (ggml_backend_dev_buffer_type(dev) == ggml_backend_cpu_buffer_type()) {
+            LLAMA_LOG_ERROR("%s: device %s uses host memory and cannot join a tensor-parallel group\n", __func__, ggml_backend_dev_name(dev));
+            return false;
+        }
+        for (const auto & m : members) {
+            if (std::find(m.begin(), m.end(), dev) != m.end()) {
+                LLAMA_LOG_ERROR("%s: device %s is listed twice\n", __func__, ggml_backend_dev_name(dev));
+                return false;
+            }
+        }
+        members[g].push_back(dev);
+    }
+    for (int32_t g = 0; g < n_groups; ++g) {
+        if (members[g].empty()) {
+            LLAMA_LOG_ERROR("%s: tensor-parallel group %d has no devices\n", __func__, g);
+            return false;
+        }
+        auto ud = std::make_unique<llama_meta_device_get_split_state_userdata>();
+        ud->n_devices    = members[g].size();
+        ud->model        = model;
+        ud->tensor_split = nullptr;
+        ggml_backend_dev_t meta = ggml_backend_meta_device(
+            members[g].data(), members[g].size(), llama_meta_device_get_split_state, ud.get());
+        model->tp_group_ud.push_back(std::move(ud));
+        model->tp_group_devs.push_back(meta);
+        LLAMA_LOG_INFO("%s: TP%d = %s\n", __func__, g, ggml_backend_dev_name(meta));
+    }
+    std::vector<bool> placed(n_groups, false);
+    for (size_t i = 0; i < n_devs; ++i) {
+        const int32_t g = params.device_tp_groups[i];
+        if (g < 0) {
+            model->devices.push_back({false, params.devices[i]});
+        } else if (!placed[g]) {
+            placed[g] = true;
+            model->devices.push_back({true, model->tp_group_devs[g]});
+        }
+    }
+    return true;
+}
+
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
+    if (params.device_tp_groups && !params.devices) {
+        LLAMA_LOG_ERROR("%s: tensor-parallel groups need an explicit device list\n", __func__);
+        return false;
+    }
+
     // create list of devices to use with this model
-    if (params.devices) {
+    if (params.devices && params.device_tp_groups) {
+        if (!llama_prepare_hybrid_devices(params, model)) {
+            return false;
+        }
+    } else if (params.devices) {
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
             size_t n_devs = 0;
             while (params.devices[n_devs]) {
@@ -173,10 +265,12 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
             model->get_split_state_ud.n_devices = n_devs;
             model->get_split_state_ud.model = model;
+            model->get_split_state_ud.tensor_split = model->tensor_split();
             model->devices.push_back({
                 true, ggml_backend_meta_device(
                 params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
             });
+            model->tp_group_devs.push_back(model->devices.back().dev);
         } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
                 model->devices.push_back({false, *dev});
@@ -212,12 +306,14 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
 
             GGML_ASSERT(!devs.empty());
-            model->get_split_state_ud.n_devices = devs.size();
-            model->get_split_state_ud.model     = model;
+            model->get_split_state_ud.n_devices    = devs.size();
+            model->get_split_state_ud.model        = model;
+            model->get_split_state_ud.tensor_split = model->tensor_split();
             gpus.push_back({
                 true, ggml_backend_meta_device(
                 devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
             });
+            model->tp_group_devs.push_back(gpus.back().dev);
         } else {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -312,6 +408,45 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
     return true;
 }
 
+// the TP<g> placeholders become the meta buffer type of group g; a member of a group is not a device of
+// the model by itself, so a plain override to it would leave its tensors without a backend
+static bool llama_resolve_tp_overrides(const llama_model_params & params, llama_model * model, llama_model_loader & ml) {
+    if (!params.tensor_buft_overrides) {
+        return true;
+    }
+    bool any = false;
+    for (const auto * o = params.tensor_buft_overrides; o->pattern; ++o) {
+        any = any || llama_tp_group_of_buft(o->buft) >= 0;
+    }
+    if (!any && !params.device_tp_groups) {
+        return true;
+    }
+    for (const auto * o = params.tensor_buft_overrides; o->pattern; ++o) {
+        llama_model_tensor_buft_override r = *o;
+        const int32_t g = llama_tp_group_of_buft(o->buft);
+        if (g >= 0) {
+            if ((size_t) g >= model->tp_group_devs.size()) {
+                LLAMA_LOG_ERROR("%s: override %s=TP%d names a tensor-parallel group that does not exist\n", __func__, o->pattern, g);
+                return false;
+            }
+            r.buft = ggml_backend_dev_buffer_type(model->tp_group_devs[g]);
+        } else if (params.device_tp_groups && o->buft) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(o->buft);
+            for (size_t i = 0; dev && params.devices[i]; ++i) {
+                if (params.devices[i] == dev && params.device_tp_groups[i] >= 0) {
+                    LLAMA_LOG_ERROR("%s: override %s=%s targets a member of TP%d, use TP%d\n", __func__,
+                            o->pattern, ggml_backend_buft_name(o->buft), params.device_tp_groups[i], params.device_tp_groups[i]);
+                    return false;
+                }
+            }
+        }
+        model->tp_buft_overrides.push_back(r);
+    }
+    model->tp_buft_overrides.push_back({nullptr, nullptr});
+    ml.tensor_buft_overrides = model->tp_buft_overrides.data();
+    return true;
+}
+
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
@@ -326,6 +461,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         bool ok = llama_prepare_model_devices(params, model_ptr.get());
         if (!ok) {
+            return {-1, nullptr};
+        }
+        if (!llama_resolve_tp_overrides(params, model_ptr.get(), ml)) {
             return {-1, nullptr};
         }
 
