@@ -246,11 +246,22 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         std::string tensor_name = override.substr(0, pos);
         std::string buffer_type = override.substr(pos + 1);
 
+        // TP<n> is the meta device of --tp-devices group n, which only exists once the model is loaded
+        static const std::regex tp_name("TP([0-9]+)");
+        std::smatch tp_match;
+        if (std::regex_match(buffer_type, tp_match, tp_name) && std::stoi(tp_match[1].str()) < 16) {
+            static std::list<std::string> tp_overrides;
+            tp_overrides.push_back(tensor_name);
+            overrides.push_back({tp_overrides.back().c_str(), llama_tp_group_buft(std::stoi(tp_match[1].str()))});
+            continue;
+        }
+
         if (buft_list.find(buffer_type) == buft_list.end()) {
             printf("Available buffer types:\n");
             for (const auto & it : buft_list) {
                 printf("  %s\n", ggml_backend_buft_name(it.second));
             }
+            printf("  TP0, TP1, .. (groups of --tp-devices)\n");
             throw std::invalid_argument("unknown buffer type");
         }
         // keep strings alive and avoid leaking memory by storing them in a static vector
@@ -4093,6 +4104,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.devices = parse_device_list(value);
         }
     ).set_env("LLAMA_ARG_DEVICE"));
+    add_opt(common_arg(
+        {"--tp-devices"}, "<dev1,dev2,..>[;<dev3,dev4,..>]",
+        "devices that form one tensor-parallel group TP0 (repeat the flag or separate groups by ';' for TP1, ..)\n"
+        "layers are split by -ts over [TP0, TP1, .., remaining devices], -ot can place tensors on TP<n>\n"
+        "use with -sm layer and --fit off (default: none)",
+        [](common_params & params, const std::string & value) {
+            for (const auto & group : string_split<std::string>(value, ';')) {
+                auto devs = parse_device_list(group);
+                if (devs.empty() || devs.front() == nullptr) {
+                    throw std::invalid_argument("a tensor-parallel group needs at least one device");
+                }
+                devs.pop_back();
+                params.tp_groups.push_back(devs);
+            }
+        }
+    ).set_env("LLAMA_ARG_TP_DEVICES"));
     add_opt(common_arg(
         {"--list-devices"},
         "print list of available devices and exit",

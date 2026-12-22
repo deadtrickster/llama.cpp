@@ -2233,10 +2233,59 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// groups first, in --tp-devices order, then the plain devices: from --device if given, else every GPU
+void common_build_tp_devices(common_params & params) {
+    params.tp_devices.clear();
+    params.tp_device_groups.clear();
+    auto in_group = [&](ggml_backend_dev_t dev) {
+        for (const auto & grp : params.tp_groups) {
+            if (std::find(grp.begin(), grp.end(), dev) != grp.end()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (size_t g = 0; g < params.tp_groups.size(); ++g) {
+        for (ggml_backend_dev_t dev : params.tp_groups[g]) {
+            params.tp_devices.push_back(dev);
+            params.tp_device_groups.push_back((int32_t) g);
+        }
+    }
+    std::vector<ggml_backend_dev_t> plain;
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t dev : params.devices) {
+            if (dev != nullptr) {
+                plain.push_back(dev);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                plain.push_back(dev);
+            }
+        }
+    }
+    for (ggml_backend_dev_t dev : plain) {
+        if (!in_group(dev)) {
+            params.tp_devices.push_back(dev);
+            params.tp_device_groups.push_back(-1);
+        }
+    }
+    params.tp_devices.push_back(nullptr);
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
-    if (!params.devices.empty()) {
+    if (!params.tp_groups.empty()) {
+        // built once: earlier llama_model_params keep pointing into these vectors
+        if (params.tp_devices.empty()) {
+            common_build_tp_devices(params);
+        }
+        mparams.devices          = params.tp_devices.data();
+        mparams.device_tp_groups = params.tp_device_groups.data();
+    } else if (!params.devices.empty()) {
         mparams.devices = params.devices.data();
     }
 

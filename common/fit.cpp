@@ -285,6 +285,9 @@ static void common_params_fit_impl(
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
+    if (mparams->device_tp_groups != nullptr) {
+        throw common_params_fit_exception("llama_params_fit is not implemented for tensor-parallel groups (--tp-devices), abort");
+    }
     if (!tensor_buft_overrides) {
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }

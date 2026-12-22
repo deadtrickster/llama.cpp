@@ -4155,6 +4155,38 @@ common_params common_base_params_to_speculative(const common_params & params) {
     const auto & params_spec = params.speculative.draft;
     common_params result = params;
 
+    // the draft does not take the tensor-parallel groups: it layer-splits over their members and the plain
+    // devices, and each group's share of -ts is divided evenly among its members
+    if (!result.tp_groups.empty()) {
+        if (result.tp_devices.empty()) {
+            common_build_tp_devices(result);
+        }
+        std::vector<ggml_backend_dev_t> devs;
+        std::vector<float> split;
+        for (size_t g = 0; g < result.tp_groups.size(); ++g) {
+            for (ggml_backend_dev_t dev : result.tp_groups[g]) {
+                devs.push_back(dev);
+                split.push_back(params.tensor_split[g] / result.tp_groups[g].size());
+            }
+        }
+        size_t i_model = result.tp_groups.size();
+        for (size_t i = 0; i < result.tp_device_groups.size(); ++i) {
+            if (result.tp_device_groups[i] < 0) {
+                devs.push_back(result.tp_devices[i]);
+                split.push_back(i_model < 128 ? params.tensor_split[i_model] : 0.0f);
+                i_model++;
+            }
+        }
+        devs.push_back(nullptr);
+        result.devices = devs;
+        for (size_t i = 0; i < 128; ++i) {
+            result.tensor_split[i] = i < split.size() ? split[i] : 0.0f;
+        }
+        result.tp_groups.clear();
+        result.tp_devices.clear();
+        result.tp_device_groups.clear();
+    }
+
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
