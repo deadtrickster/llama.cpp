@@ -2342,6 +2342,8 @@ static void ggml_backend_meta_stats_count(bool comm_ok, const ggml_tensor * t) {
     }
 }
 
+static int64_t ggml_backend_meta_rebuild_us = 0;
+
 static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
@@ -2362,6 +2364,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         assert(needs_rebuild);
     }
 
+    const int64_t t_rebuild0 = ggml_time_us();
     if (needs_rebuild) {
         std::set<ggml_backend_buffer_t> used_buffers;
         for (int i = 0; i < cgraph->n_leafs; i++) {
@@ -2674,6 +2677,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         }
     }
 
+    ggml_backend_meta_rebuild_us += ggml_time_us() - t_rebuild0;
+
     size_t iga = 0; // i graph aux
     size_t ina = 0; // i node aux
 
@@ -2866,14 +2871,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const bool rebuild = cgraph->uid == 0 || cgraph->uid != backend_ctx->uid;
     const int64_t t0 = ggml_time_us();
     const ggml_status st = ggml_backend_meta_graph_compute_impl(backend, cgraph);
-    static int64_t n[2] = {0, 0}, us[2] = {0, 0}, nodes = 0;
+    static int64_t n[2] = {0, 0}, us[2] = {0, 0}, nodes = 0, us_build = 0;
+    us_build += rebuild ? ggml_backend_meta_rebuild_us : 0;
+    ggml_backend_meta_rebuild_us = 0;
     n[rebuild]++;
     us[rebuild] += ggml_time_us() - t0;
     nodes += cgraph->n_nodes;
     if ((n[0] + n[1]) % 500 == 0) {
-        GGML_LOG_WARN("meta stats: %lld graph computes (avg %lld nodes, %zu subgraphs), reuse %lld x %.0f us, rebuild %lld x %.0f us\n",
+        GGML_LOG_WARN("meta stats: %lld graph computes (avg %lld nodes, %zu subgraphs), reuse %lld x %.0f us, rebuild %lld x %.0f us (of it subgraph build %.0f us)\n",
             (long long) (n[0] + n[1]), (long long) (nodes / (n[0] + n[1])), backend_ctx->n_subgraphs,
-            (long long) n[0], n[0] ? (double) us[0] / n[0] : 0.0, (long long) n[1], n[1] ? (double) us[1] / n[1] : 0.0);
+            (long long) n[0], n[0] ? (double) us[0] / n[0] : 0.0, (long long) n[1], n[1] ? (double) us[1] / n[1] : 0.0, n[1] ? (double) us_build / n[1] : 0.0);
     }
     return st;
 }
