@@ -45,12 +45,14 @@ public:
 
     // reads every piece. a staged piece is handed to deliver(piece, data, stage) on the calling thread; reuse(stage)
     // is called before a stage is read into again. stages: n_stages() buffers of stage_size() + mem_align() bytes,
-    // or empty to have them allocated here. returns false when progress() asks to stop
+    // or empty to have them allocated here. deliver_mt: deliver may run on any thread, concurrently.
+    // returns false when progress() asks to stop
     bool run(const std::vector<llama_par_piece> & pieces,
              const std::function<void(const llama_par_piece &, const uint8_t *, int)> & deliver,
              const std::function<void(int)> & reuse,
              const std::vector<uint8_t *> & stages,
-             const std::function<bool(uint64_t)> & progress);
+             const std::function<bool(uint64_t)> & progress,
+             bool deliver_mt);
 
     struct impl;
 

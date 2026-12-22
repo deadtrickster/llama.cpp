@@ -2224,7 +2224,8 @@ bool llama_model_loader::load_parallel(
         }
     };
 
-    bool ok = reader->run(pieces, deliver, reuse, stages, progress);
+    // host copies are thread-safe; async uploads go to one stream in order with their events
+    bool ok = reader->run(pieces, deliver, reuse, stages, progress, !any_upload);
 
     // the rest go one tensor at a time: read in parallel into one staging buffer, then one set_tensor
     ggml_backend_buffer_ptr whole_buf;
@@ -2254,7 +2255,7 @@ bool llama_model_loader::load_parallel(
             const uint64_t d = std::min(extra, got);
             extra -= d;
             return progress(got - d);
-        });
+        }, true);
         if (ok) {
             ggml_backend_tensor_set(j.t, base + (j.w->offs - a0), 0, n);
         }

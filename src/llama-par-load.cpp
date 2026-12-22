@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -49,6 +50,7 @@ struct slot {
     uint64_t  a_len = 0;
     uint8_t * buf   = nullptr;
     int64_t   res   = 0;
+    bool      delivered = false;
 };
 
 // blocking reads on worker threads, for kernels or sandboxes that refuse io_uring
@@ -60,6 +62,7 @@ struct pread_pool {
     std::vector<slot> *      slots = nullptr;
     size_t                   align = 1;
     bool                     stop  = false;
+    std::function<void(int)> post; // runs on the worker after the read, set between runs only
 
     pread_pool(int n, std::vector<slot> * s, size_t a) : slots(s), align(a) {
         for (int i = 0; i < n; ++i) {
@@ -105,6 +108,9 @@ struct pread_pool {
                 }
             }
             s.res = (int64_t) got;
+            if (post) {
+                post(id);
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 done.push_back(id);
@@ -138,7 +144,8 @@ struct llama_par_reader::impl {
     size_t mem_align = 1;
     size_t chunk     = 0;
     int    qd        = 1;
-    const char * io_name = "pread pool";
+    int    io_env = 0;
+    bool   use_ring = false;
 
     std::vector<slot> slots;
     std::unique_ptr<pread_pool> pool;
@@ -218,7 +225,7 @@ struct llama_par_reader::impl {
 
     void submit(int id) {
 #if defined(LLAMA_URING_SUPPORTED)
-        if (ring) {
+        if (use_ring) {
             const slot & s = slots[id];
             if (!ring->prep_read(s.fd, s.buf, (unsigned) s.a_len, s.a_off, (uint64_t) id)) {
                 GGML_ABORT("[par-load] io_uring submission ring is full");
@@ -233,7 +240,7 @@ struct llama_par_reader::impl {
     void wait(unsigned queued, std::vector<int> & out) {
         out.clear();
 #if defined(LLAMA_URING_SUPPORTED)
-        if (ring) {
+        if (use_ring) {
             GGML_UNUSED(queued);
             // everything prepared and not yet taken by the kernel is submitted, so a refused submission is retried
             for (;;) {
@@ -302,6 +309,7 @@ std::unique_ptr<llama_par_reader> llama_par_reader::create(const std::vector<std
         p.mem_align = 1;
     }
     p.slots.resize(p.qd);
+    p.io_env = env.io;
 
 #if defined(LLAMA_URING_SUPPORTED)
     if (env.io != 2) {
@@ -311,20 +319,12 @@ std::unique_ptr<llama_par_reader> llama_par_reader::create(const std::vector<std
         }
         auto ring = std::make_unique<llama_uring>();
         if (ring->init(n)) {
-            p.ring    = std::move(ring);
-            p.io_name = "io_uring";
+            p.ring = std::move(ring);
         } else {
             LLAMA_LOG_WARN("[par-load] io_uring is unavailable (%s), using the pread pool\n", strerror(errno));
         }
     }
 #endif
-    if (!p.pool
-#if defined(LLAMA_URING_SUPPORTED)
-            && !p.ring
-#endif
-            ) {
-        p.pool = std::make_unique<pread_pool>(p.qd, &p.slots, p.align);
-    }
     return r;
 }
 
@@ -335,7 +335,7 @@ size_t llama_par_reader::mem_align()  const { return p->mem_align; }
 size_t llama_par_reader::chunk()      const { return p->chunk; }
 int    llama_par_reader::n_stages()   const { return p->qd; }
 size_t llama_par_reader::stage_size() const { return p->chunk + 2*p->align; }
-const char * llama_par_reader::io_name() const { return p->io_name; }
+const char * llama_par_reader::io_name() const { return p->use_ring ? "io_uring" : "pread pool"; }
 
 bool llama_par_reader::direct_ok(uint64_t off, uint64_t len, const void * dst) const {
     const size_t a = p->align;
@@ -346,8 +346,36 @@ bool llama_par_reader::run(const std::vector<llama_par_piece> & pieces,
         const std::function<void(const llama_par_piece &, const uint8_t *, int)> & deliver,
         const std::function<void(int)> & reuse,
         const std::vector<uint8_t *> & stages_in,
-        const std::function<bool(uint64_t)> & progress) {
+        const std::function<bool(uint64_t)> & progress,
+        bool deliver_mt) {
     impl & s = *p;
+    // a thread-safe deliver runs on the pool workers: host copies, and the page faults of fresh destination
+    // memory, then spread over all of them instead of the one thread reaping the ring
+#if defined(LLAMA_URING_SUPPORTED)
+    s.use_ring = s.ring && (s.io_env == 1 || (s.io_env == 0 && !deliver_mt));
+#endif
+    if (!s.use_ring && !s.pool) {
+        s.pool = std::make_unique<pread_pool>(s.qd, &s.slots, s.align);
+    }
+    const bool post = !s.use_ring && deliver_mt;
+    if (!s.use_ring) {
+        s.pool->post = nullptr;
+        if (post) {
+            s.pool->post = [&](int id) {
+                slot & sl = s.slots[id];
+                const llama_par_piece & pc = pieces[sl.piece];
+                const uint64_t head = pc.off - sl.a_off;
+                const uint64_t need = head + (pc.dst ? pc.need : pc.len);
+                if (sl.res < 0 || (uint64_t) sl.res < need) {
+                    s.finish_sync(sl, need);
+                }
+                if (!pc.dst) {
+                    deliver(pc, sl.buf + head, sl.stage);
+                }
+                sl.delivered = true;
+            };
+        }
+    }
     const size_t a  = s.align;
     const int    qd = s.qd;
 
@@ -413,6 +441,7 @@ bool llama_par_reader::run(const std::vector<llama_par_piece> & pieces,
                 sl.buf   = stages[stage];
             }
             sl.res = 0;
+            sl.delivered = false;
             s.submit(id);
             ++next;
             ++inflight;
@@ -424,11 +453,15 @@ bool llama_par_reader::run(const std::vector<llama_par_piece> & pieces,
             const llama_par_piece & pc = pieces[sl.piece];
             const uint64_t head = pc.off - sl.a_off;
             const uint64_t need = head + (pc.dst ? pc.need : pc.len);
-            if (sl.res < 0 || (uint64_t) sl.res < need) {
-                s.finish_sync(sl, need);
+            if (!sl.delivered) {
+                if (sl.res < 0 || (uint64_t) sl.res < need) {
+                    s.finish_sync(sl, need);
+                }
+                if (!pc.dst) {
+                    deliver(pc, sl.buf + head, sl.stage);
+                }
             }
             if (!pc.dst) {
-                deliver(pc, sl.buf + head, sl.stage);
                 free_stages.push_back(sl.stage);
             }
             free_slots.push_back(id);
@@ -438,6 +471,9 @@ bool llama_par_reader::run(const std::vector<llama_par_piece> & pieces,
                 stop = true;
             }
         }
+    }
+    if (s.pool) {
+        s.pool->post = nullptr;
     }
     return !stop;
 }
@@ -459,7 +495,7 @@ const char * llama_par_reader::io_name() const { return ""; }
 bool llama_par_reader::direct_ok(uint64_t, uint64_t, const void *) const { return false; }
 bool llama_par_reader::run(const std::vector<llama_par_piece> &,
         const std::function<void(const llama_par_piece &, const uint8_t *, int)> &,
-        const std::function<void(int)> &, const std::vector<uint8_t *> &, const std::function<bool(uint64_t)> &) {
+        const std::function<void(int)> &, const std::vector<uint8_t *> &, const std::function<bool(uint64_t)> &, bool) {
     return false;
 }
 
