@@ -966,7 +966,7 @@ struct common_params {
     // is what the pool did before these flags
     int32_t state_buf_pool_max_mib = 0;  // pooled bytes above N MiB are unmapped back to the OS
     int32_t slots_live_ms          = 0;  // [fast-read] rebuild the /slots fallback snapshot at most every N ms, 0 = every pass
-    int32_t state_buf_pool_idle_s  = 0;  // a slab untouched for N seconds is unmapped whatever the cap
+    int32_t state_buf_pool_idle_s  = 300; // a slab untouched for N seconds is unmapped whatever the cap
 
     // llama-connect params
     bool        server_connect      = false;

@@ -10964,18 +10964,57 @@ private:
                     }
                 }
                 const size_t owned = cache_mapped + slot_ckpt + seq_ckpt; // may exceed live: a slot and the cache can share a checkpoint payload
-                const struct mallinfo2 mi = mallinfo2();
+                struct mallinfo2 mi = mallinfo2();
                 const double G = 1024.0 * 1024.0 * 1024.0;
+
+                // free arena chunks stay resident until trimmed: every HTTP thread gets an arena, and glibc only
+                // trims the top of each. LLAMA_SERVER_MALLOC_TRIM_MIB sets the threshold, 0 = off
+                static const size_t trim_at = [] {
+                    if (const char * v = std::getenv("LLAMA_SERVER_MALLOC_TRIM_MIB")) {
+                        return (size_t) std::strtoull(v, nullptr, 10) << 20;
+                    }
+                    return (size_t) 512 << 20;
+                }();
+                double trimmed = 0.0;
+                if (trim_at > 0 && mi.fordblks > trim_at) {
+                    const size_t before = rss;
+                    malloc_trim(0);
+                    mi = mallinfo2();
+                    if (FILE * f = fopen("/proc/self/statm", "r")) {
+                        long pages = 0, res = 0;
+                        if (fscanf(f, "%ld %ld", &pages, &res) == 2) {
+                            rss = (size_t) res * (size_t) sysconf(_SC_PAGESIZE);
+                        }
+                        fclose(f);
+                    }
+                    trimmed = before > rss ? (before - rss) / G : 0.0;
+                }
+
+                // RSS the figures above do not own: ROCr/CUDA pinned host memory is shared anonymous (RssShmem),
+                // locked pages are the state slabs, swapped pages are not in RSS at all
+                size_t st_anon = 0, st_shmem = 0, st_lck = 0, st_swap = 0;
+                if (FILE * f = fopen("/proc/self/status", "r")) {
+                    char line[256];
+                    while (fgets(line, sizeof(line), f)) {
+                        size_t kib = 0;
+                        if (sscanf(line, "RssAnon: %zu kB", &kib) == 1) { st_anon = kib << 10; }
+                        else if (sscanf(line, "RssShmem: %zu kB", &kib) == 1) { st_shmem = kib << 10; }
+                        else if (sscanf(line, "VmLck: %zu kB", &kib) == 1) { st_lck = kib << 10; }
+                        else if (sscanf(line, "VmSwap: %zu kB", &kib) == 1) { st_swap = kib << 10; }
+                    }
+                    fclose(f);
+                }
                 // the MiB tail is the same numbers at the resolution a small tier is read at
                 // the mover's staging is host RAM held for reads in flight: counted here so it cannot grow unseen
                 const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
-                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu\n",
+                SRV_INF("[mem] rss %.1f GiB | state bufs in use %.1f GiB in %zu (cache %.1f [%zu of %zu entries resident, %.1f state + %.1f checkpoints, %.1f held and on no file in %zu of a %.1f MiB budget], slot checkpoints %.1f in %zu, registry checkpoints %.1f in %zu over %zu sequences, other %.1f), pooled %.1f GiB in %zu | sequence copies %.1f GiB | staging %.1f MiB (peak %.1f) | glibc heap in use %.1f, free %.1f, mmapped %.1f GiB (trimmed %.1f) | anon %.1f, shmem %.1f, locked %.1f, swap %.1f GiB | MiB: rss %zu, live %zu, cache %zu, pooled %zu, staging %zu, cache data %zu, cache ckpt %zu, cache entries %zu, cache resident %zu, cache held %zu, cache held entries %zu, cache budget %zu\n",
                         rss / G, live / G, n_live, cache_mapped / G, cache_n_res, cache_n, cache_data / G, cache_ckpt / G,
                         cache_held / G, n_held, prompt_cache ? prompt_cache->limit_size / (1024.0 * 1024.0) : 0.0,
                         slot_ckpt / G, n_slot_ckpt, seq_ckpt / G, n_seq_ckpt, seqs.size(),
                         (live > owned ? live - owned : 0) / G, pooled / G, n_pooled,
                         seq_copies / G, staging / (1024.0 * 1024.0), prompt_cache ? prompt_cache->stage_bytes_peak.load() / (1024.0 * 1024.0) : 0.0,
-                        mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G,
+                        mi.uordblks / G, mi.fordblks / G, mi.hblkhd / G, trimmed,
+                        st_anon / G, st_shmem / G, st_lck / G, st_swap / G,
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0);
