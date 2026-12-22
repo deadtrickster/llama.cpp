@@ -192,7 +192,7 @@ if [[ $MODE == all || $MODE == tp2 ]]; then
     log "phase tp2: rpc-server on both boxes, -sm tensor"
     start_rpc
     bounded 60 "$BIN/llama-server" --rpc "$rpc" --list-devices 2>/dev/null | tee "$OUT/devices.txt"
-    devs=$(grep -oE '^ *RPC[0-9]+\[[^]]+\]' "$OUT/devices.txt" | tr -d ' ' | paste -sd, -)
+    devs=$(grep -oE '^ *RPC[0-9]+:' "$OUT/devices.txt" | tr -d ' :' | paste -sd, - || true)
     [[ -n $devs ]] || devs=RPC0,RPC1
     log "devices $devs"
     launch tp2 --rpc "$rpc" --device "$devs" --split-mode tensor
