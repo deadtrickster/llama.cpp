@@ -679,7 +679,8 @@ void ggml_backend_tensor_get_2d(const struct ggml_tensor * tensor, void * data, 
 // copy through it faults with nothing to say where, a CPU one reads whatever is there. Name both when it does.
 static void ggml_backend_tensor_check_buffer(const char * dir, const struct ggml_tensor * t, size_t offset, size_t size) {
     ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
-    if (buf == NULL) {
+    // a meta buffer hands out placeholder addresses, not offsets into its base
+    if (buf == NULL || ggml_backend_buffer_is_meta(buf)) {
         return;
     }
 
@@ -759,7 +760,8 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
     }
 
     size_t base_offset = 0, size = 0, stride_tensor = 0, stride_data = 0;
-    if (ggml_backend_tensor_batch_is_2d(tensors, offsets, sizes, data_offsets, n_tensors,
+    // the 2d merge compares data addresses, which a meta buffer does not lay out contiguously
+    if (!ggml_backend_buffer_is_meta(buf) && ggml_backend_tensor_batch_is_2d(tensors, offsets, sizes, data_offsets, n_tensors,
                 &base_offset, &size, &stride_tensor, &stride_data)) {
         ggml_backend_tensor_set_2d(tensors[0], data_ptrs[0], base_offset, size,
                 n_tensors, stride_tensor, stride_data);
@@ -834,7 +836,8 @@ void ggml_backend_tensor_get_n(const struct ggml_tensor * const * tensors, void 
     }
 
     size_t base_offset = 0, size = 0, stride_tensor = 0, stride_data = 0;
-    if (ggml_backend_tensor_batch_is_2d(tensors, offsets, sizes, data_offsets, n_tensors,
+    // the 2d merge compares data addresses, which a meta buffer does not lay out contiguously
+    if (!ggml_backend_buffer_is_meta(buf) && ggml_backend_tensor_batch_is_2d(tensors, offsets, sizes, data_offsets, n_tensors,
                 &base_offset, &size, &stride_tensor, &stride_data)) {
         ggml_backend_tensor_get_2d(tensors[0], data_ptrs[0], base_offset, size,
                 n_tensors, stride_tensor, stride_data);
