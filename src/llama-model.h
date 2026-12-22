@@ -712,9 +712,13 @@ struct llama_device {
 struct llama_meta_device_get_split_state_userdata {
     size_t                     n_devices;
     const struct llama_model * model;
+    const float              * tensor_split; // within the meta device, nullptr = even
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
+
+// group of a llama_tp_group_buft placeholder, -1 for a real buffer type
+int32_t llama_tp_group_of_buft(ggml_backend_buffer_type_t buft);
 
 struct llama_prec_policy {
     // the key is the weight tensor `res->src[0]`, stores the recommended accumulation type of the op
@@ -1058,6 +1062,16 @@ struct llama_model {
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
+
+    // one per tensor-parallel group of a hybrid split, the meta devices keep pointers to them
+    std::vector<std::unique_ptr<llama_meta_device_get_split_state_userdata>> tp_group_ud;
+    std::vector<ggml_backend_dev_t> tp_group_devs; // meta device of each group, by group index
+
+    // tensor_buft_overrides with the TP<g> placeholders resolved
+    std::vector<llama_model_tensor_buft_override> tp_buft_overrides;
+
+    bool has_meta_device() const;
+    bool dev_is_meta(ggml_backend_dev_t dev) const;
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;

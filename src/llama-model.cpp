@@ -1092,7 +1092,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     split_state.axis = tc.axis;
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
-        const float * tensor_split = ud->model->tensor_split();
+        const float * tensor_split = ud->tensor_split;
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
         for (size_t j = 0; j < ud->n_devices; j++) {
@@ -1611,7 +1611,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
     pimpl->has_device_tensor_overrides = false;
     for (const auto * o = params.tensor_buft_overrides; o && o->pattern; ++o) {
-        if (o->buft == nullptr || !ggml_backend_buft_is_host(o->buft)) {
+        if (o->buft == nullptr || llama_tp_group_of_buft(o->buft) >= 0 || !ggml_backend_buft_is_host(o->buft)) {
             pimpl->has_device_tensor_overrides = true;
         }
     }
@@ -2355,7 +2355,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
         // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR || params.device_tp_groups != nullptr) {
             throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for models with Hadamard-folded weights (prism.hadamard), use -sm layer");
         }
 
@@ -2855,6 +2855,14 @@ const float * llama_model::tensor_split() const {
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : llama_model_n_layer_offload(this) + 1;
+}
+
+bool llama_model::has_meta_device() const {
+    return std::any_of(devices.begin(), devices.end(), [](const llama_device & d) { return d.is_meta; });
+}
+
+bool llama_model::dev_is_meta(ggml_backend_dev_t dev) const {
+    return std::find(tp_group_devs.begin(), tp_group_devs.end(), dev) != tp_group_devs.end();
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -3503,6 +3511,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 llama_model_params llama_model_default_params() {
     llama_model_params result = {
         /*.devices                     =*/ nullptr,
+        /*.device_tp_groups            =*/ nullptr,
         /*.tensor_buft_overrides       =*/ nullptr,
         /*.n_gpu_layers                =*/ -1,
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
