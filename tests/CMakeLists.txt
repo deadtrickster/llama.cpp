@@ -483,6 +483,8 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-ops.cpp)
 
 llama_build_and_test(test-meta-async-segments.cpp LINK ggml)
+llama_build_and_test(test-meta-graph-cache.cpp LINK ggml)
+target_include_directories(test-meta-graph-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
