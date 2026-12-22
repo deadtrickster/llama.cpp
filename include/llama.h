@@ -333,6 +333,10 @@ extern "C" {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
 
+        // NULL, or one entry per entry of devices: -1 for a plain device, g >= 0 to join tensor-parallel group g
+        // each group becomes one meta device at the position of its first member, layers are split over the result
+        const int32_t * device_tp_groups;
+
         // NULL-terminated list of buffer types to use for tensors that match a pattern
         const struct llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -580,6 +584,9 @@ extern "C" {
     LLAMA_API size_t llama_max_devices(void);
     LLAMA_API size_t llama_max_parallel_sequences(void);
     LLAMA_API size_t llama_max_tensor_buft_overrides(void);
+
+    // placeholder buffer type "TP<group>" for tensor_buft_overrides, resolved to the group's meta device at load
+    LLAMA_API ggml_backend_buffer_type_t llama_tp_group_buft(int32_t group);
 
     LLAMA_API bool llama_supports_mmap       (void);
     LLAMA_API bool llama_supports_mlock      (void);
