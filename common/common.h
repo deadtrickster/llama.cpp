@@ -758,6 +758,7 @@ struct common_params {
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
     int32_t cache_reap_seconds   = 0;    // reap spilled entries idle longer than N seconds from disk (0 = size-only)
+    int32_t cache_stale_key_seconds = 3600; // remove this model's files under another key once idle this long (0 = keep)
     // -1 = auto: on only where a snapshot of this model can be priced, which means row groups; a whole-state
     // snapshot writes (N/wt + 1)/2 times the final state, so auto declines that form rather than pay it.
     // 0 = write-through off, which is the default: a conversation is written when it leaves its seat, not every

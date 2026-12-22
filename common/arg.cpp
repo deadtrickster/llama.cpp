@@ -2083,6 +2083,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_REAP_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-stale-key-seconds"}, "N",
+        string_format("[l2-spill] files of this model under another key (an older geometry or build) whose newest "
+            "file is older than N seconds are removed from the cache directories; files no record or store of this "
+            "key accounts for are charged to --cache-disk. 0 = never remove (default: %d)", params.cache_stale_key_seconds),
+        [](common_params & params, int value) {
+            params.cache_stale_key_seconds = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_STALE_KEY_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-wt-tokens"}, "N",
         string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
             "past the last written point, so the KV reaches disk during the request instead of at eviction. "

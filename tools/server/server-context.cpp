@@ -3481,6 +3481,7 @@ private:
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
+            prompt_cache->stale_key_seconds = params_base.cache_stale_key_seconds;
             // write-through is inert without a disk tier: the writer has nowhere to write. -1 means auto: the
             // boundary is priced from the first grouped snapshot's own sizes, and a start value keeps the cadence
             // from being every group until then. Auto with no row groups writes nothing at all
