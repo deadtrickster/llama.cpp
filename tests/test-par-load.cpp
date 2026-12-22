@@ -1,8 +1,9 @@
 // loads a model the way llama-server does with --load-mode none and prints a hash of every tensor and of the logits
 // of a short prompt; run it with LLAMA_LOAD_PARALLEL unset and set, and diff the output
 //
-// usage: test-par-load <model.gguf> [repack]
+// usage: test-par-load <model.gguf> [repack] [gpu] [lazy]
 //   repack: extra buffer types on, so repacked tensors take the one-set_tensor path; only the logits are comparable
+//   gpu: all layers offloaded (-ngl all); lazy: --lazy-mode on
 
 #include "llama.h"
 #include "../src/llama-model.h"
@@ -35,14 +36,20 @@ static uint64_t hash64(const uint8_t * p, size_t n) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <model.gguf> [repack]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model.gguf> [repack] [gpu] [lazy]\n", argv[0]);
         return 1;
     }
-    const bool repack = argc > 2 && strcmp(argv[2], "repack") == 0;
+    bool repack = false, gpu = false, lazy = false;
+    for (int i = 2; i < argc; ++i) {
+        repack |= strcmp(argv[i], "repack") == 0;
+        gpu    |= strcmp(argv[i], "gpu") == 0;
+        lazy   |= strcmp(argv[i], "lazy") == 0;
+    }
 
     llama_backend_init();
     auto mp = llama_model_default_params();
-    mp.n_gpu_layers    = 0;
+    mp.n_gpu_layers    = gpu ? -1 : 0;
+    mp.lazy_mode       = lazy ? LLAMA_LAZY_MODE_ON : LLAMA_LAZY_MODE_OFF;
     mp.load_mode       = LLAMA_LOAD_MODE_NONE;
     mp.use_extra_bufts = repack;
 
@@ -62,27 +69,27 @@ int main(int argc, char ** argv) {
         std::vector<std::thread> th;
         for (int k = 0; k < nt; ++k) {
             th.emplace_back([&, k] {
-                std::vector<uint8_t> buf;
                 for (size_t i = k; i < tbn.size(); i += nt) {
                     ggml_tensor * t = tbn[i].second;
                     const size_t n = ggml_nbytes(t);
-                    if (!t->buffer) {
-                        continue;
+                    // device tensors are read back on the main thread below
+                    if (t->buffer && t->data && ggml_backend_buffer_is_host(t->buffer)) {
+                        h[i] = hash64((const uint8_t *) t->data, n);
                     }
-                    const uint8_t * p;
-                    if (ggml_backend_buffer_is_host(t->buffer)) {
-                        p = (const uint8_t *) t->data;
-                    } else {
-                        buf.resize(n);
-                        ggml_backend_tensor_get(t, buf.data(), 0, n);
-                        p = buf.data();
-                    }
-                    h[i] = hash64(p, n);
                 }
             });
         }
         for (auto & t : th) {
             t.join();
+        }
+        std::vector<uint8_t> buf;
+        for (size_t i = 0; i < tbn.size(); ++i) {
+            ggml_tensor * t = tbn[i].second;
+            if (t->buffer && t->data && !ggml_backend_buffer_is_host(t->buffer)) {
+                buf.resize(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+                h[i] = hash64(buf.data(), buf.size());
+            }
         }
         for (size_t i = 0; i < tbn.size(); ++i) {
             printf("T %s %016" PRIx64 "\n", tbn[i].first.c_str(), h[i]);
