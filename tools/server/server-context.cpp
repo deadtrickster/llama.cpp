@@ -15536,6 +15536,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
     json props = {
         { "default_generation_settings", default_generation_settings_for_props },
         { "total_slots",                 params.n_parallel },
+        // seats are added on demand up to --parallel-max, so total_slots alone under-reports capacity
+        { "parallel_max",                params.n_parallel_max > 0 ? std::max(params.n_parallel_max, params.n_parallel) : params.n_parallel },
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
