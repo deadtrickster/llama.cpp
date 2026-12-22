@@ -40,12 +40,12 @@ exec > >(tee -a "$OUT/run.log") 2>&1
 log() { printf '%s %s\n' "$(date +%T)" "$*"; }
 peer() { ssh -n -o BatchMode=yes "$PEER" "$@"; }
 
-[[ -x $BIN/llama-server && -x $BIN/rpc-server ]] || {
-    echo "missing $BIN/llama-server or rpc-server" >&2
+[[ -x $BIN/llama-server && -x $BIN/ggml-rpc-server ]] || {
+    echo "missing $BIN/llama-server or ggml-rpc-server" >&2
     exit 1
 }
-peer test -x "$BIN/rpc-server" || {
-    echo "missing $BIN/rpc-server on $PEER (rsync the build)" >&2
+peer test -x "$BIN/ggml-rpc-server" || {
+    echo "missing $BIN/ggml-rpc-server on $PEER (rsync the build)" >&2
     exit 1
 }
 
@@ -159,8 +159,8 @@ fi
 
 if [[ $MODE == all || $MODE == tp2 ]]; then
     log "phase tp2: rpc-server on both boxes, -sm tensor"
-    peer "mkdir -p ~/logs; nohup env ${GGML_ENV[*]@Q} ${NCCL_ENV[*]@Q} $BIN/rpc-server -H $R1 -p $RPC_PORT >~/logs/tp2-rpc1.log 2>&1 & echo \$! >~/logs/tp2-rpc1.pid"
-    env "${GGML_ENV[@]}" "${NCCL_ENV[@]}" "$BIN/rpc-server" -H "$R0" -p "$RPC_PORT" >"$OUT/rpc0.log" 2>&1 &
+    peer "mkdir -p ~/logs; nohup env ${GGML_ENV[*]@Q} ${NCCL_ENV[*]@Q} $BIN/ggml-rpc-server -H $R1 -p $RPC_PORT >~/logs/tp2-rpc1.log 2>&1 & echo \$! >~/logs/tp2-rpc1.pid"
+    env "${GGML_ENV[@]}" "${NCCL_ENV[@]}" "$BIN/ggml-rpc-server" -H "$R0" -p "$RPC_PORT" >"$OUT/rpc0.log" 2>&1 &
     pids+=($!)
     sleep 5
     rpc="$R0:$RPC_PORT,$R1:$RPC_PORT"
