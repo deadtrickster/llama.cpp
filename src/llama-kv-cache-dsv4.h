@@ -166,6 +166,14 @@ public:
 
     uint32_t get_n_seq_max() const;
 
+    // [ub-depth] LLAMA_DSV4_UB_DEPTH=D: past depth D a ubatch halves until tokens x depth <= n_ubatch x D, so the
+    // [n_comp, n_tokens] masks and indexer scores of a deep seat stay the size of a D-deep full ubatch. 0 = off
+    uint32_t ubatch_for_depth(uint32_t n_ubatch, int64_t depth) const;
+    // the smallest ubatch a full-depth seat runs with, which the reserve must also cover
+    uint32_t get_ub_full_depth() const;
+    // reserve-time compressed rows for a ubatch of n_tokens: the deepest view such a ubatch can reach
+    uint32_t reserve_comp_n_kv(uint32_t comp_size, uint32_t ratio, uint32_t n_tokens) const;
+
     // copy the sources into their mirrors after a state read
     void refill_comp_mirrors();
 
@@ -177,6 +185,11 @@ private:
 
     const uint32_t n_seq_max;
     const uint32_t n_rs_seq;
+
+    // [ub-depth] tokens per stream, the configured ubatch and the depth cap (0 = off)
+    uint32_t kv_size_tok = 0;
+    uint32_t n_ubatch_cfg = 0;
+    uint32_t ub_depth = 0;
 
     std::vector<uint32_t> rs_idx;
 

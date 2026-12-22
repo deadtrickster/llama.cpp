@@ -1258,6 +1258,17 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     GGML_UNUSED(unified);
 
+    kv_size_tok  = kv_size;
+    n_ubatch_cfg = n_ubatch;
+    if (const char * e = getenv("LLAMA_DSV4_UB_DEPTH")) {
+        const long long d = atoll(e);
+        if (d > 0 && (uint64_t) d < kv_size && n_ubatch > 0) {
+            ub_depth = (uint32_t) d;
+            LLAMA_LOG_INFO("%s: ub-depth %u: past it a ubatch halves (%u tokens at %u deep), compute sized for %u x %u\n",
+                    __func__, ub_depth, get_ub_full_depth(), kv_size, n_ubatch, ub_depth);
+        }
+    }
+
     // Keep DSV4 KV/state streams per sequence even when public KV mode is unified.
     const bool unified_raw = false;
 
@@ -1520,6 +1531,15 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
                 std::move(ubatches),
                 std::move(ubatches_raw));
     };
+
+    // [ub-depth] the deepest position this batch reaches decides its ubatch size
+    if (ub_depth > 0) {
+        llama_pos depth = 0;
+        for (uint32_t s = 0; s < std::min<uint32_t>(n_seq_max, LLAMA_MAX_SEQ); ++s) {
+            depth = std::max(depth, balloc.seq_pos_max(s) + 1);
+        }
+        n_ubatch = ubatch_for_depth(n_ubatch, depth);
+    }
 
     // Independent sequences can share an equal-length ubatch.
     // Coupled sequence sets still serialize until
@@ -1833,6 +1853,34 @@ int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
 
 uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
     return n_seq_max;
+}
+
+static constexpr uint32_t DSV4_UB_DEPTH_MIN = 256;
+
+uint32_t llama_kv_cache_dsv4::ubatch_for_depth(uint32_t n_ubatch, int64_t depth) const {
+    if (ub_depth == 0 || depth <= (int64_t) ub_depth) {
+        return n_ubatch;
+    }
+    // halving keeps every full-ubatch boundary a boundary, which checkpoint placement relies on
+    const uint64_t budget = (uint64_t) n_ubatch_cfg*ub_depth;
+    uint32_t n = n_ubatch;
+    while (n > DSV4_UB_DEPTH_MIN && (uint64_t) n*(uint64_t) depth > budget) {
+        n /= 2;
+    }
+    return std::max<uint32_t>(1, n);
+}
+
+uint32_t llama_kv_cache_dsv4::get_ub_full_depth() const {
+    return ubatch_for_depth(n_ubatch_cfg, kv_size_tok);
+}
+
+uint32_t llama_kv_cache_dsv4::reserve_comp_n_kv(uint32_t comp_size, uint32_t ratio, uint32_t n_tokens) const {
+    if (ub_depth == 0 || n_tokens == 0 || n_tokens <= get_ub_full_depth()) {
+        return comp_size;
+    }
+    const uint64_t depth = (uint64_t) n_ubatch_cfg*ub_depth/n_tokens;
+    const uint64_t rows  = GGML_PAD((depth + std::max<uint32_t>(1, ratio) - 1)/std::max<uint32_t>(1, ratio), 256u);
+    return (uint32_t) std::min<uint64_t>(comp_size, std::max<uint64_t>(rows, 256));
 }
 
 uint32_t llama_kv_cache_dsv4::get_n_rs_seq() const {
@@ -2427,7 +2475,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
 
     reserve_plan_csa = dsv4_build_reserve_comp_plan(
             ubatch, csa_state->get_ratio(), csa_state->is_overlap(),
-            csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq());
+            csa_state->get_state_size(), kv->reserve_comp_n_kv(get_csa()->get_n_kv(), csa_state->get_ratio(), ubatch.n_tokens),
+            csa_state->get_n_stream(), csa_state->get_n_rs_seq());
 
     return reserve_plan_csa;
 }
@@ -2441,7 +2490,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
 
     reserve_plan_hca = dsv4_build_reserve_comp_plan(
             ubatch, hca_state->get_ratio(), hca_state->is_overlap(),
-            hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq());
+            hca_state->get_state_size(), kv->reserve_comp_n_kv(get_hca()->get_n_kv(), hca_state->get_ratio(), ubatch.n_tokens),
+            hca_state->get_n_stream(), hca_state->get_n_rs_seq());
 
     return reserve_plan_hca;
 }
@@ -2455,7 +2505,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
 
     reserve_plan_lid = dsv4_build_reserve_comp_plan(
             ubatch, lid_state->get_ratio(), lid_state->is_overlap(),
-            lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq());
+            lid_state->get_state_size(), kv->reserve_comp_n_kv(get_lid()->get_n_kv(), lid_state->get_ratio(), ubatch.n_tokens),
+            lid_state->get_n_stream(), lid_state->get_n_rs_seq());
 
     return reserve_plan_lid;
 }
