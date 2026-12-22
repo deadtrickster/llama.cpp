@@ -3856,6 +3856,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         ).set_env("LLAMA_ARG_POOL_SUSPEND_HOST_MAX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
         add_opt(common_arg(
+            {"--pool-suspend-abandon-s"}, "N",
+            string_format(
+                "[pool-suspend] seconds a suspended generation's host copy may wait for its resume. Past it the copy is\n"
+                "written down to the disk tier, or, with nowhere to write it, the task is answered with an error and\n"
+                "the copy freed: a client that left without closing its connection never sends a cancel.\n"
+                "(default: %d, 0 = never)", params.pool_suspend_abandon_s
+            ),
+            [](common_params & params, int value) {
+                if (value < 0) {
+                    throw std::invalid_argument("error: invalid value for --pool-suspend-abandon-s\n");
+                }
+                params.pool_suspend_abandon_s = value;
+            }
+        ).set_env("LLAMA_ARG_POOL_SUSPEND_ABANDON_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
             {"--pool-static"},
             "[pool] pin the KV cell count to -c for the life of the server (default: the pool grows for tokens and shrinks for sequence ids under --kv-unified)",
             [](common_params & params) {
