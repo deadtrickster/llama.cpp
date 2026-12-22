@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    server-rt-sched.cpp
+    server-rt-sched.h
     cache-pack.cpp
     cache-pack.h
     cache-vfs.cpp

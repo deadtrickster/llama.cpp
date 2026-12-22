@@ -2102,6 +2102,73 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DECODE_SHARE_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--rt-sched"},
+        {"--no-rt-sched"},
+        string_format(
+            "[rt-sched] soft-realtime decode (default: %s). Sequences much deeper than the shallowest interactive one, "
+            "and background prompts being read, sit out steps while an interactive sequence is behind its rate "
+            "(--rt-itl-ms); they step with everything else when it has slack, and never get less than --rt-bg-share "
+            "of wall time. A request is background when X-Llama-Priority or the \"priority\" field says batch or "
+            "background; anything else is interactive. Replaces --decode-share-ms while a split is in force",
+            params.rt_sched ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.rt_sched = value;
+        }
+    ).set_env("LLAMA_ARG_RT_SCHED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rt-itl-ms"}, "MS",
+        string_format("[rt-sched] the interactive rate target, ms per token per sequence (default: %.1f)", (double) params.rt_itl_ms),
+        [](common_params & params, const std::string & value) {
+            params.rt_itl_ms = std::stof(value);
+            if (params.rt_itl_ms <= 0.0f) {
+                throw std::invalid_argument("--rt-itl-ms must be > 0");
+            }
+        }
+    ).set_env("LLAMA_ARG_RT_ITL_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rt-bg-share"}, "F",
+        string_format("[rt-sched] the least wall-time share the slow set gets while split, 0..1 (default: %.2f); a deep "
+            "interactive sequence in the slow set raises it to 0.5", (double) params.rt_bg_share),
+        [](common_params & params, const std::string & value) {
+            params.rt_bg_share = std::stof(value);
+            if (params.rt_bg_share < 0.0f || params.rt_bg_share > 1.0f) {
+                throw std::invalid_argument("--rt-bg-share must be in 0..1");
+            }
+        }
+    ).set_env("LLAMA_ARG_RT_BG_SHARE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rt-split-ratio"}, "R",
+        string_format("[rt-sched] split only when a step with the slow set measures R fast steps or more (default: %.1f)",
+            (double) params.rt_split_ratio),
+        [](common_params & params, const std::string & value) {
+            params.rt_split_ratio = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_RT_SPLIT_RATIO").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rt-burst"}, "N",
+        string_format("[rt-sched] tokens an interactive sequence may bank ahead of, or fall behind, its rate (default: %d)",
+            params.rt_burst),
+        [](common_params & params, int value) {
+            params.rt_burst = std::max(1, value);
+        }
+    ).set_env("LLAMA_ARG_RT_BURST").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rt-deep-min"}, "N",
+        string_format("[rt-sched] a generation is deep past max(N, 4 x the shallowest interactive one) tokens (default: %d)",
+            params.rt_deep_min),
+        [](common_params & params, int value) {
+            params.rt_deep_min = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_RT_DEEP_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--rt-bg-chunk"}, "N",
+        string_format("[rt-sched] cap on a background prompt's chunk while split, so one pass is a short stall for the "
+            "interactive sequences (default: %d, 0 = --prefill-chunk)", params.rt_bg_chunk),
+        [](common_params & params, int value) {
+            params.rt_bg_chunk = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_RT_BG_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-dir"}, "DIR",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
         "and records are spread over them, a group lives in exactly one, and --cache-disk stays one budget across "
