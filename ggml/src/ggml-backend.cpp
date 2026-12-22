@@ -2391,6 +2391,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // a mirrored meta tensor is read from the copy on the first device, so a plain device copies from it directly
+    if (ggml_backend_is_meta(input_backend) && !ggml_backend_is_meta(split_backend)) {
+        struct ggml_tensor * simple = ggml_backend_meta_mirrored_tensor(input, 0);
+        if (simple != NULL) {
+            input_backend = ggml_backend_meta_simple_backend(input_backend, 0);
+            input         = simple;
+        }
+    }
+
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {

@@ -130,6 +130,8 @@ extern "C" {
     // false when the reset of a meta buffer leaves the simple tensors of its graphs in place
     GGML_API bool           ggml_backend_meta_buffer_reset_frees_state(ggml_backend_buffer_t buf);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+    // the slice of a meta tensor on simple device index if every device holds all of it, else NULL
+    GGML_API struct ggml_tensor * ggml_backend_meta_mirrored_tensor(const struct ggml_tensor * tensor, size_t index);
 
     //
     // Backend (stream)
