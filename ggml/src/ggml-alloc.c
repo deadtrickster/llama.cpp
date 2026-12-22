@@ -458,6 +458,9 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
 
 // true if a reset frees state of the tensors in the buffer (e.g. tensor extras)
 static bool ggml_vbuffer_has_reset(struct vbuffer * buf) {
+    if (buf->chunks[0] != NULL && ggml_backend_buffer_is_meta(buf->chunks[0])) {
+        return ggml_backend_meta_buffer_reset_frees_state(buf->chunks[0]);
+    }
     return buf->chunks[0] != NULL && buf->chunks[0]->iface.reset != NULL;
 }
 
