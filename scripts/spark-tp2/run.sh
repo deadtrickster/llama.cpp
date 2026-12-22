@@ -17,7 +17,7 @@ BIN=${TP2_BIN:-$HOME/src/tp2/build-tp2/bin}
 BENCH=${TP2_BENCH:-$HOME/darwin/bench}
 LAUNCHER=${TP2_LAUNCHER:-$HOME/bin/darwin-spark-server}
 # fork paths the meta backend cannot split yet; both phases run them off so they compare like for like
-read -r -a TP2_OFF <<<"${TP2_ENV-GGML_HIP_GDN_CONV_DIRECT=0}"
+read -r -a TP2_OFF <<<"${TP2_ENV-GGML_HIP_GDN_CONV_DIRECT=0 LLAMA_QWEN4EXP_GDN_BA_STACK=0 LLAMA_QWEN4EXP_GATE_VIEW=0 LLAMA_SNAPSHOT_MAX=0}"
 read -r -a RPC_EXTRA <<<"${TP2_RPC_ENV-}"
 OUT=${TP2_OUT:-$HOME/darwin/results/tp2-$(date +%Y%m%d-%H%M%S)}
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
