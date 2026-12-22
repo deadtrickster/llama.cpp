@@ -1433,8 +1433,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     return ret;
 }
 
+// a view of a host buffer, or of a plain device buffer when the meta device shares a scheduler with plain
+// devices (hybrid split): a view node is not compute, so a split may contain views of other backends' tensors
 static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {
-    return ggml_is_view(tensor) && ggml_backend_buffer_is_host(tensor->view_src->buffer);
+    return ggml_is_view(tensor) && tensor->view_src->buffer != nullptr &&
+        (ggml_backend_buffer_is_host(tensor->view_src->buffer) || !ggml_backend_buffer_is_meta(tensor->view_src->buffer));
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync) {
@@ -2218,6 +2221,8 @@ struct ggml_backend_meta_context {
         const ggml_tensor * node1    = nullptr;
         ggml_context_ptr    ctx;
         std::vector<std::vector<ggml_cgraph *>> cgraphs; // [backend][subgraph]
+        // the last subgraph ends on a partial sum: a meta split of a hybrid layout can end mid-layer
+        bool                reduce_last = false;
         // shared, so an arena outlives its buffer while a stale entry still points into it
         std::vector<std::shared_ptr<ggml_backend_meta_compute_arena>> arenas;
     };
@@ -2829,6 +2834,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 if (!new_subgraph) {
                     continue;
                 }
+                entry->reduce_last = split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
 
                 const int i_delayed = get_i_delayed(i);
 
@@ -3109,7 +3115,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             }
         }
 
-        if (n_backends > 1 && i < n_subgraphs - 1) {
+        if (n_backends > 1 && (i < n_subgraphs - 1 || entry->reduce_last)) {
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
