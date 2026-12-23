@@ -3604,6 +3604,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         snapshot_plan(ubatch);
         yield_first_ubatch = n_outputs_prev == 0 && n_tokens_prev == 0;
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        yield_first_ubatch = false;
         if (res) {
             for (size_t i = 0; i < snap_cur_at.size(); ++i) {
                 snap_ok[snap_cur_base + i] = true;
