@@ -191,6 +191,7 @@ llama_build(test-kpool-resize.cpp)
 llama_build(test-skinny-bits.cpp)
 llama_build_and_test(test-state-buf-pool.cpp LABEL behavior)
 llama_build_and_test(test-spec-policy.cpp LABEL behavior)
+llama_build_and_test(test-cuda-p2p-probe.cpp LABEL behavior)
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions

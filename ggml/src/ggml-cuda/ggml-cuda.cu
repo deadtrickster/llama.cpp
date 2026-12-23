@@ -7,6 +7,7 @@
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/p2p-probe.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -595,6 +596,37 @@ static ggml_cuda_device_info ggml_cuda_init() {
                 }
             }
         }
+
+        // [p2p-probe] each pair once, with access on both ways; a failed pair is turned off both ways
+        if (ggml_cuda_env_flag("GGML_CUDA_P2P_PROBE")) {
+            for (int id = 0; id < info.physical_device_count; ++id) {
+                for (int id_other = id + 1; id_other < info.physical_device_count; ++id_other) {
+                    int ab = 0, ba = 0;
+                    CUDA_CHECK(cudaDeviceCanAccessPeer(&ab, id, id_other));
+                    CUDA_CHECK(cudaDeviceCanAccessPeer(&ba, id_other, id));
+                    if (!ab || !ba) {
+                        continue;
+                    }
+                    std::string reason;
+                    if (ggml_cuda_p2p_probe_pair(id, id_other, reason) && ggml_cuda_p2p_probe_pair(id_other, id, reason)) {
+                        GGML_LOG_INFO("%s: [p2p-probe] devices %d <-> %d: peer link verified\n", __func__, id, id_other);
+                        continue;
+                    }
+                    GGML_LOG_WARN("%s: [p2p-probe] devices %d <-> %d: %s - peer access disabled, copies go through the host\n",
+                            __func__, id, id_other, reason.c_str());
+                    CUDA_CHECK(cudaSetDevice(id));
+                    (void) cudaDeviceDisablePeerAccess(id_other);
+                    CUDA_CHECK(cudaSetDevice(id_other));
+                    (void) cudaDeviceDisablePeerAccess(id);
+                    (void) cudaGetLastError();
+                    info.peer_bad[id][id_other] = info.peer_bad[id_other][id] = true;
+#if defined(GGML_USE_NCCL)
+                    GGML_LOG_WARN("%s: [p2p-probe] NCCL makes its own peer links: set NCCL_P2P_DISABLE=1 for this host\n", __func__);
+#endif // defined(GGML_USE_NCCL)
+                }
+            }
+            CUDA_CHECK(cudaSetDevice(0));
+        }
     }
 
     return info;
@@ -779,7 +811,7 @@ static void ggml_cuda_vmm_grant_access(int device, CUdeviceptr ptr, size_t size)
         if (id_physical != physical_device) {
             int can_access_peer = 0;
             CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
-            if (!can_access_peer) {
+            if (!can_access_peer || ggml_cuda_info().peer_bad[id_physical][physical_device]) {
                 continue;
             }
         }
