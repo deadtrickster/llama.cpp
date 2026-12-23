@@ -67,6 +67,9 @@ struct server_rt_sched {
     // once per tick before the batch is built: emissions since the last tick are booked first
     server_rt_plan plan(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots);
 
+    // emissions between ticks, e.g. decode steps inside a prefill's layer-yield pauses
+    void book(int64_t now_us, const std::vector<server_rt_seq> & seqs);
+
     // once per tick after it ran: what the batch actually held and how long the tick took
     void observe(server_rt_kind kind, bool split, int64_t dt_us);
 
