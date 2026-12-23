@@ -421,6 +421,7 @@ struct server_chat_params {
     bool force_pure_content = false;
     bool tool_grammar_lazy = false;   // hand a tool grammar to the sampler lazily (--tool-grammar-lazy)
     std::string json_schema;
+    bool tool_none_strip = false;     // tool_choice=none drops tool-call blocks from the reply (--tool-none-strip)
     bool prompt_hints = true;
 };
 
