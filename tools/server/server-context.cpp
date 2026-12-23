@@ -16,6 +16,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-rt-trace.h"
+#include "server-loop-guard.h"
 #include "cache-vfs.h"
 #include "gguf.h"
 #include "server-stream.h"
@@ -959,6 +960,8 @@ struct server_slot {
 
     std::string stopping_word;
 
+    server_loop_guard loop_guard;
+
     // state
     slot_state state = SLOT_STATE_IDLE;
 
@@ -1315,6 +1318,7 @@ struct server_slot {
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
+        loop_guard.reset();
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -8133,6 +8137,16 @@ private:
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
+        }
+
+        if (server_loop_guard::env_window() > 0 && slot.has_next_token) {
+            slot.loop_guard.configure(server_loop_guard::env_window());
+            const int32_t period = slot.loop_guard.push(result.tok);
+            if (period > 0) {
+                slot.stop           = STOP_TYPE_LIMIT_TOKEN;
+                slot.has_next_token = false;
+                SLT_WRN(slot, "loop guard: a period of %d tokens repeats, stopped at n_gen = %d\n", period, (int) slot.stats.n_gen);
+            }
         }
 
         const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
