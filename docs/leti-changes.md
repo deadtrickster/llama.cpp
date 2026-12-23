@@ -83,7 +83,7 @@ Backend sampling (`--backend-sampling`) is off in the launchers: it buys ~5 t/s 
 
 | area | commits | why | effect |
 |---|---|---|---|
-| RAM tier is the home, disk is power-loss insurance | (this branch) | the idle clock wrote every conversation idle 60 s and let its RAM go, so production held 0 of 45 entries in a 64 GiB budget and every return read NVMe | `--cache-ram-first`: entries stay resident beside their record; a slow periodic checkpointer per class (interactive 600 s, batch never), batch evicted first and dropped unwritten |
-| durable record order | (this branch) | a record was renamed before its data was synced and the directory was never synced, so a power loss could leave a name over a partial file | tmp, `fdatasync`, rename, directory `fsync`; records written `O_DIRECT` |
+| RAM tier is the home, disk is power-loss insurance | `638b04752` | the idle clock wrote every conversation idle 60 s and let its RAM go, so production held 0 of 45 entries in a 64 GiB budget and every return read NVMe | `--cache-ram-first`: entries stay resident beside their record; a slow periodic checkpointer per class (interactive 600 s, batch never), batch evicted first and dropped unwritten |
+| durable record order | `638b04752` | a record was renamed before its data was synced and the directory was never synced, so a power loss could leave a name over a partial file | tmp, `fdatasync`, rename, directory `fsync`; records written `O_DIRECT` |
 
 CPU workload (`tools/server/bench/ram_first_wear.py`, DeepSeek V4.1 test model, 8 conversations of which 3 batch, 8 rounds, idle clock 2 s, interval 20 s): written before the stop 4.99 → 0.91 MiB, records 54 → 5, MiB per processed token 0.0033 → 0.0006, returns restored from disk 47 → 0 of 56 (all 56 from RAM), batch bytes 0.
