@@ -165,6 +165,7 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
     bool set_lm_head_2stage(bool allow);
+    void set_lm_head_2stage_topk(int top_k);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
