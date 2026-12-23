@@ -2447,6 +2447,76 @@ static void test_lfm2_parser(const std::string & template_path, bool detailed_de
         .run();
 }
 
+// DSML string values that hold DSML markup, and parameters without string=
+template <typename Tester>
+static void test_dsml_value_markup(Tester & tst, const std::string & sp) {
+    const std::string calls_open   = "<｜DSML｜" + sp + (sp.empty() ? "function_calls>" : "calls>");
+    const std::string calls_close  = "</｜DSML｜" + sp + (sp.empty() ? "function_calls>" : "calls>");
+    const std::string invoke_open  = "<｜DSML｜" + sp + "invoke name=\"";
+    const std::string invoke_close = "</｜DSML｜" + sp + "invoke>";
+    const std::string param_open   = "<｜DSML｜" + sp + "parameter name=\"";
+    const std::string param_close  = "</｜DSML｜" + sp + "parameter>";
+
+    auto param = [&](const std::string & name, const std::string & flag, const std::string & value) {
+        return param_open + name + "\"" + flag + ">" + value + param_close + "\n";
+    };
+    auto edit_call = [&](const std::string & new_string) {
+        return calls_open + "\n" + invoke_open + "edit\">\n" +
+               param("filename", " string=\"true\"", "notes.md") +
+               param("oldString", " string=\"true\"", "old") +
+               param("newString", " string=\"true\"", new_string) +
+               invoke_close + "\n" + calls_close;
+    };
+    auto edit_args = [](const std::string & new_string) {
+        return json{ { "filename", "notes.md" }, { "oldString", "old" }, { "newString", new_string } }.dump();
+    };
+    auto run_edit = [&](const std::string & new_string) {
+        tst.test(edit_call(new_string))
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ edit_tool })
+            .expect_tool_calls({ { "edit", edit_args(new_string), {} } })
+            .run();
+    };
+
+    // a value holding a whole parameter element, its closer included
+    run_edit("x = '" + param_open + "city\" string=\"true\">Tokyo" + param_close + "';");
+    // a value holding a whole DSML block, nested invokes and parameters
+    run_edit("Example:\n" + calls_open + "\n" + invoke_open + "get_time\">\n" +
+             param("city", " string=\"true\"", "Tokyo") + invoke_close + "\n" + calls_close + "\nend");
+    // a stray opener and a nested parameter without its own closer: the first closer ends the value
+    run_edit("a <｜DSML｜ b");
+    run_edit(param_open + "q\" string=\"true\">tail");
+    // a stray closer of another kind
+    run_edit("see " + invoke_close + " here");
+
+    // a parameter without string= reads by the schema's type
+    tst.test(calls_open + "\n" + invoke_open + "special_function\">\n" + param("arg1", "", "1") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ special_function_tool })
+        .expect(message_assist_call)
+        .run();
+    tst.test(calls_open + "\n" + invoke_open + "get_time\">\n" + param("city", "", "Tokyo") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .tools({ get_time_tool })
+        .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+        .run();
+
+    // a nested value in the first of two parallel calls
+    const std::string nested = "<p>" + param_open + "k\" string=\"false\">1" + param_close + "</p>";
+    tst.test(calls_open + "\n" + invoke_open + "get_time\">\n" + param("city", " string=\"true\"", nested) + invoke_close + "\n" +
+             invoke_open + "get_weather\">\n" + param("city", " string=\"true\"", "Paris") + invoke_close + "\n" + calls_close)
+        .enable_thinking(false)
+        .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+        .parallel_tool_calls(true)
+        .tools({ get_time_tool, get_weather_tool })
+        .expect_tool_calls({ { "get_time", json{ { "city", nested } }.dump(), {} },
+                             { "get_weather", R"({"city": "Paris"})", {} } })
+        .run();
+}
+
 static void test_template_output_peg_parsers(bool detailed_debug) {
     LOG_DBG("%s\n", __func__);
 
@@ -4753,6 +4823,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     // or <think></think> (non-thinking mode).
     {
         auto tst = peg_tester("models/templates/deepseek-ai-DeepSeek-V3.2.jinja", detailed_debug);
+        test_dsml_value_markup(tst, "");
+
 
         // Pure content (non-thinking mode)
         tst.test("Hello, world!\nWhat's up?")
@@ -5276,6 +5348,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tool_none_strip(true)
             .expect(message_assist)
             .run();
+
+        test_dsml_value_markup(tst, " ");
     }
 
     {

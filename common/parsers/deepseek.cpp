@@ -207,6 +207,28 @@ common_chat_params deepseek_dialect::init(
         // build tool call section first since we might need it in reasoning
         auto tool_choice = p.choice();
         if (has_tool_calls) {
+            // A string value may hold balanced DSML markup (a file about DSML), closers included.
+            // Markup is held back from a stream until the value's own closer is known; a value
+            // that does not balance falls back to the first closer.
+            const std::string DSML_OPEN  = "<" + DSML;
+            const std::string DSML_CLOSE = "</" + DSML;
+            auto attr       = p.chars("[^\"<>\\n]", 0, -1);
+            auto any_flag   = p.literal("\" string=\"true\">") | p.literal("\" string=\"false\">") | p.literal("\">");
+            auto text       = p.until_one_of({ DSML_OPEN, DSML_CLOSE });
+            auto nested_ref = p.ref("dsml-nested-value");
+            auto nested_elem = p.choice({
+                p.literal(PARAM_START + " name=\"") + attr + any_flag + nested_ref + p.literal(PARAM_END),
+                p.literal(INVOKE_START + " name=\"") + attr + p.literal("\">") + nested_ref + p.literal(INVOKE_END),
+                p.literal(FC_START) + nested_ref + p.literal(FC_END),
+                p.literal(DSML_OPEN),
+            });
+            auto markup       = p.zero_or_more(nested_elem + text);
+            p.rule("dsml-nested-value", text + markup);
+            auto value_close  = p.literal(PARAM_END) + p.peek(p.space() + (p.literal(PARAM_START) | p.literal(INVOKE_END)));
+            auto string_value = p.rule("dsml-string-value",
+                (p.tool_arg_string_value(text + p.peek(markup + value_close) + markup) + p.tool_arg_close(p.literal(PARAM_END))) |
+                (p.tool_arg_string_value(p.until(PARAM_END)) + p.tool_arg_close(p.literal(PARAM_END))));
+
             foreach_function(tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
@@ -216,14 +238,17 @@ common_chat_params deepseek_dialect::init(
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
                     bool is_string = param.schema->may_be_string();
 
-                    auto arg = p.tool_arg(
-                        p.tool_arg_open(p.literal(PARAM_START + " name=\"") + p.tool_arg_name(p.literal(param.name)) +
-                                        p.literal("\" string=\"" + std::string(is_string ? "true" : "false") + "\">")) +
-                        (is_string ?
-                             p.tool_arg_string_value(p.until(PARAM_END)) :
-                             p.tool_arg_json_value(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema",
-                                                            doc, *param.schema))) +
-                        p.tool_arg_close(p.literal(PARAM_END)));
+                    // a missing string= attribute reads the value by the schema's type
+                    auto json_value = p.tool_arg_json_value(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema",
+                                                                     doc, *param.schema)) +
+                                      p.tool_arg_close(p.literal(PARAM_END));
+                    auto open = [&](const std::string & flag) {
+                        return p.tool_arg_open(p.literal(PARAM_START + " name=\"") + p.tool_arg_name(p.literal(param.name)) +
+                                               p.literal(flag));
+                    };
+                    auto arg = p.tool_arg(is_string ?
+                        (open("\" string=\"true\">") | open("\">")) + string_value :
+                        (open("\" string=\"false\">") + json_value) | (open("\">") + (json_value | string_value)));
 
                     auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
                     if (param.required) {
