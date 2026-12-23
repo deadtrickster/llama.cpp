@@ -529,3 +529,7 @@ bool llama_memory_hybrid::state_blob_index(llama_state_blob_cursor & c, llama_st
     return mem_attn->state_blob_index(c, out) && (!mem_idx || mem_idx->state_blob_index(c, out)) &&
            mem_recr->state_blob_index(c, out);
 }
+
+void llama_memory_hybrid::set_pinned_seqs(const std::vector<llama_seq_id> & seqs) {
+    mem_recr->set_pinned_seqs(seqs);
+}

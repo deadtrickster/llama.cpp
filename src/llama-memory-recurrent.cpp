@@ -986,7 +986,48 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
+void llama_memory_recurrent::set_pinned_seqs(const std::vector<llama_seq_id> & seqs) {
+    pinned_seqs = seqs;
+}
+
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+    if (pinned_seqs.empty()) {
+        return find_slot_impl(ubatch);
+    }
+
+    // a pinned cell is read and written by the paused graph at its index: its metadata must come out unchanged,
+    // and it must not become the zero source of the new slot
+    std::vector<std::pair<llama_seq_id, int32_t>> pinned;
+    for (llama_seq_id s : pinned_seqs) {
+        if (s >= 0 && (uint32_t) s < size && cells[s].tail >= 0) {
+            pinned.emplace_back(s, cells[s].tail);
+        }
+    }
+    const auto org_cells = cells;
+    const auto org_used  = used;
+    const auto org_head  = head;
+    const auto org_n     = n;
+    const auto org_rs_z  = rs_z;
+
+    bool ok = find_slot_impl(ubatch);
+    for (size_t i = 0; ok && i < pinned.size(); ++i) {
+        const auto [seq, cell] = pinned[i];
+        const auto & a = cells[cell];
+        const auto & b = org_cells[cell];
+        ok = a.pos == b.pos && a.src == b.src && a.seq_id == b.seq_id && a.rs_max == b.rs_max && a.rs_pend == b.rs_pend &&
+            a.rs_rep == b.rs_rep && cells[seq].tail == cell && rs_z != cell;
+    }
+    if (!ok) {
+        cells = org_cells;
+        used  = org_used;
+        head  = org_head;
+        n     = org_n;
+        rs_z  = org_rs_z;
+    }
+    return ok;
+}
+
+bool llama_memory_recurrent::find_slot_impl(const llama_ubatch & ubatch) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 

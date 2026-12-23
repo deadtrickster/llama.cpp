@@ -374,3 +374,7 @@ int64_t llama_memory_hybrid_iswa::seq_n_cells(llama_seq_id seq_id) const {
 bool llama_memory_hybrid_iswa::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
     return mem_attn->state_blob_index(c, out) && mem_recr->state_blob_index(c, out);
 }
+
+void llama_memory_hybrid_iswa::set_pinned_seqs(const std::vector<llama_seq_id> & seqs) {
+    mem_recr->set_pinned_seqs(seqs);
+}

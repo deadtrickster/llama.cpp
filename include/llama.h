@@ -1213,6 +1213,19 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // [layer-yield] A ubatch of at least min_tokens tokens stops after every `every` layers and calls cb (0 = off).
+    // Inside cb, llama_decode() may run batches that do not touch the sequences of the paused ubatch: they run on a
+    // scheduler with its own compute buffers and their outputs are read before cb returns. Only the first ubatch of a
+    // decode call yields. Returns false if the context cannot yield (a draft context shares its compute buffers).
+    typedef void (*llama_yield_callback)(void * user_data);
+    LLAMA_API bool llama_set_layer_yield(struct llama_context * ctx, int32_t every, int32_t min_tokens, llama_yield_callback cb, void * user_data);
+
+    // True inside a layer-yield callback
+    LLAMA_API bool llama_layer_yield_active(const struct llama_context * ctx);
+
+    // Pauses since the context was created
+    LLAMA_API int64_t llama_layer_yield_count(const struct llama_context * ctx);
+
     // Announce that tokens[n_lead..n_tokens) of seq_id, at positions pos0 + n_lead onwards, are decoded next;
     // tokens[0..n_lead) are the tokens before them (n-gram context). A model whose embedding rows are read
     // lazily may read them ahead (LLAMA_PLE_PREFETCH_NEXT); a wrong hint costs time, not correctness.
