@@ -363,6 +363,11 @@ extern "C" {
     //
     typedef bool (*ggml_backend_sched_eval_callback)(struct ggml_tensor * t, bool ask, void * user_data);
 
+    // Called after a node flagged GGML_TENSOR_FLAG_YIELD has been queued, before the rest of the graph is queued.
+    // The callback may compute other graphs on the same backends, from schedulers with their own buffers: the
+    // queues order that work between the two parts. Ignored while an eval callback is set.
+    typedef void (*ggml_backend_sched_yield_callback)(void * user_data);
+
     // Callback while copying input weights of a split
     // if the user returns false the scheduler simply copies the entire weight
     // the callback is called only for input weights in host buffers
@@ -426,6 +431,7 @@ extern "C" {
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_yield_callback(ggml_backend_sched_t sched, ggml_backend_sched_yield_callback callback, void * user_data);
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
