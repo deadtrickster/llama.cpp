@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "lookahead.cuh"
+#include "l2-warm.cuh"
 
 #include <array>
 #include <memory>
@@ -274,6 +275,7 @@ struct ggml_backend_cuda_context {
     ggml_cuda_la_pub      la_pub;              // [lookahead] what the kernels of the node being dispatched publish
     ggml_cuda_lookahead * lookahead = nullptr; // [lookahead] created on first use, freed with the context
 #endif
+    ggml_cuda_l2warm *    l2warm = nullptr;    // [l2-warm] created on first use, freed with the context
 
     ~ggml_backend_cuda_context();
 
