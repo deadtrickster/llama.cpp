@@ -1929,6 +1929,32 @@ json oaicompat_chat_params_parse(
         }
     }
 
+    // [mode-defaults] LLAMA_SERVER_MODE_DEFAULTS=1: sampling the request leaves unset follows the thinking mode
+    // (Qwen's published sets: thinking 1.0/0.95/20/0, non-thinking 0.7/0.8/20/1.5). Templates without thinking
+    // are left alone. Idea from Ciru CROWN 268d101216cf.
+    static const bool mode_defaults = [] {
+        const char * e = std::getenv("LLAMA_SERVER_MODE_DEFAULTS");
+        return e != nullptr && std::atoi(e) > 0;
+    }();
+    if (mode_defaults && !out_session.thinking_end_tags().empty()) {
+        const bool think = inputs.enable_thinking;
+        const std::pair<const char *, double> defaults[] = {
+            { "temperature",      think ? 1.0  : 0.7 },
+            { "top_p",            think ? 0.95 : 0.8 },
+            { "top_k",            20.0               },
+            { "presence_penalty", think ? 0.0  : 1.5 },
+        };
+        for (const auto & [key, value] : defaults) {
+            if (!body.contains(key)) {
+                if (std::string(key) == "top_k") {
+                    llama_params[key] = (int) value;
+                } else {
+                    llama_params[key] = value;
+                }
+            }
+        }
+    }
+
     // Handle "logprobs" field
     // TODO: The response format of this option is not yet OAI-compatible, but seems like no one really using it; We may need to fix it in the future
     if (json_value(body, "logprobs", false)) {
