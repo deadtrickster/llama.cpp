@@ -504,6 +504,7 @@ extern "C" {
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
         GGML_TENSOR_FLAG_IDS_ONLY = 32, // ...is consumed through its producer's ids, so its bytes need not be written
+        GGML_TENSOR_FLAG_YIELD    = 64, // ...ends a part of the graph after which the scheduler may run other work, see ggml_backend_sched_set_yield_callback
     };
 
     enum ggml_tri_type {
