@@ -14577,7 +14577,10 @@ private:
             if (yield_nested) {
                 break;
             }
-            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
+            // the end of the main prompt can be in a later sub-batch, its cells do not exist yet
+            const bool is_decoded = slot.i_batch >= off && slot.i_batch < off + batch.view.size();
+
+            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() && is_decoded) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {
                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
