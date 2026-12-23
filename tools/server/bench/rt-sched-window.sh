@@ -70,6 +70,8 @@ mkdir -p "$out_dir"
 restore() {
     rm -f "$dropin"
     systemctl --user daemon-reload
+    # back-to-back runs restart the unit within seconds and trip its start limit
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
     systemctl --user restart "$unit" || true
     echo "restored $unit without the drop-in" >&2
 }
@@ -107,6 +109,7 @@ arm() {
     } >"$dropin"
     old_pid=$(systemctl --user show -p MainPID --value "$unit")
     systemctl --user daemon-reload
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
     systemctl --user restart --no-block "$unit"
     wait_up "$old_pid"
     python3 "$here/rt_sched_bench.py" --url "http://127.0.0.1:$port" --label "$name" \
