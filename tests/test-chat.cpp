@@ -1724,6 +1724,11 @@ class peg_test_builder {
         return *this;
     }
 
+    peg_test_builder & tool_none_strip(bool val) {
+        tc_.params.tool_none_strip = val;
+        return *this;
+    }
+
     peg_test_builder & messages(std::vector<common_chat_msg> messages) {
         tc_.params.messages = std::move(messages);
         return *this;
@@ -5216,6 +5221,60 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ get_time_tool })
             .expect_reasoning("Let me check the time")
             .expect_tool_calls({ { "get_time", R"({"city": "Tokyo"})", {} } })
+            .run();
+
+        // tool_choice=none keeps the tools in the prompt; --tool-none-strip drops a call block from the content
+        const std::string none_call =
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"get_time\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+
+        tst.test("Let me look.\n\n" + none_call)
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .expect_content("Let me look.\n\n" + none_call)
+            .run();
+
+        tst.test("Let me look.\n\n" + none_call)
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .tool_none_strip(true)
+            .expect_content("Let me look.")
+            .run();
+
+        tst.test("I'm\nthinking</think>Before." + none_call + "\nAfter.")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .tool_none_strip(true)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("Before.\nAfter.")
+            .run();
+
+        // a block cut by max_tokens
+        tst.test("Let me look.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_ti")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ get_time_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .tool_none_strip(true)
+            .expect_content("Let me look.")
+            .run();
+
+        // no tools offered: the flag changes nothing
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .tool_none_strip(true)
+            .expect(message_assist)
             .run();
     }
 

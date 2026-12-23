@@ -303,6 +303,14 @@ common_chat_params deepseek_dialect::init(
             return generation_prompt + reasoning + response_format + end;
         }
 
+        if (!has_tool_calls && has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && inputs.tool_none_strip) {
+            // the tools stay in the prompt for its cache, so a call block can still come: drop it, whole or cut
+            auto prose      = p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START }));
+            auto suppressed = p.optional(p.literal(TC_SEPARATOR)) + p.literal(FC_START) + p.until(FC_END) +
+                              p.optional(p.literal(FC_END));
+            return generation_prompt + reasoning + prose + p.zero_or_more(suppressed + prose) + end;
+        }
+
         if (!has_tool_calls) {
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }

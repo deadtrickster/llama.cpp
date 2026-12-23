@@ -4125,6 +4125,7 @@ private:
                 /* json_schema           */ params_base.sampling.json_schema,
                 /* prompt_hints          */ params_base.prompt_hints,
             };
+            chat_params.tool_none_strip = params_base.tool_none_strip;
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
