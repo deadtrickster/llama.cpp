@@ -609,6 +609,7 @@ struct server_prompt_cache {
     std::atomic<uint64_t> ram_dropped{0};
     std::atomic<uint64_t> ram_dropped_bytes{0};
     std::atomic<uint64_t> periodic_writes{0};
+    std::atomic<uint64_t> ram_evicted_written{0};
     void wear_record_erased(bool read_by_restore, size_t bytes) {
         if (!read_by_restore) {
             wear_records_never_read++;
@@ -645,6 +646,9 @@ struct server_prompt_cache {
         w.ram_dropped        = ram_dropped.load(std::memory_order_relaxed);
         w.ram_dropped_bytes  = ram_dropped_bytes.load(std::memory_order_relaxed);
         w.periodic_writes    = periodic_writes.load(std::memory_order_relaxed);
+        w.ram_evicted_written = ram_evicted_written.load(std::memory_order_relaxed);
+        w.ram_budget         = limit_size;
+        w.ram_budget_cfg     = limit_size_cfg;
         w.tokens_processed   = tokens_processed.load(std::memory_order_relaxed);
         // the entry list belongs to the loop thread, which is the only caller
         for (const auto & st : states) {
@@ -883,8 +887,18 @@ struct server_prompt_cache {
     int64_t disk_interval_ms       = 0;
     int64_t disk_batch_interval_ms = 0;
     int64_t batch_active_ms        = 0;
-    bool    batch_evict_write      = false;
-    bool    batch_shutdown_write   = false;
+    bool    batch_drop             = false;
+    bool    batch_shutdown_write   = true;
+
+    // [ram-first] the budget follows MemAvailable: limit_size is the budget now, limit_size_cfg is --cache-ram
+    size_t  limit_size_cfg = 0;
+    size_t  min_free_bytes = 0;
+    int     n_low_free     = 0;
+    int64_t t_free_check_ms = 0;
+    // shrink or grow limit_size toward what the host can give; true when it shrank
+    bool    follow_free_memory(int64_t now_ms);
+    // whether a check is due and would act: the host is short, or the budget is below --cache-ram
+    bool    free_memory_due(int64_t now_ms) const;
     double  disk_bytes_per_ms      = 0.0;   // 0 = periodic writes are not paced
     int64_t t_periodic_next_ms     = 0;
     bool    disk_direct            = true;
@@ -903,8 +917,8 @@ struct server_prompt_cache {
     bool    checkpoint_one(int64_t now_ms);
     // the RAM-tier entry unsaved the longest whose class interval has run out, nullptr when none is
     server_prompt_cache_state * checkpoint_pick(int64_t now_ms, int64_t * unsaved_since = nullptr);
-    // the RAM-tier victim in class order: idle batch, then running batch, then interactive. Batch is dropped
-    // unless batch_evict_write; nothing is freed when only interactive entries are left
+    // the RAM-tier batch victim, idle ones first: written (or released when its record holds it), dropped only
+    // with batch_drop. false when no batch entry can go
     bool    evict_batch_one();
     // the disk-only entry of exactly this prompt takes the state back into RAM, its file kept as the copy. nullptr:
     // no such entry, or the tier has no room; the caller fills the buffers
