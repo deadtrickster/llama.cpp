@@ -9,6 +9,7 @@
 #include "base64.hpp"
 
 #include "server-common.h"
+#include "server-think-guard.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -1902,6 +1903,14 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }
+    }
+
+    // [think-guard] the end tag is banned at the first generated token only, see server-think-guard.h
+    if (server_think_guard::env_streak() > 0 && inputs.enable_thinking && !out_session.thinking_end_tags().empty() &&
+        body.contains("messages") &&
+        server_think_guard::prompt_opens_think(llama_params["prompt"].get<std::string>(), out_session.thinking_start_tag()) &&
+        server_think_guard::trailing_streak(body.at("messages")) >= server_think_guard::env_streak()) {
+        llama_params["think_guard_ban"] = out_session.thinking_end_tags().front();
     }
 
     // Handle "logprobs" field

@@ -34,6 +34,7 @@ add_library(${TARGET} STATIC
     server-rt-trace.cpp
     server-rt-trace.h
     server-loop-guard.h
+    server-think-guard.h
     cache-pack.cpp
     cache-pack.h
     cache-vfs.cpp
