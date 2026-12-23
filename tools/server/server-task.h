@@ -257,6 +257,10 @@ struct server_task {
     // demotion loses anything, and only --prefill-priority reads this at all
     int     priority       = 0;
 
+    // [rt-trace] when the request arrived, and the salted hash of its X-Session-Id (empty: none)
+    int64_t     t_arrive_us = 0;
+    std::string trace_key;
+
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists
     // that peer at once instead of waiting out --cache-peer-refresh-ms
     std::string cache_owner;

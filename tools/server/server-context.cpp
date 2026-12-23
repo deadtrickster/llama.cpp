@@ -15,6 +15,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-rt-trace.h"
 #include "cache-vfs.h"
 #include "gguf.h"
 #include "server-stream.h"
@@ -996,6 +997,8 @@ struct server_slot {
     // defer the task. False is a completed attempt - restored, or a miss that prefills
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, size_t cells_avail, size_t n_seqs, bool * not_ready, uint64_t * fetch_key) {
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, seq_id, not_ready, fetch_key, cells_avail, n_seqs);
+        tr_restored = res && prompt_cache.loaded_state ? prompt.n_tokens() : 0;
+        tr_peer     = res && prompt_cache.loaded_state && prompt_cache.loaded_from_peer;
         if (res) {
             // [draft-heal] a new admission starts a clean window, and the heal line reports how the conversation
             // reached the seat: lying in it, from a whole-state record, or from row groups
@@ -1213,6 +1216,10 @@ struct server_slot {
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+
+    // [rt-trace] tokens the prompt cache installed at this task's launch, and whether a peer's record
+    int64_t tr_restored = 0;
+    bool    tr_peer     = false;
     // [metrics-live] called from print_timings_tg() with the window of generation
     // since the last flush (n_delta tokens, t_delta_us), so the throughput gauge
     // reads the live rate during a long generation instead of 0 until reset()
@@ -2549,6 +2556,14 @@ private:
     server_rt_kind  rt_actual      = RT_ALL;
     bool            rt_force_all   = false;
     int64_t         rt_stats_t_us  = 0;
+
+    // [rt-trace] the record of the step under way; admit and holder are what pre_decode_once decided
+    std::unique_ptr<server_rt_trace> rt_trace;
+    server_rt_trace_rec rt_tr;
+    bool    rt_tr_on       = false;
+    bool    rt_tr_admit    = true;
+    int     rt_tr_holder   = -1;
+    int64_t rt_tr_ub_depth = 0;
 
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
@@ -3903,6 +3918,7 @@ private:
                         (double) rp.itl_ms, (double) rp.bg_share, (double) rp.split_ratio, rp.deep_min, rp.bg_chunk);
             }
         }
+        rt_trace_init();
         // darwin runs --prefill-fair, and srf's aged key replaces the rotation it chooses with, so fair adds
         // nothing while srf is set: say which rule is in force instead of letting the flags argue silently
         if (params_base.prefill_order_policy == 1 && params_base.prefill_fair) {
@@ -5969,6 +5985,9 @@ private:
             if (slot.stats.n_gen > 0) {
                 metrics_on_prediction(slot);
             }
+            if (rt_trace) {
+                rt_trace_req(slot, "end");
+            }
         };
 
         slot.callback_on_timing = [this](const server_slot & slot, uint64_t n_delta, uint64_t t_delta_us) {
@@ -7497,6 +7516,10 @@ private:
             bool * seat_held = nullptr, bool resuming = false) {
         // cache prompts only for completion tasks
         const bool cache_usable = prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+        if (!resuming) {
+            slot.tr_restored = 0;
+            slot.tr_peer     = false;
+        }
 
         // THESE ARE TWO DIFFERENT QUESTIONS and they had one answer.
         //
@@ -10482,6 +10505,7 @@ private:
     void rt_plan_tick() {
         if (rt_force_all) {
             rt_plan.kind = RT_FULL;
+            rt_plan.why  = RT_WHY_FORCE;
             return;
         }
         std::vector<server_rt_seq> seqs;
@@ -10505,6 +10529,9 @@ private:
             seqs.push_back(q);
         }
         rt_plan = rt_sched.plan(ggml_time_us(), seqs, (int) slots.size());
+        if (rt_trace) {
+            rt_trace_begin();
+        }
     }
 
     // [rt-sched] what the built batch held: a full step only if a slow sequence actually got rows in it
@@ -10535,6 +10562,218 @@ private:
             rt_sched.summarize(now, metrics.rt);
             rt_stats_t_us = now;
         }
+    }
+
+    // [rt-trace] the file header: what the fleet joins on and what the step records are relative to
+    void rt_trace_init() {
+        char host[256] = {0};
+        gethostname(host, sizeof(host) - 1);
+        if (const char * e = getenv("LLAMA_DSV4_UB_DEPTH")) {
+            rt_tr_ub_depth = std::max(0LL, atoll(e));
+        }
+        auto base = [](const std::string & p) { return p.substr(p.find_last_of('/') == std::string::npos ? 0 : p.find_last_of('/') + 1); };
+        const std::string model = params_base.model_alias.empty() ? std::string() : base(*params_base.model_alias.begin());
+        const std::string file  = base(params_base.model.path);
+        json h = {
+            {"host", host}, {"pid", (int64_t) getpid()}, {"model", model.empty() ? file : model}, {"model_file", file},
+            {"build", llama_commit()}, {"build_n", llama_build_number()},
+            {"seats", (int) slots.size()}, {"seats_cap", (int) seat_cap()},
+            {"ctx_seat", slots.empty() ? 0 : slots[0].n_ctx}, {"n_ctx", (int64_t) llama_n_ctx(ctx_tgt)},
+            {"n_batch", (int) llama_n_batch(ctx_tgt)}, {"n_ubatch", (int) llama_n_ubatch(ctx_tgt)},
+            {"ub_depth", rt_tr_ub_depth}, {"kv_unified", params_base.kv_unified}, {"spec", spec != nullptr},
+            {"prefill_chunk", params_base.prefill_chunk}, {"prefill_short", params_base.prefill_short},
+            {"decode_per_prefill", params_base.decode_per_prefill}, {"decode_share_ms", params_base.decode_share_ms},
+            {"rt", {{"on", rt_sched.p.on}, {"itl_ms", rt_sched.p.itl_ms}, {"bg_share", rt_sched.p.bg_share},
+                    {"split_ratio", rt_sched.p.split_ratio}, {"burst", rt_sched.p.burst},
+                    {"deep_min", rt_sched.p.deep_min}, {"bg_chunk", rt_sched.p.bg_chunk}}},
+            {"salted", !server_rt_trace::session_key("x").empty()},
+        };
+        std::string body = h.dump();
+        rt_trace = server_rt_trace::from_env(body.substr(1, body.size() - 2));
+        if (rt_trace) {
+            SRV_INF("[rt-trace] on: %s.jsonl%s\n", getenv("LLAMA_RT_TRACE"),
+                    server_rt_trace::session_key("x").empty() ? ", LLAMA_RT_TRACE_SALT unset: no session keys" : "");
+        }
+    }
+
+    server_slot * rt_trace_slot(int id) {
+        for (auto & slot : slots) {
+            if (slot.id == id) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    // the ubatch the DSV4 cache runs at this depth: LLAMA_DSV4_UB_DEPTH halves it past the compute budget
+    int32_t rt_trace_ub() const {
+        const int32_t n_ub = (int32_t) llama_n_ubatch(ctx_tgt);
+        if (rt_tr_ub_depth <= 0 || rt_tr.dmax <= rt_tr_ub_depth) {
+            return n_ub;
+        }
+        int64_t n = n_ub;
+        while (n > 256 && n * rt_tr.dmax > (int64_t) n_ub * rt_tr_ub_depth) {
+            n /= 2;
+        }
+        return (int32_t) std::max<int64_t>(1, n);
+    }
+
+    // after the plan, before the batch: who is live and their counters, so the step's deltas are its own
+    void rt_trace_begin() {
+        rt_tr_on = rt_trace->sample();
+        if (!rt_tr_on) {
+            return;
+        }
+        auto & r = rt_tr;
+        r = server_rt_trace_rec{};
+        r.step    = rt_trace->step();
+        r.t_ns    = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        r.wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const int64_t now = ggml_time_us();
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || !slot.task) {
+                continue;
+            }
+            server_rt_trace_seq q;
+            const bool gen = slot.state == SLOT_STATE_GENERATING;
+            const bool pre = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED;
+            q.id    = slot.id;
+            q.task  = slot.task->id;
+            q.cls   = slot.task->priority ? 1 : 0;
+            q.st    = gen ? 'd' : pre ? 'p' : 'w';
+            q.depth = slot.prompt.n_tokens();
+            q.rem   = pre ? std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - q.depth) : 0;
+            q.key   = slot.task->trace_key;
+            if (rt_sched.task_of(slot.id) == slot.task->id) {
+                q.credit = (float) rt_sched.credit(slot.id);
+                const int64_t te = rt_sched.t_emit_us(slot.id);
+                q.age_ms = te > 0 ? (float) (now - te) / 1000.0f : -1.0f;
+            }
+            q.n_gen0 = (int64_t) slot.stats.n_gen;
+            q.n_dp0  = (int64_t) slot.stats.n_draft_tokens;
+            q.n_da0  = (int64_t) slot.stats.n_draft_accepted;
+            r.seqs.push_back(std::move(q));
+        }
+    }
+
+    // the built batch: rows per sequence, and why a live sequence has none
+    void rt_trace_batch() {
+        auto & r = rt_tr;
+        r.kind  = (uint8_t) rt_actual;
+        r.split = rt_plan.split;
+        r.why   = (uint8_t) rt_plan.why;
+        r.n     = batch.size();
+        r.np    = 0;
+        std::vector<llama_seq_id> sid;
+        for (auto & q : r.seqs) {
+            const server_slot * slot = rt_trace_slot(q.id);
+            sid.push_back(slot ? slot->seq_id : -1);
+            q.rows = 0;
+        }
+        for (const auto & t : batch.tokens) {
+            r.np += t.is_prompt ? 1 : 0;
+            for (size_t i = 0; i < sid.size(); i++) {
+                if (sid[i] >= 0 && sid[i] == t.seq_id) {
+                    r.seqs[i].rows++;
+                    break;
+                }
+            }
+        }
+        const bool full = batch.size() >= (int32_t) llama_n_batch(ctx_tgt);
+        r.dmax = 0;
+        for (auto & q : r.seqs) {
+            if (q.rows > 0) {
+                q.so   = RT_SO_NONE;
+                r.dmax = std::max(r.dmax, q.depth + q.rows);
+                continue;
+            }
+            const server_slot * slot = rt_trace_slot(q.id);
+            if (slot == nullptr || !slot->task) {
+                q.so = RT_SO_OTHER;
+            } else if (rt_skip(*slot)) {
+                q.so = RT_SO_SLOW;
+            } else if (slot->pool_waiting) {
+                q.so = RT_SO_POOL;
+            } else if (q.st == 'p') {
+                q.so = !rt_tr_admit ? RT_SO_RATIO
+                     : rt_tr_holder >= 0 && rt_tr_holder != slot->id ? RT_SO_HOLD
+                     : full ? RT_SO_FULL
+                     : RT_SO_WAIT;
+            } else if (q.st == 'w') {
+                q.so = RT_SO_WAIT;
+            } else {
+                q.so = full ? RT_SO_FULL : RT_SO_OTHER;
+            }
+        }
+        prefill_queued_by_class(r.q);
+        r.pool_size  = pool_size();
+        r.pool_held  = (int64_t) pool_cells_held();
+        r.pool_free  = (int64_t) pool_cells_free();
+        r.slow_share = (float) rt_sched.slow_share();
+    }
+
+    // the step's deltas, then the hand-over; a step that decoded nothing is not a step
+    void rt_trace_end(int64_t dt_us) {
+        rt_tr_on = false;
+        auto & r = rt_tr;
+        if (r.views.empty()) {
+            return;
+        }
+        r.ms = (float) dt_us / 1000.0f;
+        for (auto & q : r.seqs) {
+            const server_slot * slot = rt_trace_slot(q.id);
+            if (slot == nullptr || !slot->task || slot->task->id != q.task) {
+                q.ended = true;   // its last deltas were booked by rt_trace_req at the release
+                continue;
+            }
+            q.emit = (int32_t) std::max<int64_t>(0, (int64_t) slot->stats.n_gen - q.n_gen0);
+            q.dp   = (int32_t) std::max<int64_t>(0, (int64_t) slot->stats.n_draft_tokens - q.n_dp0);
+            q.da   = (int32_t) std::max<int64_t>(0, (int64_t) slot->stats.n_draft_accepted - q.n_da0);
+        }
+        rt_trace->push(std::move(r));
+        r = server_rt_trace_rec{};
+    }
+
+    // request lifecycle: start (prompt cache settled), ft (first token), end (release). Numbers only
+    void rt_trace_req(const server_slot & slot, const char * ev) {
+        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+            return;
+        }
+        const auto & st  = slot.stats;
+        const auto & tk  = *slot.task;
+        const int64_t now = ggml_time_us();
+        const int64_t t0  = tk.t_arrive_us > 0 ? tk.t_arrive_us : st.t_start;
+        const double  ttft = st.t_prompt_last > 0 && t0 > 0 ? (double) (st.t_prompt_last - t0) / 1000.0 : -1.0;
+        const double  wait = st.t_start > 0 && tk.t_arrive_us > 0 ? (double) (st.t_start - tk.t_arrive_us) / 1000.0 : -1.0;
+        // an ending sequence's last step deltas, while its counters are still there
+        if (rt_tr_on && std::strcmp(ev, "end") == 0) {
+            for (auto & q : rt_tr.seqs) {
+                if (q.id == slot.id && q.task == tk.id) {
+                    q.emit = (int32_t) std::max<int64_t>(0, (int64_t) st.n_gen - q.n_gen0);
+                    q.dp   = (int32_t) std::max<int64_t>(0, (int64_t) st.n_draft_tokens - q.n_dp0);
+                    q.da   = (int32_t) std::max<int64_t>(0, (int64_t) st.n_draft_accepted - q.n_da0);
+                }
+            }
+        }
+        char b[640];
+        snprintf(b, sizeof(b),
+                 "{\"r\":\"rq\",\"ev\":\"%s\",\"t\":%" PRId64 ",\"w\":%" PRId64 ",\"tk\":%d,\"id\":%d,\"c\":%d,"
+                 "\"p\":%d,\"ca\":%" PRIu64 ",\"rs\":%" PRId64 ",\"peer\":%d,\"pp\":%" PRIu64 ",\"g\":%" PRIu64 ","
+                 "\"d\":%d,\"wait\":%.3f,\"ttft\":%.3f,\"pms\":%.3f,\"gms\":%.3f,\"tps\":%.3f,\"dp\":%" PRIu64
+                 ",\"da\":%" PRIu64 ",\"age\":%.3f",
+                 ev,
+                 (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                 (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+                 tk.id, slot.id, tk.priority ? 1 : 0, tk.n_tokens(), st.n_prompt_cached, slot.tr_restored,
+                 slot.tr_peer ? 1 : 0, st.n_prompt_processed, st.n_gen, slot.prompt.n_tokens(), wait, ttft,
+                 st.t_prompt_ms(), st.t_gen_ms(), st.n_gen_tps(), st.n_draft_tokens, st.n_draft_accepted,
+                 tk.t_arrive_us > 0 ? (double) (now - tk.t_arrive_us) / 1000.0 : -1.0);
+        std::string line = b;
+        if (!tk.trace_key.empty()) {
+            line += ",\"key\":\"" + tk.trace_key + "\"";
+        }
+        line += "}";
+        rt_trace->push_line(std::move(line));
     }
 
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
@@ -10611,6 +10850,9 @@ private:
             server_context_impl * self;
             int64_t               t0;
             ~rt_tick_guard() {
+                if (self->rt_tr_on) {
+                    self->rt_trace_end(ggml_time_us() - t0);
+                }
                 self->rt_sched.observe(self->rt_actual, self->rt_plan.split, ggml_time_us() - t0);
                 self->rt_actual = RT_ALL;
             }
@@ -11252,6 +11494,16 @@ private:
 #endif
                 const int64_t dt_us = ggml_time_us() - t_decode_us;
                 spec_round_lap(__LINE__);
+                if (ok && rt_tr_on) {
+                    server_rt_trace_view v;
+                    v.n   = n_tokens;
+                    v.ub  = rt_trace_ub();
+                    v.dec = (float) dt_us / 1000.0f;
+                    for (int32_t i = off; i < off + n_tokens; ++i) {
+                        v.np += batch.tokens[i].is_prompt ? 1 : 0;
+                    }
+                    rt_tr.views.push_back(v);
+                }
 
                 if (ok) {
                     // the live counters move with the work, not with the request: a prefill under way reads
@@ -11334,7 +11586,11 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                const int64_t t_post_us = ggml_time_us();
                 post_decode(n_tokens, off);
+                if (rt_tr_on && !rt_tr.views.empty()) {
+                    rt_tr.views.back().post = (float) (ggml_time_us() - t_post_us) / 1000.0f;
+                }
                 spec_round_lap(__LINE__);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
@@ -11444,6 +11700,9 @@ private:
             rt_force_all = false;
         }
         rt_classify_batch();
+        if (rt_tr_on) {
+            rt_trace_batch();
+        }
     }
 
     void pre_decode_once() {
@@ -11981,6 +12240,8 @@ private:
                         best_key);
             }
         }
+        rt_tr_admit  = admit_prefill;
+        rt_tr_holder = prefill_holder ? prefill_holder->id : -1;
         bool holder_offered = false;   // the loop passed the holder without its chunk, so the budget is open again
         bool holder_served  = false;   // the holder took the pass
 
@@ -12593,6 +12854,9 @@ private:
 
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
+                        if (rt_trace) {
+                            rt_trace_req(slot, "start");
+                        }
 
                         metrics.add_prompt_cached(n_past);
 
@@ -14107,6 +14371,9 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                if (rt_trace) {
+                    rt_trace_req(slot, "ft");
+                }
             }
 
             slot.stats.update_gen_last();
@@ -15002,9 +15269,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
             read_priority(req.headers, data, task);
+            task.t_arrive_us = ggml_time_us();
             for (const auto & h : req.headers) {
                 std::string k = h.first;
                 std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (k == "x-session-id") {
+                    task.trace_key = server_rt_trace::session_key(h.second);
+                }
                 if (k == "x-cache-owner") {
                     task.cache_owner = h.second;
                 }
