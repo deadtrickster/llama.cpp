@@ -14072,13 +14072,18 @@ private:
             return;
         }
         bool allow = true;
+        int  top_k = 1;
         for (const auto & slot : slots) {
             if (slot.is_processing() && !lm_head_2stage_slot_ok(slot)) {
                 allow = false;
                 break;
             }
+            if (slot.is_processing() && slot.task && slot.task->params.sampling.temp > 0.0f) {
+                top_k = std::max(top_k, slot.task->params.sampling.top_k);
+            }
         }
         llama_set_lm_head_2stage(ctx_tgt, allow);
+        llama_set_lm_head_2stage_topk(ctx_tgt, top_k);
     }
 
     bool decode(int32_t & n_batch, int32_t off) {

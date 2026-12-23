@@ -1207,6 +1207,10 @@ extern "C" {
     // Returns whether the model has a two-stage head at all.
     LLAMA_API bool llama_set_lm_head_2stage(struct llama_context * ctx, bool allow);
 
+    // [lm-head-2stage] how many of each row's largest logits LLAMA_LM_HEAD_2STAGE_GUARD keeps exact: 1 for greedy,
+    // the largest top_k of the batch otherwise (1..20, default 20)
+    LLAMA_API void llama_set_lm_head_2stage_topk(struct llama_context * ctx, int32_t top_k);
+
     // Returns whether the context is currently using causal attention
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 
