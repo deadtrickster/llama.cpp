@@ -61,6 +61,8 @@ public:
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
+    void set_pinned_seqs(const std::vector<llama_seq_id> & seqs) override;
+
     // whether any recurrent layer is resident in this cache. a cache built with every layer
     // filtered out (the glm5next MTP draft context) holds no r_l/s_l and behaves like plain
     // position bookkeeping; every restriction that protects recurrent state is lifted for it.
@@ -105,6 +107,10 @@ public:
 
     // first zero-ed state
     int32_t rs_z = -1;
+
+    // [layer-yield] see set_pinned_seqs
+    std::vector<llama_seq_id> pinned_seqs;
+    bool find_slot_impl(const llama_ubatch & ubatch);
 
     // TODO: optimize for recurrent state needs
     struct mem_cell {

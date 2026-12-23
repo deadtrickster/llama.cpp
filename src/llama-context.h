@@ -146,6 +146,10 @@ struct llama_context {
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
+    bool    set_layer_yield(int32_t every, int32_t min_tokens, llama_yield_callback cb, void * user_data);
+    bool    layer_yield_active() const { return yield_depth > 0; }
+    int64_t layer_yield_count()  const { return n_yield; }
+
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
@@ -526,6 +530,28 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    // [layer-yield] see llama_set_layer_yield. The paused graph stays allocated in sched; a decode inside the callback
+    // builds on sched_lane, whose buffers are its own, and swaps in balloc_lane so the paused ubatch's data survives
+    int32_t              yield_every = 0;
+    int32_t              yield_min   = 0;
+    llama_yield_callback yield_cb    = nullptr;
+    void *               yield_ud    = nullptr;
+    int32_t              yield_depth = 0;
+    int64_t              n_yield     = 0;
+    bool                 yield_first_ubatch = false;  // set by decode(): no outputs or layer inputs extracted yet
+    bool                 yield_batched      = false;  // the thread setting of the paused graph
+    std::vector<llama_seq_id> yield_seqs;             // the sequences of the paused ubatch
+    ggml_backend_sched_ptr               sched_lane;
+    llm_graph_result_ptr                 gf_res_lane;
+    bool                                 gf_res_lane_alloc = false;
+    std::unique_ptr<llama_batch_allocr>  balloc_lane;
+
+    bool yield_qualifies(const llama_ubatch & ubatch, llm_graph_type gtype) const;
+    void yield_mark(ggml_cgraph * gf) const;
+    void yield_run();
+    static void yield_trampoline(void * user_data);
+    void graph_set_threads(bool batched);
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
