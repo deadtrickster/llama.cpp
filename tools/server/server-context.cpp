@@ -578,8 +578,8 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
         }
     }
 
-    if (ram_first && prompt.batch && !prompt_cache.batch_evict_write) {
-        return false; // [ram-first] a batch conversation the RAM tier cannot take is let go
+    if (ram_first && prompt.batch && prompt_cache.batch_drop) {
+        return false; // [ram-first] --cache-batch-drop: a batch conversation the RAM tier cannot take is let go
     }
 
     return write_from_seat();
@@ -3741,18 +3741,21 @@ private:
             prompt_cache->disk_interval_ms       = 1000ll * params_base.cache_disk_interval_s;
             prompt_cache->disk_batch_interval_ms = 1000ll * params_base.cache_disk_batch_interval_s;
             prompt_cache->batch_active_ms        = 1000ll * params_base.cache_batch_active_s;
-            prompt_cache->batch_evict_write      = params_base.cache_disk_batch_evict;
+            prompt_cache->batch_drop             = params_base.cache_batch_drop;
+            prompt_cache->limit_size_cfg         = prompt_cache->limit_size;
+            prompt_cache->min_free_bytes         = (size_t) params_base.cache_ram_min_free_mib << 20;
             prompt_cache->batch_shutdown_write   = params_base.cache_disk_batch_shutdown;
             prompt_cache->disk_bytes_per_ms      = params_base.cache_disk_mib_per_s * 1048576.0 / 1000.0;
             if (prompt_cache->ram_first) {
                 // the per-turn record is the write this mode exists to avoid
                 prompt_cache->write_at_reply_end = false;
-                SRV_INF(" - L2: RAM first: %.1f MiB of RAM tier, disk checkpoints every %d s (batch %s), paced to "
-                        "%d MiB/s; batch evicted from RAM is %s, at shutdown %s\n",
-                        prompt_cache->limit_size / 1048576.0, params_base.cache_disk_interval_s,
+                SRV_INF(" - L2: RAM first: %.1f MiB of RAM tier (shrinks under %d MiB available), disk checkpoints "
+                        "every %d s (batch %s), paced to %d MiB/s; batch evicted from RAM is %s, at shutdown %s\n",
+                        prompt_cache->limit_size / 1048576.0, params_base.cache_ram_min_free_mib,
+                        params_base.cache_disk_interval_s,
                         params_base.cache_disk_batch_interval_s > 0 ? string_format("every %d s", params_base.cache_disk_batch_interval_s).c_str() : "never",
                         params_base.cache_disk_mib_per_s,
-                        params_base.cache_disk_batch_evict ? "written" : "dropped",
+                        params_base.cache_batch_drop ? "dropped" : "written",
                         params_base.cache_disk_batch_shutdown ? "written" : "dropped");
             }
             prompt_cache->ckpt_tokens  = params_base.cache_ckpt_tokens;
@@ -4980,7 +4983,7 @@ private:
         size_t deficit = mapped - budget;
         size_t want    = deficit;
 
-        // [ram-first] rung 0: batch conversations, idle ones first, dropped unwritten
+        // [ram-first] rung 0: batch conversations, idle ones first, written down before their RAM goes
         if (prompt_cache != nullptr) {
             while (deficit > 0) {
                 const size_t before = prompt_cache->size_mapped();
@@ -10406,6 +10409,7 @@ private:
         prompt_tip_idle();
 
         if (prompt_cache && prompt_cache->ram_first) {
+            prompt_cache->follow_free_memory(ggml_time_ms());
             prompt_ram_first_checkpoint();
             return;
         }
@@ -10449,6 +10453,10 @@ public:
             return false;
         }
         const int64_t now = ggml_time_ms();
+        // the free-memory check runs once a second: a quiet server must still give memory back
+        if (prompt_cache->free_memory_due(now)) {
+            return true;
+        }
         if (!prompt_cache->periodic_allowed(now)) {
             return false;
         }

@@ -2376,19 +2376,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_DISK_BATCH_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-batch-evict"},
-        {"--no-cache-disk-batch-evict"},
-        string_format("[ram-first] a batch conversation the RAM tier evicts is written to disk; off = dropped "
-            "(default: %s)", params.cache_disk_batch_evict ? "on" : "off"),
+        {"--cache-batch-drop"},
+        {"--no-cache-batch-drop"},
+        string_format("[ram-first] a batch conversation the RAM tier evicts is dropped instead of written to disk; "
+            "its next turn re-prefills (default: %s)", params.cache_batch_drop ? "on" : "off"),
         [](common_params & params, bool value) {
-            params.cache_disk_batch_evict = value;
+            params.cache_batch_drop = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_BATCH_EVICT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_BATCH_DROP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-min-free-mib"}, "N",
+        string_format("[ram-first] the RAM tier's budget follows the host: while MemAvailable is under N MiB it "
+            "shrinks, writing what it evicts, and it grows back toward --cache-ram when memory returns. "
+            "0 = a fixed budget (default: %d)", params.cache_ram_min_free_mib),
+        [](common_params & params, int value) {
+            params.cache_ram_min_free_mib = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_MIN_FREE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-batch-shutdown"},
         {"--no-cache-disk-batch-shutdown"},
-        string_format("[ram-first] a graceful shutdown writes batch conversations too; off = they are lost "
-            "(default: %s)", params.cache_disk_batch_shutdown ? "on" : "off"),
+        string_format("[ram-first] a graceful shutdown writes batch conversations too; off = they are not "
+            "written (default: %s)", params.cache_disk_batch_shutdown ? "on" : "off"),
         [](common_params & params, bool value) {
             params.cache_disk_batch_shutdown = value;
         }

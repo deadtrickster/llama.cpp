@@ -41,9 +41,15 @@ already writes everything. With the flag:
 - A seat leaving with a record of exactly its prompt on disk goes back into RAM beside that record: no write, and
   the next restore reads RAM.
 - RAM eviction order: batch entries idle past `--cache-batch-active-s` (oldest first), then running batch entries,
-  then interactive entries that have a record (RAM let go, no write), then interactive entries without one
-  (written, then let go). A batch entry is dropped, not written, unless `--cache-disk-batch-evict`.
-- At exit, batch conversations are not written unless `--cache-disk-batch-shutdown`. A sleep still writes them.
+  then interactive entries that have a record (RAM let go, no write), then interactive entries without one. An
+  entry without a record is written before its RAM goes, batch included: a dropped batch conversation is a
+  re-prefill when its session comes back. `--cache-batch-drop` drops batch instead.
+- Batch is transient, so its checkpoint interval is longer (an hour). A shutdown writes it unless
+  `--no-cache-disk-batch-shutdown`.
+- The budget follows the host. While `MemAvailable` is under `--cache-ram-min-free-mib` for two checks in a row,
+  the budget drops by a sixteenth of `--cache-ram` per second (not below a sixteenth), the tier evicts down to it in
+  the order above, and the freed slabs go back to the host. With 2 GiB of room past the floor it grows back by
+  the same step up to `--cache-ram`.
 - The per-turn reply-end record is off, and the writer's backlog may hold at most 8 GiB past the budget.
 - The class is the newest request's `X-Llama-Priority` (`batch` or `background`); anything else is interactive.
 
@@ -51,9 +57,10 @@ already writes everything. With the flag:
 |---|---|
 | `--cache-ram-first` | off |
 | `--cache-disk-interval-s N` | 600 (interactive; 0 = only eviction and shutdown) |
-| `--cache-disk-batch-interval-s N` | 0 (never) |
-| `--cache-disk-batch-evict` | off (dropped) |
-| `--cache-disk-batch-shutdown` | off (dropped) |
+| `--cache-disk-batch-interval-s N` | 3600 (0 = never) |
+| `--cache-batch-drop` | off (evicted batch is written) |
+| `--cache-disk-batch-shutdown` | on |
+| `--cache-ram-min-free-mib N` | 20480 (0 = fixed budget) |
 | `--cache-batch-active-s N` | 600 |
 | `--cache-disk-mib-per-s N` | 256 (0 = no cap) |
 | `--cache-disk-direct` | on |
@@ -66,8 +73,9 @@ which. The pack journals of the grouped shape keep their own ordering and are no
 
 `[l2-wear]` and `/metrics` carry the figures: bytes by class (`cache_class_write_bytes_total{class}`), restores by
 source (`cache_restores_total{source="ram"|"disk"}`), RAM entries and bytes resident (`cache_ram_entries`,
-`cache_ram_bytes`), entries dropped unwritten (`cache_ram_dropped_total`), periodic writes, the `periodic` trigger,
-and MiB per processed token.
+`cache_ram_bytes`), the budget now and configured (`cache_ram_budget_bytes{kind}`), entries written to be evicted
+(`cache_ram_evicted_written_total`) and dropped unwritten (`cache_ram_dropped_total`), periodic writes, the
+`periodic` trigger, and MiB per processed token.
 
 ## The knobs
 

@@ -603,6 +603,9 @@ struct server_l2_wear {
     uint64_t ram_dropped         = 0;
     uint64_t ram_dropped_bytes   = 0;
     uint64_t periodic_writes     = 0;
+    uint64_t ram_evicted_written = 0;
+    uint64_t ram_budget          = 0;
+    uint64_t ram_budget_cfg      = 0;
     uint64_t ram_entries         = 0;
     uint64_t ram_resident        = 0;
     uint64_t ram_resident_bytes  = 0;

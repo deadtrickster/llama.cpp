@@ -76,6 +76,8 @@ def main() -> int:
     ap.add_argument("--interval-s", type=int, default=10, help="--cache-disk-interval-s (production 600)")
     ap.add_argument("--port", type=int, default=8530)
     ap.add_argument("--turn-words", type=int, default=6)
+    ap.add_argument("--extra", default="", help="more server arguments, space separated")
+    ap.add_argument("--cache-ram", type=int, default=1024, help="MiB; small values make the RAM tier evict")
     ap.add_argument("--n-predict", type=int, default=8)
     args = ap.parse_args()
 
@@ -84,9 +86,10 @@ def main() -> int:
     log_path = os.path.join(cache_dir, "server.log")
     cmd = [os.path.join(args.bin, "llama-server"), "-m", args.model, "-ngl", "0", "-t", "4", "-tb", "4",
            "-c", "16384", "-np", "1", "-kvu", "-b", "256", "-ub", "256", "--metrics", "--host", "127.0.0.1",
-           "--port", str(port), "--slot-save-path", cache_dir, "--cache-ram", "1024", "--cache-disk", "4096",
+           "--port", str(port), "--slot-save-path", cache_dir, "--cache-ram", str(args.cache_ram), "--cache-disk", "4096",
            "--cache-wt-tokens", "0", "--cache-group-tokens", "0", "--temp", "0",
            "--cache-idle-write-seconds", str(args.idle_s)]
+    cmd += args.extra.split()
     if args.ram_first:
         cmd += ["--cache-ram-first", "--cache-disk-interval-s", str(args.interval_s), "--cache-disk-mib-per-s", "0"]
 
@@ -146,6 +149,8 @@ def main() -> int:
         "restores_from_disk": disk_reads,
         "restores_from_ram": reused - disk_reads,
         "batch_bytes_mib": round(before.get('cache_class_write_bytes_total{class="batch"}', 0.0) / 1048576, 3),
+        "ram_dropped": int(before.get("cache_ram_dropped_total", 0)),
+        "evicted_written": int(before.get("cache_ram_evicted_written_total", 0)),
         "log": log_path,
     }
     print(json.dumps(out, indent=1))
