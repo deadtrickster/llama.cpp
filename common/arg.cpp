@@ -5291,6 +5291,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_GRAMMAR_LAZY"));
     add_opt(common_arg(
+        {"--tool-none-strip"},
+        string_format(
+            "[tool-none-strip] with tool_choice=none the tools stay in the prompt, so the model may still write a "
+            "tool-call block; drop such blocks, whole or cut, from the reply's content instead of returning the "
+            "markup as text (default: %s). DeepSeek V3.2/V4/V4.1 only",
+            params.tool_none_strip ? "enabled" : "disabled"
+        ),
+        [](common_params & params) {
+            params.tool_none_strip = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TOOL_NONE_STRIP"));
+    add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
         [](common_params & params, const std::string & value) {
