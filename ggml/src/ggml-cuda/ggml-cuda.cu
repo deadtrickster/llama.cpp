@@ -7,6 +7,7 @@
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
+#include "ggml-cuda/longterm-pin.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -90,6 +91,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -169,6 +171,49 @@ static bool ggml_cuda_unified_memory_enabled() {
 static bool ggml_cuda_pinned_memory_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_NO_PINNED");
     return disabled;
+}
+
+// [longterm-pin] GGML_HIP_LONGTERM_PIN=1: pinned host buffers and registered host ranges are also pinned long term
+// (see longterm-pin.h), keyed by their start; a range the kernel refuses is used as before
+static bool ggml_cuda_longterm_pin_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_HIP_LONGTERM_PIN");
+    return enabled;
+}
+
+static std::mutex & ggml_cuda_longterm_pin_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<const void *, ggml_longterm_pin> & ggml_cuda_longterm_pins() {
+    static std::unordered_map<const void *, ggml_longterm_pin> pins;
+    return pins;
+}
+
+static void ggml_cuda_longterm_pin(void * ptr, size_t size) {
+    if (!ggml_cuda_longterm_pin_enabled() || ptr == nullptr) {
+        return;
+    }
+    ggml_longterm_pin pin;
+    if (!pin.pin(ptr, size)) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            GGML_LOG_WARN("%s: [longterm-pin] %.2f MiB could not be pinned long term (io_uring blocked or RLIMIT_MEMLOCK "
+                    "too low), used as before\n", __func__, size / 1048576.0);
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_longterm_pin_mutex());
+    ggml_cuda_longterm_pins().emplace(ptr, std::move(pin));
+}
+
+static void ggml_cuda_longterm_unpin(const void * ptr) {
+    if (!ggml_cuda_longterm_pin_enabled() || ptr == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_longterm_pin_mutex());
+    ggml_cuda_longterm_pins().erase(ptr);
 }
 
 static void * ggml_cuda_host_malloc(size_t size) {
@@ -2231,6 +2276,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cuda_longterm_unpin(buffer->context);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -2241,6 +2287,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
         // fallback to cpu buffer
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }
+    ggml_cuda_longterm_pin(ptr, size);
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
@@ -4367,6 +4414,7 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return false;
     }
+    ggml_cuda_longterm_pin(buffer, size);
     return true;
 #else
     GGML_UNUSED(buffer);
@@ -4380,6 +4428,7 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
         return;
     }
 
+    ggml_cuda_longterm_unpin(buffer);
     cudaError_t err = cudaHostUnregister(buffer);
     if (err != cudaSuccess) {
         // clear the error
