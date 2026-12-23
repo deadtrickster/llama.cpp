@@ -88,6 +88,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
+// [grammar-draft] the draft cut at its first token the grammar rejects, then, if all of it passed, the text the
+// grammar forces next, tokenized, up to n_max tokens. Verification decides every token, so this changes no output.
+// Returns the draft unchanged without an active gbnf grammar
+llama_tokens common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, const llama_tokens & draft, int32_t n_max);
+
 // The verdict of a speculative round from tokens the backend already sampled: one int per verify row instead of
 // a vocab of logits per row. Empty result means a row was not sampled on the device - nothing has been accepted
 // in that case, and the caller falls back to the host path.

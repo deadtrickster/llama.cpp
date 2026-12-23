@@ -11956,6 +11956,17 @@ private:
                 common_speculative_draft(spec.get());
             });
 
+            // [grammar-draft] LLAMA_SPEC_GRAMMAR: what the grammar forces goes into the verify batch as draft
+            static const bool grammar_draft = [] {
+                const char * e = getenv("LLAMA_SPEC_GRAMMAR");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            if (grammar_draft) {
+                for (server_slot * s : drafting) {
+                    grammar_extend_draft(*s);
+                }
+            }
+
             // a deeper draft is one more pass like this one, so it belongs in the round's price
             t_draft_ms = (float) (ggml_time_us() - t_draft_us) / 1000.0f;
             spec_round_prof().cur_draft += ggml_time_us() - t_draft_us;
@@ -14737,6 +14748,34 @@ private:
             // generation with draft-simple while a request waited the whole time.
             slot_maybe_yield(slot);
         });
+    }
+
+    // [grammar-draft] cuts the drafter's tokens at the first the grammar rejects and appends what it forces.
+    // A one-hot candidate list keeps rejection sampling exact for the appended tokens
+    void grammar_extend_draft(server_slot & slot) {
+        if (slot.smpl == nullptr || slot.sampled == LLAMA_TOKEN_NULL) {
+            return;
+        }
+        const int32_t n_max = common_speculative_get_draft_params(spec.get(), slot.seq_id).n_max;
+        auto & draft = slot.spec_draft;
+        auto & q     = slot.spec_draft_q;
+
+        llama_tokens out = common_sampler_grammar_draft(slot.smpl.get(), vocab, draft, n_max);
+        if (out == draft) {
+            return;
+        }
+
+        const size_t n_keep = std::min(out.size(), draft.size());
+        if (!q.empty()) {
+            GGML_ASSERT(q.size() == draft.size());
+            q.resize(n_keep);
+            for (size_t i = n_keep; i < out.size(); ++i) {
+                q.push_back({ llama_token_data{ out[i], 0.0f, 1.0f } });
+            }
+        }
+        slot.stats.n_draft_grammar += out.size() - n_keep;
+        SLT_DBG(slot, "[grammar-draft] %zu drafted, %zu kept, %zu forced\n", draft.size(), n_keep, out.size() - n_keep);
+        draft = std::move(out);
     }
 
     // [preempt] P3: the real trigger, reached once per decode step by BOTH the
