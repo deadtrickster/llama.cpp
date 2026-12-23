@@ -2970,17 +2970,30 @@ bool server_prompt_cache::evict_batch_one() {
         return false;
     }
 
-    // a file it already has makes the eviction a release of RAM; otherwise it is written only when asked
-    if ((batch_evict_write || best->spilled()) && spill(*best) > 0) {
-        return true;
+    // written before its RAM goes, or only released when its record already holds it: a dropped batch
+    // conversation is a re-prefill when its session comes back
+    if (!batch_drop && !disk_dir.empty()) {
+        const bool had_file = best->spilled();
+        if (spill(*best) > 0) {
+            if (!had_file) {
+                ram_evicted_written++;
+                SRV_INF(" - L2: evicting %s batch conversation of %d tokens from RAM: written first\n",
+                        best_idle ? "an idle" : "a running", best->prompt.n_tokens());
+            }
+            return true;
+        }
+        if (best->disk_covered < (int) best->prompt.tokens.size()) {
+            return false; // not writable now (a write in flight, a partial entry): the interactive rungs go next
+        }
     }
 
     const size_t bytes = best->size();
     ram_dropped++;
     ram_dropped_bytes += bytes;
 
-    SRV_INF(" - L2: dropped %s batch conversation of %d tokens from RAM (%.3f MiB), not written\n",
-            best_idle ? "an idle" : "a running", best->prompt.n_tokens(), bytes / (1024.0 * 1024.0));
+    SRV_INF(" - L2: dropped %s batch conversation of %d tokens from RAM (%.3f MiB), %s\n",
+            best_idle ? "an idle" : "a running", best->prompt.n_tokens(), bytes / (1024.0 * 1024.0),
+            batch_drop ? "not written (--cache-batch-drop)" : "the disk holds it");
 
     erase(best);
     return true;
@@ -3130,6 +3143,83 @@ bool server_prompt_cache::checkpoint_one(int64_t now_ms) {
     return true;
 }
 
+// MemAvailable now, or the test hook's figure (a file holding MiB); SIZE_MAX when neither can be read
+static size_t l2_mem_available() {
+    if (const char * hook = std::getenv("LLAMA_SERVER_MEMAVAILABLE_FILE")) {
+        size_t mib = 0;
+        if (FILE * f = std::fopen(hook, "r")) {
+            const int n = std::fscanf(f, "%zu", &mib);
+            std::fclose(f);
+            if (n == 1) {
+                return mib << 20;
+            }
+        }
+    }
+    size_t kib = 0;
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return kib ? kib << 10 : SIZE_MAX;
+}
+
+bool server_prompt_cache::free_memory_due(int64_t now_ms) const {
+    if (!ram_first || min_free_bytes == 0 || limit_size_cfg == 0 || now_ms - t_free_check_ms < 1000) {
+        return false;
+    }
+    return limit_size < limit_size_cfg || l2_mem_available() < min_free_bytes;
+}
+
+bool server_prompt_cache::follow_free_memory(int64_t now_ms) {
+    if (!ram_first || min_free_bytes == 0 || limit_size_cfg == 0 || now_ms - t_free_check_ms < 1000) {
+        return false;
+    }
+    t_free_check_ms = now_ms;
+
+    const size_t avail = l2_mem_available();
+    if (avail == SIZE_MAX) {
+        return false;
+    }
+
+    // a step per second, so a short spike costs a step and not the tier
+    const size_t step  = std::max<size_t>(limit_size_cfg / 16, 1ull << 20);
+    const size_t floor = limit_size_cfg / 16;
+    const double M     = 1024.0 * 1024.0;
+
+    if (avail < min_free_bytes) {
+        if (++n_low_free < 2) {
+            return false;
+        }
+        const size_t from = std::min(limit_size, size_mapped());
+        const size_t cut  = std::min(step, min_free_bytes - avail);
+        const size_t to   = from > floor + cut ? from - cut : floor;
+        if (to >= limit_size) {
+            return false;
+        }
+        SRV_WRN(" - L2: %.0f MiB available under a %.0f MiB floor: RAM tier %.0f -> %.0f MiB\n",
+                avail / M, min_free_bytes / M, limit_size / M, to / M);
+        limit_size = to;
+        make_room(0);
+        common_state_buf_pool_set_cap(0); // the freed slabs go back to the host, not to the pool
+        return true;
+    }
+
+    n_low_free = 0;
+    const size_t margin = 2ull << 30;
+    if (limit_size < limit_size_cfg && avail > min_free_bytes + margin) {
+        const size_t to = std::min(limit_size_cfg, limit_size + std::min(step, avail - min_free_bytes - margin));
+        SRV_INF(" - L2: %.0f MiB available: RAM tier %.0f -> %.0f MiB of %.0f\n", avail / M, limit_size / M, to / M,
+                limit_size_cfg / M);
+        limit_size = to;
+    }
+    return false;
+}
+
 bool server_prompt_cache::make_room(size_t need) {
     if (limit_size == 0 && ram_tier) {
         return false; // --cache-ram -1: no limit to serve
@@ -3146,9 +3236,14 @@ bool server_prompt_cache::make_room(size_t need) {
     while (!states.empty() &&
            size_mapped() + need > limit_size + std::min(pending_release_bytes(), wait_cap)) {
         // [ram-first] a batch conversation goes before any interactive one: idle ones first, then running ones
-        if (evict_batch_one()) {
-            freed = true;
-            continue;
+        if (ram_first) {
+            if (wait_cap > 0 && pending_release_bytes() >= wait_cap) {
+                break; // the writer holds all it can be handed
+            }
+            if (evict_batch_one()) {
+                freed = true;
+                continue;
+            }
         }
 
         // first the RAM of an entry whose record already holds it: that copy costs a read at the next restore and
@@ -5463,12 +5558,15 @@ std::string server_prompt_cache::wear_line() const {
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER],
             wear_forwarded.load() / M, cache_vfs_stats().bytes.load() / M) +
         string_format(" | class: interactive %.1f, batch %.1f MiB | restores: ram %llu, disk %llu | "
-            "ram: %llu of %llu entries resident (%.1f MiB), dropped unwritten %llu (%.1f MiB) | periodic writes %llu | "
+            "ram: %llu of %llu entries resident (%.1f MiB, budget %.0f of %.0f), dropped unwritten %llu (%.1f MiB), "
+            "written to evict %llu | periodic writes %llu | "
             "%.3f MiB/token over %llu tokens",
             w.class_bytes[0] / M, w.class_bytes[1] / M,
             (unsigned long long) w.restores_ram, (unsigned long long) w.restores_disk,
             (unsigned long long) w.ram_resident, (unsigned long long) w.ram_entries, w.ram_resident_bytes / M,
-            (unsigned long long) w.ram_dropped, w.ram_dropped_bytes / M, (unsigned long long) w.periodic_writes,
+            w.ram_budget / M, w.ram_budget_cfg / M,
+            (unsigned long long) w.ram_dropped, w.ram_dropped_bytes / M, (unsigned long long) w.ram_evicted_written,
+            (unsigned long long) w.periodic_writes,
             w.tokens_processed > 0 ? w.written() / M / (double) w.tokens_processed : 0.0,
             (unsigned long long) w.tokens_processed) + wire_line();
 }

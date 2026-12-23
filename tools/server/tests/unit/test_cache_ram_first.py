@@ -180,13 +180,16 @@ def test_batch_waits_and_interactive_is_written_within_its_interval(tmp_path):
     assert "checkpoint of an interactive conversation" in text, "the RAM-tier entry was not written"
 
 
-def test_batch_is_dropped_from_ram_first(tmp_path):
-    """A RAM tier too small for every conversation lets the idle batch ones go, unwritten, before any
-    interactive one."""
+@pytest.mark.parametrize("drop", [False, True])
+def test_batch_is_evicted_first_and_written(tmp_path, drop):
+    """A RAM tier too small for every conversation evicts the idle batch ones before any interactive one. Each is
+    written before its RAM goes, so the session's return restores it from disk instead of re-prefilling; with
+    --cache-batch-drop it is dropped and the return re-prefills."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
-    server = ram_first_server(cache_dir, log, "--cache-disk-interval-s", "600", "--cache-batch-active-s", "1")
+    args = ["--cache-disk-interval-s", "600", "--cache-batch-active-s", "1"] + (["--cache-batch-drop"] if drop else [])
+    server = ram_first_server(cache_dir, log, *args)
     server.cache_ram = 6
     server.start(timeout_seconds=120)
     try:
@@ -198,23 +201,78 @@ def test_batch_is_dropped_from_ram_first(tmp_path):
             complete(server, conversation(i))
         m = metrics(server)
         again = complete(server, conversation(0) + "And then the tide came in.")
+        back = complete(server, conversation(10) + "And then the tide came in.", headers=BATCH)
+        m2 = metrics(server)
     finally:
         server.stop()
 
-    assert m["cache_ram_dropped_total"] >= 1, m
-    assert m["cache_class_write_bytes_total{class=\"batch\"}"] == 0, m
     assert again["timings"]["cache_n"] > 0, f"the interactive conversation was evicted before the batch ones: {again['timings']}"
+    if drop:
+        assert m["cache_ram_dropped_total"] >= 1, m
+        assert m["cache_class_write_bytes_total{class=\"batch\"}"] == 0, m
+        assert back["timings"]["cache_n"] == 0, f"a dropped batch conversation was restored: {back['timings']}"
+        return
+    assert m["cache_ram_dropped_total"] == 0, m
+    assert m["cache_ram_evicted_written_total"] >= 1, m
+    assert m["cache_class_write_bytes_total{class=\"batch\"}"] > 0, m
+    assert back["timings"]["cache_n"] > 0, f"the evicted batch conversation re-prefilled: {back['timings']}"
+    assert m2["cache_restores_total{source=\"disk\"}"] > m["cache_restores_total{source=\"disk\"}"], m2
     assert "batch conversation of" in read_log(log)
+
+
+def test_the_budget_follows_free_memory(tmp_path):
+    """MemAvailable under --cache-ram-min-free-mib shrinks the tier a step a second, writing what it evicts; when
+    memory returns the budget grows back to --cache-ram."""
+    cache_dir = str(tmp_path / "cache")
+    os.makedirs(cache_dir)
+    log = str(tmp_path / "server.log")
+    avail = str(tmp_path / "memavailable")
+    with open(avail, "w") as f:
+        f.write("1000000")
+    server = ram_first_server(cache_dir, log, "--cache-disk-interval-s", "600", "--cache-ram-min-free-mib", "20480")
+    server.cache_ram = 64
+    server.env["LLAMA_SERVER_MEMAVAILABLE_FILE"] = avail
+    server.start(timeout_seconds=120)
+    try:
+        for i in range(24):
+            complete(server, conversation(i, 1))
+        full = metrics(server)
+        with open(avail, "w") as f:
+            f.write("4096")
+
+        def shrunk() -> bool:
+            m = metrics(server)
+            return m["cache_ram_budget_bytes{kind=\"now\"}"] <= 0.5 * m["cache_ram_budget_bytes{kind=\"configured\"}"]
+
+        assert wait_for(shrunk, 30, 0.5), metrics(server)
+        low = metrics(server)
+        with open(avail, "w") as f:
+            f.write("1000000")
+
+        def grown() -> bool:
+            m = metrics(server)
+            return m["cache_ram_budget_bytes{kind=\"now\"}"] == m["cache_ram_budget_bytes{kind=\"configured\"}"]
+
+        assert wait_for(grown, 30, 0.5), metrics(server)
+        again = complete(server, conversation(0, 1) + "And then the tide came in.")
+    finally:
+        server.stop()
+
+    assert full["cache_ram_bytes"] > low["cache_ram_bytes"], (full, low)
+    assert low["cache_write_trigger_bytes_total{trigger=\"evict\"}"] > 0, low
+    assert again["timings"]["cache_n"] > 0, "a conversation the shrink evicted was not written"
+    text = read_log(log)
+    assert "under a 20480 MiB floor" in text
 
 
 @pytest.mark.parametrize("batch_shutdown", [False, True])
 def test_graceful_stop_writes_what_ram_holds(tmp_path, batch_shutdown):
-    """A stop writes every interactive conversation in RAM and in its seat; batch only when asked. A restart
-    restores them from the disk."""
+    """A stop writes every conversation in RAM and in its seat, batch unless told not to. A restart restores them
+    from the disk."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
-    args = ["--cache-disk-interval-s", "600"] + (["--cache-disk-batch-shutdown"] if batch_shutdown else [])
+    args = ["--cache-disk-interval-s", "600"] + ([] if batch_shutdown else ["--no-cache-disk-batch-shutdown"])
     server = ram_first_server(cache_dir, log, *args)
     server.start(timeout_seconds=120)
     try:
