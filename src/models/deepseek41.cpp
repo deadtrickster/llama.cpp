@@ -962,6 +962,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
         } else {
             // dense attention over [window | all compressed rows], selection applied as a mask
+            // mask first: else the indexer scores and the sel mask are live beside the [window | comp] K copy
+            ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
+            ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
+            cb(kq_mask, "comp_kq_mask", il);
+            ggml_build_forward_expand(gf, kq_mask);
+
             ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], 0);
             if (k_rot) {
@@ -974,15 +980,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             } else if (ggml_is_quantized(comp_k->type)) {
                 // quantized cache without rotation (LLAMA_ATTN_ROT_DISABLE=1): via F32 for the same reason
                 comp_k = ggml_cast(ctx0, ggml_cast(ctx0, comp_k, GGML_TYPE_F32), raw_k->type);
-            } else {
-                comp_k = comp_k->type != raw_k->type ? ggml_cast(ctx0, comp_k, raw_k->type) : ggml_cont(ctx0, comp_k);
+            } else if (comp_k->type != raw_k->type) {
+                comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
             }
-            cb(comp_k, "comp_k", il);
+            // same type: the concat reads the strided view, a contiguous copy of every stream's rows is not needed
+            if (comp_k->view_src == nullptr) {
+                cb(comp_k, "comp_k", il);
+            }
             ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
-
-            ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
-            ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
-            cb(kq_mask, "comp_kq_mask", il);
 
             // at most window + top-k visible columns per query: lets CUDA FA gather only those
             const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
