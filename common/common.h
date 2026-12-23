@@ -983,6 +983,15 @@ struct common_params {
     int32_t prefill_priority_max_passes = 16; // [priority] a batch prompt passed over this many capped passes ranks as interactive for the next one, then ages again; see --prefill-priority-max-passes
     int32_t decode_per_prefill_interactive = -1; // [priority] decode-only batches between prefill batches while a batch prompt holds the pass (default 2*--decode-per-prefill); -1 = unset; see --decode-per-prefill-interactive
     int32_t decode_per_prefill_batch       = -1; // [priority] decode-only batches while an interactive prompt holds the pass and only batch slots generate (default max(1, d/4)); -1 = unset; see --decode-per-prefill-batch
+    // [rt-sched] soft-realtime decode: deep or background work sits out steps while an interactive sequence is behind
+    // its rate; see --rt-sched
+    bool    rt_sched          = false;
+    float   rt_itl_ms         = 20.0f;
+    float   rt_bg_share       = 0.2f;
+    float   rt_split_ratio    = 2.0f;
+    int32_t rt_burst          = 8;
+    int32_t rt_deep_min       = 16384;
+    int32_t rt_bg_chunk       = 0;
     int32_t decode_share_ms       = 0;     // [ratio] ms of forward time the generating slots get between two prefill passes; 0 = off, --decode-per-prefill counts batches instead; see --decode-share-ms
     int32_t slot_defer_aging_ms   = 2000;  // [admission] a deferred task that has waited this long outranks every state in the deferred queue; see --slot-defer-aging
     bool    slot_defer_rank      = false; // [admission] order deferred tasks by the depth their conversation would resume from; off = arrival order; see --slot-defer-rank

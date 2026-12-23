@@ -147,7 +147,7 @@ static void read_hint(const json & body, server_task & task) {
 
 // [priority] the class of prefill work the client asked for: the X-Llama-Priority header first, then the
 // body field "priority". Absent or unrecognized is interactive, so only an explicit demotion ever loses
-// a pass and a misspelled word is served as if nothing was said. Only --prefill-priority reads it
+// a pass and a misspelled word is served as if nothing was said. --prefill-priority and --rt-sched read it
 static void read_priority(const std::map<std::string, std::string> & headers, const json & body, server_task & task) {
     auto lower = [](std::string s) {
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
@@ -163,7 +163,7 @@ static void read_priority(const std::map<std::string, std::string> & headers, co
     if (v.empty() && body.contains("priority") && body.at("priority").is_string()) {
         v = body.at("priority").get<std::string>();
     }
-    if (lower(v) == "batch") {
+    if (lower(v) == "batch" || lower(v) == "background") {
         task.priority = 1;
     }
 }
@@ -2543,6 +2543,13 @@ private:
 
     server_slot_sched slot_sched;
 
+    // [rt-sched] this tick's plan, what the built batch actually held, and when the stats were last summarized
+    server_rt_sched rt_sched;
+    server_rt_plan  rt_plan;
+    server_rt_kind  rt_actual      = RT_ALL;
+    bool            rt_force_all   = false;
+    int64_t         rt_stats_t_us  = 0;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -3880,6 +3887,21 @@ private:
         // server started this way runs the old rule while reading like shortest-first
         if (params_base.prefill_order_policy == 1 && params_base.prefill_chunk <= 0) {
             SRV_WRN("%s", "--prefill-order srf has no effect without --prefill-chunk\n");
+        }
+        {
+            server_rt_params rp;
+            rp.on          = params_base.rt_sched;
+            rp.itl_ms      = params_base.rt_itl_ms;
+            rp.bg_share    = params_base.rt_bg_share;
+            rp.split_ratio = params_base.rt_split_ratio;
+            rp.burst       = params_base.rt_burst;
+            rp.deep_min    = params_base.rt_deep_min;
+            rp.bg_chunk    = params_base.rt_bg_chunk;
+            rt_sched = server_rt_sched(rp);
+            if (rp.on) {
+                SRV_INF("[rt-sched] on: itl %.1f ms, background floor %.2f, split at %.1fx, deep past %d tokens, background chunk %d\n",
+                        (double) rp.itl_ms, (double) rp.bg_share, (double) rp.split_ratio, rp.deep_min, rp.bg_chunk);
+            }
         }
         // darwin runs --prefill-fair, and srf's aged key replaces the rotation it chooses with, so fair adds
         // nothing while srf is set: say which rule is in force instead of letting the flags argue silently
@@ -9328,6 +9350,7 @@ private:
                     // [l2-wear] the cache's counters are atomics it owns, so they are copied in where the figures
                     // are read rather than kept up to date in every loop iteration
                     metrics.l2_wear          = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
+                    rt_refresh(true);
                     res->metrics             = metrics;
                     res->pool_size           = pool_size();
                     res->pool_cells_held     = (uint32_t) pool_cells_held();
@@ -10447,6 +10470,71 @@ private:
         }
     }
 
+    // [rt-sched] a slot sits this step out: the plan made the step fast and the slot is in the slow set
+    bool rt_skip(const server_slot & slot) const {
+        return rt_plan.kind == RT_FAST && rt_plan.is_slow(slot.id);
+    }
+
+    // [rt-sched] the plan for the batch about to be built. A rebuild after an empty fast step keeps the sets
+    // and runs them all, so the tick is never empty while slow work could run
+    void rt_plan_tick() {
+        if (rt_force_all) {
+            rt_plan.kind = RT_FULL;
+            return;
+        }
+        std::vector<server_rt_seq> seqs;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || !slot.task || slot.pool_waiting ||
+                    slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME ||
+                    slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                continue;
+            }
+            const bool gen = slot.state == SLOT_STATE_GENERATING;
+            if (!gen && slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) {
+                continue;
+            }
+            server_rt_seq q;
+            q.id      = slot.id;
+            q.task_id = slot.task->id;
+            q.cls     = slot.task->priority ? 1 : 0;
+            q.prefill = !gen;
+            q.depth   = slot.prompt.n_tokens();
+            q.n_gen   = gen ? (int64_t) slot.stats.n_gen : 0;
+            seqs.push_back(q);
+        }
+        rt_plan = rt_sched.plan(ggml_time_us(), seqs, (int) slots.size());
+    }
+
+    // [rt-sched] what the built batch held: a full step only if a slow sequence actually got rows in it
+    void rt_classify_batch() {
+        if (rt_plan.kind == RT_ALL || batch.size() == 0) {
+            rt_actual = RT_ALL;
+            return;
+        }
+        std::vector<llama_seq_id> slow_ids;
+        for (const auto & slot : slots) {
+            if (rt_plan.is_slow(slot.id)) {
+                slow_ids.push_back(slot.seq_id);
+            }
+        }
+        rt_actual = RT_FAST;
+        for (const auto & t : batch.tokens) {
+            if (std::find(slow_ids.begin(), slow_ids.end(), t.seq_id) != slow_ids.end()) {
+                rt_actual = RT_FULL;
+                break;
+            }
+        }
+    }
+
+    // [rt-sched] percentiles cost a sort, so a busy loop refreshes them four times a second
+    void rt_refresh(bool force) {
+        const int64_t now = ggml_time_us();
+        if (force || now - rt_stats_t_us >= 250 * 1000) {
+            rt_sched.summarize(now, metrics.rt);
+            rt_stats_t_us = now;
+        }
+    }
+
     // [fast-read] what /metrics and /slots answer with when the loop is inside a batch: the two pool figures in
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
@@ -10465,6 +10553,7 @@ private:
         std::lock_guard<std::mutex> lk(live_mtx);
 
         metrics.l2_wear   = prompt_cache ? prompt_cache->wear_snapshot() : server_l2_wear{};
+        rt_refresh(false);
         live_metrics      = metrics;
         live_n_deferred   = (int) queue_tasks.queue_tasks_deferred_size();
         live_n_processing = 0;
@@ -10514,6 +10603,16 @@ private:
                 }
             }
         } busy_guard(metrics, this, ggml_time_us());
+
+        // [rt-sched] the tick's wall time is the step's price: draft, forward, sampling and the sends
+        struct rt_tick_guard {
+            server_context_impl * self;
+            int64_t               t0;
+            ~rt_tick_guard() {
+                self->rt_sched.observe(self->rt_actual, self->rt_plan.split, ggml_time_us() - t0);
+                self->rt_actual = RT_ALL;
+            }
+        } rt_guard{this, ggml_time_us()};
 
         // LLAMA_SPEC_ROUND_PROF=1: where a speculative round's wall time goes, printed every 64 rounds
         struct round_prof_guard {
@@ -11334,6 +11433,18 @@ private:
     }
 
     void pre_decode() {
+        pre_decode_once();
+        // [rt-sched] a fast step whose sequences were all refused or waiting would leave the tick empty and
+        // read as a stuck pool; build it again with everything in
+        if (rt_plan.kind == RT_FAST && batch.size() == 0) {
+            rt_force_all = true;
+            pre_decode_once();
+            rt_force_all = false;
+        }
+        rt_classify_batch();
+    }
+
+    void pre_decode_once() {
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -11410,6 +11521,8 @@ private:
         batch.clear();
         snap_locked = false;
 
+        rt_plan_tick();
+
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
@@ -11422,7 +11535,7 @@ private:
         int32_t i_gen_round = 0;
         if (group_rows > 0) {
             for (const auto & slot : slots) {
-                if (slot.state == SLOT_STATE_GENERATING) {
+                if (slot.state == SLOT_STATE_GENERATING && !rt_skip(slot)) {
                     n_gen_round++;
                 }
             }
@@ -11438,7 +11551,7 @@ private:
         const auto & adapt_cfg = common_spec_adapt_cfg::env();
         if (spec_copy || adapt_cfg.on()) {
             for (const auto & slot : slots) {
-                n_generating += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
+                n_generating += slot.state == SLOT_STATE_GENERATING && !rt_skip(slot) ? 1 : 0;
             }
         }
 
@@ -11450,6 +11563,11 @@ private:
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
                 return; // waiting for audio, or the stream ended
+            }
+
+            // [rt-sched] a deep or background sequence sits this step out; its draft waits for the next one
+            if (rt_skip(slot)) {
+                return;
             }
 
             // check if we can batch this slot with the previous one
@@ -11728,6 +11846,9 @@ private:
         // only collapses the prefill. The lever that works is interleaving whole batches: N decode-only batches
         // between two prefill batches, prefill keeping its full chunk. --decode-per-prefill N; 0 keeps the greedy
         // merge. A prefill with nothing generating beside it is never held back.
+        if (prefill_holder != nullptr && rt_skip(*prefill_holder)) {
+            prefill_holder = nullptr; // [rt-sched] the holder sits this step out, the pass is open
+        }
         bool admit_prefill = true;
         // [chunk] the pass's prefill tokens, when the cap applies: a per-pass budget, so two prompts prefilled
         // in one tick cannot put twice the cap in front of the generating slots. Reset here, spent below
@@ -11740,7 +11861,10 @@ private:
         // same count is a different share once drafting changes the step time (8 batches are 8 tokens at a 20 ms
         // step and 8 tokens at a 120 ms one). It replaces the count when both are set.
         const bool share_wall = params_base.decode_share_ms > 0;
-        if ((share_wall || params_base.decode_per_prefill > 0) && !generating.empty()) {
+        // [rt-sched] while split, the rt plan already decided whether slow prompts step: the ratio stays as it was
+        if (rt_plan.split) {
+            // nothing: n_decode_only and the wall share keep their counts for when the split ends
+        } else if ((share_wall || params_base.decode_per_prefill > 0) && !generating.empty()) {
             bool    prefill_pending = false;
             int64_t left_max        = 0;
             for (const auto & slot : slots) {
@@ -11890,6 +12014,11 @@ private:
 
                 // [ratio] this batch is decode-only
                 if (!admit_prefill && (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED)) {
+                    return;
+                }
+
+                // [rt-sched] a background prompt sits out a fast step
+                if (rt_skip(slot)) {
                     return;
                 }
 
@@ -12886,6 +13015,10 @@ private:
                             return;   // the pass is the holder's, and it has not declined it
                         }
                     }
+                    // [rt-sched] a background chunk is a stall for every interactive sequence riding with it
+                    if (rt_plan.split && rt_plan.is_slow(slot.id) && params_base.rt_bg_chunk > 0 && may_chunk) {
+                        n_chunk_max = std::min(n_chunk_max, std::max(params_base.rt_bg_chunk, prefill_chunk_floor()));
+                    }
                     if (capped) {
                         if (prefill_budget < prefill_chunk_floor()) {
                             // nothing worth starting: a sliver of a chunk is a batch for a handful of tokens, and
@@ -13498,7 +13631,7 @@ private:
         int32_t n_max = INT32_MAX;
         std::vector<const server_slot *> gen;
         for (const auto & slot : slots) {
-            if (slot.state != SLOT_STATE_GENERATING || slot.spec_off) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.spec_off || rt_skip(slot)) {
                 continue;
             }
             const int32_t m = slot.get_n_draft_max();
