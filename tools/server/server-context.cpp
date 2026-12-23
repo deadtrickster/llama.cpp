@@ -14352,6 +14352,19 @@ private:
             // shifted according to the current sub-batch
             const int tok_idx = slot.i_batch - off;
 
+            // [think-guard] device sampling hands the host candidates, not the vocab, so the guard acts on host sampling only
+            const llama_token tg_ban = slot.task->params.think_guard_ban;
+            if (tg_ban != LLAMA_TOKEN_NULL && slot.stats.n_gen == 0 &&
+                    llama_get_sampled_token_ith(slot.ctx_tgt, tok_idx) == LLAMA_TOKEN_NULL &&
+                    llama_get_sampled_logits_ith(slot.ctx_tgt, tok_idx) == nullptr &&
+                    llama_get_sampled_probs_ith(slot.ctx_tgt, tok_idx) == nullptr) {
+                float * logits = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+                if (logits != nullptr && tg_ban >= 0 && tg_ban < llama_vocab_n_tokens(vocab)) {
+                    logits[tg_ban] = -INFINITY;
+                    SLT_INF(slot, "think guard: token %d banned at the first generated token\n", tg_ban);
+                }
+            }
+
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);

@@ -112,6 +112,9 @@ struct task_params {
     // [spec-copy] the OpenAI `prediction` content, tokenized; seeds the copy drafter when --spec-copy is on
     llama_tokens prediction;
 
+    // [think-guard] banned at the first generated token, LLAMA_TOKEN_NULL when off
+    llama_token think_guard_ban = LLAMA_TOKEN_NULL;
+
     // response formatting
     bool               verbose  = false;
     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;

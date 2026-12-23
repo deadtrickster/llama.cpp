@@ -426,6 +426,20 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }
         }));
 
+    add((new field_json("think_guard_ban"))
+        ->set_desc("Token id, or text whose first token, the first generated token may not be (set by LLAMA_SERVER_THINK_GUARD)")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            GGML_ASSERT(ctx.vocab != nullptr);
+            const json & v = data.at("think_guard_ban");
+            if (v.is_number_integer()) {
+                const int64_t id = v.get<int64_t>();
+                ctx.params.think_guard_ban = id >= 0 && id < llama_vocab_n_tokens(ctx.vocab) ? (llama_token) id : LLAMA_TOKEN_NULL;
+                return;
+            }
+            const llama_tokens toks = common_tokenize(ctx.vocab, v.get<std::string>(), false, true);
+            ctx.params.think_guard_ban = toks.empty() ? LLAMA_TOKEN_NULL : toks[0];
+        }));
+
     add((new field_json("logit_bias"))
         ->set_desc("Modify the likelihood of specific tokens. Accepts an array of [token, bias] pairs or an object mapping token to bias. Use false as bias to ban a token")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
