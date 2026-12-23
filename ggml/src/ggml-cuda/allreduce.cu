@@ -68,6 +68,19 @@ static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
     return *(const volatile int *)p;
 }
 
+// [ar-timeout] a clock for the spin's deadline: ns on NVIDIA, the wall clock's ticks on AMD (the host converts)
+static __device__ __forceinline__ uint64_t ggml_cuda_ar_ticks() {
+#if defined(GGML_USE_HIP)
+    return (uint64_t) wall_clock64();
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return 0;
+#endif // defined(GGML_USE_HIP)
+}
+
 // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
 // ensures each GPU/block's arrival slot lives on its own line, preventing
 // false-sharing stalls on the polling GPU.
@@ -117,7 +130,9 @@ static __global__ void ggml_cuda_ar_kernel(
         int                         count,
         int *                       arrival_mine,
         int *                       arrival_other,
-        int                         token) {
+        int                         token,
+        int *                       abort_word,
+        uint64_t                    timeout_ticks) {
 
     // Vector unit for the wire type, sized to the arch's widest single-instruction
     // copy (16 B on Volta+).  Each phase-1 iter writes one vector to host memory;
@@ -163,6 +178,10 @@ static __global__ void ggml_cuda_ar_kernel(
         ggml_cuda_ar_signal_set(my_slot, token);
         __threadfence_system(); // make our signal visible system-wide
 
+        // [ar-timeout] a peer that never arrives ends the wait at the deadline, and the abort word ends every other
+        // wait of the pair at once; the sums of this call are then wrong and the host resets the pair
+        const uint64_t t0 = timeout_ticks ? ggml_cuda_ar_ticks() : 0;
+        uint32_t spins = 0;
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
 #ifdef GGML_USE_HIP
             // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
@@ -172,6 +191,12 @@ static __global__ void ggml_cuda_ar_kernel(
 #else
             NO_DEVICE_CODE;
 #endif // GGML_USE_HIP
+            if (timeout_ticks && (++spins & 255u) == 0u &&
+                    (ggml_cuda_ar_signal_get(abort_word) != 0 || ggml_cuda_ar_ticks() - t0 > timeout_ticks)) {
+                ggml_cuda_ar_signal_set(abort_word, 1);
+                __threadfence_system();
+                break;
+            }
         }
     }
 
@@ -337,6 +362,13 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+
+    // [ar-timeout] GGML_CUDA_AR_TIMEOUT_MS: the spin's deadline per device in its clock's ticks (0 = no deadline),
+    // the abort word both devices and the host read, and the resets so far
+    ggml_cuda_ar_host_mapping abort_word;
+    uint64_t                  timeout_ticks[GGML_CUDA_MAX_DEVICES];
+    uint64_t                  timeout_ms;
+    uint64_t                  n_timeouts;
 };
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
@@ -492,6 +524,31 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         ggml_cuda_ar_pipeline_free(p);
         return nullptr;
     }
+    // [ar-timeout] one int, on its own cache line
+    p->timeout_ms = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TIMEOUT_MS", 0);
+    if (p->abort_word.alloc(GGML_CUDA_AR_ARRIVAL_STRIDE) != cudaSuccess) {
+        GGML_LOG_ERROR("%s: alloc for the abort word failed\n", __func__);
+        ggml_cuda_ar_pipeline_free(p);
+        return nullptr;
+    }
+    memset(p->abort_word.host, 0, GGML_CUDA_AR_ARRIVAL_STRIDE);
+    for (size_t i = 0; i < n_devices; ++i) {
+        uint64_t ticks_per_ms = 1000000; // globaltimer counts ns
+#if defined(GGML_USE_HIP)
+        int rate_khz = 0;
+        if (hipDeviceGetAttribute(&rate_khz, hipDeviceAttributeWallClockRate, p->devices[i]) != hipSuccess || rate_khz <= 0) {
+            (void) hipGetLastError();
+            rate_khz = 100000; // the 100 MHz the CDNA and RDNA parts report
+        }
+        ticks_per_ms = (uint64_t) rate_khz;
+#endif // defined(GGML_USE_HIP)
+        p->timeout_ticks[i] = p->timeout_ms * ticks_per_ms;
+    }
+    if (p->timeout_ms > 0) {
+        GGML_LOG_INFO("%s: [ar-timeout] a peer that does not arrive within %llu ms fails its reduction and resets the pair\n",
+                __func__, (unsigned long long) p->timeout_ms);
+    }
+
     ggml_cuda_set_device(p->devices[0]);
     if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess) {
         GGML_LOG_ERROR("%s: cudaMemset for arrival ring failed (%zu bytes)\n",
@@ -584,6 +641,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    p->abort_word.free();
     delete p;
 }
 
@@ -759,6 +817,29 @@ bool ggml_cuda_ar_allreduce(
     const ggml_type input_type = tensors[0]->type;
     GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
 
+    // [ar-timeout] an earlier wait gave up: its sums were wrong. Wait for both devices to drain, start the tokens
+    // over and let the generic reduction take this call
+    if (p->timeout_ms > 0 && *(const volatile int *) p->abort_word.host != 0) {
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        const size_t arrival_bytes = (size_t) GGML_CUDA_AR_POOL_SIZE * n * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+        ggml_cuda_set_device(p->devices[0]);
+        CUDA_CHECK(cudaMemset(p->arrival.dev, 0, arrival_bytes));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        p->call_count = 0;
+        *(volatile int *) p->abort_word.host = 0;
+        p->n_timeouts++;
+        GGML_LOG_ERROR("%s: [ar-timeout] a device waited more than %llu ms for its peer: the reductions of that graph "
+                "were wrong, the pair is reset (%llu so far)\n", __func__, (unsigned long long) p->timeout_ms,
+                (unsigned long long) p->n_timeouts);
+        if (getenv("GGML_CUDA_AR_TIMEOUT_ABORT") != nullptr) {
+            GGML_ABORT("[ar-timeout] GGML_CUDA_AR_TIMEOUT_ABORT is set");
+        }
+        return false;
+    }
+
     const int64_t ne = ggml_nelements(tensors[0]);
     GGML_ASSERT(ne > 0);
 
@@ -932,7 +1013,9 @@ bool ggml_cuda_ar_allreduce(
                     static_cast<int>(chunk_elems), \
                     ggml_cuda_ar_arrival_ptr(p, slot, i), \
                     ggml_cuda_ar_arrival_ptr(p, slot, peer), \
-                    token)
+                    token, \
+                    reinterpret_cast<int *>(p->abort_word.dev), \
+                    p->timeout_ticks[i])
 
                 if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);
