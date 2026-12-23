@@ -1828,6 +1828,7 @@ json oaicompat_chat_params_parse(
     }
     inputs.enable_thinking = opt.enable_thinking;
     inputs.tool_grammar_lazy = opt.tool_grammar_lazy;
+    inputs.tool_none_strip = opt.tool_none_strip;
     if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
         if (body.contains("grammar")) {
             throw std::invalid_argument("Cannot use custom grammar constraints with tools.");

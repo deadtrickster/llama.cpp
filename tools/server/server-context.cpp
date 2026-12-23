@@ -3994,6 +3994,7 @@ private:
                 /* tool_grammar_lazy     */ params_base.tool_grammar_lazy,
                 /* json_schema           */ params_base.sampling.json_schema
             };
+            chat_params.tool_none_strip = params_base.tool_none_strip;
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());

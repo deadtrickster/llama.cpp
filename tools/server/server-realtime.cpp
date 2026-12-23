@@ -287,6 +287,7 @@ struct realtime_conversation {
         inputs.reasoning_format      = chat.reasoning_format;
         inputs.chat_template_kwargs  = chat.chat_template_kwargs;
         inputs.tool_grammar_lazy     = chat.tool_grammar_lazy;
+        inputs.tool_none_strip       = chat.tool_none_strip;
         inputs.tools                 = tools;
         return inputs;
     }
