@@ -250,6 +250,10 @@ struct llama_memory_i {
     // ops
     //
 
+    // [layer-yield] the cells of these sequences belong to a paused graph: a slot search that would move or
+    // reuse them fails instead. Empty to release
+    virtual void set_pinned_seqs(const std::vector<llama_seq_id> & seqs) { GGML_UNUSED(seqs); }
+
     // if data == true, the data buffers will also be cleared together with the metadata
     virtual void clear(bool data) = 0;
 
