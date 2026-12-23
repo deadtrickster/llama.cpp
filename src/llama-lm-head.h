@@ -9,13 +9,17 @@
 // LLAMA_LM_HEAD_2STAGE_GROUP=<rows> (default 128) and LLAMA_LM_HEAD_2STAGE_BLOCKS=<groups per row> (default 64)
 // size the shortlist. LLAMA_LM_HEAD_2STAGE_CHECK=1 computes the full head as well, outputs it, and counts on stderr
 // how often the full head's argmax and top 20 fall outside the shortlist and how many listed logits differ.
+// LLAMA_LM_HEAD_2STAGE_GUARD=1 makes the target head exact: a row whose top_k listed logits are not all above a bound
+// on every unlisted logit (screen score plus the screen's error) gets the rest of the head computed, for all rows of
+// the graph at once. Counts go to stderr.
 
 bool llama_lm_head_2stage_enabled();
 
 // the logits of head_w*cur through the two-stage head, or nullptr when it does not apply (off, too many rows, a
 // shape the shortlist cannot split). draft: the MTP draft head's settings. tag names the check tensor.
+// top_k: how many of a row's largest logits the guard must keep exact (1 for greedy)
 ggml_tensor * llama_lm_head_2stage_build(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * head_w, ggml_tensor * cur,
-        bool draft, bool allowed);
+        bool draft, bool allowed, int top_k = 20);
 
 // after a compute: fold the check tensor of gf, if it has one, into the running counts
 void llama_lm_head_2stage_collect(ggml_cgraph * gf);
