@@ -86,6 +86,9 @@ struct ggml_cuda_device_info {
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
 
+    // [p2p-probe] physical pairs whose peer link failed the probe: peer access is off both ways
+    bool peer_bad[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+
     std::array<float, GGML_CUDA_MAX_DEVICES> default_tensor_split = {};
 };
 
