@@ -1,5 +1,7 @@
 #include "server-task.h"
 
+#include <algorithm>
+
 #include "build-info.h"
 #include "server-chat.h"
 #include "chat.h"
@@ -410,6 +412,18 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     }
 
     return res;
+}
+
+// [cut-call] a lenient final parse returns a call cut mid-arguments with those arguments as they stood
+void server_task_result_cmpl_final::drop_unparsed_tool_calls() {
+    auto & calls = oaicompat_msg.tool_calls;
+    const size_t n_before = calls.size();
+    calls.erase(std::remove_if(calls.begin(), calls.end(), [](const common_chat_tool_call & tc) {
+        return !tc.arguments.empty() && json::parse_no_throw(tc.arguments).is_discarded();
+    }), calls.end());
+    if (calls.size() != n_before) {
+        LOG_WRN("dropped %zu tool call(s) with unparseable arguments, stop type %d\n", n_before - calls.size(), (int) stop);
+    }
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_chat() {

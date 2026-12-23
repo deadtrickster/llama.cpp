@@ -1762,6 +1762,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--drop-cut-calls"},
+        string_format("[cut-call] a reply returned whole drops a tool call whose arguments are not valid JSON, such as one "
+            "cut by max_tokens, instead of returning the truncated arguments (default: %s). Streamed replies are "
+            "unchanged", params.drop_cut_calls ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.drop_cut_calls = true;
+        }
+    ).set_env("LLAMA_ARG_DROP_CUT_CALLS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--prefill-short"}, "N",
         string_format("[prefill-short] a prompt with at most N tokens left to prefill is not held back by "
             "--decode-per-prefill or --decode-share-ms (default: %d, 0 = off). Such a prompt costs the generating "

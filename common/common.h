@@ -963,6 +963,7 @@ struct common_params {
     // after this many generated tokens a slot yields to waiting work, snapshotting its state so it
     // resumes identically. 0 = disabled (run-to-completion)
     int32_t slot_quantum = 0;
+    bool    drop_cut_calls = false; // [cut-call] a whole reply drops a tool call whose arguments do not parse; see --drop-cut-calls
     int32_t prefill_short  = 0;     // [prefill-short] a prompt with at most this many tokens left is never held back for decode; see --prefill-short
     bool    defer_wake_all = false;
     bool    seq_relocate   = false; // [seq-relocate] a returning conversation on an id that splits the running set moves to one that keeps it; see --seq-relocate
