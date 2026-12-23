@@ -3079,6 +3079,15 @@ private:
         }
     }
 
+    // LLAMA_CACHE_KEY_BUILD: unset or 0 = off, 1 = this binary's build number and commit, else the value itself
+    static std::string prompt_cache_build_identity() {
+        const char * e = getenv("LLAMA_CACHE_KEY_BUILD");
+        if (e == nullptr || *e == '\0' || strcmp(e, "0") == 0) {
+            return "";
+        }
+        return strcmp(e, "1") == 0 ? std::string(llama_build_info()) : std::string(e);
+    }
+
     std::string build_prompt_cache_model_key(bool legacy = false) const {
         std::string desc;
         {
@@ -3124,6 +3133,12 @@ private:
 
         for (const auto & type : params_base.speculative.types) {
             fp += "|spec=" + type;
+        }
+
+        // [build-key] another build's kernels may write the same shapes with different contents, so its records
+        // are not read here. Opt-in: a rebuild then orphans the whole disk tier
+        if (const std::string build = prompt_cache_build_identity(); !build.empty()) {
+            fp += "|build=" + build;
         }
 
         // the file's own identity. Everything above describes the shape of a state buffer, and two different
@@ -3759,6 +3774,9 @@ private:
 
             prompt_cache->disk_dirs = std::move(pool_dirs);
             prompt_cache->model_key      = build_prompt_cache_model_key();
+            if (const std::string build = prompt_cache_build_identity(); !build.empty()) {
+                SRV_INF(" - L2: model key %s carries build %s\n", prompt_cache->model_key.c_str(), build.c_str());
+            }
             // [shard] records under the path key stay readable, and are written over under the content key
             if (params_base.cache_model_key == "content" || params_base.cache_model_key == "portable") {
                 const std::string legacy = build_prompt_cache_model_key(/*legacy*/ true);
