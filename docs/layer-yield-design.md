@@ -143,6 +143,8 @@ adds a decode step to the prefill's wall time) against the decoders' worst gap.
 
 - Only the first ubatch of a decode call yields, and the hold tick caps the prompt at one ubatch. DeepSeek's
   `--prefill-chunk 4096` at ub 2048 becomes 2048 per hold tick.
+- A hold tick is decided before the prompt cache is consulted: a prompt whose remainder shrinks below
+  `--prefill-yield-min` after a cache hit still holds the generating slots out of that one (short) tick.
 - The cut is static. Crucible scales the interval up for short sub-spans; a time-based cut (yield when a decoder is
   behind its rt-sched ITL target) would pause only when it pays.
 - The lane keeps one graph; a small per-width cache would avoid rebuilds when verify widths vary.
