@@ -65,6 +65,12 @@ struct server_prompt {
     // box: with --cache-peer-forward it stays the conversation's writer. "" = this box writes it
     std::string owner;
 
+    // [ram-first] the last request on this conversation asked for batch/background priority
+    bool batch = false;
+
+    // [ram-first] since when this conversation has state the disk does not hold (ms), 0 = none known
+    int64_t t_unsaved_ms = 0;
+
     // tokens before the first user message (the system prompt), -1 if not known
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
@@ -74,6 +80,7 @@ struct server_prompt {
         tokens.clear();
         checkpoints.clear();
         owner.clear();
+        t_unsaved_ms = 0;
         n_system = -1;
         last_user_pos = -1;
     }
@@ -92,6 +99,8 @@ struct server_prompt {
             turn_start_n_tokens,
             deep_reuse,
             owner,
+            batch,
+            t_unsaved_ms,
             n_system,
             last_user_pos,
         };
@@ -316,6 +325,9 @@ bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_
 // dtype - but the size a write prices has to be priced with the flags it is written with, so both sides come here
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
+
+// [ram-first] the class of the write the current thread is doing, read by wear_add()
+inline thread_local bool l2_wear_batch = false;
 
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
@@ -585,8 +597,18 @@ struct server_prompt_cache {
         if (bytes > 0) {
             wear_kind[kind]    += bytes;
             wear_trigger[trigger] += bytes;
+            wear_class[l2_wear_batch ? 1 : 0] += bytes;
         }
     }
+
+    // [ram-first] bytes written by class (0 interactive, 1 batch), restores by where the bytes came from, and the
+    // RAM-tier entries let go without a write
+    std::atomic<uint64_t> wear_class[2]       = {};
+    std::atomic<uint64_t> restores_ram{0};
+    std::atomic<uint64_t> restores_disk{0};
+    std::atomic<uint64_t> ram_dropped{0};
+    std::atomic<uint64_t> ram_dropped_bytes{0};
+    std::atomic<uint64_t> periodic_writes{0};
     void wear_record_erased(bool read_by_restore, size_t bytes) {
         if (!read_by_restore) {
             wear_records_never_read++;
@@ -616,6 +638,22 @@ struct server_prompt_cache {
         w.records            = wear_records.load(std::memory_order_relaxed);
         w.records_never_read = wear_records_never_read.load(std::memory_order_relaxed);
         w.bytes_never_read   = wear_bytes_never_read.load(std::memory_order_relaxed);
+        w.class_bytes[0]     = wear_class[0].load(std::memory_order_relaxed);
+        w.class_bytes[1]     = wear_class[1].load(std::memory_order_relaxed);
+        w.restores_ram       = restores_ram.load(std::memory_order_relaxed);
+        w.restores_disk      = restores_disk.load(std::memory_order_relaxed);
+        w.ram_dropped        = ram_dropped.load(std::memory_order_relaxed);
+        w.ram_dropped_bytes  = ram_dropped_bytes.load(std::memory_order_relaxed);
+        w.periodic_writes    = periodic_writes.load(std::memory_order_relaxed);
+        w.tokens_processed   = tokens_processed.load(std::memory_order_relaxed);
+        // the entry list belongs to the loop thread, which is the only caller
+        for (const auto & st : states) {
+            w.ram_entries++;
+            if (st.resident) {
+                w.ram_resident++;
+                w.ram_resident_bytes += st.size();
+            }
+        }
         return w;
     }
     // the [l2-wear] line, and the same figures for a test that would rather read them than parse a log line
@@ -705,7 +743,10 @@ struct server_prompt_cache {
 
     // how much resident RAM may sit in entries queued for the disk and still count as made room: a spill frees
     // nothing until its file lands, so a writer that is behind must not be handed the whole tier to queue
-    size_t pending_release_cap() const { return limit_size / 2; }
+    // [ram-first] a budget the operator sized to the box must not grow by half again while the writer drains
+    size_t pending_release_cap() const {
+        return ram_first ? std::min<size_t>(limit_size / 2, 8ull << 30) : limit_size / 2;
+    }
 
     // whether the RAM tier holds enough of its limit that an idle sleep would reclaim something worth the
     // reload it costs: >= 3/4 of the limit, and only when a limit is set. draining a few-GiB cache against
@@ -835,6 +876,39 @@ struct server_prompt_cache {
     // [wear] the safety net: a conversation idle for this long, and not on the disk, is written down
     // (--cache-idle-write-seconds). 0 = off
     int32_t idle_write_ms = 0;
+
+    // [ram-first] see --cache-ram-first. The RAM tier keeps its entries and the disk is written by the
+    // periodic checkpointer, before an eviction from RAM, and at shutdown; batch stays in RAM unless asked
+    bool    ram_first              = false;
+    int64_t disk_interval_ms       = 0;
+    int64_t disk_batch_interval_ms = 0;
+    int64_t batch_active_ms        = 0;
+    bool    batch_evict_write      = false;
+    bool    batch_shutdown_write   = false;
+    double  disk_bytes_per_ms      = 0.0;   // 0 = periodic writes are not paced
+    int64_t t_periodic_next_ms     = 0;
+    bool    disk_direct            = true;
+
+    // the interval a conversation of this class waits before the checkpointer writes it, 0 = never
+    int64_t disk_interval_for(bool batch) const { return batch ? disk_batch_interval_ms : disk_interval_ms; }
+    // whether the pacing allows a periodic write now, and the charge for one that was staged
+    bool    periodic_allowed(int64_t now_ms) const { return disk_bytes_per_ms <= 0.0 || now_ms >= t_periodic_next_ms; }
+    void    periodic_charge(int64_t now_ms, size_t bytes) {
+        periodic_writes++;
+        if (disk_bytes_per_ms > 0.0) {
+            t_periodic_next_ms = now_ms + (int64_t) ((double) bytes / disk_bytes_per_ms);
+        }
+    }
+    // one RAM-tier entry the checkpointer would write now; false when none is due or pacing holds it
+    bool    checkpoint_one(int64_t now_ms);
+    // the RAM-tier entry unsaved the longest whose class interval has run out, nullptr when none is
+    server_prompt_cache_state * checkpoint_pick(int64_t now_ms, int64_t * unsaved_since = nullptr);
+    // the RAM-tier victim in class order: idle batch, then running batch, then interactive. Batch is dropped
+    // unless batch_evict_write; nothing is freed when only interactive entries are left
+    bool    evict_batch_one();
+    // the disk-only entry of exactly this prompt takes the state back into RAM, its file kept as the copy. nullptr:
+    // no such entry, or the tier has no room; the caller fills the buffers
+    server_prompt_cache_state * readopt(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft);
 
     // [wear] how often a new checkpoint STATE may be written past the deepest one the conversation already holds
     // (--cache-ckpt-tokens). -1 = with every record, 0 = only at eviction, N = at most every N tokens
