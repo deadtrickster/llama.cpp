@@ -617,6 +617,64 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync);
+
+// The sources a split state reads; empty for tensors whose state comes from the device or is unknown.
+static void ggml_backend_meta_split_state_deps(const ggml_tensor * t, std::vector<std::pair<const ggml_tensor *, bool>> & out) {
+    out.clear();
+    if (ggml_nelements(t) == 0 ||
+            (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && t->view_src == nullptr)) {
+        return;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (t->src[i] != nullptr && t->src[i] != t) {
+            out.emplace_back(t->src[i], true);
+        }
+    }
+    if (t->op == GGML_OP_NONE && t->view_src != nullptr) {
+        out.emplace_back(t->view_src, true);
+    }
+}
+
+// Computes the uncached ancestors of tensor bottom-up, so the recursion in get_split_state stays one level deep:
+// a cold cache on a deep graph otherwise recurses once per node and overflows the main thread's stack.
+static void ggml_backend_meta_split_state_prewarm(ggml_backend_meta_simple_tensor_container & stc, const ggml_tensor * tensor) {
+    auto cached = [](const ggml_tensor * t) {
+        if (t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
+            return true;
+        }
+        const auto * ctx = (const ggml_backend_meta_buffer_context *) t->buffer->context;
+        auto it = ctx->split_state_cache.find(std::make_pair(t, true));
+        return it != ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) == 0;
+    };
+    std::vector<std::pair<const ggml_tensor *, bool>> deps;
+    std::vector<std::pair<const ggml_tensor *, size_t>> stack;
+    std::vector<std::vector<std::pair<const ggml_tensor *, bool>>> stack_deps;
+    std::unordered_map<const ggml_tensor *, bool> seen;
+    ggml_backend_meta_split_state_deps(tensor, deps);
+    stack.emplace_back(tensor, 0);
+    stack_deps.push_back(deps);
+    while (!stack.empty()) {
+        const size_t top = stack.size() - 1;
+        if (stack[top].second < stack_deps[top].size()) {
+            const ggml_tensor * s = stack_deps[top][stack[top].second++].first;
+            if (!cached(s) && seen.emplace(s, true).second) {
+                ggml_backend_meta_split_state_deps(s, deps);
+                stack.emplace_back(s, 0);
+                stack_deps.push_back(deps);
+            }
+            continue;
+        }
+        const ggml_tensor * t = stack[top].first;
+        stack.pop_back();
+        stack_deps.pop_back();
+        if (t != tensor && !cached(t)) {
+            ggml_backend_meta_get_split_state(stc, t, /*assume_sync =*/ true);
+        }
+    }
+}
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
@@ -1380,6 +1438,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
+        ggml_backend_meta_split_state_prewarm(stc, tensor);
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
