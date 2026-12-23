@@ -279,6 +279,14 @@ struct llama_model_loader {
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
 
+    // [par-load] reads the tensors read into backend buffers with LLAMA_LOAD_PARALLEL requests in flight and
+    // removes them from tensors; false if cancelled by progress_callback
+    bool load_parallel(
+            std::vector<ggml_tensor *> & tensors,
+            ggml_backend_t upload_backend,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data);
+
     std::string ftype_name() const;
 
     void print_info() const;

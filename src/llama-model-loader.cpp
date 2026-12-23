@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-par-load.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -1864,6 +1865,20 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    if (!use_mmap && !check_tensors && llama_par_load_env::get().n_inflight > 0) {
+        if (!load_parallel(tensors, upload_backend, progress_callback, progress_callback_user_data)) {
+            for (auto * event : events) {
+                ggml_backend_event_synchronize(event);
+                ggml_backend_event_free(event);
+            }
+            for (auto * buf : host_buffers) {
+                ggml_backend_buffer_free(buf);
+            }
+            ggml_backend_free(upload_backend);
+            return false;
+        }
+    }
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
@@ -2068,6 +2083,195 @@ bool llama_model_loader::load_all_data(
         }
     }
 
+    return true;
+}
+
+bool llama_model_loader::load_parallel(
+        std::vector<ggml_tensor *> & tensors,
+        ggml_backend_t upload_backend,
+        llama_progress_callback progress_callback,
+        void * progress_callback_user_data) {
+    const auto & env = llama_par_load_env::get();
+    std::vector<std::string> paths;
+    for (const auto & f : files) {
+        if (strcmp(f->fname(), "(file*)") == 0) {
+            return true; // no path to open again; the serial loader reads it
+        }
+        paths.emplace_back(f->fname());
+    }
+    auto reader = llama_par_reader::create(paths, env);
+    if (!reader) {
+        return true;
+    }
+    const size_t a     = reader->align();
+    const size_t chunk = reader->chunk();
+
+    // host buffers take partial writes, and so does the device buffer async uploads go to (the serial loader
+    // uploads it in chunks too); any other buffer (repacked, split) gets each tensor in one set_tensor
+    enum kind_t { K_HOST, K_UPLOAD, K_WHOLE };
+    struct job {
+        ggml_tensor * t;
+        const llama_tensor_weight * w;
+        kind_t kind;
+    };
+    std::vector<job> jobs;
+    std::vector<ggml_tensor *> rest;
+    for (ggml_tensor * cur : tensors) {
+        const auto * w = get_weight(ggml_get_name(cur));
+        if (!w || lazy.has(cur) || !cur->buffer || !cur->data) {
+            rest.push_back(cur);
+            continue;
+        }
+        const bool host = ggml_backend_buffer_is_host(cur->buffer);
+        const kind_t k = host ? K_HOST
+                       : upload_backend && ggml_backend_buffer_get_type(cur->buffer) == ggml_backend_dev_buffer_type(ggml_backend_get_device(upload_backend))
+                       ? K_UPLOAD : K_WHOLE;
+        jobs.push_back({ cur, w, k });
+    }
+    if (jobs.empty()) {
+        return true;
+    }
+
+    // splits [off, off + n) of file at multiples of the chunk; a piece goes straight to dst when alignment allows
+    auto split = [&](std::vector<llama_par_piece> & out, uint32_t file, uint64_t off, uint64_t n, uint8_t * dst,
+                     uint64_t file_size, size_t tag) {
+        for (uint64_t s = off; s < off + n;) {
+            const uint64_t e   = std::min<uint64_t>(off + n, (s/chunk + 1)*chunk);
+            uint8_t *      d   = dst ? dst + (s - off) : nullptr;
+            llama_par_piece pc = { file, s, e - s, std::min(e, file_size) - s, nullptr, tag };
+            if (d && reader->direct_ok(s, e - s, d)) {
+                pc.dst = d;
+            }
+            out.push_back(pc);
+            s = e;
+        }
+    };
+
+    const int64_t t0 = ggml_time_us();
+    uint64_t bytes = 0;
+    auto progress = [&](uint64_t n) {
+        bytes += n;
+        if (!progress_callback) {
+            return true;
+        }
+        return progress_callback((float) std::min(size_data, size_done + bytes) / size_data, progress_callback_user_data);
+    };
+
+    // pinned staging and an event per stage when uploads are async, so a stage is reused only after its upload
+    std::vector<ggml_backend_buffer_ptr> pinned;
+    std::vector<ggml_backend_event_t> events;
+    std::vector<uint8_t *> stages;
+    auto free_events = [&]() {
+        for (auto * ev : events) {
+            ggml_backend_event_synchronize(ev);
+            ggml_backend_event_free(ev);
+        }
+        events.clear();
+    };
+    const bool any_upload = std::any_of(jobs.begin(), jobs.end(), [](const job & j) { return j.kind == K_UPLOAD; });
+    if (any_upload) {
+        auto * dev       = ggml_backend_get_device(upload_backend);
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        for (int i = 0; i < reader->n_stages(); ++i) {
+            ggml_backend_buffer_t b  = ggml_backend_buft_alloc_buffer(host_buft, reader->stage_size() + reader->mem_align());
+            ggml_backend_event_t  ev = b ? ggml_backend_event_new(dev) : nullptr;
+            if (!b || !ev) {
+                if (b) {
+                    ggml_backend_buffer_free(b);
+                }
+                free_events();
+                LLAMA_LOG_WARN("[par-load] cannot allocate pinned staging, using the serial loader\n");
+                return true;
+            }
+            pinned.emplace_back(b);
+            events.push_back(ev);
+            stages.push_back((uint8_t *) ggml_backend_buffer_get_base(b));
+        }
+    }
+
+    std::vector<llama_par_piece> pieces;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const job & j = jobs[i];
+        if (j.kind == K_WHOLE) {
+            continue;
+        }
+        split(pieces, j.w->idx, j.w->offs, ggml_nbytes(j.t), j.kind == K_HOST ? (uint8_t *) j.t->data : nullptr,
+              files[j.w->idx]->size(), i);
+    }
+    // file order keeps each shard's reads sequential on the device
+    std::stable_sort(pieces.begin(), pieces.end(), [](const llama_par_piece & x, const llama_par_piece & y) {
+        return x.file != y.file ? x.file < y.file : x.off < y.off;
+    });
+
+    auto deliver = [&](const llama_par_piece & pc, const uint8_t * data, int stage) {
+        const job & j = jobs[pc.tag];
+        const size_t toff = pc.off - j.w->offs;
+        if (j.kind == K_HOST) {
+            memcpy((uint8_t *) j.t->data + toff, data, pc.len);
+        } else {
+            ggml_backend_tensor_set_async(upload_backend, j.t, data, toff, pc.len);
+            ggml_backend_event_record(events[stage], upload_backend);
+        }
+    };
+    auto reuse = [&](int stage) {
+        if (!events.empty()) {
+            ggml_backend_event_synchronize(events[stage]);
+        }
+    };
+
+    // host copies are thread-safe; async uploads go to one stream in order with their events
+    bool ok = reader->run(pieces, deliver, reuse, stages, progress, !any_upload);
+
+    // the rest go one tensor at a time: read in parallel into one staging buffer, then one set_tensor
+    ggml_backend_buffer_ptr whole_buf;
+    for (size_t i = 0; ok && i < jobs.size(); ++i) {
+        const job & j = jobs[i];
+        if (j.kind != K_WHOLE) {
+            continue;
+        }
+        const size_t   n  = ggml_nbytes(j.t);
+        const uint64_t a0 = j.w->offs & ~(uint64_t) (a - 1);
+        const uint64_t a1 = (j.w->offs + n + a - 1) & ~(uint64_t) (a - 1);
+        const size_t   sz = (size_t) (a1 - a0) + reader->mem_align();
+        const size_t   have = whole_buf ? ggml_backend_buffer_get_size(whole_buf.get()) : 0;
+        if (!whole_buf || have < sz || have > 2*sz) {
+            whole_buf.reset();
+            whole_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), sz));
+            if (!whole_buf) {
+                throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", sz));
+            }
+        }
+        uint8_t * base = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(whole_buf.get()), reader->mem_align());
+        std::vector<llama_par_piece> wp;
+        split(wp, j.w->idx, a0, a1 - a0, base, files[j.w->idx]->size(), i);
+        // the aligned range is wider than the tensor: count only the tensor's bytes
+        uint64_t extra = (a1 - a0) - n;
+        ok = reader->run(wp, deliver, reuse, {}, [&](uint64_t got) {
+            const uint64_t d = std::min(extra, got);
+            extra -= d;
+            return progress(got - d);
+        }, true);
+        if (ok) {
+            ggml_backend_tensor_set(j.t, base + (j.w->offs - a0), 0, n);
+        }
+    }
+    free_events();
+    if (!ok) {
+        return false;
+    }
+
+    uint64_t total = 0;
+    size_t n_kind[3] = { 0, 0, 0 };
+    for (const job & j : jobs) {
+        total += ggml_nbytes(j.t);
+        n_kind[j.kind]++;
+    }
+    size_done += total;
+    tensors = std::move(rest);
+    const double s = (ggml_time_us() - t0)/1e6;
+    LLAMA_LOG_INFO("[par-load] %zu tensors (host %zu, upload %zu, whole %zu), %.2f GiB in %.2f s (%.2f GB/s), %s qd %d, %s, chunk %zu KiB\n",
+            jobs.size(), n_kind[K_HOST], n_kind[K_UPLOAD], n_kind[K_WHOLE], total/1073741824.0, s, s > 0 ? total/s/1e9 : 0.0, reader->io_name(), reader->n_stages(),
+            a > 1 ? format("O_DIRECT align %zu/%zu", a, reader->mem_align()).c_str() : "buffered", chunk >> 10);
     return true;
 }
 
