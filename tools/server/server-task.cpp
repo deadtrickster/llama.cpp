@@ -1869,8 +1869,9 @@ std::string server_task_result_metrics::to_metrics() {
             "header", "main", "draft", "checkpoints", "rows", "draft_rows", "chunk_rows", "tail",
         };
         static const char * const triggers[] = {
-            "per_turn", "idle", "evict", "shutdown", "mirror", "chunk", "tip", "ingest",
+            "per_turn", "idle", "evict", "shutdown", "mirror", "chunk", "tip", "ingest", "periodic",
         };
+        static_assert(sizeof(triggers) / sizeof(triggers[0]) == L2_WEAR_TRIGGER_COUNT, "a trigger without a label");
         static const char * const depths[] = {
             "newest", "second", "third", "deeper",
         };
@@ -1904,6 +1905,41 @@ std::string server_task_result_metrics::to_metrics() {
             prometheus << "llamacpp:cache_checkpoint_uses_total{depth=\"" << depths[i] << "\"} "
                        << metrics.l2_wear.ckpt_uses[i] << "\n";
         }
+
+        // [ram-first] what the RAM tier holds and serves, and the disk bytes each class cost
+        const auto & w = metrics.l2_wear;
+        prometheus << "# HELP llamacpp:cache_class_write_bytes_total Bytes the disk cache tier wrote, by request class\n"
+                   << "# TYPE llamacpp:cache_class_write_bytes_total counter\n"
+                   << "llamacpp:cache_class_write_bytes_total{class=\"interactive\"} " << w.class_bytes[0] << "\n"
+                   << "llamacpp:cache_class_write_bytes_total{class=\"batch\"} " << w.class_bytes[1] << "\n"
+                   << "# HELP llamacpp:cache_restores_total Cache restores, by where the state came from\n"
+                   << "# TYPE llamacpp:cache_restores_total counter\n"
+                   << "llamacpp:cache_restores_total{source=\"ram\"} " << w.restores_ram << "\n"
+                   << "llamacpp:cache_restores_total{source=\"disk\"} " << w.restores_disk << "\n"
+                   << "# HELP llamacpp:cache_ram_entries RAM-tier entries resident now\n"
+                   << "# TYPE llamacpp:cache_ram_entries gauge\n"
+                   << "llamacpp:cache_ram_entries " << w.ram_resident << "\n"
+                   << "# HELP llamacpp:cache_ram_bytes Bytes the resident RAM-tier entries hold\n"
+                   << "# TYPE llamacpp:cache_ram_bytes gauge\n"
+                   << "llamacpp:cache_ram_bytes " << w.ram_resident_bytes << "\n"
+                   << "# HELP llamacpp:cache_ram_dropped_total RAM-tier entries let go without a disk write\n"
+                   << "# TYPE llamacpp:cache_ram_dropped_total counter\n"
+                   << "llamacpp:cache_ram_dropped_total " << w.ram_dropped << "\n"
+                   << "# TYPE llamacpp:cache_ram_dropped_bytes_total counter\n"
+                   << "llamacpp:cache_ram_dropped_bytes_total " << w.ram_dropped_bytes << "\n"
+                   << "# HELP llamacpp:cache_ram_evicted_written_total RAM-tier entries written to disk to be evicted\n"
+                   << "# TYPE llamacpp:cache_ram_evicted_written_total counter\n"
+                   << "llamacpp:cache_ram_evicted_written_total " << w.ram_evicted_written << "\n"
+                   << "# HELP llamacpp:cache_ram_budget_bytes The RAM tier's budget now, and as configured\n"
+                   << "# TYPE llamacpp:cache_ram_budget_bytes gauge\n"
+                   << "llamacpp:cache_ram_budget_bytes{kind=\"now\"} " << w.ram_budget << "\n"
+                   << "llamacpp:cache_ram_budget_bytes{kind=\"configured\"} " << w.ram_budget_cfg << "\n"
+                   << "# HELP llamacpp:cache_periodic_writes_total Writes the periodic checkpointer staged\n"
+                   << "# TYPE llamacpp:cache_periodic_writes_total counter\n"
+                   << "llamacpp:cache_periodic_writes_total " << w.periodic_writes << "\n"
+                   << "# HELP llamacpp:cache_tokens_processed_total Prompt and generated tokens, the wear denominator\n"
+                   << "# TYPE llamacpp:cache_tokens_processed_total counter\n"
+                   << "llamacpp:cache_tokens_processed_total " << w.tokens_processed << "\n";
     }
 
     return prometheus.str();

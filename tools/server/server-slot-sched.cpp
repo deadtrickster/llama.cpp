@@ -311,6 +311,8 @@ struct server_prompt_cache::l2_write_job {
     // figures the counters need that are not already a byte range of the job
     int         trigger    = L2_WEAR_EVICT;
     size_t      bytes_meta = 0;
+    // [ram-first] the conversation's class, for the per-class byte counters
+    bool        batch      = false;
     // a chunked snapshot: the rows go to the packs and nothing else. no file, no header, no index entry, so the
     // result is routed back to the sequence that walked them rather than to an entry
     bool        groups_only = false;
@@ -935,27 +937,203 @@ static std::list<server_prompt_cache_state>::iterator lru_find_inactive_first(
     return best;
 }
 
-// spill files are cold by construction: written once, read back at most once, unlinked on restore. left in
-// the page cache they charge this process's cgroup for every byte ever spilled (505 GiB on one box, which
-// made systemd report a 164 GB "memory peak" while the cache held 72 GiB), hiding the real number and
-// competing with the mlocked state buffers. DONTNEED only drops clean pages, so a write is flushed first;
-// the fsync of a multi-GiB spill is paid deliberately inside the eviction rather than letting dirty pages
-// pile up against vm.dirty_ratio. Linux-only, a no-op elsewhere
-static void l2_drop_page_cache(const std::string & path, bool flush_first) {
+
+// a record written to its .tmp, synced, renamed, and its directory synced: after a power loss the name holds the
+// whole record or does not exist. Written O_DIRECT in aligned blocks, because a record in the page cache is charged
+// to this cgroup beside the mlocked state buffers; without O_DIRECT it is written buffered and DONTNEED after
+class l2_durable_writer : public std::streambuf {
+public:
+    static constexpr size_t BLOCK = 4096;
+    static constexpr size_t CAP   = 8u << 20;
+
+    bool open(const std::string & path, bool want_direct) {
+#if defined(__linux__) && defined(O_DIRECT)
+        if (want_direct) {
+            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0666);
+            if (fd_ >= 0) {
+                direct_ = true;
+            } else {
+                note_mode(false, path, strerror(errno));
+            }
+        }
+#else
+        (void) want_direct;
+#endif
+        if (fd_ < 0) {
+            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        }
+        if (fd_ < 0) {
+            return false;
+        }
+        if (direct_) {
+            note_mode(true, path, "");
+        }
+        void * p = nullptr;
+        if (posix_memalign(&p, BLOCK, CAP) != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        buf_ = static_cast<char *>(p);
+        return true;
+    }
+
+    // the tail block, the cut back to the true length, and the data sync the rename stands on
+    bool finish() {
+        if (fd_ < 0 || bad_) {
+            return false;
+        }
+        const uint64_t len = off_ + fill_;
+        if (fill_ > 0) {
+            const size_t n = direct_ ? (fill_ + BLOCK - 1) / BLOCK * BLOCK : fill_;
+            std::memset(buf_ + fill_, 0, n - fill_);
+            if (!put(n)) {
+                return false;
+            }
+        }
+        if (direct_ && ftruncate(fd_, (off_t) len) != 0) {
+            return false;
+        }
+        if (fdatasync(fd_) != 0) {
+            return false;
+        }
+        if (!direct_) {
+            posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+        }
+        ::close(fd_);
+        fd_ = -1;
+        return true;
+    }
+
+    bool direct() const { return direct_; }
+
+    ~l2_durable_writer() override {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+        free(buf_);
+    }
+
+protected:
+    std::streamsize xsputn(const char * s, std::streamsize n) override {
+        std::streamsize done = 0;
+        while (done < n) {
+            if (fill_ == CAP && !put(CAP)) {
+                return done;
+            }
+            const size_t k = std::min<size_t>(CAP - fill_, (size_t) (n - done));
+            std::memcpy(buf_ + fill_, s + done, k);
+            fill_ += k;
+            done  += (std::streamsize) k;
+        }
+        return done;
+    }
+
+    int_type overflow(int_type ch) override {
+        if (traits_type::eq_int_type(ch, traits_type::eof())) {
+            return traits_type::not_eof(ch);
+        }
+        const char c = traits_type::to_char_type(ch);
+        return xsputn(&c, 1) == 1 ? ch : traits_type::eof();
+    }
+
+    int sync() override { return bad_ ? -1 : 0; }
+
+private:
+    // the first `n` bytes of the buffer at the file's write offset; whole blocks unless it is the padded tail
+    bool put(size_t n) {
+        size_t done = 0;
+        while (done < n) {
+            const ssize_t w = ::pwrite(fd_, buf_ + done, n - done, (off_t) (off_ + done));
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w < 0 && errno == EINVAL && direct_) {
+                // the filesystem took the flag at open and refuses it now: the rest goes buffered
+                const int fl = fcntl(fd_, F_GETFL);
+                if (fl < 0 || fcntl(fd_, F_SETFL, fl & ~O_DIRECT) != 0) {
+                    bad_ = true;
+                    return false;
+                }
+                direct_ = false;
+                note_mode(false, "", "EINVAL on write");
+                continue;
+            }
+            if (w <= 0) {
+                bad_ = true;
+                return false;
+            }
+            done += (size_t) w;
+        }
+        off_ += n;
+        fill_ = 0;
+        return true;
+    }
+
+    static void note_mode(bool direct, const std::string & path, const char * why) {
+        static std::atomic<int> said{-1};
+        const int want = direct ? 1 : 0;
+        if (said.exchange(want) != want) {
+            if (direct) {
+                SRV_INF(" - L2: records are written with O_DIRECT (%s)\n", path.c_str());
+            } else {
+                SRV_WRN(" - L2: O_DIRECT refused (%s%s%s), records are written buffered and dropped from the page "
+                        "cache after their sync\n", why, path.empty() ? "" : ": ", path.c_str());
+            }
+        }
+    }
+
+    int      fd_     = -1;
+    bool     direct_ = false;
+    bool     bad_    = false;
+    char *   buf_    = nullptr;
+    size_t   fill_   = 0;
+    uint64_t off_    = 0;
+};
+
+static void l2_fsync_dir(const std::string & path) {
 #if defined(__linux__)
-    const int fd = open(path.c_str(), flush_first ? O_WRONLY : O_RDONLY);
-    if (fd < 0) {
-        return;
-    }
-    if (flush_first) {
+    const std::string dir = std::filesystem::path(path).parent_path().string();
+    const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
         fsync(fd);
+        ::close(fd);
     }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    close(fd);
 #else
     (void) path;
-    (void) flush_first;
 #endif
+}
+
+// `body` writes the record; true when `path` names all of it durably. On false nothing is left under either name
+static bool l2_write_durable(const std::string & path, bool direct, std::string & err,
+                             const std::function<bool(std::ostream &)> & body) {
+    const std::string tmp = path + ".tmp";
+    bool ok = false;
+    {
+        l2_durable_writer out;
+        if (!out.open(tmp, direct)) {
+            err = std::string("cannot open for writing: ") + strerror(errno);
+            return false;
+        }
+        std::ostream f(&out);
+        ok = body(f) && f.good() && out.finish();
+        if (!ok) {
+            err = "write failed";
+        }
+    }
+    std::error_code ec;
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        err = "the finished record could not be given its name: " + ec.message();
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    l2_fsync_dir(path);
+    return true;
 }
 
 template <typename V>
@@ -2186,6 +2364,282 @@ size_t server_prompt_cache::shed_recorded(size_t want) {
 // spent entry's record already holds, and last the resume points no record carries (--cache-shed-unwritten-ckpt).
 // Each of them is checked against the limit as it goes, because a spill frees nothing until its file lands and the
 // pending queue has a bound: past it there is no room left to make
+bool server_prompt_cache::evict_batch_one() {
+    if (!ram_first) {
+        return false;
+    }
+
+    const int64_t now = ggml_time_us();
+
+    auto best      = states.end();
+    bool best_idle = false;
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (!it->prompt.batch || !it->resident || it->writing || it->loading || it->dropped || it->preamble) {
+            continue;
+        }
+        const bool idle = batch_active_ms <= 0 || now - it->t_last_used > batch_active_ms * 1000;
+        if (best == states.end() || (idle && !best_idle) ||
+                (idle == best_idle && it->t_last_used < best->t_last_used)) {
+            best      = it;
+            best_idle = idle;
+        }
+    }
+
+    if (best == states.end()) {
+        return false;
+    }
+
+    // written before its RAM goes, or only released when its record already holds it: a dropped batch
+    // conversation is a re-prefill when its session comes back
+    if (!batch_drop && !disk_dir.empty()) {
+        const bool had_file = best->spilled();
+        if (spill(*best) > 0) {
+            if (!had_file) {
+                ram_evicted_written++;
+                SRV_INF(" - L2: evicting %s batch conversation of %d tokens from RAM: written first\n",
+                        best_idle ? "an idle" : "a running", best->prompt.n_tokens());
+            }
+            return true;
+        }
+        if (best->disk_covered < (int) best->prompt.tokens.size()) {
+            return false; // not writable now (a write in flight, a partial entry): the interactive rungs go next
+        }
+    }
+
+    const size_t bytes = best->size();
+    ram_dropped++;
+    ram_dropped_bytes += bytes;
+
+    SRV_INF(" - L2: dropped %s batch conversation of %d tokens from RAM (%.3f MiB), %s\n",
+            best_idle ? "an idle" : "a running", best->prompt.n_tokens(), bytes / (1024.0 * 1024.0),
+            batch_drop ? "not written (--cache-batch-drop)" : "the disk holds it");
+
+    erase(best);
+    return true;
+}
+
+static size_t l2_slab_bytes(size_t n);
+
+server_prompt_cache_state * server_prompt_cache::readopt(const server_prompt & prompt, size_t state_size_tgt,
+                                                          size_t state_size_dft) {
+    if (!ram_first || !ram_tier || prompt.tokens.empty()) {
+        return nullptr;
+    }
+
+    const auto match = [&](const server_prompt_cache_state & st) {
+        return !st.resident && st.spilled() && !st.dropped && !st.broken && !st.loading && !st.from_peer &&
+               st.groups.empty() && !st.main_is_partial && !st.preamble && st.spill_bytes > 0 &&
+               st.prompt.tokens.size() == prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora) &&
+               st.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size();
+    };
+
+    // a write of this prompt still on its way lands first: it is the file the entry will name
+    for (auto & st : states) {
+        if (st.writing && !st.resident && st.prompt.tokens.size() == prompt.tokens.size() &&
+                st.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size()) {
+            wait_write(st);
+            break;
+        }
+    }
+
+    auto it = std::find_if(states.begin(), states.end(), match);
+    if (it == states.end()) {
+        return nullptr;
+    }
+    const uint64_t uid = it->uid;
+
+    // shorter RAM copies of this conversation go, as they do for alloc(); the file this entry names stays
+    supersede_contained(prompt);
+
+    size_t ckpt_mapped = 0;
+    size_t ckpt_size   = 0;
+    for (const auto & ckpt : prompt.checkpoints) {
+        ckpt_size   += ckpt->size();
+        ckpt_mapped += ckpt->data_tgt.capacity() + ckpt->data_dft.capacity() + ckpt->data_spec.capacity();
+    }
+    if (limit_size > 0 && state_size_tgt + state_size_dft + ckpt_size > limit_size) {
+        return nullptr;
+    }
+    if (limit_size > 0) {
+        const size_t need = l2_slab_bytes(state_size_tgt) + l2_slab_bytes(state_size_dft) + ckpt_mapped;
+        make_room(need);
+        if (size_mapped() + need > limit_size + pending_release_cap()) {
+            return nullptr;
+        }
+    }
+
+    // make_room can have taken the entry itself
+    it = std::find_if(states.begin(), states.end(), [&](const server_prompt_cache_state & st) {
+        return st.uid == uid && match(st);
+    });
+    if (it == states.end()) {
+        return nullptr;
+    }
+
+    common_state_buf main;
+    common_state_buf drft;
+    try {
+        main.resize(state_size_tgt);
+        drft.resize(state_size_dft);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+
+    const std::string owner = it->prompt.owner;
+    it->prompt              = prompt.clone();
+    it->prompt.owner        = owner;
+    it->prompt.t_unsaved_ms = 0;
+    it->data.main           = std::move(main);
+    it->data.drft           = std::move(drft);
+    it->resident            = true;
+    it->degrade_level       = 0;
+    it->t_last_used         = ggml_time_us();
+
+    SRV_INF(" - L2: %d tokens back in RAM beside their record (%.3f MiB), nothing written\n",
+            prompt.n_tokens(), (state_size_tgt + state_size_dft) / (1024.0 * 1024.0));
+
+    return &*it;
+}
+
+server_prompt_cache_state * server_prompt_cache::checkpoint_pick(int64_t now_ms, int64_t * unsaved_since) {
+    server_prompt_cache_state * best = nullptr;
+    int64_t                     best_t = 0;
+
+    for (auto & st : states) {
+        if (!st.resident || st.writing || st.spilled() || st.from_peer || st.loading || st.dropped ||
+                st.main_is_partial || st.prompt.tokens.empty()) {
+            continue;
+        }
+        const int64_t iv = disk_interval_for(st.prompt.batch);
+        if (iv <= 0 || st.disk_covered >= (int) st.prompt.tokens.size()) {
+            continue;
+        }
+        const int64_t t0 = st.prompt.t_unsaved_ms > 0 ? st.prompt.t_unsaved_ms : st.t_last_used / 1000;
+        if (now_ms - t0 < iv) {
+            continue;
+        }
+        if (best == nullptr || t0 < best_t) {
+            best   = &st;
+            best_t = t0;
+        }
+    }
+
+    if (unsaved_since != nullptr) {
+        *unsaved_since = best_t;
+    }
+    return best;
+}
+
+bool server_prompt_cache::checkpoint_one(int64_t now_ms) {
+    if (!ram_first || disk_dir.empty() || !periodic_allowed(now_ms)) {
+        return false;
+    }
+
+    // one write at a time: the pacing charges what it staged, and a queue would hide the rate
+    {
+        std::lock_guard<std::mutex> lk(l2_mtx);
+        if (l2_in_flight > 0) {
+            return false;
+        }
+    }
+
+    int64_t best_t = 0;
+    server_prompt_cache_state * best = checkpoint_pick(now_ms, &best_t);
+
+    if (best == nullptr) {
+        return false;
+    }
+
+    const size_t staged = spill(*best, /*release_ram*/ false, L2_WEAR_PERIODIC);
+    if (staged == 0) {
+        return false;
+    }
+
+    periodic_charge(now_ms, staged);
+    SRV_INF(" - L2: checkpoint of %s conversation of %d tokens, unsaved for %.0f s (%.3f MiB), RAM keeps it\n",
+            best->prompt.batch ? "a batch" : "an interactive", best->prompt.n_tokens(), (now_ms - best_t) / 1000.0,
+            staged / (1024.0 * 1024.0));
+    return true;
+}
+
+// MemAvailable now, or the test hook's figure (a file holding MiB); SIZE_MAX when neither can be read
+static size_t l2_mem_available() {
+    if (const char * hook = std::getenv("LLAMA_SERVER_MEMAVAILABLE_FILE")) {
+        size_t mib = 0;
+        if (FILE * f = std::fopen(hook, "r")) {
+            const int n = std::fscanf(f, "%zu", &mib);
+            std::fclose(f);
+            if (n == 1) {
+                return mib << 20;
+            }
+        }
+    }
+    size_t kib = 0;
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    return kib ? kib << 10 : SIZE_MAX;
+}
+
+bool server_prompt_cache::free_memory_due(int64_t now_ms) const {
+    if (!ram_first || min_free_bytes == 0 || limit_size_cfg == 0 || now_ms - t_free_check_ms < 1000) {
+        return false;
+    }
+    return limit_size < limit_size_cfg || l2_mem_available() < min_free_bytes;
+}
+
+bool server_prompt_cache::follow_free_memory(int64_t now_ms) {
+    if (!ram_first || min_free_bytes == 0 || limit_size_cfg == 0 || now_ms - t_free_check_ms < 1000) {
+        return false;
+    }
+    t_free_check_ms = now_ms;
+
+    const size_t avail = l2_mem_available();
+    if (avail == SIZE_MAX) {
+        return false;
+    }
+
+    // a step per second, so a short spike costs a step and not the tier
+    const size_t step  = std::max<size_t>(limit_size_cfg / 16, 1ull << 20);
+    const size_t floor = limit_size_cfg / 16;
+    const double M     = 1024.0 * 1024.0;
+
+    if (avail < min_free_bytes) {
+        if (++n_low_free < 2) {
+            return false;
+        }
+        const size_t from = std::min(limit_size, size_mapped());
+        const size_t cut  = std::min(step, min_free_bytes - avail);
+        const size_t to   = from > floor + cut ? from - cut : floor;
+        if (to >= limit_size) {
+            return false;
+        }
+        SRV_WRN(" - L2: %.0f MiB available under a %.0f MiB floor: RAM tier %.0f -> %.0f MiB\n",
+                avail / M, min_free_bytes / M, limit_size / M, to / M);
+        limit_size = to;
+        make_room(0);
+        common_state_buf_pool_set_cap(0); // the freed slabs go back to the host, not to the pool
+        return true;
+    }
+
+    n_low_free = 0;
+    const size_t margin = 2ull << 30;
+    if (limit_size < limit_size_cfg && avail > min_free_bytes + margin) {
+        const size_t to = std::min(limit_size_cfg, limit_size + std::min(step, avail - min_free_bytes - margin));
+        SRV_INF(" - L2: %.0f MiB available: RAM tier %.0f -> %.0f MiB of %.0f\n", avail / M, limit_size / M, to / M,
+                limit_size_cfg / M);
+        limit_size = to;
+    }
+    return false;
+}
+
 bool server_prompt_cache::make_room(size_t need) {
     if (limit_size == 0 && ram_tier) {
         return false; // --cache-ram -1: no limit to serve
@@ -2201,6 +2655,17 @@ bool server_prompt_cache::make_room(size_t need) {
 
     while (!states.empty() &&
            size_mapped() + need > limit_size + std::min(pending_release_bytes(), wait_cap)) {
+        // [ram-first] a batch conversation goes before any interactive one: idle ones first, then running ones
+        if (ram_first) {
+            if (wait_cap > 0 && pending_release_bytes() >= wait_cap) {
+                break; // the writer holds all it can be handed
+            }
+            if (evict_batch_one()) {
+                freed = true;
+                continue;
+            }
+        }
+
         // first the RAM of an entry whose record already holds it: that copy costs a read at the next restore and
         // nothing else, where degrading costs fidelity and spilling costs a write
         if (shed_recorded(1) > 0) {
@@ -2832,6 +3297,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
     }
 
     auto job = std::make_shared<l2_write_job>();
+    job->batch = state.prompt.batch;
     // [shard] a conversation another box owns goes there, deduped against what that box holds
     job->forward = forward_of(state.prompt);
     cache_pack_store * ckpt_dedup = job->forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
@@ -2997,6 +3463,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     auto job = std::make_shared<l2_write_job>();
     job->path    = (forward.empty() ? record_dir() : forward) + "/" + l2_spill_name(model_key, n_tokens, packed);
     job->through = true;
+    job->batch   = prompt.batch;
     job->version = l2_record_version(packs_ckpt != nullptr, state_dtype);
     job->forward = forward;
     if (!forward.empty()) {
@@ -3469,6 +3936,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
 
     auto job = std::make_shared<l2_write_job>();
     job->through = true;
+    job->batch   = prompt.batch;
     // a chunk is rows and nothing else, so it is its own trigger whatever the caller is doing
     job->trigger = chunk ? L2_WEAR_CHUNK : trigger;
     job->forward = forward;
@@ -4350,6 +4818,8 @@ void server_prompt_cache::l2_worker() {
             l2_queue.pop_front();
         }
 
+        l2_wear_batch = job->batch;
+
         if (job->split_tgt && !l2_split(*job)) {
             job->status = -1;
             job->err    = "the state could not be split into row groups";
@@ -4415,13 +4885,7 @@ void server_prompt_cache::l2_worker() {
             // beside its name and renamed onto it: a reader opens this path from the index, and a write in place is
             // a name that exists before it is complete - and a write that fails unlinks the path, which another
             // entry of the same tokens may be reading
-            const std::string tmp = job->path + ".tmp";
-
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            if (!f) {
-                job->status = -1;
-                job->err = "cannot open for writing";
-            } else {
+            const bool landed = l2_write_durable(job->path, disk_direct, job->err, [&](std::ostream & f) {
                 f.write(job->header.data(), (std::streamsize) job->header.size());
 
                 // test hook: a record that pauses after its header, so a test can look at the name while the file
@@ -4432,45 +4896,28 @@ void server_prompt_cache::l2_worker() {
                 }
 
                 l2_write_record_body(f, *job);
+                return f.good();
+            });
 
-                f.flush();
-                if (!f.good()) {
-                    job->status = -1;
-                    job->err = "write failed";
-                    f.close();
-                    unlink_own(tmp, "a write that did not finish");
-                } else {
-                    f.close();
+            if (!landed) {
+                job->status = -1;
+            } else {
+                job->status = 1;
 
-                    std::error_code rn;
-                    std::filesystem::rename(tmp, job->path, rn);
-
-                    if (rn) {
-                        job->status = -1;
-                        job->err    = "the finished record could not be given its name: " + rn.message();
-                        unlink_own(tmp, "a write that could not be renamed");
+                // [shard] the takeover's record is here: the old owner drops the one it came from
+                if (!job->release.owner.empty()) {
+                    const std::string rname = std::filesystem::path(job->release.record).filename().string();
+                    int         rstatus = 0;
+                    std::string rreply;
+                    std::string rerr;
+                    const std::vector<std::pair<const void *, size_t>> body = { { rname.data(), rname.size() } };
+                    if (cache_vfs_post(cache_vfs_base(job->release.owner), "/cache/v1/release", body, rstatus,
+                                       rreply, rerr) && rstatus == 200) {
+                        SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
+                                job->release.owner.c_str(), rname.c_str());
                     } else {
-                        // the bytes are on NVMe now and will not be read again unless this entry is restored, so
-                        // do not let them sit in the page cache
-                        l2_drop_page_cache(job->path, /*flush_first*/ true);
-                        job->status = 1;
-
-                        // [shard] the takeover's record is here: the old owner drops the one it came from
-                        if (!job->release.owner.empty()) {
-                            const std::string rname = std::filesystem::path(job->release.record).filename().string();
-                            int         rstatus = 0;
-                            std::string rreply;
-                            std::string rerr;
-                            const std::vector<std::pair<const void *, size_t>> body = { { rname.data(), rname.size() } };
-                            if (cache_vfs_post(cache_vfs_base(job->release.owner), "/cache/v1/release", body, rstatus,
-                                               rreply, rerr) && rstatus == 200) {
-                                SRV_INF(" - L2: took over %d tokens; %s released %s\n", job->n_tokens,
-                                        job->release.owner.c_str(), rname.c_str());
-                            } else {
-                                SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
-                                        job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
-                            }
-                        }
+                        SRV_WRN(" - L2: took over %d tokens, but %s did not release %s (%s%s)\n", job->n_tokens,
+                                job->release.owner.c_str(), rname.c_str(), rerr.c_str(), rreply.c_str());
                     }
                 }
             }
@@ -4516,7 +4963,7 @@ std::string server_prompt_cache::wear_line() const {
     return string_format(
             "[l2-wear] written %.1f MiB | kind: header %.1f, main %.1f, draft %.1f, ckpt %.1f, rows %.1f, "
             "draft rows %.1f, chunk rows %.1f, tail %.1f | trigger: per-turn %.1f, idle %.1f, evict %.1f, "
-            "shutdown %.1f, mirror %.1f, chunk %.1f, tip %.1f, ingest %.1f | records %llu, never read %llu (%.1f MiB) | "
+            "shutdown %.1f, mirror %.1f, chunk %.1f, tip %.1f, ingest %.1f, periodic %.1f | records %llu, never read %llu (%.1f MiB) | "
             "checkpoint uses %llu (newest %llu, 2nd %llu, 3rd %llu, deeper %llu) | forwarded %.1f MiB, fetched %.1f MiB",
             w.written() / M,
             w.kind[L2_WEAR_HEADER] / M, w.kind[L2_WEAR_MAIN] / M, w.kind[L2_WEAR_DRAFT] / M,
@@ -4524,12 +4971,24 @@ std::string server_prompt_cache::wear_line() const {
             w.kind[L2_WEAR_CHUNK_ROWS] / M, w.kind[L2_WEAR_TAIL] / M,
             w.trigger[L2_WEAR_PER_TURN] / M, w.trigger[L2_WEAR_IDLE] / M, w.trigger[L2_WEAR_EVICT] / M,
             w.trigger[L2_WEAR_SHUTDOWN] / M, w.trigger[L2_WEAR_MIRROR] / M, w.trigger[L2_WEAR_CHUNK] / M,
-            w.trigger[L2_WEAR_TIP] / M, w.trigger[L2_WEAR_INGEST] / M,
+            w.trigger[L2_WEAR_TIP] / M, w.trigger[L2_WEAR_INGEST] / M, w.trigger[L2_WEAR_PERIODIC] / M,
             (unsigned long long) w.records, (unsigned long long) w.records_never_read, w.bytes_never_read / M,
             (unsigned long long) w.ckpt_uses_total(), (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_NEWEST],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_SECOND], (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_THIRD],
             (unsigned long long) w.ckpt_uses[L2_WEAR_CKPT_DEEPER],
-            wear_forwarded.load() / M, cache_vfs_stats().bytes.load() / M) + wire_line();
+            wear_forwarded.load() / M, cache_vfs_stats().bytes.load() / M) +
+        string_format(" | class: interactive %.1f, batch %.1f MiB | restores: ram %llu, disk %llu | "
+            "ram: %llu of %llu entries resident (%.1f MiB, budget %.0f of %.0f), dropped unwritten %llu (%.1f MiB), "
+            "written to evict %llu | periodic writes %llu | "
+            "%.3f MiB/token over %llu tokens",
+            w.class_bytes[0] / M, w.class_bytes[1] / M,
+            (unsigned long long) w.restores_ram, (unsigned long long) w.restores_disk,
+            (unsigned long long) w.ram_resident, (unsigned long long) w.ram_entries, w.ram_resident_bytes / M,
+            w.ram_budget / M, w.ram_budget_cfg / M,
+            (unsigned long long) w.ram_dropped, w.ram_dropped_bytes / M, (unsigned long long) w.ram_evicted_written,
+            (unsigned long long) w.periodic_writes,
+            w.tokens_processed > 0 ? w.written() / M / (double) w.tokens_processed : 0.0,
+            (unsigned long long) w.tokens_processed) + wire_line();
 }
 
 // [wire] [stripe] what fetches cost on the wire and which paths carried them; empty unless a fetch was compressed,
@@ -4911,6 +5370,7 @@ void server_prompt_cache::poll_writes() {
             continue;
         }
         state.spill_path  = job->path;
+        state.prompt.t_unsaved_ms = 0; // [ram-first] the disk holds this entry whole now
         state.tip_adoptable = state.tip_adoptable || job->tip_adoptable;
         state.spill_bytes = job->bytes + job->ckpt.size(); // the file's whole payload
         state.spilled_tail = job->has_tail;                // v6: one more block behind the checkpoints
@@ -4945,11 +5405,13 @@ void server_prompt_cache::poll_writes() {
         // the only place a pass whose record never landed at all can be counted
         {
             const int trig = job->trigger;
+            l2_wear_batch = job->batch;
             wear_add(L2_WEAR_HEADER,      trig, job->header.size() + job->bytes_meta);
             wear_add(L2_WEAR_MAIN,        trig, job->main.size());
             wear_add(L2_WEAR_DRAFT,       trig, job->drft.size() + job->drft_tail.size());
             wear_add(L2_WEAR_TAIL,        trig, job->tail.size());
             wear_add(L2_WEAR_CHECKPOINTS, trig, job->ckpt.size());
+            l2_wear_batch = false;
             wear_records++;
         }
 
@@ -5110,19 +5572,12 @@ void server_prompt_cache::save_preamble_list() const {
         }
     }
 
-    // written whole and renamed over the old one, so a crash leaves one list or the other
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f || !f.write(body.data(), (std::streamsize) body.size())) {
-            SRV_WRN(" - L2: could not write %s\n", tmp.c_str());
-            return;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        SRV_WRN(" - L2: could not rename %s: %s\n", tmp.c_str(), ec.message().c_str());
+    // written whole, synced and renamed over the old one, so a crash leaves one list or the other
+    std::string err;
+    if (!l2_write_durable(path, /*direct*/ false, err, [&](std::ostream & f) {
+            return (bool) f.write(body.data(), (std::streamsize) body.size());
+        })) {
+        SRV_WRN(" - L2: could not write %s: %s\n", path.c_str(), err.c_str());
     }
 }
 
@@ -6477,6 +6932,7 @@ void server_prompt_cache::install_commit_entry(std::list<server_prompt_cache_sta
 
 void server_prompt_cache::commit_installed_entry(std::list<server_prompt_cache_state>::iterator it,
         server_prompt & prompt) {
+    (it->resident && it->groups.empty() && !it->main_is_partial ? restores_ram : restores_disk)++;
     install_seat_cursor(it);
     install_commit_entry(it, prompt);
 }
@@ -7474,6 +7930,9 @@ void server_prompt_cache::spill_all() {
     for (auto & state : states) {
         // [l2-wear] the flush a shutdown pays for, apart from an eviction's: it is the write that keeps a
         // conversation across a restart, and the one an operator should be able to see the price of
+        if (ram_first && state.prompt.batch && !batch_shutdown_write) {
+            continue; // [ram-first] a batch conversation is not worth the shutdown's write time
+        }
         if (state.resident && !state.writing && spill(state, /*release_ram*/ true, L2_WEAR_SHUTDOWN)) {
             uids.push_back(state.uid);
         }
@@ -8582,6 +9041,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.spilled_ckpt_bytes  =*/ {},
     });
 
+    states.back().prompt.batch        = prompt.batch;
+    states.back().prompt.t_unsaved_ms = prompt.t_unsaved_ms > 0 ? prompt.t_unsaved_ms : ggml_time_ms();
+
     if (preamble) {
         states.back().preamble = true;
 
@@ -9035,6 +9497,7 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
         // only an entry whose bytes are NOT in RAM: `spilled()` is "has a file", which is also true of a mirrored
         // entry - one that is in the tier and on disk. A RAM hit must stay the in-loop path it always was; sending
         // it through the mover would turn it into a disk read, a seat hand-back and a defer
+        const bool hit_ram = it_best->resident;
         if (it_best->spilled() && !it_best->resident && it_best->groups.empty()) {
             staged = find_fetch(*it_best);
             if (staged == nullptr) {
@@ -9275,6 +9738,8 @@ bool server_prompt_cache::load_once(server_prompt & prompt, const server_tokens 
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
+        (hit_ram && !staged ? restores_ram : restores_disk)++;
+
         install_commit_entry(it_best, prompt);
 
         // [mover] the staged bytes are installed: the job has done its work and its buffers can go. The file
@@ -9326,6 +9791,10 @@ void server_prompt_cache::update() {
     // budget in limit_disk, enforced by trim_disk(), so spilled entries are not counted here
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens_resident() > limit_tokens_cur + pending_release_tokens()) {
+            if (evict_batch_one()) {
+                continue;
+            }
+
             auto it = lru_find_inactive_first(states, active_seconds);
 
             if (it == states.end()) {
@@ -10019,7 +10488,6 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     }
 
     const std::string path = own_dirs()[0] + "/" + name;
-    const std::string tmp  = path + ".tmp";
 
     // a record is named by its tokens: one already here holds this conversation at this length, and writing it
     // again is wear for nothing
@@ -10033,26 +10501,15 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     }
 
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f || !f.write(rec->data, (std::streamsize) rec->len) || !f.flush()) {
+        std::string werr;
+        if (!l2_write_durable(path, disk_direct, werr, [&](std::ostream & f) {
+                return (bool) f.write(rec->data, (std::streamsize) rec->len);
+            })) {
             unpin_all();
-            std::error_code ec;
-            std::filesystem::remove(tmp, ec);
-            reply = "cannot write the record";
+            reply = "cannot write the record: " + werr;
             return 507;
         }
     }
-
-    std::error_code rn;
-    std::filesystem::rename(tmp, path, rn);
-
-    if (rn) {
-        unpin_all();
-        reply = "cannot name the record: " + rn.message();
-        return 507;
-    }
-
-    l2_drop_page_cache(path, /*flush_first*/ true);
 
     wear_add(L2_WEAR_MAIN, L2_WEAR_INGEST, rec->len);
     wear_records++;

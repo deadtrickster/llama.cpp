@@ -803,6 +803,17 @@ struct common_params {
     // the disk yet is written down. 0 = off. An eviction writes when a conversation is pushed out, and this is what
     // covers one that is never pushed out and never comes back either
     int32_t cache_idle_write_seconds = 60;
+    // [ram-first] the RAM tier keeps what it is given and the disk is power-loss insurance: written by a slow
+    // periodic checkpointer, before a RAM eviction, and at shutdown. Batch-class conversations stay in RAM only
+    bool    cache_ram_first               = false;
+    int32_t cache_disk_interval_s         = 600; // interactive: a conversation unsaved this long is written
+    int32_t cache_disk_batch_interval_s   = 3600; // batch: 0 = never periodically
+    bool    cache_batch_drop              = false; // batch evicted from RAM: dropped (true) or written
+    bool    cache_disk_batch_shutdown     = true;  // batch at graceful shutdown: written (true) or dropped
+    int32_t cache_ram_min_free_mib        = 20480; // the RAM tier shrinks while MemAvailable is under this
+    int32_t cache_batch_active_s          = 600; // a batch entry used within this is a running session
+    int32_t cache_disk_mib_per_s          = 256; // periodic writes pace themselves to this; 0 = no cap
+    bool    cache_disk_direct             = true; // records are written with O_DIRECT where the filesystem allows
     // [wear] how often a new checkpoint STATE may be written to the disk tier, in tokens past the deepest one the
     // conversation already has there. -1 = with every record (a hybrid model's state is one position, so a growth
     // of a few tokens makes a new one); 0 = only when the conversation is evicted; N = at most every N tokens

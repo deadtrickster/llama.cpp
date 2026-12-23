@@ -135,6 +135,10 @@ def test_prompt_cache_survives_sleep_wake(tmp_path):
         else:
             pytest.fail("server did not go to sleep")
 
+        # the flag is up before the flush that writes the records, and a name appears only once its bytes are synced
+        deadline = time.time() + 10
+        while not spill_files(cache_dir) and time.time() < deadline:
+            time.sleep(0.05)
         assert len(spill_files(cache_dir)) > 0
 
         # this request wakes the model back up
