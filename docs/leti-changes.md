@@ -5,7 +5,7 @@ The fork's change history with commits and measurements, kept as written when ea
 Sections are grouped by theme, rows newest first. A flag named in a row is off by default unless the row says it is deployed or on.
 Where the figures come from:
 
-- DeepSeek: DeepSeek V4.1 UD-Q2_K_XL on two RTX PRO 6000 Max-Q, with some experts on smaller cards and in host RAM (docked RTX PRO 4000s since 2026-12-22). Temperature 0, one load per arm, two reps. Concurrent figures are aggregate tok/s with the stream count stated.
+- DeepSeek: DeepSeek V4.1 UD-Q2_K_XL on two RTX PRO 6000 Max-Q, with some experts on smaller cards and in host RAM (docked RTX PRO 4000s since 2026-12-21). Temperature 0, one load per arm, two reps. Concurrent figures are aggregate tok/s with the stream count stated.
 - Darwin: qwen4exp 180B with the MTP draft, on one RTX PRO 6000 Max-Q unless the row says Strix Halo or DGX Spark.
 - "Gate identical" means the same greedy reply and the same first-token top-5 logprobs as the build before.
 
