@@ -68,6 +68,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     if (!p.on) {
         return res;
     }
+    res.why = RT_WHY_NONE;
 
     // the cut is relative to the shallowest interactive generation: deep is what costs it most
     int64_t i_min = INT64_MAX;
@@ -117,11 +118,13 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
 
     // both step prices are measured before either is trusted
     if (ep_full.count() < 1) {
+        res.why   = RT_WHY_PROBE_FULL;
         res.kind  = RT_FULL;
         res.split = true;
         return res;
     }
     if (ep_fast.count() < 2) {
+        res.why   = RT_WHY_PROBE_FAST;
         res.kind  = RT_FAST;
         res.split = true;
         return res;
@@ -133,9 +136,11 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
         if (now_us - t_fast_us > 1000 * 1000) {
             ep_fast.clear();
             ep_fast_ms = -1;
+            res.why    = RT_WHY_REPROBE;
             res.kind   = RT_FAST;
             res.split  = true;
         } else {
+            res.why   = RT_WHY_MERGED;
             res.kind  = RT_FULL;
             res.split = false;
         }
@@ -147,6 +152,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     // the floor first: a deep human conversation shares wall time evenly, background takes at least its share
     const double floor = slow_interactive ? std::max(0.5, (double) p.bg_share) : (double) p.bg_share;
     if (share_all > 0 && share_slow / share_all < floor) {
+        res.why  = RT_WHY_FLOOR;
         res.kind = RT_FULL;
         return res;
     }
@@ -165,6 +171,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
         }
     }
     res.kind = slack ? RT_FULL : RT_FAST;
+    res.why  = slack ? RT_WHY_SLACK : RT_WHY_BEHIND;
     return res;
 }
 

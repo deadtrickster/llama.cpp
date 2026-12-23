@@ -45,8 +45,15 @@ enum server_rt_kind {
     RT_FULL = 2,  // everything steps; the fast set rides along at its marginal cost
 };
 
+// why the plan chose its kind, for the step trace
+enum server_rt_why {
+    RT_WHY_OFF = 0, RT_WHY_NONE, RT_WHY_PROBE_FULL, RT_WHY_PROBE_FAST, RT_WHY_REPROBE, RT_WHY_MERGED,
+    RT_WHY_FLOOR, RT_WHY_SLACK, RT_WHY_BEHIND, RT_WHY_FORCE,
+};
+
 struct server_rt_plan {
     server_rt_kind    kind = RT_ALL;
+    server_rt_why     why  = RT_WHY_OFF;
     bool              split = false;      // a fast and a slow set exist and the split pays
     std::vector<bool> slow;               // by slot id: in the slow set
     bool is_slow(int id) const { return id >= 0 && id < (int) slow.size() && slow[id]; }
@@ -71,6 +78,8 @@ struct server_rt_sched {
     double  t_full_ms() const { return ep_full_ms; }
     double  slow_share() const { return share_all > 0 ? share_slow / share_all : 0.0; }
     double  credit(int id) const { return id >= 0 && id < (int) seq.size() ? seq[id].credit : 0.0; }
+    int64_t t_emit_us(int id) const { return id >= 0 && id < (int) seq.size() ? seq[id].t_emit_us : 0; }
+    int64_t task_of(int id) const { return id >= 0 && id < (int) seq.size() ? seq[id].task_id : -1; }
 
 private:
     struct seq_state {
