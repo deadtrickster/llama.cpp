@@ -3721,6 +3721,64 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         return len;
     }
 
+    // [mtp-suffix] a drafter chain's tail, ctx + chain, matched at least min_len tokens back in the context: the text
+    // that followed it there is appended, up to the copy cap in all. Costs no draft pass, the verify decides
+    int32_t n_suffix_ext    = 0;
+    int64_t n_suffix_tokens = 0;
+
+    int32_t extend_tail(llama_seq_id seq_id, common_speculative_draft_params & dp, int32_t min_len) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) seqs.size() || dp.result == nullptr || dp.n_max <= 0) {
+            return 0;
+        }
+        auto & s = seqs[seq_id];
+        llama_tokens & chain = *dp.result;
+        const size_t n = s.ctx.size();
+        // a sequence that verifies alone takes a copy up to the copy cap, as a copy draft would
+        const int32_t cap = dp.n_max_copy > 0 ? std::max(dp.n_max_copy, dp.n_max) : dp.n_max;
+        // the context of this round: the copy drafter saw it before the drafter ran
+        if (chain.size() < 2 || (int32_t) chain.size() >= cap || n < 3 || n != dp.prompt->size() + 1 || s.ctx.back() != dp.id_last) {
+            return 0;
+        }
+        s.idx_ctx.extend(s.ctx, n);
+
+        const size_t nv = n + chain.size();
+        const auto at = [&](size_t i) { return i < n ? s.ctx[i] : chain[i - n]; };
+        const uint64_t k = index::key(at(nv - 3), at(nv - 2), at(nv - 1));
+        auto it = s.idx_ctx.pos.find(k);
+        if (it == s.idx_ctx.pos.end()) {
+            return 0;
+        }
+        size_t  best_q = 0;
+        int32_t best_m = 0;
+        for (const uint32_t q : it->second) {
+            int32_t m = 0;
+            while (m < 64 && (size_t) m < q && s.ctx[q - 1 - m] == at(nv - 1 - m)) {
+                ++m;
+            }
+            if (m > best_m || (m == best_m && q > best_q)) {
+                best_m = m;
+                best_q = q;
+            }
+        }
+        if (best_m < min_len) {
+            return 0;
+        }
+        const int32_t room = std::min<int32_t>(cap - (int32_t) chain.size(), (int32_t) (n - best_q));
+        for (int32_t i = 0; i < room; ++i) {
+            chain.push_back(s.ctx[best_q + i]);
+            if (dp.result_q != nullptr && !dp.result_q->empty()) {
+                dp.result_q->push_back({ llama_token_data{ s.ctx[best_q + i], 0.0f, 1.0f } });
+            }
+        }
+        n_suffix_ext++;
+        n_suffix_tokens += room;
+        if ((n_suffix_ext & (n_suffix_ext - 1)) == 0) {
+            LOG_INF("[mtp-suffix] %d chains extended so far, %lld tokens, last %d over a %d-token match\n",
+                    n_suffix_ext, (long long) n_suffix_tokens, room, best_m);
+        }
+        return room;
+    }
+
     // [spec-copy-agree] the drafter has drafted; this round's short context match replaces its draft when the
     // match's first token is the drafter's first. Agreement is what makes a 3-4 token match safe to verify
     bool agree_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
@@ -4823,6 +4881,32 @@ void common_speculative_draft(common_speculative * spec) {
             copy->n_gen_drafts++;
             copy->n_gen_tokens += dp.result->size();
             spec->conf[seq_id].clear();
+        }
+        // [mtp-suffix] LLAMA_SPEC_MTP_SUFFIX=<min match> (1 = 5), LLAMA_SPEC_MTP_SUFFIX_JOINT=<p> (default 0.45): a
+        // chain the drafter is jointly that sure of, whose tail re-enters the context, takes the text after it.
+        // Needs --spec-copy, whose context index it reads
+        static const int32_t sfx_min = [] {
+            const char * e = getenv("LLAMA_SPEC_MTP_SUFFIX");
+            const int v = e != nullptr ? atoi(e) : 0;
+            return v <= 0 ? 0 : (v == 1 ? 5 : std::max(3, v));
+        }();
+        static const double sfx_joint = [] {
+            const char * e = getenv("LLAMA_SPEC_MTP_SUFFIX_JOINT");
+            return e != nullptr ? atof(e) : 0.45;
+        }();
+        last = spec->impl_last[seq_id];
+        // a model drafter's chain: MTP, a draft model or a block drafter; the n-gram drafters copy context themselves
+        const bool model_drafter = last != nullptr && last->type >= COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE &&
+                last->type <= COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+        if (sfx_min > 0 && copy != nullptr && model_drafter) {
+            double joint = 1.0;
+            for (const float p : spec->conf[seq_id]) {
+                joint *= p;
+            }
+            // a drafter that reports no confidence is not gated: the match length is the evidence
+            if (joint >= sfx_joint) {
+                last->n_gen_tokens += copy->extend_tail(seq_id, dp, sfx_min);
+            }
         }
         // the calibration reads one confidence per verified token
         if (spec->conf[seq_id].size() > dp.result->size()) {
