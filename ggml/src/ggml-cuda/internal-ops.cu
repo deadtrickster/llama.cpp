@@ -1329,6 +1329,8 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_lm_head_blocks", ggml_cuda_lm_head_blocks_supported,     ggml_cuda_op_lm_head_blocks     },
     { "ggml_internal_lm_head_rows",   ggml_cuda_lm_head_rows_supported,       ggml_cuda_op_lm_head_rows       },
     { "ggml_internal_lm_head_check",  ggml_cuda_lm_head_check_supported,      ggml_cuda_op_lm_head_check      },
+    { "ggml_internal_lm_head_guard",  ggml_cuda_lm_head_guard_supported,      ggml_cuda_op_lm_head_guard      },
+    { "ggml_internal_lm_head_fallback", ggml_cuda_lm_head_fallback_supported, ggml_cuda_op_lm_head_fallback   },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

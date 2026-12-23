@@ -980,7 +980,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * two = nullptr;
     if (loras->empty() && get_weight_scale(head_w) == nullptr && get_input_scale(head_w) == nullptr &&
             build_hadamard_input(head_w, cur) == cur) {
-        two = llama_lm_head_2stage_build(ctx0, gf, head_w, cur, false, cparams.lm_head_2stage);
+        two = llama_lm_head_2stage_build(ctx0, gf, head_w, cur, false, cparams.lm_head_2stage, cparams.lm_head_2stage_topk);
     }
     cur = two != nullptr ? two : build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
