@@ -502,7 +502,15 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
             }
-            if (message.contains("reasoning_content")) {
+            // vLLM clients (and LiteLLM's hosted_vllm) replay thinking as `reasoning`.
+            // A non-empty reasoning_content still wins.
+            const auto is_nonempty_str = [](const json & v) { return v.is_string() && !v.get<std::string>().empty(); };
+            const bool reasoning_alias =
+                msg.role == "assistant" && message.contains("reasoning") && is_nonempty_str(message.at("reasoning")) &&
+                (!message.contains("reasoning_content") || !is_nonempty_str(message.at("reasoning_content")));
+            if (reasoning_alias) {
+                msg.reasoning_content = message.at("reasoning");
+            } else if (message.contains("reasoning_content")) {
                 msg.reasoning_content = message.at("reasoning_content");
             }
             if (message.contains("name")) {
