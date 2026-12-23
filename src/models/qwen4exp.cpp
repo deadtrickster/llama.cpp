@@ -6,6 +6,7 @@
 #include "llama-lm-head.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
@@ -1193,6 +1194,23 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        if (all_ids != nullptr) {
+            std::vector<int32_t> ids(ggml_nelements(all_ids));
+            for (size_t i = 0; i < ids.size(); ++i) {
+                ids[i] = (int32_t) (i % all_ids->ne[0]);
+            }
+            ggml_backend_tensor_set(all_ids, ids.data(), 0, ggml_nbytes(all_ids));
+        }
+    }
+
+    // [qsa-all-pools] LLAMA_QSA_ALL_POOLS: when every pool but the unused last one fits in the top-k, the top-k keeps
+    // all of them, so the indexer is skipped and the picks are the pools in order. The cache writes stay
+    static bool all_pools(uint32_t n_pool, uint32_t kpool, uint32_t top_k) {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_QSA_ALL_POOLS");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        return on && n_pool > 0 && n_pool - 1 <= top_k / kpool;
     }
 
     // the cells are the ubatch tokens, the blocks are kpool consecutive tokens of one sequence
@@ -1261,6 +1279,7 @@ public:
 
         bool res = true;
 
+        res &= (all_ids != nullptr) == all_pools(mctx->get_n_kpool(), kpool, top_k);
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
@@ -1309,9 +1328,11 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * all_ids       = nullptr; // I32 [n_top_pool, n_tokens] 0..n_top_pool-1, see all_pools
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    uint32_t top_k = 0; // hparams.indexer_top_k
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -1331,6 +1352,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    inp->top_k = hparams.indexer_top_k;
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
@@ -1356,6 +1378,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+
+    if (!cache_only && llm_graph_input_kpool::all_pools(n_pool, kpool, hparams.indexer_top_k)) {
+        inp->all_ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool), n_tokens);
+        ggml_set_input(inp->all_ids);
+        ggml_build_forward_expand(gf, inp->all_ids);
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            fprintf(stderr, "[qsa-all-pools] %u pools fit in the indexer's top-k, the indexer is skipped\n", n_pool);
+        }
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1517,6 +1549,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     build_qsa_kstore(mctx_hyb, inp_kpool, cur, il);
 
+    if (inp_kpool->all_ids != nullptr) {
+        return build_qsa_mask(inp_kpool, nullptr, cur, inp_pos, sel_rows, il);
+    }
+
     // gather all n_pool pooled keys by cell: the fresh ones build_qsa_kstore just wrote, the older ones from the
     // rows earlier ubatches wrote
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
@@ -1621,52 +1657,62 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = pooled->ne[2];
-
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
-    q = build_rope(q, inp_pos, il);
-    cb(q, "indexer_q", il);
-
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-    // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    // GGML_HIP_INDEXER_GATHER(_F16): the query and the weights go into the graph first, so the pooled-key gather is
-    // the last node before the indexer and the backend can fuse the two
-    static const bool gather_last = [] {
-        for (const char * name : { "GGML_HIP_INDEXER_GATHER", "GGML_HIP_INDEXER_GATHER_F16" }) {
-            const char * e = getenv(name);
-            if (e != nullptr && atoi(e) != 0) {
-                return true;
-            }
-        }
-        return false;
-    }();
-    if (gather_last) {
-        ggml_build_forward_expand(gf, q);
-        ggml_build_forward_expand(gf, weights);
-    }
+    const int64_t n_pool  = pooled != nullptr ? pooled->ne[2] : inp_kpool->pool_mask->ne[0];
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
     ggml_tensor * score = nullptr;
     ggml_tensor * top_k = nullptr;
-    if (qsa_sel_chunk() > 0 && inp_kpool->n_group > 1 && n_tokens > qsa_sel_chunk() && !gather_last) {
-        if (inp_kpool->pool_mask_dev == nullptr) {
-            inp_kpool->pool_mask_dev = ggml_cont(ctx0, inp_kpool->pool_mask);
-            ggml_format_name(inp_kpool->pool_mask_dev, "pool_mask_dev");
-        }
-        top_k = qsa_top_k_chunked(ctx0, q, pooled, weights, inp_kpool->pool_mask_dev, n_top_pool, qsa_sel_chunk(), il);
-        // the dead picks are -1 in top_k already: every pick the zero score leaves is live
-        ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pool), 0.0f);
-        score = ggml_view_2d(ctx0, zero, n_pool, n_tokens, 0, 0); // one row for every token
-    } else {
-        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    // [qsa-all-pools] every pool is picked: the visibility mask stands in for the score (0 visible, -inf not),
+    // which is what the liveness checks below read from a rectified indexer score
+    if (pooled == nullptr) {
+        GGML_ASSERT(inp_kpool->all_ids != nullptr && inp_kpool->all_ids->ne[0] == n_top_pool);
+        score = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32); // [n_pool, n_tokens]
         cb(score, "indexer_score", il);
+        top_k = inp_kpool->all_ids;
+    } else {
 
-        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-        cb(top_k, "indexer_top_k", il);
+        ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+        q = build_rope(q, inp_pos, il);
+        cb(q, "indexer_q", il);
+
+        // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+        // which is the lightning indexer with every head weight set to that scale
+        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+        // GGML_HIP_INDEXER_GATHER(_F16): the query and the weights go into the graph first, so the pooled-key gather is
+        // the last node before the indexer and the backend can fuse the two
+        static const bool gather_last = [] {
+            for (const char * name : { "GGML_HIP_INDEXER_GATHER", "GGML_HIP_INDEXER_GATHER_F16" }) {
+                const char * e = getenv(name);
+                if (e != nullptr && atoi(e) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        }();
+        if (gather_last) {
+            ggml_build_forward_expand(gf, q);
+            ggml_build_forward_expand(gf, weights);
+        }
+
+        if (qsa_sel_chunk() > 0 && inp_kpool->n_group > 1 && n_tokens > qsa_sel_chunk() && !gather_last) {
+            if (inp_kpool->pool_mask_dev == nullptr) {
+                inp_kpool->pool_mask_dev = ggml_cont(ctx0, inp_kpool->pool_mask);
+                ggml_format_name(inp_kpool->pool_mask_dev, "pool_mask_dev");
+            }
+            top_k = qsa_top_k_chunked(ctx0, q, pooled, weights, inp_kpool->pool_mask_dev, n_top_pool, qsa_sel_chunk(), il);
+            // the dead picks are -1 in top_k already: every pick the zero score leaves is live
+            ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_pool), 0.0f);
+            score = ggml_view_2d(ctx0, zero, n_pool, n_tokens, 0, 0); // one row for every token
+        } else {
+            score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+            cb(score, "indexer_score", il);
+
+            top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+            cb(top_k, "indexer_top_k", il);
+        }
     }
 
     // flash attention requires an f16 mask
