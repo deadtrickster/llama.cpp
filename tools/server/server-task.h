@@ -497,6 +497,7 @@ struct server_task_result_cmpl_final : server_task_result {
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
+    bool drop_cut_calls = false;
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
@@ -528,11 +529,16 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        if (drop_cut_calls && !stream) {
+            drop_unparsed_tool_calls();
+        }
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
     }
+
+    void drop_unparsed_tool_calls();
 
     json to_json_non_oaicompat();
 
