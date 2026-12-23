@@ -1299,6 +1299,13 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+struct ggml_backend_sched_part_uid {
+    uint64_t split_uid;
+    int      i0;
+    int      i1;
+    uint64_t uid;
+};
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1342,6 +1349,11 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
+
+    ggml_backend_sched_yield_callback callback_yield;
+    void * callback_yield_user_data;
+    // graph uids of the parts of yielding splits, so that backends caching by uid keep each part
+    std::vector<ggml_backend_sched_part_uid> * yield_uids;
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
@@ -2488,6 +2500,56 @@ static bool ggml_backend_sched_prof(void) {
     return f != NULL;
 }
 
+static uint64_t ggml_backend_sched_part_uid_get(ggml_backend_sched_t sched, uint64_t split_uid, int i0, int i1) {
+    if (split_uid == 0) {
+        return 0;
+    }
+    if (sched->yield_uids == NULL) {
+        sched->yield_uids = new std::vector<ggml_backend_sched_part_uid>();
+    }
+    auto & v = *sched->yield_uids;
+    for (const auto & e : v) {
+        if (e.split_uid == split_uid && e.i0 == i0 && e.i1 == i1) {
+            return e.uid;
+        }
+    }
+    // the parts of the graphs of a few steps back; an evicted part only costs a rebuild in the backend
+    if (v.size() >= 256) {
+        v.erase(v.begin(), v.begin() + 128);
+    }
+    v.push_back({ split_uid, i0, i1, ggml_graph_next_uid() });
+    return v.back().uid;
+}
+
+// queue the split in parts that end at yield nodes, calling the yield callback after each part
+static enum ggml_status ggml_backend_sched_compute_split_yield(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+        ggml_backend_t backend, bool last_split) {
+    const int n = split->graph.n_nodes;
+    int i0 = 0;
+    for (int i = 0; i < n; i++) {
+        if (!(split->graph.nodes[i]->flags & GGML_TENSOR_FLAG_YIELD) || (last_split && i == n - 1)) {
+            continue;
+        }
+        struct ggml_cgraph gv = ggml_graph_view(&split->graph, i0, i + 1);
+        gv.uid = ggml_backend_sched_part_uid_get(sched, split->graph.uid, i0, i + 1);
+        enum ggml_status ec = ggml_backend_graph_compute_async(backend, &gv);
+        if (ec != GGML_STATUS_SUCCESS) {
+            return ec;
+        }
+        sched->callback_yield(sched->callback_yield_user_data);
+        i0 = i + 1;
+    }
+    if (i0 == 0) {
+        return ggml_backend_graph_compute_async(backend, &split->graph);
+    }
+    if (i0 < n) {
+        struct ggml_cgraph gv = ggml_graph_view(&split->graph, i0, n);
+        gv.uid = ggml_backend_sched_part_uid_get(sched, split->graph.uid, i0, n);
+        return ggml_backend_graph_compute_async(backend, &gv);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2549,7 +2611,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        if (!sched->callback_eval) {
+        if (!sched->callback_eval && sched->callback_yield) {
+            enum ggml_status ec = ggml_backend_sched_compute_split_yield(sched, split, split_backend, split_id == sched->n_splits - 1);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+        } else if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
@@ -2745,6 +2812,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
+    delete sched->yield_uids;
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
     for (int i = 0; i < sched->splits_capacity; i++) {
@@ -2894,6 +2962,12 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_yield_callback(ggml_backend_sched_t sched, ggml_backend_sched_yield_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_yield = callback;
+    sched->callback_yield_user_data = user_data;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
