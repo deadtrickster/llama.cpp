@@ -2096,6 +2096,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DECODE_PER_PREFILL_BATCH").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prefill-yield-layers"}, "N",
+        string_format(
+            "[layer-yield] while slots are generating, a prefill ubatch stops after every N layers and the generating\n"
+            "slots take a decode step inside the pause, instead of riding along in the prefill batch (default: %d, 0 = off).\n"
+            "Draft contexts stop sharing the target's compute buffers when this is on",
+            params.prefill_yield_layers),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-yield-layers must be >= 0");
+            }
+            params.prefill_yield_layers = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_YIELD_LAYERS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--prefill-yield-min"}, "N",
+        string_format("[layer-yield] smallest prefill ubatch, in tokens, that pauses (default: %d)", params.prefill_yield_min),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--prefill-yield-min must be >= 1");
+            }
+            params.prefill_yield_min = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_YIELD_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--decode-share-ms"}, "N",
         string_format(
             "[ratio] ms of forward time the generating slots get between two prefill passes while both kinds of work\n"

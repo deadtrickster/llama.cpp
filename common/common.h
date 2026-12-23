@@ -1025,6 +1025,8 @@ struct common_params {
     int32_t rt_burst          = 8;
     int32_t rt_deep_min       = 16384;
     int32_t rt_bg_chunk       = 0;
+    int32_t prefill_yield_layers  = 0;     // [layer-yield] a prefill ubatch pauses after every N layers to step the generating slots; see --prefill-yield-layers
+    int32_t prefill_yield_min     = 256;   // [layer-yield] smallest prefill ubatch that pauses; see --prefill-yield-min
     int32_t decode_share_ms       = 0;     // [ratio] ms of forward time the generating slots get between two prefill passes; 0 = off, --decode-per-prefill counts batches instead; see --decode-share-ms
     int32_t slot_defer_aging_ms   = 2000;  // [admission] a deferred task that has waited this long outranks every state in the deferred queue; see --slot-defer-aging
     bool    slot_defer_rank      = false; // [admission] order deferred tasks by the depth their conversation would resume from; off = arrival order; see --slot-defer-rank

@@ -67,6 +67,8 @@ struct server_rt_trace_rec {
     int64_t  pool_held  = -1;
     int64_t  pool_size  = -1;
     float    slow_share = 0;
+    bool     nested     = false; // [layer-yield] a decode step inside a prefill's pause
+    int32_t  n_yield    = 0;     // [layer-yield] decode steps that ran inside this step's pauses
     std::vector<server_rt_trace_seq>  seqs;
     std::vector<server_rt_trace_view> views;
 };
