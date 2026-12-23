@@ -217,6 +217,52 @@ static void test_cost() {
     CHECK(near(f.draft_step(1), 1.9, 1e-6));
 }
 
+// [spike-proof] a steady 8 ms per row with a 59.3 ms per row cold read every few rounds, as sushi 9adcd14dd measured
+static double slope_after(float outlier, bool spikes, float row_ms, int rounds, common_spec_cost * out = nullptr) {
+    common_spec_cost c;
+    c.outlier = outlier;
+    for (int t = 0; t < rounds; ++t) {
+        const int  rows  = 1 + t % 8;
+        const bool spike = spikes && (t % 15 == 5 || t % 15 == 6);
+        c.add_verify(rows, 1000, 60.0f + (float) (rows - 1) * (spike ? 59.3f : row_ms));
+    }
+    if (out) {
+        *out = c;
+    }
+    return (c.verify(8, 1000) - c.verify(1, 1000)) / 7.0;
+}
+
+static void test_cost_spikes() {
+    // without the guard the spikes pull the per-row cost far up, with it the fit stays near 8
+    const double raw     = slope_after(0.0f, true, 8.0f, 200);
+    const double guarded = slope_after(2.0f, true, 8.0f, 200);
+    CHECK(raw > 11.0);
+    CHECK(guarded < 10.0 && guarded < raw - 2.0);
+    // no spikes: the guard changes nothing
+    CHECK(near(slope_after(0.0f, false, 8.0f, 200), slope_after(2.0f, false, 8.0f, 200), 1e-6));
+    // a lasting slowdown is not a spike: 20 ms per row is followed
+    common_spec_cost c;
+    slope_after(2.0f, false, 8.0f, 100, &c);
+    for (int t = 0; t < 200; ++t) {
+        const int rows = 1 + t % 8;
+        c.add_verify(rows, 1000, 60.0f + (float) (rows - 1) * 20.0f);
+    }
+    CHECK((c.verify(8, 1000) - c.verify(1, 1000)) / 7.0 > 17.0);
+
+    // draft steps: one slow step moves the cell by at most the cap
+    common_spec_cost d;
+    d.outlier = 2.0f;
+    for (int i = 0; i < 20; ++i) {
+        d.add_draft_step(1, 2.0f);
+    }
+    d.add_draft_step(1, 40.0f);
+    CHECK(d.draft_step(1) < 2.3);
+    for (int i = 0; i < 40; ++i) {
+        d.add_draft_step(1, 6.0f);
+    }
+    CHECK(d.draft_step(1) > 5.5);
+}
+
 // brute force of the selector, written independently of the library
 static int ref_pick(const std::vector<std::vector<float>> & surv, int d_max, double c0, double c_row, double fixed) {
     int best = 0;
@@ -359,6 +405,7 @@ static void test_copy_agree() {
 }
 
 int main() {
+    test_cost_spikes();
     test_adapt();
     test_calib();
     test_cost();

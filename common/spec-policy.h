@@ -77,14 +77,30 @@ struct common_spec_cost {
     float c_row   = 5.5f;  // prior per further row
     float c_draft = 1.9f;  // prior draft step
 
+    // [spike-proof] the last few samples over the fit's own prediction: a sample above outlier times the
+    // prediction counts as that much unless the median of the window is above it too, so one slow round (a cold
+    // read, a page fault) moves the fit by a bounded step and a lasting slowdown still moves it fully
+    struct ratio_window {
+        static constexpr int n = 5;
+        float r[n] = {};
+        int   len  = 0;
+        int   idx  = 0;
+
+        // the sample to fit, after recording ms / pred
+        float admit(float ms, float pred, float outlier);
+    };
+
     struct fit_acc {
         double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
         int    r_lo = 0, r_hi = 0; // smallest and largest width seen
+        ratio_window win;
     };
     fit_acc fits[n_bucket];
     float   draft_ms[n_k] = {};
+    ratio_window draft_win[n_k];
     float   decay  = 0.99f;
     bool    frozen = false; // the prior only, nothing measured: an A/B of the survival side alone
+    float   outlier = 0.0f; // [spike-proof] LLAMA_SPEC_CTRL_OUTLIER, 0 = off
 
     static int bucket_of(int32_t n_ctx);
 
@@ -113,7 +129,8 @@ bool common_spec_ctrl_extend(const std::vector<std::vector<float>> & surv, const
         const common_spec_cost & cost, int32_t n_ctx, double spent_ms);
 
 // [spec-ctrl] LLAMA_SPEC_CTRL=1 turns the controller on; LLAMA_SPEC_CTRL_PRIOR=a,b,c and
-// LLAMA_SPEC_CTRL_COST=c0,c_row,c_draft[,1] override the priors (a trailing 1 keeps the cost prior fixed)
+// LLAMA_SPEC_CTRL_COST=c0,c_row,c_draft[,1] override the priors (a trailing 1 keeps the cost prior fixed).
+// LLAMA_SPEC_CTRL_OUTLIER=<mult> (e.g. 2) caps a cost sample at mult times the fit's prediction while it is a spike
 struct common_spec_ctrl_cfg {
     bool  on = false;
     float a = 0.68f, b = -0.10f, c = -0.045f;
