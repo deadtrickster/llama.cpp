@@ -572,6 +572,7 @@ enum server_l2_wear_trigger : int {
     L2_WEAR_CHUNK,        // rows a prefill chunk put in the packs, with no record
     L2_WEAR_TIP,          // [tip] a tip record under the --cache-tip-budget-mib budget
     L2_WEAR_INGEST,       // [shard] a record another box forwarded for a conversation this box owns
+    L2_WEAR_PERIODIC,     // [ram-first] the checkpointer: power-loss insurance for a conversation RAM still holds
     L2_WEAR_TRIGGER_COUNT,
 };
 
@@ -594,6 +595,18 @@ struct server_l2_wear {
     uint64_t records            = 0;
     uint64_t records_never_read = 0;
     uint64_t bytes_never_read   = 0;
+
+    // [ram-first] bytes written by class, restores by source, RAM entries let go unwritten, and what RAM holds now
+    uint64_t class_bytes[2]      = {};
+    uint64_t restores_ram        = 0;
+    uint64_t restores_disk       = 0;
+    uint64_t ram_dropped         = 0;
+    uint64_t ram_dropped_bytes   = 0;
+    uint64_t periodic_writes     = 0;
+    uint64_t ram_entries         = 0;
+    uint64_t ram_resident        = 0;
+    uint64_t ram_resident_bytes  = 0;
+    uint64_t tokens_processed    = 0;
 
     uint64_t written() const {
         uint64_t res = 0;

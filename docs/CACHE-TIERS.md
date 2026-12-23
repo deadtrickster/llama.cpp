@@ -28,6 +28,47 @@ disk (--cache-disk MiB across --slot-save-path and --cache-pool)
   disk tier already holds.
 - A shutdown flushes every tier to disk (`spill_all()`), and an eviction writes the entry it evicts.
 
+## RAM first (`--cache-ram-first`)
+
+The RAM tier is the home of a conversation and the disk is insurance against a sudden power loss: a graceful stop
+already writes everything. With the flag:
+
+- An entry stays resident after its record is written (a mirror), so a restore installs from RAM. The idle clock
+  (`--cache-idle-write-seconds`), which wrote an entry and let its RAM go, is replaced by the checkpointer.
+- The checkpointer writes one conversation per pass, the one unsaved the longest, once it has been unsaved for its
+  class interval: an idle sequence from its cells (it keeps them), a RAM entry from its buffers (it keeps them).
+  Writes are paced to `--cache-disk-mib-per-s` and one is in flight at a time. The server's quiet loop wakes for it.
+- A seat leaving with a record of exactly its prompt on disk goes back into RAM beside that record: no write, and
+  the next restore reads RAM.
+- RAM eviction order: batch entries idle past `--cache-batch-active-s` (oldest first), then running batch entries,
+  then interactive entries that have a record (RAM let go, no write), then interactive entries without one
+  (written, then let go). A batch entry is dropped, not written, unless `--cache-disk-batch-evict`.
+- At exit, batch conversations are not written unless `--cache-disk-batch-shutdown`. A sleep still writes them.
+- The per-turn reply-end record is off, and the writer's backlog may hold at most 8 GiB past the budget.
+- The class is the newest request's `X-Llama-Priority` (`batch` or `background`); anything else is interactive.
+
+| flag | default |
+|---|---|
+| `--cache-ram-first` | off |
+| `--cache-disk-interval-s N` | 600 (interactive; 0 = only eviction and shutdown) |
+| `--cache-disk-batch-interval-s N` | 0 (never) |
+| `--cache-disk-batch-evict` | off (dropped) |
+| `--cache-disk-batch-shutdown` | off (dropped) |
+| `--cache-batch-active-s N` | 600 |
+| `--cache-disk-mib-per-s N` | 256 (0 = no cap) |
+| `--cache-disk-direct` | on |
+
+Every record, the forwarded ones and the preamble list are written to `<name>.tmp`, `fdatasync`ed, renamed, and the
+directory `fsync`ed, so after a power loss a name holds a whole record or does not exist. Records are written with
+`O_DIRECT` in aligned blocks (the tail padded, then truncated to length), so the page cache never holds them; a
+filesystem that refuses `O_DIRECT` gets a buffered write and `POSIX_FADV_DONTNEED` after the sync, and the log says
+which. The pack journals of the grouped shape keep their own ordering and are not changed by this.
+
+`[l2-wear]` and `/metrics` carry the figures: bytes by class (`cache_class_write_bytes_total{class}`), restores by
+source (`cache_restores_total{source="ram"|"disk"}`), RAM entries and bytes resident (`cache_ram_entries`,
+`cache_ram_bytes`), entries dropped unwritten (`cache_ram_dropped_total`), periodic writes, the `periodic` trigger,
+and MiB per processed token.
+
 ## The knobs
 
 | flag | unit | 0 means | default |
