@@ -1226,10 +1226,9 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
-    // [layer-yield] A ubatch of at least min_tokens tokens stops after every `every` layers and calls cb (0 = off).
-    // Inside cb, llama_decode() may run batches that do not touch the sequences of the paused ubatch: they run on a
-    // scheduler with its own compute buffers and their outputs are read before cb returns. Only the first ubatch of a
-    // decode call yields. Returns false if the context cannot yield (a draft context shares its compute buffers).
+    // [layer-yield] The first ubatch of a decode, if it has min_tokens+ tokens, calls cb after every `every` layers.
+    // Inside cb, llama_decode() may run batches that leave the paused sequences alone; read their outputs before
+    // returning. False if a draft context already shares this context's compute buffers.
     typedef void (*llama_yield_callback)(void * user_data);
     LLAMA_API bool llama_set_layer_yield(struct llama_context * ctx, int32_t every, int32_t min_tokens, llama_yield_callback cb, void * user_data);
 
