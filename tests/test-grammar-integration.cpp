@@ -1697,6 +1697,50 @@ static void test_json_schema() {
     );
 }
 
+// feeds `prefix` one code point at a time, then asks what the grammar forces next
+static std::string forced_after(const std::string & grammar_str, const std::string & prefix, size_t max_bytes = 256) {
+    llama_grammar * grammar = build_grammar(grammar_str);
+    assert(grammar != nullptr);
+    for (const auto & cpt : unicode_cpts_from_utf8(prefix)) {
+        llama_grammar_accept(grammar, cpt);
+        assert(!grammar->stacks.empty());
+    }
+    std::string out = llama_grammar_forced_prefix(*grammar, max_bytes);
+    llama_grammar_free_impl(grammar);
+    return out;
+}
+
+static void test_forced_prefix() {
+    fprintf(stderr, "⚫ Testing grammar forced prefix\n");
+
+    assert(forced_after(R"""(root ::= "hello" " " [a-z]+)""", "") == "hello ");
+    assert(forced_after(R"""(root ::= "hello" " " [a-z]+)""", "hel") == "lo ");
+    assert(forced_after(R"""(root ::= "hello" " " [a-z]+)""", "hello w") == "");
+    assert(forced_after(R"""(root ::= "hello" " " [a-z]+)""", "", 3) == "hel");
+    // both alternatives start with "ab", then choose
+    assert(forced_after(R"""(root ::= "abc" | "abd")""", "") == "ab");
+    // a single-char range is forced, an optional tail is not: the grammar may end
+    assert(forced_after(R"""(root ::= [x-x] "y" "z"?)""", "") == "xy");
+    // multi-byte code points come out whole
+    assert(forced_after(R"""(root ::= "ü€" [0-9])""", "") == "ü€");
+
+    // a schema's keys and punctuation are forced, its values are not
+    const std::string schema = json_schema_to_grammar(json::parse(R"""({
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "ok": { "type": "boolean" } },
+        "required": ["name", "ok"],
+        "additionalProperties": false
+    })"""), true);
+    assert(forced_after(schema, "") == "{");
+    // optional whitespace is a choice, so a key is forced only once the space is written
+    assert(forced_after(schema, "{") == "");
+    assert(forced_after(schema, "{ ") == "\"name\"");
+    assert(forced_after(schema, "{\"name\": \"x\", ") == "\"ok\"");
+    assert(forced_after(schema, "{\"name\": \"x\", \"ok\": t") == "rue");
+
+    fprintf(stderr, "  ✅︎\n");
+}
+
 int main() {
     fprintf(stdout, "Running grammar integration tests...\n");
     test_simple_grammar();
@@ -1712,6 +1756,7 @@ int main() {
     test_failure_missing_root_symbol();
     test_custom_root_symbol_check();
     test_json_schema();
+    test_forced_prefix();
     fprintf(stdout, "All tests passed.\n");
     return 0;
 }

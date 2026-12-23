@@ -211,3 +211,7 @@ void llama_grammar_accept_token(
 
 // true if a token rule names the token, char rules do not match it
 bool llama_grammar_is_opaque(const llama_grammar & grammar, llama_token token);
+
+// the text every stack admits next, up to max_bytes: stops at a choice, at a point where the grammar may end,
+// at a token rule, and before anything while a lazy grammar awaits its trigger
+std::string llama_grammar_forced_prefix(const llama_grammar & grammar, size_t max_bytes);

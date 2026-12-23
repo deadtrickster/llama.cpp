@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-sampler.h"
+#include "unicode.h"
 
 #include <cmath>
 #include <algorithm>
@@ -1671,6 +1672,48 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
     }
 
     delete grammar;
+}
+
+std::string llama_grammar_forced_prefix(const llama_grammar & grammar, size_t max_bytes) {
+    std::string out;
+    if (grammar.awaiting_trigger || grammar.partial_utf8.n_remain != 0) {
+        return out;
+    }
+
+    llama_grammar g(grammar);
+    while (!g.stacks.empty()) {
+        uint32_t chr  = 0;
+        bool     have = false;
+        for (const auto & stack : g.stacks) {
+            if (stack.empty()) {
+                return out;
+            }
+            const llama_grammar_element * pos = stack.back();
+            if (pos->type != LLAMA_GRETYPE_CHAR) {
+                return out;
+            }
+            const llama_grammar_element * next = pos + 1;
+            if (next->type == LLAMA_GRETYPE_CHAR_RNG_UPPER) {
+                if (next->value != pos->value) {
+                    return out;
+                }
+                next++;
+            }
+            if (next->type == LLAMA_GRETYPE_CHAR_ALT || (have && pos->value != chr)) {
+                return out;
+            }
+            chr  = pos->value;
+            have = true;
+        }
+
+        const std::string utf8 = unicode_cpt_to_utf8(chr);
+        if (out.size() + utf8.size() > max_bytes) {
+            break;
+        }
+        out += utf8;
+        llama_grammar_accept(&g, chr);
+    }
+    return out;
 }
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar) {

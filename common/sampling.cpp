@@ -12,6 +12,8 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -886,6 +888,161 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
+// [grammar-draft] every plain token's piece in a byte trie, the lowest id for a piece that several tokens spell
+struct grammar_draft_trie {
+    struct node {
+        int32_t     child   = -1;
+        int32_t     sibling = -1;
+        llama_token token   = LLAMA_TOKEN_NULL;
+        uint8_t     byte    = 0;
+    };
+
+    std::vector<node>   nodes;
+    std::vector<size_t> piece_len;
+
+    explicit grammar_draft_trie(const llama_vocab * vocab) {
+        nodes.emplace_back();
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        piece_len.assign(n_vocab, 0);
+        for (llama_token t = 0; t < n_vocab; ++t) {
+            if (llama_vocab_is_control(vocab, t) || llama_vocab_is_eog(vocab, t)) {
+                continue;
+            }
+            const std::string piece = common_token_to_piece(vocab, t, true);
+            if (piece.empty()) {
+                continue;
+            }
+            int32_t cur = 0;
+            for (const char c : piece) {
+                int32_t ch = nodes[cur].child;
+                while (ch >= 0 && nodes[ch].byte != (uint8_t) c) {
+                    ch = nodes[ch].sibling;
+                }
+                if (ch < 0) {
+                    node nd;
+                    nd.byte    = (uint8_t) c;
+                    nd.sibling = nodes[cur].child;
+                    nodes.push_back(nd);
+                    ch = (int32_t) nodes.size() - 1;
+                    nodes[cur].child = ch;
+                }
+                cur = ch;
+            }
+            if (nodes[cur].token == LLAMA_TOKEN_NULL) {
+                nodes[cur].token = t;
+            }
+            piece_len[t] = piece.size();
+        }
+    }
+
+    // the tokens whose piece is a prefix of text, shortest first
+    void match(const char * text, size_t len, std::vector<llama_token> & res) const {
+        int32_t cur = 0;
+        for (size_t i = 0; i < len; ++i) {
+            int32_t ch = nodes[cur].child;
+            while (ch >= 0 && nodes[ch].byte != (uint8_t) text[i]) {
+                ch = nodes[ch].sibling;
+            }
+            if (ch < 0) {
+                return;
+            }
+            cur = ch;
+            if (nodes[cur].token != LLAMA_TOKEN_NULL) {
+                res.push_back(nodes[cur].token);
+            }
+        }
+    }
+};
+
+static const grammar_draft_trie & grammar_draft_trie_get(const llama_vocab * vocab) {
+    static std::mutex mtx;
+    static std::unordered_map<const llama_vocab *, std::unique_ptr<grammar_draft_trie>> tries;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto & t = tries[vocab];
+    if (!t) {
+        t = std::make_unique<grammar_draft_trie>(vocab);
+    }
+    return *t;
+}
+
+llama_tokens common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, const llama_tokens & draft, int32_t n_max) {
+    if (!gsmpl || !gsmpl->grmr || n_max <= 0 || !grammar_should_apply(gsmpl) || llama_sampler_grammar_awaiting_trigger(gsmpl->grmr)) {
+        return draft;
+    }
+    if (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) {
+        return draft;
+    }
+
+    llama_sampler * g = llama_sampler_clone(gsmpl->grmr);
+
+    const auto admits = [&](llama_token t) {
+        llama_token_data       td  = { t, 0.0f, 0.0f };
+        llama_token_data_array arr = { &td, 1, -1, false };
+        llama_sampler_apply(g, &arr);
+        return td.logit != -INFINITY;
+    };
+
+    llama_tokens out;
+    bool open = true;
+    for (const llama_token t : draft) {
+        if ((int32_t) out.size() >= n_max || !admits(t)) {
+            open = false;
+            break;
+        }
+        out.push_back(t);
+        if (llama_vocab_is_eog(vocab, t)) {
+            open = false;
+            break;
+        }
+        llama_sampler_accept(g, t);
+    }
+
+    if (open && (int32_t) out.size() < n_max) {
+        char buf[256];
+        const int32_t room = std::min<int32_t>((int32_t) sizeof(buf), 16 * (n_max - (int32_t) out.size()));
+        const int32_t n    = llama_sampler_grammar_forced_prefix(g, buf, room);
+        const auto &  trie = grammar_draft_trie_get(vocab);
+
+        // the tokenizer's split first, as a model trained on such text writes it; where it stops spelling the
+        // text (an SPM tokenizer prefixes a space), the longest admitted piece at each step
+        size_t off = 0;
+        if (n > 0) {
+            for (const llama_token t : common_tokenize(vocab, std::string(buf, n), false, false)) {
+                if ((int32_t) out.size() >= n_max || t < 0 || (size_t) t >= trie.piece_len.size()) {
+                    break;
+                }
+                const size_t len = trie.piece_len[t];
+                if (len == 0 || off + len > (size_t) n || common_token_to_piece(vocab, t, true).compare(0, len, buf + off, len) != 0 || !admits(t)) {
+                    break;
+                }
+                out.push_back(t);
+                llama_sampler_accept(g, t);
+                off += len;
+            }
+        }
+        while (off < (size_t) n && (int32_t) out.size() < n_max) {
+            std::vector<llama_token> found;
+            trie.match(buf + off, (size_t) n - off, found);
+            llama_token pick = LLAMA_TOKEN_NULL;
+            for (auto it = found.rbegin(); it != found.rend(); ++it) {
+                if (admits(*it)) {
+                    pick = *it;
+                    break;
+                }
+            }
+            if (pick == LLAMA_TOKEN_NULL) {
+                break;
+            }
+            out.push_back(pick);
+            llama_sampler_accept(g, pick);
+            off += trie.piece_len[pick];
+        }
+    }
+
+    llama_sampler_free(g);
+    return out;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");

@@ -2856,6 +2856,21 @@ bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl) {
     return ctx->grammar == nullptr || ctx->grammar->awaiting_trigger;
 }
 
+int32_t llama_sampler_grammar_forced_prefix(const struct llama_sampler * smpl, char * buf, int32_t buf_size) {
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i || buf == nullptr || buf_size <= 0) {
+        return 0;
+    }
+
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    if (ctx->grammar == nullptr) {
+        return 0;
+    }
+
+    const std::string text = llama_grammar_forced_prefix(*ctx->grammar, (size_t) buf_size);
+    memcpy(buf, text.data(), text.size());
+    return (int32_t) text.size();
+}
+
 // penalties
 
 struct llama_sampler_penalties : public llama_sampler_backend {

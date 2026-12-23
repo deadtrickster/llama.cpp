@@ -4836,8 +4836,13 @@ bool common_speculative_wants_cost(const common_speculative * spec) {
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
+    // [grammar-draft] tokens no implementation drafted: each still follows the verified rows
     if (impl == nullptr) {
-        GGML_ASSERT(n_accepted == 0);
+        if (n_accepted > 0) {
+            for (auto & impl_other : spec->impls) {
+                impl_other->accept(seq_id, n_accepted, true);
+            }
+        }
         return;
     }
 

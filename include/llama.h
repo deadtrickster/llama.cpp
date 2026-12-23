@@ -1678,6 +1678,11 @@ extern "C" {
     /// fooled by a lazy grammar keeps its veto for it.
     LLAMA_API bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl);
 
+    /// The text a gbnf grammar sampler admits as its only continuation, at most buf_size bytes: the byte count
+    /// written to buf, 0 when the next character is a choice, the grammar may end there, or it awaits its trigger.
+    /// llguidance samplers always answer 0.
+    LLAMA_API int32_t llama_sampler_grammar_forced_prefix(const struct llama_sampler * smpl, char * buf, int32_t buf_size);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
