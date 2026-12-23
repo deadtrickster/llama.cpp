@@ -168,11 +168,28 @@ int common_spec_cost::bucket_of(int32_t n_ctx) {
     return n_ctx < 131072 ? 2 : 3;
 }
 
+float common_spec_cost::ratio_window::admit(float ms, float pred, float outlier) {
+    if (!(outlier > 1.0f) || !(pred > 0.0f)) {
+        return ms;
+    }
+    r[idx] = ms / pred;
+    idx = (idx + 1) % n;
+    len = std::min(len + 1, n);
+    float s[n];
+    std::copy(r, r + len, s);
+    std::sort(s, s + len);
+    const float med = s[(len - 1) / 2];
+    return med > outlier ? ms : std::min(ms, outlier * pred);
+}
+
 void common_spec_cost::add_verify(int32_t rows, int32_t n_ctx, float ms) {
     if (frozen || rows <= 0 || !(ms > 0.0f)) {
         return;
     }
     auto & f = fits[bucket_of(n_ctx)];
+    if (outlier > 1.0f) {
+        ms = f.win.admit(ms, (float) verify(rows, n_ctx), outlier);
+    }
     f.sw  = f.sw  * decay + 1.0;
     f.sx  = f.sx  * decay + rows;
     f.sy  = f.sy  * decay + ms;
@@ -187,6 +204,9 @@ void common_spec_cost::add_draft_step(int32_t k, float ms) {
         return;
     }
     float & cell = draft_ms[std::min(k, n_k) - 1];
+    if (outlier > 1.0f && cell > 0.0f) {
+        ms = draft_win[std::min(k, n_k) - 1].admit(ms, cell, outlier);
+    }
     cell = cell > 0.0f ? 0.9f * cell + 0.1f * ms : ms;
 }
 
@@ -341,6 +361,9 @@ const common_spec_ctrl_cfg & common_spec_ctrl_cfg::env() {
             if (!c.cost_prior.parse_prior(p)) {
                 fprintf(stderr, "[spec-ctrl] LLAMA_SPEC_CTRL_COST=%s is not c0,c_row,c_draft; keeping the default\n", p);
             }
+        }
+        if (const char * p = getenv("LLAMA_SPEC_CTRL_OUTLIER")) {
+            c.cost_prior.outlier = (float) atof(p);
         }
         return c;
     }();
