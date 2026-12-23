@@ -9427,6 +9427,36 @@ static void test_deepseek_v4_tool_result_ordering() {
 }
 
 // DeepSeek V4.1: extra message keys, "\n\n" around media markers, reasoning_effort mapping, system-message tools
+// vLLM-style `reasoning` on a replayed assistant turn renders like reasoning_content
+static void test_replayed_reasoning_field() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.jinja");
+    auto render = [&](const std::string & asst_fields) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(
+            R"([{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1")" + asst_fields +
+            R"(}, {"role": "user", "content": "q2", "reasoning": "user turns are not aliased"}])"));
+        inputs.add_generation_prompt = true;
+        inputs.chat_template_kwargs["thinking"]      = "true";
+        inputs.chat_template_kwargs["drop_thinking"] = "false";
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    const std::string with_rc = render(R"(, "reasoning_content": "r1")");
+    assert_contains(with_rc, std::string("<" "think" ">r1</" "think" ">"));
+    assert_equals(with_rc, render(R"(, "reasoning": "r1")"));
+    assert_equals(with_rc, render(R"(, "reasoning": "r1", "reasoning_content": null)"));
+    assert_equals(with_rc, render(R"(, "reasoning": "r1", "reasoning_content": "")"));
+    assert_equals(with_rc, render(R"(, "reasoning": "other", "reasoning_content": "r1")"));
+    assert_equals(render(""), render(R"(, "reasoning": "")"));
+
+    auto msgs = common_chat_msgs_parse_oaicompat(json::parse(
+        R"([{"role": "user", "content": "q", "reasoning": "x"}, {"role": "assistant", "content": "a", "reasoning": "r"}])"));
+    assert_equals(std::string(""), msgs[0].reasoning_content);
+    assert_equals(std::string("r"), msgs[1].reasoning_content);
+}
+
 static void test_deepseek_v4_1_message_fields() {
     LOG_DBG("%s\n", __func__);
 
@@ -10155,6 +10185,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
+        test_replayed_reasoning_field();
         test_inkling2_media_blocks();
         test_media_marker_marks();
         test_raon_prompt();
