@@ -1112,6 +1112,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #if defined(GGML_USE_HIP)
     ggml_cuda_lookahead_free(lookahead);
 #endif
+    ggml_cuda_l2warm_free(l2warm);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -1848,6 +1849,12 @@ static bool ggml_backend_buft_is_cuda_device(ggml_backend_buffer_type_t buft, in
     return false;
 #endif // defined(GGML_CUDA_VMM_BUFFERS)
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_cuda_tensor_on_device(const ggml_tensor * t, int device) {
+    return t->buffer != nullptr && ggml_backend_buft_is_cuda_device(t->buffer->buft, device);
+}
+#endif
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
 //
@@ -3365,6 +3372,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_lookahead_begin(*cuda_ctx, cgraph, 0);
+            ggml_cuda_l2warm_begin(*cuda_ctx, cgraph, 0);
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3373,9 +3381,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_lookahead_end(*cuda_ctx);
+                    ggml_cuda_l2warm_end(*cuda_ctx);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     ggml_cuda_lookahead_begin(*cuda_ctx, cgraph, i);
+                    ggml_cuda_l2warm_begin(*cuda_ctx, cgraph, i);
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
@@ -3421,6 +3431,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
                 ggml_cuda_lookahead_node(*cuda_ctx, cgraph, i);
+                ggml_cuda_l2warm_node(*cuda_ctx, cgraph, i);
 
                 // a fusion must not run past the end of a stream segment
                 ggml_cgraph * fuse_graph = cgraph;
@@ -3535,6 +3546,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
             ggml_cuda_lookahead_end(*cuda_ctx);
+            ggml_cuda_l2warm_end(*cuda_ctx);
         }
 
         if (!use_cuda_graph) {
