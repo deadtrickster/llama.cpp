@@ -2333,6 +2333,13 @@ private:
 
     server_batch batch;
 
+    // [layer-yield] see --prefill-yield-layers. A hold tick's batch is a prefill alone: the generating slots step
+    // inside its pauses, each step in batch_yield while the prefill's batch stays as llama_decode read it
+    server_batch batch_yield;
+    bool         yield_hold    = false;
+    bool         yield_nested  = false;
+    uint64_t     n_yield_steps = 0;
+
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
 
@@ -3222,6 +3229,13 @@ private:
             return false;
         }
 
+        // [layer-yield] before the draft context is created: it must not share the compute buffers of a paused graph
+        if (params_base.prefill_yield_layers > 0 &&
+                !llama_set_layer_yield(ctx_tgt, params_base.prefill_yield_layers, params_base.prefill_yield_min, yield_trampoline, this)) {
+            SRV_WRN("%s", "--prefill-yield-layers: the context refused, off\n");
+            params_base.prefill_yield_layers = 0;
+        }
+
         vocab = llama_model_get_vocab(model_tgt);
 
         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
@@ -3528,6 +3542,9 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, (int32_t) seat_cap() * seat_tokens_per_batch()), n_embd);
+            if (params_base.prefill_yield_layers > 0) {
+                batch_yield.init(ctx_tgt, std::max(n_batch, (int32_t) seat_cap() * seat_tokens_per_batch()), n_embd);
+            }
         }
 
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
@@ -6688,6 +6705,10 @@ private:
     bool pool_admit(server_slot & slot, int32_t n_need, const char * why) {
         if (!params_base.kv_unified || n_need <= 0) {
             return true;
+        }
+        // [layer-yield] inside a pause nothing is moved for room: a slot that does not fit waits for the tick
+        if (yield_nested) {
+            return (size_t) batch.size() + (size_t) n_need <= pool_cells_free();
         }
         for (;;) {
             const size_t need = (size_t) batch.size() + (size_t) n_need;
@@ -10502,12 +10523,7 @@ private:
 
     // [rt-sched] the plan for the batch about to be built. A rebuild after an empty fast step keeps the sets
     // and runs them all, so the tick is never empty while slow work could run
-    void rt_plan_tick() {
-        if (rt_force_all) {
-            rt_plan.kind = RT_FULL;
-            rt_plan.why  = RT_WHY_FORCE;
-            return;
-        }
+    std::vector<server_rt_seq> rt_seqs() const {
         std::vector<server_rt_seq> seqs;
         for (const auto & slot : slots) {
             if (!slot.is_processing() || !slot.task || slot.pool_waiting ||
@@ -10528,7 +10544,16 @@ private:
             q.n_gen   = gen ? (int64_t) slot.stats.n_gen : 0;
             seqs.push_back(q);
         }
-        rt_plan = rt_sched.plan(ggml_time_us(), seqs, (int) slots.size());
+        return seqs;
+    }
+
+    void rt_plan_tick() {
+        if (rt_force_all) {
+            rt_plan.kind = RT_FULL;
+            rt_plan.why  = RT_WHY_FORCE;
+            return;
+        }
+        rt_plan = rt_sched.plan(ggml_time_us(), rt_seqs(), (int) slots.size());
         if (rt_trace) {
             rt_trace_begin();
         }
@@ -11690,8 +11715,120 @@ private:
         });
     }
 
+    // [layer-yield] a prompt with a ubatch of work left beside a generating slot: this tick is the prompt alone
+    bool yield_wanted() const {
+        if (params_base.prefill_yield_layers <= 0 || yield_nested) {
+            return false;
+        }
+        bool gen = false;
+        bool pre = false;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || !slot.task || slot.task->type == SERVER_TASK_TYPE_TTS ||
+                    slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                continue;
+            }
+            if (slot.state == SLOT_STATE_GENERATING) {
+                gen = true;
+            } else if ((slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) && !slot.pool_waiting &&
+                    slot.task->n_tokens() - slot.prompt.n_tokens() >= params_base.prefill_yield_min) {
+                pre = true;
+            }
+        }
+        return gen && pre;
+    }
+
+    static void yield_trampoline(void * user_data) {
+        static_cast<server_context_impl *>(user_data)->yield_step();
+    }
+
+    // [layer-yield] one step of the generating slots inside a pause of the prefill ubatch. Nothing here may touch
+    // the paused sequences or resize memory: no prompt work, no room made by moving others, no context shift
+    void yield_step() {
+        if (!yield_hold || yield_nested) {
+            return;
+        }
+        bool any = false;
+        for (const auto & slot : slots) {
+            any |= slot.is_processing() && slot.state == SLOT_STATE_GENERATING;
+        }
+        if (!any) {
+            return;
+        }
+
+        yield_nested = true;
+        std::swap(batch, batch_yield);
+
+        // the prefill's output rows are read after the pause, not by this step's post_decode
+        std::vector<std::pair<server_slot *, int32_t>> held;
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING && slot.i_batch >= 0) {
+                held.emplace_back(&slot, slot.i_batch);
+                slot.i_batch = -1;
+            }
+        }
+        const server_rt_plan rt_plan_outer   = rt_plan;
+        const server_rt_kind rt_actual_outer = rt_actual;
+        server_rt_trace_rec  rt_tr_outer     = std::move(rt_tr);
+        const bool           rt_tr_on_outer  = rt_tr_on;
+        rt_tr    = server_rt_trace_rec{};
+        rt_tr_on = false;
+
+        const int64_t t0 = ggml_time_us();
+        try {
+            pre_decode_once();   // books the emissions so far and begins this step's trace record
+            if (rt_tr_on) {
+                rt_tr.nested = true;
+                rt_trace_batch();
+            }
+            const int32_t n_tokens = batch.size();
+            if (n_tokens > 0) {
+                int32_t n_batch = llama_n_batch(ctx_tgt);
+                batch.render(0, n_tokens);
+                const int64_t t_dec = ggml_time_us();
+                if (decode(n_batch, 0)) {
+                    const int64_t dt_us = ggml_time_us() - t_dec;
+                    metrics.add_decode(0, (uint64_t) n_tokens, (uint64_t) dt_us);
+                    if (rt_tr_on) {
+                        server_rt_trace_view v;
+                        v.n   = n_tokens;
+                        v.ub  = rt_trace_ub();
+                        v.dec = (float) dt_us / 1000.0f;
+                        rt_tr.views.push_back(v);
+                    }
+                    post_decode(n_tokens, 0);
+                    n_yield_steps++;
+                }
+            }
+        } catch (const std::exception & e) {
+            SRV_ERR("[layer-yield] step inside a prefill pause failed: %s\n", e.what());
+        }
+        rt_sched.book(ggml_time_us(), rt_seqs());
+        if (rt_tr_on) {
+            rt_trace_end(ggml_time_us() - t0);
+        }
+
+        rt_plan   = rt_plan_outer;
+        rt_actual = rt_actual_outer;
+        rt_tr     = std::move(rt_tr_outer);
+        rt_tr_on  = rt_tr_on_outer;
+        if (rt_tr_on) {
+            rt_tr.n_yield++;
+        }
+        for (auto & [slot, i] : held) {
+            slot->i_batch = i;
+        }
+        std::swap(batch, batch_yield);
+        yield_nested = false;
+    }
+
     void pre_decode() {
+        yield_hold = yield_wanted();
         pre_decode_once();
+        // [layer-yield] the prompt was not admitted after all: the generating slots step as usual
+        if (yield_hold && batch.size() == 0) {
+            yield_hold = false;
+            pre_decode_once();
+        }
         // [rt-sched] a fast step whose sequences were all refused or waiting would leave the tick empty and
         // read as a stuck pool; build it again with everything in
         if (rt_plan.kind == RT_FAST && batch.size() == 0) {
@@ -11709,6 +11846,10 @@ private:
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
+            // [layer-yield] a shift waits for a memory update, which a pause defers
+            if (yield_nested) {
+                return;
+            }
             if (slot.task && (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME)) {
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
@@ -11828,6 +11969,11 @@ private:
 
             // [rt-sched] a deep or background sequence sits this step out; its draft waits for the next one
             if (rt_skip(slot)) {
+                return;
+            }
+
+            // [layer-yield] the generating slots step inside the prefill's pauses; one at the context end waits
+            if (yield_hold && (!yield_nested || slot.prompt.n_tokens() + 1 >= slot.n_ctx)) {
                 return;
             }
 
@@ -12024,6 +12170,11 @@ private:
             }
             slot.handle_last_sampled_token(batch);
         });
+
+        // [layer-yield] inside a pause: the generating slots only
+        if (yield_nested) {
+            return;
+        }
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -13285,6 +13436,13 @@ private:
                     if (rt_plan.split && rt_plan.is_slow(slot.id) && params_base.rt_bg_chunk > 0 && may_chunk) {
                         n_chunk_max = std::min(n_chunk_max, std::max(params_base.rt_bg_chunk, prefill_chunk_floor()));
                     }
+                    // [layer-yield] only the first ubatch of a decode pauses: the hold tick is one ubatch wide
+                    if (yield_hold && may_chunk) {
+                        n_chunk_max = std::min(n_chunk_max, n_ubatch - batch.size());
+                        if (n_chunk_max <= 0) {
+                            return;
+                        }
+                    }
                     if (capped) {
                         if (prefill_budget < prefill_chunk_floor()) {
                             // nothing worth starting: a sliver of a chunk is a batch for a handful of tokens, and
@@ -14120,7 +14278,8 @@ private:
         spec_round_lap(__LINE__);
         request_snap_checkpoints(off, batch.view.size());
         spec_round_lap(__LINE__);
-        queue_tasks.yield_to_queue([&]() {
+        // [layer-yield] the steps inside a pause change the slots, which the queue worker reads while yielded
+        auto run_tgt = [&]() {
             const int64_t t_l0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             const int64_t t_l1 = ggml_time_us();
@@ -14136,7 +14295,12 @@ private:
                 rp.w_us[w] += t_l2 - t_l0;
                 rp.w_n[w]++;
             }
-        });
+        };
+        if (yield_hold) {
+            run_tgt();
+        } else {
+            queue_tasks.yield_to_queue(std::function<void()>(run_tgt));
+        }
 
         if (ret != 0) {
             fill_snap_checkpoints(off, batch.view.size(), false);
@@ -14232,7 +14396,11 @@ private:
         spec_round_lap(__LINE__);
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
+        // [layer-yield] not inside a pause: a parent done with its prompt is the paused prefill
         for (auto & slot : slots) {
+            if (yield_nested) {
+                break;
+            }
             if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {

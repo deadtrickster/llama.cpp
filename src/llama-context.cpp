@@ -1387,6 +1387,11 @@ uint32_t llama_context::n_seq_max() const {
 // compute error on somebody's batch. Only with a unified KV cache: one stream per id would need every
 // K/V tensor reallocated. The caller guarantees no batch is in flight.
 bool llama_context::set_n_seq_max(uint32_t n_seq_max_new) {
+    // [layer-yield] a paused graph holds the buffers this would reallocate
+    if (yield_depth > 0) {
+        LLAMA_LOG_WARN("%s: refused inside a layer-yield pause\n", __func__);
+        return false;
+    }
     const uint32_t n_seq_max_cur = cparams.n_seq_max;
 
     if (n_seq_max_new == n_seq_max_cur) {
@@ -1613,6 +1618,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::seq_max_cost(uint32_
 // new n_kv - now, so an allocation failure is rolled back and reported here. Unified only, as the
 // ceiling is. The caller guarantees no batch is in flight.
 bool llama_context::set_n_ctx(uint32_t n_ctx_new) {
+    // [layer-yield] a paused graph holds the buffers this would reallocate
+    if (yield_depth > 0) {
+        LLAMA_LOG_WARN("%s: refused inside a layer-yield pause\n", __func__);
+        return false;
+    }
     const uint32_t n_ctx_cur = cparams.n_ctx;
 
     n_ctx_new = GGML_PAD(n_ctx_new, 256);

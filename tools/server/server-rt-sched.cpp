@@ -56,6 +56,12 @@ void server_rt_sched::book(int64_t now_us, const server_rt_seq & s) {
     st.t_cred_us = now_us;
 }
 
+void server_rt_sched::book(int64_t now_us, const std::vector<server_rt_seq> & seqs) {
+    for (const auto & s : seqs) {
+        book(now_us, s);
+    }
+}
+
 server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots) {
     server_rt_plan res;
     res.slow.assign(std::max(n_slots, 0), false);
