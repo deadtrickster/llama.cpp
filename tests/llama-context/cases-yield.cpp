@@ -110,14 +110,18 @@ struct case_layer_yield : ctx_test {
     int32_t  parts;
     uint32_t n_ctx;
     bool     gap;
+    uint32_t n_seq;
 
-    case_layer_yield(bool unified, bool bs, int32_t parts, uint32_t n_ctx, bool gap = false) :
-        unified(unified), bs(bs), parts(parts), n_ctx(n_ctx), gap(gap) {}
+    case_layer_yield(bool unified, bool bs, int32_t parts, uint32_t n_ctx, bool gap = false, uint32_t n_seq = 3) :
+        unified(unified), bs(bs), parts(parts), n_ctx(n_ctx), gap(gap), n_seq(n_seq) {}
 
-    const char * name() const override { return gap ? "yield-gap" : bs ? "yield-bs" : unified ? "yield-u" : "yield"; }
+    const char * name() const override {
+        return gap ? (n_seq > 3 ? "yield-gap4" : "yield-gap") : bs ? "yield-bs" : unified ? "yield-u" : "yield";
+    }
 
     const char * description() const override {
-        return gap     ? "decode inside layer-yield pauses of a prefill whose recurrent cell lies between the decoders' cells"
+        return gap     ? (n_seq > 3 ? "the paused cell between the decoders' cells, a free cell to gather into: bit-identical"
+                                    : "the paused cell between the decoders' cells, no free cell: one sequence per ubatch")
              : bs      ? "decode inside layer-yield pauses of a prefill, backend samplers bound: tokens and probs bit-identical"
              : unified ? "decode inside the pauses of 3 prefill ubatches, unified KV in 512 cells (SWA cells are reused inside pauses)"
                        : "decode inside layer-yield pauses of a prefill: bit-identical to running them apart";
@@ -159,7 +163,7 @@ struct case_layer_yield : ctx_test {
             opts.n_ctx      = n_ctx;
             opts.n_batch    = 128;
             opts.n_ubatch   = 64;
-            opts.n_seq_max  = 3;
+            opts.n_seq_max  = n_seq;
             opts.kv_unified = unified ? 1 : 0;
             return mr.ctx(opts);
         };
@@ -299,13 +303,19 @@ struct case_layer_yield : ctx_test {
                 "prefill logits differ (max diff " + std::to_string(diff.diff_max) + ", first at " +
                 std::to_string(diff.i_first) + ", size " + std::to_string(got.prefill.size()) + " vs " + std::to_string(ref.prefill.size()) + ", " +
                 std::to_string(diff.n_nan) + " nan)");
+        // gap: the decoders step one sequence per ubatch inside the pauses and two per ubatch in the reference, so
+        // their rows match to rounding, not bit for bit
+        const auto rows_match = [&](const std::vector<float> & a, const std::vector<float> & b, logits_diff & d) {
+            const bool same = rows_equal(a, b, d);
+            return same || (gap && n_seq <= 3 && a.size() == b.size() && d.n_nan == 0 && d.diff_max <= 1e-3f);
+        };
         for (size_t k = 0; k < ref.dec.size(); ++k) {
             logits_diff d;
-            CTX_REQUIRE(rows_equal(got.dec[k], ref.dec[k], d),
+            CTX_REQUIRE(rows_match(got.dec[k], ref.dec[k], d),
                     "decoder step " + std::to_string(k) + " differs (max diff " + std::to_string(d.diff_max) + ")");
         }
         logits_diff da;
-        CTX_REQUIRE(rows_equal(got.after, ref.after, da),
+        CTX_REQUIRE(rows_match(got.after, ref.after, da),
                 "the step after the prefill differs (max diff " + std::to_string(da.diff_max) + ")");
 
         TLOG_INF("%s: %s: %lld pauses, %d decoder steps inside them, all logits bit-identical\n", __func__, name(),
@@ -323,5 +333,6 @@ std::vector<ctx_test_ptr> make_yield_cases() {
     res.emplace_back(new case_layer_yield(true,  false, 3, 512));
     res.emplace_back(new case_layer_yield(false, true,  2, 1024));
     res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true));
+    res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true, 4));
     return res;
 }
