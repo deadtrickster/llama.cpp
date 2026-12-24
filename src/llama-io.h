@@ -37,6 +37,8 @@ public:
     // so a reader needs no arithmetic beyond the type the writer named
     virtual void write_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) = 0;
 
+    virtual bool layout_only() const { return false; }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 

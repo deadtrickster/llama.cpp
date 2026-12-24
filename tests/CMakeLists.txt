@@ -482,10 +482,23 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
-llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+set(LLAMA_TEST_NAME test-backend-ops)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 # batched-verify MUL_MATs over rows rewritten in place between two reads, on the skinny split
 llama_test(test-backend-ops NAME test-backend-ops-skinny-rewrite LABEL "main backend" ARGS -o MUL_MAT_REWRITE)
 set_tests_properties(test-backend-ops-skinny-rewrite PROPERTIES ENVIRONMENT "GGML_HIP_SKINNY_SPLIT=8")
+unset(LLAMA_TEST_NAME)
 llama_build(test-dec-perf.cpp LINK ggml)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
@@ -494,7 +507,6 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 # MoE cache eviction policy on a synthetic routing trace
 llama_build_and_test(test-moe-cache-policy.cpp)
 
-llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-meta-async-segments.cpp LINK ggml)
 llama_build_and_test(test-meta-graph-cache.cpp LINK ggml)
 target_include_directories(test-meta-graph-cache PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
@@ -578,14 +590,13 @@ add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    # Needs non-public ggml-impl.h
+    # Need non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
-
-    # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 
     # Needs the host-only ggml-cuda/qsa-pad-skip.h
     llama_build_and_test(test-qsa-pad-skip.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

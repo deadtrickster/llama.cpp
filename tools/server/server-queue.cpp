@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -206,6 +207,7 @@ void server_queue::pop_deferred_task(int id_slot, const std::function<int(const 
         queue_tasks_deferred.erase(pick);
         recompute_restore_wait_locked();
     }
+
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
 }
