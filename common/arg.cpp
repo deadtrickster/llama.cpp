@@ -2211,36 +2211,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"-cdisk", "--cache-disk-path"}, "PATH",
-        "experimental (upstream disk cache, separate from --cache-disk/--cache-dir): directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
-        [](common_params & params, const std::string & value) {
-            if (!fs_is_directory(value)) {
-                throw std::invalid_argument("not a directory: " + value);
-            }
-            params.cache_disk_path = value;
-        }
-    ).set_env("LLAMA_ARG_CACHE_DISK_PATH").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--cache-disk-max-size"}, "N",
-        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
-        [](common_params & params, int value) {
-            if (value == 0 || value < -1) {
-                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
-            }
-            params.cache_disk_max_size_mib = value;
-        }
-    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--cache-disk-min-tokens"}, "N",
-        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
-            }
-            params.cache_disk_min_tokens = value;
-        }
-    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
         {"--cache-disk"}, "N",
         string_format("[l2-spill] max size in MiB of the level-2 (disk) prompt cache, 0 = no limit "
             "(default: %d). Requires --slot-save-path; evicted prompt-cache entries are spilled there "
@@ -2509,6 +2479,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_restore_min_tokens = std::max(0, value);
         }
     ).set_env("LLAMA_ARG_CACHE_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-restore-ckpt-lcp"},
+        {"--no-cache-restore-ckpt-lcp"},
+        string_format("[restore-lcp] a restore that resumes below the record's tip reads only the checkpoint state it "
+            "resumes from, not every state the record names (default: %s)",
+            params.cache_restore_ckpt_lcp ? "on" : "off"),
+        [](common_params & params, bool value) {
+            params.cache_restore_ckpt_lcp = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESTORE_CKPT_LCP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-batch-shutdown"},
         {"--no-cache-disk-batch-shutdown"},
@@ -3052,6 +3032,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.state_buf_pool_idle_s = value;
         }
     ).set_env("LLAMA_ARG_STATE_BUF_POOL_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"-cdisk", "--cache-disk-path"}, "PATH",
+        "experimental (upstream disk cache, separate from --cache-disk/--cache-dir): directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_PATH").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-size"}, "N",
+        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
+            }
+            params.cache_disk_max_size_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-min-tokens"}, "N",
+        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
+            }
+            params.cache_disk_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},

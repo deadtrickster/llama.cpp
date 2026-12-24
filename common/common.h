@@ -775,9 +775,6 @@ struct common_params {
     bool    checkpoint_tip_ubatch = false; // the near-end checkpoint offsets are capped by n_ubatch, not n_batch
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
-    std::string cache_disk_path;             // --cache-disk-path: upstream disk prompt cache directory, empty = disabled
-    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
-    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited
     // [cache-pool] the directories this replica writes its disk cache into, one per device; repeatable. The
     // budget (--cache-disk) is one figure across all of them. Empty = --slot-save-path alone
@@ -833,6 +830,7 @@ struct common_params {
     bool    cache_disk_batch_shutdown     = true;  // batch at graceful shutdown: written (true) or dropped
     int32_t cache_ram_min_free_mib        = 20480; // the RAM tier shrinks while MemAvailable is under this
     int32_t cache_restore_min_tokens      = 0; // an entry that resumes the request shallower than this is not restored
+    bool    cache_restore_ckpt_lcp        = true; // a restore below the tip reads only the state it resumes from
     int32_t cache_batch_active_s          = 600; // a batch entry used within this is a running session
     int32_t cache_disk_mib_per_s          = 256; // periodic writes pace themselves to this; 0 = no cap
     bool    cache_disk_direct             = true; // records are written with O_DIRECT where the filesystem allows
@@ -988,6 +986,9 @@ struct common_params {
     int32_t state_buf_pool_max_mib = 0;  // pooled bytes above N MiB are unmapped back to the OS
     int32_t slots_live_ms          = 0;  // [fast-read] rebuild the /slots fallback snapshot at most every N ms, 0 = every pass
     int32_t state_buf_pool_idle_s  = 300; // a slab untouched for N seconds is unmapped whatever the cap
+    std::string cache_disk_path;             // --cache-disk-path: upstream disk prompt cache directory, empty = disabled
+    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 
     // llama-connect params
     bool        server_connect      = false;
