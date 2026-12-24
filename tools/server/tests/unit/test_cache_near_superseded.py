@@ -259,6 +259,10 @@ def test_the_runtime_release_drops_a_near_prefix(tmp_path):
 
         complete(server, older)
         swap(server)
+        # a record's name appears once its bytes are synced, which can be after the reply that wrote it
+        deadline = time.time() + 10
+        while not records(cache) and time.time() < deadline:
+            time.sleep(0.05)
         first = records(cache)
         assert len(first) == 1, f"precondition: the older record is not on disk before the longer one lands: {first}"
 
@@ -267,6 +271,10 @@ def test_the_runtime_release_drops_a_near_prefix(tmp_path):
         complete(server, newer, cache_prompt=False)
         swap(server)
         swap(server)   # a pass to apply the write and the release it makes: both land after the reply returns
+        deadline = time.time() + 10
+        while len(records(cache)) > 1 and time.time() < deadline:
+            time.sleep(0.1)
+            swap(server)
         left = records(cache)
     finally:
         server.stop()

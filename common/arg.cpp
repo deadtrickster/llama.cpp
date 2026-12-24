@@ -2348,6 +2348,86 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_WRITE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-ram-first"},
+        {"--no-cache-ram-first"},
+        string_format("[ram-first] the RAM tier serves restores and keeps its entries; the disk tier is written only "
+            "by a periodic checkpointer (--cache-disk-interval-s), before a RAM eviction and at shutdown. Replaces "
+            "--cache-idle-write-seconds, which released the RAM copy once written (default: %s)",
+            params.cache_ram_first ? "on" : "off"),
+        [](common_params & params, bool value) {
+            params.cache_ram_first = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_FIRST").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-interval-s"}, "N",
+        string_format("[ram-first] an interactive conversation whose state has not reached the disk for N seconds "
+            "is written there, from its seat or from the RAM tier, which keeps its copy. 0 = only at eviction and "
+            "shutdown (default: %d)", params.cache_disk_interval_s),
+        [](common_params & params, int value) {
+            params.cache_disk_interval_s = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-batch-interval-s"}, "N",
+        string_format("[ram-first] the same for batch/background requests (X-Llama-Priority). 0 = never "
+            "periodically (default: %d)", params.cache_disk_batch_interval_s),
+        [](common_params & params, int value) {
+            params.cache_disk_batch_interval_s = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_BATCH_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-batch-drop"},
+        {"--no-cache-batch-drop"},
+        string_format("[ram-first] a batch conversation the RAM tier evicts is dropped instead of written to disk; "
+            "its next turn re-prefills (default: %s)", params.cache_batch_drop ? "on" : "off"),
+        [](common_params & params, bool value) {
+            params.cache_batch_drop = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_BATCH_DROP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-ram-min-free-mib"}, "N",
+        string_format("[ram-first] the RAM tier's budget follows the host: while MemAvailable is under N MiB it "
+            "shrinks, writing what it evicts, and it grows back toward --cache-ram when memory returns. "
+            "0 = a fixed budget (default: %d)", params.cache_ram_min_free_mib),
+        [](common_params & params, int value) {
+            params.cache_ram_min_free_mib = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_RAM_MIN_FREE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-batch-shutdown"},
+        {"--no-cache-disk-batch-shutdown"},
+        string_format("[ram-first] a graceful shutdown writes batch conversations too; off = they are not "
+            "written (default: %s)", params.cache_disk_batch_shutdown ? "on" : "off"),
+        [](common_params & params, bool value) {
+            params.cache_disk_batch_shutdown = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_BATCH_SHUTDOWN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-batch-active-s"}, "N",
+        string_format("[ram-first] a batch entry used within N seconds belongs to a running session and is evicted "
+            "after the idle batch entries, before any interactive one (default: %d)", params.cache_batch_active_s),
+        [](common_params & params, int value) {
+            params.cache_batch_active_s = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_BATCH_ACTIVE_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-mib-per-s"}, "N",
+        string_format("[ram-first] periodic writes are paced to N MiB/s on average; evictions and shutdown are "
+            "not. 0 = no cap (default: %d)", params.cache_disk_mib_per_s),
+        [](common_params & params, int value) {
+            params.cache_disk_mib_per_s = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIB_PER_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-direct"},
+        {"--no-cache-disk-direct"},
+        string_format("write disk-tier records with O_DIRECT, falling back to a buffered write where the "
+            "filesystem refuses it (default: %s)", params.cache_disk_direct ? "on" : "off"),
+        [](common_params & params, bool value) {
+            params.cache_disk_direct = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_DIRECT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-ckpt-tokens"}, "N",
         string_format("[wear] how often a new checkpoint state may be written to the disk tier, in tokens past "
             "the deepest one the conversation already holds there. On a hybrid model the state is one position, "

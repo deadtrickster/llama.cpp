@@ -445,6 +445,21 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // what applies it: settle the queue first, so the eviction takes the file instead of copying the rows
     prompt_cache.poll_writes();
 
+    // [ram-first] the disk copy of this very prompt is insurance, not the home: the RAM tier takes the state and
+    // the entry names that file, so a restore reads RAM and nothing is written again
+    const bool ram_first = prompt_cache.ram_first && prompt_cache.ram_tier;
+    if (ram_first && n_written == (int) prompt.tokens.size()) {
+        const size_t sz_tgt = llama_state_seq_get_size_ext(ctx_tgt, seq_id, prompt_cache.state_flags());
+        const size_t sz_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, seq_id, prompt_cache.state_flags()) : 0;
+        if (auto * cur = prompt_cache.readopt(prompt, sz_tgt, sz_dft)) {
+            llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), sz_tgt, seq_id, prompt_cache.state_flags());
+            if (ctx_dft) {
+                llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), sz_dft, seq_id, prompt_cache.state_flags());
+            }
+            return true;
+        }
+    }
+
     // the rows are already on disk: the entry takes this prompt's metadata and the eviction copies nothing
     // out of the pool a second time
     if (prompt_cache.adopt_disk_copy(prompt, n_written)) {
@@ -467,7 +482,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     // RAM: a resident entry is what the next turn replaces, and an eviction, the idle clock, an unload or a shutdown
     // writes it once. A conversation with media has no grouped form to hold, and a tier that cannot take the entry
     // (a refusal below) still writes it, since the seat is what it is being taken from
-    const bool hold = prompt_cache.hold_tip && no_media;
+    const bool hold = (prompt_cache.hold_tip || ram_first) && no_media;
 
     // the seat's rows go to the packs in the configured shape: the grouped shape names its windows, the whole shape
     // writes the state it cannot name. Used by both the seat that has rows already and the tier that refused one
@@ -561,6 +576,10 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
 
             return true;
         }
+    }
+
+    if (ram_first && prompt.batch && prompt_cache.batch_drop) {
+        return false; // [ram-first] --cache-batch-drop: a batch conversation the RAM tier cannot take is let go
     }
 
     return write_from_seat();
@@ -2644,10 +2663,15 @@ private:
     // walk correctly writes nothing and loses it. Runs on both the exit path
     // (clean_up) and the sleep path (handle_sleeping_state), before destroy()
     // frees the context the slots' state lives in.
-    void flush_prompt_cache() {
+    void flush_prompt_cache(bool exiting = true) {
         if (!prompt_cache) {
             return;
         }
+
+        // [ram-first] at exit a batch conversation is not worth its write; a sleep keeps it in the RAM tier
+        const auto skip_batch = [&](const server_prompt & p) {
+            return exiting && prompt_cache->ram_first && p.batch && !prompt_cache->batch_shutdown_write;
+        };
 
         // [seq] one walk over the registry, whatever state each sequence is in. An offloaded generation's
         // state is already a byte blob in exactly the shape the cache stores and needs no context; the rest
@@ -2679,6 +2703,10 @@ private:
 
         for (auto * s : suspended) {
             n_offl++;
+
+            if (skip_batch(s->prompt)) {
+                continue;
+            }
 
             if (prompt_cache->contains(s->prompt)) {
                 n_cached++;
@@ -2719,7 +2747,7 @@ private:
             const auto & prompt = seq_prompt(s);
 
             const int nt = prompt.n_tokens();
-            if (nt == 0) {
+            if (nt == 0 || skip_batch(prompt)) {
                 continue;
             }
 
@@ -2788,7 +2816,7 @@ private:
             SRV_INF("%s", "server is entering sleeping state\n");
             // the slots are rebuilt empty on reload, so anything still only in
             // a slot has to reach the cache now or it is gone
-            flush_prompt_cache();
+            flush_prompt_cache(/*exiting*/ false);
             // a yielded generation's cells die with the context; copy them out so it can resume after the wake
             for (auto * s : seq_mid_flight(/*resident_only*/ true)) {
                 seq_offload(*s);
@@ -3708,6 +3736,28 @@ private:
             prompt_cache->wt_delay_ms  = 1000 * std::max(0, params_base.cache_wt_delay_s);
             prompt_cache->chunk_tokens = params_base.cache_chunk_tokens;
             prompt_cache->idle_write_ms = 1000 * std::max(0, params_base.cache_idle_write_seconds);
+            prompt_cache->disk_direct            = params_base.cache_disk_direct;
+            prompt_cache->ram_first              = params_base.cache_ram_first;
+            prompt_cache->disk_interval_ms       = 1000ll * params_base.cache_disk_interval_s;
+            prompt_cache->disk_batch_interval_ms = 1000ll * params_base.cache_disk_batch_interval_s;
+            prompt_cache->batch_active_ms        = 1000ll * params_base.cache_batch_active_s;
+            prompt_cache->batch_drop             = params_base.cache_batch_drop;
+            prompt_cache->limit_size_cfg         = prompt_cache->limit_size;
+            prompt_cache->min_free_bytes         = (size_t) params_base.cache_ram_min_free_mib << 20;
+            prompt_cache->batch_shutdown_write   = params_base.cache_disk_batch_shutdown;
+            prompt_cache->disk_bytes_per_ms      = params_base.cache_disk_mib_per_s * 1048576.0 / 1000.0;
+            if (prompt_cache->ram_first) {
+                // the per-turn record is the write this mode exists to avoid
+                prompt_cache->write_at_reply_end = false;
+                SRV_INF(" - L2: RAM first: %.1f MiB of RAM tier (shrinks under %d MiB available), disk checkpoints "
+                        "every %d s (batch %s), paced to %d MiB/s; batch evicted from RAM is %s, at shutdown %s\n",
+                        prompt_cache->limit_size / 1048576.0, params_base.cache_ram_min_free_mib,
+                        params_base.cache_disk_interval_s,
+                        params_base.cache_disk_batch_interval_s > 0 ? string_format("every %d s", params_base.cache_disk_batch_interval_s).c_str() : "never",
+                        params_base.cache_disk_mib_per_s,
+                        params_base.cache_batch_drop ? "dropped" : "written",
+                        params_base.cache_disk_batch_shutdown ? "written" : "dropped");
+            }
             prompt_cache->ckpt_tokens  = params_base.cache_ckpt_tokens;
             if (prompt_cache->group_tokens > 0) {
                 std::string packs_err;
@@ -4932,6 +4982,21 @@ private:
 
         size_t deficit = mapped - budget;
         size_t want    = deficit;
+
+        // [ram-first] rung 0: batch conversations, idle ones first, written down before their RAM goes
+        if (prompt_cache != nullptr) {
+            while (deficit > 0) {
+                const size_t before = prompt_cache->size_mapped();
+                if (!prompt_cache->evict_batch_one()) {
+                    break;
+                }
+                const size_t after = prompt_cache->size_mapped();
+                if (after >= before) {
+                    break; // a write in flight frees nothing until it lands
+                }
+                deficit = before - after >= deficit ? 0 : deficit - (before - after);
+            }
+        }
 
         // rung 1: the RAM of cache entries whose own records already hold them - a read, no fidelity, no write
         if (prompt_cache != nullptr) {
@@ -7952,6 +8017,13 @@ private:
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
+        // [ram-first] the conversation takes the class of its newest request, and this turn adds state the disk
+        // does not hold
+        slot.prompt.batch = slot.task->priority == 1;
+        if (slot.prompt.t_unsaved_ms == 0) {
+            slot.prompt.t_unsaved_ms = ggml_time_ms();
+        }
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -10149,7 +10221,7 @@ private:
 
     // a record at the conversation's tip from an idle sequence, outside any budget check: the caller decided. The
     // cursors move on a write; 0 = nothing staged (the record is there already, or could not be)
-    size_t seq_write_tip(server_sequence & seq, int trigger, bool * wrote_record = nullptr) {
+    size_t seq_write_tip(server_sequence & seq, int trigger, bool * wrote_record = nullptr, bool whole_ok = false) {
         server_sequence * s = &seq;
         auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
 
@@ -10162,7 +10234,7 @@ private:
         }
 
         // [shard] --cache-peer-whole: a model with no row groups writes its tip as one whole-state record
-        if (prompt_cache->peer_whole && !prompt_cache->groups_enabled(ctx_tgt)) {
+        if ((prompt_cache->peer_whole || whole_ok) && !prompt_cache->groups_enabled(ctx_tgt)) {
             int & depth_w = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
             int   chosen  = 0;
             const size_t staged = prompt_cache->write_through(prompt, n, ctx_tgt, ctx_dft, s->seq_id,
@@ -10336,6 +10408,12 @@ private:
         prompt_fwd_fallback();
         prompt_tip_idle();
 
+        if (prompt_cache && prompt_cache->ram_first) {
+            prompt_cache->follow_free_memory(ggml_time_ms());
+            prompt_ram_first_checkpoint();
+            return;
+        }
+
         if (!prompt_cache || prompt_cache->idle_write_ms <= 0) {
             return;
         }
@@ -10366,6 +10444,104 @@ private:
                         "(%.3f MiB)\n", (int) state.prompt.tokens.size(), flushed / (1024.0 * 1024.0));
             }
         }
+    }
+
+public:
+    // [ram-first] whether a pass would write a checkpoint now: a quiet server has nothing else running the loop
+    bool ram_first_due() {
+        if (!prompt_cache || !prompt_cache->ram_first || prompt_cache->disk_dir.empty() || ctx_tgt == nullptr) {
+            return false;
+        }
+        const int64_t now = ggml_time_ms();
+        // the free-memory check runs once a second: a quiet server must still give memory back
+        if (prompt_cache->free_memory_due(now)) {
+            return true;
+        }
+        if (!prompt_cache->periodic_allowed(now)) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(prompt_cache->l2_mtx);
+            if (prompt_cache->l2_in_flight > 0) {
+                return false;
+            }
+        }
+        for (auto * s : seq_evictable()) {
+            const auto & prompt = seq_prompt(*s);
+            if (s->seq_id < 0 || prompt.tokens.empty() || prompt.tokens.has_media()) {
+                continue;
+            }
+            const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            const int64_t iv   = prompt_cache->disk_interval_for(prompt.batch);
+            if (recorded < prompt.n_tokens() && iv > 0 &&
+                    (prompt.t_unsaved_ms == 0 || now - prompt.t_unsaved_ms >= iv)) {
+                return true;
+            }
+        }
+        return prompt_cache->checkpoint_pick(now) != nullptr;
+    }
+
+private:
+    // [ram-first] the periodic checkpointer: one write per pass, the conversation unsaved the longest first. A seat's
+    // idle sequence is written from its cells and keeps them; a RAM-tier entry is mirrored and keeps its buffers
+    void prompt_ram_first_checkpoint() {
+        if (prompt_cache->disk_dir.empty()) {
+            return;
+        }
+
+        const int64_t now = ggml_time_ms();
+
+        server_sequence * best   = nullptr;
+        int64_t           best_t = 0;
+
+        for (auto * s : seq_evictable()) {
+            auto & prompt = const_cast<server_prompt &>(seq_prompt(*s));
+            if (s->seq_id < 0 || prompt.tokens.empty() || prompt.tokens.has_media()) {
+                continue;
+            }
+
+            const int recorded = s->slot != nullptr ? s->slot->wt_n_recorded : s->wt_n_recorded;
+            const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), s->seq_id);
+            const int n = std::min<int>((int) pos_max + 1, prompt.n_tokens());
+
+            if (n <= 0 || recorded >= n) {
+                prompt.t_unsaved_ms = 0;
+                continue;
+            }
+            if (prompt.t_unsaved_ms == 0) {
+                prompt.t_unsaved_ms = now;
+            }
+
+            const int64_t iv = prompt_cache->disk_interval_for(prompt.batch);
+            if (iv <= 0 || now - prompt.t_unsaved_ms < iv) {
+                continue;
+            }
+            if (best == nullptr || prompt.t_unsaved_ms < best_t) {
+                best   = s;
+                best_t = prompt.t_unsaved_ms;
+            }
+        }
+
+        bool writer_idle = false;
+        {
+            std::lock_guard<std::mutex> lk(prompt_cache->l2_mtx);
+            writer_idle = prompt_cache->l2_in_flight == 0;
+        }
+
+        if (best != nullptr && prompt_cache->periodic_allowed(now) && writer_idle) {
+            auto & prompt = const_cast<server_prompt &>(seq_prompt(*best));
+            const size_t staged = seq_write_tip(*best, L2_WEAR_PERIODIC, nullptr, /*whole_ok*/ true);
+            if (staged > 0) {
+                prompt_cache->periodic_charge(now, staged);
+                SRV_INF(" - L2: checkpoint of %s sequence %d, %d tokens unsaved for %.0f s (%.3f MiB), it keeps "
+                        "its cells\n", prompt.batch ? "batch" : "interactive", best->seq_id, prompt.n_tokens(),
+                        (now - best_t) / 1000.0, staged / (1024.0 * 1024.0));
+                prompt.t_unsaved_ms = 0;
+                return;
+            }
+        }
+
+        prompt_cache->checkpoint_one(now);
     }
 
     // a finished conversation whose group list is behind its windows: the rest of its walk is still to do, and
@@ -15027,6 +15203,10 @@ void server_context::start_loop() {
     }
     if (host_budget_wake) {
         periodic_wake = [host_budget_wake, periodic_wake]() { return host_budget_wake() || periodic_wake(); };
+    }
+    // [ram-first] the same for the checkpointer
+    if (params.cache_ram_first) {
+        periodic_wake = [impl = impl.get(), periodic_wake]() { return impl->ram_first_due() || periodic_wake(); };
     }
     // [tip] an idle seated conversation is due its tip record on a quiet server: nothing else runs the loop
     if (params.cache_tip_records) {

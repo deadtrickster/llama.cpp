@@ -78,3 +78,19 @@ Same benches throughout: "idle" is a 33k-token prompt on an idle server (prefill
 
 Backend sampling (`--backend-sampling`) is off in the launchers: it buys ~5 t/s of sampled decode and costs 17–25% of prefill on both Qwen models (a sampler graph rides along with every prompt microbatch: Flash 2243 → 1863, dense 3167 → 2364).
 
+
+## RAM-first prompt cache (ik/cache-ram-first)
+
+| area | commits | why | effect |
+|---|---|---|---|
+| RAM tier is the home, disk is power-loss insurance | `638b04752` (revised on the branch) | the idle clock wrote every conversation idle 60 s and let its RAM go, so production held 0 of 45 entries in a 64 GiB budget and every return read NVMe | `--cache-ram-first`: entries stay resident beside their record; a slow periodic checkpointer per class (interactive 600 s, batch 3600 s); one LRU with batch evicted first and written, never dropped by default; the budget shrinks while the host is under 20 GiB available |
+| durable record order | `638b04752` | a record was renamed before its data was synced and the directory was never synced, so a power loss could leave a name over a partial file | tmp, `fdatasync`, rename, directory `fsync`; records written `O_DIRECT` |
+
+CPU workload (`tools/server/bench/ram_first_wear.py`, DeepSeek V4.1 test model, 8 conversations of which 3 batch, 8 rounds, idle clock 2 s, interval 20 s), today -> RAM-first:
+
+| RAM tier | written before stop | records | returns from disk / RAM (of 56) |
+|---|---|---|---|
+| 1024 MiB (no eviction) | 4.99 -> 0.91 MiB | 54 -> 5 | 47 / 9 -> 0 / 56 |
+| 64 MiB (evicting) | 5.42 -> 4.40 MiB | 57 -> 39 | 50 / 6 -> 33 / 23 |
+
+With `--cache-batch-drop` at 64 MiB the tier wrote 0.91 MiB, and 13 batch returns re-prefilled instead of restoring.
