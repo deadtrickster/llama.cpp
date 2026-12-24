@@ -8,6 +8,8 @@
 
 #include <unordered_map>
 #include <map>
+#include <array>
+#include <bitset>
 #include <vector>
 
 struct llama_cparams;
@@ -155,6 +157,7 @@ public:
     uint32_t get_n_kv_full() const;
 
     void clear(bool data) override;
+    void set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -384,6 +387,11 @@ private:
 
     // SWA
     const uint32_t n_swa = 0;
+
+    // [layer-yield] sequences of a paused graph and the first position of the paused ubatch in each: the SWA
+    // reuse in find_slot judges their cells against that row, which still reads cells the last row no longer sees
+    std::bitset<LLAMA_MAX_SEQ> pinned_seqs;
+    std::array<llama_pos, LLAMA_MAX_SEQ> pinned_pos_min;
 
     const bool is_indexer = false;
 
