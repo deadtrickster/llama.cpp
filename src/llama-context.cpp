@@ -2868,13 +2868,41 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     hp_lap(3);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+    // LLAMA_GRAPH_REUSE_WHY=1: counts of the first failing reuse condition, every 64 rebuilds
+    static const bool reuse_why = getenv("LLAMA_GRAPH_REUSE_WHY") != nullptr;
+    int why_w = -1;
+    if (reuse_why) {
+        why_w = 0;
+        if (graph_reuse_disable) { why_w = 1; }
+        else if (!(lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res))) { why_w = 2; }
+        else if (!(sampling.samplers.empty() || sampling_res == res)) { why_w = 3; }
+        else if (!res->can_reuse(gparams)) { why_w = 4; }
+        else if (!ggml_backend_sched_can_reuse(sched_use)) { why_w = 5; }
+    }
     if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) &&
             (sampling.samplers.empty() || sampling_res == res) && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
         hp_reused = true;
+        if (reuse_why && why_w != 0) {
+            LLAMA_LOG_WARN("%s: [reuse-why] reused although precheck said %d\n", __func__, why_w);
+        }
     } else {
+        if (reuse_why) {
+            static std::map<const llama_context *, std::array<int64_t, 8>> why_by_ctx;
+            auto & why = why_by_ctx[this];
+            why[why_w == 0 ? 6 : why_w]++;
+            if (why_w == 4 && why[4] % 16 == 1) {
+                LLAMA_LOG_WARN("%s: [reuse-why] ctx %p can_reuse fails in: %s (n_tokens %u, n_outputs %d)\n", __func__, (const void *) this,
+                        res->reuse_fail_name(gparams).c_str(), ubatch.n_tokens, (int) n_outputs);
+            }
+            if (++why[0] % 64 == 0) {
+                LLAMA_LOG_WARN("%s: [reuse-why] ctx %p type %d rebuilds %lld: disabled %lld, not active %lld, sampling_res %lld, can_reuse %lld, sched %lld, precheck passed %lld; lane %d keep %d n_outputs %d n_tokens %u\n",
+                        __func__, (const void *) this, (int) cparams.ctx_type, (long long) why[0], (long long) why[1], (long long) why[2],
+                        (long long) why[3], (long long) why[4], (long long) why[5], (long long) why[6], (int) lane, (int) keep, (int) n_outputs, ubatch.n_tokens);
+            }
+        }
         // a kept graph leaves the graph of sched allocated
         if (lane) {
             gf_res_lane_alloc = false;

@@ -1889,6 +1889,42 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+std::string llm_graph_result::reuse_fail_name(const llm_graph_params & params) {
+    if (!this->params.allow_reuse(params)) {
+        const auto & a = this->params;
+        const auto & b = params;
+        std::string r = "params:";
+        if (a.ubatch.n_tokens != b.ubatch.n_tokens || a.ubatch.n_seqs != b.ubatch.n_seqs || a.ubatch.n_seqs_unq != b.ubatch.n_seqs_unq ||
+                a.ubatch.n_seq_tokens != b.ubatch.n_seq_tokens || a.ubatch.equal_seqs() != b.ubatch.equal_seqs() || a.ubatch.is_mixed() != b.ubatch.is_mixed()) {
+            r += " ubatch-shape";
+        }
+        if (a.n_outputs != b.n_outputs) { r += " n_outputs"; }
+        if (!llm_graph_params::samplers_equal(a.samplers, b.samplers)) {
+            r += " samplers(" + std::to_string(a.samplers.size()) + "->" + std::to_string(b.samplers.size()) + ")";
+        } else if (!a.samplers.empty() && a.ubatch.data && b.ubatch.data && a.ubatch.n_tokens == b.ubatch.n_tokens) {
+            std::string sa, sb;
+            for (uint32_t i = 0; i < a.ubatch.n_tokens; ++i) {
+                sa += std::to_string(a.ubatch.seq_id[i][0]) + (a.ubatch.output[i] ? "o" : "") + ",";
+                sb += std::to_string(b.ubatch.seq_id[i][0]) + (b.ubatch.output[i] ? "o" : "") + ",";
+            }
+            if (sa != sb) { r += " outputs[" + sa + "->" + sb + "]"; }
+        }
+        if (a.snap_at != b.snap_at || a.snap_base != b.snap_base) { r += " snap"; }
+        if (a.cparams.nextn_layer_offset != b.cparams.nextn_layer_offset) { r += " nextn_off"; }
+        if (a.layer_inp_dev != b.layer_inp_dev || a.layer_inp_src != b.layer_inp_src || a.h_nextn_dev != b.h_nextn_dev || a.h_nextn_src != b.h_nextn_src) { r += " devbufs"; }
+        if (a.gtype != b.gtype) { r += " gtype"; }
+        return r;
+    }
+    std::string out;
+    for (auto & input : inputs) {
+        if (!input->can_reuse(params)) {
+            out += typeid(*input).name();
+            out += " ";
+        }
+    }
+    return out;
+}
+
 llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
     inputs.emplace_back(std::move(input));
     return inputs.back().get();
