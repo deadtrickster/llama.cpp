@@ -6,6 +6,7 @@
 #include "test-util.h"
 
 #include "common.h"
+#include "fit.h"
 
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
@@ -900,6 +901,96 @@ struct case_skipped_rows : ctx_test {
     }
 };
 
+// LLAMA_DSV4_ATTN_CHUNK splits the indexer and the dense compressed attention into query-row chunks: every row's
+// logits stay those of the whole ubatch and the compute buffer shrinks. Sets the variable, so run it on its own.
+struct case_attn_chunk : ctx_test {
+    const char * name() const override { return "attn_chunk"; }
+
+    const char * description() const override {
+        return "chunked DeepSeek V4.1 compressed attention: same logits, smaller compute buffer";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    static size_t compute_bytes(const llama_context * ctx) {
+        size_t n = 0;
+        for (const auto & row : common_memory_breakdown_rows(ctx)) {
+            n += row.compute;
+        }
+        return n;
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const char * dump = getenv("LLAMA_TEST_ATTN_CHUNK_DUMP"); // the unchunked logits, to compare builds
+
+        // checked after both runs, so a dump has both
+        std::string fail;
+        for (const uint32_t n_seq : { 1u, 2u }) {
+            const llama_pos n_pos = 1200;
+
+            std::vector<float> logits[2];
+            size_t compute[2] = {};
+            for (int i = 0; i < 2; ++i) {
+                struct env_scope {
+                    explicit env_scope(const char * v) { setenv("LLAMA_DSV4_ATTN_CHUNK", v, 1); }
+                    ~env_scope() { unsetenv("LLAMA_DSV4_ATTN_CHUNK"); }
+                } env(i == 0 ? "0" : "64");
+
+                ctx_opts opts;
+                opts.n_ctx     = 4096;
+                opts.n_batch   = 4096;
+                opts.n_ubatch  = 512;
+                opts.n_seq_max = 2;
+
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                compute[i] = compute_bytes(ctx.get());
+
+                // equal lengths: the sequences share each ubatch as streams
+                common_batch batch(ctx.get());
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    for (llama_pos pos = 0; pos < n_pos; ++pos) {
+                        batch.add(gen_token(n_vocab, s, pos), pos, s, true);
+                    }
+                }
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+
+                for (int32_t j = 0; j < (int32_t) (n_seq*n_pos); ++j) {
+                    const float * l = llama_get_logits_ith(ctx.get(), j);
+                    CTX_REQUIRE(l != nullptr, "missing logits");
+                    logits[i].insert(logits[i].end(), l, l + n_vocab);
+                }
+            }
+
+            if (dump) {
+                const std::string path = std::string(dump) + "-" + std::to_string(n_seq);
+                std::ofstream f(path, std::ios::binary);
+                f.write((const char *) logits[0].data(), logits[0].size()*sizeof(float));
+                CTX_REQUIRE(f.good(), "failed to write " + path);
+            }
+
+            const logits_diff diff = compare_logits(logits[0].data(), logits[1].data(), logits[0].size());
+            TLOG_INF("%s: %u sequences: compute %.2f MiB whole, %.2f MiB chunked, nmse %g, max diff %g\n", __func__, n_seq,
+                    compute[0]/1048576.0, compute[1]/1048576.0, diff.nmse(), diff.diff_max);
+
+            if (fail.empty() && diff.nmse() > NMSE_THRESHOLD) {
+                fail = "chunking changed the logits: nmse " + std::to_string(diff.nmse());
+            }
+            if (fail.empty() && compute[1] >= compute[0]) {
+                fail = "chunking did not shrink the compute buffer";
+            }
+        }
+        CTX_REQUIRE(fail.empty(), fail);
+
+        return case_result::pass();
+    }
+};
+
 // the row store's round trip: read a position window's rows, write them into a sequence that already holds other
 // rows, generate, compare. A span carries no recurrent state (a hybrid needs its PARTIAL_ONLY state alongside),
 // arrival order must not matter, and a window's bytes must not depend on how the pool placed the rows.
@@ -1214,6 +1305,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
     cases.push_back(std::make_unique<case_skipped_rows>());
+    cases.push_back(std::make_unique<case_attn_chunk>());
 
     return cases;
 }
