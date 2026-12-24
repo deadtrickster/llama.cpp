@@ -1020,6 +1020,102 @@ struct case_seq_gap : ctx_test {
     }
 };
 
+// a drafter round: per-sequence injects without outputs, then one sampled decode of every sequence. Kept graphs
+// (LLAMA_GRAPH_WIDTH_CACHE) are keyed by their sequences, and a graph without outputs leaves the bound samplers
+// alone, so after the first round every call reuses its graph; the samples match a run without reuse.
+// Sets LLAMA_GRAPH_WIDTH_CACHE and LLAMA_GRAPH_REUSE_DISABLE, so run it on its own.
+struct case_keep_per_seq : ctx_test {
+    const char * name() const override { return "keep_per_seq"; }
+
+    const char * description() const override {
+        return "per-sequence decodes beside a sampled decode reuse their kept graphs, same samples";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        if (arch_reserves_single_seq(mr.model)) {
+            return case_result::skip("the graph reserve takes one sequence");
+        }
+        const int n_seq = 3;
+        const int n_rounds = 6;
+
+        std::vector<float> out[2];
+        int32_t reused[2] = {};
+        for (int arm = 0; arm < 2; ++arm) {
+            struct env_scope {
+                const char * name;
+                env_scope(const char * n, const char * v) : name(n) { setenv(n, v, 1); }
+                ~env_scope() { unsetenv(name); }
+            } keep("LLAMA_GRAPH_WIDTH_CACHE", "8"), off("LLAMA_GRAPH_REUSE_DISABLE", arm == 0 ? "1" : "0");
+
+            ctx_opts opts;
+            opts.n_ctx     = 4*256;
+            opts.n_batch   = 64;
+            opts.n_ubatch  = 32;
+            opts.n_seq_max = 4;
+
+            auto ctx = mr.ctx(opts);
+            CTX_REQUIRE(ctx, "failed to create the context");
+            if (llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("no memory");
+            }
+
+            std::vector<llama_sampler_ptr> chains;
+            for (llama_seq_id s = 0; s < n_seq; ++s) {
+                chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_top_k(16));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_dist(1234 + s));
+                if (!llama_set_sampler(ctx.get(), s, chains.back().get())) {
+                    return case_result::skip("backend sampling is not available");
+                }
+            }
+
+            std::vector<llama_pos> pos(n_seq);
+            for (llama_seq_id s = 0; s < n_seq; ++s) {
+                pos[s] = 40;
+                CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, pos[s]), "prefill failed");
+            }
+
+            for (int r = 0; r < n_rounds; ++r) {
+                const int32_t n_reused = llama_perf_context(ctx.get()).n_reused;
+                for (llama_seq_id s = 0; s < n_seq; ++s) {
+                    common_batch batch(ctx.get());
+                    for (int i = 0; i < 2; ++i, ++pos[s]) {
+                        batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, false);
+                    }
+                    CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "inject failed");
+                }
+                common_batch batch(ctx.get());
+                for (llama_seq_id s = 0; s < n_seq; ++s) {
+                    batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                    ++pos[s];
+                }
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "draft failed");
+                for (int32_t i = 0; i < n_seq; ++i) {
+                    const llama_token tok = llama_get_sampled_token_ith(ctx.get(), i);
+                    const float *     p   = llama_get_sampled_probs_ith(ctx.get(), i);
+                    const uint32_t    n   = llama_get_sampled_probs_count_ith(ctx.get(), i);
+                    CTX_REQUIRE(tok != LLAMA_TOKEN_NULL && p != nullptr && n > 0, "missing samples");
+                    out[arm].push_back((float) tok);
+                    out[arm].insert(out[arm].end(), p, p + n);
+                }
+                if (r > 0) {
+                    reused[arm] += llama_perf_context(ctx.get()).n_reused - n_reused;
+                }
+            }
+        }
+
+        TLOG_INF("%s: graphs reused in rounds 2-%d: %d without reuse, %d kept (of %d calls)\n", __func__, n_rounds,
+                reused[0], reused[1], (n_rounds - 1)*(n_seq + 1));
+        CTX_REQUIRE(out[0].size() == out[1].size() && std::memcmp(out[0].data(), out[1].data(), out[0].size()*sizeof(float)) == 0,
+                "kept graphs changed the samples");
+        CTX_REQUIRE(reused[1] == (n_rounds - 1)*(n_seq + 1),
+                "kept graphs were rebuilt: " + std::to_string(reused[1]) + " of " + std::to_string((n_rounds - 1)*(n_seq + 1)) + " reused");
+
+        return case_result::pass();
+    }
+};
+
 // LLAMA_DSV4_ATTN_CHUNK splits the indexer and the dense compressed attention into query-row chunks: every row's
 // logits stay those of the whole ubatch and the compute buffer shrinks. Sets the variable, so run it on its own.
 struct case_attn_chunk : ctx_test {
@@ -1426,6 +1522,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_attn_chunk>());
     cases.push_back(std::make_unique<case_seq_gap>());
+    cases.push_back(std::make_unique<case_keep_per_seq>());
 
     return cases;
 }
