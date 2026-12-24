@@ -1,5 +1,6 @@
 import glob
 import os
+import re
 
 import pytest
 from utils import *
@@ -65,3 +66,39 @@ def test_mtp_suffix_same_tokens(tmp_path):
     steps_off = off["timings"]["predicted_n"] - off["timings"]["draft_n_accepted"]
     print(f"steps off {steps_off} on {steps_on}; on {on['timings']}; off {off['timings']}")
     assert steps_on <= steps_off
+
+
+# a passage longer than the batch, seen twice: the chain's tail matches the start of the second copy, and the text
+# after that match runs to the end of the context. The extension must stay within the batch the verify goes into
+PASSAGE = " ".join(f"item {i} is {w}." for i, w in enumerate(
+    ["red", "blue", "green", "black", "white", "pink", "gold", "gray", "brown", "cyan"] * 6))
+
+
+def test_mtp_suffix_fits_batch(tmp_path):
+    sp = ServerPreset.small_test()
+    sp.n_ctx = 4096
+    sp.n_batch = 64
+    sp.n_ubatch = 64
+    sp.n_slots = 1
+    sp.temperature = 0.0
+    sp.no_mmproj = True
+    sp.spec_type = "draft-simple"
+    sp.model_draft = model_path()
+    sp.spec_draft_n_max = 3
+    sp.extra_args = ["--spec-copy"]
+    sp.log_path = str(tmp_path / "server.log")
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SPEC_MTP_SUFFIX": "1", "LLAMA_SPEC_MTP_SUFFIX_JOINT": "0"}
+    sp.start()
+    try:
+        prompt = PASSAGE + "\n\n" + PASSAGE + "\n\n" + PASSAGE[:40]
+        res = sp.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 256, "temperature": 0.0,
+                                                           "top_k": 1})
+        assert res.status_code == 200, res.body
+        log = open(tmp_path / "server.log").read()
+        ext = [int(m) for m in re.findall(r"\[mtp-suffix\].* last (\d+) over", log)]
+        assert ext, "no chain was extended: the test proves nothing"
+        # --spec-copy-n-max default 16, the longest copy the batch is sized for
+        assert max(ext) <= 16, ext
+        assert res.body["timings"]["draft_n"] > 0
+    finally:
+        sp.stop()
