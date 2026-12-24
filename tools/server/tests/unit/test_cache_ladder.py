@@ -56,7 +56,7 @@ def _mk(log, cache_ram_mib, disk=None):
     sp.checkpoint_min_step = MIN_STEP
     if disk:
         sp.slot_save_path = disk
-        sp.cache_disk = 1024
+        sp.cache_tier_disk_mib = 1024
     return sp
 
 

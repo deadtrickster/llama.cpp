@@ -16,7 +16,7 @@ from utils import *
 #
 # 2. A whole-state record supersedes the grouped record of the same conversation, and a whole state names no row
 #    groups, so the rows the conversation had on disk lose their only namer and the next punch takes them. The
-#    checkpoint store got a hold for exactly this case (--cache-ckpt-trail-keep, see test_cache_wear_cuts.py); the
+#    checkpoint store got a hold for exactly this case (--cache-tier-ckpt-trail-keep, see test_cache_wear_cuts.py); the
 #    row groups did not. Production (darwin-0/-1, the lifetimes that print [l2-wear]): 1.23 TB and 1.52 TB of row
 #    groups punched with "no record names", against 0.86 TB and 0.82 TB landed by records, over ~3,400 hours of
 #    both, with 3,864 whole-state spill events in the same logs.
@@ -29,7 +29,7 @@ PROMPT = FOX * 8
 
 # a write that landed after its entry went: the file is unlinked and everything it wrote is dead
 ORPHAN = re.compile(r"dropping the orphaned file")
-# the grouped pass refused by --cache-wt-permit-mib, which is what routes a save to alloc() with the write in flight
+# the grouped pass refused by --cache-tier-wt-permit-mib, which is what routes a save to alloc() with the write in flight
 PERMIT_FULL = re.compile(r"permit full")
 # a record's rows: how many of the list the store had never seen, the MiB behind them, and the store's own count of
 # what it is keeping next to what is still named by something
@@ -69,7 +69,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.slot_save_path = cache_dir
     # no disk budget: with one, a punch waits for the dead part to reach a slice of the limit, and these tests are
     # about what a write costs, not about whether the budget asked for it in time
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.checkpoint_min_step = 32
@@ -139,7 +139,7 @@ def drive(cache_dir: str, log: str, prompt: str, turns: int, idle_on: int = 0, *
 
 
 # a permit small enough that a pass whose write is still being copied is refused, which is the production case
-# --cache-wt-permit-mib's own help text describes: "a permit under that refuses its grouped record, so the
+# --cache-tier-wt-permit-mib's own help text describes: "a permit under that refuses its grouped record, so the
 # eviction writes a whole-state copy nothing reads instead"
 STALL_MS = 2500
 STALL = {"LLAMA_SERVER_L2_WRITE_STALL_MS": str(STALL_MS)}
@@ -172,8 +172,8 @@ SPILL = dict(n_slots=2, idle_write_seconds=1, cache_ram=64, no_cache_idle_slots=
 
 
 def test_holding_a_superseded_records_rows_costs_no_writes_and_loses_no_record(tmp_path):
-    """--cache-wt-trail-keep holds the row groups of a record that a whole-state record supersedes, the way
-    --cache-ckpt-trail-keep holds the checkpoint states of a record a newer one supersedes: release_superseded()
+    """--cache-tier-wt-trail-keep holds the row groups of a record that a whole-state record supersedes, the way
+    --cache-tier-ckpt-trail-keep holds the checkpoint states of a record a newer one supersedes: release_superseded()
     gives the superseded record away, erase() unrefs its windows, and a whole state names no window list, so the
     next punch takes rows a seat may still be reading from.
 

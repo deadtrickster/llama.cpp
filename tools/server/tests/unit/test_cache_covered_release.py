@@ -61,7 +61,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     # without the tier's own timing deciding whether the test measures anything
     sp.cache_ram = 0
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = GROUP_TOKENS
     # records as production's disk holds them: one file, no window list, so a seat restored from one has nothing
@@ -173,7 +173,7 @@ def test_a_turn_through_the_ram_tier_writes_only_its_new_rows(tmp_path):
     log = str(tmp_path / "server.log")
 
     # a RAM tier that holds the state, and an idle clock short enough for a test: the write under test is the one
-    # --cache-idle-write-seconds makes, not an eviction's. Room for both turns, so no eviction muddies the count
+    # --cache-tier-idle-write-seconds makes, not an eviction's. Room for both turns, so no eviction muddies the count
     server = make_server(cache, log, cache_ram=32, idle_write_seconds=1)
     server.start()
     prompt = PROMPT

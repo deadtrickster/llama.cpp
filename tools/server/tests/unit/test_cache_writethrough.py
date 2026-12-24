@@ -56,7 +56,7 @@ def spill_files(cache_dir: str) -> list[str]:
 def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
                 group_tokens: int = GROUP_OFF, cache_ram: int = RAM_MIB,
                 n_batch: int = N_BATCH) -> ServerProcess:
-    # wt_tokens=None leaves --cache-wt-tokens out of the command line entirely, so the server's own default
+    # wt_tokens=None leaves --cache-tier-wt-tokens out of the command line entirely, so the server's own default
     # is what the test measures
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
@@ -77,7 +77,7 @@ def make_server(cache_dir: str, log: str, *, wt_tokens: int | None = WT_TOKENS,
     sp.n_predict = 4
     sp.cache_ram = cache_ram
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = group_tokens
     sp.log_path = log
@@ -187,7 +187,7 @@ def test_evicting_a_written_through_conversation_writes_nothing(tmp_path):
 
 
 def test_auto_writes_no_whole_state(tmp_path):
-    """The default (--cache-wt-tokens -1, auto) never falls back to the whole-state snapshot: with row groups
+    """The default (--cache-tier-wt-tokens -1, auto) never falls back to the whole-state snapshot: with row groups
     turned off there is nothing for auto to price, and a whole state every wt tokens is what the whole-state
     path costs, which is why the default is not simply "on". Passing 0 explicitly is the same path.
 
@@ -313,7 +313,7 @@ def _settled_groups(log: str, timeout_s: float = 20.0) -> str:
 
 
 def test_a_capped_pass_walks_fewer_windows_and_the_rows_still_land(tmp_path):
-    """--cache-wt-stage-mib bounds the row bytes one pass walks, so a snapshot of GBs is not one long copy on the
+    """--cache-tier-wt-stage-mib bounds the row bytes one pass walks, so a snapshot of GBs is not one long copy on the
     server thread: the rest of its windows become the next pass's backlog. What must not change is the store's
     content - the same row groups reach it either way, only later."""
     capped = _stage_run(str(tmp_path / "capped"), stage_bytes=8192)   # 2 windows of ~4 KiB
@@ -323,7 +323,7 @@ def test_a_capped_pass_walks_fewer_windows_and_the_rows_still_land(tmp_path):
     assert walks, f"the cap never bit:\n" + "\n".join(log_lines(capped, "write-through", "wrote through"))
     assert all(int(n) < int(w) for n, w in walks), f"a capped pass walked every window: {walks}"
     assert max(int(w) for _, w in walks) >= 4, f"no backlog to cap, the run proves nothing: {walks}"
-    assert not STAGE_WALK.search(whole), "the pass was capped without --cache-wt-stage-mib"
+    assert not STAGE_WALK.search(whole), "the pass was capped without --cache-tier-wt-stage-mib"
 
     new_capped = sum(int(n) for n in GROUPS_NEW.findall(capped))
     new_whole = sum(int(n) for n in GROUPS_NEW.findall(whole))

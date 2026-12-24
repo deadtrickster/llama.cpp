@@ -10,9 +10,9 @@ from utils import *
 # windows from. Production (darwin-0, rel-30, 90 min): 363 GB of 424 GB written were such whole states, one
 # 144k-250k token conversation costing 6-8 GB a turn for a few thousand new tokens.
 #
-# --cache-covered-release takes the record from the seat at the release, so the eviction of a covered entry writes
+# --cache-tier-covered-release takes the record from the seat at the release, so the eviction of a covered entry writes
 # nothing; these tests turn it off to reach the entries it does not cover (a record trimmed away, a whole-state
-# record, an entry restored from RAM). --cache-spill-grouped splits the entry's blob into the same row groups a seat writes, by position, and the
+# record, an entry restored from RAM). --cache-tier-spill-grouped splits the entry's blob into the same row groups a seat writes, by position, and the
 # record names them: the windows the last record wrote are already in the packs and are not written again.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
@@ -51,7 +51,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.temperature = 0.0
     sp.n_predict = 16
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_group_tokens = 32
     sp.checkpoint_min_step = 32
     sp.checkpoint_grid = 64
@@ -190,7 +190,7 @@ def test_the_grouped_write_restores_after_a_restart(tmp_path):
 
 
 def test_off_writes_whole(tmp_path):
-    """--no-cache-spill-grouped keeps the whole-state write: every write from RAM costs the whole conversation"""
+    """--no-cache-tier-spill-grouped keeps the whole-state write: every write from RAM costs the whole conversation"""
     cache = str(tmp_path / "w")
     os.makedirs(cache)
     got = drive(cache, str(tmp_path / "w.log"), turns=3, cache_spill_grouped=False)
@@ -207,7 +207,7 @@ RECORD_ANY = re.compile(r"L2: (?:spilled|wrote through)\s+(\d+) tokens")
 
 @pytest.mark.parametrize("covered", [False, True])
 def test_a_record_keeps_to_the_checkpoint_interval(tmp_path, covered):
-    """--cache-ckpt-tokens N: a new checkpoint state is written at most every N tokens of the conversation, counted
+    """--cache-tier-ckpt-tokens N: a new checkpoint state is written at most every N tokens of the conversation, counted
     from the newest state the store holds. A write from RAM passed -1, and a release counted from the seat's
     write-through cursor, which is 0 with write-through off: either way the gate stayed open and each turn of a long
     conversation wrote ~3 states (375 MiB on darwin). Inside the interval the stored states are still named, so a

@@ -4,7 +4,7 @@
 At each depth one fixed text is put through the disk tier four ways on one card:
 
   live    no cache dir. the conversation as its own prefill left it. the reference path.
-  f32     one lifetime writes the record (--cache-state-dtype f32), a fresh lifetime restores it.
+  f32     one lifetime writes the record (--cache-tier-state-dtype f32), a fresh lifetime restores it.
   bf16    the same, through bf16, which halves the record's state stream.
   f8      the same, through f8, which quarters it (e4m3 with one absmax float scale in front of each row).
 
@@ -104,10 +104,10 @@ class Server:
             "--host", "127.0.0.1", "--port", str(self.port), "--no-ui", "--no-slots",
             "-c", str(n_ctx), "-b", "2048", "-ub", "512", "-np", "1", "--kv-unified",
             "-ngl", str(args.ngl), "-t", str(args.threads), "--seed", "42",
-            "--cache-state-dtype", dtype or "f32",
-            "--cache-ram", str(args.cache_ram_mib), "--cache-disk", str(args.cache_disk_mib),
-            "--cache-group-tokens", "256", "--cache-wt-tokens", str(wt_tokens),
-            "--cache-write-at-reply-end", "off",
+            "--cache-tier-state-dtype", dtype or "f32",
+            "--cache-ram", str(args.cache_ram_mib), "--cache-tier-disk-mib", str(args.cache_disk_mib),
+            "--cache-tier-group-tokens", "256", "--cache-tier-wt-tokens", str(wt_tokens),
+            "--cache-tier-write-at-reply-end", "off",
         ]
         if cache_dir is not None:
             cmd += ["--slot-save-path", cache_dir]
@@ -320,7 +320,7 @@ def forced_pass(args, depth, prompt, ref):
 
 
 def write_passes(args, depth, prompt):
-    """Write one record per dtype, at exactly this depth: the write-through gate opens at --cache-wt-tokens."""
+    """Write one record per dtype, at exactly this depth: the write-through gate opens at --cache-tier-wt-tokens."""
     sizes = {}
     for dtype in ("f32", "bf16", "f8"):
         cache = arm_cache(args, depth, dtype)

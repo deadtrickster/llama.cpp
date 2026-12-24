@@ -50,7 +50,7 @@ python3 -I -c 'import os, sys; fd = os.open(sys.argv[1], os.O_RDONLY); os.posix_
 export LD_LIBRARY_PATH=/opt/rocm/core-7.14/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 echo "$ARM $MODE $TAG start $(date -Is) mem=$(mem_mib) ple_cached_mib=$(pc_mib) env=${envs[*]}" >>"$RES/speed.log"
 env DARWIN_CORE_LIMIT=0 DARWIN_SHARD=0 PORT="$PORT" LLAMA_BIN="$BIN" DARWIN_FORK_ROOT="$ROOT" DARWIN_CACHE_DIR="$W/kvcache" \
-    LLAMA_EXTRA="--cache-ram 0 --cache-disk 0 -lv 4" "${envs[@]}" \
+    LLAMA_EXTRA="--cache-ram 0 --cache-tier-disk-mib 0 -lv 4" "${envs[@]}" \
     bash "$SM/darwin-fork-server" >"$LOG" 2>&1 &
 srv=$!
 

@@ -173,7 +173,7 @@ public:
     // logged, never deleted: files of another version are not ours to interpret
     bool open(std::string & err);
 
-    // [shard] other keys this model's packs were named by (the path key under --cache-model-key content): read and
+    // [shard] other keys this model's packs were named by (the path key under --cache-tier-model-key content): read and
     // punched like the store's own, never appended to. Set before open()
     void set_aliases(std::vector<std::string> keys) { aliases_ = std::move(keys); }
 

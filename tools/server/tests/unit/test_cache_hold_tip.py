@@ -8,12 +8,12 @@ from utils import *
 
 # [hold-tip] One record per turn, and most of them die unread: agent turns arrive 2-10 s apart, so the state a turn
 # writes at its reply's end is superseded by the next turn before anything reads it (232 of 232 records on darwin-0,
-# 68% of everything the tier wrote). With --cache-hold-tip that state stays in host RAM - in the seat, and then in
+# 68% of everything the tier wrote). With --cache-tier-hold-tip that state stays in host RAM - in the seat, and then in
 # the RAM tier - and reaches the disk only when the conversation leaves RAM: the idle clock, an eviction, an unload
-# or a shutdown. The cost is the crash window: at most one --cache-ckpt-tokens interval of re-prefill per live
+# or a shutdown. The cost is the crash window: at most one --cache-tier-ckpt-tokens interval of re-prefill per live
 # conversation.
 #
-# A turn that extends the held state replaces it in RAM, which is what --cache-respell makes the next turn do: the
+# A turn that extends the held state replaces it in RAM, which is what --cache-tier-respell makes the next turn do: the
 # prompt takes the cached tokens as its prefix instead of branching off them. Without it the held state is a branch
 # the conversation has left, and leaving it in RAM would only move its write to the idle clock.
 
@@ -60,10 +60,10 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.n_ubatch = N_BATCH
     sp.temperature = 0.0
     sp.n_predict = 0
-    # the state has to be held somewhere: a resident entry is what --cache-hold-tip keeps the tip in
+    # the state has to be held somewhere: a resident entry is what --cache-tier-hold-tip keeps the tip in
     sp.cache_ram = RAM_MIB
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     # no chunk writes at all: with write-through off the only writer a turn has is its reply-end record, which is
     # exactly what this flag suppresses - so a byte written while the conversation is live is a byte this test is
     # about
@@ -171,7 +171,7 @@ def test_quick_turns_write_no_tip_state(tmp_path):
         last = complete(server, text + STEP2 + STEP3)
 
         assert settle(cache_dir) == {}, \
-            f"the turns wrote to the disk with --cache-hold-tip:\n" \
+            f"the turns wrote to the disk with --cache-tier-hold-tip:\n" \
             f"{''.join(l for l in read_log(log).splitlines(True) if 'L2:' in l)[-3000:]}"
 
         tip = tip_of(last)
@@ -180,9 +180,9 @@ def test_quick_turns_write_no_tip_state(tmp_path):
         # clock then writes. Nothing reaches the disk for this either
         complete(server, text + STEP2 + STEP3[:12])
         assert settle(cache_dir) == {}, \
-            f"the turn wrote to the disk with --cache-hold-tip:\n{read_log(log)[-3000:]}"
+            f"the turn wrote to the disk with --cache-tier-hold-tip:\n{read_log(log)[-3000:]}"
 
-        # the idle clock: a conversation no seat has touched for --cache-idle-write-seconds, written once. The loop
+        # the idle clock: a conversation no seat has touched for --cache-tier-idle-write-seconds, written once. The loop
         # only turns when there is a task, so another conversation's request is what lets the pass run
         time.sleep(IDLE_S + 0.5)
         complete(server, NUDGE)
@@ -235,7 +235,7 @@ def test_a_shutdown_writes_the_held_tip(tmp_path):
     last = complete(server, text + STEP2)
     tip = tip_of(last)
 
-    assert settle(cache_dir) == {}, f"the turns wrote to the disk with --cache-hold-tip:\n{read_log(log)[-3000:]}"
+    assert settle(cache_dir) == {}, f"the turns wrote to the disk with --cache-tier-hold-tip:\n{read_log(log)[-3000:]}"
 
     server.stop()
 

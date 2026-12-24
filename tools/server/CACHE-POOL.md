@@ -12,7 +12,7 @@ add it one step at a time.
     /build/kvcache/pool/darwin-1   <- replica 1 on nvme0n1
     /data/kvcache/pool/darwin-1    <- replica 1 on nvme2n1
 
-`--cache-disk DIR` becomes repeatable: one entry per device. `--cache-disk-peer DIR` names the other replica's
+`--cache-tier-disk-mib DIR` becomes repeatable: one entry per device. `--cache-tier-disk-peer DIR` names the other replica's
 directories, also repeatable. A replica writes only its own; a peer's is opened read-only, as in CACHE-PEERS.md.
 The LUKS root device is never a cache device.
 
@@ -55,7 +55,7 @@ journal record is what makes a group real, and a record that names a group nobod
 
 ## The budget and reclaim
 
-`--cache-disk` remains a per-replica budget, summed over its own directories. Reclaim is punch-first and stays
+`--cache-tier-disk-mib` remains a per-replica budget, summed over its own directories. Reclaim is punch-first and stays
 that way: a device over its share gives its dead groups back before anything is evicted, and an eviction is
 followed by a punch, as the eviction fix already does. A peer's directories are never punched, never indexed into
 the refcounts, and never evicted from.

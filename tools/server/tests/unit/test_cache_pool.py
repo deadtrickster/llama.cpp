@@ -45,7 +45,7 @@ def pool_server(dirs: list[str], log: str) -> ServerProcess:
     sp.cache_ram = 16
     sp.slot_save_path = dirs[0]
     sp.cache_dirs = dirs
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = WT_TOKENS
     sp.cache_group_tokens = GROUP_TOKENS
     sp.log_path = log
@@ -60,7 +60,7 @@ def start_pool(server: ServerProcess) -> None:
     try:
         server.start()
     except RuntimeError as err:
-        pytest.fail(f"the server does not take --cache-dir: a replica cannot spread its cache over devices at all. {err}")
+        pytest.fail(f"the server does not take --cache-tier-dir: a replica cannot spread its cache over devices at all. {err}")
 
 
 def files_by_dir(dirs: list[str]) -> dict[str, list[str]]:
@@ -68,7 +68,7 @@ def files_by_dir(dirs: list[str]) -> dict[str, list[str]]:
 
 
 def test_a_pool_spreads_its_records_and_packs_over_its_devices(tmp_path):
-    """With --cache-dir given for each device, the records go round-robin and each new pack to the device with
+    """With --cache-tier-dir given for each device, the records go round-robin and each new pack to the device with
     the least written to it so far; before, everything landed in --slot-save-path and the other directories
     stayed empty."""
     dirs = [str(tmp_path / "d0"), str(tmp_path / "d1")]
@@ -166,7 +166,7 @@ def test_unlink_own_accepts_any_device_of_the_pool_and_still_refuses_a_peer(tmp_
 
     # a restart over a budget of one MiB: the records over the budget go, from whichever device holds them
     server = pool_server(dirs, str(tmp_path / "trim.log"))
-    server.cache_disk = 1
+    server.cache_tier_disk_mib = 1
     start_pool(server)
     try:
         time.sleep(1.0)
@@ -210,7 +210,7 @@ def stories_pool_server(dirs: list[str], log: str) -> ServerProcess:
     sp.cache_ram = 16
     sp.slot_save_path = dirs[0]
     sp.cache_dirs = dirs
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = WT_TOKENS
     sp.cache_group_tokens = GROUP_TOKENS
     sp.log_path = log
@@ -379,14 +379,14 @@ def stamped(text: str) -> list[str]:
 
 
 def test_a_directory_named_by_slot_save_path_and_cache_dir_is_one_device(tmp_path):
-    """--slot-save-path is always one of the pool's directories, and --cache-dir may name that same directory: it is
+    """--slot-save-path is always one of the pool's directories, and --cache-tier-dir may name that same directory: it is
     one device. The parser gives slot_save_path a trailing separator and the pool's list compared the two as
     strings, so the directory was in the list twice - scanned twice at indexing, so every record in it was
     indexed twice, and its bytes charged twice against the budget."""
     dirs = [str(tmp_path / "d0")]
     os.makedirs(dirs[0])
 
-    # pool_server names the one directory both ways: --slot-save-path and the first --cache-dir
+    # pool_server names the one directory both ways: --slot-save-path and the first --cache-tier-dir
     server = pool_server(dirs, str(tmp_path / "write.log"))
     start_pool(server)
     try:
@@ -763,7 +763,7 @@ def test_a_punch_asked_for_during_a_pass_does_not_wait_for_the_pass(tmp_path):
         return " ".join(parts)
 
     server = stories_pool_server(dirs, str(tmp_path / "write.log"))
-    server.cache_disk = 0             # no budget: every group no record names is worth a punch
+    server.cache_tier_disk_mib = 0             # no budget: every group no record names is worth a punch
     server.cache_reap_seconds = 2     # X is reaped, and its groups asked for, two seconds after it was last used
     server.cache_wt_tokens = 4096     # one batch of six groups per conversation, three per device
     server.env = {"CUDA_VISIBLE_DEVICES": "",
@@ -847,7 +847,7 @@ def test_the_budget_waits_for_a_pending_punch_only_while_it_covers_the_overshoot
         return " ".join(parts)
 
     server = stories_pool_server(dirs, str(tmp_path / "write.log"))
-    server.cache_disk = 2             # two conversations of this model are over it, one is not
+    server.cache_tier_disk_mib = 2             # two conversations of this model are over it, one is not
     server.cache_wt_tokens = 4096
     server.env = {"CUDA_VISIBLE_DEVICES": "",
                   "LLAMA_SERVER_L2_PACK_MAX_MIB": "1",

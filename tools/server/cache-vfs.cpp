@@ -127,7 +127,7 @@ static void vfs_mark_down(const std::string & base) {
 }
 
 //
-// [stripe] the paths to one peer: its base URL and any --cache-peer-alt. A read goes to the path that would finish
+// [stripe] the paths to one peer: its base URL and any --cache-tier-peer-alt. A read goes to the path that would finish
 // it first, judged by the bytes each path has in flight and the rate it delivered while busy
 //
 

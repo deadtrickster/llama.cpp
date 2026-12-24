@@ -30,7 +30,7 @@ TOL_LOGPROB = 1e-3    # the most a restored logprob may move. A restore copies t
 
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
 FOX2 = "A keeper mended the lock on the old mill gate while the river ran high and cold. "
-# ~1344 tokens: past --cache-near-superseded-min-tokens (1024), so the release's own default decides the reap
+# ~1344 tokens: past --cache-tier-near-superseded-min-tokens (1024), so the release's own default decides the reap
 HEAD = FOX * 80
 HEAD2 = FOX2 * 80
 # the medium head, for the cases that split the context across seats: a seat holds n_ctx / --parallel, and the
@@ -103,7 +103,7 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.n_predict = PROBE_N
     sp.cache_ram = 64
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.cache_record_shape = "whole"
@@ -162,7 +162,7 @@ def _fresh_once(tmp_path, tag: str, prompt: list, **kw) -> dict:
     srv_kw = dict(kw)
     srv_kw["cache_ram"] = 0
     srv_kw["slot_save_path"] = None
-    srv_kw["cache_disk"] = 0
+    srv_kw["cache_tier_disk_mib"] = 0
     srv = make_server(None, str(tmp_path / f"fresh-{tag}.log"), **srv_kw)
     srv.start()
     try:
@@ -479,7 +479,7 @@ def test_peer_record_restore_answers_like_a_fresh_prefill(tmp_path):
 
 def near_on() -> dict:
     """the near rule ships off: these cases turn it on where the release has it, to test what it does"""
-    return {"cache_near_superseded": 95} if supports_flag("--cache-near-superseded") else {}
+    return {"cache_near_superseded": 95} if supports_flag("--cache-tier-near-superseded") else {}
 
 
 def test_near_prefixed_records_survive_a_restart(tmp_path):
@@ -539,10 +539,10 @@ def test_near_prefixed_release_under_a_small_disk_budget(tmp_path):
     dead record held are the ones a restore of its prompt still needs, and this is where losing them shows up."""
     cache = cache_dir_of(tmp_path, "near-trim")
     log = str(tmp_path / "near-trim.log")
-    if not supports_flag("--cache-near-superseded"):
+    if not supports_flag("--cache-tier-near-superseded"):
         pytest.skip("this release's release_superseded has no near branch, so there is nothing to force here")
 
-    server = make_server(cache, log, **near_on(), cache_ram=0, cache_disk=4, cache_spill_checkpoint_mib=2)
+    server = make_server(cache, log, **near_on(), cache_ram=0, cache_tier_disk_mib=4, cache_spill_checkpoint_mib=2)
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
@@ -659,7 +659,7 @@ def test_a_restore_under_a_concurrent_generation_answers_like_a_fresh_prefill(tm
     # the reference gets, or this case measures the ceiling instead of the restore
     gen_n = 64
     kw = dict(n_slots=3, n_ctx=3 * CTX, override_kv="qwen4exp.context_length=int:8192",
-              cache_ram=2, cache_disk=6, cache_spill_checkpoint_mib=2, n_predict=gen_n)
+              cache_ram=2, cache_tier_disk_mib=6, cache_spill_checkpoint_mib=2, n_predict=gen_n)
 
     server = make_server(cache, log_w, **kw)
     server.start()
@@ -723,7 +723,7 @@ def test_a_sequence_pushed_out_at_the_pool_wall_answers_like_a_fresh_prefill(tmp
     cacheless server says."""
     cache = cache_dir_of(tmp_path, "wall")
     log = str(tmp_path / "wall.log")
-    server = make_server(cache, log, n_slots=2, n_ctx=2 * CTX, cache_ram=2, cache_disk=8,
+    server = make_server(cache, log, n_slots=2, n_ctx=2 * CTX, cache_ram=2, cache_tier_disk_mib=8,
                          cache_spill_checkpoint_mib=2)
     server.start()
     endings = [END_A, END_B, END_A]

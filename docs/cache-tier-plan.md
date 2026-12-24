@@ -13,13 +13,13 @@ write-through during prefill, content-addressed row groups, and a restore that i
 | flag | default | what it does |
 |---|---|---|
 | `--slot-save-path DIR` | off | the disk tier. Without it every flag below is inert |
-| `--cache-wt-tokens N` | 0 | write a snapshot once N tokens exist past the seat's written point. 0 = off, -1 = price the boundary from this model's sizes (grouped mode only) |
-| `--cache-group-tokens N` | 256 | write snapshots as content-addressed row groups of N tokens into the pack store. 0 = whole-state snapshots |
-| `--cache-wt-permit-mib N` | 8192 | host MiB the writer may stage at once. Past it a chunk is skipped, never waited on - and a deep conversation's rows are gigabytes, so a permit under them refuses its grouped record and a whole-state copy nothing reads is written instead. 0 = RAM/128 clamped to 128..8192 MiB |
-| `--cache-restore-unit-mib N` | 256 | read a spilled state in units of N MiB, yielding to the task queue between them. 0 = one read |
-| `--cache-spill-checkpoint-mib N` | 512 | how much checkpoint state one record may carry. 0 = metadata only |
+| `--cache-tier-wt-tokens N` | 0 | write a snapshot once N tokens exist past the seat's written point. 0 = off, -1 = price the boundary from this model's sizes (grouped mode only) |
+| `--cache-tier-group-tokens N` | 256 | write snapshots as content-addressed row groups of N tokens into the pack store. 0 = whole-state snapshots |
+| `--cache-tier-wt-permit-mib N` | 8192 | host MiB the writer may stage at once. Past it a chunk is skipped, never waited on - and a deep conversation's rows are gigabytes, so a permit under them refuses its grouped record and a whole-state copy nothing reads is written instead. 0 = RAM/128 clamped to 128..8192 MiB |
+| `--cache-tier-restore-unit-mib N` | 256 | read a spilled state in units of N MiB, yielding to the task queue between them. 0 = one read |
+| `--cache-tier-spill-checkpoint-mib N` | 512 | how much checkpoint state one record may carry. 0 = metadata only |
 | `--checkpoint-grid N` | 8192 | take context checkpoints at absolute multiples of N tokens. 0 = relative placement only |
-| `--cache-disk N` | 0 | disk budget in MiB; 0 = no limit. Over budget, LRU records are dropped and dead groups punched |
+| `--cache-tier-disk-mib N` | 0 | disk budget in MiB; 0 = no limit. Over budget, LRU records are dropped and dead groups punched |
 
 Not flags: at most 8 checkpoint states per record (`spill_ckpt_max`), a 1 GiB pack rotation, 4 KiB pack
 alignment, `WT_AUTO_RATIO = 2` and `WT_AUTO_START = 4096`. Test hooks: `LLAMA_SERVER_L2_RECORD_VERSION`,

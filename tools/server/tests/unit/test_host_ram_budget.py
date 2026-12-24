@@ -52,7 +52,7 @@ def budget_server(cache_dir: str, log: str, *, budget_mib) -> ServerProcess:
     sp.n_predict = N_PREDICT
     sp.temperature = 0.0
     sp.cache_ram = 100             # a tier the suspended state can be written into
-    sp.cache_disk = 512
+    sp.cache_tier_disk_mib = 512
     sp.cache_wt_tokens = 0         # the eviction path: an entry is born spilled, so rung 1 has no candidate
     sp.slot_save_path = cache_dir
     sp.host_ram_budget_mib = budget_mib

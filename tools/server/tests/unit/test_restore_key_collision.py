@@ -68,7 +68,7 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.n_predict = 12
     sp.cache_ram = 64
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.cache_record_shape = "whole"

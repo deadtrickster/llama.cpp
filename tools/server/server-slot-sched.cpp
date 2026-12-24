@@ -1,7 +1,7 @@
 #include "server-slot-sched.h"
 #include "cache-vfs.h"
 
-#include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-group-tokens
+#include "../../src/llama-ext.h" // staging API: the position-window sequence serializer behind --cache-tier-group-tokens
 
 #include "common.h"
 #include "file-lock.h"
@@ -724,7 +724,7 @@ static const uint32_t L2_SPILL_VERSION_NAMED = 8;
 // the drft section holds only what a span cannot carry. The rows past the draft's last whole window ride in a
 // drft_tail section. A record without a draft context is laid out exactly as a v8 one
 static const uint32_t L2_SPILL_VERSION_DRAFT = 9;
-// v10: the state sections hold a hybrid's r and s rows as bf16 (--cache-state-dtype bf16), so each of those rows
+// v10: the state sections hold a hybrid's r and s rows as bf16 (--cache-tier-state-dtype bf16), so each of those rows
 // is half the bytes its type tag is named for in f32. The header and the manifest are laid out as at v9, and a
 // v10 record reads without the flag: the narrowed sections carry the dtype they were written in
 static const uint32_t L2_SPILL_VERSION_STATE16 = 10;
@@ -2295,7 +2295,7 @@ void server_prompt_cache::scan_foreign(bool reap) {
     }
 
     if (foreign_bytes != foreign && (foreign > foreign_bytes + (1ull << 30) || foreign + (1ull << 30) < foreign_bytes)) {
-        SRV_INF(" - L2: %.3f GiB in the cache directories are not this key's records or packs; charged to --cache-disk\n",
+        SRV_INF(" - L2: %.3f GiB in the cache directories are not this key's records or packs; charged to --cache-tier-disk-mib\n",
                 foreign / (1024.0 * 1024.0 * 1024.0));
     }
     foreign_bytes = foreign;
@@ -2572,7 +2572,7 @@ void server_prompt_cache::hold_row_trail(server_prompt_cache_state & state, cons
     // the whole list or none of it: a cursor with a hole anywhere in its list restarts the whole list from window
     // 0, which is the rewrite this is here to prevent, so a truncated hold buys nothing
     if (ids.size() > (size_t) wt_trail_keep) {
-        SRV_TRC(" - L2: %zu row group(s) of a superseded record are past --cache-wt-trail-keep %d - left to "
+        SRV_TRC(" - L2: %zu row group(s) of a superseded record are past --cache-tier-wt-trail-keep %d - left to "
                 "the punch\n", ids.size(), wt_trail_keep);
         return;
     }
@@ -2676,7 +2676,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
         it->ckpt_trail.clear();
     }
     if (packs && !it->wt_trail.empty()) {
-        // the same, for the row groups --cache-wt-trail-keep held across a supersession: nothing is punched here,
+        // the same, for the row groups --cache-tier-wt-trail-keep held across a supersession: nothing is punched here,
         // but from here they are nobody's and the budget's punch can take them back
         for (const auto & g : it->wt_trail) {
             packs->unref(g);
@@ -2691,7 +2691,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase(std::l
 // did, but the record written from it carries no draft, and a draft's rows are only ever written by decoding the
 // tokens they stand for - so the seat that restores it can never rebuild them, and speculation stays off there until
 // the conversation is prefilled again (see prompt_load). Nothing else is sheddable: a checkpoint is the only state
-// below an entry's tip, so thinning them leaves the next turn re-prefilling. --cache-degrade-keep-draft (default on)
+// below an entry's tip, so thinning them leaves the next turn re-prefilling. --cache-tier-degrade-keep-draft (default on)
 // therefore keeps the draft and lets the caller spill the entry instead, which costs a disk read and nothing else
 bool server_prompt_cache::degrade(server_prompt_cache_state & state) {
     if (degrade_keep_draft) {
@@ -2941,7 +2941,7 @@ size_t server_prompt_cache::shed_recorded(size_t want) {
 
 // the rungs in the order they cost a cache hit: the RAM of an entry a record already holds (a read, no fidelity,
 // no write), then fidelity off a resident entry, then the LRU resident entry to disk, then the checkpoint copies a
-// spent entry's record already holds, and last the resume points no record carries (--cache-shed-unwritten-ckpt).
+// spent entry's record already holds, and last the resume points no record carries (--cache-tier-shed-unwritten-ckpt).
 // Each of them is checked against the limit as it goes, because a spill frees nothing until its file lands and the
 // pending queue has a bound: past it there is no room left to make
 bool server_prompt_cache::evict_batch_one() {
@@ -2993,7 +2993,7 @@ bool server_prompt_cache::evict_batch_one() {
 
     SRV_INF(" - L2: dropped %s batch conversation of %d tokens from RAM (%.3f MiB), %s\n",
             best_idle ? "an idle" : "a running", best->prompt.n_tokens(), bytes / (1024.0 * 1024.0),
-            batch_drop ? "not written (--cache-batch-drop)" : "the disk holds it");
+            batch_drop ? "not written (--cache-tier-batch-drop)" : "the disk holds it");
 
     erase(best);
     return true;
@@ -3336,7 +3336,7 @@ bool l2_same_directory(const std::string & a, const std::string & b) {
     return !ec_a && !ec_b && pa == pb;
 }
 
-// the default permit when --cache-wt-permit-mib is 0: a slice of the machine, bounded below so a small box
+// the default permit when --cache-tier-wt-permit-mib is 0: a slice of the machine, bounded below so a small box
 // still pipelines a write and above so a big one does not stage gigabytes per writer - and high enough that a
 // deep conversation's rows fit, because a permit under them refuses the record and writes a dead whole copy
 size_t server_prompt_cache_wt_permit_default() {
@@ -3355,12 +3355,12 @@ size_t server_prompt_cache_wt_permit_default() {
 // decide which checkpoints a spill file carries the state of, newest first, under the entry's byte budget and the
 // count cap, and return the per-checkpoint sizes in header order (0 = metadata only). The newest one always: it is
 // the resume point a restore wants. An older one is named - a header entry and no bytes - when the store already
-// holds its state; when it does not, it is named only to be carried (`carry_missing`, --cache-carry-ckpt-trail),
+// holds its state; when it does not, it is named only to be carried (`carry_missing`, --cache-tier-carry-ckpt-trail),
 // because the grid moves with every pass and carrying four fresh states per record was 481 MiB of a 200k-token
 // conversation's. Without the carry a record written by a replica whose store never saw a peer's states keeps the
 // newest alone, and the client's next rewrite of the last turn diverges below it: a full re-prefill.
 //
-// `ckpt_tokens` is --cache-ckpt-tokens: past `recorded_depth`, the depth of the newest state this conversation has
+// `ckpt_tokens` is --cache-tier-ckpt-tokens: past `recorded_depth`, the depth of the newest state this conversation has
 // already written, a new state is only taken every N tokens (0 = never with a record, -1 = with every one). A
 // continuing conversation resumes from the newest state only (measured with --lv 4: 4 of 4 resumes at depth 0), so
 // the positions in between are states nothing reads
@@ -3459,7 +3459,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
     //
     // [wear] a closed gate used to return an empty list, which stopped the *naming* too - and naming a state the
     // store already holds writes no bytes at all, so the interval cost a record its resume points for nothing.
-    // --cache-ckpt-interval-names keeps the naming and drops only the writing: nothing is carried, and a depth the
+    // --cache-tier-ckpt-interval-names keeps the naming and drops only the writing: nothing is carried, and a depth the
     // store lacks is left out of the record exactly as an off gate leaves it out
     bool naming_only = false;
 
@@ -3553,7 +3553,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
             const size_t n = ckpts[i]->data_tgt.size();
 
             // a reserved rung spends the budget and takes a slot like any rung the record carries: the record
-            // stays inside --cache-spill-checkpoint-mib, and what the fold costs is one state near the tip
+            // stays inside --cache-tier-spill-checkpoint-mib, and what the fold costs is one state near the tip
             if ((int) carried >= max_ckpt || used + n > budget) {
                 continue;
             }
@@ -3598,7 +3598,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 
         if (store != nullptr && (!newest || naming_only)) {
             // a state the store holds is named, not carried: the id is the one the header would give it. One it
-            // does not hold costs its bytes, which is why only --cache-carry-ckpt-trail takes that trade
+            // does not hold costs its bytes, which is why only --cache-tier-carry-ckpt-trail takes that trade
             cache_group_id id;
 
             id.key.pos_lo   = (llama_pos) ckpts[i]->n_tokens;
@@ -3652,7 +3652,7 @@ static std::vector<uint64_t> l2_select_ckpt_state(const server_prompt & prompt, 
 }
 
 // [wear] the depth of the newest checkpoint whose state the store holds or is about to: where the interval of
-// --cache-ckpt-tokens counts from for a conversation that has no seat to remember it
+// --cache-tier-ckpt-tokens counts from for a conversation that has no seat to remember it
 static int l2_stored_ckpt_depth(const server_prompt & prompt, cache_pack_store * store) {
     int depth = 0;
     for (const auto & c : prompt.checkpoints) {
@@ -3886,7 +3886,7 @@ size_t server_prompt_cache::spill(server_prompt_cache_state & state, bool releas
 
     // the checkpoint states travel with the entry's own state, so the conversation this file describes has
     // somewhere below the tip to resume at after a restart
-    // [wear] --cache-ckpt-tokens holds here too: a long conversation's entry goes down once per turn, and the
+    // [wear] --cache-tier-ckpt-tokens holds here too: a long conversation's entry goes down once per turn, and the
     // interval counts from the newest state the store already holds for it
     const int ckpt_gate = ckpt_tokens > 0 && packs_ckpt ? ckpt_tokens : -1;
     const auto ckpt_bytes = l2_select_ckpt_state(state.prompt, spill_ckpt_bytes, spill_ckpt_max,
@@ -4021,7 +4021,7 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
     // the checkpoints the snapshot can resume from, sized before the permit is weighed: a
     // write-through copy carries the same checkpoint states an eviction would, so the permit has to cover
     // them too. they are what makes a snapshot restored after a restart resumable below its tip
-    // [shard] --cache-peer-whole: a conversation another box owns goes there, as a grouped record would, and what
+    // [shard] --cache-tier-peer-whole: a conversation another box owns goes there, as a grouped record would, and what
     // that box holds is what is named
     const std::string forward    = peer_whole ? forward_of(prompt) : std::string();
     cache_pack_store * ckpt_dedup = forward.empty() ? packs_ckpt.get() : (packs_ckpt ? peer_store(true) : nullptr);
@@ -4118,11 +4118,11 @@ size_t server_prompt_cache::write_through(const server_prompt & prompt, int n_to
 }
 
 // open the group store over the cache directory, for this model. Called once at startup when
-// --cache-group-tokens is set; a store that cannot be opened is a logged failure and write-through stays on
+// --cache-tier-group-tokens is set; a store that cannot be opened is a logged failure and write-through stays on
 // the whole-state path - a server that refuses to start over a missing pack directory is the worse failure
 bool server_prompt_cache::open_packs(std::string & err) {
     if (disk_dir.empty() || group_tokens <= 0) {
-        err = "row groups need a cache directory (--slot-save-path) and a positive --cache-group-tokens";
+        err = "row groups need a cache directory (--slot-save-path) and a positive --cache-tier-group-tokens";
         return false;
     }
 
@@ -4331,14 +4331,14 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     // the cadence: the rows go to the store every pass and are never rewritten, while a record's non-row state is
-    // rewritten whole by every pass. A pass short of --cache-record-tokens stages only its rows (the chunk path:
+    // rewritten whole by every pass. A pass short of --cache-tier-record-tokens stages only its rows (the chunk path:
     // no record, no checkpoint states) and the record that names them comes at the next cadence point
     if (!tail && record_tokens > 0 && rec != nullptr &&
         (int64_t) n_groups * group_tokens - rec->n_recorded < (int64_t) record_tokens) {
         chunk = true;
     }
 
-    // [wear] --cache-chunk-tokens: a chunk is a second copy of rows the record that follows would name anyway, so
+    // [wear] --cache-tier-chunk-tokens: a chunk is a second copy of rows the record that follows would name anyway, so
     // a conversation too short to be worth two writes, or one the operator never wants chunked, is written once.
     // Turned off here rather than at the caller so the record that replaces it still names every window
     if (chunk && (chunk_tokens == 0 || (chunk_tokens > 0 && n_tokens < chunk_tokens))) {
@@ -4346,7 +4346,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
         n_groups = n_groups_all;
     }
 
-    // [stage-cap] --cache-wt-stage-mib: a deep conversation's windows are gigabytes, and every byte of them is a copy
+    // [stage-cap] --cache-tier-wt-stage-mib: a deep conversation's windows are gigabytes, and every byte of them is a copy
     // on the server thread with the batch waiting. A capped pass walks fewer windows and leaves the rest as the next
     // pass's backlog; the record it writes is priced as before, since the checkpoint states dominate it.
     if (!tail && wt_stage_cap > 0 && n_groups > (int) groups.size()) {
@@ -4361,7 +4361,7 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
             const int n_new = n_groups - (int) groups.size();
             if (fit < n_new) {
                 n_groups = (int) groups.size() + fit;
-                SRV_INF(" - L2: write-through walks %d of %d window(s) this pass: --cache-wt-stage-mib caps it at %.3f MiB\n",
+                SRV_INF(" - L2: write-through walks %d of %d window(s) this pass: --cache-tier-wt-stage-mib caps it at %.3f MiB\n",
                         fit, n_new, (double) wt_stage_cap / (1024.0 * 1024.0));
             }
         }
@@ -4882,7 +4882,7 @@ bool server_prompt_cache::adopt_disk_copy(const server_prompt & prompt, int n_wr
             // it did not compute, so a snapshot continuing from it could name another conversation's rows - the
             // eviction writes the whole state instead. The restore side reads these records fine
             //
-            // [wear] with --cache-record-at-tip the reply-end record already covers this prompt to its tip (the
+            // [wear] with --cache-tier-record-at-tip the reply-end record already covers this prompt to its tip (the
             // length check above is the whole prompt, and the tail section carries the rows past the last window),
             // so the release has nothing left to write: the entry's group list is the one the tier computed for the
             // very prompt being saved here
@@ -6691,10 +6691,10 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
         std::vector<cache_group_dst> dsts;
         std::vector<std::shared_ptr<common_prompt_checkpoint>> got;
 
-        // [shard] over the network a record brings its deepest --cache-peer-ckpt named states only: a turn that
+        // [shard] over the network a record brings its deepest --cache-tier-peer-ckpt named states only: a turn that
         // continues the conversation resumes at the tip, and each state left behind is ~125 MiB on the wire
         int64_t remote_floor = -1;
-        // [shard] --cache-peer-ckpt-lcp: a request that leaves the record below its tip resumes at the deepest
+        // [shard] --cache-tier-peer-ckpt-lcp: a request that leaves the record below its tip resumes at the deepest
         // state at or below where it leaves, as a local restore would; those are the states fetched
         std::set<int64_t> remote_keep;
         bool              remote_lcp = false;
@@ -7504,7 +7504,7 @@ void server_prompt_cache::install_seat_cursor(std::list<server_prompt_cache_stat
 
     // a record read from a peer's directory names that peer's groups: installed here, but never carried into a
     // record of ours
-    // [shard] except under --cache-peer-forward, where that peer stays the writer and the list is its groups
+    // [shard] except under --cache-tier-peer-forward, where that peer stays the writer and the list is its groups
     if (it->from_peer && forward_of(it->prompt).empty()) {
         loaded_from_peer    = true;
         loaded_groups.clear();
@@ -9428,7 +9428,7 @@ void server_prompt_cache::refresh_peers_for(const server_tokens & tokens_new, co
             [&](const std::string & d) { return cache_vfs_base(d) == owner_hint; });
 
     if (!owner_hint.empty() && !hinted) {
-        SRV_WRN(" - L2: X-Cache-Owner %s is not a --cache-peer-url of this box\n", owner_hint.c_str());
+        SRV_WRN(" - L2: X-Cache-Owner %s is not a --cache-tier-peer-url of this box\n", owner_hint.c_str());
     }
 
     // the rate limit comes first: a burst of requests must not pay even for the comparison below
@@ -9636,7 +9636,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.preamble_pin        =*/ prompt.preamble_pin,
             /*.turn_start_n_tokens =*/ prompt.turn_start_n_tokens,
             /*.deep_reuse          =*/ prompt.deep_reuse,
-            // [shard] --cache-peer-whole: the entry keeps its owner, so its eviction is forwarded, not written here
+            // [shard] --cache-tier-peer-whole: the entry keeps its owner, so its eviction is forwarded, not written here
             /*.owner               =*/ peer_whole ? prompt.owner : std::string(),
         },
         /*.data        =*/ {
@@ -10008,7 +10008,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
         return true;
     }
 
-    // the upstream disk cache (--cache-disk-path) is refused at startup in this fork, so `disk` stays null here
+    // the upstream disk cache (--cache-disk) is refused at startup in this fork, so `disk` stays null here
     const float f_keep = prompt.tokens.size() > 0 ? float(lcp) / prompt.tokens.size() : -1.0f;
     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
@@ -10724,7 +10724,7 @@ static bool l2_forward_send(const std::string & owner, l2_fwd_body & body, std::
     return true;
 }
 
-// [shard] --cache-peer-fallback: a seat whose forward failed for good is handed to the loop, which makes this box the
+// [shard] --cache-tier-peer-fallback: a seat whose forward failed for good is handed to the loop, which makes this box the
 // conversation's owner and writes it here. A 409 is the owner asking for windows it lacks: the first is answered by a
 // resend, the second in a row falls back
 void server_prompt_cache::fwd_failed(const l2_write_job & job) {
@@ -10781,7 +10781,7 @@ void server_prompt_cache::l2_forward_rows(l2_write_job & job) {
         return;
     }
 
-    // [shard] --cache-peer-forward-batch-mib: bodies of at most that much, so the owner holds one batch at a time
+    // [shard] --cache-tier-peer-forward-batch-mib: bodies of at most that much, so the owner holds one batch at a time
     size_t at = 0;
 
     while (at < job.new_groups.size()) {
@@ -10860,7 +10860,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
     std::string err;
     size_t      sent_ahead = 0;
 
-    // [shard] --cache-peer-forward-batch-mib: the states go ahead in bodies of their own and the record follows
+    // [shard] --cache-tier-peer-forward-batch-mib: the states go ahead in bodies of their own and the record follows
     // alone. A state the owner took and a record it then refused is a state no record names, which it never punches
     if (fwd_batch_bytes > 0) {
         size_t at = 0;
@@ -10922,7 +10922,7 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
             (body.bytes - bytes.size()) / (1024.0 * 1024.0));
 }
 
-// the owner's side, on the --cache-serve thread. The groups go to the stores (deduped), the record lands beside this
+// the owner's side, on the --cache-tier-serve thread. The groups go to the stores (deduped), the record lands beside this
 // box's own, and the loop indexes it as a record of its own at its next pass
 int server_prompt_cache::ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read,
                                 std::string & reply) {

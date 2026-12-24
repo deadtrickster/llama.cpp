@@ -47,7 +47,7 @@ struct server_prompt {
     // lands on it. kept here because checkpoints themselves are shared and immutable
     std::vector<int64_t> pinned_n_tokens;
 
-    // the one preamble pin (--cache-pin-preamble): a pinned depth is a state the thinning may never take, so a
+    // the one preamble pin (--cache-tier-pin-preamble): a pinned depth is a state the thinning may never take, so a
     // conversation that took one per turn would hold one full state per turn. Replaced only by a strictly
     // lower depth, which is the shared prefix of the conversation getting shorter
     int64_t preamble_pin = -1;
@@ -62,7 +62,7 @@ struct server_prompt {
     bool deep_reuse = false;
 
     // [shard] the directory of the box whose records this conversation was restored from, when that is another
-    // box: with --cache-peer-forward it stays the conversation's writer. "" = this box writes it
+    // box: with --cache-tier-peer-forward it stays the conversation's writer. "" = this box writes it
     std::string owner;
 
     // [ram-first] the last request on this conversation asked for batch/background priority
@@ -169,7 +169,7 @@ struct server_prompt_cache_state {
     std::vector<cache_group_id> spilled_ckpt_named;
     std::vector<cache_group_id> ckpt_groups;
 
-    // [wear] states a superseded record of this conversation named, held for it by --cache-ckpt-trail-keep. The
+    // [wear] states a superseded record of this conversation named, held for it by --cache-tier-ckpt-trail-keep. The
     // successor's own record does not name them (its trail is chosen from its own tip), so without this the punch
     // takes the bytes and the next record re-writes them to name the same depth. Dropped the moment a record names
     // a depth itself, and released with the entry
@@ -190,7 +190,7 @@ struct server_prompt_cache_state {
     common_state_buf            drft_tail;
     bool                        spilled_drft_tail = false;
 
-    // [wear] the row groups a superseded record of this conversation named, held for it by --cache-wt-trail-keep. A
+    // [wear] the row groups a superseded record of this conversation named, held for it by --cache-tier-wt-trail-keep. A
     // whole-state successor covers those rows in its own file and names no list, so without this the punch takes
     // them and the seat's own cursor - which still names them - re-extracts every window from its KV. Released when
     // the entry leaves, and replaced by the next supersession: the lists are nested prefixes, so the longest one
@@ -286,12 +286,12 @@ struct server_prompt_cache_state {
     }
 };
 
-// the write-through permit used when --cache-wt-permit-mib is 0: RAM/128, clamped to 128 MiB..1 GiB
+// the write-through permit used when --cache-tier-wt-permit-mib is 0: RAM/128, clamped to 128 MiB..1 GiB
 size_t server_prompt_cache_wt_permit_default();
 
 // [near-superseded] what the startup scan would make of the records already on disk, per directory. Read-only: a
 // header is read for the tokens it names and nothing is opened for writing - the tool behind
-// --cache-near-superseded-report, which is how a box measures the rule before its files can be reaped
+// --cache-tier-near-superseded-report, which is how a box measures the rule before its files can be reaped
 struct l2_near_superseded_dir {
     std::string dir;
     size_t files       = 0; // records scanned, and the bytes they hold
@@ -321,7 +321,7 @@ bool l2_same_directory(const std::string & a, const std::string & b);
 // predicate because the loader and POST /v1/cache/probe must not disagree about the same entry
 bool l2_keep_candidate(size_t entry_tokens, int lcp, int restorable, bool state_recurrent);
 
-// the state capture flags a --cache-state-dtype value asks for. A read needs none of it - every blob names its own
+// the state capture flags a --cache-tier-state-dtype value asks for. A read needs none of it - every blob names its own
 // dtype - but the size a write prices has to be priced with the flags it is written with, so both sides come here
 llama_state_seq_flags server_state_flags(common_cache_state_dtype dtype,
         llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE);
@@ -558,7 +558,7 @@ struct server_prompt_cache {
         return peer_forward && cache_vfs_remote(prompt.owner) ? prompt.owner : std::string();
     }
     // [wear] the newest checkpoint depth whose state the store holds for this conversation, where
-    // --cache-ckpt-tokens counts from
+    // --cache-tier-ckpt-tokens counts from
     int stored_ckpt_depth(const server_prompt & prompt) const;
 
     //
@@ -574,7 +574,7 @@ struct server_prompt_cache {
     std::atomic<uint64_t> wear_forwarded{0};
 
     //
-    // [tip] tip records under a disk-write budget (--cache-tip-records). The budget counts every byte the tier
+    // [tip] tip records under a disk-write budget (--cache-tier-tip-records). The budget counts every byte the tier
     // wrote or forwarded in the last tip_window_us, so a tip record only spends what the other triggers left
     //
     bool    tip_records       = false;
@@ -771,7 +771,7 @@ struct server_prompt_cache {
     std::string model_key = "unknown";
 
     // [shard] other keys this model's records and packs were written under: read, superseded and reaped like the
-    // key's own, never written. The path key, under --cache-model-key content
+    // key's own, never written. The path key, under --cache-tier-model-key content
     std::vector<std::string> model_key_aliases;
 
     // the record-name prefix `name` starts with: `prefix` (this key's) or an alias's, "" when neither
@@ -784,18 +784,18 @@ struct server_prompt_cache {
     // [shard] how many named checkpoint states a restore over the network fetches, deepest first. -1 = all
     int32_t peer_ckpt_max = 1;
 
-    // [shard] --cache-peer-ckpt-lcp: the states fetched are the ones at or below the request's divergence
+    // [shard] --cache-tier-peer-ckpt-lcp: the states fetched are the ones at or below the request's divergence
     bool peer_ckpt_lcp = false;
 
-    // [shard] --cache-peer-whole: whole-state records (no row groups) follow the shard rules too - forward to the
+    // [shard] --cache-tier-peer-whole: whole-state records (no row groups) follow the shard rules too - forward to the
     // owner, takeover release, divergence-picked states on a staged fetch
     bool peer_whole = false;
 
-    // [shard] --cache-peer-fallback: a forward the owner does not take makes this box the owner
+    // [shard] --cache-tier-peer-fallback: a forward the owner does not take makes this box the owner
     bool        peer_fallback = false;
-    // [shard] --cache-peer-forward-batch-mib: the most a forwarded body carries besides its record (0 = no cap)
+    // [shard] --cache-tier-peer-forward-batch-mib: the most a forwarded body carries besides its record (0 = no cap)
     size_t      fwd_batch_bytes = 0;
-    // [shard] this box's first --cache-serve URL: what X-Cache-Owner-Now names
+    // [shard] this box's first --cache-tier-serve URL: what X-Cache-Owner-Now names
     std::string serve_url;
 
     // [shard] seats whose forward failed for good and entries to write here instead (loop only)
@@ -836,11 +836,11 @@ struct server_prompt_cache {
     size_t  wt_permit_bytes = 0;
     size_t  wt_staged_bytes = 0;
 
-    // [stage-cap] --cache-wt-stage-mib: the most row bytes one pass walks. A snapshot's rows are copied on the
+    // [stage-cap] --cache-tier-wt-stage-mib: the most row bytes one pass walks. A snapshot's rows are copied on the
     // server thread, so a pass that would walk GBs of them holds the batch for that long; 0 = no cap
     size_t wt_stage_cap = 0;
 
-    // `--cache-wt-tokens -1`: the boundary comes from this model's sizes, not from a constant. A snapshot's rows
+    // `--cache-tier-wt-tokens -1`: the boundary comes from this model's sizes, not from a constant. A snapshot's rows
     // are written once (the group list is the cursor) but its non-row state is rewritten at every boundary, so
     // the cadence that pays is where a span's rows are WT_AUTO_RATIO times the record's own bytes. Groups only.
     bool wt_auto = false;
@@ -860,35 +860,35 @@ struct server_prompt_cache {
 
     // [hold-tip] a conversation's newest prompt-end and reply-end state stays in RAM: no record is written at the end
     // of a turn, the release keeps the state as a resident entry, and the write happens when it leaves RAM - an
-    // eviction, the idle clock, an unload or a shutdown. A newer turn whose prompt extends the entry (--cache-respell)
+    // eviction, the idle clock, an unload or a shutdown. A newer turn whose prompt extends the entry (--cache-tier-respell)
     // replaces it there, so the state the turn wrote is never written at all. Needs the RAM tier: without it there is
     // nowhere to hold one and every write happens as before
     bool hold_tip = false;
 
     // [wear] a conversation the disk already covers is released with only the rows past its record, and not at all
     // when the record is already as long. Off: the release copies the state whole however much of it is on disk,
-    // which is what a tier that evicts it later writes out whole again (--cache-covered-release)
+    // which is what a tier that evicts it later writes out whole again (--cache-tier-covered-release)
     bool covered_release = true;
     // [wear] an entry written from RAM is split into the row groups a seat would write and deduped against the packs
-    // (--cache-spill-grouped). The live contexts describe the blob's layout; asked on the server thread, null asleep
+    // (--cache-tier-spill-grouped). The live contexts describe the blob's layout; asked on the server thread, null asleep
     bool spill_grouped = true;
     std::function<llama_context *(bool dft)> split_ctx;
 
-    // [wear] how long a write-through record waits before its write starts (--cache-wt-delay, in ms). A newer
+    // [wear] how long a write-through record waits before its write starts (--cache-tier-wt-delay, in ms). A newer
     // record of the same conversation replaces the waiting one and restarts the clock; an eviction or a shutdown
     // writes it at once through its own path. 0 = write as soon as the boundary is crossed, as before
     int32_t wt_delay_ms = 0;
 
-    // [wear] the shortest prompt that is worth chunking (--cache-chunk-tokens). A chunk is rows a record names
+    // [wear] the shortest prompt that is worth chunking (--cache-tier-chunk-tokens). A chunk is rows a record names
     // anyway, so below this size it is a second copy of a conversation that fits in one record. -1 = no
     // threshold, 0 = never chunk, N = chunk only for a prompt of at least N tokens
     int32_t chunk_tokens = -1;
 
     // [wear] the safety net: a conversation idle for this long, and not on the disk, is written down
-    // (--cache-idle-write-seconds). 0 = off
+    // (--cache-tier-idle-write-seconds). 0 = off
     int32_t idle_write_ms = 0;
 
-    // [ram-first] see --cache-ram-first. The RAM tier keeps its entries and the disk is written by the
+    // [ram-first] see --cache-tier-ram-first. The RAM tier keeps its entries and the disk is written by the
     // periodic checkpointer, before an eviction from RAM, and at shutdown; batch stays in RAM unless asked
     bool    ram_first              = false;
     int64_t disk_interval_ms       = 0;
@@ -932,7 +932,7 @@ struct server_prompt_cache {
     server_prompt_cache_state * readopt(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft);
 
     // [wear] how often a new checkpoint STATE may be written past the deepest one the conversation already holds
-    // (--cache-ckpt-tokens). -1 = with every record, 0 = only at eviction, N = at most every N tokens
+    // (--cache-tier-ckpt-tokens). -1 = with every record, 0 = only at eviction, N = at most every N tokens
     int32_t ckpt_tokens = -1;
 
     // the cadence until the first grouped snapshot prices it, and the ratio the price is set at
@@ -941,7 +941,7 @@ struct server_prompt_cache {
 
     // the row-group window, in tokens. With it set, a write-through snapshot appends the groups of positions it
     // does not already have on disk to append-only packs beside the spill files, and its record names those
-    // groups instead of carrying a copy of the whole state. 0 = off. Set by --cache-group-tokens
+    // groups instead of carrying a copy of the whole state. 0 = off. Set by --cache-tier-group-tokens
     int32_t group_tokens = 0;
 
     // directories another replica writes for this same model: read on a local miss, never written, punched or
@@ -968,7 +968,7 @@ struct server_prompt_cache {
     // open the peers' stores if they are not open at all, for the paths that do not refresh
     void open_peers();
 
-    // how often a prefix lookup that misses may re-list the peers' directories, in ms (--cache-peer-refresh-ms). 0 = the peers are listed once, at startup
+    // how often a prefix lookup that misses may re-list the peers' directories, in ms (--cache-tier-peer-refresh-ms). 0 = the peers are listed once, at startup
     int32_t peer_refresh_ms = 0;
 
     // re-list the peers' directories: index the records written since the last listing, drop the views whose file
@@ -989,7 +989,7 @@ struct server_prompt_cache {
     };
 
     // the distance past the newest record that makes another one worth writing, in tokens. 0 = every pass. Set
-    // by --cache-record-tokens: the rows are written once, the record's non-row state is not
+    // by --cache-tier-record-tokens: the rows are written once, the record's non-row state is not
     int32_t record_tokens = 0;
 
     // the group store, opened by open_packs() when the window and the disk tier are both set. Null when the
@@ -1105,18 +1105,18 @@ struct server_prompt_cache {
     int    spill_ckpt_max   = 8;
 
     // [cache-trail] carry the checkpoint states the local store lacks too, not only name the ones it holds
-    // (--cache-carry-ckpt-trail). Without it a record keeps the newest state alone, and a replica's own store
+    // (--cache-tier-carry-ckpt-trail). Without it a record keeps the newest state alone, and a replica's own store
     // is empty of the trail a peer brought, so the next hop has no state below the divergence to resume from
     bool carry_ckpt_trail = false;
 
-    // [budget] whether the ceiling may take a resume point no record gives back (--cache-shed-unwritten-ckpt)
+    // [budget] whether the ceiling may take a resume point no record gives back (--cache-tier-shed-unwritten-ckpt)
     bool shed_unwritten = false;
 
     // [wear] how many of a superseded record's checkpoint states the successor holds for it (0 = none). See
     // server_prompt_cache_state::ckpt_trail
     int32_t ckpt_trail_keep = 0;
 
-    // [wear] a closed --cache-ckpt-tokens gate names the states the store holds instead of dropping the trail
+    // [wear] a closed --cache-tier-ckpt-tokens gate names the states the store holds instead of dropping the trail
     bool ckpt_interval_names = true;
 
     // [wear] how many row groups of a superseded record the successor holds for it (0 = none). See
@@ -1139,7 +1139,7 @@ struct server_prompt_cache {
     // promise a reader prices in advance; --checkpoint-min-step when the grid is off
     int32_t ckpt_band_tokens = 0;
 
-    // [cache-ladder] whether the shedding rung leaves the entry its MTP draft state (--cache-degrade-keep-draft).
+    // [cache-ladder] whether the shedding rung leaves the entry its MTP draft state (--cache-tier-degrade-keep-draft).
     // With it the entry spills instead, which keeps the draft in its record and costs the RAM the spill frees
     bool degrade_keep_draft = true;
 
@@ -1159,7 +1159,7 @@ struct server_prompt_cache {
 
     // [budget] the rung past it, and the only one that costs a resume point: the checkpoint states no record can
     // give back, from an entry whose record is already on disk. The conversation still restores, at its tip or at
-    // the nearest depth a record names; it is gated on --cache-shed-unwritten-ckpt and stays off by default
+    // the nearest depth a record names; it is gated on --cache-tier-shed-unwritten-ckpt and stays off by default
     bool shed_unwritten_ckpt();
 
     // [budget] the cheapest rung of all: the RAM of the entries whose record already holds them is a copy of a
@@ -1170,7 +1170,7 @@ struct server_prompt_cache {
     // make room in the RAM tier for `need` more bytes, by the rungs in the order they cost: the RAM of an entry a
     // record already holds (a read at the next restore, no fidelity, no write), then a rung of fidelity off a
     // resident entry, then the LRU resident entry to disk, then the checkpoint copies a spent entry's record already
-    // has, and last - with --cache-shed-unwritten-ckpt - the resume points no record carries. false = nothing was
+    // has, and last - with --cache-tier-shed-unwritten-ckpt - the resume points no record carries. false = nothing was
     // freed: the caller is over the limit with no way down
     bool make_room(size_t need);
 
@@ -1424,7 +1424,7 @@ struct server_prompt_cache {
     // alternative is throwing the whole cache away
     void spill_all();
 
-    // write every resident entry through to disk, unconditionally: the periodic --cache-spill-seconds safety
+    // write every resident entry through to disk, unconditionally: the periodic --cache-tier-spill-seconds safety
     // net against power loss. activity orders eviction, not the mirror
     void mirror_resident();
 

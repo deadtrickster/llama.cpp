@@ -194,7 +194,7 @@ def test_restored_conversation_survives_a_crash(tmp_path):
 # such an entry brings no draft, and a draft's rows are only ever written by decoding the tokens they stand for,
 # so nothing rebuilds the ones below a restored target: production pairs every collapse it logs with a
 # "draft 0.0" record and then reads 0.000 acceptance for hundreds of windows. Two halves answer it - the rung
-# keeps the draft by default (--cache-degrade-keep-draft), and a seat that is restored without one stops drafting
+# keeps the draft by default (--cache-tier-degrade-keep-draft), and a seat that is restored without one stops drafting
 # for that sequence instead of proposing over the hole, keeping the restore itself.
 
 MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
@@ -208,7 +208,7 @@ def make_spec_server(cache_dir: str, log_path: str, cache_ram_mib: int, keep_dra
     server.temperature = 0.0
     server.cache_ram = cache_ram_mib
     server.slot_save_path = cache_dir
-    server.cache_disk = 1024
+    server.cache_tier_disk_mib = 1024
     server.fa = "off"
     server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
     server.spec_type = "draft-simple"
@@ -329,8 +329,8 @@ def test_record_with_draft_restored_by_a_new_process_still_speculates(tmp_path):
         f"the restored record left the draft unable to propose anything accepted: {t2}")
 
 
-# The other half, on the model production runs: an MTP draft, whole-state records (--cache-group-tokens 0), and
-# a record written on a box that does give its draft up for RAM (--no-cache-degrade-keep-draft, the old rung).
+# The other half, on the model production runs: an MTP draft, whole-state records (--cache-tier-group-tokens 0), and
+# a record written on a box that does give its draft up for RAM (--no-cache-tier-degrade-keep-draft, the old rung).
 # Restoring that record keeps the conversation - the restore is what the cache is for - and drafts nothing for
 # the sequence, because every proposal over the hole in its draft KV would be rejected.
 
@@ -344,7 +344,7 @@ def make_mtp_server(cache_dir: str, log_path: str, keep_draft: bool) -> ServerPr
     server.cache_group_tokens = 0  # whole-state records, which is what the ladder's rung hits
     server.cache_degrade_keep_draft = keep_draft
     server.slot_save_path = cache_dir
-    server.cache_disk = 1024
+    server.cache_tier_disk_mib = 1024
     server.spec_type = "draft-mtp"
     server.n_predict = 64
     server.temperature = 0.0

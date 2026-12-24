@@ -8,7 +8,7 @@ import pytest
 from utils import *
 
 # [shard] one owner box writes a conversation; another box restores it by streaming the owner's records over HTTP
-# into memory, writes nothing of it to its own disk, and with --cache-peer-forward sends its later records back to
+# into memory, writes nothing of it to its own disk, and with --cache-tier-peer-forward sends its later records back to
 # the owner. Plus the content model key, which lets a copy of the model at another path read the same records.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
@@ -48,7 +48,7 @@ def make_server(cache_dir: str, log: str, extra: list[str] | None = None, model:
     sp.n_predict = 4
     sp.cache_ram = 16
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.log_path = log
@@ -112,12 +112,12 @@ def test_reader_restores_from_owner_and_writes_nothing(tmp_path):
     assert ref["timings"]["cache_n"] > 0, f"the owner did not restore its own record: {ref['timings']}"
 
     port = free_port()
-    owner = make_server(owner_dir, str(tmp_path / "owner.log"), ["--cache-serve", f"127.0.0.1:{port}"])
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"), ["--cache-tier-serve", f"127.0.0.1:{port}"])
     owner.start()
     before = payload_files(owner_dir)
     try:
         reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"])
+                             ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward"])
         reader.start()
         try:
             got = complete(reader, PROMPT)
@@ -145,11 +145,11 @@ def test_reader_forwards_its_records_to_the_owner(tmp_path):
 
     port = free_port()
     owner = make_server(owner_dir, str(tmp_path / "owner.log"),
-                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+                        ["--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve-ingest"])
     owner.start()
     try:
         reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"])
+                             ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward"])
         reader.start()
         try:
             first = complete(reader, PROMPT)
@@ -189,7 +189,7 @@ def test_content_key_reads_a_copy_and_the_path_key(tmp_path):
     path_records = records(d)
 
     # the same records under the content key: the path key is an alias, read and restored
-    server = make_server(d, str(tmp_path / "c1.log"), ["--cache-model-key", "content"])
+    server = make_server(d, str(tmp_path / "c1.log"), ["--cache-tier-model-key", "content"])
     server.start()
     try:
         got = complete(server, PROMPT)
@@ -205,7 +205,7 @@ def test_content_key_reads_a_copy_and_the_path_key(tmp_path):
     assert len(records(d)) > len(path_records) or any(r not in path_records for r in records(d)), \
         "no record was written under the content key"
 
-    server = make_server(d, str(tmp_path / "c2.log"), ["--cache-model-key", "content"], model=copy)
+    server = make_server(d, str(tmp_path / "c2.log"), ["--cache-tier-model-key", "content"], model=copy)
     server.start()
     try:
         got2 = complete(server, PROMPT)
@@ -234,8 +234,8 @@ TURNS = [PROMPT + " " + ("And then? " * i) for i in range(1, 6)]
 def run_turns(tmp_path, name: str, extra: list[str], idle_s: float = 1.5) -> str:
     d = str(tmp_path / name)
     log = str(tmp_path / f"{name}.log")
-    # a record per --cache-record-tokens: the reply-end write of a short turn is rows only, the case tips fix
-    server = make_server(d, log, ["--cache-record-tokens", "1024"] + extra)
+    # a record per --cache-tier-record-tokens: the reply-end write of a short turn is rows only, the case tips fix
+    server = make_server(d, log, ["--cache-tier-record-tokens", "1024"] + extra)
     server.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50"}
     server.start()
     try:
@@ -252,8 +252,8 @@ def run_turns(tmp_path, name: str, extra: list[str], idle_s: float = 1.5) -> str
 
 def test_tip_records_follow_the_budget(tmp_path):
     off = run_turns(tmp_path, "off", [])
-    on = run_turns(tmp_path, "on", ["--cache-tip-records", "--cache-tip-budget-mib", "64"])
-    tight = run_turns(tmp_path, "tight", ["--cache-tip-records", "--cache-tip-budget-mib", "1"])
+    on = run_turns(tmp_path, "on", ["--cache-tier-tip-records", "--cache-tier-tip-budget-mib", "64"])
+    tight = run_turns(tmp_path, "tight", ["--cache-tier-tip-records", "--cache-tier-tip-budget-mib", "1"])
 
     assert wear_mib(off, "tip") == 0.0
     assert wear_mib(on, "tip") > 0.0, "no tip record under a budget with room"
@@ -264,8 +264,8 @@ def test_tip_records_follow_the_budget(tmp_path):
 
 def test_idle_seated_conversation_gets_a_tip_record(tmp_path):
     # the reply-end tips run out of a 1 MiB budget; once its 1 s window has passed, the idle seat gets its tip
-    log = run_turns(tmp_path, "idle", ["--cache-tip-records", "--cache-tip-idle-s", "1", "--cache-tip-budget-mib", "1",
-                                       "--cache-tip-window-s", "1"], idle_s=3.0)
+    log = run_turns(tmp_path, "idle", ["--cache-tier-tip-records", "--cache-tier-tip-idle-s", "1", "--cache-tier-tip-budget-mib", "1",
+                                       "--cache-tier-tip-window-s", "1"], idle_s=3.0)
     assert "tip record refused" in log
     assert "tip record of an idle conversation" in log
 
@@ -279,11 +279,11 @@ def test_takeover_moves_the_writer_and_releases_the_old_copy(tmp_path):
 
     port = free_port()
     owner = make_server(owner_dir, str(tmp_path / "owner.log"),
-                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+                        ["--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve-ingest"])
     owner.start()
     try:
         new = make_server(new_dir, str(tmp_path / "new.log"),
-                          ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"])
+                          ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward"])
         new.start()
         try:
             res = new.make_request("POST", "/completion", data={
@@ -315,12 +315,12 @@ def serve_and_read(tmp_path, owner_dir: str, reader_dir: str, owner_extra: list[
     port = free_port()
     serve = []
     for i in range(ports):
-        serve += ["--cache-serve", f"127.0.0.{i + 1}:{port}"]
+        serve += ["--cache-tier-serve", f"127.0.0.{i + 1}:{port}"]
     owner = make_server(owner_dir, str(tmp_path / "owner.log"), serve + owner_extra)
     owner.start()
     try:
         reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"] + reader_extra)
+                             ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward"] + reader_extra)
         reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50"}
         reader.start()
         try:
@@ -348,8 +348,8 @@ def test_wire_zstd_restores_the_same_state(tmp_path, owner_z, reader_z):
     ref = own_reference(tmp_path, owner_dir, PROMPT)
 
     got = serve_and_read(tmp_path, owner_dir, reader_dir,
-                         ["--cache-wire-zstd"] if owner_z else [],
-                         (["--cache-wire-zstd"] if reader_z else []) + ["--cache-peer-streams", "4"], [PROMPT])[0]
+                         ["--cache-tier-wire-zstd"] if owner_z else [],
+                         (["--cache-tier-wire-zstd"] if reader_z else []) + ["--cache-tier-peer-streams", "4"], [PROMPT])[0]
 
     assert got["timings"]["cache_n"] > 0, f"the reader did not restore from the owner: {got['timings']}"
     assert got["content"] == ref["content"]
@@ -373,12 +373,12 @@ def test_striped_fetch_uses_every_path_and_survives_a_dead_one(tmp_path):
     dead = free_port()
     alt = f"http://127.0.0.1:{port},http://127.0.0.2:{port},http://127.0.0.3:{dead}"
     owner = make_server(owner_dir, str(tmp_path / "owner.log"),
-                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve", f"127.0.0.2:{port}", "--cache-wire-zstd"])
+                        ["--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve", f"127.0.0.2:{port}", "--cache-tier-wire-zstd"])
     owner.start()
     try:
         reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward", "--cache-wire-zstd",
-                              "--cache-peer-streams", "4", "--cache-peer-alt", alt])
+                             ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward", "--cache-tier-wire-zstd",
+                              "--cache-tier-peer-streams", "4", "--cache-tier-peer-alt", alt])
         reader.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_WEAR_LOG_MS": "50", "LLAMA_SERVER_L2_READ_DEPTH": "8"}
         reader.start()
         try:
@@ -410,11 +410,11 @@ def test_fallback_writes_here_when_the_owner_is_gone(tmp_path):
 
     port = free_port()
     owner = make_server(owner_dir, str(tmp_path / "owner.log"),
-                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+                        ["--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve-ingest"])
     owner.start()
     reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                         ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward",
-                          "--cache-peer-fallback", "--cache-serve", f"127.0.0.1:{free_port()}"])
+                         ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward",
+                          "--cache-tier-peer-fallback", "--cache-tier-serve", f"127.0.0.1:{free_port()}"])
     reader.start()
     try:
         first = complete(reader, PROMPT)
@@ -458,12 +458,12 @@ def test_forward_in_batches_lands_the_same(tmp_path):
 
     port = free_port()
     owner = make_server(owner_dir, str(tmp_path / "owner.log"),
-                        ["--cache-serve", f"127.0.0.1:{port}", "--cache-serve-ingest"])
+                        ["--cache-tier-serve", f"127.0.0.1:{port}", "--cache-tier-serve-ingest"])
     owner.start()
     try:
         reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward",
-                              "--cache-peer-forward-batch-mib", "1"])
+                             ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward",
+                              "--cache-tier-peer-forward-batch-mib", "1"])
         reader.start()
         try:
             complete(reader, PROMPT)
@@ -500,7 +500,7 @@ BRANCH = PROMPT + MORE + " Suddenly it began to rain"
 def test_network_restore_fetches_the_state_below_the_divergence(tmp_path, lcp_flag):
     owner_dir = str(tmp_path / "owner")
     reader_dir = str(tmp_path / "reader")
-    server = make_server(owner_dir, str(tmp_path / "w.log"), ["--cache-ckpt-tokens", "16"])
+    server = make_server(owner_dir, str(tmp_path / "w.log"), ["--cache-tier-ckpt-tokens", "16"])
     server.start()
     try:
         complete(server, PROMPT)
@@ -510,7 +510,7 @@ def test_network_restore_fetches_the_state_below_the_divergence(tmp_path, lcp_fl
         server.stop()
 
     got = serve_and_read(tmp_path, owner_dir, reader_dir, [],
-                         ["--cache-peer-ckpt", "1"] + (["--cache-peer-ckpt-lcp"] if lcp_flag else []), [BRANCH])[0]
+                         ["--cache-tier-peer-ckpt", "1"] + (["--cache-tier-peer-ckpt-lcp"] if lcp_flag else []), [BRANCH])[0]
     log = log_text(str(tmp_path / "reader.log"))
     if lcp_flag:
         m = re.search(r"the request leaves this (\d+)-token record at (\d+): fetching (\d+) checkpoint state\(s\), deepest at (-?\d+)", log)

@@ -6,8 +6,8 @@ import pytest
 from utils import *
 
 # A hybrid model resumes only where a state was taken. Three restore costs that buy nothing:
-# a match a few tokens deep that reads whole states (--cache-restore-min-tokens), a restore below the tip that
-# reads every state the record names when one is used (--cache-restore-ckpt-lcp), and a cache_prompt:false request
+# a match a few tokens deep that reads whole states (--cache-tier-restore-min-tokens), a restore below the tip that
+# reads every state the record names when one is used (--cache-tier-restore-ckpt-lcp), and a cache_prompt:false request
 # that restores and writes although it prefills from the top.
 
 MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
@@ -42,7 +42,7 @@ def make_server(cache_dir: str, log: str, *args: str, **kw) -> ServerProcess:
     sp.n_predict = 8
     sp.cache_ram = 16
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.checkpoint_min_step = 32
@@ -102,7 +102,7 @@ def test_restore_min_tokens_above_the_shared_depth_prefills(tmp_path):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     out, n_pre, text = shared_preamble(cache_dir, str(tmp_path / "server.log"),
-                                       "--cache-restore-min-tokens", "400")
+                                       "--cache-tier-restore-min-tokens", "400")
     assert out["timings"]["cache_n"] < n_pre // 2, (out["timings"], n_pre)
 
 
@@ -110,7 +110,7 @@ def test_restore_min_tokens_below_the_shared_depth_still_restores(tmp_path):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     out, n_pre, _ = shared_preamble(cache_dir, str(tmp_path / "server.log"),
-                                    "--cache-restore-min-tokens", "16")
+                                    "--cache-tier-restore-min-tokens", "16")
     assert n_pre > 16
     assert out["timings"]["cache_n"] >= n_pre - 4, (out["timings"], n_pre)
 
@@ -150,7 +150,7 @@ def test_a_restore_below_the_tip_reads_two_states(tmp_path):
 
     cache_dir2 = str(tmp_path / "cache2")
     os.makedirs(cache_dir2)
-    out_all, text_all = run_branch(cache_dir2, str(tmp_path / "all.log"), "--no-cache-restore-ckpt-lcp")
+    out_all, text_all = run_branch(cache_dir2, str(tmp_path / "all.log"), "--no-cache-tier-restore-ckpt-lcp")
 
     all_counts = [int(n) for n in RESTORED.findall(text_all)]
     one_counts = [int(n) for n in RESTORED.findall(text_one)]

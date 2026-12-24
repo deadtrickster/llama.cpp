@@ -54,7 +54,7 @@ def make_server(cache_dir: str, log: str, extra: list[str] | None = None, n_ctx:
     sp.n_predict = N_PREDICT
     sp.cache_ram = 16
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.log_path = log
@@ -118,12 +118,12 @@ def peer_restore(tmp_path, owner_dir: str, reader_dir: str, owner_kw: dict, read
     port = free_port()
     owner_kw = dict(owner_kw)
     reader_kw = dict(reader_kw)
-    owner = make_server(owner_dir, str(tmp_path / "owner.log"), ["--cache-serve", f"127.0.0.1:{port}"] +
+    owner = make_server(owner_dir, str(tmp_path / "owner.log"), ["--cache-tier-serve", f"127.0.0.1:{port}"] +
                         (owner_extra or []) + owner_kw.pop("extra", []), **owner_kw)
     owner.start()
     try:
         reader = make_server(reader_dir, str(tmp_path / "reader.log"),
-                             ["--cache-peer-url", f"http://127.0.0.1:{port}", "--cache-peer-forward"] +
+                             ["--cache-tier-peer-url", f"http://127.0.0.1:{port}", "--cache-tier-peer-forward"] +
                              (reader_extra or []) + reader_kw.pop("extra", []), **reader_kw)
         reader.start()
         try:
@@ -142,7 +142,7 @@ def test_peer_restore_gives_the_owners_text_and_logprobs(tmp_path, draft):
     ref = own_restore(tmp_path, owner_dir, "own", draft=draft)
 
     got = peer_restore(tmp_path, owner_dir, reader_dir, {"draft": draft}, {"draft": draft},
-                       reader_extra=["--cache-peer-whole"])[0]
+                       reader_extra=["--cache-tier-peer-whole"])[0]
 
     assert got["timings"]["cache_n"] == ref["timings"]["cache_n"], (got["timings"], ref["timings"])
     assert got["content"] == ref["content"]
@@ -161,8 +161,8 @@ def test_whole_records_go_to_their_owner(tmp_path):
     write_record(owner_dir, str(tmp_path / "w.log"))
     before = set(records(owner_dir))
 
-    got = peer_restore(tmp_path, owner_dir, reader_dir, {}, {}, owner_extra=["--cache-serve-ingest"],
-                       reader_extra=["--cache-peer-whole"], prompts=[PROMPT, PROMPT + MORE])
+    got = peer_restore(tmp_path, owner_dir, reader_dir, {}, {}, owner_extra=["--cache-tier-serve-ingest"],
+                       reader_extra=["--cache-tier-peer-whole"], prompts=[PROMPT, PROMPT + MORE])
     assert got[0]["timings"]["cache_n"] > 0
     assert not records(reader_dir), f"the reader wrote {records(reader_dir)}"
     assert set(records(owner_dir)) - before, "no forwarded record reached the owner"
@@ -179,12 +179,12 @@ def test_whole_records_go_to_their_owner(tmp_path):
 
 
 def test_whole_records_are_written_here_without_the_flag(tmp_path):
-    # the behaviour --cache-peer-whole changes: without it a whole-state write-through ignores the owner
+    # the behaviour --cache-tier-peer-whole changes: without it a whole-state write-through ignores the owner
     owner_dir = str(tmp_path / "owner")
     reader_dir = str(tmp_path / "reader")
     write_record(owner_dir, str(tmp_path / "w.log"))
     peer_restore(tmp_path, owner_dir, reader_dir, {}, {})
-    assert records(reader_dir), "a whole-state record was forwarded without --cache-peer-whole"
+    assert records(reader_dir), "a whole-state record was forwarded without --cache-tier-peer-whole"
 
 
 # the production launcher's layout (-c 786432 --parallel 3 --parallel-max 3 --pool-static), scaled down, against a
@@ -197,7 +197,7 @@ def test_whole_records_are_written_here_without_the_flag(tmp_path):
 def test_portable_key_crosses_context_size_and_slot_count(tmp_path, owner_kw, reader_kw):
     owner_dir = str(tmp_path / "owner")
     reader_dir = str(tmp_path / "reader")
-    key = ["--cache-model-key", "portable"]
+    key = ["--cache-tier-model-key", "portable"]
 
     def kw(d):
         d = dict(d)
@@ -211,12 +211,12 @@ def test_portable_key_crosses_context_size_and_slot_count(tmp_path, owner_kw, re
 
     # the content key names the context size and the slot count, the portable key does not
     got = peer_restore(tmp_path, owner_dir, reader_dir, kw(owner_kw), kw(reader_kw),
-                       reader_extra=["--cache-peer-whole"])[0]
+                       reader_extra=["--cache-tier-peer-whole"])[0]
     assert got["timings"]["cache_n"] == ref["timings"]["cache_n"], (got["timings"], ref["timings"])
     assert got["content"] == ref["content"]
     assert probs(got) == probs(ref)
 
-    content = {**kw(reader_kw), "extra": ["--cache-model-key", "content"]}
+    content = {**kw(reader_kw), "extra": ["--cache-tier-model-key", "content"]}
     miss = peer_restore(tmp_path, owner_dir, str(tmp_path / "reader2"), kw(owner_kw), content)[0]
     assert miss["timings"]["cache_n"] == 0, "the content key matched across a layout it names"
 

@@ -262,7 +262,7 @@ struct server_task {
     std::string trace_key;
 
     // [shard] X-Cache-Owner: the base URL of the box the router says holds this conversation. A local miss lists
-    // that peer at once instead of waiting out --cache-peer-refresh-ms
+    // that peer at once instead of waiting out --cache-tier-peer-refresh-ms
     std::string cache_owner;
     // [shard] X-Cache-Takeover: 1 - become the writer of the conversation restored from that owner
     bool cache_takeover = false;

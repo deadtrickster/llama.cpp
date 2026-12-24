@@ -11,7 +11,7 @@ import pytest
 import requests
 from utils import *
 
-# Write-through by row groups: with --cache-group-tokens the rows go into append-only packs keyed by (model,
+# Write-through by row groups: with --cache-tier-group-tokens the rows go into append-only packs keyed by (model,
 # position window, hash), so a conversation sharing a prefix writes only the windows that differ. A restore
 # installs those rows back as spans and the record carries only what a span cannot, plus the rows past the last
 # whole window. These tests read the cache directory rather than the response body: the property is a file size.
@@ -66,7 +66,7 @@ def dir_bytes(cache_dir: str, prefix: str) -> int:
 
 def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
                 wt_tokens: int | None = WT_TOKENS, port: int | None = None,
-                reap_seconds: int | None = None, cache_disk: int = 256,
+                reap_seconds: int | None = None, cache_tier_disk_mib: int = 256,
                 model: str | None = None, alias: str = "qwen4exp",
                 extra_env: dict | None = None) -> ServerProcess:
     model = MODEL if model is None else model
@@ -89,7 +89,7 @@ def make_server(cache_dir: str, log: str, *, group_tokens: int | None,
     sp.n_predict = 4
     sp.cache_ram = RAM_MIB
     sp.slot_save_path = cache_dir
-    sp.cache_disk = cache_disk
+    sp.cache_tier_disk_mib = cache_tier_disk_mib
     sp.cache_reap_seconds = reap_seconds
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = group_tokens
@@ -212,7 +212,7 @@ def record_versions(cache_dir: str) -> dict:
 
 
 def test_groups_land_in_a_pack_during_prefill(tmp_path):
-    """A prefill with --cache-group-tokens set puts the rows in a pack file beside the spill files and says so
+    """A prefill with --cache-tier-group-tokens set puts the rows in a pack file beside the spill files and says so
     on the log. The check is on the file and not only the log: bytes on disk are the property under test."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -234,7 +234,7 @@ def test_groups_land_in_a_pack_during_prefill(tmp_path):
     packs = glob.glob(os.path.join(cache_dir, PACK_PREFIX + "*"))
     assert packs, \
         f"no pack file in {cache_dir} after a {timings['prompt_n']}-token prefill with " \
-        f"--cache-group-tokens {GROUP_TOKENS}; the rows went somewhere else"
+        f"--cache-tier-group-tokens {GROUP_TOKENS}; the rows went somewhere else"
     assert dir_bytes(cache_dir, PACK_PREFIX) > 0, "the pack file is empty: nothing was written to it"
 
     lines = log_lines(text, "row groups new")
@@ -299,7 +299,7 @@ def test_shared_prefix_grows_the_pack_by_the_divergent_part_only(tmp_path):
     server.stop()
 
     assert dir_bytes(off_dir, PACK_PREFIX) == 0, \
-        "--cache-group-tokens 0 wrote a pack file; the flag is not inert"
+        "--cache-tier-group-tokens 0 wrote a pack file; the flag is not inert"
 
     # the yardstick is B's whole-state record, not the directory's growth: the whole-state path erases each
     # snapshot as the next one supersedes it (release_superseded), so the directory's delta depends on whether
@@ -517,7 +517,7 @@ def test_a_reaped_conversation_gives_its_row_groups_back(tmp_path):
     os.makedirs(cache_dir)
 
     log = str(tmp_path / "server.log")
-    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, reap_seconds=1, cache_disk=0)
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, reap_seconds=1, cache_tier_disk_mib=0)
     server.start()
     try:
         answer_a = complete(server, PROMPT_A)
@@ -575,7 +575,7 @@ BOUNDARY = re.compile(r"write-through boundary set to (\d+) tokens")
 
 
 def test_the_auto_boundary_writes_through_at_a_price_this_model_sets(tmp_path):
-    """With `--cache-wt-tokens -1` (auto), a prefill writes through - in the grouped form, at a boundary priced
+    """With `--cache-tier-wt-tokens -1` (auto), a prefill writes through - in the grouped form, at a boundary priced
     from what a snapshot costs this model. It is not the default any more: since write-on-evict landed a server
     starts with write-through off (`0`), and `-1` is the flag that asks for the per-turn cadence.
 
@@ -622,13 +622,13 @@ def test_the_auto_boundary_writes_through_at_a_price_this_model_sets(tmp_path):
 
 
 def test_a_boundary_shorter_than_the_window_lands_on_the_window(tmp_path):
-    """What `--cache-wt-tokens` means once row groups are on: a snapshot names whole groups, so the shortest
+    """What `--cache-tier-wt-tokens` means once row groups are on: a snapshot names whole groups, so the shortest
     boundary that exists is one group, and a tighter number takes effect at the group.
 
-    This is the interaction the `--cache-group-tokens` default makes load-bearing: a server asking for a
+    This is the interaction the `--cache-tier-group-tokens` default makes load-bearing: a server asking for a
     snapshot every 32 tokens with the window left at its default gets one per window, not one per 32. The
     whole-state form keeps the tight boundary - unit/test_cache_writethrough.py pins that with
-    --cache-group-tokens 0.
+    --cache-tier-group-tokens 0.
     """
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -1347,7 +1347,7 @@ def test_a_reloaded_whole_state_leaves_no_cursor_the_groups_cannot_name(tmp_path
     """The cursor and the group list are one written point; a whole-state record must not break that pair.
 
     A seat writes through on a cadence measured from its cursor (wt_n_tokens): a snapshot fires once the prompt
-    has grown --cache-wt-tokens past it. Under --cache-group-tokens the rows go out as windows and the seat keeps
+    has grown --cache-tier-wt-tokens past it. Under --cache-tier-group-tokens the rows go out as windows and the seat keeps
     the list of them, so what it can name as written is where that list ends. prompt_load() set the cursor to the
     length of whatever it loaded. For a record that names its groups the two agree, because such a record covers
     whole windows plus a tail shorter than one window. A record that names none - the whole-state form, which is
@@ -1642,7 +1642,7 @@ def test_a_grouped_record_restores_its_draft_state(tmp_path):
         sp.temperature = 0.0
         sp.cache_ram = 16
         sp.slot_save_path = cache_dir
-        sp.cache_disk = 256
+        sp.cache_tier_disk_mib = 256
         sp.cache_wt_tokens = WT_TOKENS
         sp.cache_group_tokens = GROUP_TOKENS
         sp.log_path = log
@@ -1727,7 +1727,7 @@ def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
 
-    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=1)
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_tier_disk_mib=1)
     server.checkpoint_min_step = GROUP_TOKENS   # a checkpoint state at every window, so states go dead too
     server.n_ctx = 256                          # the model's training context, and the server refuses more
     # a MiB of disk: the trail a record carries is not what this measures, and its bytes would pay the overage
@@ -1754,7 +1754,7 @@ def test_dead_groups_are_punched_before_a_live_entry_is_evicted(tmp_path):
 
     # the live conversation is on the disk or it is not: a second process can only answer from what the first
     # left there, and no RAM tier stands in for it
-    server = make_server(cache_dir, str(tmp_path / "restart.log"), group_tokens=GROUP_TOKENS, cache_disk=1)
+    server = make_server(cache_dir, str(tmp_path / "restart.log"), group_tokens=GROUP_TOKENS, cache_tier_disk_mib=1)
     server.checkpoint_min_step = GROUP_TOKENS
     server.n_ctx = 256
     server.start()
@@ -1797,7 +1797,7 @@ def test_a_reaped_conversation_writes_its_rows_again_from_the_seat(tmp_path):
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
 
-    server = make_server(cache_dir, log, group_tokens=DENSE_WINDOW, reap_seconds=3, cache_disk=0,
+    server = make_server(cache_dir, log, group_tokens=DENSE_WINDOW, reap_seconds=3, cache_tier_disk_mib=0,
                          model=model, alias=DENSE_ALIAS)
     server.n_slots = 2      # the request that runs the scheduler's pass cannot be the conversation being reaped
     server.start()
@@ -1827,7 +1827,7 @@ def test_a_reaped_conversation_writes_its_rows_again_from_the_seat(tmp_path):
 
         server.stop()
 
-        server = make_server(cache_dir, str(tmp_path / "restart.log"), group_tokens=DENSE_WINDOW, cache_disk=0,
+        server = make_server(cache_dir, str(tmp_path / "restart.log"), group_tokens=DENSE_WINDOW, cache_tier_disk_mib=0,
                              model=model, alias=DENSE_ALIAS)
         server.n_slots = 2      # the same seat geometry as the process that wrote the rows: a span taken out of a
                                 # 256-token slot is not installed into a 512-token one
@@ -1855,7 +1855,7 @@ def test_a_slow_device_does_not_make_a_seat_rewrite_its_conversation(tmp_path):
 
     # a group's write takes far longer than the seat takes to reach its next boundary, so a snapshot always finds
     # the one before it still running: this model prefills at thousands of tokens a second
-    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=256,
+    server = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_tier_disk_mib=256,
                          extra_env={"LLAMA_SERVER_L2_GROUP_DELAY_MS": "300"})
     server.start()
     try:
@@ -1886,7 +1886,7 @@ def test_a_geometry_change_is_a_clean_miss_and_removes_nothing(tmp_path):
     os.makedirs(cache_dir)
 
     def mk(parallel: int, log: str):
-        sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_disk=0)
+        sp = make_server(cache_dir, log, group_tokens=GROUP_TOKENS, cache_tier_disk_mib=0)
         sp.n_slots = parallel
         # the slot's cells are what the slot file holds: an idle pass would have given them back before the save
         sp.no_cache_idle_slots = True

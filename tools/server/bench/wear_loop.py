@@ -102,12 +102,12 @@ def main() -> int:
     ap.add_argument("--cache-ram", type=int, default=8)
     ap.add_argument("--cache-disk", type=int, default=256)
     ap.add_argument("--wt-tokens", type=int, default=32)
-    # production writes row groups (--cache-group-tokens); a hybrid model's whole-state write-through has nothing
+    # production writes row groups (--cache-tier-group-tokens); a hybrid model's whole-state write-through has nothing
     # to copy and writes nothing, so the loop would measure an empty tier
     ap.add_argument("--group-tokens", type=int, default=32)
     ap.add_argument("--checkpoint-grid", type=int, default=0, help="0 = the server's own default")
     ap.add_argument("--ckpt-tokens", type=int, default=None,
-                    help="--cache-ckpt-tokens: -1 every record, 0 only at eviction, N every N tokens")
+                    help="--cache-tier-ckpt-tokens: -1 every record, 0 only at eviction, N every N tokens")
     ap.add_argument("--slots", type=int, default=1)
     ap.add_argument("--json", action="store_true", help="print the figures as json, for a table")
     args = ap.parse_args()
@@ -131,17 +131,17 @@ def main() -> int:
         server, "-m", model, "-ngl", "0", "-t", "2",
         "-c", str(args.ctx), "-np", str(args.slots), "-b", "64", "-ub", "64",
         "--cache-prompt", "--metrics", "--host", "127.0.0.1", "--port", str(port),
-        "--slot-save-path", cache_dir, "--cache-ram", str(args.cache_ram), "--cache-disk", str(args.cache_disk),
+        "--slot-save-path", cache_dir, "--cache-ram", str(args.cache_ram), "--cache-tier-disk-mib", str(args.cache_disk),
         "-n", str(args.n_predict), "--temp", "0",
     ]
     if args.wt_tokens >= 0:
-        cmd += ["--cache-wt-tokens", str(args.wt_tokens)]
+        cmd += ["--cache-tier-wt-tokens", str(args.wt_tokens)]
     if args.group_tokens > 0:
-        cmd += ["--cache-group-tokens", str(args.group_tokens)]
+        cmd += ["--cache-tier-group-tokens", str(args.group_tokens)]
     if args.checkpoint_grid > 0:
         cmd += ["--checkpoint-grid", str(args.checkpoint_grid)]
     if args.ckpt_tokens is not None:
-        cmd += ["--cache-ckpt-tokens", str(args.ckpt_tokens)]
+        cmd += ["--cache-tier-ckpt-tokens", str(args.ckpt_tokens)]
 
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", LLAMA_SERVER_WEAR_LOG_MS="200")
     log = open(log_path, "w")

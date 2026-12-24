@@ -41,7 +41,7 @@ def trim_server(cache_dir: str, log: str, *, idle_seconds = None, max_mib = None
     sp.n_ubatch = 256
     sp.temperature = 0.0
     sp.cache_ram = 8
-    sp.cache_disk = 512
+    sp.cache_tier_disk_mib = 512
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.cache_write_at_reply_end = "off"

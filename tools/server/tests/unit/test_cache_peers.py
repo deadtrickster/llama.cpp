@@ -40,7 +40,7 @@ def make_server(cache_dir: str, log: str, alias: str = "qwen4exp") -> ServerProc
     sp.n_predict = 4
     sp.cache_ram = 16
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = WT_TOKENS
     sp.cache_group_tokens = GROUP_TOKENS
     sp.log_path = log
@@ -112,7 +112,7 @@ def reader(cache_dir: str, log: str, peers: list[str], alias: str = "qwen4exp") 
     try:
         server.start()
     except RuntimeError as err:
-        pytest.fail(f"the server does not take --cache-disk-peer {peers}: a peer's cache cannot be read at all. {err}")
+        pytest.fail(f"the server does not take --cache-tier-disk-peer {peers}: a peer's cache cannot be read at all. {err}")
 
     return server
 
@@ -320,7 +320,7 @@ def test_the_peer_relisting_can_be_turned_off(tmp_path):
 
     assert timings["cache_n"] == 0, f"the peers were listed again with the flag off: {timings}"
     assert "peer refresh:" not in text, \
-        "a peer listing ran with --cache-peer-refresh-ms 0"
+        "a peer listing ran with --cache-tier-peer-refresh-ms 0"
 
 
 def test_the_reaper_does_not_unlink_a_peers_record(tmp_path):
@@ -373,7 +373,7 @@ def test_the_disk_budget_does_not_count_or_evict_a_peers_record(tmp_path):
     peer_bytes = sum(before.values())
     assert peer_bytes > 0
 
-    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_disk=1)   # 1 MiB, below the peer's
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_tier_disk_mib=1)   # 1 MiB, below the peer's
     server.start()
     try:
         assert complete(server, PROMPT)["timings"]["cache_n"] > 0, "precondition: nothing was restored from the peer"
@@ -391,7 +391,7 @@ def test_the_disk_budget_does_not_count_or_evict_a_peers_record(tmp_path):
 
 def test_indexing_under_a_small_budget_does_not_remove_a_peers_records(tmp_path):
     """index_disk() runs its budget over every directory it scanned, the peer's included, and removed what did not
-    fit - a peer directory larger than our --cache-disk lost its oldest records to our startup."""
+    fit - a peer directory larger than our --cache-tier-disk-mib lost its oldest records to our startup."""
     peer = str(tmp_path / "peer")
 
     # a peer directory with enough records that together they are over this replica's whole budget (the budget is
@@ -405,7 +405,7 @@ def test_indexing_under_a_small_budget_does_not_remove_a_peers_records(tmp_path)
     assert n_records >= 6, f"precondition: the peer wrote {n_records} record(s): {sorted(before)}"
     assert record_bytes > 1 << 20, f"precondition: the peer's records hold {record_bytes} bytes, under the 1 MiB budget"
 
-    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_disk=1)   # 1 MiB
+    server = replica_with_a_peer(tmp_path, peer, str(tmp_path / "mine.log"), cache_tier_disk_mib=1)   # 1 MiB
     server.start()
     try:
         time.sleep(1.0)
@@ -555,7 +555,7 @@ def test_a_peer_record_the_peer_unlinks_is_forgotten_at_the_next_refresh(tmp_pat
         for path in records:
             os.remove(path)
 
-        # the re-list is rate-limited to --cache-peer-refresh-ms and the startup listing just happened: the miss
+        # the re-list is rate-limited to --cache-tier-peer-refresh-ms and the startup listing just happened: the miss
         # below is answered by the refresh only past that window
         time.sleep(0.5)
 
@@ -598,7 +598,7 @@ def test_a_deeper_superseding_record_is_installed_under_the_unified_pool(tmp_pat
         sp.n_predict = 0
         sp.temperature = 0.0
         sp.cache_ram = 16
-        sp.cache_disk = 1024
+        sp.cache_tier_disk_mib = 1024
         sp.cache_wt_tokens = WT_TOKENS
         sp.cache_group_tokens = GROUP_TOKENS
         sp.slot_save_path = cache_dir

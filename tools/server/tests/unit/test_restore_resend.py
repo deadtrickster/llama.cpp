@@ -55,7 +55,7 @@ def _mk(log_path: str) -> ServerProcess:
     sp.pool_restore_evict = True
     sp.pool_free_idle_first = True
     sp.pool_restore_wait_ms = WAIT_MS
-    sp.cache_disk = 256          # records must survive: the disk tier's default token limit is n_ctx, and R's
+    sp.cache_tier_disk_mib = 256          # records must survive: the disk tier's default token limit is n_ctx, and R's
                                  # record is bigger than that once the blocker's conversation is saved beside it
     # the record tier only: they shape what a record holds, not the ladder
     sp.cache_hold_tip = True

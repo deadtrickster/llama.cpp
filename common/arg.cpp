@@ -1329,11 +1329,190 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
     return true;
 }
 
+
+// the fork's cache-tier flags and env vars before they moved under cache-tier-: an old spelling is refused
+// with its new name, so a launcher that was not migrated cannot run with the option silently dropped
+static const std::pair<const char *, const char *> common_cache_tier_renamed_flags[] = {
+    { "--cache-active-seconds", "--cache-tier-active-seconds" },
+    { "--cache-batch-active-s", "--cache-tier-batch-active-s" },
+    { "--cache-batch-drop", "--cache-tier-batch-drop" },
+    { "--cache-carry-ckpt-trail", "--cache-tier-carry-ckpt-trail" },
+    { "--cache-chunk-tokens", "--cache-tier-chunk-tokens" },
+    { "--cache-ckpt-interval-names", "--cache-tier-ckpt-interval-names" },
+    { "--cache-ckpt-tokens", "--cache-tier-ckpt-tokens" },
+    { "--cache-ckpt-trail-keep", "--cache-tier-ckpt-trail-keep" },
+    { "--cache-covered-release", "--cache-tier-covered-release" },
+    { "--cache-degrade-keep-draft", "--cache-tier-degrade-keep-draft" },
+    { "--cache-dir", "--cache-tier-dir" },
+    { "--cache-disk-batch-interval-s", "--cache-tier-disk-batch-interval-s" },
+    { "--cache-disk-batch-shutdown", "--cache-tier-disk-batch-shutdown" },
+    { "--cache-disk-direct", "--cache-tier-disk-direct" },
+    { "--cache-disk-interval-s", "--cache-tier-disk-interval-s" },
+    { "--cache-disk-mib-per-s", "--cache-tier-disk-mib-per-s" },
+    { "--cache-disk-peer", "--cache-tier-disk-peer" },
+    { "--cache-group-tokens", "--cache-tier-group-tokens" },
+    { "--cache-hold-tip", "--cache-tier-hold-tip" },
+    { "--cache-idle-write-seconds", "--cache-tier-idle-write-seconds" },
+    { "--cache-model-key", "--cache-tier-model-key" },
+    { "--cache-near-superseded", "--cache-tier-near-superseded" },
+    { "--cache-near-superseded-min-tokens", "--cache-tier-near-superseded-min-tokens" },
+    { "--cache-near-superseded-report", "--cache-tier-near-superseded-report" },
+    { "--cache-peer-alt", "--cache-tier-peer-alt" },
+    { "--cache-peer-ckpt", "--cache-tier-peer-ckpt" },
+    { "--cache-peer-ckpt-lcp", "--cache-tier-peer-ckpt-lcp" },
+    { "--cache-peer-fallback", "--cache-tier-peer-fallback" },
+    { "--cache-peer-forward", "--cache-tier-peer-forward" },
+    { "--cache-peer-forward-batch-mib", "--cache-tier-peer-forward-batch-mib" },
+    { "--cache-peer-mbps", "--cache-tier-peer-mbps" },
+    { "--cache-peer-refresh-ms", "--cache-tier-peer-refresh-ms" },
+    { "--cache-peer-streams", "--cache-tier-peer-streams" },
+    { "--cache-peer-url", "--cache-tier-peer-url" },
+    { "--cache-peer-whole", "--cache-tier-peer-whole" },
+    { "--cache-pin-preamble", "--cache-tier-pin-preamble" },
+    { "--cache-ram-first", "--cache-tier-ram-first" },
+    { "--cache-ram-min-free-mib", "--cache-tier-ram-min-free-mib" },
+    { "--cache-reap-seconds", "--cache-tier-reap-seconds" },
+    { "--cache-record-at-tip", "--cache-tier-record-at-tip" },
+    { "--cache-record-shape", "--cache-tier-record-shape" },
+    { "--cache-record-tokens", "--cache-tier-record-tokens" },
+    { "--cache-respell", "--cache-tier-respell" },
+    { "--cache-respell-control", "--cache-tier-respell-control" },
+    { "--cache-restore-ckpt-lcp", "--cache-tier-restore-ckpt-lcp" },
+    { "--cache-restore-min-tokens", "--cache-tier-restore-min-tokens" },
+    { "--cache-restore-unit-mib", "--cache-tier-restore-unit-mib" },
+    { "--cache-serve", "--cache-tier-serve" },
+    { "--cache-serve-ingest", "--cache-tier-serve-ingest" },
+    { "--cache-shed-unwritten-ckpt", "--cache-tier-shed-unwritten-ckpt" },
+    { "--cache-spill-checkpoint-mib", "--cache-tier-spill-checkpoint-mib" },
+    { "--cache-spill-grouped", "--cache-tier-spill-grouped" },
+    { "--cache-spill-seconds", "--cache-tier-spill-seconds" },
+    { "--cache-stage-mib", "--cache-tier-stage-mib" },
+    { "--cache-stale-key-seconds", "--cache-tier-stale-key-seconds" },
+    { "--cache-state-dtype", "--cache-tier-state-dtype" },
+    { "--cache-tip-budget-mib", "--cache-tier-tip-budget-mib" },
+    { "--cache-tip-idle-s", "--cache-tier-tip-idle-s" },
+    { "--cache-tip-mib-per-token", "--cache-tier-tip-mib-per-token" },
+    { "--cache-tip-records", "--cache-tier-tip-records" },
+    { "--cache-tip-window-s", "--cache-tier-tip-window-s" },
+    { "--cache-wire-zstd", "--cache-tier-wire-zstd" },
+    { "--cache-write-at-reply-end", "--cache-tier-write-at-reply-end" },
+    { "--cache-wt-delay", "--cache-tier-wt-delay" },
+    { "--cache-wt-permit-mib", "--cache-tier-wt-permit-mib" },
+    { "--cache-wt-stage-mib", "--cache-tier-wt-stage-mib" },
+    { "--cache-wt-tokens", "--cache-tier-wt-tokens" },
+    { "--cache-wt-trail-keep", "--cache-tier-wt-trail-keep" },
+    { "--no-cache-batch-drop", "--no-cache-tier-batch-drop" },
+    { "--no-cache-carry-ckpt-trail", "--no-cache-tier-carry-ckpt-trail" },
+    { "--no-cache-ckpt-interval-names", "--no-cache-tier-ckpt-interval-names" },
+    { "--no-cache-covered-release", "--no-cache-tier-covered-release" },
+    { "--no-cache-degrade-keep-draft", "--no-cache-tier-degrade-keep-draft" },
+    { "--no-cache-disk-batch-shutdown", "--no-cache-tier-disk-batch-shutdown" },
+    { "--no-cache-disk-direct", "--no-cache-tier-disk-direct" },
+    { "--no-cache-hold-tip", "--no-cache-tier-hold-tip" },
+    { "--no-cache-near-superseded-report", "--no-cache-tier-near-superseded-report" },
+    { "--no-cache-pin-preamble", "--no-cache-tier-pin-preamble" },
+    { "--no-cache-ram-first", "--no-cache-tier-ram-first" },
+    { "--no-cache-record-at-tip", "--no-cache-tier-record-at-tip" },
+    { "--no-cache-respell", "--no-cache-tier-respell" },
+    { "--no-cache-respell-control", "--no-cache-tier-respell-control" },
+    { "--no-cache-restore-ckpt-lcp", "--no-cache-tier-restore-ckpt-lcp" },
+    { "--no-cache-shed-unwritten-ckpt", "--no-cache-tier-shed-unwritten-ckpt" },
+    { "--no-cache-spill-grouped", "--no-cache-tier-spill-grouped" },
+};
+static const std::pair<const char *, const char *> common_cache_tier_renamed_envs[] = {
+    { "LLAMA_ARG_CACHE_ACTIVE_SECONDS", "LLAMA_ARG_CACHE_TIER_ACTIVE_SECONDS" },
+    { "LLAMA_ARG_CACHE_BATCH_ACTIVE_S", "LLAMA_ARG_CACHE_TIER_BATCH_ACTIVE_S" },
+    { "LLAMA_ARG_CACHE_BATCH_DROP", "LLAMA_ARG_CACHE_TIER_BATCH_DROP" },
+    { "LLAMA_ARG_CACHE_CARRY_CKPT_TRAIL", "LLAMA_ARG_CACHE_TIER_CARRY_CKPT_TRAIL" },
+    { "LLAMA_ARG_CACHE_CHUNK_TOKENS", "LLAMA_ARG_CACHE_TIER_CHUNK_TOKENS" },
+    { "LLAMA_ARG_CACHE_CKPT_INTERVAL_NAMES", "LLAMA_ARG_CACHE_TIER_CKPT_INTERVAL_NAMES" },
+    { "LLAMA_ARG_CACHE_CKPT_TOKENS", "LLAMA_ARG_CACHE_TIER_CKPT_TOKENS" },
+    { "LLAMA_ARG_CACHE_CKPT_TRAIL_KEEP", "LLAMA_ARG_CACHE_TIER_CKPT_TRAIL_KEEP" },
+    { "LLAMA_ARG_CACHE_COVERED_RELEASE", "LLAMA_ARG_CACHE_TIER_COVERED_RELEASE" },
+    { "LLAMA_ARG_CACHE_DEGRADE_KEEP_DRAFT", "LLAMA_ARG_CACHE_TIER_DEGRADE_KEEP_DRAFT" },
+    { "LLAMA_ARG_CACHE_DISK_BATCH_INTERVAL_S", "LLAMA_ARG_CACHE_TIER_DISK_BATCH_INTERVAL_S" },
+    { "LLAMA_ARG_CACHE_DISK_BATCH_SHUTDOWN", "LLAMA_ARG_CACHE_TIER_DISK_BATCH_SHUTDOWN" },
+    { "LLAMA_ARG_CACHE_DISK_DIRECT", "LLAMA_ARG_CACHE_TIER_DISK_DIRECT" },
+    { "LLAMA_ARG_CACHE_DISK_INTERVAL_S", "LLAMA_ARG_CACHE_TIER_DISK_INTERVAL_S" },
+    { "LLAMA_ARG_CACHE_DISK_MIB_PER_S", "LLAMA_ARG_CACHE_TIER_DISK_MIB_PER_S" },
+    { "LLAMA_ARG_CACHE_GROUP_TOKENS", "LLAMA_ARG_CACHE_TIER_GROUP_TOKENS" },
+    { "LLAMA_ARG_CACHE_HOLD_TIP", "LLAMA_ARG_CACHE_TIER_HOLD_TIP" },
+    { "LLAMA_ARG_CACHE_IDLE_WRITE_SECONDS", "LLAMA_ARG_CACHE_TIER_IDLE_WRITE_SECONDS" },
+    { "LLAMA_ARG_CACHE_MODEL_KEY", "LLAMA_ARG_CACHE_TIER_MODEL_KEY" },
+    { "LLAMA_ARG_CACHE_NEAR_SUPERSEDED", "LLAMA_ARG_CACHE_TIER_NEAR_SUPERSEDED" },
+    { "LLAMA_ARG_CACHE_NEAR_SUPERSEDED_MIN_TOKENS", "LLAMA_ARG_CACHE_TIER_NEAR_SUPERSEDED_MIN_TOKENS" },
+    { "LLAMA_ARG_CACHE_NEAR_SUPERSEDED_REPORT", "LLAMA_ARG_CACHE_TIER_NEAR_SUPERSEDED_REPORT" },
+    { "LLAMA_ARG_CACHE_PEER_REFRESH_MS", "LLAMA_ARG_CACHE_TIER_PEER_REFRESH_MS" },
+    { "LLAMA_ARG_CACHE_PEER_WHOLE", "LLAMA_ARG_CACHE_TIER_PEER_WHOLE" },
+    { "LLAMA_ARG_CACHE_PIN_PREAMBLE", "LLAMA_ARG_CACHE_TIER_PIN_PREAMBLE" },
+    { "LLAMA_ARG_CACHE_RAM_FIRST", "LLAMA_ARG_CACHE_TIER_RAM_FIRST" },
+    { "LLAMA_ARG_CACHE_RAM_MIN_FREE_MIB", "LLAMA_ARG_CACHE_TIER_RAM_MIN_FREE_MIB" },
+    { "LLAMA_ARG_CACHE_REAP_SECONDS", "LLAMA_ARG_CACHE_TIER_REAP_SECONDS" },
+    { "LLAMA_ARG_CACHE_RECORD_AT_TIP", "LLAMA_ARG_CACHE_TIER_RECORD_AT_TIP" },
+    { "LLAMA_ARG_CACHE_RECORD_SHAPE", "LLAMA_ARG_CACHE_TIER_RECORD_SHAPE" },
+    { "LLAMA_ARG_CACHE_RECORD_TOKENS", "LLAMA_ARG_CACHE_TIER_RECORD_TOKENS" },
+    { "LLAMA_ARG_CACHE_RESPELL", "LLAMA_ARG_CACHE_TIER_RESPELL" },
+    { "LLAMA_ARG_CACHE_RESPELL_CONTROL", "LLAMA_ARG_CACHE_TIER_RESPELL_CONTROL" },
+    { "LLAMA_ARG_CACHE_RESTORE_CKPT_LCP", "LLAMA_ARG_CACHE_TIER_RESTORE_CKPT_LCP" },
+    { "LLAMA_ARG_CACHE_RESTORE_MIN_TOKENS", "LLAMA_ARG_CACHE_TIER_RESTORE_MIN_TOKENS" },
+    { "LLAMA_ARG_CACHE_RESTORE_UNIT_MIB", "LLAMA_ARG_CACHE_TIER_RESTORE_UNIT_MIB" },
+    { "LLAMA_ARG_CACHE_SHED_UNWRITTEN_CKPT", "LLAMA_ARG_CACHE_TIER_SHED_UNWRITTEN_CKPT" },
+    { "LLAMA_ARG_CACHE_SPILL_CHECKPOINT_MIB", "LLAMA_ARG_CACHE_TIER_SPILL_CHECKPOINT_MIB" },
+    { "LLAMA_ARG_CACHE_SPILL_GROUPED", "LLAMA_ARG_CACHE_TIER_SPILL_GROUPED" },
+    { "LLAMA_ARG_CACHE_SPILL_SECONDS", "LLAMA_ARG_CACHE_TIER_SPILL_SECONDS" },
+    { "LLAMA_ARG_CACHE_STAGE_MIB", "LLAMA_ARG_CACHE_TIER_STAGE_MIB" },
+    { "LLAMA_ARG_CACHE_STALE_KEY_SECONDS", "LLAMA_ARG_CACHE_TIER_STALE_KEY_SECONDS" },
+    { "LLAMA_ARG_CACHE_STATE_DTYPE", "LLAMA_ARG_CACHE_TIER_STATE_DTYPE" },
+    { "LLAMA_ARG_CACHE_WRITE_AT_REPLY_END", "LLAMA_ARG_CACHE_TIER_WRITE_AT_REPLY_END" },
+    { "LLAMA_ARG_CACHE_WT_DELAY", "LLAMA_ARG_CACHE_TIER_WT_DELAY" },
+    { "LLAMA_ARG_CACHE_WT_PERMIT_MIB", "LLAMA_ARG_CACHE_TIER_WT_PERMIT_MIB" },
+    { "LLAMA_ARG_CACHE_WT_STAGE_MIB", "LLAMA_ARG_CACHE_TIER_WT_STAGE_MIB" },
+    { "LLAMA_ARG_CACHE_WT_TOKENS", "LLAMA_ARG_CACHE_TIER_WT_TOKENS" },
+    { "LLAMA_ARG_CACHE_WT_TRAIL_KEEP", "LLAMA_ARG_CACHE_TIER_WT_TRAIL_KEEP" },
+};
+
+static void common_cache_tier_check_renamed(int argc, char ** argv) {
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        const std::string name = a.substr(0, a.find('='));
+        for (const auto & [old_name, new_name] : common_cache_tier_renamed_flags) {
+            if (name == old_name) {
+                throw std::invalid_argument(string_format("%s was renamed to %s", old_name, new_name));
+            }
+        }
+    }
+    // --cache-disk is upstream's disk cache directory now; a number there is the fork's old MiB budget
+    const auto is_number = [](const std::string & v) {
+        return !v.empty() && v.find_first_not_of("-0123456789") == std::string::npos;
+    };
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        std::string v;
+        if ((a == "--cache-disk" || a == "-cdisk") && i + 1 < argc) {
+            v = argv[i + 1];
+        } else if (a.rfind("--cache-disk=", 0) == 0) {
+            v = a.substr(strlen("--cache-disk="));
+        }
+        if (is_number(v)) {
+            throw std::invalid_argument("--cache-disk " + v + ": the cache tier's disk budget in MiB is --cache-tier-disk-mib");
+        }
+    }
+    if (const char * v = getenv("LLAMA_ARG_CACHE_DISK"); v != nullptr && is_number(v)) {
+        throw std::invalid_argument(std::string("LLAMA_ARG_CACHE_DISK=") + v + ": the cache tier's disk budget in MiB is LLAMA_ARG_CACHE_TIER_DISK_MIB");
+    }
+    for (const auto & [old_name, new_name] : common_cache_tier_renamed_envs) {
+        if (getenv(old_name) != nullptr) {
+            throw std::invalid_argument(string_format("environment variable %s was renamed to %s", old_name, new_name));
+        }
+    }
+}
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
 
     try {
+        common_cache_tier_check_renamed(argc, argv);
         if (!common_params_parse_ex(argc, argv, ctx_arg)) {
             ctx_arg.params = params_org;
             return false;
@@ -2202,60 +2381,60 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_RT_BG_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-dir"}, "DIR",
+        {"--cache-tier-dir"}, "DIR",
         "[cache-pool] a directory this replica writes its disk cache into, one per device; repeatable. Row groups "
-        "and records are spread over them, a group lives in exactly one, and --cache-disk stays one budget across "
+        "and records are spread over them, a group lives in exactly one, and --cache-tier-disk-mib stays one budget across "
         "all of them. --slot-save-path is always one of them",
         [](common_params & params, const std::string & value) {
             params.cache_dirs.push_back(value);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk"}, "N",
+        {"--cache-tier-disk-mib"}, "N",
         string_format("[l2-spill] max size in MiB of the level-2 (disk) prompt cache, 0 = no limit "
             "(default: %d). Requires --slot-save-path; evicted prompt-cache entries are spilled there "
             "instead of being destroyed", params.cache_disk_mib),
         [](common_params & params, int value) {
             params.cache_disk_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-spill-seconds"}, "N",
+        {"--cache-tier-spill-seconds"}, "N",
         string_format("[l2-spill] spill resident prompt-cache entries to disk every N seconds so a hard "
             "kill or OOM only loses the last N seconds, not the whole RAM tier. 0 = spill only on "
             "full/exit/sleep (default: %d). Requires --slot-save-path", params.cache_spill_seconds),
         [](common_params & params, int value) {
             params.cache_spill_seconds = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_SPILL_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_SPILL_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-active-seconds"}, "N",
+        {"--cache-tier-active-seconds"}, "N",
         string_format("[deep-reuse] an entry hit within N seconds is 'active' and stays resident in RAM "
             "while older entries spill to disk first. 0 = LRU decides, no active/dead split (default: %d). "
             "Requires --slot-save-path", params.cache_active_seconds),
         [](common_params & params, int value) {
             params.cache_active_seconds = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_ACTIVE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_ACTIVE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-reap-seconds"}, "N",
+        {"--cache-tier-reap-seconds"}, "N",
         string_format("[deep-reuse] a spilled entry idle longer than N seconds is reaped from disk regardless "
             "of the size budget. 0 = size-only trimming (default: %d). Requires --slot-save-path", params.cache_reap_seconds),
         [](common_params & params, int value) {
             params.cache_reap_seconds = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_REAP_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_REAP_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-stale-key-seconds"}, "N",
+        {"--cache-tier-stale-key-seconds"}, "N",
         string_format("[l2-spill] files of this model under another key (an older geometry or build) whose newest "
             "file is older than N seconds are removed from the cache directories; files no record or store of this "
-            "key accounts for are charged to --cache-disk. 0 = never remove (default: %d)", params.cache_stale_key_seconds),
+            "key accounts for are charged to --cache-tier-disk-mib. 0 = never remove (default: %d)", params.cache_stale_key_seconds),
         [](common_params & params, int value) {
             params.cache_stale_key_seconds = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_STALE_KEY_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_STALE_KEY_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-wt-tokens"}, "N",
+        {"--cache-tier-wt-tokens"}, "N",
         string_format("[cache-wt] write a prefill chunk through to the disk cache once N new tokens exist "
             "past the last written point, so the KV reaches disk during the request instead of at eviction. "
             "-1 = auto: the boundary is set from what one snapshot costs this model - the rows it "
@@ -2263,7 +2442,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "half. Measured on the qwen4exp dummy: 1.0x the state at the auto boundary, 3.9x at one snapshot per "
             "row group. A boundary shorter than a row group takes effect at the group - a snapshot names whole "
             "groups only - and auto aligns its boundary the same way. Auto needs row groups (see "
-            "--cache-group-tokens) and writes nothing without them, because "
+            "--cache-tier-group-tokens) and writes nothing without them, because "
             "a whole-state snapshot is (N/wt + 1)/2 times the final state - ~12.7x at wt=4096 over 100k tokens. "
             "0 = off, which is the default (default: %d): a conversation is written when it leaves its seat, not "
             "every turn. Requires --slot-save-path", params.cache_wt_tokens),
@@ -2273,9 +2452,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_wt_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_WT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_WT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-record-shape"}, "{grouped,whole}",
+        {"--cache-tier-record-shape"}, "{grouped,whole}",
         "[cache-pack] the shape of the snapshot written when a conversation stops, is evicted or the server shuts "
         "down. `grouped` writes its rows into the packs and names them - the form write-through produces, which a "
         "restore reads through the row-group path - and `whole` writes one file holding the whole state. A "
@@ -2290,9 +2469,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("cache-record-shape must be 'grouped' or 'whole'");
             }
         }
-    ).set_env("LLAMA_ARG_CACHE_RECORD_SHAPE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RECORD_SHAPE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-write-at-reply-end"}, "{on,off}",
+        {"--cache-tier-write-at-reply-end"}, "{on,off}",
         "[cache-pack] write a conversation down when its reply ends, with write-through off. `on` puts the rows on "
         "disk before the seat can be taken away, so an eviction or a shutdown has nothing left to write; `off` "
         "writes only at eviction and at shutdown, which is one write per conversation instead of one per turn "
@@ -2306,9 +2485,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("cache-write-at-reply-end must be 'on' or 'off'");
             }
         }
-    ).set_env("LLAMA_ARG_CACHE_WRITE_AT_REPLY_END").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_WRITE_AT_REPLY_END").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-state-dtype"}, "{f32,bf16,f8}",
+        {"--cache-tier-state-dtype"}, "{f32,bf16,f8}",
         "[state-dtype] the dtype a stored state's recurrent half is kept in. `f32` is what the model computes; "
         "`bf16` halves the checkpoint and partial state streams of a hybrid model, which are most of what the disk "
         "tier writes, and `f8` quarters them (e4m3 with one absmax scale per row, at about 6% error per value). The "
@@ -2325,29 +2504,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("cache-state-dtype must be 'f32', 'bf16' or 'f8'");
             }
         }
-    ).set_env("LLAMA_ARG_CACHE_STATE_DTYPE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_STATE_DTYPE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-wt-stage-mib"}, "N",
+        {"--cache-tier-wt-stage-mib"}, "N",
         string_format("[stage-cap] the most row bytes one write-through pass walks. A deep conversation's snapshot is "
             "gigabytes and every byte of it is a copy on the server thread with the batch waiting, so a pass that "
             "would exceed this walks fewer windows and the rest is the next pass's backlog; the record it writes is "
             "priced as before. 0 = one pass walks the whole snapshot (default: %d)", params.cache_wt_stage_mib),
         [](common_params & params, int value) {
             if (value < 0) {
-                throw std::invalid_argument("error: invalid value for --cache-wt-stage-mib\n");
+                throw std::invalid_argument("error: invalid value for --cache-tier-wt-stage-mib\n");
             }
             params.cache_wt_stage_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_WT_STAGE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_WT_STAGE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-group-tokens"}, "N",
+        {"--cache-tier-group-tokens"}, "N",
         string_format("[cache-pack] write write-through snapshots as content-addressed row groups of N tokens "
             "each, in append-only packs, instead of one whole-state file per snapshot: a snapshot writes only "
             "the groups past the seat's written point, so conversations that share a prefix share their bytes "
             "on disk and the write amplification of the whole-state snapshot (phase 1 measured 4.1x) goes away. "
             "0 = off, which puts every snapshot back into one whole-state file (default: %d). A row group is the "
             "smallest unit a write-through snapshot can name, so it is also the shortest boundary "
-            "--cache-wt-tokens can ask for. Requires --slot-save-path",
+            "--cache-tier-wt-tokens can ask for. Requires --slot-save-path",
             params.cache_group_tokens),
         [](common_params & params, int value) {
             if (value < 0) {
@@ -2355,9 +2534,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_group_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_GROUP_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_GROUP_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-peer"}, "DIR",
+        {"--cache-tier-disk-peer"}, "DIR",
         "[cache-pack] a cache directory another replica of this model writes: on a local miss its records are "
         "searched too, and a conversation found there is restored from its rows and checkpoint states. Never "
         "written, punched or evicted by this process. Repeatable. Requires --slot-save-path",
@@ -2366,7 +2545,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-refresh-ms"}, "N",
+        {"--cache-tier-peer-refresh-ms"}, "N",
         string_format("[cache-pack] a peer writes its cache while this replica runs, so a prefix-lookup miss "
             "re-lists the peer directories for records written since the last listing, and re-reads their pack "
             "files for groups appended since. Listed at most once every N ms: a burst of misses would otherwise "
@@ -2378,23 +2557,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_peer_refresh_ms = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_PEER_REFRESH_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_PEER_REFRESH_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-record-tokens"}, "N",
+        {"--cache-tier-record-tokens"}, "N",
         string_format("[cache-pack] write a snapshot's record only once the rows past the newest one reach N "
             "tokens; between those points a pass stages its rows and names nothing, so the state a span cannot "
             "carry is rewritten a fraction as often. What a crash keeps is the newest record, up to N tokens "
             "below the conversation's tip. 0 = a record with every pass (default: %d). Requires "
-            "--cache-group-tokens", params.cache_record_tokens),
+            "--cache-tier-group-tokens", params.cache_record_tokens),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("cache-record-tokens must be non-negative");
             }
             params.cache_record_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RECORD_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RECORD_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-wt-delay"}, "N",
+        {"--cache-tier-wt-delay"}, "N",
         string_format("[cache-wt] seconds a write-through record waits before its write starts. A newer record of "
             "the same conversation replaces the waiting one and restarts the clock, so a conversation that turns "
             "every few seconds writes nothing until it stops growing; an eviction or a shutdown flushes at once. "
@@ -2408,13 +2587,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_wt_delay_s = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_WT_DELAY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_WT_DELAY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-idle-write-seconds"}, "N",
+        {"--cache-tier-idle-write-seconds"}, "N",
         string_format("[wear] write a conversation to the disk tier once it has been idle for N seconds - no seat, "
             "no request - and is not on the disk yet. This is the safety net behind write-on-evict: Writes are "
             "made when a conversation leaves its seat, and a conversation that is never pushed out is kept in RAM "
-            "until this writes it down. 0 = off (default: %d). Requires --cache-disk",
+            "until this writes it down. 0 = off (default: %d). Requires --cache-tier-disk-mib",
             params.cache_idle_write_seconds),
         [](common_params & params, int value) {
             if (value < 0) {
@@ -2422,55 +2601,55 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_idle_write_seconds = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_IDLE_WRITE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_IDLE_WRITE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-ram-first"},
-        {"--no-cache-ram-first"},
+        {"--cache-tier-ram-first"},
+        {"--no-cache-tier-ram-first"},
         string_format("[ram-first] the RAM tier serves restores and keeps its entries; the disk tier is written only "
-            "by a periodic checkpointer (--cache-disk-interval-s), before a RAM eviction and at shutdown. Replaces "
-            "--cache-idle-write-seconds, which released the RAM copy once written (default: %s)",
+            "by a periodic checkpointer (--cache-tier-disk-interval-s), before a RAM eviction and at shutdown. Replaces "
+            "--cache-tier-idle-write-seconds, which released the RAM copy once written (default: %s)",
             params.cache_ram_first ? "on" : "off"),
         [](common_params & params, bool value) {
             params.cache_ram_first = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RAM_FIRST").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RAM_FIRST").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-interval-s"}, "N",
+        {"--cache-tier-disk-interval-s"}, "N",
         string_format("[ram-first] an interactive conversation whose state has not reached the disk for N seconds "
             "is written there, from its seat or from the RAM tier, which keeps its copy. 0 = only at eviction and "
             "shutdown (default: %d)", params.cache_disk_interval_s),
         [](common_params & params, int value) {
             params.cache_disk_interval_s = std::max(0, value);
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DISK_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-batch-interval-s"}, "N",
+        {"--cache-tier-disk-batch-interval-s"}, "N",
         string_format("[ram-first] the same for batch/background requests (X-Llama-Priority). 0 = never "
             "periodically (default: %d)", params.cache_disk_batch_interval_s),
         [](common_params & params, int value) {
             params.cache_disk_batch_interval_s = std::max(0, value);
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_BATCH_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DISK_BATCH_INTERVAL_S").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-batch-drop"},
-        {"--no-cache-batch-drop"},
+        {"--cache-tier-batch-drop"},
+        {"--no-cache-tier-batch-drop"},
         string_format("[ram-first] a batch conversation the RAM tier evicts is dropped instead of written to disk; "
             "its next turn re-prefills (default: %s)", params.cache_batch_drop ? "on" : "off"),
         [](common_params & params, bool value) {
             params.cache_batch_drop = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_BATCH_DROP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_BATCH_DROP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-ram-min-free-mib"}, "N",
+        {"--cache-tier-ram-min-free-mib"}, "N",
         string_format("[ram-first] the RAM tier's budget follows the host: while MemAvailable is under N MiB it "
             "shrinks, writing what it evicts, and it grows back toward --cache-ram when memory returns. "
             "0 = a fixed budget (default: %d)", params.cache_ram_min_free_mib),
         [](common_params & params, int value) {
             params.cache_ram_min_free_mib = std::max(0, value);
         }
-    ).set_env("LLAMA_ARG_CACHE_RAM_MIN_FREE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RAM_MIN_FREE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-restore-min-tokens"}, "N",
+        {"--cache-tier-restore-min-tokens"}, "N",
         string_format("[restore-min] a cached entry is restored only if it resumes the request at a depth of at least N "
             "tokens; a shallower match prefills instead. On a hybrid model a shared chat preamble matches every "
             "request at a few tokens and its restore reads whole checkpoint states. 0 = any depth (default: %d)",
@@ -2478,53 +2657,53 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) {
             params.cache_restore_min_tokens = std::max(0, value);
         }
-    ).set_env("LLAMA_ARG_CACHE_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-restore-ckpt-lcp"},
-        {"--no-cache-restore-ckpt-lcp"},
+        {"--cache-tier-restore-ckpt-lcp"},
+        {"--no-cache-tier-restore-ckpt-lcp"},
         string_format("[restore-lcp] a restore that resumes below the record's tip reads only the checkpoint state it "
             "resumes from, not every state the record names (default: %s)",
             params.cache_restore_ckpt_lcp ? "on" : "off"),
         [](common_params & params, bool value) {
             params.cache_restore_ckpt_lcp = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RESTORE_CKPT_LCP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RESTORE_CKPT_LCP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-batch-shutdown"},
-        {"--no-cache-disk-batch-shutdown"},
+        {"--cache-tier-disk-batch-shutdown"},
+        {"--no-cache-tier-disk-batch-shutdown"},
         string_format("[ram-first] a graceful shutdown writes batch conversations too; off = they are not "
             "written (default: %s)", params.cache_disk_batch_shutdown ? "on" : "off"),
         [](common_params & params, bool value) {
             params.cache_disk_batch_shutdown = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_BATCH_SHUTDOWN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DISK_BATCH_SHUTDOWN").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-batch-active-s"}, "N",
+        {"--cache-tier-batch-active-s"}, "N",
         string_format("[ram-first] a batch entry used within N seconds belongs to a running session and is evicted "
             "after the idle batch entries, before any interactive one (default: %d)", params.cache_batch_active_s),
         [](common_params & params, int value) {
             params.cache_batch_active_s = std::max(0, value);
         }
-    ).set_env("LLAMA_ARG_CACHE_BATCH_ACTIVE_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_BATCH_ACTIVE_S").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-mib-per-s"}, "N",
+        {"--cache-tier-disk-mib-per-s"}, "N",
         string_format("[ram-first] periodic writes are paced to N MiB/s on average; evictions and shutdown are "
             "not. 0 = no cap (default: %d)", params.cache_disk_mib_per_s),
         [](common_params & params, int value) {
             params.cache_disk_mib_per_s = std::max(0, value);
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_MIB_PER_S").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DISK_MIB_PER_S").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk-direct"},
-        {"--no-cache-disk-direct"},
+        {"--cache-tier-disk-direct"},
+        {"--no-cache-tier-disk-direct"},
         string_format("write disk-tier records with O_DIRECT, falling back to a buffered write where the "
             "filesystem refuses it (default: %s)", params.cache_disk_direct ? "on" : "off"),
         [](common_params & params, bool value) {
             params.cache_disk_direct = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_DIRECT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DISK_DIRECT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-ckpt-tokens"}, "N",
+        {"--cache-tier-ckpt-tokens"}, "N",
         string_format("[wear] how often a new checkpoint state may be written to the disk tier, in tokens past "
             "the deepest one the conversation already holds there. On a hybrid model the state is one position, "
             "so every turn that grows the conversation makes a new state and writing it costs the whole state "
@@ -2540,9 +2719,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_ckpt_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_CKPT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_CKPT_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-ckpt-trail-keep"}, "N",
+        {"--cache-tier-ckpt-trail-keep"}, "N",
         string_format("[wear] hold a superseded record's checkpoint states for the longer record that replaced it, "
             "up to N states, newest first. A record that dies is the only namer of what it named, so those states "
             "become punchable and the conversation's next record writes the same state again to name the depth - a "
@@ -2557,20 +2736,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_ckpt_trail_keep = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_CKPT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_CKPT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-ckpt-interval-names"},
-        {"--no-cache-ckpt-interval-names"},
-        string_format("[wear] with --cache-ckpt-tokens closed, a record still names the checkpoint states the store "
+        {"--cache-tier-ckpt-interval-names"},
+        {"--no-cache-tier-ckpt-interval-names"},
+        string_format("[wear] with --cache-tier-ckpt-tokens closed, a record still names the checkpoint states the store "
             "already holds, instead of naming none. Naming a state the store holds writes no bytes, so the interval "
             "stays a write cadence and the record keeps the resume points it could have had. (default: %s)",
             params.cache_ckpt_interval_names ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.cache_ckpt_interval_names = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_CKPT_INTERVAL_NAMES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_CKPT_INTERVAL_NAMES").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-wt-trail-keep"}, "N",
+        {"--cache-tier-wt-trail-keep"}, "N",
         string_format("[wear] a whole-state record that supersedes a grouped one of the same conversation holds the "
             "superseded record's row groups, up to N of them. A whole state covers those rows inside its own file but "
             "names no window list, so the record that dies was their only namer: the next punch takes the bytes, and "
@@ -2586,14 +2765,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_wt_trail_keep = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_WT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_WT_TRAIL_KEEP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-near-superseded"}, "PCT",
+        {"--cache-tier-near-superseded"}, "PCT",
         string_format("[near-superseded] a snapshot is a stale depth of a longer record of the same conversation "
             "when that record covers at least PCT%% of its own tokens: a client that re-tokenizes the reply it "
             "re-sends leaves turn N's record 99%% shared with turn N+1's and not a prefix of it, so an exact-prefix "
             "test finds almost nothing and every depth of every conversation stays on disk. Such a snapshot is "
-            "dropped first under --cache-disk and reaped at startup, even under budget; a restore of its prompt "
+            "dropped first under --cache-tier-disk-mib and reaped at startup, even under budget; a restore of its prompt "
             "still runs, from the longer record, and re-prefills only the tail past the shared prefix. 0 = off, "
             "exact prefixes only (default: %d)",
             params.cache_near_superseded_pct),
@@ -2603,9 +2782,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_near_superseded_pct = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_NEAR_SUPERSEDED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_NEAR_SUPERSEDED").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-near-superseded-min-tokens"}, "N",
+        {"--cache-tier-near-superseded-min-tokens"}, "N",
         string_format("[near-superseded] and at least N of the older snapshot's tokens must be covered, so two short "
             "prompts that begin alike are not one conversation. 0 = no floor (default: %d)",
             params.cache_near_superseded_min_tokens),
@@ -2615,20 +2794,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_near_superseded_min_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_NEAR_SUPERSEDED_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_NEAR_SUPERSEDED_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-near-superseded-report"},
-        {"--no-cache-near-superseded-report"},
-        string_format("[near-superseded] print what the startup scan would reap from every --cache-dir, per "
+        {"--cache-tier-near-superseded-report"},
+        {"--no-cache-tier-near-superseded-report"},
+        string_format("[near-superseded] print what the startup scan would reap from every --cache-tier-dir, per "
             "directory, and exit: headers are read and nothing is unlinked, renamed or opened for writing. (default: "
             "%s)", params.cache_near_superseded_report ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.cache_near_superseded_report = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_NEAR_SUPERSEDED_REPORT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_NEAR_SUPERSEDED_REPORT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-record-at-tip"},
-        {"--no-cache-record-at-tip"},
+        {"--cache-tier-record-at-tip"},
+        {"--no-cache-tier-record-at-tip"},
         string_format("[wear] the reply-end record covers the conversation's tip (rows past the last whole window "
             "included), so the release that follows a second later adopts that file instead of writing the same "
             "conversation again - one record per turn instead of two. The release has always been the better of the "
@@ -2637,9 +2816,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_record_at_tip = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RECORD_AT_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RECORD_AT_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-model-key"}, "{path,content,portable}",
+        {"--cache-tier-model-key"}, "{path,content,portable}",
         "[shard] what the cache key names the model by: its path and mtime, or its content (GGUF headers and "
         "sampled tensor bytes, or a <model>.cache-id sidecar). portable is content plus the --shard files, without "
         "the context size and slot count, so boxes of different memory sizes share records. Records written under "
@@ -2650,9 +2829,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_model_key = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_MODEL_KEY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_MODEL_KEY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-serve"}, "HOST:PORT",
+        {"--cache-tier-serve"}, "HOST:PORT",
         "[shard] serve this box's cache records read-only to peers on HOST:PORT (bind it to a private link). "
         "Repeatable. Requires --slot-save-path",
         [](common_params & params, const std::string & value) {
@@ -2660,31 +2839,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-serve-ingest"},
-        "[shard] the --cache-serve endpoints also accept records a reader forwards for conversations it restored "
+        {"--cache-tier-serve-ingest"},
+        "[shard] the --cache-tier-serve endpoints also accept records a reader forwards for conversations it restored "
         "from here, so this box stays their only writer (default: disabled)",
         [](common_params & params) {
             params.cache_serve_ingest = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-url"}, "URL",
-        "[shard] another box's --cache-serve endpoint (http://HOST:PORT). Its records are matched on a miss and "
+        {"--cache-tier-peer-url"}, "URL",
+        "[shard] another box's --cache-tier-serve endpoint (http://HOST:PORT). Its records are matched on a miss and "
         "restored by streaming them into RAM; nothing of them is written here. Repeatable",
         [](common_params & params, const std::string & value) {
             params.cache_peer_url.push_back(value);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-forward"},
-        "[shard] a conversation restored from a --cache-peer-url box keeps that box as its writer: its records are "
+        {"--cache-tier-peer-forward"},
+        "[shard] a conversation restored from a --cache-tier-peer-url box keeps that box as its writer: its records are "
         "forwarded there instead of written here (default: disabled)",
         [](common_params & params) {
             params.cache_peer_forward = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-ckpt"}, "N",
+        {"--cache-tier-peer-ckpt"}, "N",
         "[shard] a restore from another box fetches only the N deepest checkpoint states its record names; a turn "
         "that continues the conversation resumes at the tip. -1 = all (default: 1)",
         [](common_params & params, int value) {
@@ -2692,7 +2871,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-mbps"}, "N",
+        {"--cache-tier-peer-mbps"}, "N",
         "[shard] the MB/s this box's fetches and forwards may use between boxes, so a transfer leaves the link and "
         "the disks to the requests being served. 0 = no cap (default: 0)",
         [](common_params & params, int value) {
@@ -2700,7 +2879,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-ckpt-lcp"},
+        {"--cache-tier-peer-ckpt-lcp"},
         "[shard] a restore from another box fetches the checkpoint states at or below where the request leaves the "
         "record (the state the resume needs), not the deepest ones (default: disabled)",
         [](common_params & params) {
@@ -2708,16 +2887,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-whole"},
+        {"--cache-tier-peer-whole"},
         "[shard] whole-state records (a model with no row groups, e.g. DeepSeek V4) follow the shard rules too: "
         "write-through goes to the conversation's owner, a takeover writes its tip record here and releases the old "
-        "copy, and a staged fetch takes --cache-peer-ckpt-lcp states (default: disabled)",
+        "copy, and a staged fetch takes --cache-tier-peer-ckpt-lcp states (default: disabled)",
         [](common_params & params) {
             params.cache_peer_whole = true;
         }
-    ).set_env("LLAMA_ARG_CACHE_PEER_WHOLE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_PEER_WHOLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-fallback"},
+        {"--cache-tier-peer-fallback"},
         "[shard] when the owner does not take a forwarded record (down, timeout, refused), write the conversation "
         "here and become its owner; replies for it carry X-Cache-Owner-Now (default: disabled)",
         [](common_params & params) {
@@ -2725,7 +2904,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-wire-zstd"},
+        {"--cache-tier-wire-zstd"},
         "[wire] byte-shuffle + zstd-1 on record fetches between boxes, negotiated per request: this box asks for "
         "it and serves it. Disk formats do not change (default: disabled)",
         [](common_params & params) {
@@ -2733,22 +2912,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-streams"}, "N",
+        {"--cache-tier-peer-streams"}, "N",
         "[stripe] a remote read past 16 MiB runs as N parallel range requests (default: 1)",
         [](common_params & params, int value) {
             params.cache_peer_streams = std::max(1, std::min(value, 32));
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-alt"}, "BASE,ALT[,ALT]",
-        "[stripe] more URLs of the --cache-peer-url BASE (its LAN address, a relay): fetches are spread over all of "
+        {"--cache-tier-peer-alt"}, "BASE,ALT[,ALT]",
+        "[stripe] more URLs of the --cache-tier-peer-url BASE (its LAN address, a relay): fetches are spread over all of "
         "them by measured throughput. Repeatable",
         [](common_params & params, const std::string & value) {
             params.cache_peer_alt.push_back(value);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-peer-forward-batch-mib"}, "N",
+        {"--cache-tier-peer-forward-batch-mib"}, "N",
         "[shard] forwarded rows and checkpoint states go to the owner in bodies of at most N MiB, the record in one "
         "of its own, so the owner never holds a whole conversation in RAM. 0 = one body (default: 0)",
         [](common_params & params, int value) {
@@ -2756,16 +2935,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tip-records"},
+        {"--cache-tier-tip-records"},
         "[tip] write a record at the conversation's tip at the end of a reply and once a seated conversation is "
-        "idle, while the disk writes of the last --cache-tip-window-s stay under --cache-tip-budget-mib "
+        "idle, while the disk writes of the last --cache-tier-tip-window-s stay under --cache-tier-tip-budget-mib "
         "(default: disabled)",
         [](common_params & params) {
             params.cache_tip_records = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tip-budget-mib"}, "N",
+        {"--cache-tier-tip-budget-mib"}, "N",
         string_format("[tip] tip records stop once the tier wrote N MiB in the window (default: %d)",
             params.cache_tip_budget_mib),
         [](common_params & params, int value) {
@@ -2773,7 +2952,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tip-window-s"}, "N",
+        {"--cache-tier-tip-window-s"}, "N",
         string_format("[tip] the window the tip budget counts over, in seconds (default: %d)",
             params.cache_tip_window_s),
         [](common_params & params, int value) {
@@ -2781,14 +2960,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tip-mib-per-token"}, "X",
+        {"--cache-tier-tip-mib-per-token"}, "X",
         "[tip] tip records also stop once the window wrote more than X MiB per token processed. 0 = off (default: 0)",
         [](common_params & params, const std::string & value) {
             params.cache_tip_mib_per_token = std::max(0.0f, std::stof(value));
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-tip-idle-s"}, "N",
+        {"--cache-tier-tip-idle-s"}, "N",
         string_format("[tip] a seated conversation idle this long gets a tip record (default: %d)",
             params.cache_tip_idle_s),
         [](common_params & params, int value) {
@@ -2796,8 +2975,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-covered-release"},
-        {"--no-cache-covered-release"},
+        {"--cache-tier-covered-release"},
+        {"--no-cache-tier-covered-release"},
         string_format("[wear] a release whose conversation the disk already covers writes only the rows past its "
             "record, and nothing at all when the record is as long: the state a span cannot carry plus the windows "
             "the record does not name. Off, every release copies the state whole however much of it is on disk, "
@@ -2806,10 +2985,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_covered_release = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_COVERED_RELEASE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_COVERED_RELEASE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-respell"},
-        {"--no-cache-respell"},
+        {"--cache-tier-respell"},
+        {"--no-cache-tier-respell"},
         string_format("[wear] a returning prompt whose tokens diverge from the cached sequence inside the reply the "
             "record already carries, while the two spellings say the same bytes, takes the cached spelling and "
             "tokenizes only the text past it. The prompt then extends the record instead of branching off it: the "
@@ -2821,10 +3000,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_respell = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RESPELL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RESPELL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-respell-control"},
-        {"--no-cache-respell-control"},
+        {"--cache-tier-respell-control"},
+        {"--no-cache-tier-respell-control"},
         string_format("[wear] a respell may take a cached run that holds control or end-of-generation tokens when "
             "the re-sent prompt spells the same token at the same position. A reply is bounded by exactly those "
             "tokens, so a re-render that says the same bytes as the model's own reply - the client sent back its "
@@ -2836,26 +3015,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_respell_control = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RESPELL_CONTROL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RESPELL_CONTROL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-hold-tip"},
-        {"--no-cache-hold-tip"},
+        {"--cache-tier-hold-tip"},
+        {"--no-cache-tier-hold-tip"},
         string_format("[wear] keep a conversation's newest prompt-end and reply-end state in host RAM and write it "
-            "only when the conversation leaves RAM: an eviction, --cache-idle-write-seconds, an unload or a "
+            "only when the conversation leaves RAM: an eviction, --cache-tier-idle-write-seconds, an unload or a "
             "shutdown. Agent turns arrive seconds apart, so most of those states are superseded by the next turn "
             "before anything reads them, and a write per turn is a record that dies unread. Interval states "
-            "(--cache-ckpt-tokens) keep their cadence. A crash loses the states still held in RAM: one "
-            "--cache-ckpt-tokens interval of re-prefill per live conversation that already has a record, and "
+            "(--cache-tier-ckpt-tokens) keep their cadence. A crash loses the states still held in RAM: one "
+            "--cache-tier-ckpt-tokens interval of re-prefill per live conversation that already has a record, and "
             "everything a conversation that has not written its first record yet had. Needs --cache-ram for the "
             "state to be held in. (default: %s)",
             params.cache_hold_tip ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.cache_hold_tip = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_HOLD_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_HOLD_TIP").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-spill-grouped"},
-        {"--no-cache-spill-grouped"},
+        {"--cache-tier-spill-grouped"},
+        {"--no-cache-tier-spill-grouped"},
         string_format("[wear] a conversation written from the RAM tier (an eviction, the idle write) is split into the "
             "same row groups a seat writes, by position, and the record names them: rows the packs already hold are "
             "not written again, so a long conversation costs its new rows per turn instead of its whole state. The "
@@ -2865,14 +3044,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_spill_grouped = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_SPILL_GROUPED").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_SPILL_GROUPED").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-chunk-tokens"}, "N",
+        {"--cache-tier-chunk-tokens"}, "N",
         string_format("[cache-pack] write prefill row-group chunks only for a prompt of at least N tokens. A "
             "chunk is rows a later record would name anyway, so below some size it is a second copy of a "
             "conversation that fits in one record. -1 = no threshold, every prefill chunks as it always has "
             "(default: %d); 0 = never chunk, so rows reach the disk only with a record. Requires "
-            "--cache-group-tokens", params.cache_chunk_tokens),
+            "--cache-tier-group-tokens", params.cache_chunk_tokens),
         [](common_params & params, int value) {
             if (value < -1) {
                 throw std::invalid_argument("cache-chunk-tokens must be -1 (no threshold), 0 (never) or a "
@@ -2880,9 +3059,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_chunk_tokens = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_CHUNK_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_CHUNK_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-wt-permit-mib"}, "N",
+        {"--cache-tier-wt-permit-mib"}, "N",
         string_format("[cache-wt] host MiB the write-through writer may stage at once; past it a chunk is "
             "skipped, never waited on. A deep conversation's unwritten rows are gigabytes - 3.4 GiB at 100k "
             "tokens on a 180B - and a permit under that refuses its grouped record, so the eviction writes a "
@@ -2894,20 +3073,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_wt_permit_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_WT_PERMIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_WT_PERMIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-stage-mib"}, "N",
+        {"--cache-tier-stage-mib"}, "N",
         string_format("[mover] host RAM the mover's staged reads may hold at once (default: %d = an eighth of "
             "--cache-ram clamped to 64 MiB .. 2 GiB). A record bigger than the whole budget, or one that arrives when "
             "it is full, is read on the loop instead - slower for everyone, never a failure",
             params.cache_stage_mib),
         [](common_params & params, int value) {
             if (value < 0) {
-                throw std::invalid_argument("--cache-stage-mib must be >= 0");
+                throw std::invalid_argument("--cache-tier-stage-mib must be >= 0");
             }
             params.cache_stage_mib = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_STAGE_MIB"));
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_TIER_STAGE_MIB"));
     add_opt(common_arg(
         {"--restore-install-slice-ms"}, "N",
         string_format("[restore-slice] install a grouped restore in slices of at most N ms of install work per loop "
@@ -2922,7 +3101,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_RESTORE_INSTALL_SLICE_MS"));
     add_opt(common_arg(
-        {"--cache-restore-unit-mib"}, "N",
+        {"--cache-tier-restore-unit-mib"}, "N",
         string_format("[cache-restore] read a spilled prompt-cache state back in units of N MiB, yielding to "
             "the task queue between them so a long restore does not hold the server thread. 0 = read it in one "
             "go (default: %d). Requires --slot-save-path", params.cache_restore_unit_mib),
@@ -2932,10 +3111,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_restore_unit_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_RESTORE_UNIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_RESTORE_UNIT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-degrade-keep-draft"},
-        {"--no-cache-degrade-keep-draft"},
+        {"--cache-tier-degrade-keep-draft"},
+        {"--no-cache-tier-degrade-keep-draft"},
         string_format("[cache-ladder] keep an entry's MTP draft state through the rung that sheds RAM (default: %s). "
             "The draft's rows are only ever written by decoding the tokens they stand for, so an entry that gives it "
             "up writes a record that restores a seat which cannot speculate for the rest of the conversation. Off "
@@ -2944,9 +3123,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_degrade_keep_draft = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DEGRADE_KEEP_DRAFT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_DEGRADE_KEEP_DRAFT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-spill-checkpoint-mib"}, "N",
+        {"--cache-tier-spill-checkpoint-mib"}, "N",
         string_format("[cache-grid] spill an entry's newest context checkpoints with their state, up to N MiB "
             "per entry, so a conversation that comes back from disk has a point below the tip of its state to "
             "resume at - a regeneration after a restart reuses instead of prefilling. 0 = metadata only "
@@ -2957,22 +3136,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cache_spill_ckpt_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_SPILL_CHECKPOINT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_SPILL_CHECKPOINT_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-carry-ckpt-trail"},
-        {"--no-cache-carry-ckpt-trail"},
+        {"--cache-tier-carry-ckpt-trail"},
+        {"--no-cache-tier-carry-ckpt-trail"},
         string_format("[cache-trail] carry the checkpoint states a record names but the local store does not hold yet, "
-            "newest first, under --cache-spill-checkpoint-mib and the count cap (default: %s). Off keeps the newest "
+            "newest first, under --cache-tier-spill-checkpoint-mib and the count cap (default: %s). Off keeps the newest "
             "state's bytes and NAMES only the older ones this store already holds, which is fewer bytes per record "
             "but leaves a conversation that a peer built one state below where its client rewrote the tail",
             params.cache_carry_ckpt_trail ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.cache_carry_ckpt_trail = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_CARRY_CKPT_TRAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_CARRY_CKPT_TRAIL").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-shed-unwritten-ckpt"},
-        {"--no-cache-shed-unwritten-ckpt"},
+        {"--cache-tier-shed-unwritten-ckpt"},
+        {"--no-cache-tier-shed-unwritten-ckpt"},
         string_format("[budget] let --cache-ram give back a checkpoint state no record carries, from an entry whose "
             "record is already on disk, rather than refuse the next conversation (default: %s). The conversation still "
             "restores, at its tip or at the nearest depth a record names; a client that diverges below the remaining "
@@ -2981,7 +3160,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_shed_unwritten_ckpt = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_SHED_UNWRITTEN_CKPT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_SHED_UNWRITTEN_CKPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--host-ram-budget-mib"}, "N",
         string_format("[host-ram] a ceiling in MiB on everything the server maps for state: the prompt cache, "
@@ -2995,8 +3174,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_HOST_RAM_BUDGET_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-pin-preamble"},
-        {"--no-cache-pin-preamble"},
+        {"--cache-tier-pin-preamble"},
+        {"--no-cache-tier-pin-preamble"},
         string_format("[preamble] take a context checkpoint at the first user turn's start and pin it, so it survives "
             "thinning and the count cap (default: %s). That depth is the end of the system/tools preamble, which a "
             "client sends again with every conversation: a request that shares only the preamble - a compaction, a "
@@ -3005,7 +3184,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.cache_pin_preamble = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_TIER_PIN_PREAMBLE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--state-buf-pool-max-mib"}, "N",
         string_format("[state-buf-pool] freed state-buffer slabs, kept mapped and mlocked for reuse, above N MiB are "
@@ -3033,15 +3212,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_STATE_BUF_POOL_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"-cdisk", "--cache-disk-path"}, "PATH",
-        "experimental (upstream disk cache, separate from --cache-disk/--cache-dir): directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
+        {"-cdisk", "--cache-disk"}, "PATH",
+        "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
         [](common_params & params, const std::string & value) {
             if (!fs_is_directory(value)) {
                 throw std::invalid_argument("not a directory: " + value);
             }
             params.cache_disk_path = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK_PATH").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-disk-max-size"}, "N",
         string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),

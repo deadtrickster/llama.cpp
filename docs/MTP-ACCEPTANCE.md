@@ -66,7 +66,7 @@ The fork's prompt cache installs a record in two ways:
 
 Both are the same defect `c15f27e6c` fixed for the whole-state path: "a load that brings no draft must
 drop the stale one". The grouped path, which is the one the production tier actually uses
-(`--cache-disk`, row groups, `L2_SPILL_VERSION_DRAFT`), never got it. Task 7272 in the log is the failed
+(`--cache-tier-disk-mib`, row groups, `L2_SPILL_VERSION_DRAFT`), never got it. Task 7272 in the log is the failed
 install, with 93 collapsed tasks behind it.
 
 ## The fix (on `fix/mtp-draft-drop-stale`, off `3b6db2910`)

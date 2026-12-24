@@ -179,7 +179,7 @@ def test_turn_start_checkpoints_survive_pressure():
     # the disk tier is the point: with nothing left to thin, pressure spills, and the file is what the retry
     # has to restore from
     server.slot_save_path = take_tmpdir("llama-ckpt-")
-    server.cache_disk = 1024
+    server.cache_tier_disk_mib = 1024
     server.start(timeout_seconds=300)
     log = LogReader(server.log_path)
     log.drain()

@@ -8,7 +8,7 @@ import time
 import json
 import urllib.request
 
-# --cache-disk bounds the whole directory: records, packs, journals, and files of other keys. A stale key of this
+# --cache-tier-disk-mib bounds the whole directory: records, packs, journals, and files of other keys. A stale key of this
 # model is removed; a fresh one and another model's files stay but are charged. Stdlib only, so it runs on a box
 # without the test venv: python3 test_cache_disk_cap.py
 
@@ -83,8 +83,8 @@ def test_cache_dir_stays_under_cap():
         port = free_port()
         args = [SERVER, "-m", MODEL, "--alias", TAG, "--port", str(port), "--host", "127.0.0.1",
                 "-ngl", "0", "-t", "2", "-np", "1", "-c", "256", "-b", "32", "-ub", "32",
-                "--cache-ram", "1", "--slot-save-path", d + "/", "--cache-disk", str(CAP_MIB),
-                "--cache-group-tokens", "32", "--cache-wt-tokens", "32"]
+                "--cache-ram", "1", "--slot-save-path", d + "/", "--cache-tier-disk-mib", str(CAP_MIB),
+                "--cache-tier-group-tokens", "32", "--cache-tier-wt-tokens", "32"]
         with open(log, "w") as lf:
             proc = subprocess.Popen(args, stdout=lf, stderr=subprocess.STDOUT,
                                     env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": ""})

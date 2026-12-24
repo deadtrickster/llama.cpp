@@ -333,7 +333,7 @@ def _mk_vmm_idx_wt(log_path: str, cache_dir: str) -> ServerProcess:
     sp = _mk_vmm_idx(log_path, vmm=True)
     sp.cache_ram = 0             # the disk tier on its own, as file unit/test_cache_writethrough.py does
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32      # a pass lands while the prompt is still arriving, so it follows the grows
     sp.cache_group_tokens = 64   # grouped: a pass prices a window with state_seq_get_size_span
     return sp

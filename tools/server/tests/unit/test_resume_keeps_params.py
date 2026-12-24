@@ -52,7 +52,7 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.seed = 42
     sp.cache_ram = 64
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.cache_record_shape = "whole"
@@ -130,7 +130,7 @@ def written(tmp_path_factory) -> tuple:
     finally:
         sp.stop()
 
-    ref = make_server(None, str(root / "ref.log"), cache_ram=0, cache_disk=0, slot_save_path=None)
+    ref = make_server(None, str(root / "ref.log"), cache_ram=0, cache_tier_disk_mib=0, slot_save_path=None)
     ref.start()
     try:
         ref_body = post(ref, probe, n_predict=12, cache_prompt=False)
@@ -206,7 +206,7 @@ def test_a_seeded_answer_under_a_generation_matches_one_without(written) -> None
     with nothing on the server, compared against each other"""
     root, cache, probe, _ = written
 
-    bare = make_server(None, str(root / "seeded-bare.log"), cache_ram=0, cache_disk=0, slot_save_path=None)
+    bare = make_server(None, str(root / "seeded-bare.log"), cache_ram=0, cache_tier_disk_mib=0, slot_save_path=None)
     bare.start()
     try:
         want = post(bare, probe, n_predict=16, cache_prompt=False, temperature=0.7, top_k=40, top_p=0.95,
@@ -263,7 +263,7 @@ def test_the_servers_own_n_predict_is_a_ceiling_on_a_launch_with_or_without_a_re
     root, cache, probe, _ = written
     CAP = 4
 
-    bare = make_server(None, str(root / "cap-bare.log"), cache_ram=0, cache_disk=0, slot_save_path=None,
+    bare = make_server(None, str(root / "cap-bare.log"), cache_ram=0, cache_tier_disk_mib=0, slot_save_path=None,
                        n_predict=CAP)
     bare.start()
     try:

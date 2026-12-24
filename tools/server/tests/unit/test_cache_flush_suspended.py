@@ -68,7 +68,7 @@ def cache_server(cache_dir: str, log: str, cache_ram: int) -> ServerProcess:
     sp.seed = 42
     sp.cache_ram = cache_ram
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 32
     sp.cache_record_shape = "grouped"

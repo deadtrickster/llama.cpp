@@ -54,7 +54,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.n_predict = 4
     sp.cache_ram = 32
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32        # a record per chunk, so what a conversation names is on disk by turn end
     sp.cache_group_tokens = 0
     sp.kv_unified = True

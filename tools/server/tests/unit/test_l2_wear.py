@@ -54,7 +54,7 @@ def make_server(cache_dir: str, log: str) -> ServerProcess:
     sp.n_predict = 4
     sp.cache_ram = RAM_MIB
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = WT_TOKENS
     sp.cache_group_tokens = GROUP_TOKENS
     sp.server_metrics = True

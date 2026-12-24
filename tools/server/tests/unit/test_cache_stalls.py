@@ -67,7 +67,7 @@ def _tune(sp: ServerProcess, cache_dir: str, log: str, *, group_tokens: int, wt_
     sp.n_predict = 4
     sp.cache_ram = cache_ram
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = group_tokens
     sp.log_path = log
