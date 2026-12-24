@@ -250,7 +250,9 @@ def test_the_runtime_release_drops_a_near_prefix(tmp_path):
     os.makedirs(cache)
     log = str(tmp_path / "server.log")
 
-    server = make_server(cache, log)
+    # no restore at all: a restore of the older record would make its entry resident, and a resident entry is not
+    # the release's to drop - the shape under test is two records on disk and nothing in RAM
+    server = make_server(cache, log, extra_args=["--cache-restore-min-tokens", "1000000"])
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
@@ -266,9 +268,8 @@ def test_the_runtime_release_drops_a_near_prefix(tmp_path):
         first = records(cache)
         assert len(first) == 1, f"precondition: the older record is not on disk before the longer one lands: {first}"
 
-        # cache_prompt off: a restore of the older record would make its entry resident, and a resident entry is
-        # not the release's to drop - the shape under test is two records on disk and nothing in RAM
-        complete(server, newer, cache_prompt=False)
+        # cache_prompt on: a cache_prompt:false request writes no record of its own
+        complete(server, newer)
         swap(server)
         swap(server)   # a pass to apply the write and the release it makes: both land after the reply returns
         deadline = time.time() + 10
