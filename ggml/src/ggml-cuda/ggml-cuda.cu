@@ -331,7 +331,7 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 // how a host thread waits for the GPU: spin, yield, blocking (sleep on an event) or auto. the flags only take
 // effect on context creation, so they must be applied before the first CUDA call that creates one.
 // returns 0 when GGML_CUDA_SCHEDULE is unset, 1 with *flags set, -1 on an unknown value
@@ -353,7 +353,7 @@ static int ggml_cuda_schedule_flags(unsigned * flags) {
     }
     return 1;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
@@ -469,13 +469,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
     std::vector<std::pair<int, std::string>> turing_devices_without_mma;
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
     unsigned schedule_flags = 0;
     const int  schedule_mode = ggml_cuda_schedule_flags(&schedule_flags);
     if (schedule_mode < 0) {
         GGML_LOG_WARN("%s: unknown GGML_CUDA_SCHEDULE '%s', keeping the driver default\n", __func__, getenv("GGML_CUDA_SCHEDULE"));
     }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
     for (int id = 0; id < info.device_count; ++id) {
         const int physical_id = info.devices[id].physical_device;
@@ -567,6 +567,18 @@ static ggml_cuda_device_info ggml_cuda_init() {
             turing_devices_without_mma.push_back({ id, device_name });
         }
 
+        // Temporary performance fix:
+        // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
+        // TODO: Check for future drivers the default scheduling strategy and
+        // remove this call again when cudaDeviceScheduleSpin is default.
+        if (schedule_mode <= 0 && prop.major == 12 && prop.minor == 1) {
+            CUDA_CHECK(cudaSetDevice(physical_id));
+            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
+        }
+
+#endif  // defined(GGML_USE_HIP)
+
+#if !defined(GGML_USE_MUSA)
         // device flags only take effect on context creation, so this is the last point where the wait
         // policy of host-side syncs can still be changed
         if (schedule_mode > 0 && info.devices[id].virtual_index == 0) {
@@ -585,17 +597,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
                               (effective & cudaDeviceScheduleSpin)        ? "spin" : "auto");
             }
         }
-
-        // Temporary performance fix:
-        // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
-        // TODO: Check for future drivers the default scheduling strategy and
-        // remove this call again when cudaDeviceScheduleSpin is default.
-        if (schedule_mode <= 0 && prop.major == 12 && prop.minor == 1) {
-            CUDA_CHECK(cudaSetDevice(physical_id));
-            CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
-        }
-
-#endif  // defined(GGML_USE_HIP)
+#endif // !defined(GGML_USE_MUSA)
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
