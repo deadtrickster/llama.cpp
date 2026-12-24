@@ -1031,6 +1031,13 @@ struct case_keep_per_seq : ctx_test {
         return "per-sequence decodes beside a sampled decode reuse their kept graphs, same samples";
     }
 
+    // the environment is process-wide and models run in parallel: one architecture runs it, as attn_chunk
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1 (sets process environment)";
+    }
+
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
         if (arch_reserves_single_seq(mr.model)) {
@@ -1060,6 +1067,25 @@ struct case_keep_per_seq : ctx_test {
                 return case_result::skip("no memory");
             }
 
+            std::vector<llama_pos> pos(n_seq);
+            for (llama_seq_id s = 0; s < n_seq; ++s) {
+                pos[s] = 40;
+                CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, pos[s]), "prefill failed");
+            }
+
+            // a model whose graph inputs never allow reuse (e.g. some MoE routing inputs) has nothing to keep
+            {
+                int32_t n_same = 0;
+                for (int i = 0; i < 3; ++i, ++pos[0]) {
+                    const int32_t n_reused = llama_perf_context(ctx.get()).n_reused;
+                    CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, pos[0]), pos[0], 0), "probe failed");
+                    n_same += llama_perf_context(ctx.get()).n_reused - n_reused;
+                }
+                if (arm == 1 && n_same == 0) {
+                    return case_result::skip("the model rebuilds the same single-token graph");
+                }
+            }
+
             std::vector<llama_sampler_ptr> chains;
             for (llama_seq_id s = 0; s < n_seq; ++s) {
                 chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
@@ -1068,12 +1094,6 @@ struct case_keep_per_seq : ctx_test {
                 if (!llama_set_sampler(ctx.get(), s, chains.back().get())) {
                     return case_result::skip("backend sampling is not available");
                 }
-            }
-
-            std::vector<llama_pos> pos(n_seq);
-            for (llama_seq_id s = 0; s < n_seq; ++s) {
-                pos[s] = 40;
-                CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, pos[s]), "prefill failed");
             }
 
             for (int r = 0; r < n_rounds; ++r) {

@@ -2981,8 +2981,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         sched_use = sched_lane.get();
     } else if (keep) {
         uint64_t key = ((uint32_t) gtype << 16) | ((uint32_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
-        if (ubatch.equal_seqs()) {
-            // a collision only costs a rebuild: can_reuse compares the sequence ids
+        {
+            // equal-sequence views and bound samplers are both per sequence; a collision only costs a rebuild
             uint32_t h = 2166136261u;
             for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
                 h = (h ^ (uint32_t) ubatch.seq_id_unq[s]) * 16777619u;

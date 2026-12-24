@@ -5551,6 +5551,11 @@ void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
     }
+    // no output rows: no chains, so the bound samplers keep pointing at the last graph that samples. A graph
+    // without outputs is never reused for one with outputs (n_outputs is part of every reuse check)
+    if (ubatch.output && std::none_of(ubatch.output, ubatch.output + ubatch.n_tokens, [](int8_t o) { return o != 0; })) {
+        return;
+    }
     res->sampling_bound = true;
 
     std::array<ggml_tensor *, 2> outs;
