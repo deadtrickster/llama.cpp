@@ -148,6 +148,7 @@ struct llama_context {
 
     bool    set_layer_yield(int32_t every, int32_t min_tokens, llama_yield_callback cb, void * user_data);
     bool    layer_yield_active() const { return yield_depth > 0; }
+    bool    layer_yield_ready()  const;
     int64_t layer_yield_count()  const { return n_yield; }
 
     void set_embeddings (bool value);
@@ -542,6 +543,10 @@ private:
     bool                 yield_first_ubatch = false;  // set by decode(): no outputs or layer inputs extracted yet
     bool                 yield_batched      = false;  // the thread setting of the paused graph
     std::vector<llama_seq_id> yield_seqs;             // the sequences of the paused ubatch
+    int64_t              yield_n_outputs = 0;         // the output reserve of the paused decode
+    // the graph whose input tensors the bound samplers point at: building a graph re-points them, so a graph built
+    // before another one with samplers cannot be reused (main and lane alternate across a pause)
+    const llm_graph_result * sampling_res = nullptr;
     ggml_backend_sched_ptr               sched_lane;
     llm_graph_result_ptr                 gf_res_lane;
     bool                                 gf_res_lane_alloc = false;

@@ -191,3 +191,4 @@ def test_prefill_yield_steps_decoders_inside_the_prefill(tmp_path, mode):
         assert r["n"] == r["np"], f"a hold step carried {r['n'] - r['np']} decoder rows"
     for r in nested:
         assert r["np"] == 0, "a step inside a pause carried prompt rows"
+
