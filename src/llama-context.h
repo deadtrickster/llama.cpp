@@ -47,6 +47,7 @@ using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_b
 struct llama_graph_kept {
     llm_graph_result_ptr   res;
     ggml_backend_sched_ptr sched;
+    uint64_t               last_used = 0;
 };
 
 struct llama_context {
@@ -623,6 +624,11 @@ private:
     // speculative verify whose width varies re-allocates a kept graph instead of building a new one
     std::map<uint32_t, llama_graph_kept> gf_res_width;
     uint32_t gf_res_width_max = 0;
+    // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no cap. Each holds a scheduler and a graph
+    // result sized for the largest graph (~20-50 MiB of host RAM), and the keys keep growing with (n_outputs, n_tokens)
+    size_t   gf_res_width_cap  = 0;
+    uint64_t gf_res_width_tick = 0;
+    void graph_width_evict_lru();
 
     // the scheduler of the last process_ubatch graph: sched, or the one of a kept graph
     ggml_backend_sched_t sched_active = nullptr;

@@ -546,8 +546,13 @@ llama_context::llama_context(
         if (mask && !((atoi(mask) >> (int) cparams.ctx_type) & 1)) {
             gf_res_width_max = 0;
         }
+        const char * cap = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX");
+        gf_res_width_cap = cap ? (size_t) std::max(0, atoi(cap)) : 16;
+        if (gf_res_width_cap == 1) {
+            gf_res_width_cap = 2;
+        }
         if (gf_res_width_max > 0) {
-            LLAMA_LOG_INFO("%s: graph width cache on, n_tokens <= %u\n", __func__, gf_res_width_max);
+            LLAMA_LOG_INFO("%s: graph width cache on, n_tokens <= %u, at most %zu graphs\n", __func__, gf_res_width_max, gf_res_width_cap);
         }
     }
 
@@ -2907,6 +2912,28 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::graph_width_evict_lru() {
+    auto victim = gf_res_width.end();
+    for (auto it = gf_res_width.begin(); it != gf_res_width.end(); ++it) {
+        if (victim == gf_res_width.end() || it->second.last_used < victim->second.last_used) {
+            victim = it;
+        }
+    }
+    if (victim == gf_res_width.end()) {
+        return;
+    }
+    llama_graph_kept & kept = victim->second;
+    // its graph may still be running, and a later graph result at the same address must not pass for it
+    ggml_backend_sched_synchronize(kept.sched.get());
+    if (sampling_res == kept.res.get()) {
+        sampling_res = nullptr;
+    }
+    if (sched_active == kept.sched.get()) {
+        sched_active = nullptr;
+    }
+    gf_res_width.erase(victim);
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     int64_t hp_t = hp_on ? ggml_time_us() : 0;
     const auto hp_lap = [&](int i) {
@@ -2941,7 +2968,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         sched_use = sched_lane.get();
     } else if (keep) {
         const uint32_t key = ((uint32_t) gtype << 16) | ((uint32_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
+        if (gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap && gf_res_width.find(key) == gf_res_width.end()) {
+            graph_width_evict_lru();
+        }
         llama_graph_kept & kept = gf_res_width[key];
+        kept.last_used = ++gf_res_width_tick;
         if (!kept.res) {
             kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
             kept.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
@@ -2985,8 +3016,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
-    hp_lap(3);
     phase(acc.t_params);
+    hp_lap(3);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) &&
@@ -3550,15 +3581,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    if (!cparams.embeddings_input_dev && batch_inp.has_device_embd()) {
+        cparams.embeddings_input_dev = true;
+        sched_need_reserve = true;
+    }
+
     const int64_t hp_t0 = ggml_time_us();
     hp_on = batch_inp.tokens.size() >= 64 && llama_host_prof();
     if (hp_on) {
         std::fill(std::begin(hp_us), std::end(hp_us), 0);
-    }
-
-    if (!cparams.embeddings_input_dev && batch_inp.has_device_embd()) {
-        cparams.embeddings_input_dev = true;
-        sched_need_reserve = true;
     }
 
     if (!balloc->init(batch_inp, vocab, output_all)) {
@@ -3691,12 +3722,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
+    dtime.mark(1);
     if (hp_on) {
         hp_us[1] = hp_t1 - hp_t0 - hp_us[0];
         hp_us[2] = ggml_time_us() - hp_t1;
     }
-
-    dtime.mark(1);
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
@@ -4629,7 +4659,7 @@ bool llama_context::layer_yield_ready() const {
 
 bool llama_context::yield_qualifies(const llama_ubatch & ubatch, llm_graph_type gtype) const {
     // only token input pauses: embeddings (a media chunk) come from helpers the caller cannot step inside
-    if (!layer_yield_ready() || !yield_first_ubatch || ubatch.n_tokens < (uint32_t) yield_min || ubatch.token == nullptr ||
+    if (!layer_yield_ready() || !yield_first_ubatch || ubatch.n_tokens < (uint32_t) yield_min || ubatch.token == nullptr || ubatch.has_embd() ||
             !(gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) || snap_seq >= 0) {
         return false;
     }
