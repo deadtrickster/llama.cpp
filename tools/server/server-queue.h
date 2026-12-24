@@ -175,6 +175,12 @@ public:
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
 
+    // true inside yield_to_queue(): the worker may be handling tasks, and a nested yield aborts
+    bool in_yield() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return worker.busy;
+    }
+
     // for metrics
     // how many deferred tasks satisfy `pred`: the yield trigger asks for the ones a given seat could serve
     size_t count_deferred_if(const std::function<bool(const server_task &)> & pred) {

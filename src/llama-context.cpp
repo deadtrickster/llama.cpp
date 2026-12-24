@@ -4459,7 +4459,8 @@ bool llama_context::layer_yield_ready() const {
 }
 
 bool llama_context::yield_qualifies(const llama_ubatch & ubatch, llm_graph_type gtype) const {
-    if (!layer_yield_ready() || !yield_first_ubatch || ubatch.n_tokens < (uint32_t) yield_min ||
+    // only token input pauses: embeddings (a media chunk) come from helpers the caller cannot step inside
+    if (!layer_yield_ready() || !yield_first_ubatch || ubatch.n_tokens < (uint32_t) yield_min || ubatch.token == nullptr ||
             !(gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) || snap_seq >= 0) {
         return false;
     }

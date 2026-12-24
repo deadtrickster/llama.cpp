@@ -11959,6 +11959,11 @@ private:
         if (!yield_hold || yield_nested || noop) {
             return;
         }
+        // a pause in a decode that runs inside yield_to_queue (an image chunk): the worker may be handling tasks
+        // and the step's own draft would nest the yield
+        if (queue_tasks.in_yield()) {
+            return;
+        }
         bool any = false;
         for (const auto & slot : slots) {
             any |= slot.is_processing() && slot.state == SLOT_STATE_GENERATING;
