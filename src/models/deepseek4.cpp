@@ -810,7 +810,8 @@ ggml_tensor * llama_model_deepseek4::graph::build_raw_attention(
         ggml_tensor * kv,
         ggml_tensor * sinks,
         float kq_scale,
-        int il) const {
+        int il,
+        ggml_tensor * kq_mask) const {
     GGML_ASSERT(hparams.is_swa(il));
 
     ggml_tensor * k_rot = inp_attn->self_k_rot[il];
@@ -827,7 +828,9 @@ ggml_tensor * llama_model_deepseek4::graph::build_raw_attention(
 
     ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
-    ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+    if (!kq_mask) {
+        kq_mask = inp_attn->self_attn_mask.raw;
+    }
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 

@@ -736,6 +736,12 @@ public:
     comp_input inp_hca;
     comp_input inp_lid;
 
+    // [seq-gap] the ubatch's sequences skip ids: attention runs n_tps rows for every stream of the span, gap_expand
+    // takes them from the ubatch rows (an idle stream reads row 0, its result is dropped), gap_compact takes them back
+    ggml_tensor * gap_expand  = nullptr; // I32 [n_tps*gap_span]
+    ggml_tensor * gap_compact = nullptr; // I32 [n_tokens]
+    int64_t       gap_span    = 0;       // streams the views span, 0 = no hole
+
     const llama_cparams cparams;
 
     const llama_kv_cache_dsv4_context * mctx;

@@ -814,8 +814,9 @@ static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
             sinfo.idxs[s].resize(1, 0);
         }
 
-        if (n_stream > 1 && sinfo.s1 - sinfo.s0 + 1 != ns) {
-            throw std::runtime_error("DSV4 compressed streams are not contiguous in ubatch");
+        // [seq-gap] a hole is padded by the graph; ids still increase
+        if (n_stream > 1 && sinfo.s1 - sinfo.s0 + 1 < ns) {
+            throw std::runtime_error("DSV4 compressed streams are not increasing in ubatch");
         }
 
         sinfos.push_back(std::move(sinfo));
@@ -1269,6 +1270,11 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
         }
     }
 
+    if (model.arch == LLM_ARCH_DEEPSEEK41 && n_seq_max > 1) {
+        const char * e = getenv("LLAMA_DSV4_GAP_SPLIT");
+        gap_max_tps = e ? (uint32_t) std::max(0, atoi(e)) : 16;
+    }
+
     // Keep DSV4 KV/state streams per sequence even when public KV mode is unified.
     const bool unified_raw = false;
 
@@ -1532,6 +1538,17 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
                 std::move(ubatches_raw));
     };
 
+    // [seq-gap] small per-sequence row counts (decode, verify) may skip idle ids between the running ones
+    bool gaps = false;
+    if (gap_max_tps > 0 && (raw_per_seq || comp_per_seq) && !has_coupled) {
+        const llama_batch & b = balloc.get_batch();
+        uint32_t n_per_seq[LLAMA_MAX_SEQ] = {};
+        gaps = true;
+        for (int32_t i = 0; i < b.n_tokens && gaps; ++i) {
+            gaps = ++n_per_seq[b.seq_id[i][0]] <= gap_max_tps;
+        }
+    }
+
     // [ub-depth] the deepest position this batch reaches decides its ubatch size
     if (ub_depth > 0) {
         llama_pos depth = 0;
@@ -1555,7 +1572,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
             } else {
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_rs_seq > 0 ? n_rs_seq + 1 : 0, gaps);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -2093,6 +2110,25 @@ uint32_t llama_kv_cache_dsv4_raw_context::get_n_write() const {
     }
 
     return ubatches_write[i_next].n_tokens;
+}
+
+uint32_t llama_kv_cache_dsv4_raw_context::get_n_stream_span() const {
+    if (sinfos_read.empty()) {
+        return 1;
+    }
+    const auto & sinfo = sinfos_read[i_next];
+    return sinfo.s1 - sinfo.s0 + 1;
+}
+
+std::vector<uint32_t> llama_kv_cache_dsv4_raw_context::get_stream_slots() const {
+    std::vector<uint32_t> res;
+    if (!sinfos_read.empty()) {
+        const auto & sinfo = sinfos_read[i_next];
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            res.push_back(sinfo.strm[s] - sinfo.s0);
+        }
+    }
+    return res;
 }
 
 ggml_tensor * llama_kv_cache_dsv4_raw_context::get_k(ggml_context * ctx, int32_t il) const {

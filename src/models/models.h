@@ -1511,7 +1511,8 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * kv,
                 ggml_tensor * sinks,
                 float kq_scale,
-                int il) const;
+                int il,
+                ggml_tensor * kq_mask = nullptr) const; // nullptr: the input's window mask
 
     };
 
@@ -1619,6 +1620,10 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
         std::map<int32_t, ggml_tensor *> gather_sel_of;
         std::map<int32_t, ggml_tensor *> gather_mask_of;
+        // [seq-gap] t with the ubatch's token rows laid out over every stream of the span (gap_expand); masks and
+        // pins once per graph
+        ggml_tensor * gap_rows(const llm_graph_input_dsv4 * inp_dsv4, ggml_tensor * t);
+        std::map<ggml_tensor *, ggml_tensor *> gap_rows_of;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

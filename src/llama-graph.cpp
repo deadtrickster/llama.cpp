@@ -1337,6 +1337,30 @@ void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
     llama_hp_lap(hp_t, "hca");
     dsv4_set_comp_inputs(inp_lid, plan_lid, "lid", debug > 0, ubatch->n_tokens, n_stream);
     llama_hp_lap(hp_t, "lid");
+
+    if (gap_expand && gap_expand->buffer) {
+        const auto slots = inp_raw->mctx->get_stream_slots();
+        const int64_t n_tps = ubatch->n_tokens/n_stream;
+        GGML_ASSERT((int64_t) slots.size() == n_stream && gap_compact->ne[0] == (int64_t) ubatch->n_tokens);
+        GGML_ASSERT(gap_expand->ne[0] == n_tps*gap_span);
+        std::vector<int32_t> expand(n_tps*gap_span, 0);
+        std::vector<int32_t> compact(ubatch->n_tokens);
+        for (int64_t k = 0; k < n_stream; ++k) {
+            GGML_ASSERT(slots[k] < gap_span);
+            for (int64_t t = 0; t < n_tps; ++t) {
+                expand[slots[k]*n_tps + t] = (int32_t) (k*n_tps + t);
+                compact[k*n_tps + t]       = (int32_t) (slots[k]*n_tps + t);
+            }
+        }
+        ggml_backend_tensor_set(gap_expand,  expand.data(),  0, expand.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(gap_compact, compact.data(), 0, compact.size()*sizeof(int32_t));
+    }
+}
+
+// [seq-gap] the span of a ubatch whose sequences skip ids, 0 when they do not
+static int64_t dsv4_gap_span(const llama_kv_cache_dsv4_raw_context * raw_ctx, int64_t n_stream) {
+    const int64_t span = raw_ctx->get_n_stream_span();
+    return span > n_stream ? span : 0;
 }
 
 bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
@@ -1365,6 +1389,11 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     res &= dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
     res &= dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
     res &= dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
+
+    res &= dsv4_gap_span(raw_ctx, n_stream) == gap_span;
+    if (gap_compact) {
+        res &= gap_compact->ne[0] == (int64_t) params.ubatch.n_tokens;
+    }
 
     return res;
 }
@@ -4573,6 +4602,17 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp->inp_csa.k_rot = mctx_cur->get_csa()->get_k_rot();
     inp->inp_hca.k_rot = mctx_cur->get_hca()->get_k_rot();
     inp->inp_lid.k_rot = mctx_cur->get_lid()->get_k_rot();
+
+    inp->gap_span = dsv4_gap_span(raw_ctx, n_stream);
+    if (inp->gap_span > 0) {
+        const int64_t n_tps = ubatch.n_tokens/n_stream;
+        inp->gap_expand  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tps*inp->gap_span);
+        inp->gap_compact = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        ggml_set_input(inp->gap_expand);
+        ggml_set_input(inp->gap_compact);
+        ggml_set_name(inp->gap_expand,  "dsv4_gap_expand");
+        ggml_set_name(inp->gap_compact, "dsv4_gap_compact");
+    }
 
     return (llm_graph_input_dsv4 *) res->add_input(std::move(inp));
 }

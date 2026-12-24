@@ -909,6 +909,109 @@ struct case_skipped_rows : ctx_test {
     }
 };
 
+// decoders on non-consecutive sequence ids (a finished conversation left a hole) share one ubatch: the graph is
+// reused every step, the logits are those of the per-run split, and the resident idle sequence is left untouched.
+// Sets LLAMA_DSV4_GAP_SPLIT, so run it on its own.
+struct case_seq_gap : ctx_test {
+    const char * name() const override { return "seq_gap"; }
+
+    const char * description() const override {
+        return "DeepSeek V4.1 decoders on sequence ids with a hole run as one ubatch with the split's logits";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // running ids; the others are resident and idle. A single output row in a ubatch takes the CPU's
+        // vector kernel for the head, so the split is compared with at least two output rows per sequence
+        const std::vector<std::vector<llama_seq_id>> layouts = { { 0, 2, 3 }, { 0, 3 }, { 1, 3 } };
+
+        for (const auto & run_ids : layouts) {
+            for (const bool all_out : { true, false }) {
+                std::vector<float> logits[2];
+                int32_t reused[2] = {};
+                for (int arm = 0; arm < 2; ++arm) {
+                    struct env_scope {
+                        explicit env_scope(const char * v) { setenv("LLAMA_DSV4_GAP_SPLIT", v, 1); }
+                        ~env_scope() { unsetenv("LLAMA_DSV4_GAP_SPLIT"); }
+                    } env(arm == 0 ? "0" : "16");
+
+                    ctx_opts opts;
+                    opts.n_ctx     = 4*512;
+                    opts.n_batch   = 128;
+                    opts.n_ubatch  = 32;
+                    opts.n_seq_max = 4;
+
+                    auto ctx = mr.ctx(opts);
+                    CTX_REQUIRE(ctx, "failed to create the context");
+
+                    std::vector<llama_pos> pos(4);
+                    for (llama_seq_id s = 0; s < 4; ++s) {
+                        pos[s] = 70 + 13*s;
+                        CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, pos[s]), "prefill failed");
+                    }
+
+                    // verify-like steps of 3 rows per sequence, across compressor block boundaries
+                    for (int step = 0; step < 6; ++step) {
+                        common_batch batch(ctx.get());
+                        for (const llama_seq_id s : run_ids) {
+                            for (int i = 0; i < 3; ++i, ++pos[s]) {
+                                batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, all_out || i > 0);
+                            }
+                        }
+                        const int32_t n_reused = llama_perf_context(ctx.get()).n_reused;
+                        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+                        if (step > 0) {
+                            reused[arm] += llama_perf_context(ctx.get()).n_reused - n_reused;
+                        }
+                        for (int32_t j = 0; j < (int32_t) run_ids.size()*3; ++j) {
+                            if (!all_out && j % 3 == 0) {
+                                continue;
+                            }
+                            const float * l = llama_get_logits_ith(ctx.get(), j);
+                            CTX_REQUIRE(l != nullptr, "missing logits");
+                            logits[arm].insert(logits[arm].end(), l, l + n_vocab);
+                        }
+                    }
+
+                    // every idle sequence continues from its untouched state
+                    for (llama_seq_id s = 0; s < 4; ++s) {
+                        if (std::find(run_ids.begin(), run_ids.end(), s) != run_ids.end()) {
+                            continue;
+                        }
+                        CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, s, pos[s]), pos[s], s), "idle decode failed");
+                        std::vector<float> l;
+                        CTX_REQUIRE(get_current_logits(ctx.get(), l), "missing idle logits");
+                        logits[arm].insert(logits[arm].end(), l.begin(), l.end());
+                    }
+                }
+
+                std::string ids;
+                for (const llama_seq_id s : run_ids) {
+                    ids += std::to_string(s) + " ";
+                }
+                const logits_diff diff = compare_logits(logits[0].data(), logits[1].data(), logits[0].size());
+                TLOG_INF("%s: running ids %s%s: graphs reused %d split, %d gap; max diff %g\n", __func__, ids.c_str(),
+                        all_out ? "all rows out" : "rows 1, 2 out", reused[0], reused[1], diff.diff_max);
+
+                CTX_REQUIRE(logits[0].size() == logits[1].size(), "different logit counts");
+                CTX_REQUIRE(diff.diff_max == 0.0, "the gap ubatch changed the logits: max diff " + std::to_string(diff.diff_max) +
+                        " for running ids " + ids);
+                CTX_REQUIRE(reused[1] == 5, "the gap ubatch graph was rebuilt: reused " + std::to_string(reused[1]) +
+                        " of 5 steps for running ids " + ids);
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
 // LLAMA_DSV4_ATTN_CHUNK splits the indexer and the dense compressed attention into query-row chunks: every row's
 // logits stay those of the whole ubatch and the compute buffer shrinks. Sets the variable, so run it on its own.
 struct case_attn_chunk : ctx_test {
@@ -1314,6 +1417,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_comp_padding>());
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_attn_chunk>());
+    cases.push_back(std::make_unique<case_seq_gap>());
 
     return cases;
 }
