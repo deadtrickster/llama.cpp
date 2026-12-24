@@ -77,7 +77,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
-    do {
+    // [layer-yield] one sequence per ubatch is the fallback when cells pinned by a pause block the gather
+    for (bool per_seq = false;; per_seq = true) {
         balloc.split_reset();
 
         // follow the recurrent pattern for creating the ubatch splits
@@ -86,7 +87,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            if (embd_all || per_seq) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
@@ -120,6 +121,9 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
         // prepare the recurrent batches first
         if (!get_mem_recr()->prepare(ubatches)) {
+            if (!per_seq && !embd_all && get_mem_recr()->has_pinned()) {
+                continue;
+            }
             // TODO: will the recurrent cache be in an undefined context at this point?
             LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
@@ -140,7 +144,8 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
         return std::make_unique<llama_memory_hybrid_idx_context>(
                 this, std::move(heads_attn), std::move(heads_idx), std::move(ubatches));
-    } while(false);
+        break;
+    }
 
     return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
@@ -652,11 +657,9 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return lay;
 }
 
+// the reserve already sizes every sequence to its own cap (shared cells included), so kpool_shared_update never grows it
 uint32_t llama_memory_hybrid_idx::kpool_n_max() const {
-    const uint64_t n_pool_stream = mem_idx->get_size() / get_kpool();
-    GGML_ASSERT(n_pool_stream * mem_idx->get_n_seq_max() <= UINT32_MAX - 64);
-
-    return (uint32_t) (n_pool_stream * (kpool_shared ? mem_idx->get_n_seq_max() : mem_idx->get_n_stream()));
+    return get_n_pool_reserve(mem_idx->get_n_seq_max());
 }
 
 bool llama_memory_hybrid_idx::kpool_shared_update(const std::vector<llama_ubatch> & ubatches) {
