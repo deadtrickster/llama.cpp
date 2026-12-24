@@ -53,6 +53,7 @@ public:
     int64_t n_cells_free() const override;
     int64_t seq_n_cells(llama_seq_id seq_id) const override;
     void clear(bool data) override;
+    void set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;

@@ -1290,7 +1290,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - mask SWA, the cell must be masked for all of its sequences
                 bool can_use = cells.is_empty(idx);
 
-                if (!can_use && cells.seq_count(idx) == 1) {
+                if (!can_use && (cells.seq_get_all(idx) & pinned_seqs).any()) {
+                    // [layer-yield] a cell of a paused sequence: free only if no row of the paused ubatch sees it
+                    const llama_pos pos_cell = cells.pos_get(idx);
+                    can_use = n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE;
+                    for (uint32_t seq_id_cell = 0; can_use && seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
+                        if (!cells.seq_has(idx, seq_id_cell)) {
+                            continue;
+                        }
+                        const llama_pos p1 = pinned_seqs.test(seq_id_cell) ? pinned_pos_min[seq_id_cell] : cells.seq_pos_max(seq_id_cell) + 1;
+                        can_use = llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, p1);
+                    }
+                } else if (!can_use && cells.seq_count(idx) == 1) {
                     const llama_pos pos_cell = cells.pos_get(idx);
 
                     // (disabled) causal mask
@@ -4951,4 +4962,15 @@ bool llama_kv_cache::state_blob_index(llama_state_blob_cursor & c, llama_state_b
     out.add_kv(c, has_cell_ext(), n_v);
 
     return true;
+}
+
+void llama_kv_cache::set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) {
+    GGML_ASSERT(seqs.size() == pos_min.size());
+    pinned_seqs.reset();
+    for (size_t i = 0; i < seqs.size(); ++i) {
+        if (seqs[i] >= 0 && seqs[i] < LLAMA_MAX_SEQ) {
+            pinned_seqs.set(seqs[i]);
+            pinned_pos_min[seqs[i]] = pos_min[i];
+        }
+    }
 }

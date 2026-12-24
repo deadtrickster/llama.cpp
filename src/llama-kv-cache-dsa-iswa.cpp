@@ -391,3 +391,10 @@ int64_t llama_kv_cache_dsa_iswa::seq_n_cells(llama_seq_id seq_id) const {
 bool llama_kv_cache_dsa_iswa::state_blob_index(llama_state_blob_cursor & c, llama_state_blob & out) const {
     return kv_dsa->state_blob_index(c, out) && kv_swa->state_blob_index(c, out);
 }
+
+void llama_kv_cache_dsa_iswa::set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) {
+    kv_dsa->set_pinned_seqs(seqs, pos_min);
+    if (kv_swa) {
+        kv_swa->set_pinned_seqs(seqs, pos_min);
+    }
+}
