@@ -622,7 +622,9 @@ private:
 
     // LLAMA_GRAPH_WIDTH_CACHE: one built graph per small batch shape (gtype, n_outputs, n_tokens), so a
     // speculative verify whose width varies re-allocates a kept graph instead of building a new one
-    std::map<uint32_t, llama_graph_kept> gf_res_width;
+    // keyed by (gtype, n_outputs, n_tokens) and, for equal-sequence ubatches, a hash of their sequence ids: such a
+    // graph's attention views are fixed to its streams
+    std::map<uint64_t, llama_graph_kept> gf_res_width;
     uint32_t gf_res_width_max = 0;
     // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no cap. Each holds a scheduler and a graph
     // result sized for the largest graph (~20-50 MiB of host RAM), and the keys keep growing with (n_outputs, n_tokens)
