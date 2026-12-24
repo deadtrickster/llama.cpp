@@ -105,7 +105,7 @@ public:
     llama_kv_cache_iswa * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
-    void set_pinned_seqs(const std::vector<llama_seq_id> & seqs) override;
+    void set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) override;
 
 private:
     const llama_hparams & hparams;
