@@ -110,7 +110,8 @@ public:
 
     // [layer-yield] see set_pinned_seqs
     std::vector<llama_seq_id> pinned_seqs;
-    bool find_slot_impl(const llama_ubatch & ubatch);
+    // keep: cells that must not move or be copied (the pinned sequences' cells)
+    bool find_slot_impl(const llama_ubatch & ubatch, const std::vector<int32_t> * keep = nullptr);
 
     // TODO: optimize for recurrent state needs
     struct mem_cell {
