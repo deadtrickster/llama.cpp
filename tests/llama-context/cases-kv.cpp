@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -436,10 +437,13 @@ struct case_state_restore_failure : ctx_test {
             return case_result::fail();
         }
 
+        // a save that fails throws: the runner records the case as failed and goes on with the next one
         const std::vector<std::pair<const char *, std::function<bool()>>> sub_cases = {
             { "buffer", [&]() {
                 std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 0));
-                GGML_ASSERT(llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0) == state.size());
+                if (llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 0) != state.size()) {
+                    throw std::runtime_error("buffer: saving the state failed");
+                }
                 llama_memory_seq_rm(mem, 0, -1, -1);
 
                 if (!corrupt_state(state)) {
@@ -449,7 +453,9 @@ struct case_state_restore_failure : ctx_test {
                 return llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 0) == 0;
             }},
             { "file", [&]() {
-                GGML_ASSERT(llama_state_seq_save_file(ctx.get(), path.c_str(), 0, tokens_save.data(), tokens_save.size()) > 0);
+                if (llama_state_seq_save_file(ctx.get(), path.c_str(), 0, tokens_save.data(), tokens_save.size()) == 0) {
+                    throw std::runtime_error("file: saving the state failed");
+                }
                 llama_memory_seq_rm(mem, 0, -1, -1);
 
                 std::vector<uint8_t> data;
@@ -477,7 +483,9 @@ struct case_state_restore_failure : ctx_test {
             }},
             { "device", [&]() {
                 std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
-                GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
+                if (llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != state.size()) {
+                    throw std::runtime_error("device: saving the state failed");
+                }
                 llama_memory_seq_rm(mem, 0, -1, -1);
 
                 // the state starts with the magic and the source seq_id; the seq_id selects the stored device data
