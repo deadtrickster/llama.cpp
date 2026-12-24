@@ -1117,6 +1117,8 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
 
+    // the bound samplers point at this graph's inputs (build_sampling ran)
+    bool sampling_bound = false;
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;

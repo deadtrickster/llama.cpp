@@ -524,6 +524,19 @@ llama_context::llama_context(
         }
         const char * cap = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX");
         gf_res_width_cap = cap ? (size_t) std::max(0, atoi(cap)) : 16;
+        // [draft-keep] a drafter's rounds alternate per-sequence injects (no outputs) and the block draft (sampled),
+        // so its last graph never matched the next call and every call rebuilt. It keeps one graph per sequence set
+        // and shape instead. LLAMA_DRAFT_GRAPH_KEEP=N: widths up to N tokens (default 64), at most
+        // LLAMA_DRAFT_GRAPH_KEEP_MAX graphs (default 32); 0 = off
+        if (model.arch == LLM_ARCH_DFLASH) {
+            const char * dk  = getenv("LLAMA_DRAFT_GRAPH_KEEP");
+            const char * dkm = getenv("LLAMA_DRAFT_GRAPH_KEEP_MAX");
+            const int n = dk ? atoi(dk) : 64;
+            if (n > 0) {
+                gf_res_width_max = std::max<uint32_t>(gf_res_width_max, (uint32_t) n);
+                gf_res_width_cap = dkm ? (size_t) std::max(0, atoi(dkm)) : 32;
+            }
+        }
         if (gf_res_width_cap == 1) {
             gf_res_width_cap = 2;
         }
@@ -2815,7 +2828,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res       = gf_res_lane.get();
         sched_use = sched_lane.get();
     } else if (keep) {
-        const uint32_t key = ((uint32_t) gtype << 16) | ((uint32_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
+        uint64_t key = ((uint32_t) gtype << 16) | ((uint32_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
+        if (ubatch.equal_seqs()) {
+            // a collision only costs a rebuild: can_reuse compares the sequence ids
+            uint32_t h = 2166136261u;
+            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                h = (h ^ (uint32_t) ubatch.seq_id_unq[s]) * 16777619u;
+            }
+            key |= (uint64_t) h << 32;
+        }
         if (gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap && gf_res_width.find(key) == gf_res_width.end()) {
             graph_width_evict_lru();
         }
@@ -2869,7 +2890,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) &&
-            (sampling.samplers.empty() || sampling_res == res) && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
+            (sampling.samplers.empty() || sampling_res == res || !res->sampling_bound) &&
+            res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2921,7 +2943,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         } else if (!keep) {
             gf_res_prev_active = res;
         }
-        sampling_res = sampling.samplers.empty() ? nullptr : res;
+        // a graph without logits (no outputs) did not re-point the bound samplers
+        if (sampling.samplers.empty()) {
+            sampling_res = nullptr;
+        } else if (res->sampling_bound) {
+            sampling_res = res;
+        }
         phase(acc.t_alloc);
 
         // LLAMA_GRAPH_OPS=1: op histogram of each newly built graph, once per (graph type, n_tokens)

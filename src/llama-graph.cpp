@@ -1757,6 +1757,7 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
+    sampling_bound = false;
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -5360,6 +5361,7 @@ void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
     }
+    res->sampling_bound = true;
 
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
