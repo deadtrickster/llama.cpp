@@ -68,7 +68,7 @@ def _start_with_log(srv: ServerProcess) -> LogReader:
     srv.n_ctx_checkpoints = 64
     srv.checkpoint_min_step = 64
     srv.cache_ram = 0
-    srv.cache_disk = 0
+    srv.cache_tier_disk_mib = 0
     srv.start(timeout_seconds=300)
     return LogReader(srv.log_path)
 

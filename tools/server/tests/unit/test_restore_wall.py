@@ -49,7 +49,7 @@ def _mk(log_path: str, restore_wait_ms: int | None) -> ServerProcess:
     sp.pool_admit = "wait"       # production's policy: a running generation is not suspended for room
     sp.pool_restore_evict = False        # off: with the hatch on, a passing case could be its round
     sp.pool_free_idle_first = True
-    sp.cache_disk = 256          # records must survive: the disk tier's default token limit is n_ctx
+    sp.cache_tier_disk_mib = 256          # records must survive: the disk tier's default token limit is n_ctx
     # the record tier only: they shape what a record holds, not the ladder
     sp.cache_hold_tip = True
     sp.cache_respell = True

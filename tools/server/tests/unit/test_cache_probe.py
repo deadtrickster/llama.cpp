@@ -19,7 +19,7 @@ PROMPT = ("The caravan crossed the desert in the fourth week, counting wells and
           "Water was rationed and the camels were tired, but the guide insisted the oasis was close. ")
 
 
-def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_disk=None, peers=None, n_ctx=8192,
+def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_tier_disk_mib=None, peers=None, n_ctx=8192,
         group_tokens=None, env=None):
     sp = ServerPreset.tinyllama2()
     sp.n_slots = n_slots
@@ -34,7 +34,7 @@ def _mk(log, *, n_slots=1, cache_ram=0, disk=None, cache_disk=None, peers=None, 
     sp.n_threads = 4
     if disk is not None:
         sp.slot_save_path = disk
-        sp.cache_disk = cache_disk if cache_disk is not None else 256
+        sp.cache_tier_disk_mib = cache_tier_disk_mib if cache_tier_disk_mib is not None else 256
         sp.cache_group_tokens = 0        # whole-state records: one tier decision, no group store
     if peers:
         sp.cache_disk_peer = list(peers)
@@ -333,7 +333,7 @@ def test_a_staged_read_is_given_back():
     for the life of the process, and a few cancels would be gigabytes."""
     log = server_log_path()
     disk = take_tmpdir("llama-stage-")
-    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+    sp = _mk(log, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0,
              env={"LLAMA_SERVER_MEM_LOG_MS": "400"})
     sp.start(timeout_seconds=180)
     try:
@@ -375,7 +375,7 @@ def test_a_cancelled_restore_gives_its_staging_back():
     prune it stays live for the life of the process, holding its bytes: a few cancels are gigabytes."""
     log = server_log_path()
     disk = take_tmpdir("llama-cancel-")
-    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+    sp = _mk(log, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0,
              env={"LLAMA_SERVER_MEM_LOG_MS": "300",
                   "LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768",
                   "LLAMA_SERVER_RESTORE_DELAY_MS": "300"})   # a ~0.28 MiB record takes ~3 s to read
@@ -421,7 +421,7 @@ def test_a_record_bigger_than_the_staging_is_read_on_the_loop():
     null job that the caller then dereferences is a crash on the first deep restore."""
     log = server_log_path()
     disk = take_tmpdir("llama-bigcap-")
-    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0)
+    sp = _mk(log, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0)
     sp.cache_stage_mib = 1          # the record below is bigger than this
     sp.start(timeout_seconds=180)
     try:
@@ -451,7 +451,7 @@ def test_a_draft_record_restored_without_a_draft_context_does_not_abort():
     disk = take_tmpdir("llama-nodraft-")
 
     # 1. a process with a draft context, which spills its tier to `disk` at shutdown
-    sp = _mk(log, cache_ram=4096, disk=disk, cache_disk=256, group_tokens=0)
+    sp = _mk(log, cache_ram=4096, disk=disk, cache_tier_disk_mib=256, group_tokens=0)
     sp.model_draft_hf_repo = "ggml-org-dev/test-model-stories260K"
     sp.spec_type = "draft-simple"
     sp.spec_draft_n_max = 2
@@ -467,7 +467,7 @@ def test_a_draft_record_restored_without_a_draft_context_does_not_abort():
 
     # 2. the same cache, no draft context: whatever it finds, it must not abort
     log2 = server_log_path()
-    sp2 = _mk(log2, cache_ram=4096, disk=disk, cache_disk=256, group_tokens=0)
+    sp2 = _mk(log2, cache_ram=4096, disk=disk, cache_tier_disk_mib=256, group_tokens=0)
     sp2.start(timeout_seconds=180)
     try:
         _ready(sp2)
@@ -509,7 +509,7 @@ def test_a_transient_read_failure_installs_nothing_and_keeps_the_record():
     the staging budget takes (production: every deep record), and bad_alloc on such a record is exactly transient."""
     log = server_log_path()
     disk = take_tmpdir("llama-transient-")
-    sp = _mk(log, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+    sp = _mk(log, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0,
              env={"LLAMA_SERVER_L2_READ_FAIL_ONCE": "1"})
     sp.cache_stage_mib = 1          # the record is bigger, so the read runs on the loop
     sp.start(timeout_seconds=180)
@@ -575,7 +575,7 @@ def _mk_recurrent(log):
     sp.temperature = 0.0
     sp.n_predict = 4
     sp.cache_ram = 32
-    sp.cache_disk = 0
+    sp.cache_tier_disk_mib = 0
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.kv_unified = True

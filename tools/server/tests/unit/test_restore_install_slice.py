@@ -43,7 +43,7 @@ GEN_SLOT = 0               # the two requests are pinned to opposite seats: unpi
 RESTORE_SLOT = 1           # generating seat to be released and the run measured nothing at all
 
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
-# ~1190 tokens of it: ~37 whole windows at --cache-group-tokens 32
+# ~1190 tokens of it: ~37 whole windows at --cache-tier-group-tokens 32
 HEAD = FOX * 70
 END = " The boat passed the old mill before the light failed."
 TAIL = " And in the morning the river was still running."
@@ -81,7 +81,7 @@ def make_server(cache_dir: str | None, log: str, slice_ms: int, **kw) -> ServerP
     sp.seed = 42
     sp.n_predict = GEN_N + 64   # the server's own -n is a ceiling on every request
     sp.cache_ram = 64
-    sp.cache_disk = -1          # [l2-persist] records survive the restart below
+    sp.cache_tier_disk_mib = -1          # [l2-persist] records survive the restart below
     sp.slot_save_path = cache_dir
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = GROUP_TOKENS

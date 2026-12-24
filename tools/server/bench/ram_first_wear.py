@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disk bytes and restore sources for one agent-like workload, today's policy against --cache-ram-first.
+"""Disk bytes and restore sources for one agent-like workload, today's policy against --cache-tier-ram-first.
 
 K conversations share one seat and come back round after round with a pause between rounds, some of them batch
 (X-Llama-Priority). Time is scaled: production's 60 s idle clock and 600 s checkpoint interval become --idle-s and
@@ -72,8 +72,8 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=3, help="how many of the conversations are batch")
     ap.add_argument("--rounds", type=int, default=8)
     ap.add_argument("--pause", type=float, default=3.0)
-    ap.add_argument("--idle-s", type=int, default=2, help="--cache-idle-write-seconds (production 60)")
-    ap.add_argument("--interval-s", type=int, default=10, help="--cache-disk-interval-s (production 600)")
+    ap.add_argument("--idle-s", type=int, default=2, help="--cache-tier-idle-write-seconds (production 60)")
+    ap.add_argument("--interval-s", type=int, default=10, help="--cache-tier-disk-interval-s (production 600)")
     ap.add_argument("--port", type=int, default=8530)
     ap.add_argument("--turn-words", type=int, default=6)
     ap.add_argument("--extra", default="", help="more server arguments, space separated")
@@ -86,12 +86,12 @@ def main() -> int:
     log_path = os.path.join(cache_dir, "server.log")
     cmd = [os.path.join(args.bin, "llama-server"), "-m", args.model, "-ngl", "0", "-t", "4", "-tb", "4",
            "-c", "16384", "-np", "1", "-kvu", "-b", "256", "-ub", "256", "--metrics", "--host", "127.0.0.1",
-           "--port", str(port), "--slot-save-path", cache_dir, "--cache-ram", str(args.cache_ram), "--cache-disk", "4096",
-           "--cache-wt-tokens", "0", "--cache-group-tokens", "0", "--temp", "0",
-           "--cache-idle-write-seconds", str(args.idle_s)]
+           "--port", str(port), "--slot-save-path", cache_dir, "--cache-ram", str(args.cache_ram), "--cache-tier-disk-mib", "4096",
+           "--cache-tier-wt-tokens", "0", "--cache-tier-group-tokens", "0", "--temp", "0",
+           "--cache-tier-idle-write-seconds", str(args.idle_s)]
     cmd += args.extra.split()
     if args.ram_first:
-        cmd += ["--cache-ram-first", "--cache-disk-interval-s", str(args.interval_s), "--cache-disk-mib-per-s", "0"]
+        cmd += ["--cache-tier-ram-first", "--cache-tier-disk-interval-s", str(args.interval_s), "--cache-tier-disk-mib-per-s", "0"]
 
     log = open(log_path, "w")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))

@@ -280,7 +280,7 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
-    cache_disk_path: str | None = None  # upstream disk cache, --cache-disk-path (refused by this fork's server)
+    cache_disk: str | None = None  # upstream disk cache, --cache-disk (refused by this fork's server)
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
@@ -290,7 +290,7 @@ class ServerProcess:
     checkpoint_grid: int | None = None
     checkpoint_no_sliver: bool | None = None
     checkpoint_tip_ubatch: bool | None = None
-    cache_disk: int | None = None
+    cache_tier_disk_mib: int | None = None
     cache_spill_seconds: int | None = None
     cache_wt_tokens: int | None = None
     cache_wt_delay: int | None = None
@@ -302,8 +302,8 @@ class ServerProcess:
     cache_group_tokens: int | None = None
     cache_degrade_keep_draft: bool | None = None  # [cache-ladder] keep an entry's draft through the shedding rung
     cache_record_tokens: int | None = None
-    cache_respell: bool | None = None    # take the cached spelling of a reply the client re-sent, see --cache-respell
-    cache_respell_control: bool | None = None  # a take may cross a control token the prompt spells the same, see --cache-respell-control
+    cache_respell: bool | None = None    # take the cached spelling of a reply the client re-sent, see --cache-tier-respell
+    cache_respell_control: bool | None = None  # a take may cross a control token the prompt spells the same, see --cache-tier-respell-control
     cache_hold_tip: bool | None = None   # keep a conversation's tip state in RAM until it leaves RAM
     cache_record_shape: str | None = None  # grouped (its rows, in the packs) or whole (one file)
     cache_state_dtype: str | None = None  # [state-dtype] f32 (default) or bf16 for a stored state's recurrent half
@@ -656,8 +656,8 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
-        if self.cache_disk_path is not None:
-            server_args.extend(["--cache-disk-path", self.cache_disk_path])
+        if self.cache_disk is not None:
+            server_args.extend(["--cache-disk", self.cache_disk])
         if self.cache_disk_max_size is not None:
             server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
         if self.cache_disk_min_tokens is not None:
@@ -681,90 +681,90 @@ class ServerProcess:
         if self.checkpoint_tip_ubatch:
             server_args.append("--checkpoint-tip-ubatch")
         if self.cache_spill_seconds is not None:
-            server_args.extend(["--cache-spill-seconds", self.cache_spill_seconds])
-        if self.cache_disk is not None:
-            server_args.extend(["--cache-disk", self.cache_disk])
+            server_args.extend(["--cache-tier-spill-seconds", self.cache_spill_seconds])
+        if self.cache_tier_disk_mib is not None:
+            server_args.extend(["--cache-tier-disk-mib", self.cache_tier_disk_mib])
         if self.cache_reap_seconds is not None:
-            server_args.extend(["--cache-reap-seconds", self.cache_reap_seconds])
+            server_args.extend(["--cache-tier-reap-seconds", self.cache_reap_seconds])
         if self.cache_wt_tokens is not None:
-            server_args.extend(["--cache-wt-tokens", self.cache_wt_tokens])
+            server_args.extend(["--cache-tier-wt-tokens", self.cache_wt_tokens])
         if self.cache_wt_delay is not None:
-            server_args.extend(["--cache-wt-delay", self.cache_wt_delay])
+            server_args.extend(["--cache-tier-wt-delay", self.cache_wt_delay])
         if self.cache_ckpt_tokens is not None:
-            server_args.extend(["--cache-ckpt-tokens", self.cache_ckpt_tokens])
+            server_args.extend(["--cache-tier-ckpt-tokens", self.cache_ckpt_tokens])
         if self.idle_write_seconds is not None:
-            server_args.extend(["--cache-idle-write-seconds", self.idle_write_seconds])
+            server_args.extend(["--cache-tier-idle-write-seconds", self.idle_write_seconds])
         if self.cache_chunk_tokens is not None:
-            server_args.extend(["--cache-chunk-tokens", self.cache_chunk_tokens])
+            server_args.extend(["--cache-tier-chunk-tokens", self.cache_chunk_tokens])
         if self.cache_wt_permit_mib is not None:
-            server_args.extend(["--cache-wt-permit-mib", self.cache_wt_permit_mib])
+            server_args.extend(["--cache-tier-wt-permit-mib", self.cache_wt_permit_mib])
         if self.cache_wt_stage_mib is not None:
-            server_args.extend(["--cache-wt-stage-mib", self.cache_wt_stage_mib])
+            server_args.extend(["--cache-tier-wt-stage-mib", self.cache_wt_stage_mib])
         if self.cache_group_tokens is not None:
-            server_args.extend(["--cache-group-tokens", self.cache_group_tokens])
+            server_args.extend(["--cache-tier-group-tokens", self.cache_group_tokens])
         if self.cache_degrade_keep_draft is not None:
-            server_args.extend(["--cache-degrade-keep-draft" if self.cache_degrade_keep_draft
-                                else "--no-cache-degrade-keep-draft"])
+            server_args.extend(["--cache-tier-degrade-keep-draft" if self.cache_degrade_keep_draft
+                                else "--no-cache-tier-degrade-keep-draft"])
         if self.cache_record_tokens is not None:
-            server_args.extend(["--cache-record-tokens", self.cache_record_tokens])
+            server_args.extend(["--cache-tier-record-tokens", self.cache_record_tokens])
         if self.cache_respell is not None:
-            server_args.extend(["--cache-respell" if self.cache_respell else "--no-cache-respell"])
+            server_args.extend(["--cache-tier-respell" if self.cache_respell else "--no-cache-tier-respell"])
         if self.cache_respell_control is not None:
-            server_args.extend(["--cache-respell-control" if self.cache_respell_control else "--no-cache-respell-control"])
+            server_args.extend(["--cache-tier-respell-control" if self.cache_respell_control else "--no-cache-tier-respell-control"])
         if self.cache_hold_tip is not None:
-            server_args.extend(["--cache-hold-tip" if self.cache_hold_tip else "--no-cache-hold-tip"])
+            server_args.extend(["--cache-tier-hold-tip" if self.cache_hold_tip else "--no-cache-tier-hold-tip"])
         if self.cache_record_shape is not None:
-            server_args.extend(["--cache-record-shape", self.cache_record_shape])
+            server_args.extend(["--cache-tier-record-shape", self.cache_record_shape])
         if self.cache_state_dtype is not None:
-            server_args.extend(["--cache-state-dtype", self.cache_state_dtype])
+            server_args.extend(["--cache-tier-state-dtype", self.cache_state_dtype])
         if self.cache_write_at_reply_end is not None:
-            server_args.extend(["--cache-write-at-reply-end", self.cache_write_at_reply_end])
+            server_args.extend(["--cache-tier-write-at-reply-end", self.cache_write_at_reply_end])
         if self.cache_disk_peer is not None:
             for peer in self.cache_disk_peer:
-                server_args.extend(["--cache-disk-peer", peer])
+                server_args.extend(["--cache-tier-disk-peer", peer])
         if self.extra_args is not None:
             server_args.extend(self.extra_args)
         if self.cache_peer_refresh_ms is not None:
-            server_args.extend(["--cache-peer-refresh-ms", self.cache_peer_refresh_ms])
+            server_args.extend(["--cache-tier-peer-refresh-ms", self.cache_peer_refresh_ms])
         if self.cache_dirs is not None:
             for d in self.cache_dirs:
-                server_args.extend(["--cache-dir", d])
+                server_args.extend(["--cache-tier-dir", d])
         if self.cache_stage_mib is not None:
-            server_args.extend(["--cache-stage-mib", self.cache_stage_mib])
+            server_args.extend(["--cache-tier-stage-mib", self.cache_stage_mib])
         if self.cache_restore_unit_mib is not None:
-            server_args.extend(["--cache-restore-unit-mib", self.cache_restore_unit_mib])
+            server_args.extend(["--cache-tier-restore-unit-mib", self.cache_restore_unit_mib])
         if self.restore_install_slice_ms is not None:
             server_args.extend(["--restore-install-slice-ms", self.restore_install_slice_ms])
         if self.cache_spill_checkpoint_mib is not None:
-            server_args.extend(["--cache-spill-checkpoint-mib", self.cache_spill_checkpoint_mib])
+            server_args.extend(["--cache-tier-spill-checkpoint-mib", self.cache_spill_checkpoint_mib])
         if self.cache_carry_ckpt_trail is not None:
-            server_args.extend(["--cache-carry-ckpt-trail" if self.cache_carry_ckpt_trail
-                                else "--no-cache-carry-ckpt-trail"])
+            server_args.extend(["--cache-tier-carry-ckpt-trail" if self.cache_carry_ckpt_trail
+                                else "--no-cache-tier-carry-ckpt-trail"])
         if self.cache_shed_unwritten_ckpt is not None:
-            server_args.extend(["--cache-shed-unwritten-ckpt" if self.cache_shed_unwritten_ckpt
-                                else "--no-cache-shed-unwritten-ckpt"])
+            server_args.extend(["--cache-tier-shed-unwritten-ckpt" if self.cache_shed_unwritten_ckpt
+                                else "--no-cache-tier-shed-unwritten-ckpt"])
         if self.host_ram_budget_mib is not None:
             server_args.extend(["--host-ram-budget-mib", self.host_ram_budget_mib])
         if self.cache_ckpt_trail_keep is not None:
-            server_args.extend(["--cache-ckpt-trail-keep", self.cache_ckpt_trail_keep])
+            server_args.extend(["--cache-tier-ckpt-trail-keep", self.cache_ckpt_trail_keep])
         if self.cache_wt_trail_keep is not None:
-            server_args.extend(["--cache-wt-trail-keep", self.cache_wt_trail_keep])
+            server_args.extend(["--cache-tier-wt-trail-keep", self.cache_wt_trail_keep])
         if self.cache_ckpt_interval_names is not None:
-            server_args.extend(["--cache-ckpt-interval-names" if self.cache_ckpt_interval_names
-                                else "--no-cache-ckpt-interval-names"])
+            server_args.extend(["--cache-tier-ckpt-interval-names" if self.cache_ckpt_interval_names
+                                else "--no-cache-tier-ckpt-interval-names"])
         if self.cache_record_at_tip is not None:
-            server_args.extend(["--cache-record-at-tip" if self.cache_record_at_tip
-                                else "--no-cache-record-at-tip"])
+            server_args.extend(["--cache-tier-record-at-tip" if self.cache_record_at_tip
+                                else "--no-cache-tier-record-at-tip"])
         if self.cache_spill_grouped is not None:
-            server_args.extend(["--cache-spill-grouped" if self.cache_spill_grouped
-                                else "--no-cache-spill-grouped"])
+            server_args.extend(["--cache-tier-spill-grouped" if self.cache_spill_grouped
+                                else "--no-cache-tier-spill-grouped"])
         if self.cache_covered_release is not None:
-            server_args.extend(["--cache-covered-release" if self.cache_covered_release
-                                else "--no-cache-covered-release"])
+            server_args.extend(["--cache-tier-covered-release" if self.cache_covered_release
+                                else "--no-cache-tier-covered-release"])
         if self.cache_near_superseded is not None:
-            server_args.extend(["--cache-near-superseded", self.cache_near_superseded])
+            server_args.extend(["--cache-tier-near-superseded", self.cache_near_superseded])
         if self.cache_near_superseded_min_tokens is not None:
-            server_args.extend(["--cache-near-superseded-min-tokens", self.cache_near_superseded_min_tokens])
+            server_args.extend(["--cache-tier-near-superseded-min-tokens", self.cache_near_superseded_min_tokens])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.pool_min_ctx is not None:

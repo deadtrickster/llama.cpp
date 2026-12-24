@@ -43,7 +43,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
         sp.n_ubatch = 64
         sp.cache_ram = 16
         sp.slot_save_path = cache_dir
-        sp.cache_disk = 256
+        sp.cache_tier_disk_mib = 256
         sp.cache_wt_tokens = 32
         sp.cache_group_tokens = 32
         sp.checkpoint_min_step = 64
@@ -69,7 +69,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.n_predict = 8
     sp.cache_ram = 16
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.checkpoint_min_step = 64
@@ -487,7 +487,7 @@ def test_the_first_fold_resumes_at_the_prefix_other_conversations_share(tmp_path
     log = str(tmp_path / "prod.log")
     server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True,
                          checkpoint_min_step=2048, n_slots=2, temperature=0.0,
-                         cache_ram=1, cache_disk=0, cache_wt_tokens=0, cache_write_at_reply_end="off")
+                         cache_ram=1, cache_tier_disk_mib=0, cache_wt_tokens=0, cache_write_at_reply_end="off")
     server.start()
     try:
         head = SYSTEM + " " + FOX * 16
@@ -585,7 +585,7 @@ def test_a_seat_borrows_the_preamble_state_another_seat_holds(tmp_path):
     log = str(tmp_path / "prod.log")
     server = make_server(cache_dir, log, chat_template_file=PROD_TEMPLATE, chat_template=None, big_ctx=True,
                          checkpoint_min_step=2048, n_slots=2, temperature=0.0,
-                         cache_ram=1, cache_disk=0, cache_wt_tokens=0, cache_write_at_reply_end="off")
+                         cache_ram=1, cache_tier_disk_mib=0, cache_wt_tokens=0, cache_write_at_reply_end="off")
     server.start()
     try:
         head = SYSTEM + " " + FOX * 16
@@ -643,7 +643,7 @@ def test_a_seat_borrows_the_preamble_state_another_seat_holds(tmp_path):
 # sits inside the block, under the end that no message boundary marks. Production shares 25718..26305 tokens of a
 # ~240k prompt, and 86 such folds re-prefilled from 0 across one lifetime on each replica - 17M tokens. The donor
 # record of darwin-1 task 207730 lists `record depths: n=223237 n=223239 n=225814 n=227444`: four states, which is
-# what --cache-spill-checkpoint-mib's 512 MiB buys at darwin's 125.3 MiB a state, all four of them inside the
+# what --cache-tier-spill-checkpoint-mib's 512 MiB buys at darwin's 125.3 MiB a state, all four of them inside the
 # newest state's own band. The budget was spent before the record ever looked below the band, so the rung pinned at
 # the shared prefix was never on it - and a pin that reaches no record dies with the seat, because a restored
 # conversation carries no pin of its own.

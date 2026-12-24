@@ -21,7 +21,7 @@ MEM = re.compile(
 # what the tier says when it will not take an entry: bytes it holds, the budget, and what it refused
 FULL = re.compile(r"prompt cache is full: ([0-9.]+) MiB mapped under a ([0-9.]+) MiB limit")
 
-# the ladder naming the resume points it dropped, which only --cache-shed-unwritten-ckpt may take
+# the ladder naming the resume points it dropped, which only --cache-tier-shed-unwritten-ckpt may take
 SHED = re.compile(r"cache ladder: dropping .*no record carries")
 
 
@@ -61,7 +61,7 @@ def budget_server(cache_dir: str, log: str, *, cache_ram: int, **flags) -> Serve
     sp.kv_unified = True
     sp.temperature = 0.0
     sp.cache_ram = cache_ram
-    sp.cache_disk = 512
+    sp.cache_tier_disk_mib = 512
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.checkpoint_grid = 64
@@ -174,7 +174,7 @@ def test_a_shed_resident_entry_still_comes_back_from_its_record(tmp_path):
 
 
 def test_with_the_flag_off_the_tier_keeps_its_resume_points_and_refuses(tmp_path):
-    """The default path does not move. Without --cache-shed-unwritten-ckpt a checkpoint state no record carries
+    """The default path does not move. Without --cache-tier-shed-unwritten-ckpt a checkpoint state no record carries
     stays where it is, so the tier keeps the resume point and refuses the conversation that would follow - the
     behaviour the base binary has, kept deliberately: a resume point is a promise and only the operator trades it."""
     cache_dir = str(tmp_path / "cache")

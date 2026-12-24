@@ -777,7 +777,7 @@ struct common_params {
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     int32_t cache_disk_mib      =  0;    // [l2-spill] level-2 disk cache limit in MiB, 0 = unlimited
     // [cache-pool] the directories this replica writes its disk cache into, one per device; repeatable. The
-    // budget (--cache-disk) is one figure across all of them. Empty = --slot-save-path alone
+    // budget (--cache-tier-disk-mib) is one figure across all of them. Empty = --slot-save-path alone
     std::vector<std::string> cache_dirs;
     int32_t cache_spill_seconds =  0;    // [l2-spill] spill resident cache entries to disk every N seconds (0 = only on full/exit/sleep)
     int32_t cache_active_seconds = 0;    // an entry hit within N seconds stays resident; older spills first (0 = LRU decides)
@@ -803,7 +803,7 @@ struct common_params {
     // prefix, and small enough that a divergent conversation adds a group rather than a whole state
     int32_t cache_group_tokens   = 256;
     // directories other replicas of this model write their cache into: read on a local miss, never written to.
-    // --cache-disk-peer, repeatable
+    // --cache-tier-disk-peer, repeatable
     std::vector<std::string> cache_disk_peer;
     // a peer keeps writing after this replica listed its directory, so a miss re-lists it - at most this often,
     // in ms, because a burst of misses would otherwise stat every peer file once per request. 0 = list once, at
@@ -878,7 +878,7 @@ struct common_params {
     // nothing, and it lets go as soon as a record names the depth itself. 0 = a state lives only while a live
     // record names it, which is what the tier did before
     int32_t cache_ckpt_trail_keep = 0;
-    // [wear] when --cache-ckpt-tokens says no new state is due, name the checkpoint states the store already holds
+    // [wear] when --cache-tier-ckpt-tokens says no new state is due, name the checkpoint states the store already holds
     // instead of naming none. Naming a stored state writes no bytes, so with this the interval is a write cadence
     // and not a coverage cliff: the record keeps the resume points the store has, it only stops adding new ones.
     // false = a closed gate drops the whole trail, which is what it did before the flag
@@ -903,9 +903,9 @@ struct common_params {
     std::vector<std::string> cache_serve;
     // [shard] the endpoints also take records forwarded by a reader that restored a conversation from here
     bool cache_serve_ingest = false;
-    // [shard] another box's --cache-serve endpoint: its records are matched on a miss and streamed into RAM
+    // [shard] another box's --cache-tier-serve endpoint: its records are matched on a miss and streamed into RAM
     std::vector<std::string> cache_peer_url;
-    // [shard] a conversation restored from a --cache-peer-url box is written by that box: this one forwards
+    // [shard] a conversation restored from a --cache-tier-peer-url box is written by that box: this one forwards
     bool cache_peer_forward = false;
     // [shard] named checkpoint states a restore over the network fetches, deepest first (-1 = all)
     int32_t cache_peer_ckpt = 1;
@@ -922,7 +922,7 @@ struct common_params {
     bool cache_wire_zstd = false;
     // [stripe] parallel range requests for one big remote read (1 = one request)
     int32_t cache_peer_streams = 1;
-    // [stripe] more URLs of a peer: "BASE,ALT[,ALT...]", BASE as given to --cache-peer-url
+    // [stripe] more URLs of a peer: "BASE,ALT[,ALT...]", BASE as given to --cache-tier-peer-url
     std::vector<std::string> cache_peer_alt;
     // [shard] forwarded rows and checkpoint states go in bodies of at most N MiB, the record in its own (0 = one body)
     int32_t cache_peer_forward_batch_mib = 0;
@@ -949,7 +949,7 @@ struct common_params {
     // [near-superseded] and at least this many of the older record's tokens must be covered, so two short prompts
     // that happen to begin alike are not one conversation. 0 = no floor
     int32_t cache_near_superseded_min_tokens = 1024;
-    // [near-superseded] say what the rule would reap from --cache-dir and exit, without unlinking or opening
+    // [near-superseded] say what the rule would reap from --cache-tier-dir and exit, without unlinking or opening
     // anything for writing: the dry run for a box that has the files but not the disk
     bool cache_near_superseded_report = false;
     // [respell] where a returning prompt diverges inside the reply the record already carries, but the detokenized
@@ -958,13 +958,13 @@ struct common_params {
     // the prompt is used as the client sent it, and a divergence inside the reply leaves a record nobody reads
     bool cache_respell = false;
     // [respell] a take may cross a control token the re-sent prompt spells with the same token, see
-    // --cache-respell-control. Off: the whole take is refused the moment the run holds any control token,
+    // --cache-tier-respell-control. Off: the whole take is refused the moment the run holds any control token,
     // which is every reply bounded by its turn markers
     bool cache_respell_control = false;
     // [wear] keep the newest prompt-end and reply-end state in host RAM and write it only when the conversation
-    // leaves RAM (an eviction, --cache-idle-write-seconds, an unload or a shutdown). Agent turns arrive seconds
+    // leaves RAM (an eviction, --cache-tier-idle-write-seconds, an unload or a shutdown). Agent turns arrive seconds
     // apart, so most of those states are superseded before anything reads them. Off: one record per turn.
-    // A crash loses the states still held in RAM: one --cache-ckpt-tokens interval per conversation that already has
+    // A crash loses the states still held in RAM: one --cache-tier-ckpt-tokens interval per conversation that already has
     // a record, and everything of one that has not written its first yet
     bool cache_hold_tip = false;
     // [preamble] take and pin a context checkpoint at the first user turn's start - the end of the system/tools
@@ -986,7 +986,7 @@ struct common_params {
     int32_t state_buf_pool_max_mib = 0;  // pooled bytes above N MiB are unmapped back to the OS
     int32_t slots_live_ms          = 0;  // [fast-read] rebuild the /slots fallback snapshot at most every N ms, 0 = every pass
     int32_t state_buf_pool_idle_s  = 300; // a slab untouched for N seconds is unmapped whatever the cap
-    std::string cache_disk_path;             // --cache-disk-path: upstream disk prompt cache directory, empty = disabled
+    std::string cache_disk_path;             // --cache-disk: upstream disk prompt cache directory, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 

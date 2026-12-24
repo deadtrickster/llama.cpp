@@ -1,4 +1,4 @@
-"""--cache-state-dtype: the dtype a stored state's recurrent half is kept in.
+"""--cache-tier-state-dtype: the dtype a stored state's recurrent half is kept in.
 
 A hybrid model's recurrent state is f32 in memory and it is most of what its records write (production darwin-0:
 checkpoint states 39% + per-record partial states 32% of the disk tier's bytes, rows 26%). bf16 halves exactly that
@@ -58,7 +58,7 @@ def make_server(cache_dir: str, log: str, dtype: str | None) -> ServerProcess:
     sp.n_predict = 8
     sp.slot_save_path = cache_dir
     sp.cache_ram = 8
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_group_tokens = 32
     sp.cache_wt_tokens = 0        # no write-through: the record is written when the reply ends
     sp.cache_state_dtype = dtype
@@ -213,7 +213,7 @@ def test_an_f32_record_still_restores_under_bf16(tmp_path):
 
     content, text = restore_conversation(cache_dir, str(tmp_path / "read.log"), "bf16")
 
-    assert RESTORED.search(text), "an f32 record did not restore under --cache-state-dtype bf16:\n" + \
+    assert RESTORED.search(text), "an f32 record did not restore under --cache-tier-state-dtype bf16:\n" + \
         "\n".join(line for line in text.splitlines() if "L2:" in line)[-2000:]
     assert content == wrote, "the conversation came back as different tokens"
 
@@ -230,7 +230,7 @@ def test_a_bf16_record_still_restores_under_f32(tmp_path):
 
     content, text = restore_conversation(cache_dir, str(tmp_path / "read.log"), "f32")
 
-    assert RESTORED.search(text), "a bf16 record did not restore under --cache-state-dtype f32:\n" + \
+    assert RESTORED.search(text), "a bf16 record did not restore under --cache-tier-state-dtype f32:\n" + \
         "\n".join(line for line in text.splitlines() if "L2:" in line)[-2000:]
     assert content == wrote, "the conversation came back as different tokens"
 
@@ -292,7 +292,7 @@ def test_an_f32_record_still_restores_under_f8(tmp_path):
 
     content, text = restore_conversation(cache_dir, str(tmp_path / "read.log"), "f8")
 
-    assert RESTORED.search(text), "an f32 record did not restore under --cache-state-dtype f8:\n" + \
+    assert RESTORED.search(text), "an f32 record did not restore under --cache-tier-state-dtype f8:\n" + \
         "\n".join(line for line in text.splitlines() if "L2:" in line)[-2000:]
     assert content == wrote, "an f32 state read under the f8 flag answered differently"
 

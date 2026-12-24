@@ -1,6 +1,6 @@
 # Cache peers: a disk tier shared between replicas
 
-Two replicas of the same model can read each other's disk cache. `--cache-disk-peer DIR` (repeatable) names a
+Two replicas of the same model can read each other's disk cache. `--cache-tier-disk-peer DIR` (repeatable) names a
 directory another replica writes; this replica reads it and never writes to it. Its own `--slot-save-path`
 stays the only place it writes, punches, journals and evicts.
 
@@ -24,7 +24,7 @@ journal bytes appended since the last look, never a replay of every journal. A p
 thousand tokens, so its packs change constantly and a full replay would stall the server thread on every refresh
 (measured on a synthetic 352-pack store of 45k groups: 14.2 ms for the replay against 0.9 ms for the tail).
 
-`--cache-peer-refresh-ms N` bounds how often that happens (default 2000): a burst of misses must not stat every
+`--cache-tier-peer-refresh-ms N` bounds how often that happens (default 2000): a burst of misses must not stat every
 peer file once per request. `0` lists the peers once, at startup, which is what this had before the flag.
 
 A record that was indexed and then deleted by the peer stays in the index as a clean miss: its groups fail their

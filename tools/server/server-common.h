@@ -299,7 +299,7 @@ public:
     // [respell] the same prompt spelled the way a cached sequence already holds it, where the two say the same
     // bytes. `cached` is the sequence a restore or a reuse would take: a seat's prompt, or a record's
     // `control_ok` lets a take cross a control token the prompt spells with the same token, see
-    // --cache-respell-control
+    // --cache-tier-respell-control
     server_respell respell(const struct llama_context * ctx, const server_tokens & cached, bool control_ok = false) const;
 };
 
@@ -595,7 +595,7 @@ enum server_l2_wear_trigger : int {
     L2_WEAR_SHUTDOWN,     // the server is going: every tier flushes
     L2_WEAR_MIRROR,       // a resident entry that already has its record
     L2_WEAR_CHUNK,        // rows a prefill chunk put in the packs, with no record
-    L2_WEAR_TIP,          // [tip] a tip record under the --cache-tip-budget-mib budget
+    L2_WEAR_TIP,          // [tip] a tip record under the --cache-tier-tip-budget-mib budget
     L2_WEAR_INGEST,       // [shard] a record another box forwarded for a conversation this box owns
     L2_WEAR_PERIODIC,     // [ram-first] the checkpointer: power-loss insurance for a conversation RAM still holds
     L2_WEAR_TRIGGER_COUNT,

@@ -7,7 +7,7 @@ from utils import *
 
 # Two ways a conversation whose client is gone keeps the pool's cells, and the two fields they share.
 #
-# 1. --cache-wt-tokens 0 is the production setting: no seat writes a record as it prefills. The idle walk hangs
+# 1. --cache-tier-wt-tokens 0 is the production setting: no seat writes a record as it prefills. The idle walk hangs
 #    off the same switch, so a finished conversation's group list never advanced. cache_idle_slots() then saw
 #    N windows left for ever - production logged `sequence 3 keeps its cells: its walk has 155 window(s) left`
 #    at every launch - and left it resident, which is the dead weight the pool then has to grow past.
@@ -63,16 +63,16 @@ SENTENCE = (
 
 
 def test_a_finished_conversation_walks_its_windows_with_write_through_off(tmp_path):
-    """With --cache-wt-tokens 0 nothing else drives the walk, so its group list stayed behind its windows for the
+    """With --cache-tier-wt-tokens 0 nothing else drives the walk, so its group list stayed behind its windows for the
     life of the conversation and cache_idle_slots never gave its cells back. The walk is not a write-through
     cadence: it is what finishes the list so the record can land and the sequence can go.
 
-    The reply-end write (--cache-write-at-reply-end, on by default) is turned off for the same reason the
+    The reply-end write (--cache-tier-write-at-reply-end, on by default) is turned off for the same reason the
     cadence is: it writes the record at every reply, which finishes the list by itself and leaves the walk
     nothing to do. This is the walk's own test.
     """
     log = str(tmp_path / "server.log")
-    sp = _mk(log, cache_wt_tokens=0, cache_group_tokens=32, cache_disk=64, slot_save_path=str(tmp_path / "cache"),
+    sp = _mk(log, cache_wt_tokens=0, cache_group_tokens=32, cache_tier_disk_mib=64, slot_save_path=str(tmp_path / "cache"),
             cache_write_at_reply_end="off")
     os.makedirs(str(tmp_path / "cache"))
     sp.start(timeout_seconds=180)

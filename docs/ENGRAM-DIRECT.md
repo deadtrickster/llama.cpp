@@ -135,7 +135,7 @@ Reader alone (`lu3-bench.sh`, 16 ids per token, production stopped, cold pass, p
 
 Server A/B (`lu3-run.sh`, `lu3-run-w.sh`): production flags from the launcher (`--load-mode none`, so arm A is the
 pread gather with `LLAMA_PLE_PREFETCH_NEXT`, `LLAMA_PREAD_WILLNEED`, `LLAMA_PLE_GATHER_SORTED=8`,
-`LLAMA_PLE_VERIFY_HINT`), `--cache-ram 0 --cache-disk 0`, the PLE shard dropped from the page cache before each
+`LLAMA_PLE_VERIFY_HINT`), `--cache-ram 0 --cache-tier-disk-mib 0`, the PLE shard dropped from the page cache before each
 load, `client.py` pp and decode modes, arms interleaved, 2 loads each, medians.
 
 | request | A pread | E cache, no warm | W cache + warm | F W, 8 GiB cache, bulk 100% |

@@ -1075,7 +1075,7 @@ int llama_server(int argc, char ** argv) {
             media      += d.media_files;
         }
 
-        SRV_INF(" - L2: %zu record(s), %.3f GiB: a reap at --cache-near-superseded %d (floor %d tokens) would take "
+        SRV_INF(" - L2: %zu record(s), %.3f GiB: a reap at --cache-tier-near-superseded %d (floor %d tokens) would take "
                 "%zu file(s), %.3f GiB; %zu kept because an image inside the shared span differs\n",
                 files, bytes / (1024.0 * 1024.0 * 1024.0), params.cache_near_superseded_pct,
                 params.cache_near_superseded_min_tokens, reap_files, reap_bytes / (1024.0 * 1024.0 * 1024.0), media);

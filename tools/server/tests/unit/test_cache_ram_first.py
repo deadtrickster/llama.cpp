@@ -6,7 +6,7 @@ import time
 import pytest
 from utils import *
 
-# --cache-ram-first: the RAM tier serves restores and keeps its entries, and the disk is written only by the
+# --cache-tier-ram-first: the RAM tier serves restores and keeps its entries, and the disk is written only by the
 # periodic checkpointer, before a RAM eviction and at shutdown. Batch-class conversations stay in RAM unless asked.
 # Every assertion reads a fact the server reports (/metrics, the record files, the log), never a timing.
 
@@ -38,14 +38,14 @@ def ram_first_server(cache_dir: str, log: str, *args: str, ram_first: bool = Tru
     sp.n_ubatch = 256
     sp.temperature = 0.0
     sp.cache_ram = 256
-    sp.cache_disk = 512
+    sp.cache_tier_disk_mib = 512
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     sp.slot_save_path = cache_dir
     sp.log_path = log
     sp.server_metrics = True
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": "500"}
-    sp.extra_args = (["--cache-ram-first"] if ram_first else []) + list(args)
+    sp.extra_args = (["--cache-tier-ram-first"] if ram_first else []) + list(args)
     return sp
 
 
@@ -105,7 +105,7 @@ def test_restore_comes_from_ram_after_the_seat_is_taken(tmp_path, ram_first):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
-    server = ram_first_server(cache_dir, log, "--cache-disk-interval-s", "600", "--cache-idle-write-seconds", "1",
+    server = ram_first_server(cache_dir, log, "--cache-tier-disk-interval-s", "600", "--cache-tier-idle-write-seconds", "1",
                               ram_first=ram_first)
     server.start(timeout_seconds=120)
     try:
@@ -140,7 +140,7 @@ def test_batch_waits_and_interactive_is_written_within_its_interval(tmp_path):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
-    server = ram_first_server(cache_dir, log, "--cache-disk-interval-s", "2", "--cache-disk-mib-per-s", "0")
+    server = ram_first_server(cache_dir, log, "--cache-tier-disk-interval-s", "2", "--cache-tier-disk-mib-per-s", "0")
     server.start(timeout_seconds=120)
     try:
         complete(server, conversation(10, 1), headers=BATCH)
@@ -184,11 +184,11 @@ def test_batch_waits_and_interactive_is_written_within_its_interval(tmp_path):
 def test_batch_is_evicted_first_and_written(tmp_path, drop):
     """A RAM tier too small for every conversation evicts the idle batch ones before any interactive one. Each is
     written before its RAM goes, so the session's return restores it from disk instead of re-prefilling; with
-    --cache-batch-drop it is dropped and the return re-prefills."""
+    --cache-tier-batch-drop it is dropped and the return re-prefills."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
-    args = ["--cache-disk-interval-s", "600", "--cache-batch-active-s", "1"] + (["--cache-batch-drop"] if drop else [])
+    args = ["--cache-tier-disk-interval-s", "600", "--cache-tier-batch-active-s", "1"] + (["--cache-tier-batch-drop"] if drop else [])
     server = ram_first_server(cache_dir, log, *args)
     server.cache_ram = 6
     server.start(timeout_seconds=120)
@@ -221,7 +221,7 @@ def test_batch_is_evicted_first_and_written(tmp_path, drop):
 
 
 def test_the_budget_follows_free_memory(tmp_path):
-    """MemAvailable under --cache-ram-min-free-mib shrinks the tier a step a second, writing what it evicts; when
+    """MemAvailable under --cache-tier-ram-min-free-mib shrinks the tier a step a second, writing what it evicts; when
     memory returns the budget grows back to --cache-ram."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -229,7 +229,7 @@ def test_the_budget_follows_free_memory(tmp_path):
     avail = str(tmp_path / "memavailable")
     with open(avail, "w") as f:
         f.write("1000000")
-    server = ram_first_server(cache_dir, log, "--cache-disk-interval-s", "600", "--cache-ram-min-free-mib", "20480")
+    server = ram_first_server(cache_dir, log, "--cache-tier-disk-interval-s", "600", "--cache-tier-ram-min-free-mib", "20480")
     server.cache_ram = 64
     server.env["LLAMA_SERVER_MEMAVAILABLE_FILE"] = avail
     server.start(timeout_seconds=120)
@@ -272,7 +272,7 @@ def test_graceful_stop_writes_what_ram_holds(tmp_path, batch_shutdown):
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
     log = str(tmp_path / "server.log")
-    args = ["--cache-disk-interval-s", "600"] + ([] if batch_shutdown else ["--no-cache-disk-batch-shutdown"])
+    args = ["--cache-tier-disk-interval-s", "600"] + ([] if batch_shutdown else ["--no-cache-tier-disk-batch-shutdown"])
     server = ram_first_server(cache_dir, log, *args)
     server.start(timeout_seconds=120)
     try:
@@ -292,7 +292,7 @@ def test_graceful_stop_writes_what_ram_holds(tmp_path, batch_shutdown):
     assert not [f for f in os.listdir(cache_dir) if f.endswith(".tmp")]
 
     log2 = str(tmp_path / "server2.log")
-    server = ram_first_server(cache_dir, log2, "--cache-disk-interval-s", "600")
+    server = ram_first_server(cache_dir, log2, "--cache-tier-disk-interval-s", "600")
     server.start(timeout_seconds=120)
     try:
         again = complete(server, conversation(1) + "And then the tide came in.")
@@ -313,7 +313,7 @@ def test_sigkill_loses_only_the_unwritten_tail(tmp_path):
     turn2 = turn1 + "The keeper lit the lamp and wrote the hour in his book. " * 4
     probe = turn2 + "And then the tide came in."
 
-    server = ram_first_server(cache_dir, log, "--cache-disk-interval-s", "2", "--cache-disk-mib-per-s", "0")
+    server = ram_first_server(cache_dir, log, "--cache-tier-disk-interval-s", "2", "--cache-tier-disk-mib-per-s", "0")
     server.start(timeout_seconds=120)
     try:
         complete(server, turn1)
@@ -342,7 +342,7 @@ def test_sigkill_loses_only_the_unwritten_tail(tmp_path):
         f.write(data[: len(data) // 3])
 
     log2 = str(tmp_path / "server2.log")
-    server = ram_first_server(cache_dir, log2, "--cache-disk-interval-s", "600")
+    server = ram_first_server(cache_dir, log2, "--cache-tier-disk-interval-s", "600")
     server.start(timeout_seconds=120)
     try:
         warm = complete(server, probe, n_predict=24)

@@ -21,7 +21,7 @@ def make_spec_server(cache_dir: str, log_path: str, adaptive: bool) -> ServerPro
     server.temperature = 0.0
     server.cache_ram = 6
     server.slot_save_path = cache_dir
-    server.cache_disk = 1024
+    server.cache_tier_disk_mib = 1024
     server.fa = "off"
     # both models as local files: the run needs no HF hub at serve time, only for the one-time download
     server.model_hf_repo = None

@@ -42,7 +42,7 @@ def tier_server(cache_dir: str, log: str, *, cache_ram: int, env: dict | None = 
     sp.n_ubatch = 256
     sp.temperature = 0.0
     sp.cache_ram = cache_ram
-    sp.cache_disk = 512
+    sp.cache_tier_disk_mib = 512
     # write-through off (the window too: it is on by default): every conversation lands in the RAM tier at its
     # release, which is the tier under test
     sp.cache_wt_tokens = 0
@@ -178,7 +178,7 @@ def checkpoint_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: in
     sp.kv_unified = True
     sp.temperature = 0.0
     sp.cache_ram = cache_ram
-    sp.cache_disk = disk_mib
+    sp.cache_tier_disk_mib = disk_mib
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = 0        # a windowed cache cannot be grouped, so a snapshot is one whole state
     sp.checkpoint_grid = 64
@@ -263,7 +263,7 @@ def test_a_shed_resume_point_is_read_back_from_the_record(tmp_path):
     sp.n_gpu_layer = 0
     sp.temperature = 0.0
     sp.cache_ram = 96
-    sp.cache_disk = 1024
+    sp.cache_tier_disk_mib = 1024
     sp.cache_wt_tokens = 0            # the eviction path: the entry keeps its states until the ladder takes them
     sp.cache_group_tokens = 0
     sp.checkpoint_min_step = 64
@@ -313,7 +313,7 @@ def test_a_shed_resume_point_is_read_back_from_the_record(tmp_path):
 def test_a_zero_ram_tier_keeps_nothing_in_ram(tmp_path):
     """--cache-ram 0 with a disk directory is the disk tier on its own: [mem] must read 0 for the cache after any
     number of long conversations, with no entry resident and no checkpoint state of one. What is left in RAM is the
-    writer's staging, bounded by --cache-wt-permit-mib, and a fresh process still serves the conversation out of the
+    writer's staging, bounded by --cache-tier-wt-permit-mib, and a fresh process still serves the conversation out of the
     record - checkpoint states and all, which is the resume point a below-tip request needs."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -409,7 +409,7 @@ def grouped_server(cache_dir: str, log: str) -> ServerProcess:
     sp.n_ubatch = 32
     sp.temperature = 0.0
     sp.cache_ram = 0
-    sp.cache_disk = 2048
+    sp.cache_tier_disk_mib = 2048
     sp.cache_group_tokens = 32
     # no flag asks for a write here, and the only one these tests expect is the eviction's: the reply-end write is
     # the other edge and is switched off, which is the timing they were written against

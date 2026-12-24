@@ -11,7 +11,7 @@
 
 //
 // [shard] the files of the disk tier, wherever they are. A local path is the directory it always was; a path
-// that starts with http:// names a directory another box serves read-only (--cache-serve), and its bytes come
+// that starts with http:// names a directory another box serves read-only (--cache-tier-serve), and its bytes come
 // over the network straight into the caller's memory. Nothing here writes a remote file.
 //
 // remote layout: dir = http://HOST:PORT/dN (N = the owner's own directory index), file = dir + "/" + name
@@ -86,7 +86,7 @@ std::string cache_vfs_path_summary();
 void cache_vfs_set_rate(double mb_per_s);
 
 //
-// the owner's side: a read-only listener over this box's cache directories, one per --cache-serve address
+// the owner's side: a read-only listener over this box's cache directories, one per --cache-tier-serve address
 //
 class cache_vfs_server {
 public:

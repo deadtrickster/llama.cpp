@@ -8,7 +8,7 @@ from utils import *
 
 # [respell] A client re-sends text it already had, and the tokenizer splits it a little differently from the tokens
 # the cached sequence holds: the prompt diverges inside the run, so every per-turn record stays a branch nobody reads
-# (232 of 232 records on darwin-0, 96.9% of the write rate). With --cache-respell the prompt takes the cached
+# (232 of 232 records on darwin-0, 96.9% of the write rate). With --cache-tier-respell the prompt takes the cached
 # spelling up to the first offset that is a token boundary on both sides, so the next turn extends the record instead
 # of branching off it, the release writes only what is past it, and the record is reaped when the longer one lands.
 #
@@ -60,7 +60,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.n_predict = 4
     sp.cache_ram = RAM_MIB
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = WT_TOKENS
     sp.cache_group_tokens = GROUP_TOKENS
     # the reply-end record covers the conversation's tip, so the record's own token count IS the tip the next turn
@@ -337,7 +337,7 @@ def test_a_conversation_with_media_is_not_respelled(tmp_path):
 # every record pair covers the cached side's whole tail), and the divergence is only the model's own split of its
 # text - it sampled the parameter tag as two tokens where the tokenizer merges the same bytes into one. The respell
 # walks that far and then refuses the whole take, because the run crosses the reply's turn marker, and a reply is
-# bounded by exactly those control tokens. With --cache-respell-control the take crosses a marker the prompt spells
+# bounded by exactly those control tokens. With --cache-tier-respell-control the take crosses a marker the prompt spells
 # with the same token, so the next turn extends the seat instead of re-prefilling the tool call from a checkpoint.
 #
 # The model's raw spelling is reproduced the way a client produces one: the first turn is sent as token ids, split

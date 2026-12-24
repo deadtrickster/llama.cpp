@@ -20,7 +20,7 @@ PROMPT = FOX * 9
 
 
 def make_server(cache_dir: str, log: str, *, n_slots: int = 1, wt_tokens: int | None = WT_TOKENS,
-                cache_disk: int = 256, cache_ram: int = 2, reap_seconds: int | None = None,
+                cache_tier_disk_mib: int = 256, cache_ram: int = 2, reap_seconds: int | None = None,
                 record_tokens: int | None = None, extra_env: dict | None = None) -> ServerProcess:
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
@@ -41,7 +41,7 @@ def make_server(cache_dir: str, log: str, *, n_slots: int = 1, wt_tokens: int | 
     sp.n_predict = 4
     sp.cache_ram = cache_ram
     sp.slot_save_path = cache_dir
-    sp.cache_disk = cache_disk
+    sp.cache_tier_disk_mib = cache_tier_disk_mib
     sp.cache_reap_seconds = reap_seconds
     sp.cache_wt_tokens = wt_tokens
     sp.cache_group_tokens = GROUP_TOKENS

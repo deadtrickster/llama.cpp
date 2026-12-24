@@ -1,4 +1,4 @@
-"""--cache-record-shape: the form of the snapshot a conversation's end, an eviction or a shutdown writes.
+"""--cache-tier-record-shape: the form of the snapshot a conversation's end, an eviction or a shutdown writes.
 
 Grouped (the default) writes its rows into the packs and names them - the form write-through produces - so a
 restore after a plain eviction or shutdown reads them through the row-group path. Whole writes one file holding the
@@ -95,7 +95,7 @@ def make_server(cache_dir: str, log: str, *, shape: str | None = None, wt_tokens
     sp.n_predict = n_predict
     sp.cache_ram = RAM_MIB if cache_ram is None else cache_ram
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.kv_unified = True
     sp.cache_wt_tokens = wt_tokens        # None leaves the flag out: the server's own default is what is measured
     sp.cache_group_tokens = group_tokens
@@ -178,7 +178,7 @@ def wait_for_records(cache_dir: str, timeout_s: float = 10.0) -> list[str]:
 
 
 def test_the_whole_shape_writes_one_file_and_restores_it(tmp_path):
-    """--cache-record-shape whole with write-through off: the shutdown writes one file per conversation and the next
+    """--cache-tier-record-shape whole with write-through off: the shutdown writes one file per conversation and the next
     process reads it back as one payload. The shutdown is the only edge this shape has, so it is what the test
     leans on."""
     cache_dir = str(tmp_path / "cache")
@@ -232,7 +232,7 @@ def test_the_whole_shape_with_a_ram_tier_still_writes_only_the_rows_past_the_rec
     log = str(tmp_path / "one.log")
 
     # the tier is sized for what an entry holds now: a record carries the conversation's checkpoint trail
-    # (--cache-carry-ckpt-trail, on by default), so one entry is its state plus several states at one position
+    # (--cache-tier-carry-ckpt-trail, on by default), so one entry is its state plus several states at one position
     server = make_server(cache_dir, log, shape="whole", mem_log_ms=100, cache_ram=64)
     server.start()
     try:
@@ -366,7 +366,7 @@ def test_an_eviction_leaves_the_rows_on_disk_not_a_whole_state(tmp_path):
 
 
 def test_the_whole_shape_writes_no_row_groups(tmp_path):
-    """--cache-record-shape whole with grouping on: nothing of the row-group machinery runs for a conversation that
+    """--cache-tier-record-shape whole with grouping on: nothing of the row-group machinery runs for a conversation that
     stops, so the tier holds one file per conversation and no packs - the form it had before the flag existed."""
     cache_dir = str(tmp_path / "cache")
     os.makedirs(cache_dir)
@@ -583,7 +583,7 @@ def test_a_grouped_conversation_the_ram_tier_holds_keeps_its_entry(tmp_path):
     """The tier does not lose a conversation it can hold, whatever the shape says: the release after a reply puts it
     in an entry and the next launch reads it back from there.
 
-    It is not a test that nothing reaches the disk: with --cache-write-at-reply-end on (the shipped default) the
+    It is not a test that nothing reaches the disk: with --cache-tier-write-at-reply-end on (the shipped default) the
     seat writes the record at every reply's end, tier or no tier, which is the A/B's grouped-wt-off cell - 6
     records for three conversations of two turns. With it off, the idle walk is the writer instead.
     """

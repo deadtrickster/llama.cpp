@@ -53,7 +53,7 @@ def _mk(log_path: str, kv_dir: str | None, env: dict | None = None, **kw) -> Ser
     sp.pool_turn_tokens = 0
     if kv_dir is not None:
         os.makedirs(kv_dir, exist_ok=True)
-        sp.cache_disk = 512
+        sp.cache_tier_disk_mib = 512
         sp.slot_save_path = kv_dir
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": "100", **(env or {})}
     sp.log_path = log_path

@@ -86,7 +86,7 @@ def _mk(log_path: str, kv_dir: str | None, **kw) -> ServerProcess:
     sp.pool_turn_tokens = 0
     if kv_dir is not None:
         # the record the cap writes a copy down to needs a disk tier; without one only the refusal rung is left
-        sp.cache_disk = 512
+        sp.cache_tier_disk_mib = 512
         sp.slot_save_path = kv_dir
     sp.pool_suspend_host_max_mib = CAP_MIB if supports_flag("--pool-suspend-host-max-mib") else None
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_SERVER_MEM_LOG_MS": MEM_LOG_MS}
@@ -287,7 +287,7 @@ def _contended(sp: ServerProcess, prompts: list[str], n_conv: int) -> dict[int, 
     return out
 
 
-# --cache-wt-tokens past the prompt: nothing is written during the prefill chunks, and the forced write at the
+# --cache-tier-wt-tokens past the prompt: nothing is written during the prefill chunks, and the forced write at the
 # reply's end is the one record the conversation leaves on the disk
 WT_PAST_PROMPT = 700
 
@@ -304,7 +304,7 @@ def test_a_write_down_the_disk_already_covers_keeps_the_copy(tmp_path):
     log0 = str(tmp_path / "covered-0.log")
     log1 = str(tmp_path / "covered-1.log")
 
-    # lifetime 0: the conversation's reply end writes its one record, with --cache-wt-tokens past the prompt so no
+    # lifetime 0: the conversation's reply end writes its one record, with --cache-tier-wt-tokens past the prompt so no
     # chunk boundary writes a record of its own
     sp = _mk(log0, kv, cache_wt_tokens=WT_PAST_PROMPT)
     sp.start(timeout_seconds=180)
@@ -343,7 +343,7 @@ def test_a_write_down_the_disk_already_covers_keeps_the_copy(tmp_path):
 
 
 def test_a_state_whose_record_is_gone_is_prefilled_again(tmp_path):
-    """--cache-disk 1 drops the record the write-down just wrote, so the sequence's uid names an entry that is no
+    """--cache-tier-disk-mib 1 drops the record the write-down just wrote, so the sequence's uid names an entry that is no
     longer in the tier when the pool has room for it again. Nothing can be installed under the id: the prompt is
     processed again (the answer is the one an uninterrupted turn gives) rather than the restore failing into a
     500 for the waiter."""
@@ -351,7 +351,7 @@ def test_a_state_whose_record_is_gone_is_prefilled_again(tmp_path):
     os.makedirs(kv)
     log = str(tmp_path / "gone.log")
     sp = _mk(log, kv)
-    sp.cache_disk = 1   # an 11 MiB record is over this budget, and the next trim pass drops it
+    sp.cache_tier_disk_mib = 1   # an 11 MiB record is over this budget, and the next trim pass drops it
     sp.start(timeout_seconds=180)
     try:
         _wait_ready(sp)
@@ -414,7 +414,7 @@ def _mk_grouped(log_path: str, kv_dir: str) -> ServerProcess:
     sp.kv_unified = True
     sp.pool_static = True
     sp.cache_ram = 64
-    sp.cache_disk = 512
+    sp.cache_tier_disk_mib = 512
     sp.slot_save_path = kv_dir
     sp.cache_group_tokens = 32
     # no write-through at a reply's end: the alone runs below would put a record of the whole conversation on

@@ -21,7 +21,7 @@ MODEL = os.environ.get("CACHE_TIER_MODEL") or os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", ".test-models", "qwen4exp-moe.gguf"))
 
 FOX = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets. "
-# ~1300 tokens: past --cache-near-superseded-min-tokens (1024), so the default floor is what decides here, not
+# ~1300 tokens: past --cache-tier-near-superseded-min-tokens (1024), so the default floor is what decides here, not
 # the test
 HEAD = FOX * 75
 
@@ -80,7 +80,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     # without the tier's own timing deciding whether the test measures anything
     sp.cache_ram = 0
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 0
     sp.cache_group_tokens = 0
     # records as production's disk holds them: one file, no window list
@@ -111,7 +111,7 @@ def make_media_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.temperature = 0.0
     sp.top_k = 1
     sp.slot_save_path = cache_dir
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     # a state with an image in it is only ever written out of the RAM tier (the seat's own copy of one is refused),
     # so this shape needs the tier and an idle clock short enough for a test
     sp.cache_ram = 64
@@ -252,7 +252,7 @@ def test_the_runtime_release_drops_a_near_prefix(tmp_path):
 
     # no restore at all: a restore of the older record would make its entry resident, and a resident entry is not
     # the release's to drop - the shape under test is two records on disk and nothing in RAM
-    server = make_server(cache, log, extra_args=["--cache-restore-min-tokens", "1000000"])
+    server = make_server(cache, log, extra_args=["--cache-tier-restore-min-tokens", "1000000"])
     server.start()
     try:
         head = tok(server, HEAD, add_special=True)
@@ -385,7 +385,7 @@ def test_an_exact_prefix_is_still_a_superseded_snapshot(tmp_path):
 
 
 def test_the_reap_has_an_off_switch(tmp_path):
-    """--cache-near-superseded 0 keeps the exact-prefix rule alone: a box that would rather hold every depth than
+    """--cache-tier-near-superseded 0 keeps the exact-prefix rule alone: a box that would rather hold every depth than
     trade an older snapshot's tail for the space keeps both files."""
     cache = str(tmp_path / "cache")
     os.makedirs(cache)
@@ -414,7 +414,7 @@ def test_the_reap_has_an_off_switch(tmp_path):
     finally:
         server.stop()
 
-    assert count(NEAR_REAPED, read(log)) == 0, "the reap ran with --cache-near-superseded 0"
+    assert count(NEAR_REAPED, read(log)) == 0, "the reap ran with --cache-tier-near-superseded 0"
     assert len(records(cache)) == 2, "a record was reaped with the rule switched off"
 
 

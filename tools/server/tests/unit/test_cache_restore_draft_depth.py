@@ -53,7 +53,7 @@ def _mk(log_path: str, save_dir: str, *, pool_static: bool, env_extra: dict | No
     sp.spec_draft_n_max = 4
     sp.slot_save_path = save_dir
     sp.cache_ram = 0          # the disk tier on its own: the record goes to disk at every reply end
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_group_tokens = GROUP_TOKENS
     sp.log_path = log_path
     env = {"CUDA_VISIBLE_DEVICES": ""}

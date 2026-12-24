@@ -30,7 +30,7 @@ chunk 2048 on this model, about 25 t/s at chunk 512. Merged (N=0) it is 0.85 t/s
 
 **A restore is one blocking install on that thread.** `prompt_load()` (`server-slot-sched.cpp:4145`)
 is called from `launch_prompt_cache()` (`:4685-4761`), before the seat has ever decoded. The file read
-is unit-chunked at `--cache-restore-unit-mib` (default 256, `common/common.h:707`) and yields between
+is unit-chunked at `--cache-tier-restore-unit-mib` (default 256, `common/common.h:707`) and yields between
 units (`:2814-2838`), but that yield only drains the queue. `install_groups()` has no yield at all
 (`server-slot-sched.cpp:2979-3065`): one `read_many` of every group, then a `set_data_span` per group,
 all on the loop. A 115k conversation is ~2.76 GiB of KV at ~24 KiB/token; measured on this box a
@@ -144,7 +144,7 @@ design that takes the copies away.
 | operation | where | what it blocks on | cost (2.76 GiB is a 115k conversation at ~24 KiB/token) |
 |---|---|---|---|
 | NVMe record read + install | `server-slot-sched.cpp:2979-3065` (`install_groups`), called from `load()` `:4145` | one `read_many` of every row group, then a `set_data_span` per group; no yield at all | 0.3-0.5 s read at 6.5-10.5 GB/s, plus the install, plus every group's buffer live in host RAM at once |
-| spilled state read | `server-slot-sched.cpp:2718-2838` (`unspill`) | the file, in `--cache-restore-unit-mib` units; the yield drains the queue, not decode | measured 916 ms for 0.28 MiB with the delay hook; ~1.6 s for 2.5 GB without it |
+| spilled state read | `server-slot-sched.cpp:2718-2838` (`unspill`) | the file, in `--cache-tier-restore-unit-mib` units; the yield drains the queue, not decode | measured 916 ms for 0.28 MiB with the delay hook; ~1.6 s for 2.5 GB without it |
 | take the seat's state out (RAM tier) | `server-context.cpp:3059-3078` (`seq_offload`) | `llama_state_seq_get_data_ext`, a full device readback | ~1.5-2 s (`:4038-4041`: 2.5 GB out, 1.6 s of KV staging, 2.5 GB back) |
 | put it back | `:3083-3116` (`seq_restore`) | `llama_state_seq_set_data_ext`, a full host write | the same, one way |
 | idle conversations saved at every launch | `:4621-4662` (`cache_idle_slots`), called at `:6256` | one `prompt_state_save` per idle sequence | ~0 when the rows are already on disk (adopt), else a whole-state copy each |

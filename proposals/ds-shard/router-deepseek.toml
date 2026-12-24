@@ -1,7 +1,7 @@
 # PROPOSAL - not installed. Append to ~/.config/llama-router/router.toml on lab2x1 once the Sparks serve.
 # DeepSeek V4.1 Flash over lab2x1 :8090 and the DGX Sparks, sharing one shard cache tier (ik/ds-shard build:
-# --cache-model-key portable, --cache-peer-whole). Spark addresses are placeholders: SPARK1/SPARK2 are the LAN
-# names the router reaches them by, SPARK*_LINK the address each box's --cache-serve listens on.
+# --cache-tier-model-key portable, --cache-tier-peer-whole). Spark addresses are placeholders: SPARK1/SPARK2 are the LAN
+# names the router reaches them by, SPARK*_LINK the address each box's --cache-tier-serve listens on.
 [[pool]]
 name = "deepseek"
 listen = "0.0.0.0:8085"
@@ -17,7 +17,7 @@ owner_header = true   # a turn sent off its owner restores over the link with X-
 rebalance = false
 active_secs = 900
 
-# reader -> owner -> the owner's --cache-serve URL exactly as the reader lists it in --cache-peer-url
+# reader -> owner -> the owner's --cache-tier-serve URL exactly as the reader lists it in --cache-tier-peer-url
 [pool.shard.peer_urls."http://192.168.1.79:8090"]
 "http://SPARK1:8090" = "http://SPARK1_LINK:18199"
 "http://SPARK2:8090" = "http://SPARK2_LINK:18199"

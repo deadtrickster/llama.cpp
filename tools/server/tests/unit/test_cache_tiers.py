@@ -30,7 +30,7 @@ def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
                 wt_delay: int = 0, chunk_tokens: int | None = None, slots: int = 1,
                 write_at_reply_end: str = "off") -> ServerProcess:
     """the eviction edges these tests price need the tier to write when a conversation leaves its seat and not at
-    every reply end: --cache-write-at-reply-end off is the timing they were written against"""
+    every reply end: --cache-tier-write-at-reply-end off is the timing they were written against"""
     if not os.path.exists(MODEL):
         pytest.skip(f"test model not available: {MODEL}")
 
@@ -50,7 +50,7 @@ def make_server(cache_dir: str, log: str, *, cache_ram: int, wt_tokens: int,
     sp.n_predict = 4
     sp.cache_ram = cache_ram
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = wt_tokens
     sp.cache_wt_delay = wt_delay
     sp.cache_chunk_tokens = chunk_tokens
@@ -264,7 +264,7 @@ def test_config3_ram_tier_absorbs_the_eviction(tmp_path):
 
 
 def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
-    """--cache-wt-delay holds a record for N seconds and a newer record replaces it and restarts the clock, so a
+    """--cache-tier-wt-delay holds a record for N seconds and a newer record replaces it and restarts the clock, so a
     conversation that turns faster than N writes nothing per turn while it keeps growing - including the snapshot
     each reply forces at its end. What the release then writes is the eviction's own business."""
     eager = run_session(tmp_path, "delay0", cache_ram=64, wt_tokens=32, wt_delay=0)
@@ -276,7 +276,7 @@ def test_wt_delay_coalesces_a_turning_conversation(tmp_path):
 
 
 def test_ckpt_tokens_zero_keeps_states_off_the_write_through_records(tmp_path):
-    """--cache-ckpt-tokens 0 keeps checkpoint states off the write-through records: each one names no state at all
+    """--cache-tier-ckpt-tokens 0 keeps checkpoint states off the write-through records: each one names no state at all
     (`checkpoints 0.0 in 0` on its landing line). The trace run showed a continuing conversation resuming from the
     newest checkpoint only, so a state per turn is state nothing reads - and a state the store already holds is
     named rather than rewritten, so what remains is one per position, not one per turn.
@@ -326,7 +326,7 @@ def test_ckpt_tokens_default_still_writes_them(tmp_path):
 
 
 def test_chunk_tokens_zero_writes_rows_only_with_a_record(tmp_path):
-    """--cache-chunk-tokens 0 turns the prefill chunk off: the rows still reach the disk, but in the record that
+    """--cache-tier-chunk-tokens 0 turns the prefill chunk off: the rows still reach the disk, but in the record that
     names them, so the chunk trigger stays at zero."""
     r = run_session(tmp_path, "nochunk", cache_ram=64, wt_tokens=32, chunk_tokens=0)
 

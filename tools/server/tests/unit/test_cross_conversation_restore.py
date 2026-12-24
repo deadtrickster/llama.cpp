@@ -58,11 +58,11 @@ def make_server(cache_dir: str | None, log: str, **kw) -> ServerProcess:
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     if cache_dir is None:
         sp.cache_ram = 0
-        sp.cache_disk = 0
+        sp.cache_tier_disk_mib = 0
     else:
         sp.cache_ram = 64
         sp.slot_save_path = cache_dir
-        sp.cache_disk = -1
+        sp.cache_tier_disk_mib = -1
         sp.cache_record_shape = "grouped"
         sp.cache_group_tokens = 32
         sp.cache_wt_tokens = 32

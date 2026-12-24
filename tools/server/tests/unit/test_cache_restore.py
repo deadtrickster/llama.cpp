@@ -141,7 +141,7 @@ def make_server(cache_dir: str, log: str, *, attention: bool = False, n_ctx: int
     sp.n_predict = n_predict
     sp.cache_ram = RAM_MIB
     sp.slot_save_path = cache_dir
-    sp.cache_disk = 256
+    sp.cache_tier_disk_mib = 256
     sp.cache_wt_tokens = 32   # so the conversation is on disk before any eviction happens
     sp.cache_group_tokens = 0  # this file reads the whole-state spill header (its versions, its checkpoint
                                # list, the resume point it carries); a grouped record has a different shape
@@ -368,7 +368,7 @@ def test_a_restored_recurrent_state_is_not_read_for_a_request_that_cannot_resume
     context checkpoints, states below the tip; what this pins is the refusal for a file that carries their
     metadata and not their state, and the test after it is what the states buy.
 
-    Pinned with --cache-spill-checkpoint-mib 0: a file carrying checkpoint metadata and no checkpoint state."""
+    Pinned with --cache-tier-spill-checkpoint-mib 0: a file carrying checkpoint metadata and no checkpoint state."""
     cache_dir, n_prompt, conversation = leave_a_conversation_on_disk(tmp_path, spill_ckpt_mib=0)
     n_entry = len(conversation)
 
@@ -434,7 +434,7 @@ def test_a_regeneration_after_a_restart_resumes_below_the_tip(tmp_path):
     The gap the test above pins is that a spill file carried the entry's state at one position and the metadata
     of its context checkpoints without their state. A live slot has those states, which is why the same
     regeneration reuses there and prefills here. So the file now carries the newest checkpoints' states with
-    the entry (--cache-spill-checkpoint-mib, 512 MiB per entry by default, at most 8 checkpoints), index_disk
+    the entry (--cache-tier-spill-checkpoint-mib, 512 MiB per entry by default, at most 8 checkpoints), index_disk
     keeps their metadata from the header, and unspill turns them back into checkpoints the reuse loop can pick.
 
     Same two shapes, same entry, the states carried:

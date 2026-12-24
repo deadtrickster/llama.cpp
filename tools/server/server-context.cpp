@@ -493,7 +493,7 @@ struct server_batch {
     }
 };
 
-// [state-dtype] the flags a state capture on this server carries. --cache-state-dtype decides what a stored state's
+// [state-dtype] the flags a state capture on this server carries. --cache-tier-state-dtype decides what a stored state's
 // recurrent half is kept as, and a capture's size must be priced with the same flags it is written with
 static llama_state_seq_flags state_flags(const common_params & params, llama_state_seq_flags base = LLAMA_STATE_SEQ_FLAGS_NONE) {
     return server_state_flags(params.cache_state_dtype, base);
@@ -647,7 +647,7 @@ static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context 
     }
 
     if (ram_first && prompt.batch && prompt_cache.batch_drop) {
-        return false; // [ram-first] --cache-batch-drop: a batch conversation the RAM tier cannot take is let go
+        return false; // [ram-first] --cache-tier-batch-drop: a batch conversation the RAM tier cannot take is let go
     }
 
     return write_from_seat();
@@ -693,7 +693,7 @@ struct server_sequence {
     // live one, this one waits with the prompt and returns on re-seat
     int wt_n_tokens = 0;
 
-    // [wear] a write-through record held back by --cache-wt-delay, carried with the prompt like the cursor above
+    // [wear] a write-through record held back by --cache-tier-wt-delay, carried with the prompt like the cursor above
     int     wt_pending_tokens = 0;
     int64_t wt_pending_due_ms = 0;
     int     wt_ckpt_depth     = 0;   // and the newest checkpoint state the disk holds for it
@@ -1055,16 +1055,16 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    // [wear] a write-through record held back by --cache-wt-delay: the length it would be written at, and when
+    // [wear] a write-through record held back by --cache-tier-wt-delay: the length it would be written at, and when
     // its clock runs out. A newer record replaces it and restarts the clock; 0 tokens = nothing waiting
     int     wt_pending_tokens = 0;
     int64_t wt_pending_due_ms = 0;
 
     // [wear] the depth of the newest checkpoint state this conversation has written to the disk tier, which is
-    // where --cache-ckpt-tokens counts its next interval from. 0 = none yet
+    // where --cache-tier-ckpt-tokens counts its next interval from. 0 = none yet
     int     wt_ckpt_depth = 0;
 
-    // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
+    // the groups covering those tokens, in window order. Empty unless --cache-tier-group-tokens is set
     std::vector<cache_group_id> wt_groups;
 
     // the same cursor for the draft model's rows, which are their own groups in the same store
@@ -1087,7 +1087,7 @@ struct server_slot {
         // conversation is what a later restore cannot use, so it is left out and the record stays one that a
         // restore can bring whole (see prompt_load)
         //
-        // [wear] with --cache-record-at-tip the reply-end record already covers this conversation to its tip, so the
+        // [wear] with --cache-tier-record-at-tip the reply-end record already covers this conversation to its tip, so the
         // release offers the tier the depth that record reached rather than its own window-rounded cursor: that is
         // what makes the file adoptable, and the release then copies nothing a second time
         const bool adopt     = prompt_cache.record_at_tip || prompt_cache.tip_records || (wt_tip_at > 0 && wt_tip_at == wt_n_recorded);
@@ -2604,14 +2604,14 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
-    // [shard] the read-only record endpoints (--cache-serve), and the model's content id, computed once
+    // [shard] the read-only record endpoints (--cache-tier-serve), and the model's content id, computed once
     std::unique_ptr<cache_vfs_server> cache_serve_srv;
     mutable std::string               content_id_cache;
 
     server_metrics metrics;
 
 public:
-    // [shard] X-Cache-Owner-Now for a request, read on the HTTP thread: "" unless --cache-peer-fallback moved it here
+    // [shard] X-Cache-Owner-Now for a request, read on the HTTP thread: "" unless --cache-tier-peer-fallback moved it here
     std::string cache_owner_now(const server_tokens & tokens, std::string & was) const {
         if (!prompt_cache || !prompt_cache->peer_fallback) {
             return std::string();
@@ -2682,7 +2682,7 @@ private:
     // ages a waiting prompt against it
     int64_t n_prefill_passes = 0;
 
-    // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-spill-seconds drives how often
+    // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-tier-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
@@ -3035,7 +3035,7 @@ private:
         return digest;
     }
 
-    // [shard] serve this box's records read-only on every --cache-serve address. The names it serves are this
+    // [shard] serve this box's records read-only on every --cache-tier-serve address. The names it serves are this
     // model's (either key), nothing else in the directories
     void start_cache_serve() {
         std::vector<std::string> keys = { prompt_cache->model_key };
@@ -3076,7 +3076,7 @@ private:
                 SRV_INF(" - L2: serving this box's records read-only on %s%s\n", addr.c_str(),
                         ingest ? " (and taking forwarded records)" : "");
             } else {
-                SRV_WRN(" - L2: --cache-serve %s: %s\n", addr.c_str(), err.c_str());
+                SRV_WRN(" - L2: --cache-tier-serve %s: %s\n", addr.c_str(), err.c_str());
             }
         }
     }
@@ -3099,7 +3099,7 @@ private:
         }
 
         std::string fp;
-        // [shard] --cache-model-key content leaves the path and the file stamps out, and names the bytes instead
+        // [shard] --cache-tier-model-key content leaves the path and the file stamps out, and names the bytes instead
         // [portable] content, plus the --shard files, without the context size and the slot count: a sequence's
         // state does not depend on them, so boxes of different memory sizes read each other's records
         const bool portable   = !legacy && params_base.cache_model_key == "portable";
@@ -3742,7 +3742,7 @@ private:
         // upstream's disk prompt cache would be a second disk tier beside this one, with its own eviction: refused
         // rather than ignored, so a launcher that passes it learns which flags this server reads
         if (!params_base.cache_disk_path.empty()) {
-            SRV_ERR("%s", "--cache-disk-path (upstream disk prompt cache) is not supported by this server, use --cache-dir and --cache-disk\n");
+            SRV_ERR("%s", "--cache-disk (upstream disk prompt cache) is not supported by this server, use --cache-tier-dir and --cache-tier-disk-mib\n");
             return false;
         }
 
@@ -3760,7 +3760,7 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
-            // a trailing separator and a --cache-dir may name the same directory without one, so they are compared
+            // a trailing separator and a --cache-tier-dir may name the same directory without one, so they are compared
             // as directories and not as strings: as strings the first directory was in the pool twice - two devices
             // where there is one, its records indexed twice, its bytes charged twice against the budget
             const auto same_path = [](const std::string & a, const std::string & b) {
@@ -3859,7 +3859,7 @@ private:
                 if (cache_vfs_set_compress(true)) {
                     SRV_INF("%s", " - L2: wire compression on: byte-shuffle + zstd-1 on fetches, asked and served\n");
                 } else {
-                    SRV_WRN("%s", " - L2: --cache-wire-zstd: this build has no zstd, fetches stay uncompressed\n");
+                    SRV_WRN("%s", " - L2: --cache-tier-wire-zstd: this build has no zstd, fetches stay uncompressed\n");
                 }
             }
             cache_vfs_set_streams(params_base.cache_peer_streams);
@@ -3966,7 +3966,7 @@ private:
             // next conversation: a read at the next restore costs less than an entry nothing can be admitted into
             prompt_cache->shed_unwritten       = params_base.cache_shed_unwritten_ckpt;
             // [wear] and how many of a superseded record's states the successor holds for it, so the next record
-            // names those depths instead of writing them again, and whether a closed --cache-ckpt-tokens gate keeps
+            // names those depths instead of writing them again, and whether a closed --cache-tier-ckpt-tokens gate keeps
             // naming the states the store already holds (naming one writes nothing)
             prompt_cache->ckpt_trail_keep      = params_base.cache_ckpt_trail_keep;
             prompt_cache->ckpt_interval_names  = params_base.cache_ckpt_interval_names;
@@ -3983,12 +3983,12 @@ private:
             // RAM tier there is nowhere to hold it: the seat is the only copy, so every write happens as before
             prompt_cache->hold_tip             = params_base.cache_hold_tip && prompt_cache->ram_tier;
             if (params_base.cache_hold_tip && !prompt_cache->ram_tier) {
-                SRV_WRN(" - L2: %s", "--cache-hold-tip needs --cache-ram (a state is held in a resident entry): the "
+                SRV_WRN(" - L2: %s", "--cache-tier-hold-tip needs --cache-ram (a state is held in a resident entry): the "
                         "flag is inert, one record per turn as before\n");
             }
             if (prompt_cache->hold_tip) {
                 SRV_INF(" - L2: %s", "the tip state is held in RAM: a conversation writes its record when it leaves "
-                        "RAM, and a crash loses at most one --cache-ckpt-tokens interval of it\n");
+                        "RAM, and a crash loses at most one --cache-tier-ckpt-tokens interval of it\n");
             }
             // [wear] and whether a release the disk already covers writes only the rows past its record
             prompt_cache->covered_release      = params_base.cache_covered_release;
@@ -4318,7 +4318,7 @@ private:
         const int recorded = s.slot != nullptr ? s.slot->wt_n_recorded : s.wt_n_recorded;
         const int tip_at   = s.slot != nullptr ? s.slot->wt_tip_at : s.wt_tip_at;
 
-        // [wear] --cache-record-at-tip: a reply-end record reaches the conversation's tip, past the last whole window
+        // [wear] --cache-tier-record-at-tip: a reply-end record reaches the conversation's tip, past the last whole window
         // the cursor counts, so that file is the one the release should take instead of writing the state again
         // [shard] and so does the tip record a takeover or a fallback wrote
         const bool adopt = prompt_cache != nullptr &&
@@ -5607,7 +5607,7 @@ private:
     // Why the LARGEST single entry and not the sum: a shrink leaves room for any ONE of them to come back, which
     // is what a restore is; the sum would pin the pool at the size of everything ever cached and undo the trade.
     // Why the RAM tier only: --cache-ram is the operator's statement of what is hot, LRU-bounded, so the floor
-    // moves with the workload; the disk tier is bounded only by --cache-disk (1 TiB in production) and adopts
+    // moves with the workload; the disk tier is bounded only by --cache-tier-disk-mib (1 TiB in production) and adopts
     // files from previous runs, so "largest on disk" is the deepest conversation this model has ever seen on
     // this machine - a permanent pin. An entry that comes back from disk still gets its cells: the restore path
     // grows the pool for it (pool_room_for_restore), so the cost of being outside the floor is a resize plus
@@ -10288,12 +10288,12 @@ private:
         // eviction, the idle clock, an unload, a shutdown). A turn that is not a reply's end - a chunk, a flush -
         // keeps its write, and a conversation with media has no grouped form to hold
         if (at_reply_end && prompt_cache->hold_tip && !slot.prompt.tokens.has_media()) {
-            SLT_DBG(slot, "%s", "holding the tip state in RAM (--cache-hold-tip)\n");
+            SLT_DBG(slot, "%s", "holding the tip state in RAM (--cache-tier-hold-tip)\n");
             return;
         }
 
         if (prompt_cache->wt_tokens <= 0 && !(prompt_cache->record_grouped && force)) {
-            // --cache-wt-tokens 0 is "never", and `force` means "ignore the boundary", not "ignore the policy":
+            // --cache-tier-wt-tokens 0 is "never", and `force` means "ignore the boundary", not "ignore the policy":
             // the end of a reply is still a turn. With the grouped record shape that turn's snapshot is the row
             // groups write-through would have written; with the whole shape the edge that drops it writes it
             return;
@@ -10317,7 +10317,7 @@ private:
 
         // auto (-1) is on only where the boundary can be priced, and pricing it means row groups: the rows are
         // the part a snapshot writes once, and the whole-state form has no such term. A model that cannot be
-        // grouped - sliding-window, multimodal, a store that would not open - keeps `--cache-wt-tokens 0` behaviour
+        // grouped - sliding-window, multimodal, a store that would not open - keeps `--cache-tier-wt-tokens 0` behaviour
         if (prompt_cache->wt_auto && !grouped) {
             return;
         }
@@ -10342,11 +10342,11 @@ private:
             slot.wt_draft_groups.clear();
         }
 
-        // [wear] --cache-record-at-tip: the forced record of a finished reply covers the conversation's tip, tail
+        // [wear] --cache-tier-record-at-tip: the forced record of a finished reply covers the conversation's tip, tail
         // rows and all, so the release that follows it a second later has a file to adopt instead of writing the same
         // state again. A boundary crossed mid-prefill keeps the window-aligned shape - a tail written there would be
         // rewritten at the next boundary, which is wear for nothing
-        // [tip] --cache-tip-records: the reply's own record reaches the tip when the write budget has room
+        // [tip] --cache-tier-tip-records: the reply's own record reaches the tip when the write budget has room
         const bool tip_now = force && at_reply_end && !prompt_cache->record_at_tip && slot.wt_n_recorded < n &&
                              prompt_cache->tip_allowed();
         const bool takeover = force && at_reply_end && !slot.takeover_owner.empty();
@@ -10360,7 +10360,7 @@ private:
             return;
         }
 
-        // [wear] --cache-wt-delay: the record waits, and a newer one replaces it and restarts its clock. What is
+        // [wear] --cache-tier-wt-delay: the record waits, and a newer one replaces it and restarts its clock. What is
         // held is a length and a deadline, never staged bytes: the state stays in the seat's KV, so the permit is
         // untouched while it waits and the write that finally runs covers the whole wait at once. A forced write
         // is the one each reply makes at its end, and it waits too: only an eviction or a shutdown flushes at
@@ -10426,7 +10426,7 @@ private:
                 }
             }
         } else {
-            // [shard] --cache-peer-whole: a takeover's reply ends in a record here whatever the write-through
+            // [shard] --cache-tier-peer-whole: a takeover's reply ends in a record here whatever the write-through
             // policy, and once it lands the old owner is told to drop its copy, as the grouped branch does
             const bool whole_takeover = takeover && prompt_cache->peer_whole;
             if (whole_takeover) {
@@ -10473,7 +10473,7 @@ private:
         }
 
         // one idle conversation's walk advances one chunk per pass, beside the seats' own snapshots: the pass is
-        // already paid for and the chunk is bounded. It runs with --cache-wt-tokens 0 too, because it is what
+        // already paid for and the chunk is bounded. It runs with --cache-tier-wt-tokens 0 too, because it is what
         // finishes a finished conversation's list, and cache_idle_slots leaves that sequence's cells for the walk
         for (auto * s : seq_evictable()) {
             if (seq_walk_pending(*s) && prompt_walk_idle(*s)) {
@@ -10481,7 +10481,7 @@ private:
             }
         }
 
-        // --cache-wt-tokens 0 is "never": no chunk, no record. Row groups used to keep the writer alive on their
+        // --cache-tier-wt-tokens 0 is "never": no chunk, no record. Row groups used to keep the writer alive on their
         // own, and a cadence of 0 is a boundary every pass crosses, so the tier wrote a record per pass with
         // write-through nominally off
         if (prompt_cache->wt_tokens <= 0) {
@@ -10499,7 +10499,7 @@ private:
 
     // [wear] the held write-through records whose clock has run out. A seat that has finished its prefill is
     // decoding, and no prompt batch runs to carry the write, so this is asked once per pass and not only after a
-    // batch: without it --cache-wt-delay would hold a record until the conversation's next turn
+    // batch: without it --cache-tier-wt-delay would hold a record until the conversation's next turn
     void prompt_write_pending() {
         if (!prompt_cache || prompt_cache->wt_delay_ms <= 0) {
             return;
@@ -10541,7 +10541,7 @@ public:
 
 private:
     // [tip] a conversation that sits in its sequence after its reply has its newest record below the tip (the
-    // reply-end record stops at a window, or --cache-record-tokens skipped it). Once it has been idle a while it
+    // reply-end record stops at a window, or --cache-tier-record-tokens skipped it). Once it has been idle a while it
     // gets a record at the tip, if the budget has room: another box can then continue it without a re-prefill
     void prompt_tip_idle() {
         if (!prompt_cache || !prompt_cache->tip_records || !prompt_cache->groups_enabled(ctx_tgt)) {
@@ -10588,7 +10588,7 @@ private:
             return 0;
         }
 
-        // [shard] --cache-peer-whole: a model with no row groups writes its tip as one whole-state record
+        // [shard] --cache-tier-peer-whole: a model with no row groups writes its tip as one whole-state record
         if ((prompt_cache->peer_whole || whole_ok) && !prompt_cache->groups_enabled(ctx_tgt)) {
             int & depth_w = s->slot != nullptr ? s->slot->wt_ckpt_depth : s->wt_ckpt_depth;
             int   chosen  = 0;
@@ -10656,7 +10656,7 @@ private:
         return staged;
     }
 
-    // [shard] --cache-peer-fallback: the owner did not take a forward (down, timed out, refused). This box clears the
+    // [shard] --cache-tier-peer-fallback: the owner did not take a forward (down, timed out, refused). This box clears the
     // owner, drops the cursor that named the owner's groups and writes the conversation here at its tip, counted in
     // the wear like any tip. A seat still running keeps going and its next writes land here
     std::map<int, int> fwd_fallback_tries;
@@ -10902,7 +10902,7 @@ private:
     // a finished conversation whose group list is behind its windows: the rest of its walk is still to do, and
     // its record lands once the list reaches the tip. The walk has its own driver now (it does not hang off the
     // write-through cadence), and rel-24's fix for production's dead conversations is that it runs with
-    // --cache-wt-tokens 0 - so it is counted whenever a window is left, whatever the other writers are doing.
+    // --cache-tier-wt-tokens 0 - so it is counted whenever a window is left, whatever the other writers are doing.
     // With the reply-end write on, that write has usually finished the list already and there is nothing to walk
     bool seq_walk_pending(const server_sequence & s) const {
         return seq_windows_left(s) > 0;
@@ -11515,7 +11515,7 @@ private:
         }
 #endif
 
-        // [wear] a write-through record held by --cache-wt-delay whose clock has run out goes now, on this pass:
+        // [wear] a write-through record held by --cache-tier-wt-delay whose clock has run out goes now, on this pass:
         // the loop is the only thread that may touch a seat, and an idle pass is exactly when a held record's
         // deadline is most likely to have passed unseen
         prompt_write_pending();
@@ -11525,7 +11525,7 @@ private:
         prompt_idle_write();
 
         // [l2-mirror] periodic write-through, so a hard kill / OOM / power loss loses at most
-        // --cache-spill-seconds of the RAM tier instead of all of it. the entries stay resident - a
+        // --cache-tier-spill-seconds of the RAM tier instead of all of it. the entries stay resident - a
         // power-loss safety net, not an eviction, so the RAM tier stays full. runs on the update_slots
         // cadence (idle: ~1 Hz)
         {
@@ -15156,7 +15156,7 @@ private:
                 // release slot because of stop condition
                 // the reply is done and the conversation's rows are final: with write-through on they go to disk
                 // now, so a later eviction of this entry has nothing left to write. With it off that write is a
-                // wear decision of its own (--cache-write-at-reply-end): a turn that is followed by another one
+                // wear decision of its own (--cache-tier-write-at-reply-end): a turn that is followed by another one
                 // would write the conversation twice for nothing
                 // the response goes first: the staging reads only the seat's KV and the prompt, which nothing
                 // changes before the release, so the client does not wait on a copy it does not need
@@ -16009,7 +16009,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
-        // [shard] --cache-peer-fallback: a conversation this box took over when its owner did not take a forward.
+        // [shard] --cache-tier-peer-fallback: a conversation this box took over when its owner did not take a forward.
         // The router reads the header and routes the next turn here
         if (!inputs.empty()) {
             std::string was;

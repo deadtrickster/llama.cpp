@@ -39,7 +39,7 @@ Per entry, under RAM pressure, in increasing cost:
 
 | rung | what is shed | restore cost |
 |---|---|---|
-| 0→1 | MTP draft state — **retired by default**: the entry spills instead (`--no-cache-degrade-keep-draft` brings the rung back) | a seat restored without it drafts nothing until it prefills |
+| 0→1 | MTP draft state — **retired by default**: the entry spills instead (`--no-cache-tier-degrade-keep-draft` brings the rung back) | a seat restored without it drafts nothing until it prefills |
 | exhausted | entry spilled (RAM released; the disk copy is already there or is written now) | a disk read |
 | nothing resident | the checkpoint states its record carries | those states are read back out of the record |
 
@@ -50,8 +50,8 @@ fills again: acceptance stays near zero for the rest of the conversation
 restore, 18 of 23 collapses). The rung therefore does not cost a re-warm, it
 costs the conversation's speculation, while what it frees is a few percent of the
 entry. So the rung is retired by default: the entry is spilled instead, its record
-carries the draft, and the restore brings it back. `--no-cache-degrade-keep-draft`
-(the flag is `--cache-degrade-keep-draft`, default on) asks for the RAM back and
+carries the draft, and the restore brings it back. `--no-cache-tier-degrade-keep-draft`
+(the flag is `--cache-tier-degrade-keep-draft`, default on) asks for the RAM back and
 accepts that the entry it sheds cannot restore a seat that speculates.
 
 The refusal is *not* the answer either: reprefilling 100-250k tokens at
@@ -83,7 +83,7 @@ The checkpoint rung takes the least recently used entry on disk instead.
 An entry has a `resident` bit (bulk buffers in RAM) *and* a spill file (bulk
 buffers on disk); they are no longer mutually exclusive.
 
-- `--cache-spill-seconds` (default 60): every N seconds `mirror_resident()`
+- `--cache-tier-spill-seconds` (default 60): every N seconds `mirror_resident()`
   writes each resident entry **through to disk while keeping it resident**. A
   power cut / SIGKILL then loses at most one interval of the RAM tier, but the
   RAM tier stays full — the mirror is a safety net, not an eviction.
@@ -97,7 +97,7 @@ mirror's interval.
 
 ## Active vs dead
 
-- `--cache-active-seconds` (default 300): an entry hit within this window is
+- `--cache-tier-active-seconds` (default 300): an entry hit within this window is
   *active*.
 - This only orders eviction: under pressure the least-recently-used **inactive**
   resident entry is spilled first; active entries spill only when the pool still
@@ -105,11 +105,11 @@ mirror's interval.
 
 ## Disk tier
 
-- `--cache-reap-seconds` (default 172800 = 48h): a fully-spilled entry idle
+- `--cache-tier-reap-seconds` (default 172800 = 48h): a fully-spilled entry idle
   longer than this is reaped from disk regardless of the size budget — "keep as
   much as possible, at the cost of granularity". Mirrored entries (still in RAM)
   are never reaped by age.
-- Size-based LRU trimming still applies once `--cache-disk` is exceeded, and
+- Size-based LRU trimming still applies once `--cache-tier-disk-mib` is exceeded, and
   also only touches fully-spilled entries.
 
 ## Compaction
@@ -126,6 +126,6 @@ compacted one's own history.
 
 | flag | default | meaning |
 |---|---|---|
-| `--cache-spill-seconds` | 60 | periodic write-through mirror of resident entries (0 = off) |
-| `--cache-active-seconds` | 300 | hit within N seconds = active, last to spill under pressure (0 = LRU decides) |
-| `--cache-reap-seconds` | 172800 | reap fully-spilled entries idle longer than N seconds (0 = size-only) |
+| `--cache-tier-spill-seconds` | 60 | periodic write-through mirror of resident entries (0 = off) |
+| `--cache-tier-active-seconds` | 300 | hit within N seconds = active, last to spill under pressure (0 = LRU decides) |
+| `--cache-tier-reap-seconds` | 172800 | reap fully-spilled entries idle longer than N seconds (0 = size-only) |

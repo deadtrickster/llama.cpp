@@ -126,3 +126,16 @@ Merged into leti on 2026-12-24 after the night test window. The first six rows r
 | RDNA3.5 MMVQ 4 warps | `0b3a30bdd` | few-row single-column mat-vec with long K uses 4 warps per block on RDNA3.5 (upstream PR) | always on; measured together with the row above |
 
 Not merged, kept as branches: `ik/port2-gufo-grammar-draft` (grammar-forced drafts, -8% decode on json_schema output on darwin, no change on tool calls) and `ik/port2-ciru-think-guard` (bans token 198 "\n", the first token of darwin's "\n</think>", so the guard does not stop "</think>").
+
+
+## 2026-12-24 upstream sync: cache-tier flags renamed
+
+Upstream (#32303) added its own disk prompt cache under `--cache-disk PATH` / `LLAMA_ARG_CACHE_DISK`, the name of the fork's disk budget. Upstream keeps its names; the fork's 69 cache-tier flags move under `--cache-tier-` and their env vars under `LLAMA_ARG_CACHE_TIER_`, and the old spellings are refused at startup with the new name (`--cache-disk N` with a number says to use `--cache-tier-disk-mib`). Upstream's disk cache itself is refused by this server. No behaviour change: same options, same defaults, same records on disk. Launcher migration table: `~/Projects/hands-off/fleet/windows/2026-12-24/results-upstream-sync.md`.
+
+| old | new |
+|---|---|
+| `--cache-disk N` (MiB), `LLAMA_ARG_CACHE_DISK` | `--cache-tier-disk-mib N`, `LLAMA_ARG_CACHE_TIER_DISK_MIB` |
+| `--cache-X`, `--no-cache-X` (every fork-only cache flag) | `--cache-tier-X`, `--no-cache-tier-X` |
+| `LLAMA_ARG_CACHE_X` (their env vars) | `LLAMA_ARG_CACHE_TIER_X` |
+| `--cache-ram`, `--cache-reuse`, `--cache-type-*`, `--cache-prompt`, `--cache-idle-slots`, `--cache-list`, `--cache-disk-max-size`, `--cache-disk-min-tokens` | unchanged (upstream's) |
+

@@ -56,7 +56,7 @@ def make_server(cache_dir: str, log: str, **kw) -> ServerProcess:
     sp.slot_save_path = cache_dir
     # no disk budget: with one, a punch waits for the dead part to reach a slice of the limit, and these tests are
     # about what a punch takes back, not about whether the budget asked for it in time
-    sp.cache_disk = -1
+    sp.cache_tier_disk_mib = -1
     sp.cache_wt_tokens = 32
     sp.cache_group_tokens = 32
     sp.checkpoint_min_step = 32
@@ -105,7 +105,7 @@ def turn_grow(server: ServerProcess, prompt: str, turn: int) -> str:
 # record may carry (one MiB of budget at 0.17 MiB a state, five of eight), so the tip-relative thinning and the
 # doubling ladder land on different depths as the conversation grows, and the depths only the older record named
 # lose their namer and get punched. Measured over 12 and 16 turns: 4 and 5 punches, 36 and 46 states written, and
-# with --cache-ckpt-trail-keep 3 both times: no punch, the same 120 and 160 states named, 34 and 43 written
+# with --cache-tier-ckpt-trail-keep 3 both times: no punch, the same 120 and 160 states named, 34 and 43 written
 CUT1 = dict(n_ctx_checkpoints=8, checkpoint_grid=32, checkpoint_min_step=16,
             cache_spill_checkpoint_mib=1, cache_wt_tokens=0)
 
@@ -139,7 +139,7 @@ def test_a_record_supersedes_shorter_ones_and_their_states_get_punched(tmp_path)
 
 
 def test_holding_a_superseded_records_states_saves_the_rewrite(tmp_path):
-    """--cache-ckpt-trail-keep N: the successor record holds the states its predecessor named, so the punch leaves
+    """--cache-tier-ckpt-trail-keep N: the successor record holds the states its predecessor named, so the punch leaves
     them alone and the next record of the conversation names bytes the store already has. Same depths named - the
     resume points are unchanged - fewer bytes written."""
     a = str(tmp_path / "base")
@@ -204,7 +204,7 @@ def test_a_restored_conversation_still_restores_with_the_trail_held(tmp_path):
 
 
 def test_a_closed_ckpt_interval_still_names_the_states_the_store_holds(tmp_path):
-    """--cache-ckpt-interval-names: a closed --cache-ckpt-tokens gate used to return an empty list, which stopped the
+    """--cache-tier-ckpt-interval-names: a closed --cache-tier-ckpt-tokens gate used to return an empty list, which stopped the
     *naming* as well as the writing - and naming a state the store holds costs no bytes at all. So the interval was
     a coverage cliff that bought nothing. With the flag the records keep their resume points and write no more."""
     a = str(tmp_path / "closed")
@@ -234,7 +234,7 @@ def test_a_closed_ckpt_interval_still_names_the_states_the_store_holds(tmp_path)
 
 
 def test_the_reply_end_record_covers_the_tip_and_the_release_adopts_it(tmp_path):
-    """--cache-record-at-tip: the record a reply ends with used to stop at the last whole window, so the release a
+    """--cache-tier-record-at-tip: the record a reply ends with used to stop at the last whole window, so the release a
     second later wrote the conversation again - a full state, a trail, and a superseded file on the way. With the
     flag the reply-end record reaches the tip and the release adopts that file."""
     def two_conversations(cache: str, log: str, **kw) -> dict:

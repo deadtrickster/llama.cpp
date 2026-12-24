@@ -4,7 +4,7 @@ Proposal. Nothing here is installed. lab2x1 steps change production and need the
 
 ## What must match on every box
 
-A record restores on another box only when the model key matches. Under `--cache-model-key portable` the key is:
+A record restores on another box only when the model key matches. Under `--cache-tier-model-key portable` the key is:
 the model description, n_embd/n_layer/n_vocab/n_params, `-ctk`/`-ctv`, kv-unified, `--spec-draft-n-max`/`-n-min`,
 `--spec-type`, the drafter's description, `--alias` (the name prefix), and the content of every GGUF: the split
 shards, the `--ple`/`--shard` files and the `-md` drafter. `-c`, `--parallel`, `-ts`, `-ot`, `-ngl`, the GPU arch and
@@ -35,10 +35,10 @@ nothing.
      --ple .../DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00008-of-00009.gguf --mmproj .../mmproj-F16.gguf \
      -md .../dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 3 \
      -fa on --host 0.0.0.0 --port 8090 -c <fits> --parallel <fits> --jinja --metrics \
-     --slot-save-path /data/kvcache/deepseek41 --cache-model-key portable --cache-peer-whole \
-     --cache-serve SPARK_LINK:18199 --cache-serve-ingest \
-     --cache-peer-url http://192.168.1.79:18199 --cache-peer-url http://OTHER_SPARK_LINK:18199 \
-     --cache-peer-forward --cache-peer-fallback --cache-peer-ckpt-lcp --cache-wire-zstd
+     --slot-save-path /data/kvcache/deepseek41 --cache-tier-model-key portable --cache-tier-peer-whole \
+     --cache-tier-serve SPARK_LINK:18199 --cache-tier-serve-ingest \
+     --cache-tier-peer-url http://192.168.1.79:18199 --cache-tier-peer-url http://OTHER_SPARK_LINK:18199 \
+     --cache-tier-peer-forward --cache-tier-peer-fallback --cache-tier-peer-ckpt-lcp --cache-tier-wire-zstd
    ```
 5. Check: the log has `model key deepseek_v4.1_flash-<hex> (portable)` with the same hex as lab2x1, and
    `peer http://192.168.1.79:18199 serves 1 directory`.
@@ -46,9 +46,9 @@ nothing.
 ## lab2x1 (operator window)
 
 1. Build `ik/ds-shard` for `89;120` at the Spark's commit; deploy beside deploy-13, keep deploy-13.
-2. Add to the `:8090` launcher: `--cache-model-key portable --cache-peer-whole --cache-serve 192.168.1.79:18199
-   --cache-serve-ingest --cache-peer-url http://SPARK1_LINK:18199 [--cache-peer-url http://SPARK2_LINK:18199]
-   --cache-peer-forward --cache-peer-fallback --cache-peer-ckpt-lcp --cache-wire-zstd`.
+2. Add to the `:8090` launcher: `--cache-tier-model-key portable --cache-tier-peer-whole --cache-tier-serve 192.168.1.79:18199
+   --cache-tier-serve-ingest --cache-tier-peer-url http://SPARK1_LINK:18199 [--cache-tier-peer-url http://SPARK2_LINK:18199]
+   --cache-tier-peer-forward --cache-tier-peer-fallback --cache-tier-peer-ckpt-lcp --cache-tier-wire-zstd`.
 3. After restart: the portable key is new, so the disk tier starts cold for the Sparks. lab2x1 still reads its own
    path-keyed records (the path key is read as an alias while `-c`/`--parallel`/the file stamps are unchanged).
    Count `failed to restore` vs restored as after every deploy.

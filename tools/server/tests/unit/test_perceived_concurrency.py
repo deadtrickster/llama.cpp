@@ -28,7 +28,7 @@ PROMPT_B = "In a small village by the sea an old fisherman mended his nets every
 GAP_BOUND_S = 3.0
 
 
-def _mk(log, n_slots=1, n_ctx=4096, n_batch=None, cache_ram=0, disk=None, cache_disk=None,
+def _mk(log, n_slots=1, n_ctx=4096, n_batch=None, cache_ram=0, disk=None, cache_tier_disk_mib=None,
         decode_per_prefill=None, group_tokens=None, env=None, model="tinyllama2", spill_seconds=0):
     # two models, for two reasons: the gap needs one slow enough on a CPU that a prefill batch spans
     # hundreds of milliseconds (mamba-130m), and the restore arms need an attention model, whose state
@@ -53,7 +53,7 @@ def _mk(log, n_slots=1, n_ctx=4096, n_batch=None, cache_ram=0, disk=None, cache_
     sp.n_threads = 4
     if disk is not None:
         sp.slot_save_path = disk
-        sp.cache_disk = cache_disk if cache_disk is not None else 256
+        sp.cache_tier_disk_mib = cache_tier_disk_mib if cache_tier_disk_mib is not None else 256
     if group_tokens is not None:
         sp.cache_group_tokens = group_tokens
     if spill_seconds:
@@ -248,11 +248,11 @@ def test_the_prefill_chunk_bounds_the_gap_of_a_neighbour():
         f"{_pct(same['gaps'], 0.99) * 1000:.0f} ms for 512: the clamp did not hold")
 
 
-def _ttft_arm(log, prompt, *, cache_ram, disk, cache_disk, env, n_neighbours=1, spill_seconds=0):
+def _ttft_arm(log, prompt, *, cache_ram, disk, cache_tier_disk_mib, env, n_neighbours=1, spill_seconds=0):
     """Time to first token for one conversation whose state had to leave its seat, plus the log the arm
     has to prove its mechanism from: the conversation runs, neighbours take the seat and (with a disk
     tier) push its record out of RAM, and the next turn asks for it again."""
-    sp = _mk(log, n_slots=1, n_ctx=4096, cache_ram=cache_ram, disk=disk, cache_disk=cache_disk,
+    sp = _mk(log, n_slots=1, n_ctx=4096, cache_ram=cache_ram, disk=disk, cache_tier_disk_mib=cache_tier_disk_mib,
              group_tokens=0 if disk else None, env=env, spill_seconds=spill_seconds)
     sp.start(timeout_seconds=180)
     try:
@@ -309,7 +309,7 @@ def test_time_to_first_token_by_where_the_state_lives():
     # 40 neighbours, not 10: the mirror pass runs on the loop's own cadence once a second, and the arm has to
     # live long enough for one to happen - the entry is only "on disk AND in RAM" after it
     ram_ttft, ram_log, ram_timings = _ttft_arm(
-        log_ram, prompt, cache_ram=4096, disk=ram_dir, cache_disk=256, env={}, spill_seconds=1,
+        log_ram, prompt, cache_ram=4096, disk=ram_dir, cache_tier_disk_mib=256, env={}, spill_seconds=1,
         n_neighbours=40)
 
     # NVMe: a tier too small to keep the conversations spills the older record to disk, so the next turn has
@@ -319,7 +319,7 @@ def test_time_to_first_token_by_where_the_state_lives():
     log_disk = server_log_path()
     disk_dir = take_tmpdir("llama-perceived-")
     nvme_ttft, nvme_log, nvme_timings = _ttft_arm(
-        log_disk, prompt, cache_ram=2, disk=disk_dir, cache_disk=256, n_neighbours=10,
+        log_disk, prompt, cache_ram=2, disk=disk_dir, cache_tier_disk_mib=256, n_neighbours=10,
         env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "100"})
 
     # the read is the only thing that can explain a TTFT this long, so it is named and sized
@@ -362,7 +362,7 @@ def _admission_server(log, aging=None, n_ctx=16384, debug=False, env=None):
     quantum so the conversation holding the seat keeps it until it is done. --parallel-max 1 is what makes a
     second arrival wait instead of taking a new seat."""
     disk = take_tmpdir("llama-admit-")
-    sp = _mk(log, n_slots=1, n_ctx=n_ctx, n_batch=128, cache_ram=8, disk=disk, cache_disk=256,
+    sp = _mk(log, n_slots=1, n_ctx=n_ctx, n_batch=128, cache_ram=8, disk=disk, cache_tier_disk_mib=256,
              group_tokens=0)
     sp.parallel_max = 1
     sp.slot_quantum = None
@@ -404,7 +404,7 @@ def test_a_slow_restore_does_not_stall_another_conversation():
     section B)."""
     log = server_log_path()
     disk = take_tmpdir("llama-mover-")
-    sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=8, disk=disk, cache_disk=256,
+    sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=8, disk=disk, cache_tier_disk_mib=256,
              group_tokens=0,
              env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "60"})
     sp.start(timeout_seconds=180)
@@ -658,7 +658,7 @@ def test_the_task_whose_read_finished_gets_the_seat():
     again, and the finished one waits for the next seat handover with the seat idle."""
     log = server_log_path()
     disk = take_tmpdir("llama-stranded-")
-    sp = _mk(log, n_slots=1, n_ctx=8192, n_batch=128, cache_ram=2, disk=disk, cache_disk=256,
+    sp = _mk(log, n_slots=1, n_ctx=8192, n_batch=128, cache_ram=2, disk=disk, cache_tier_disk_mib=256,
              group_tokens=0,
              env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "120"})
     sp.parallel_max = 1
@@ -713,7 +713,7 @@ def test_a_deferred_restore_after_a_wake_is_not_dropped_and_reread():
     seat handover and can starve."""
     log = server_log_path()
     disk = take_tmpdir("llama-wake-")
-    sp = _mk(log, n_slots=2, n_ctx=4096, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+    sp = _mk(log, n_slots=2, n_ctx=4096, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0,
              env={"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "200"})
     sp.sleep_idle_seconds = 1
     sp.start(timeout_seconds=180)
@@ -761,7 +761,7 @@ def test_two_requests_sharing_one_read_both_start(wake_all):
     env = {"LLAMA_SERVER_RESTORE_UNIT_BYTES": "32768", "LLAMA_SERVER_RESTORE_DELAY_MS": "5"}
     if wake_all:
         env["LLAMA_ARG_DEFER_WAKE_ALL"] = "1"
-    sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=2, disk=disk, cache_disk=256, group_tokens=0,
+    sp = _mk(log, n_slots=2, n_ctx=8192, n_batch=128, cache_ram=2, disk=disk, cache_tier_disk_mib=256, group_tokens=0,
              env=env)
     sp.parallel_max = 2
     sp.slot_quantum = None
