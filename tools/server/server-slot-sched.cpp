@@ -9887,6 +9887,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
+        if (restorable_cur < restore_min_tokens) {
+            continue;
+        }
+
         if (state_recurrent) {
             // rank by the depth the entry can serve from: the keep fraction asks how much of the *entry*
             // survives, which says nothing about how much of the *request* is already computed. On equal depth

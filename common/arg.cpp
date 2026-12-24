@@ -2500,6 +2500,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM_MIN_FREE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-restore-min-tokens"}, "N",
+        string_format("[restore-min] a cached entry is restored only if it resumes the request at a depth of at least N "
+            "tokens; a shallower match prefills instead. On a hybrid model a shared chat preamble matches every "
+            "request at a few tokens and its restore reads whole checkpoint states. 0 = any depth (default: %d)",
+            params.cache_restore_min_tokens),
+        [](common_params & params, int value) {
+            params.cache_restore_min_tokens = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-disk-batch-shutdown"},
         {"--no-cache-disk-batch-shutdown"},
         string_format("[ram-first] a graceful shutdown writes batch conversations too; off = they are not "
