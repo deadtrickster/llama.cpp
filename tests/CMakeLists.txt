@@ -318,6 +318,18 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# the layer-yield cases with a sparse indexer: the test models select every entry (top_k 131072)
+foreach(arch deepseek41 hy_v4_flash)
+    llama_test(
+        test-llama-context
+        NAME test-llama-context-yield-topk-${arch}
+        LABEL "main behavior backend"
+        ARGS -m "${MODEL_DIR}/${arch}-moe.gguf" --override-kv ${arch}.attention.indexer.top_k=int:8
+             --test "^(yield|yield-u|yield-bs)$"
+    )
+    set_tests_properties(test-llama-context-yield-topk-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
+endforeach()
+
 llama_build(test-memory-can-shift.cpp)
 # every cache shifts positions (attention-only, recurrent, hybrid) except one that cannot apply a K-shift (M-RoPE)
 foreach(can_shift_model mamba-dense qwen35-dense nemotron_h-dense llama-dense)

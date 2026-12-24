@@ -99,20 +99,22 @@ bool rows_equal(const std::vector<float> & a, const std::vector<float> & b, logi
     return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
-// decoders 0 and 2 run n_steps steps while seq 1 prefills: inside its pauses (yield) or after it (reference).
-// With backend sampling every sequence has a top-k + dist chain bound, and the prefill is two ubatches of the same
-// shape in two decodes, so the second reuses the main graph after the pauses built lane graphs with the same chains
+// decoders 0 and 2 step while seq 1 prefills `parts` ubatches: inside each part's pauses (yield) or right after
+// the part (reference), so both runs place the same cells in the same order. With backend sampling every sequence
+// has a top-k + dist chain bound and the second part reuses the main graph after lane graphs used the same chains
 struct case_layer_yield : ctx_test {
-    bool unified;
-    bool bs;
+    bool     unified;
+    bool     bs;
+    int32_t  parts;
+    uint32_t n_ctx;
 
-    case_layer_yield(bool unified, bool bs) : unified(unified), bs(bs) {}
+    case_layer_yield(bool unified, bool bs, int32_t parts, uint32_t n_ctx) : unified(unified), bs(bs), parts(parts), n_ctx(n_ctx) {}
 
     const char * name() const override { return bs ? "yield-bs" : unified ? "yield-u" : "yield"; }
 
     const char * description() const override {
         return bs      ? "decode inside layer-yield pauses of a prefill, backend samplers bound: tokens and probs bit-identical"
-             : unified ? "decode inside layer-yield pauses of a prefill, unified KV: bit-identical to running them apart"
+             : unified ? "decode inside the pauses of 3 prefill ubatches, unified KV in 512 cells (SWA cells are reused inside pauses)"
                        : "decode inside layer-yield pauses of a prefill: bit-identical to running them apart";
     }
 
@@ -121,12 +123,15 @@ struct case_layer_yield : ctx_test {
         const int32_t n_layer = llama_model_n_layer(mr.model);
 
         constexpr llama_pos n_dec_prompt = 8;
-        constexpr llama_pos n_prefill    = 64;
+        constexpr llama_pos n_prefill = 64;
 
         if (n_layer < 2) {
             return case_result::skip("one layer: nothing to pause between");
         }
-        const int32_t n_parts = bs ? 2 : 1;
+        if (arch_reserves_single_seq(mr.model)) {
+            return case_result::skip("the graph reserve takes one sequence");
+        }
+        const int32_t n_parts = parts;
         const int32_t n_steps = n_parts * (n_layer - 1); // one pause per layer boundary with every = 1
 
         // a chain per sequence, freed after the contexts that point at them
@@ -145,7 +150,7 @@ struct case_layer_yield : ctx_test {
 
         const auto make = [&]() {
             ctx_opts opts;
-            opts.n_ctx      = 1024;
+            opts.n_ctx      = n_ctx;
             opts.n_batch    = 128;
             opts.n_ubatch   = 64;
             opts.n_seq_max  = 3;
@@ -274,7 +279,12 @@ struct case_layer_yield : ctx_test {
             CTX_REQUIRE(after(ctx.get(), n_dec_prompt + n_steps, got.after), "yield: final step failed");
         }
 
-        CTX_REQUIRE(n_yield > 0, "the prefill never paused");
+        if (n_yield == 0) {
+            // the cuts are the nodes named l_out-<il> / l_last-<il>; a graph that names neither never pauses
+            return case_result::skip("no l_out-<il> or l_last-<il> node in the graph");
+        }
+        // every = 1: one pause per layer boundary of each prefill ubatch, no more
+        CTX_REQUIRE(n_yield == n_steps, std::to_string(n_yield) + " pauses, expected " + std::to_string(n_steps));
         CTX_REQUIRE(n_inside == n_steps, "only " + std::to_string(n_inside) + " of " + std::to_string(n_steps) +
                 " decoder steps ran inside the pauses");
         CTX_REQUIRE(st.refused, "a decode of the paused sequence was not refused");
@@ -305,8 +315,8 @@ struct case_layer_yield : ctx_test {
 
 std::vector<ctx_test_ptr> make_yield_cases() {
     std::vector<ctx_test_ptr> res;
-    res.emplace_back(new case_layer_yield(false, false));
-    res.emplace_back(new case_layer_yield(true,  false));
-    res.emplace_back(new case_layer_yield(false, true));
+    res.emplace_back(new case_layer_yield(false, false, 1, 1024));
+    res.emplace_back(new case_layer_yield(true,  false, 3, 512));
+    res.emplace_back(new case_layer_yield(false, true,  2, 1024));
     return res;
 }

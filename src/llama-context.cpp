@@ -3112,6 +3112,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (yield_on) {
         yield_mark(res->get_gf());
         yield_seqs.assign(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq);
+        yield_pos_min.assign(yield_seqs.size(), std::numeric_limits<llama_pos>::max());
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const auto it = std::find(yield_seqs.begin(), yield_seqs.end(), ubatch.seq_id[i][j]);
+                auto & p = yield_pos_min[it - yield_seqs.begin()];
+                p = std::min(p, ubatch.pos[i]);
+            }
+        }
         yield_batched = ubatch.n_tokens > 1;
     }
     ggml_backend_sched_set_yield_callback(sched_use, yield_on ? yield_trampoline : nullptr, this);
@@ -4649,7 +4657,9 @@ void llama_context::yield_mark(ggml_cgraph * gf) const {
             num = name + 7;
         }
         t->flags &= ~GGML_TENSOR_FLAG_YIELD;
-        if (num == nullptr) {
+        // the node itself, not a view or reshape of it ("l_out-3 (reshaped)"): a second cut right after the first
+        // would pause again with no layer in between
+        if (num == nullptr || *num == '\0' || num[strspn(num, "0123456789")] != '\0') {
             continue;
         }
         const int il = atoi(num);
@@ -4679,14 +4689,14 @@ void llama_context::yield_run() {
                 llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }
     std::swap(balloc, balloc_lane);
-    memory->set_pinned_seqs(yield_seqs);
+    memory->set_pinned_seqs(yield_seqs, yield_pos_min);
     yield_depth++;
     n_yield++;
 
     yield_cb(yield_ud);
 
     yield_depth--;
-    memory->set_pinned_seqs({});
+    memory->set_pinned_seqs({}, {});
     std::swap(balloc, balloc_lane);
 
     // the inner decode sized the output views for its own outputs and left its sampling counts in them; the paused

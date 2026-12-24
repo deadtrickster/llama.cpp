@@ -991,7 +991,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
-void llama_memory_recurrent::set_pinned_seqs(const std::vector<llama_seq_id> & seqs) {
+void llama_memory_recurrent::set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) {
+    GGML_UNUSED(pos_min);
     pinned_seqs = seqs;
 }
 
