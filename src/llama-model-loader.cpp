@@ -456,7 +456,10 @@ namespace GGUFMeta {
         uint32_t tmp;
         const bool found = get_key(kid, tmp, required);
         if (found) {
-            if (tmp > LLAMA_POOLING_TYPE_RANK) {
+            // GGUFs from older savers carry UNSPECIFIED as uint32 -1
+            if (tmp == UINT32_MAX) {
+                tmp = (uint32_t) LLAMA_POOLING_TYPE_UNSPECIFIED;
+            } else if (tmp > LLAMA_POOLING_TYPE_RANK) {
                 throw std::runtime_error(format("invalid pooling type %u for key %s", tmp, llm_kv(kid).c_str()));
             }
             result = (enum llama_pooling_type) tmp;
