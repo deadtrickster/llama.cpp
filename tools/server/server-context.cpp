@@ -14293,7 +14293,10 @@ private:
                         // a later balanced pass starts its own simulated batch here, as the unbalanced flow would
                         slot.bal = {};
                     }
-                    if (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk")) {
+                    // a mixed prompt (add_prompt_mixed) is already whole in the batch: nothing to chunk, but the
+                    // slot still has to finish its prompt below and anchor the batch
+                    const bool prompt_in_batch = slot.prompt.n_tokens() >= slot.task->n_tokens();
+                    if (!prompt_in_batch && (n_chunk <= 0 || !pool_admit(slot, n_chunk, "a prefill chunk"))) {
                         return;
                     }
                     if (capped) {
