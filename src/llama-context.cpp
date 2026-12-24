@@ -225,6 +225,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.lm_head_2stage          = false;
+    cparams.lm_head_2stage_topk     = 20;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
@@ -2519,6 +2520,10 @@ bool llama_context::set_lm_head_2stage(bool allow) {
     // a flip only rebuilds the graph: the two-stage head is a handful of extra nodes on small graphs
     cparams.lm_head_2stage = allow && llama_lm_head_2stage_enabled();
     return llama_lm_head_2stage_enabled();
+}
+
+void llama_context::set_lm_head_2stage_topk(int top_k) {
+    cparams.lm_head_2stage_topk = std::max(1, std::min(top_k, 20));
 }
 
 bool llama_context::get_causal_attn() const {
@@ -6502,6 +6507,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 bool llama_set_lm_head_2stage(llama_context * ctx, bool allow) {
     return ctx->set_lm_head_2stage(allow);
+}
+
+void llama_set_lm_head_2stage_topk(llama_context * ctx, int32_t top_k) {
+    ctx->set_lm_head_2stage_topk(top_k);
 }
 
 bool llama_get_causal_attn(const llama_context * ctx) {
