@@ -8,6 +8,7 @@
 #include "common.h"
 
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -160,7 +161,8 @@ struct case_layer_yield : ctx_test {
         for (int32_t i = n_prefill - n_out; i < n_prefill; ++i) {
             out_idxs.push_back(i);
         }
-        const auto prefill = [&](llama_context * ctx, std::vector<float> & out) {
+        // after_part(part) runs once a part is decoded (the reference steps its decoders there)
+        const auto prefill = [&](llama_context * ctx, std::vector<float> & out, const std::function<bool(int32_t)> & after_part) {
             out.clear();
             for (int32_t part = 0; part < n_parts; ++part) {
                 common_batch batch(ctx);
@@ -176,6 +178,9 @@ struct case_layer_yield : ctx_test {
                     return false;
                 }
                 out.insert(out.end(), rows.begin(), rows.end());
+                if (after_part && !after_part(part)) {
+                    return false;
+                }
             }
             return true;
         };
@@ -200,22 +205,32 @@ struct case_layer_yield : ctx_test {
             return ok;
         };
 
-        // reference: the prefill, then the decoder steps
+        // reference: each prefill part, then the decoder steps that run inside its pauses, so that the cache holds
+        // the same cells when the next part runs
         yield_trace ref;
         {
             llama_context_ptr ctx = make();
             if (!ctx) {
                 return case_result::fail("context init failed");
             }
+            if (llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("no memory: nothing to decode beside a prefill");
+            }
             if (bs && !bind(ctx.get())) {
                 return case_result::skip("backend sampling is not available");
             }
             CTX_REQUIRE(warm(ctx.get()), "reference: decoder prompts failed");
-            CTX_REQUIRE(prefill(ctx.get(), ref.prefill), "reference: prefill failed");
-            for (int32_t k = 0; k < n_steps; ++k) {
-                ref.dec.emplace_back();
-                CTX_REQUIRE(decode_step(ctx.get(), n_vocab, bs, n_dec_prompt + k, ref.dec.back()), "reference: decode step failed");
-            }
+            int32_t k = 0;
+            const auto steps = [&](int32_t) {
+                for (int32_t j = 0; j < n_steps / n_parts; ++j, ++k) {
+                    ref.dec.emplace_back();
+                    if (!decode_step(ctx.get(), n_vocab, bs, n_dec_prompt + k, ref.dec.back())) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            CTX_REQUIRE(prefill(ctx.get(), ref.prefill, steps), "reference: prefill or decode step failed");
             CTX_REQUIRE(after(ctx.get(), n_dec_prompt + n_steps, ref.after), "reference: final step failed");
         }
 
@@ -239,8 +254,11 @@ struct case_layer_yield : ctx_test {
             st.n_steps = n_steps;
             st.trace   = &got;
             CTX_REQUIRE(llama_set_layer_yield(ctx.get(), 1, 32, yield_cb, &st), "llama_set_layer_yield refused");
+            if (!llama_layer_yield_ready(ctx.get()) || llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("the context cannot pause (no memory or a refusing configuration)");
+            }
 
-            CTX_REQUIRE(prefill(ctx.get(), got.prefill), "yield: prefill failed");
+            CTX_REQUIRE(prefill(ctx.get(), got.prefill, nullptr), "yield: prefill failed");
             CTX_REQUIRE(st.ok, "yield: a decode step inside a pause failed");
             n_yield  = llama_layer_yield_count(ctx.get());
             n_inside = n_steps - st.n_steps;
@@ -264,7 +282,9 @@ struct case_layer_yield : ctx_test {
 
         logits_diff diff;
         CTX_REQUIRE(rows_equal(got.prefill, ref.prefill, diff),
-                "prefill logits differ (max diff " + std::to_string(diff.diff_max) + ")");
+                "prefill logits differ (max diff " + std::to_string(diff.diff_max) + ", first at " +
+                std::to_string(diff.i_first) + ", size " + std::to_string(got.prefill.size()) + " vs " + std::to_string(ref.prefill.size()) + ", " +
+                std::to_string(diff.n_nan) + " nan)");
         for (size_t k = 0; k < ref.dec.size(); ++k) {
             logits_diff d;
             CTX_REQUIRE(rows_equal(got.dec[k], ref.dec[k], d),
