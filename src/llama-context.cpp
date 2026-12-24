@@ -2757,9 +2757,6 @@ void llama_context::graph_width_evict_lru() {
     llama_graph_kept & kept = victim->second;
     // its graph may still be running, and a later graph result at the same address must not pass for it
     ggml_backend_sched_synchronize(kept.sched.get());
-    if (sampling_res == kept.res.get()) {
-        sampling_res = nullptr;
-    }
     if (sched_active == kept.sched.get()) {
         sched_active = nullptr;
     }
