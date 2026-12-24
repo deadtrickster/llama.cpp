@@ -2421,6 +2421,7 @@ private:
     bool         yield_hold    = false;
     bool         yield_nested  = false;
     uint64_t     n_yield_steps = 0;
+    int64_t      yield_n_pauses_hold = -1;   // the context's pause count when the last hold tick began, -1 if none
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
@@ -12188,7 +12189,8 @@ private:
 
     // [layer-yield] a prompt with a ubatch of work left beside a generating slot: this tick is the prompt alone
     bool yield_wanted() const {
-        if (params_base.prefill_yield_layers <= 0 || yield_nested) {
+        // a hold tick that does not pause stalls every generating slot for its whole ubatch
+        if (params_base.prefill_yield_layers <= 0 || yield_nested || !llama_layer_yield_ready(ctx_tgt)) {
             return false;
         }
         bool gen = false;
@@ -12311,11 +12313,19 @@ private:
             }
         });
 
-        yield_hold = yield_wanted();
+        // the last hold tick did not pause (a recurrent snapshot in its ubatch, a refusal the context check cannot
+        // see): the generating slots ride along this tick
+        const bool yield_missed = yield_n_pauses_hold >= 0 && llama_layer_yield_count(ctx_tgt) == yield_n_pauses_hold;
+        yield_hold = !yield_missed && yield_wanted();
+        yield_n_pauses_hold = yield_hold ? llama_layer_yield_count(ctx_tgt) : -1;
+        if (yield_missed) {
+            SRV_DBG("%s", "[layer-yield] the last hold tick did not pause, not holding this one\n");
+        }
         pre_decode_once();
         // [layer-yield] the prompt was not admitted after all: the generating slots step as usual
         if (yield_hold && batch.size() == 0) {
             yield_hold = false;
+            yield_n_pauses_hold = -1;
             pre_decode_once();
         }
         // [rt-sched] a fast step whose sequences were all refused or waiting would leave the tick empty and
