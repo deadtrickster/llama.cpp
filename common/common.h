@@ -812,6 +812,7 @@ struct common_params {
     bool    cache_disk_batch_shutdown     = true;  // batch at graceful shutdown: written (true) or dropped
     int32_t cache_ram_min_free_mib        = 20480; // the RAM tier shrinks while MemAvailable is under this
     int32_t cache_restore_min_tokens      = 0; // an entry that resumes the request shallower than this is not restored
+    bool    cache_restore_ckpt_lcp        = true; // a restore below the tip reads only the state it resumes from
     int32_t cache_batch_active_s          = 600; // a batch entry used within this is a running session
     int32_t cache_disk_mib_per_s          = 256; // periodic writes pace themselves to this; 0 = no cap
     bool    cache_disk_direct             = true; // records are written with O_DIRECT where the filesystem allows

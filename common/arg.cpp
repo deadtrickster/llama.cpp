@@ -2428,6 +2428,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-restore-ckpt-lcp"},
+        {"--no-cache-restore-ckpt-lcp"},
+        string_format("[restore-lcp] a restore that resumes below the record's tip reads only the checkpoint state it "
+            "resumes from, not every state the record names (default: %s)",
+            params.cache_restore_ckpt_lcp ? "on" : "off"),
+        [](common_params & params, bool value) {
+            params.cache_restore_ckpt_lcp = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_RESTORE_CKPT_LCP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-disk-batch-shutdown"},
         {"--no-cache-disk-batch-shutdown"},
         string_format("[ram-first] a graceful shutdown writes batch conversations too; off = they are not "
