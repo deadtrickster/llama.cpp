@@ -5228,9 +5228,13 @@ public:
         winfos.push_back({tensor, ptr, size, offset});
     }
 
-    // a narrowed row is a copy through host memory, which is exactly what this path exists to avoid
-    void write_tensor_as(ggml_tensor * /* tensor */, size_t /* offset */, size_t /* size */, ggml_type /* type */) override {
-        throw std::runtime_error("an on-device state cannot store a narrowed tensor");
+    // a narrowed row is a copy through host memory, which is exactly what this path exists to avoid. The recurrent
+    // writer passes every row through here, narrowed or not
+    void write_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (type != tensor->type) {
+            throw std::runtime_error("an on-device state cannot store a narrowed tensor");
+        }
+        write_tensor(tensor, offset, size);
     }
 
     size_t n_bytes() override {
@@ -5412,9 +5416,12 @@ public:
         rinfos.push_back({tensor, ptr, size, offset});
     }
 
-    // a narrowed row is a copy through host memory, which is exactly what this path exists to avoid
-    void read_tensor_as(ggml_tensor * /* tensor */, size_t /* offset */, size_t /* size */, ggml_type /* type */) override {
-        throw std::runtime_error("an on-device state cannot restore a narrowed tensor");
+    // as write_tensor_as: only a row stored in the tensor's own type can be restored on the device
+    void read_tensor_as(ggml_tensor * tensor, size_t offset, size_t size, ggml_type type) override {
+        if (type != tensor->type) {
+            throw std::runtime_error("an on-device state cannot restore a narrowed tensor");
+        }
+        read_tensor(tensor, offset, size);
     }
 
     void discard() override {
