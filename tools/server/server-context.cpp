@@ -11997,9 +11997,11 @@ private:
                 rt_tr.nested = true;
                 rt_trace_batch();
             }
-            const int32_t n_tokens = batch.size();
-            if (n_tokens > 0) {
-                int32_t n_batch = llama_n_batch(ctx_tgt);
+            // a refused step fails one slot and drops its tokens (fail_slot_under_pressure): the rest goes again, as
+            // in update_slots. Left undecoded, the others keep their draft rows booked and the next pause asserts
+            int32_t n_batch = llama_n_batch(ctx_tgt);
+            for (size_t attempt = 0; batch.size() > 0 && attempt <= slots.size(); ++attempt) {
+                const int32_t n_tokens = batch.size();
                 batch.render(0, n_tokens);
                 const int64_t t_dec = ggml_time_us();
                 if (decode(n_batch, 0)) {
@@ -12014,6 +12016,7 @@ private:
                     }
                     post_decode(n_tokens, 0);
                     n_yield_steps++;
+                    break;
                 }
             }
         } catch (const std::exception & e) {
