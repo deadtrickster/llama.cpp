@@ -11746,7 +11746,9 @@ private:
     // [layer-yield] one step of the generating slots inside a pause of the prefill ubatch. Nothing here may touch
     // the paused sequences or resize memory: no prompt work, no room made by moving others, no context shift
     void yield_step() {
-        if (!yield_hold || yield_nested) {
+        // LLAMA_YIELD_NOOP=1 (debug): pause but step nothing, to separate the cut from the steps in a bit-identity A/B
+        static const bool noop = getenv("LLAMA_YIELD_NOOP") != nullptr && atoi(getenv("LLAMA_YIELD_NOOP")) != 0;
+        if (!yield_hold || yield_nested || noop) {
             return;
         }
         bool any = false;
