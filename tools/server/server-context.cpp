@@ -3791,6 +3791,7 @@ private:
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
             // position per sequence only at a depth the entry holds a state at
             prompt_cache->state_recurrent = ctx_tgt_has_recurrent_state;
+            prompt_cache->restore_min_tokens = params_base.cache_restore_min_tokens;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
