@@ -9,6 +9,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <tuple>
 
 class llama_memory_hybrid_idx_context;
 
@@ -1636,9 +1637,13 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
         // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
         bool sparse = true;
-        // LLAMA_DSV4_ATTN_CHUNK=C: indexer scores and dense compressed attention over C query rows (all streams) at a time, 0 = whole ubatch
+        // LLAMA_DSV4_ATTN_CHUNK=C (default 0 = off): indexer scores and dense compressed attention over C query rows of
+        // one stream at a time. Slices of graph inputs are shared by all layers: each one is a scheduler input copy.
+        struct attn_chunk_t { int64_t s, t0, nc; };
         int64_t attn_chunk = 0;
-        int64_t attn_chunk_rows(int64_t n_tok, int64_t n_stream) const;
+        std::vector<attn_chunk_t> attn_chunks(int64_t n_tok, int64_t n_stream) const;
+        ggml_tensor * input_rows(ggml_tensor * t, const attn_chunk_t & c);
+        std::map<std::tuple<ggml_tensor *, int64_t, int64_t, int64_t>, ggml_tensor *> input_rows_of;
         // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
         // the sorted top-k and the mask per top-k source (one input copy per split)
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
@@ -1691,12 +1696,13 @@ struct llama_model_glm5next : public llama_model_base {
     llama_model_glm5next(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    // the indexer key cache lives in llama_memory_hybrid, not llama_memory_hybrid_idx
-    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
     // each KDA layer costs 182 nodes + ~16/token, so 34 of them need 6.2k + 31.9*n_tokens before DSA or
     // the MoE: the n_tokens*40 budget upstream's per-tensor sizing assumes is exhausted early
     uint32_t graph_nodes_per_tensor() const override { return 64; }
+
+    // the indexer key cache lives in llama_memory_hybrid, not llama_memory_hybrid_idx
+    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
     // glm5next's mHC is DeepSeek-V4's hyper-connection block (same wide residual,
     // 24-row mixer split, activations, Sinkhorn); only the final collapse differs
