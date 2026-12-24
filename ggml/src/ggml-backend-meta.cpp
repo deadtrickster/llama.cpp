@@ -2287,6 +2287,8 @@ struct ggml_backend_meta_context {
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
+    bool cpy_async = true; // GGML_META_CPY_ASYNC=0: inputs from plain backends take the scheduler's blocking copy
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
@@ -2304,6 +2306,9 @@ struct ggml_backend_meta_context {
             backend_configs.emplace_back(simple_backends.back(), n_reduce_steps);
         }
         name += ")";
+
+        const char * GGML_META_CPY_ASYNC = getenv("GGML_META_CPY_ASYNC");
+        cpy_async = GGML_META_CPY_ASYNC == nullptr || atoi(GGML_META_CPY_ASYNC) != 0;
 
         // GGML_META_GRAPH_CACHE: graphs whose subgraphs are kept, LRU
         const char * GGML_META_GRAPH_CACHE = getenv("GGML_META_GRAPH_CACHE");
@@ -2525,6 +2530,36 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     for (size_t i = 0; i < n_backends; i++) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
     }
+}
+
+// A plain backend's tensor into a mirrored meta tensor (a hybrid split's input): one copy to the first device,
+// then device to device to the rest, each async where the simple backend can. Without this the scheduler
+// stages the whole tensor through pageable host memory with a blocking copy per device.
+static bool ggml_backend_meta_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_backend_is_meta(backend_src) || !ggml_backend_is_meta(backend_dst) ||
+            !((const ggml_backend_meta_context *) backend_dst->context)->cpy_async) {
+        return false;
+    }
+    if (dst->view_src != nullptr || dst->buffer == nullptr || !ggml_backend_buffer_is_meta(dst->buffer)) {
+        return false;
+    }
+    if (ggml_backend_meta_get_split_state(dst, /*assume_sync =*/ false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return false;
+    }
+    const size_t n_backends = ggml_backend_meta_n_backends(backend_dst);
+    std::vector<ggml_tensor *> dsts(n_backends);
+    for (size_t j = 0; j < n_backends; j++) {
+        dsts[j] = ggml_backend_meta_buffer_simple_tensor(dst, j);
+        if (dsts[j] == nullptr || !ggml_are_same_layout(src, dsts[j])) {
+            return false;
+        }
+    }
+    ggml_backend_t first = ggml_backend_meta_simple_backend(backend_dst, 0);
+    ggml_backend_tensor_copy_async(backend_src, first, src, dsts[0]);
+    for (size_t j = 1; j < n_backends; j++) {
+        ggml_backend_tensor_copy_async(first, ggml_backend_meta_simple_backend(backend_dst, j), dsts[0], dsts[j]);
+    }
+    return true;
 }
 
 // GGML_META_STATS=1: every 2000 all-reduces, how many went through the backend communicator and why the rest fell back
@@ -3185,7 +3220,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_tensor_async        = */ ggml_backend_meta_get_tensor_async,
     /* .set_tensor_2d_async     = */ nullptr,
     /* .get_tensor_2d_async     = */ nullptr,
-    /* .cpy_tensor_async        = */ nullptr,
+    /* .cpy_tensor_async        = */ ggml_backend_meta_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_meta_synchronize,
     /* .graph_plan_create       = */ nullptr,
     /* .graph_plan_free         = */ nullptr,
