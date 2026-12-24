@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -910,14 +911,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
+    // [layer-yield] one sequence per ubatch is the fallback when cells pinned by a pause block the gather
+    for (bool per_seq = false;; per_seq = true) {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            if (embd_all || per_seq) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
@@ -942,11 +944,15 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
         }
 
         if (!prepare(ubatches)) {
+            if (!per_seq && !embd_all && has_pinned()) {
+                continue;
+            }
             break;
         }
 
         return std::make_unique<llama_memory_recurrent_context>(this, std::move(ubatches));
-    } while (false);
+        break;
+    }
 
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
@@ -1010,25 +1016,42 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     const auto org_n     = n;
     const auto org_rs_z  = rs_z;
 
-    bool ok = find_slot_impl(ubatch);
-    for (size_t i = 0; ok && i < pinned.size(); ++i) {
-        const auto [seq, cell] = pinned[i];
-        const auto & a = cells[cell];
-        const auto & b = org_cells[cell];
-        ok = a.pos == b.pos && a.src == b.src && a.seq_id == b.seq_id && a.rs_max == b.rs_max && a.rs_pend == b.rs_pend &&
-            a.rs_rep == b.rs_rep && cells[seq].tail == cell && rs_z != cell;
-    }
-    if (!ok) {
+    const auto pins_kept = [&]() {
+        for (const auto & [seq, cell] : pinned) {
+            const auto & a = cells[cell];
+            const auto & b = org_cells[cell];
+            if (!(a.pos == b.pos && a.src == b.src && a.seq_id == b.seq_id && a.rs_max == b.rs_max &&
+                    a.rs_pend == b.rs_pend && a.rs_rep == b.rs_rep && cells[seq].tail == cell && rs_z != cell)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto restore = [&]() {
         cells = org_cells;
         used  = org_used;
         head  = org_head;
         n     = org_n;
         rs_z  = org_rs_z;
+    };
+
+    bool ok = find_slot_impl(ubatch) && pins_kept();
+    if (!ok && !pinned.empty()) {
+        // the gather moved a pinned cell (it lies between this ubatch's cells): gather somewhere else
+        restore();
+        std::vector<int32_t> keep;
+        for (const auto & p : pinned) {
+            keep.push_back(p.second);
+        }
+        ok = find_slot_impl(ubatch, &keep) && pins_kept();
+    }
+    if (!ok) {
+        restore();
     }
     return ok;
 }
 
-bool llama_memory_recurrent::find_slot_impl(const llama_ubatch & ubatch) {
+bool llama_memory_recurrent::find_slot_impl(const llama_ubatch & ubatch, const std::vector<int32_t> * keep) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 
@@ -1149,6 +1172,41 @@ bool llama_memory_recurrent::find_slot_impl(const llama_ubatch & ubatch) {
         }
         if (min > seq_meta.tail) { min = seq_meta.tail; }
         if (max < seq_meta.tail) { max = seq_meta.tail; }
+    }
+
+    // the gather moves every cell of [min, min + n_seqs) and the copy covers [min, max]. With cells to keep, gather
+    // into a run of empty cells and this ubatch's own cells, and copy that run only: nothing else is displaced
+    if (keep != nullptr) {
+        const auto usable = [&](uint32_t c) {
+            if (std::find(keep->begin(), keep->end(), (int32_t) c) != keep->end()) {
+                return false;
+            }
+            for (llama_seq_id sid : cells[c].seq_id) {
+                bool in_ubatch = false;
+                for (uint32_t s = 0; s < n_seqs && !in_ubatch; ++s) {
+                    in_ubatch = ubatch.seq_id[s*n_seq_tokens][0] == sid;
+                }
+                if (!in_ubatch) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        int32_t best = -1;
+        for (uint32_t s0 = 0; s0 + n_seqs <= size; ++s0) {
+            bool fits = true;
+            for (uint32_t c = s0; c < s0 + n_seqs && fits; ++c) {
+                fits = usable(c);
+            }
+            if (fits && (best < 0 || std::abs((int32_t) s0 - min) < std::abs(best - min))) {
+                best = (int32_t) s0;
+            }
+        }
+        if (best < 0) {
+            return false;
+        }
+        min = best;
+        max = best + (int32_t) n_seqs - 1;
     }
 
     // gather and re-order
