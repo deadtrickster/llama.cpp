@@ -9,6 +9,7 @@
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/p2p-probe.cuh"
 #include "ggml-cuda/longterm-pin.h"
+#include "ggml-cuda/graph-cache.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -1044,34 +1045,8 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 
 #ifdef USE_CUDA_GRAPH
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key, int64_t time_now) {
-    // GGML_CUDA_GRAPH_KEEP_S=<s>: how long an unused captured graph is kept (default 10). A long prefill runs
-    // no decode graph, so at 10 s every verify width is captured again after each long prompt
-    static const int64_t keep_us = (int64_t) ggml_cuda_env_int("GGML_CUDA_GRAPH_KEEP_S", 10) * 1'000'000;
-
-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= keep_us) {
-        next_graph_eviction_time = time_now + keep_us;
-    }
-    last_graph_use_time = time_now;
-
-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
-    if (time_now >= next_graph_eviction_time) {
-        next_graph_eviction_time = time_now + 5'000'000;
-        for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-            if (it->first != key && time_now - it->second->last_used_time >= keep_us) {
-                it = cuda_graphs.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-
-    auto it = cuda_graphs.find(key);
-    if (it == cuda_graphs.end()) {
-        it = cuda_graphs.emplace(key, std::make_unique<ggml_cuda_graph>()).first;
-    }
-    it->second->last_used_time = time_now;
-    return it->second.get();
+    static const ggml_graph_cache_limits lim = ggml_graph_cache_limits_env();
+    return ggml_graph_cache_get(cuda_graphs, key, time_now, next_graph_eviction_time, last_graph_use_time, lim);
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
