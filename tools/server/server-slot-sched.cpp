@@ -6145,9 +6145,43 @@ bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & si
             remote_floor = (size_t) peer_ckpt_max < depths.size() ? (peer_ckpt_max == 0 ? INT64_MAX : depths[peer_ckpt_max - 1]) : -1;
         }
 
+        // [restore-lcp] a local request that leaves the record below its tip resumes at the deepest state at or below
+        // where it leaves; the states above that point are dropped at the resume. Of the ones below it only the
+        // shallowest is kept: it is the preamble's, which the re-pin below holds for the next conversation
+        bool    local_lcp  = false;
+        int64_t local_keep = -1;
+        int64_t local_min  = -1;
+        if (!cache_vfs_remote(meta.spill_path) && restore_ckpt_lcp && meta.want_depth >= 0) {
+            local_lcp = true;
+            for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
+                const int64_t d = meta.spilled_checkpoints[i].n_tokens;
+                if (meta.spilled_ckpt_bytes[i] == 0) {
+                    continue;
+                }
+                if (d <= meta.want_depth && d > local_keep) {
+                    local_keep = d;
+                }
+                if (local_min < 0 || d < local_min) {
+                    local_min = d;
+                }
+            }
+            SRV_INF(" - L2: the request leaves this %d-token record at %d: reading the checkpoint states at %lld and %lld only\n",
+                    meta.n_tokens, meta.want_depth, (long long) local_min, (long long) local_keep);
+        }
+
         for (size_t i = 0; i < meta.spilled_checkpoints.size() && i < meta.spilled_ckpt_bytes.size(); ++i) {
             const uint64_t n = meta.spilled_ckpt_bytes[i];
             if (n == 0) {
+                continue;
+            }
+
+            if (local_lcp && meta.spilled_checkpoints[i].n_tokens != local_keep
+                    && meta.spilled_checkpoints[i].n_tokens != local_min) {
+                const bool named_i = i < meta.spilled_ckpt_named.size()
+                    && (meta.spilled_ckpt_named[i].hash_hi != 0 || meta.spilled_ckpt_named[i].hash_lo != 0);
+                if (!named_i) {
+                    off += n; // the inline blob is walked by offset
+                }
                 continue;
             }
 
@@ -9292,6 +9326,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
                 it->prompt.tokens.size(), lcp_cur, restorable_cur, f_keep_cur, f_sim_cur);
 
         if (!l2_keep_candidate(it->prompt.tokens.size(), lcp_cur, restorable_cur, state_recurrent)) {
+            continue;
+        }
+
+        if (restorable_cur < restore_min_tokens) {
             continue;
         }
 

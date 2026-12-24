@@ -381,6 +381,13 @@ struct server_prompt_cache {
     // that really carries one. find_better() ranks on l2_restorable_depth() for that reason.
     bool state_recurrent = false;
 
+    // [restore-min] entries that resume the request shallower than this are not candidates: the read costs more
+    // than prefilling the few tokens it saves
+    int restore_min_tokens = 0;
+
+    // [restore-lcp] a local restore that resumes below the record's tip reads only the state it resumes from
+    bool restore_ckpt_lcp = true;
+
     // [state-dtype] the dtype a stored state's recurrent half is kept in, and the flags that say so. It travels
     // in every state blob this cache takes and installs: a RAM entry, a checkpoint, a record, a yielded sequence
     common_cache_state_dtype state_dtype = COMMON_CACHE_STATE_DTYPE_F32;

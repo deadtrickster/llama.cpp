@@ -1896,8 +1896,10 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
-            // nor of the stateless slots - no task ever reuses it
-            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+            // nor of the stateless slots - no task ever reuses it - nor of a request that asked for no caching:
+            // kept, its state is written to the disk tier and restored for the next one that asks the same
+            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME
+                    || (task->type == SERVER_TASK_TYPE_COMPLETION && !task->params.cache_prompt)) {
                 prompt_clear();
             }
 
@@ -3665,6 +3667,8 @@ private:
             // what a match is worth depends on what the state is: per-token rows match at any prefix, one
             // position per sequence only at a depth the entry holds a state at
             prompt_cache->state_recurrent = ctx_tgt_has_recurrent_state;
+            prompt_cache->restore_min_tokens = params_base.cache_restore_min_tokens;
+            prompt_cache->restore_ckpt_lcp   = params_base.cache_restore_ckpt_lcp;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
             prompt_cache->reap_seconds   = params_base.cache_reap_seconds;
             prompt_cache->active_seconds = params_base.cache_active_seconds;
@@ -7643,7 +7647,8 @@ private:
         // the slot's OWN f_keep/f_sim and only replaces the prompt if some
         // entry strictly beats it on both.
         const bool do_save = cache_usable && io.update_cache;
-        const bool do_load = cache_usable;
+        // a request that asked for no caching prefills from the top: a restore would be read and then dropped
+        const bool do_load = cache_usable && task.params.cache_prompt;
 
         // [restore-slice] resuming the task whose grouped restore is being installed between decodes. The save, the
         // peer list and the room check were all paid when the install was started, and the record is already chosen
@@ -9978,7 +9983,7 @@ private:
     // the chunk rather than making the request wait for it
     void prompt_write_through_slot(server_slot & slot, bool force, bool at_reply_end = false) {
         if (!prompt_cache || slot.seq_id < 0 || !slot.task ||
-            slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.task->params.cache_prompt) {
             return;
         }
 
