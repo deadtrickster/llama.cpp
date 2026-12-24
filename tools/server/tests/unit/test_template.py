@@ -129,10 +129,11 @@ def test_add_generation_prompt(template_name: str, expected_generation_prompt: s
 
 
 @pytest.mark.parametrize("server_prompt_hints,default_enabled", [
-    (None, True),
+    (None, False),
+    ("on", True),
     ("off", False),
 ])
-def test_prompt_hints(server_prompt_hints: Literal['off'] | None, default_enabled: bool, monkeypatch):
+def test_prompt_hints(server_prompt_hints: Literal['on', 'off'] | None, default_enabled: bool, monkeypatch):
     global server
     monkeypatch.delenv("LLAMA_ARG_PROMPT_HINTS", raising=False)
     server.jinja = True
