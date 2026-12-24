@@ -102,18 +102,23 @@ bool rows_equal(const std::vector<float> & a, const std::vector<float> & b, logi
 // decoders 0 and 2 step while seq 1 prefills `parts` ubatches: inside each part's pauses (yield) or right after
 // the part (reference), so both runs place the same cells in the same order. With backend sampling every sequence
 // has a top-k + dist chain bound and the second part reuses the main graph after lane graphs used the same chains
+// gap: seq 1 decodes a prompt between the decoders' prompts, so a recurrent cache puts the paused sequence's cell
+// between the decoders' cells and a step inside a pause cannot gather them around it
 struct case_layer_yield : ctx_test {
     bool     unified;
     bool     bs;
     int32_t  parts;
     uint32_t n_ctx;
+    bool     gap;
 
-    case_layer_yield(bool unified, bool bs, int32_t parts, uint32_t n_ctx) : unified(unified), bs(bs), parts(parts), n_ctx(n_ctx) {}
+    case_layer_yield(bool unified, bool bs, int32_t parts, uint32_t n_ctx, bool gap = false) :
+        unified(unified), bs(bs), parts(parts), n_ctx(n_ctx), gap(gap) {}
 
-    const char * name() const override { return bs ? "yield-bs" : unified ? "yield-u" : "yield"; }
+    const char * name() const override { return gap ? "yield-gap" : bs ? "yield-bs" : unified ? "yield-u" : "yield"; }
 
     const char * description() const override {
-        return bs      ? "decode inside layer-yield pauses of a prefill, backend samplers bound: tokens and probs bit-identical"
+        return gap     ? "decode inside layer-yield pauses of a prefill whose recurrent cell lies between the decoders' cells"
+             : bs      ? "decode inside layer-yield pauses of a prefill, backend samplers bound: tokens and probs bit-identical"
              : unified ? "decode inside the pauses of 3 prefill ubatches, unified KV in 512 cells (SWA cells are reused inside pauses)"
                        : "decode inside layer-yield pauses of a prefill: bit-identical to running them apart";
     }
@@ -124,6 +129,7 @@ struct case_layer_yield : ctx_test {
 
         constexpr llama_pos n_dec_prompt = 8;
         constexpr llama_pos n_prefill = 64;
+        const llama_pos     pre0 = gap ? n_dec_prompt : 0; // first position of the paused prefill
 
         if (n_layer < 2) {
             return case_result::skip("one layer: nothing to pause between");
@@ -172,7 +178,7 @@ struct case_layer_yield : ctx_test {
             for (int32_t part = 0; part < n_parts; ++part) {
                 common_batch batch(ctx);
                 for (llama_pos i = 0; i < n_prefill; ++i) {
-                    const llama_pos pos = part * n_prefill + i;
+                    const llama_pos pos = pre0 + part * n_prefill + i;
                     batch.add(gen_token(n_vocab, YIELD_SEQ_PREFILL, pos), pos, YIELD_SEQ_PREFILL, i >= n_prefill - n_out);
                 }
                 if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -193,7 +199,7 @@ struct case_layer_yield : ctx_test {
         const auto after = [&](llama_context * ctx, llama_pos pos_dec, std::vector<float> & out) {
             common_batch batch(ctx);
             for (llama_seq_id s : { YIELD_SEQ_DEC[0], YIELD_SEQ_PREFILL, YIELD_SEQ_DEC[1] }) {
-                const llama_pos pos = s == YIELD_SEQ_PREFILL ? n_parts * n_prefill : pos_dec;
+                const llama_pos pos = s == YIELD_SEQ_PREFILL ? pre0 + n_parts * n_prefill : pos_dec;
                 batch.add(gen_token(n_vocab, s, pos), pos, s, true);
             }
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
@@ -203,11 +209,9 @@ struct case_layer_yield : ctx_test {
         };
 
         const auto warm = [&](llama_context * ctx) {
-            bool ok = true;
-            for (llama_seq_id s : YIELD_SEQ_DEC) {
-                ok = ok && decode_gen(ctx, n_vocab, s, 0, n_dec_prompt);
-            }
-            return ok;
+            bool ok = decode_gen(ctx, n_vocab, YIELD_SEQ_DEC[0], 0, n_dec_prompt);
+            ok = ok && (!gap || decode_gen(ctx, n_vocab, YIELD_SEQ_PREFILL, 0, n_dec_prompt));
+            return ok && decode_gen(ctx, n_vocab, YIELD_SEQ_DEC[1], 0, n_dec_prompt);
         };
 
         // reference: each prefill part, then the decoder steps that run inside its pauses, so that the cache holds
@@ -318,5 +322,6 @@ std::vector<ctx_test_ptr> make_yield_cases() {
     res.emplace_back(new case_layer_yield(false, false, 1, 1024));
     res.emplace_back(new case_layer_yield(true,  false, 3, 512));
     res.emplace_back(new case_layer_yield(false, true,  2, 1024));
+    res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true));
     return res;
 }
