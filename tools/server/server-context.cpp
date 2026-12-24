@@ -458,7 +458,8 @@ struct server_batch {
             }
             map[i] = (int32_t) kept.size();
             kept.push_back(tokens[i]);
-            if (tokens[i].i_embd >= 0) {
+            // a media entry indexes the rows of its chunk, which stay in `media`
+            if (tokens[i].i_embd >= 0 && !tokens[i].media) {
                 kept.back().i_embd = (int32_t) (embd_kept.size() / n_embd);
                 embd_kept.insert(embd_kept.end(), embd.begin() + tokens[i].i_embd*n_embd, embd.begin() + (tokens[i].i_embd + 1)*n_embd);
             }
@@ -1036,19 +1037,6 @@ struct server_slot {
     // how far this seat's prompt has been written through to the disk tier; the seat owns it because during
     // prefill the conversation has no cache entry - the KV is in the pool
     int wt_n_tokens = 0;
-
-    // [wear] a write-through record held back by --cache-wt-delay: the length it would be written at, and when
-    // its clock runs out. A newer record replaces it and restarts the clock; 0 tokens = nothing waiting
-    int     wt_pending_tokens = 0;
-    int64_t wt_pending_due_ms = 0;
-
-    // [wear] the depth of the newest checkpoint state this conversation has written to the disk tier, which is
-    // where --cache-ckpt-tokens counts its next interval from. 0 = none yet
-    int     wt_ckpt_depth = 0;
-
-    // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
-    std::vector<cache_group_id> wt_groups;
-
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
     int     id_task_donor  = -1;
@@ -1066,6 +1054,18 @@ struct server_slot {
     decltype(server_prompt::checkpoints) preempt_checkpoints;
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
+
+    // [wear] a write-through record held back by --cache-wt-delay: the length it would be written at, and when
+    // its clock runs out. A newer record replaces it and restarts the clock; 0 tokens = nothing waiting
+    int     wt_pending_tokens = 0;
+    int64_t wt_pending_due_ms = 0;
+
+    // [wear] the depth of the newest checkpoint state this conversation has written to the disk tier, which is
+    // where --cache-ckpt-tokens counts its next interval from. 0 = none yet
+    int     wt_ckpt_depth = 0;
+
+    // the groups covering those tokens, in window order. Empty unless --cache-group-tokens is set
+    std::vector<cache_group_id> wt_groups;
 
     // the same cursor for the draft model's rows, which are their own groups in the same store
     std::vector<cache_group_id> wt_draft_groups;
@@ -1228,8 +1228,6 @@ struct server_slot {
     // the cursors keeps a snapshot from naming windows the install has not reached yet
     void prompt_tokens_clear() {
         prompt.clear();
-
-        shares_cells = false;
         wt_n_tokens = 0; // the state is gone, so the written point is too
         wt_groups.clear();
         wt_draft_groups.clear();
@@ -1250,6 +1248,8 @@ struct server_slot {
         // shorter one belonged to the conversation that just left
         spec_adapt_level = 0;
         spec_adapt_cap   = 0;
+
+        shares_cells = false;
     }
 
     // [divergence] why a returning turn kept less of its cached prompt than it had cached: the client
@@ -3626,7 +3626,12 @@ private:
             };
 
             const char * reason = nullptr;
-            if (params_base.n_parallel < 2) {
+            // seats here bind sequence ids dynamically and the pool resizes them, which upstream's sharing does not
+            // know about: opt in only
+            const char * share_env = getenv("LLAMA_SERVER_SHARE_PROMPT");
+            if (share_env == nullptr || std::string(share_env) == "0") {
+                reason = "off unless LLAMA_SERVER_SHARE_PROMPT=1";
+            } else if (params_base.n_parallel < 2) {
                 reason = "single slot";
             } else if (!params_base.kv_unified) {
                 reason = "it needs --kv-unified";
@@ -3728,18 +3733,18 @@ private:
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
+        // a disk tier without a RAM tier is a configuration, not a contradiction: --cache-ram 0 with a disk
+        // destination sends a conversation straight to the disk when it leaves its seat. Without one there is no
+        // cache at all, which is what --cache-ram 0 has always meant
+        const bool disk_tier = !params_base.slot_save_path.empty() || !params_base.cache_dirs.empty()
+                            || params_base.cache_disk_mib != 0;
+
         // upstream's disk prompt cache would be a second disk tier beside this one, with its own eviction: refused
         // rather than ignored, so a launcher that passes it learns which flags this server reads
         if (!params_base.cache_disk_path.empty()) {
             SRV_ERR("%s", "--cache-disk-path (upstream disk prompt cache) is not supported by this server, use --cache-dir and --cache-disk\n");
             return false;
         }
-
-        // a disk tier without a RAM tier is a configuration, not a contradiction: --cache-ram 0 with a disk
-        // destination sends a conversation straight to the disk when it leaves its seat. Without one there is no
-        // cache at all, which is what --cache-ram 0 has always meant
-        const bool disk_tier = !params_base.slot_save_path.empty() || !params_base.cache_dirs.empty()
-                            || params_base.cache_disk_mib != 0;
 
         if (params_base.cache_ram_mib != 0 || disk_tier) {
             if (params_base.cache_ram_mib < 0) {
@@ -4070,10 +4075,6 @@ private:
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
-
-            if (!params_base.cache_disk_path.empty()) {
-                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
-            }
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
@@ -4232,10 +4233,10 @@ private:
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* tool_grammar_lazy     */ params_base.tool_grammar_lazy,
-                /* json_schema           */ params_base.sampling.json_schema,
-                /* prompt_hints          */ params_base.prompt_hints,
+                /* json_schema           */ params_base.sampling.json_schema
             };
             chat_params.tool_none_strip = params_base.tool_none_strip;
+            chat_params.prompt_hints    = params_base.prompt_hints;
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
@@ -12297,9 +12298,11 @@ private:
                 rt_tr.nested = true;
                 rt_trace_batch();
             }
-            const int32_t n_tokens = batch.size();
-            if (n_tokens > 0) {
-                int32_t n_batch = llama_n_batch(ctx_tgt);
+            // a refused step fails one slot and drops its tokens (fail_slot_under_pressure): the rest goes again, as
+            // in update_slots. Left undecoded, the others keep their draft rows booked and the next pause asserts
+            int32_t n_batch = llama_n_batch(ctx_tgt);
+            for (size_t attempt = 0; batch.size() > 0 && attempt <= slots.size(); ++attempt) {
+                const int32_t n_tokens = batch.size();
                 batch.render(0, n_tokens);
                 const int64_t t_dec = ggml_time_us();
                 if (decode(n_batch, 0)) {
@@ -12314,6 +12317,7 @@ private:
                     }
                     post_decode(n_tokens, 0);
                     n_yield_steps++;
+                    break;
                 }
             }
         } catch (const std::exception & e) {
@@ -12349,7 +12353,7 @@ private:
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    common_speculative_begin(spec.get(), slot.seq_id, slot.prompt.tokens.get_text_tokens());
                 }
 
                 // to prevent starvation, requests that waited while a request was paused can start again
