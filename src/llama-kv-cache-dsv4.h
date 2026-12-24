@@ -191,6 +191,10 @@ private:
     uint32_t n_ubatch_cfg = 0;
     uint32_t ub_depth = 0;
 
+    // [seq-gap] LLAMA_DSV4_GAP_SPLIT=N: decoders of at most N tokens each on non-consecutive ids share one ubatch,
+    // the attention pads the idle streams between them. V4.1 only, 0 = off
+    uint32_t gap_max_tps = 0;
+
     std::vector<uint32_t> rs_idx;
 
     // [n_seq_max] largest rollback whose snapshot the last ubatch of the seq wrote: snapshot d is
@@ -245,6 +249,11 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_write() const;
+
+    // [seq-gap] streams the read views span, s1 - s0 + 1; more than the ubatch's sequences when ids skip a hole
+    uint32_t get_n_stream_span() const;
+    // [seq-gap] the view's stream index of each of the ubatch's sequences, in ubatch order
+    std::vector<uint32_t> get_stream_slots() const;
 
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
