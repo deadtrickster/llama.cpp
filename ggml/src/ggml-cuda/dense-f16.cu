@@ -1565,10 +1565,8 @@ bool ggml_cuda_mul_mat_f32_split(ggml_backend_cuda_context & ctx, const ggml_ten
         if (status != cudaStreamCaptureStatusNone) {
             return false;
         }
-        if (scratch[ctx.device]) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            CUDA_CHECK(cudaFree(scratch[ctx.device]));
-        }
+        // the old scratch is never freed: graphs captured before this growth still name it, and a
+        // replay after a free wrote into unmapped memory (illegal access in split_f32_to_f16x3)
         CUDA_CHECK(cudaMalloc((void **) &scratch[ctx.device], need));
         scratch_cap[ctx.device] = need;
     }
