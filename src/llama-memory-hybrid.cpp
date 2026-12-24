@@ -95,7 +95,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
+    // [layer-yield] one sequence per ubatch is the fallback when cells pinned by a pause block the gather
+    for (bool per_seq = false;; per_seq = true) {
         balloc.split_reset();
 
         // follow the recurrent pattern for creating the ubatch splits
@@ -104,7 +105,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            if (embd_all || per_seq) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
@@ -133,6 +134,9 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
 
         // prepare the recurrent batches first
         if (!mem_recr->prepare(ubatches)) {
+            if (!per_seq && !embd_all && mem_recr->has_pinned()) {
+                continue;
+            }
             // TODO: will the recurrent cache be in an undefined context at this point?
             LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
@@ -154,7 +158,8 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
 
         return std::make_unique<llama_memory_hybrid_context>(
                 this, std::move(heads_attn), std::move(ubatches), std::move(heads_idx));
-    } while(false);
+        break;
+    }
 
     return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }

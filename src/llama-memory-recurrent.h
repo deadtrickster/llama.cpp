@@ -62,6 +62,7 @@ public:
     bool find_slot(const llama_ubatch & ubatch);
 
     void set_pinned_seqs(const std::vector<llama_seq_id> & seqs, const std::vector<llama_pos> & pos_min) override;
+    bool has_pinned() const { return !pinned_seqs.empty(); }
 
     // whether any recurrent layer is resident in this cache. a cache built with every layer
     // filtered out (the glm5next MTP draft context) holds no r_l/s_l and behaves like plain
