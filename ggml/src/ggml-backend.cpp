@@ -1363,6 +1363,10 @@ struct ggml_backend_sched {
     int prev_graph_size;
 
     size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
+    // entries of the id arrays written or zeroed so far: the capacity is ~61x the graph size and mostly never used,
+    // so zeroing it up front made every scheduler resident at its worst case
+    size_t node_ids_init;
+    size_t leaf_ids_init;
 
     int debug_realloc;
 
@@ -2282,6 +2286,16 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+    // the current ids are written up to n_nodes/n_leafs by the split, the previous ones only up to the last graph's
+    if ((size_t) sched->graph.n_nodes > sched->node_ids_init) {
+        memset(sched->prev_node_backend_ids + sched->node_ids_init, 0, (sched->graph.n_nodes - sched->node_ids_init) * sizeof(int));
+        sched->node_ids_init = sched->graph.n_nodes;
+    }
+    if ((size_t) sched->graph.n_leafs > sched->leaf_ids_init) {
+        memset(sched->prev_leaf_backend_ids + sched->leaf_ids_init, 0, (sched->graph.n_leafs - sched->leaf_ids_init) * sizeof(int));
+        sched->leaf_ids_init = sched->graph.n_leafs;
+    }
+
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
@@ -2648,7 +2662,6 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     for (int ** p : ids) {
         *p = (int *) realloc(*p, nodes_size * sizeof(int));
         GGML_ASSERT(*p != NULL);
-        memset(*p + sched->nodes_capacity, 0, (nodes_size - sched->nodes_capacity) * sizeof(int));
     }
     sched->nodes_capacity = nodes_size;
 
