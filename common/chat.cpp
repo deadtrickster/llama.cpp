@@ -2121,12 +2121,40 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
         // tool conversation starts with system, then assistant/tool messages, and only then a user turn - pinning
         // "the first user turn" there puts the state 171k into the conversation and a new one every turn
         if (!msgs.empty() && msgs[0].role == "system") {
+            // [head] what the template renders before the first message's text - a reasoning-effort line, the
+            // tools block - is shared by every conversation with the same tools, whatever its system prompt says.
+            // Its end is where the first message's text starts: the common prefix with a render that changes only
+            // that text. A short head prefills faster than its state is copied out and back
+            // LLAMA_CHAT_HEAD_MIN overrides the floor (tests run models whose whole context is smaller than it)
+            static const int32_t n_head_min = [] {
+                const char * env = getenv("LLAMA_CHAT_HEAD_MIN");
+                return env != nullptr ? std::max(1, atoi(env)) : 512;
+            }();
+            try {
+                common_chat_templates_inputs in = inputs;
+                in.messages[0].content = in.messages[0].content == "\x01" ? "\x02" : "\x01";
+                in.messages[0].content_parts.clear();
+                const std::string other = common_chat_templates_apply(tmpls, in).prompt.str();
+                size_t chars = 0;
+                while (chars < other.size() && chars < full.size() && other[chars] == full[chars]) {
+                    chars++;
+                }
+                const int32_t head = (int32_t) common_tokenize(vocab, full.substr(0, chars),
+                                                               /*add_special*/ false, /*parse_special*/ true).size();
+                if (head >= n_head_min && chars < full.size()) {
+                    spans.lead_ends.push_back(head);
+                }
+            } catch (const std::exception &) {
+                // a template that rejects the probe has no head boundary to offer
+            }
+
             size_t k = 0;
             // only the system messages are preamble: a leading assistant turn is history, not the head a client
             // re-sends unchanged, and pinning its end put a second, meaningless pin in every conversation
             while (k < msgs.size() && msgs[k].role == "system") {
-                if (spans.lead_ends.size() < 2) {
-                    spans.lead_ends.push_back(turn_at(k + 1));
+                const int32_t at = turn_at(k + 1);
+                if (spans.lead_ends.size() < 2 && (spans.lead_ends.empty() || spans.lead_ends.back() < at)) {
+                    spans.lead_ends.push_back(at);
                 }
                 k++;
             }
