@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -170,6 +171,14 @@ static void process_logits(std::ostream& out, int n_vocab, const float * logits,
         w.join();
     }
     out.write((const char *)log_probs.data(), size_t(n_token)*nv*sizeof(uint16_t));
+}
+
+// LLAMA_PPL_TAIL=N scores only the last N tokens of each chunk, so long contexts measure one depth
+// without holding n_ctx x n_vocab logits
+static int ppl_first(int n_ctx) {
+    const char * e = std::getenv("LLAMA_PPL_TAIL");
+    const int tail = e ? std::atoi(e) : 0;
+    return tail > 0 && tail < n_ctx/2 ? n_ctx - tail : n_ctx/2;
 }
 
 struct kl_divergence_result {
@@ -509,7 +518,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
     std::vector<float> logits;
     if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
+        logits.reserve(size_t(n_ctx - ppl_first(n_ctx)) * n_vocab);
     }
 
     LOG_INF("%s: calculating perplexity over %d chunks, n_ctx=%d, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
@@ -537,7 +546,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     // Example, we have a context window of 512, we will compute perplexity for each of the
     // last 256 tokens.  Then, we split the input up into context window size chunks to
     // process the entire prompt.
-    const int first = n_ctx/2;
+    const int first = ppl_first(n_ctx);
 
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
@@ -1739,12 +1748,13 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     common_batch batch(ctx);
 
-    std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - n_ctx/2) * nv);
-    std::vector<float>    kld_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
-    std::vector<float> p_diff_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
+    const int n_tail = n_ctx - ppl_first(n_ctx);
+    std::vector<uint16_t> log_probs_uint16(size_t(n_tail - 1) * nv);
+    std::vector<float>    kld_values(size_t(n_tail - 1)*n_chunk);
+    std::vector<float> p_diff_values(size_t(n_tail - 1)*n_chunk);
     std::vector<float> logits;
     if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
+        logits.reserve(size_t(n_tail) * n_vocab);
     }
 
     LOG_INF("%s: computing over %d chunks, n_ctx=%u, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
@@ -1773,7 +1783,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     auto    kld_ptr =    kld_values.data();
     auto p_diff_ptr = p_diff_values.data();
 
-    const int first = n_ctx/2;
+    const int first = ppl_first(n_ctx);
 
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
