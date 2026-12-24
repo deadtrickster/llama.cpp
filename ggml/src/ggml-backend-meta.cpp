@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -614,6 +615,69 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync);
+
+// Fills the split states below `root` bottom-up, so computing `root` looks its sources up instead of recursing.
+// A cache cleared deep in a long graph otherwise recursed through every node below it and overflowed the stack.
+static void ggml_backend_meta_fill_split_states(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * root, bool assume_sync) {
+    struct item {
+        const ggml_tensor * t;
+        bool                sync;
+        bool                expanded;
+    };
+    // the same descent as calculate_split_state: sources, and a full view's view_src
+    auto descends = [](const ggml_tensor * t) {
+        return ggml_nelements(t) != 0 &&
+            (ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || t->view_src != nullptr);
+    };
+    for (;;) {
+        std::vector<item> stack = {{root, assume_sync, false}};
+        std::set<std::pair<const ggml_tensor *, bool>> seen;
+        bool restart = false;
+        auto visit = [&](const ggml_tensor * t, bool sync) {
+            if (t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer) || !seen.insert({t, sync}).second) {
+                return;
+            }
+            auto * bc = (ggml_backend_meta_buffer_context *) t->buffer->context;
+            auto   it = bc->split_state_cache.find({t, sync});
+            if (it == bc->split_state_cache.end()) {
+                stack.push_back({t, sync, false});
+            } else if (memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) != 0) {
+                // stale: clear as the lookup would, then start over on a cache without stale entries there
+                bc->split_state_cache.clear();
+                restart = true;
+            }
+        };
+        while (!stack.empty() && !restart) {
+            const item cur = stack.back();
+            stack.pop_back();
+            if (cur.expanded) {
+                if (cur.t != root || cur.sync != assume_sync) {
+                    ggml_backend_meta_get_split_state(stc, cur.t, cur.sync);
+                }
+                continue;
+            }
+            stack.push_back({cur.t, cur.sync, true});
+            if (!descends(cur.t)) {
+                continue;
+            }
+            for (size_t i = 0; i < GGML_MAX_SRC && !restart; i++) {
+                if (cur.t->src[i] != nullptr && cur.t->src[i] != cur.t) {
+                    visit(cur.t->src[i], true);
+                }
+            }
+            if (!restart && cur.t->op == GGML_OP_NONE && cur.t->view_src != nullptr) {
+                visit(cur.t->view_src, cur.sync);
+            }
+        }
+        if (!restart) {
+            return;
+        }
+    }
+}
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
@@ -1379,6 +1443,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
+        ggml_backend_meta_fill_split_states(stc, tensor, assume_sync);
         buf_ctx->split_state_cache[key].first = calculate_split_state();
         memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
         if (buf_ctx->debug > 0) {
