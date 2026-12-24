@@ -31,10 +31,35 @@ struct yield_state {
     int32_t         n_calls  = 0;
     bool            ok       = true;
     bool            refused  = false; // a decode of the paused sequence was refused
+    bool            bs       = false; // backend samplers bound: rows are sampled tokens and probs, not logits
     yield_trace *   trace    = nullptr;
 };
 
-bool decode_step(llama_context * ctx, int32_t n_vocab, llama_pos pos, std::vector<float> & out) {
+// the outputs of a decode, by batch index: the logits, or with backend sampling the sampled token and its probs
+bool read_rows(llama_context * ctx, int32_t n_vocab, bool bs, const std::vector<int32_t> & idxs, std::vector<float> & out) {
+    out.clear();
+    for (int32_t i : idxs) {
+        if (bs) {
+            const llama_token tok = llama_get_sampled_token_ith(ctx, i);
+            const float *     p   = llama_get_sampled_probs_ith(ctx, i);
+            const uint32_t    n   = llama_get_sampled_probs_count_ith(ctx, i);
+            if (tok == LLAMA_TOKEN_NULL || p == nullptr || n == 0) {
+                return false;
+            }
+            out.push_back((float) tok);
+            out.insert(out.end(), p, p + n);
+        } else {
+            const float * l = llama_get_logits_ith(ctx, i);
+            if (l == nullptr) {
+                return false;
+            }
+            out.insert(out.end(), l, l + n_vocab);
+        }
+    }
+    return true;
+}
+
+bool decode_step(llama_context * ctx, int32_t n_vocab, bool bs, llama_pos pos, std::vector<float> & out) {
     common_batch batch(ctx);
     for (llama_seq_id s : YIELD_SEQ_DEC) {
         batch.add(gen_token(n_vocab, s, pos), pos, s, true);
@@ -42,15 +67,7 @@ bool decode_step(llama_context * ctx, int32_t n_vocab, llama_pos pos, std::vecto
     if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
         return false;
     }
-    out.resize(2 * (size_t) n_vocab);
-    for (int i = 0; i < 2; ++i) {
-        const float * l = llama_get_logits_ith(ctx, i);
-        if (l == nullptr) {
-            return false;
-        }
-        std::memcpy(out.data() + (size_t) i * n_vocab, l, n_vocab * sizeof(float));
-    }
-    return true;
+    return read_rows(ctx, n_vocab, bs, { 0, 1 }, out);
 }
 
 void yield_cb(void * user_data) {
@@ -68,7 +85,7 @@ void yield_cb(void * user_data) {
     }
 
     st->trace->dec.emplace_back();
-    st->ok = decode_step(st->ctx, st->n_vocab, st->pos, st->trace->dec.back());
+    st->ok = decode_step(st->ctx, st->n_vocab, st->bs, st->pos, st->trace->dec.back());
     st->pos++;
     st->n_steps--;
 }
@@ -81,16 +98,20 @@ bool rows_equal(const std::vector<float> & a, const std::vector<float> & b, logi
     return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
-// decoders 0 and 2 run n_steps steps while seq 1 prefills one ubatch: inside its pauses (yield) or after it (reference)
+// decoders 0 and 2 run n_steps steps while seq 1 prefills: inside its pauses (yield) or after it (reference).
+// With backend sampling every sequence has a top-k + dist chain bound, and the prefill is two ubatches of the same
+// shape in two decodes, so the second reuses the main graph after the pauses built lane graphs with the same chains
 struct case_layer_yield : ctx_test {
     bool unified;
+    bool bs;
 
-    explicit case_layer_yield(bool unified) : unified(unified) {}
+    case_layer_yield(bool unified, bool bs) : unified(unified), bs(bs) {}
 
-    const char * name() const override { return unified ? "yield-u" : "yield"; }
+    const char * name() const override { return bs ? "yield-bs" : unified ? "yield-u" : "yield"; }
 
     const char * description() const override {
-        return unified ? "decode inside layer-yield pauses of a prefill, unified KV: bit-identical to running them apart"
+        return bs      ? "decode inside layer-yield pauses of a prefill, backend samplers bound: tokens and probs bit-identical"
+             : unified ? "decode inside layer-yield pauses of a prefill, unified KV: bit-identical to running them apart"
                        : "decode inside layer-yield pauses of a prefill: bit-identical to running them apart";
     }
 
@@ -104,7 +125,22 @@ struct case_layer_yield : ctx_test {
         if (n_layer < 2) {
             return case_result::skip("one layer: nothing to pause between");
         }
-        const int32_t n_steps = n_layer - 1; // one pause per layer boundary with every = 1
+        const int32_t n_parts = bs ? 2 : 1;
+        const int32_t n_steps = n_parts * (n_layer - 1); // one pause per layer boundary with every = 1
+
+        // a chain per sequence, freed after the contexts that point at them
+        std::vector<llama_sampler_ptr> chains;
+        const auto bind = [&](llama_context * ctx) {
+            for (llama_seq_id s : { YIELD_SEQ_DEC[0], YIELD_SEQ_PREFILL, YIELD_SEQ_DEC[1] }) {
+                chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_top_k(16));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_dist(1234 + s));
+                if (!llama_set_sampler(ctx, s, chains.back().get())) {
+                    return false;
+                }
+            }
+            return true;
+        };
 
         const auto make = [&]() {
             ctx_opts opts;
@@ -116,40 +152,44 @@ struct case_layer_yield : ctx_test {
             return mr.ctx(opts);
         };
 
+        // n_parts decodes of n_prefill tokens. The last rows are outputs: more of them than the decode inside a
+        // pause has, whose output reserve must not shrink the views the paused ubatch fills (one per sequence with
+        // backend sampling)
+        const int32_t n_out = bs ? 1 : 5;
+        std::vector<int32_t> out_idxs;
+        for (int32_t i = n_prefill - n_out; i < n_prefill; ++i) {
+            out_idxs.push_back(i);
+        }
         const auto prefill = [&](llama_context * ctx, std::vector<float> & out) {
-            common_batch batch(ctx);
-            for (llama_pos pos = 0; pos < n_prefill; ++pos) {
-                batch.add(gen_token(n_vocab, YIELD_SEQ_PREFILL, pos), pos, YIELD_SEQ_PREFILL, pos == n_prefill - 1);
+            out.clear();
+            for (int32_t part = 0; part < n_parts; ++part) {
+                common_batch batch(ctx);
+                for (llama_pos i = 0; i < n_prefill; ++i) {
+                    const llama_pos pos = part * n_prefill + i;
+                    batch.add(gen_token(n_vocab, YIELD_SEQ_PREFILL, pos), pos, YIELD_SEQ_PREFILL, i >= n_prefill - n_out);
+                }
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    return false;
+                }
+                std::vector<float> rows;
+                if (!read_rows(ctx, n_vocab, bs, out_idxs, rows)) {
+                    return false;
+                }
+                out.insert(out.end(), rows.begin(), rows.end());
             }
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-                return false;
-            }
-            const float * l = llama_get_logits_ith(ctx, n_prefill - 1);
-            if (l == nullptr) {
-                return false;
-            }
-            out.assign(l, l + n_vocab);
             return true;
         };
 
         const auto after = [&](llama_context * ctx, llama_pos pos_dec, std::vector<float> & out) {
             common_batch batch(ctx);
             for (llama_seq_id s : { YIELD_SEQ_DEC[0], YIELD_SEQ_PREFILL, YIELD_SEQ_DEC[1] }) {
-                const llama_pos pos = s == YIELD_SEQ_PREFILL ? n_prefill : pos_dec;
+                const llama_pos pos = s == YIELD_SEQ_PREFILL ? n_parts * n_prefill : pos_dec;
                 batch.add(gen_token(n_vocab, s, pos), pos, s, true);
             }
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
                 return false;
             }
-            out.clear();
-            for (int i = 0; i < 3; ++i) {
-                const float * l = llama_get_logits_ith(ctx, i);
-                if (l == nullptr) {
-                    return false;
-                }
-                out.insert(out.end(), l, l + n_vocab);
-            }
-            return true;
+            return read_rows(ctx, n_vocab, bs, { 0, 1, 2 }, out);
         };
 
         const auto warm = [&](llama_context * ctx) {
@@ -167,11 +207,14 @@ struct case_layer_yield : ctx_test {
             if (!ctx) {
                 return case_result::fail("context init failed");
             }
+            if (bs && !bind(ctx.get())) {
+                return case_result::skip("backend sampling is not available");
+            }
             CTX_REQUIRE(warm(ctx.get()), "reference: decoder prompts failed");
             CTX_REQUIRE(prefill(ctx.get(), ref.prefill), "reference: prefill failed");
             for (int32_t k = 0; k < n_steps; ++k) {
                 ref.dec.emplace_back();
-                CTX_REQUIRE(decode_step(ctx.get(), n_vocab, n_dec_prompt + k, ref.dec.back()), "reference: decode step failed");
+                CTX_REQUIRE(decode_step(ctx.get(), n_vocab, bs, n_dec_prompt + k, ref.dec.back()), "reference: decode step failed");
             }
             CTX_REQUIRE(after(ctx.get(), n_dec_prompt + n_steps, ref.after), "reference: final step failed");
         }
@@ -186,9 +229,11 @@ struct case_layer_yield : ctx_test {
             if (!ctx) {
                 return case_result::fail("context init failed");
             }
+            CTX_REQUIRE(!bs || bind(ctx.get()), "yield: binding the samplers failed");
             CTX_REQUIRE(warm(ctx.get()), "yield: decoder prompts failed");
 
             st.ctx     = ctx.get();
+            st.bs      = bs;
             st.n_vocab = n_vocab;
             st.pos     = n_dec_prompt;
             st.n_steps = n_steps;
@@ -204,7 +249,7 @@ struct case_layer_yield : ctx_test {
             // the steps the pauses did not run, so both runs end at the same place
             while (st.n_steps > 0) {
                 got.dec.emplace_back();
-                CTX_REQUIRE(decode_step(ctx.get(), n_vocab, st.pos, got.dec.back()), "yield: decode step failed");
+                CTX_REQUIRE(decode_step(ctx.get(), n_vocab, bs, st.pos, got.dec.back()), "yield: decode step failed");
                 st.pos++;
                 st.n_steps--;
             }
@@ -240,7 +285,8 @@ struct case_layer_yield : ctx_test {
 
 std::vector<ctx_test_ptr> make_yield_cases() {
     std::vector<ctx_test_ptr> res;
-    res.emplace_back(new case_layer_yield(false));
-    res.emplace_back(new case_layer_yield(true));
+    res.emplace_back(new case_layer_yield(false, false));
+    res.emplace_back(new case_layer_yield(true,  false));
+    res.emplace_back(new case_layer_yield(false, true));
     return res;
 }
