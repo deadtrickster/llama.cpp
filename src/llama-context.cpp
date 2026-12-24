@@ -4610,7 +4610,7 @@ bool llama_context::set_layer_yield(int32_t every, int32_t min_tokens, llama_yie
 
 // the conditions that hold for every ubatch of the context; yield_qualifies adds the per-ubatch ones
 bool llama_context::layer_yield_ready() const {
-    return yield_every > 0 && yield_cb != nullptr && yield_depth == 0 &&
+    return yield_every > 0 && yield_cb != nullptr && yield_depth == 0 && memory != nullptr &&
         cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && !moe_cache;
 }
 
