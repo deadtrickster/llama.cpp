@@ -2832,7 +2832,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     hp_lap(3);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
+    if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) &&
+            (sampling.samplers.empty() || sampling_res == res) && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched_use)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2884,6 +2885,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         } else if (!keep) {
             gf_res_prev_active = res;
         }
+        sampling_res = sampling.samplers.empty() ? nullptr : res;
         phase(acc.t_alloc);
 
         // LLAMA_GRAPH_OPS=1: op histogram of each newly built graph, once per (graph type, n_tokens)
@@ -2954,6 +2956,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (yield_on) {
         yield_mark(res->get_gf());
         yield_seqs.assign(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq);
+        yield_pos_min.assign(yield_seqs.size(), std::numeric_limits<llama_pos>::max());
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const auto it = std::find(yield_seqs.begin(), yield_seqs.end(), ubatch.seq_id[i][j]);
+                auto & p = yield_pos_min[it - yield_seqs.begin()];
+                p = std::min(p, ubatch.pos[i]);
+            }
+        }
         yield_batched = ubatch.n_tokens > 1;
     }
     ggml_backend_sched_set_yield_callback(sched_use, yield_on ? yield_trampoline : nullptr, this);
@@ -3522,8 +3532,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
-    // start a new sampling transaction for this logical batch
+    // start a new sampling transaction for this logical batch; inside a pause, not for the paused sequences, whose
+    // draws were generated when the paused graph's inputs were set
     for (const auto & entry : sampling.samplers) {
+        if (nested && std::find(yield_seqs.begin(), yield_seqs.end(), entry.first) != yield_seqs.end()) {
+            continue;
+        }
         llama_sampler_backend_begin(entry.second);
     }
 
@@ -3603,6 +3617,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         snapshot_plan(ubatch);
         yield_first_ubatch = n_outputs_prev == 0 && n_tokens_prev == 0;
+        if (!nested) {
+            yield_n_outputs = n_outputs_all;
+        }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         yield_first_ubatch = false;
         if (res) {
@@ -4430,11 +4447,32 @@ bool llama_context::set_layer_yield(int32_t every, int32_t min_tokens, llama_yie
     return true;
 }
 
+// the conditions that hold for every ubatch of the context; yield_qualifies adds the per-ubatch ones
+bool llama_context::layer_yield_ready() const {
+    return yield_every > 0 && yield_cb != nullptr && yield_depth == 0 && memory != nullptr &&
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && !moe_cache;
+}
+
 bool llama_context::yield_qualifies(const llama_ubatch & ubatch, llm_graph_type gtype) const {
-    return yield_every > 0 && yield_cb != nullptr && yield_depth == 0 && yield_first_ubatch &&
-        ubatch.n_tokens >= (uint32_t) yield_min && (gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) &&
-        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && !moe_cache &&
-        sampling.samplers.empty() && snap_seq < 0;
+    if (!layer_yield_ready() || !yield_first_ubatch || ubatch.n_tokens < (uint32_t) yield_min ||
+            !(gtype == LLM_GRAPH_TYPE_DEFAULT || gtype == LLM_GRAPH_TYPE_DECODER) || snap_seq >= 0) {
+        return false;
+    }
+    // a sampler chain of a paused sequence that another sequence also uses would be re-pointed and begun by the
+    // decode inside the pause
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        const auto it = sampling.samplers.find(ubatch.seq_id_unq[s]);
+        if (it == sampling.samplers.end()) {
+            continue;
+        }
+        for (const auto & [seq_id, smpl] : sampling.samplers) {
+            if (smpl == it->second && seq_id != it->first &&
+                    std::find(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq, seq_id) == ubatch.seq_id_unq + ubatch.n_seqs_unq) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // the residual stream after every yield_every-th layer; the graph order makes any node a valid cut
@@ -4450,7 +4488,9 @@ void llama_context::yield_mark(ggml_cgraph * gf) const {
             num = name + 7;
         }
         t->flags &= ~GGML_TENSOR_FLAG_YIELD;
-        if (num == nullptr) {
+        // the node itself, not a view or reshape of it ("l_out-3 (reshaped)"): a second cut right after the first
+        // would pause again with no layer in between
+        if (num == nullptr || *num == '\0' || num[strspn(num, "0123456789")] != '\0') {
             continue;
         }
         const int il = atoi(num);
@@ -4480,15 +4520,19 @@ void llama_context::yield_run() {
                 llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }
     std::swap(balloc, balloc_lane);
-    memory->set_pinned_seqs(yield_seqs);
+    memory->set_pinned_seqs(yield_seqs, yield_pos_min);
     yield_depth++;
     n_yield++;
 
     yield_cb(yield_ud);
 
     yield_depth--;
-    memory->set_pinned_seqs({});
+    memory->set_pinned_seqs({}, {});
     std::swap(balloc, balloc_lane);
+
+    // the inner decode sized the output views for its own outputs and left its sampling counts in them; the paused
+    // ubatch is the first of its decode, so nothing of its own is in the buffer yet
+    output_reserve((int32_t) yield_n_outputs);
 
     n_outputs       = n_outputs_saved;
     output_ids      = std::move(output_ids_saved);
@@ -6438,6 +6482,10 @@ bool llama_set_layer_yield(llama_context * ctx, int32_t every, int32_t min_token
 
 bool llama_layer_yield_active(const llama_context * ctx) {
     return ctx->layer_yield_active();
+}
+
+bool llama_layer_yield_ready(const llama_context * ctx) {
+    return ctx->layer_yield_ready();
 }
 
 int64_t llama_layer_yield_count(const llama_context * ctx) {

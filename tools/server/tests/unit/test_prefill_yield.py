@@ -45,6 +45,9 @@ def _mk(yield_layers: int, trace: str | None, mode: str) -> ServerProcess:
     # stories15M is trained at 256 tokens and the server caps a slot there
     sp.extra_args = ["--prefill-yield-layers", str(yield_layers), "--prefill-yield-min", "64",
                      "--override-kv", "llama.context_length=int:16384"]
+    if mode == "bs":
+        # production runs with backend sampling: every slot keeps a sampler chain bound to the context
+        sp.extra_args.append("--backend-sampling")
     sp.env = {"CUDA_VISIBLE_DEVICES": ""}
     if trace:
         sp.env["LLAMA_RT_TRACE"] = trace
@@ -147,7 +150,7 @@ def _trace_records(prefix: str) -> list[dict]:
     return recs
 
 
-@pytest.mark.parametrize("mode", ["seq", "unified", "spec"])
+@pytest.mark.parametrize("mode", ["seq", "unified", "spec", "bs"])
 def test_prefill_yield_steps_decoders_inside_the_prefill(tmp_path, mode):
     solo = _run(0, concurrent=False, mode=mode)
     assert len(solo["dec"]["t"]) >= DECODER_TOKENS - 1
@@ -164,7 +167,19 @@ def test_prefill_yield_steps_decoders_inside_the_prefill(tmp_path, mode):
     inside = [t for t in got["dec"]["t"] if t0 < t < t1]
     assert len(inside) >= 8, f"only {len(inside)} decoder tokens during the {1000 * (t1 - t0):.0f} ms prefill"
 
-    recs = [r for r in _trace_records(trace) if r.get("r") == "s"]
+    recs = sorted((r for r in _trace_records(trace) if r.get("r") == "s"), key=lambda r: r["t"])
+
+    # the server's own record: the decoder (slot 0) emits between the first and the last step that prefills the
+    # prompt (slot 1) while it generates. The client side timing above is loose on CPU, where the prefill is ~100 ms
+    def _seq(r, sid):
+        return next((q for q in r.get("s", []) if q.get("id") == sid), None)
+
+    pre = [i for i, r in enumerate(recs)
+           if (_seq(r, 1) or {}).get("st") == "p" and (_seq(r, 1) or {}).get("n", 0) > 0 and (_seq(r, 0) or {}).get("st") == "d"]
+    assert len(pre) >= 2, "the prompt was not prefilled over several steps beside the decoder"
+    emitted = sum((_seq(r, 0) or {}).get("e", 0) for r in recs[pre[0]:pre[-1]])
+    assert emitted > 0, f"the decoder emitted nothing during the {len(pre)} steps of the prompt"
+
     nested = [r for r in recs if r.get("yd") == 1]
     holders = [r for r in recs if r.get("yp", 0) > 0]
     print(f"prefill {1000 * (t1 - t0):.0f} ms, {len(inside)} decoder tokens inside it, {len(nested)} steps in pauses, "
@@ -176,3 +191,4 @@ def test_prefill_yield_steps_decoders_inside_the_prefill(tmp_path, mode):
         assert r["n"] == r["np"], f"a hold step carried {r['n'] - r['np']} decoder rows"
     for r in nested:
         assert r["np"] == 0, "a step inside a pause carried prompt rows"
+

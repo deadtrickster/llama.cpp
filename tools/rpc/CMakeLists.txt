@@ -18,6 +18,18 @@ if (LLAMA_BUILD_TESTS AND UNIX AND NOT GGML_BACKEND_DL)
     target_include_directories(test-rpc-unreachable PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     add_test(NAME test-rpc-unreachable COMMAND test-rpc-unreachable)
     set_property(TEST test-rpc-unreachable PROPERTY LABELS main)
+    # the context cases with the layers split over two RPC servers (tests/ is configured before tools/)
+    if (TARGET test-llama-context)
+        add_test(
+            NAME test-llama-context-rpc
+            COMMAND bash ${PROJECT_SOURCE_DIR}/tests/test-llama-context-rpc.sh
+                $<TARGET_FILE:ggml-rpc-server>
+                $<TARGET_FILE:test-llama-context>
+                ${CMAKE_BINARY_DIR}/tests/test-models/)
+        set_tests_properties(test-llama-context-rpc PROPERTIES
+            LABELS main
+            FIXTURES_REQUIRED generate-models)
+    endif()
 endif()
 
 if(LLAMA_TOOLS_INSTALL)

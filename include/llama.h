@@ -1222,6 +1222,10 @@ extern "C" {
     // True inside a layer-yield callback
     LLAMA_API bool llama_layer_yield_active(const struct llama_context * ctx);
 
+    // True if a ubatch can pause: yield is set and nothing context-wide refuses it. A ubatch still does not pause if
+    // it is not the first of its decode, is below min_tokens, or carries a recurrent snapshot request
+    LLAMA_API bool llama_layer_yield_ready(const struct llama_context * ctx);
+
     // Pauses since the context was created
     LLAMA_API int64_t llama_layer_yield_count(const struct llama_context * ctx);
 

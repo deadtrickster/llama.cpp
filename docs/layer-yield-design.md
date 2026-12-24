@@ -47,7 +47,8 @@ about which scratch is dead.
   (most architectures) or `l_last-<il>` (`qwen4exp`) where `(il + 1) % N == 0` and `il + 1 < n_layer`; any node is a
   valid cut, these are just the natural ones. A ubatch yields only if: it is the first ubatch of its `decode()` call
   (no outputs or layer inputs extracted yet), it has `min_tokens` or more, the context is a default decoder context
-  without embeddings, backend samplers, MoE cache or a recurrent snapshot request.
+  without embeddings or MoE cache, and the ubatch has no recurrent snapshot request. `llama_layer_yield_ready` answers
+  the context-wide part, so the server holds decoders only when a pause can happen.
   Inside the callback `llama_decode()` is reentrant:
   - the graph builds on `sched_lane`, a scheduler with its own compute buffers (created on first use, sized by the
     first decode graph and grown by gallocr), with one kept graph result;
@@ -55,7 +56,12 @@ about which scratch is dead.
   - `sched_reserve()`, `memory_update()` and the defrag retry are skipped (a reserve would reset the paused
     scheduler; a shift would move cells of the paused graph); `set_n_seq_max` and `set_n_ctx` refuse;
   - a batch that touches a paused sequence is refused (`-1`);
-  - after the callback the output bookkeeping of the paused ubatch is restored (`n_outputs`, `output_ids`,
+  - backend samplers: a graph build re-points every bound chain's input tensors (dist uniforms, penalties), so a
+    graph is reused only if it was the last one built with samplers (`sampling_res`); across a pause the main graph
+    and the lane graph each rebuild once. The inner decode does not begin the paused sequences' chains, and a chain
+    shared by a paused and a running sequence refuses the pause;
+  - after the callback the output views are re-reserved for the paused decode (the inner decode sized them for its
+    own outputs and left its sampling counts), and the output bookkeeping of the paused ubatch is restored (`n_outputs`, `output_ids`,
     `output_swaps`, `embd_batch_idxs`, the expert-copy state, the active scheduler, the CPU thread setting), and the
     layer-input / `h_nextn` device buffers wait on their reader's event again, because the inner decode's draft
     reader consumed rows the paused ubatch will overwrite.
@@ -90,10 +96,11 @@ penalty of a large ubatch. Whether 4096 fits is a separate VRAM question the GPU
 `--prefill-yield-layers N` makes every prefill ubatch of `--prefill-yield-min` or more tokens pause after every N
 layers. The server side (`server-context.cpp`, tagged `[layer-yield]`):
 
-- **Hold tick.** When a slot is generating and a prompt with at least `--prefill-yield-min` tokens left is
-  admissible, the tick's batch is that prompt alone: the generating slots sit out (like an rt-sched slow set) and the
+- **Hold tick.** When a slot is generating, `llama_layer_yield_ready` is true and a prompt with at least
+  `--prefill-yield-min` tokens left is admissible, the tick's batch is that prompt alone: the generating slots sit out (like an rt-sched slow set) and the
   prompt is capped at one ubatch, because only the first ubatch of a decode pauses. If no prompt makes it into the
-  batch, the tick is rebuilt with the generating slots, as rt-sched does for an empty fast step.
+  batch, the tick is rebuilt with the generating slots, as rt-sched does for an empty fast step. A hold tick whose
+  ubatch did not pause (pause count unchanged: a snapshot request, a short remainder) makes the next tick a normal one.
 - **Step inside a pause.** The callback runs `yield_step()`: the generating-slot half of `pre_decode_once`
   (drafting included), a decode of that batch, and `post_decode`, in `batch_yield` so the prefill's batch stays as
   `llama_decode` read it. Inside a pause: no prompt work, no context shift, no room made by moving other sequences
@@ -148,20 +155,81 @@ adds a decode step to the prefill's wall time) against the decoders' worst gap.
 - The cut is static. Crucible scales the interval up for short sub-spans; a time-based cut (yield when a decoder is
   behind its rt-sched ITL target) would pause only when it pays.
 - The lane keeps one graph; a small per-width cache would avoid rebuilds when verify widths vary.
-- Backend sampling, MoE cache, embeddings and recurrent snapshot requests disable yield for the ubatch.
+- MoE cache, embeddings and recurrent snapshot requests disable yield for the ubatch.
 - No `/metrics` counter; the trace (`yd`, `yp`) is the only record.
-- GPU: no measurement, bit-identity with CUDA fusions and meta views unverified.
+- GPU: not bit-identical in the first run, see the section above.
 
 ## Tests (CPU)
 
 - `test-llama-context --test 'yield|yield-u'` on test models from `test-llama-archs -o` (deepseek41, qwen4exp,
   llama dense and MoE): decoders 0 and 2 step inside every pause of a 64-token prefill of sequence 1 (pause after
-  every layer); the decoders' logits, the prefill's last row and one more step of all three must be bit-identical to
-  running them apart, with per-sequence and unified KV; a decode of the paused sequence must be refused.
+  every layer); the decoders' logits, the prefill's last 5 rows and one more step of all three must be bit-identical
+  to running them apart, with per-sequence and unified KV; a decode of the paused sequence must be refused.
+  `yield-u` runs 3 prefill ubatches in 512 unified cells, `yield-bs` binds a top-k + dist chain to every sequence and
+  prefills two same-shape ubatches, so the second reuses the main graph after lane builds. The reference steps the
+  decoders right after each part; the pause count must be exactly one per layer boundary. Models whose graph names
+  no `l_out`/`l_last` node, without memory, or whose reserve takes one sequence skip.
+- `test-llama-context-yield-topk-{deepseek41,hy_v4_flash}`: the same with `indexer_top_k` 8.
+- `tests/test-llama-context-rpc.sh`: the same over two RPC CPU servers (layers split with `-ts 1,1`).
 - `tools/server/tests/unit/test_prefill_yield.py` (stories15M MoE, 6 layers, `--prefill-yield-layers 1`): a decoder
-  generating 1500 tokens beside a 3000-token prompt, per-sequence KV, unified KV and self-drafting. The decoder's
+  generating 1500 tokens beside a 3000-token prompt, per-sequence KV, unified KV, self-drafting and backend sampling.
+  The trace must show the decoder emitting between the prompt's first and last step. The decoder's
   text and the prompt's answer must equal the runs alone; the decoder must emit during the prefill; the trace must
   show steps inside pauses with no prompt rows and hold steps with no decoder rows.
+
+## GPU bit-identity: what the first run compared, candidates, next runs
+
+First run (lab2x1, DeepSeek V4.1, TP pair + 2 more GPUs, ub 2048, chunk 4096, BS=0): `y0.py` first-token top-20
+logprobs, yield N=8 alone vs beside one chat, max |d| 0.754, 0.596 with `GGML_CUDA_DISABLE_FUSION=1`, deterministic.
+Yield off, alone vs beside: 0.0.
+
+That A/B mixes several effects. The 6000-token prompt decodes as [0,3952) (2048 + 1904, the checkpoint at 3952
+breaks the batch), [3952,5970), [5970,5996), [5996,6000):
+
+- alone: llama pauses the first ubatch of each decode with nothing to step (the server is not holding), so [0,2048)
+  and [3952,5970) are cut into parts and [2048,3952) is not;
+- beside: every hold tick is one ubatch, so [2048,3952) is cut too, and decoder steps run inside every pause;
+- that build cut every layer boundary twice on deepseek41 (`l_out-<il>` and `l_out-<il> (reshaped)`), so N=8 ran
+  8 decoder steps per ubatch, not 4. Fixed: only the exact node name cuts.
+
+Candidates, most likely first:
+
+1. The cut splits a CUDA fusion. In deepseek41 `l_out-<il>` is the FFN-side HC_POST, and
+   `ggml_cuda_try_fuse_hc_norm_inject` (`ggml-cuda/fusion.cu`) fuses HC_POST -> RMS_NORM -> MUL -> MUL_MAT -> SCALE across
+   the layer boundary. A part ends at HC_POST, so at every cut the chain runs unfused. Deterministic; explains the
+   part of the gap that `GGML_CUDA_DISABLE_FUSION=1` removed, not the 0.596 left.
+2. The steps inside a pause change the paused prefill: not reproduced on CPU. All yield cases pass bitwise on every
+   test model (deepseek41, hy_v4_flash and the other DSA models also with `indexer_top_k` 8, so the sparse
+   selection runs), on one CPU and over two RPC servers. A decoder step inside a pause can no longer take an SWA
+   cell of a paused sequence that the paused ubatch's first row still sees (`set_pinned_seqs` carries that row's
+   position); no test reached that reuse.
+3. CUDA graph capture state picks kernels: `argsort.cu` (stable radix sort when capturing, segmented sort eager) and
+   `mean.cu`. Parts have their own uids and the lane's captured decode graphs set `any_cuda_graph_has_instance`.
+4. With `GGML_CUDA_GRAPH_OPT=1` only: the lane's `graph_optimize` resets the shared stream context and drops the outer
+   split's `concurrent_events` between parts.
+5. Pipeline-split mirrors (`refill_comp_mirrors`, `llama-kv-cache-dsv4.cpp`): a decoder checkpoint restore inside a
+   pause triggers a synchronous whole-tensor copy while the outer part may still write the prefill's rows. Racy, so
+   unlikely given the deterministic result.
+
+Checked clean by reading: the sched yield path skips nothing the normal path does; the expert copy state is saved
+and restored; meta all-reduces do not move at an `l_out` cut (it is MIRRORED); DSV4 caches, compressor state and
+indexer inputs are per sequence and frozen at `set_input`; `kv_unified_per_slot` adds no stream sharing.
+
+Next runs, one variable each (`run/start.sh NAME BINDIR VAR=val -- args`, then `client/y0.py OUT [solo]`, compare
+OUT files; same prompt, temperature 0, n_probs 20, BS=0, `--prefill-chunk 2048` on every arm so every ubatch pauses):
+
+| arm | yield | load | env | isolates |
+|---|---|---|---|---|
+| A | off | solo | | reference |
+| B | N=8 | solo | | the cut alone (no-op pauses) |
+| C | N=8 | beside chat | `LLAMA_YIELD_NOOP=1` | hold ticks and cut, no steps |
+| D | N=8 | beside chat | | steps inside pauses |
+| B', C', D' | as above | | `GGML_CUDA_DISABLE_FUSION=1` | 1 vs the rest |
+| D'' | N=8 | beside chat | `GGML_CUDA_DISABLE_FUSION=1 GGML_CUDA_DISABLE_GRAPHS=1` | 3 |
+
+B differs from A only with fusion on: candidate 1. A = B' = C' and D' differs: steps inside pauses; repeat D' with
+`--spec-draft-n-max` <= `n_rs_seq` (no checkpoint restores in pauses, 5) and with drafting off. Any arm that differs
+with graphs on but not off: 3. Record whether `GGML_CUDA_GRAPH_OPT` is set (4). `LLAMA_YIELD_NOOP` is read once.
 
 ## GPU test plan: lab2x1 DeepSeek V4.1 (01:00-08:00 window)
 
