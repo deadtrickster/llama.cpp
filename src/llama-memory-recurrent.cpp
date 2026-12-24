@@ -916,14 +916,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
+    // [layer-yield] one sequence per ubatch is the fallback when cells pinned by a pause block the gather
+    for (bool per_seq = false;; per_seq = true) {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            if (embd_all || per_seq) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
@@ -948,11 +949,15 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
         }
 
         if (!prepare(ubatches)) {
+            if (!per_seq && !embd_all && has_pinned()) {
+                continue;
+            }
             break;
         }
 
         return std::make_unique<llama_memory_recurrent_context>(this, std::move(ubatches));
-    } while (false);
+        break;
+    }
 
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
@@ -1399,7 +1404,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     if (io.layout_only()) {
         io.write(&rs_replay, sizeof(rs_replay));
-        state_write_data(io, {});
+        state_write_data(io, {}, store);
         return;
     }
 
