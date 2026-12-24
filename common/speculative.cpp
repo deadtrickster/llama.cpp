@@ -3709,8 +3709,9 @@ struct common_speculative_impl_copy : public common_speculative_impl {
         auto & s = seqs[seq_id];
         llama_tokens & chain = *dp.result;
         const size_t n = s.ctx.size();
-        // a sequence that verifies alone takes a copy up to the copy cap, as a copy draft would
-        const int32_t cap = dp.n_max_copy > 0 ? std::max(dp.n_max_copy, dp.n_max) : dp.n_max;
+        // no longer than a copy draft could be: dp.n_max is the context room, not a depth, and the server sizes the
+        // batch for 1 + the longest drafter or copy per seat
+        const int32_t cap = dp.n_max_copy > 0 ? dp.n_max_copy : std::min(dp.n_max, params.n_max);
         // the context of this round: the copy drafter saw it before the drafter ran
         if (chain.size() < 2 || (int32_t) chain.size() >= cap || n < 3 || n != dp.prompt->size() + 1 || s.ctx.back() != dp.id_last) {
             return 0;
