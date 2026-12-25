@@ -1088,6 +1088,9 @@ struct test_lim_mask : public test_case {
         // limits past both ends are clamped
         std::uniform_int_distribution<int32_t> dist(-3, (int32_t) n + 3);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lim") != 0) {
+                continue;
+            }
             std::vector<int32_t> data(ggml_nelements(t));
             for (auto & v : data) {
                 v = dist(gen);
@@ -1143,6 +1146,9 @@ struct test_top_k_mask_pre : public test_case {
         std::uniform_int_distribution<int32_t> cell(-2, (int32_t) n_kv + 1);
         std::uniform_real_distribution<float> val(-1.0f, 1.0f);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pre") != 0 && strcmp(t->name, "m") != 0 && strcmp(t->name, "k") != 0) {
+                continue;
+            }
             if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (auto & c : data) {
