@@ -1642,6 +1642,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         // one stream at a time. Slices of graph inputs are shared by all layers: each one is a scheduler input copy.
         struct attn_chunk_t { int64_t s, t0, nc; };
         int64_t attn_chunk = 0;
+        int64_t index_tp_shard = 0; // LLAMA_DSV4_INDEX_TP_SHARD: min rows per chunk to shard, 0 = off
         std::vector<attn_chunk_t> attn_chunks(int64_t n_tok, int64_t n_stream) const;
         ggml_tensor * input_rows(ggml_tensor * t, const attn_chunk_t & c);
         std::map<std::tuple<ggml_tensor *, int64_t, int64_t, int64_t>, ggml_tensor *> input_rows_of;

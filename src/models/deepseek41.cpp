@@ -874,6 +874,48 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             std::vector<ggml_tensor *> parts_top_k;
             std::vector<ggml_tensor *> parts_sel;
             const auto chunks = fused_idx ? attn_chunks(n_tok, n_stream) : std::vector<attn_chunk_t>();
+
+            // [index-tp-shard] each TP card scores half of every chunk's rows; the picks are gathered by one exact
+            // reduce per layer (zero-filled F32 ids, each written by one card). Plain backends see full views.
+            // a graph input is a host tensor the scheduler copies whole: its slices are views of a device copy
+            const auto is_input = [](const ggml_tensor * t) { return (t->view_src ? t->view_src : t)->op == GGML_OP_NONE; };
+            const bool shard = index_tp_shard > 0 && !chunks.empty() && (!use_blk || n_blk*bs == n_comp) && !is_input(kq_mask_c) &&
+                std::all_of(chunks.begin(), chunks.end(), [&](const attn_chunk_t & c) { return c.nc >= index_tp_shard; });
+            const auto sh = [&](ggml_tensor * t, int axis) {
+                if (!shard) {
+                    return t;
+                }
+                if (is_input(t)) {
+                    t = ggml_cont(ctx0, t);
+                    cb(t, "dsv4_dev_copy", il); // on the layer's device: a host copy would be mirrored, not split
+                }
+                return ggml_meta_shard(ctx0, t, axis);
+            };
+            ggml_tensor * z_top_k = nullptr;
+            ggml_tensor * z_sel   = nullptr;
+            ggml_tensor * last_top_k = nullptr;
+            ggml_tensor * last_sel   = nullptr;
+            if (shard) {
+                const auto zeros = [&](int64_t ne0) {
+                    return ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, ne0, n_tok, 1, n_stream), 0.0f);
+                };
+                z_top_k = zeros(std::min<int64_t>(n_comp, hparams.indexer_top_k));
+                cb(z_top_k, "idx_top_k_gather", il);
+                if (pick_blk) {
+                    z_sel = zeros(std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk));
+                    cb(z_sel, "cand_sel_gather", il);
+                }
+            }
+            // this card's rows of chunk c, written into the gather target z; chained so the copies precede the reduce
+            const auto put = [&](ggml_tensor * z, ggml_tensor * part, const attn_chunk_t & c, ggml_tensor *& last) {
+                ggml_tensor * dst = ggml_view_4d(ctx0, z, z->ne[0], c.nc, 1, 1, z->nb[1], z->nb[1]*c.nc, z->nb[1]*c.nc,
+                        c.s*z->nb[3] + c.t0*z->nb[1]);
+                dst = ggml_meta_shard(ctx0, dst, 1);
+                dst->src[1] = last;
+                last = ggml_cpy(ctx0, part, dst);
+                ggml_build_forward_expand(gf, last);
+            };
+
             for (const auto & c : chunks) {
                 const int64_t nc = c.nc;
                 // one stream's rows of a computed [ne0, n_tok, 1, n_stream] tensor
@@ -887,22 +929,25 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
                 ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, 1, iq->nb[1], iq->nb[2], iq->nb[2]*nc, c.s*iq->nb[3] + c.t0*iq->nb[2]);
                 ggml_tensor * iks = ggml_view_4d(ctx0, ik, ik->ne[0], ik->ne[1], ik->ne[2], 1, ik->nb[1], ik->nb[2], ik->nb[3], c.s*ik->nb[3]);
-                ggml_tensor * score = ggml_lightning_indexer(ctx0, iqc, iks, rows(iw), input_rows(kq_mask_c, c));
+                ggml_tensor * score = ggml_lightning_indexer(ctx0, sh(iqc, 2), iks, sh(rows(iw), 1), sh(input_rows(kq_mask_c, c), 1));
                 cb(score, "idx_score", il);
 
                 if (pick_blk) {
                     ggml_tensor * s2 = ggml_reshape_2d(ctx0, score, n_comp, nc);
                     if (n_blk*bs != n_comp) {
-                        s2 = ggml_concat(ctx0, s2, filled(n_blk*bs - n_comp, nc, -INFINITY), 0);
+                        s2 = ggml_concat(ctx0, s2, sh(filled(n_blk*bs - n_comp, nc, -INFINITY), 1), 0);
                     }
                     ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
-                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, 1), input_rows(cand_pin, c));
+                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, 1), sh(input_rows(cand_pin, c), 1));
                     cb(bmax, "cand_block_score", il);
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
+                    if (shard) {
+                        put(z_sel, parts_sel.back(), c, last_sel);
+                    }
                 } else if (use_blk) {
-                    ggml_tensor * bsel = rows(cand_sel);
+                    ggml_tensor * bsel = sh(rows(cand_sel), 1);
                     const int64_t k_b = bsel->ne[0];
-                    ggml_tensor * zeros = filled(1, k_b*nc, 0.0f);
+                    ggml_tensor * zeros = shard ? sh(filled(k_b, nc, 0.0f), 1) : filled(1, k_b*nc, 0.0f);
                     ggml_tensor * bm;
                     if (n_blk*bs == n_comp && ggml_is_contiguous(score)) {
                         bm = ggml_cont(ctx0, ggml_view_3d(ctx0, score, 1, n_blk, nc, bs*ggml_element_size(score), score->nb[1], 0));
@@ -925,6 +970,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 }
 
                 parts_top_k.push_back(ggml_top_k(ctx0, score, std::min<int64_t>(n_comp, hparams.indexer_top_k)));
+                if (shard) {
+                    put(z_top_k, parts_top_k.back(), c, last_top_k);
+                }
                 // finish the chunk: else a later consumer keeps every chunk's scores live
                 ggml_build_forward_expand(gf, parts_top_k.back());
                 if (pick_blk) {
@@ -1019,12 +1067,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 return per_stream[0];
             };
             if (pick_blk) {
-                cand_sel    = chunks.empty() ? join(parts_sel) : join_chunks(parts_sel);
+                cand_sel    = shard ? ggml_cast(ctx0, ggml_meta_gather(ctx0, z_sel, last_sel), GGML_TYPE_I32) :
+                              chunks.empty() ? join(parts_sel) : join_chunks(parts_sel);
                 cand_n_comp = n_comp;
                 // compute it here: else the scores of this layer stay allocated until the first consumer layer
                 ggml_build_forward_expand(gf, cand_sel);
             }
-            top_k = ggml_cont(ctx0, chunks.empty() ? join(parts_top_k) : join_chunks(parts_top_k));
+            top_k = shard ? ggml_cast(ctx0, ggml_meta_gather(ctx0, z_top_k, last_top_k), GGML_TYPE_I32) :
+                ggml_cont(ctx0, chunks.empty() ? join(parts_top_k) : join_chunks(parts_top_k));
             cb(top_k, "idx_top_k", il);
             topk_of[il] = top_k;
             if (!chunks.empty()) {
@@ -1281,6 +1331,11 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     // read per graph: a test compares both settings in one process
     if (const char * v = getenv("LLAMA_DSV4_ATTN_CHUNK")) {
         attn_chunk = std::max<int64_t>(0, atoll(v));
+    }
+    // LLAMA_DSV4_INDEX_TP_SHARD=1: chunks of 32+ rows; N > 1: of N+ rows (tests)
+    if (const char * v = getenv("LLAMA_DSV4_INDEX_TP_SHARD")) {
+        const int64_t n = atoll(v);
+        index_tp_shard = n <= 0 ? 0 : n == 1 ? 32 : n;
     }
 
     topk_of.assign(n_layer, nullptr);

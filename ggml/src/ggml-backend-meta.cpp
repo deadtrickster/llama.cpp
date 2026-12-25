@@ -48,6 +48,55 @@ const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis
     }
 }
 
+// -1 for any tensor but a marked TP view, else the shard axis or GGML_META_VIEW_GATHER
+static int ggml_meta_view_kind(const ggml_tensor * t) {
+    if (t == nullptr || t->op != GGML_OP_VIEW || ggml_get_op_params_i32(t, 2) != GGML_META_VIEW_MAGIC) {
+        return -1;
+    }
+    return ggml_get_op_params_i32(t, 3);
+}
+
+static ggml_tensor * ggml_meta_view_mark(ggml_context * ctx, ggml_tensor * a, int kind) {
+    ggml_tensor * v = ggml_view_4d(ctx, a, a->ne[0], a->ne[1], a->ne[2], a->ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+    ggml_set_op_params_i32(v, 2, GGML_META_VIEW_MAGIC);
+    ggml_set_op_params_i32(v, 3, kind);
+    return v;
+}
+
+ggml_tensor * ggml_meta_shard(ggml_context * ctx, ggml_tensor * a, int axis) {
+    GGML_ASSERT(axis >= 0 && axis < GGML_MAX_DIMS);
+    return ggml_meta_view_mark(ctx, a, axis);
+}
+
+ggml_tensor * ggml_meta_gather(ggml_context * ctx, ggml_tensor * z, ggml_tensor * dep) {
+    ggml_tensor * v = ggml_meta_view_mark(ctx, z, GGML_META_VIEW_GATHER);
+    // the copies into z are no sources of a plain view: without this edge nothing orders them before the reduce
+    v->src[1] = dep;
+    return v;
+}
+
+bool ggml_meta_is_gather(const ggml_tensor * t) {
+    return ggml_meta_view_kind(t) == GGML_META_VIEW_GATHER;
+}
+
+// a view whose data is a slice of a shard: a shard, or a view or copy result built on one over the same root
+static bool ggml_meta_from_shard(const ggml_tensor * t, int depth = 0) {
+    if (t == nullptr || t->view_src == nullptr || depth > 8) {
+        return false;
+    }
+    const int kind = ggml_meta_view_kind(t);
+    if (kind >= 0 && kind < GGML_MAX_DIMS) {
+        return true;
+    }
+    for (int i = 0; i < 2; i++) {
+        const ggml_tensor * s = t->src[i];
+        if (s != nullptr && s->view_src == t->view_src && ggml_meta_from_shard(s, depth + 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 //
 // meta backend device
 //
@@ -989,6 +1038,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_set_rows = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // src 0 the values, 1 the ids, 2 the destination. Rows split above the row dim: values and destination by
+        // dim k >= 2, the ids by dim k-1 (their dim for the destination's dim 2)
+        if (src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_2 && src_ss[0].axis < GGML_MAX_DIMS && src_ss[2].axis == src_ss[0].axis &&
+                src_ss[1].axis == src_ss[0].axis - 1) {
+            return src_ss[0];
+        }
         GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_1);
         GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         GGML_ASSERT(split_states_equal(src_ss[0], src_ss[2]));
@@ -1032,6 +1087,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     auto handle_lightning_indexer = [&](
             const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // query rows split (ggml_meta_shard): q by rows (axis 2), weights and mask by rows (axis 1), keys mirrored
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1) {
+            return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+        }
         for (size_t i = 0; i < 4; i++) {
             GGML_ASSERT(src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
@@ -1146,6 +1206,24 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             }
             src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
             GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+        }
+
+        if (const int kind = ggml_meta_view_kind(tensor); kind >= 0) {
+            if (kind == GGML_META_VIEW_GATHER) {
+                GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
+            }
+            GGML_ASSERT(kind < GGML_MAX_DIMS);
+            if (src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                return handle_view(src_ss);
+            }
+            // an even split, the remainder on the first devices
+            ggml_backend_meta_split_state ret = {ggml_backend_meta_split_axis(kind), {0}, {1}, 1};
+            const int64_t n = tensor->ne[kind];
+            for (size_t j = 0; j < n_bufs; j++) {
+                ret.ne[j] = n/(int64_t) n_bufs + ((int64_t) j < n % (int64_t) n_bufs ? 1 : 0);
+            }
+            return ret;
         }
 
         bool has_none_axis = false;
@@ -1302,6 +1380,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_CONV_2D_DW:
             case GGML_OP_CONV_TRANSPOSE_2D:
             case GGML_OP_POOL_1D:
+                if (tensor->op == GGML_OP_POOL_1D && src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_1 && src_ss[0].axis < GGML_MAX_DIMS) {
+                    // pools along dim 0 only
+                    split_state = src_ss[0];
+                    break;
+                }
+                [[fallthrough]];
             case GGML_OP_POOL_2D:
             case GGML_OP_POOL_2D_BACK:
             case GGML_OP_UPSCALE: {
@@ -1547,6 +1631,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
 
     int split_dim = split_state.axis;
 
+    const bool shard_slice = split_dim >= 0 && split_dim < GGML_MAX_DIMS && tensor->view_src != nullptr &&
+        ggml_backend_buffer_is_meta(tensor->view_src->buffer) && ggml_meta_from_shard(tensor) &&
+        ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    GGML_ASSERT(!shard_slice || split_state.n_segments == 1);
+    int64_t shard_row0 = 0;
+
     simple_tensors.clear();
     simple_tensors.reserve(n_simple_bufs);
     for (size_t j = 0; j < n_simple_bufs; j++) {
@@ -1567,7 +1657,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
             for (size_t s = 0; s < split_state.n_segments; s++) {
                 ne[split_dim] += split_state.ne[s*n_simple_bufs + j] * split_state.nr[s];
             }
-            for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            for (int i = 0; i < GGML_MAX_DIMS && !shard_slice; i++) {
                 if (tensor->nb[i] > tensor->nb[split_dim]) {
                     nb[i] = tensor->nb[i] * ne[split_dim]/tensor->ne[split_dim];
                 }
@@ -1592,7 +1682,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
         t_ij->view_offs = tensor->view_offs;
         if (t_ij->view_src != nullptr && ggml_backend_buffer_is_meta(t_ij->view_src->buffer)) {
             t_ij->view_src = ggml_backend_meta_buffer_simple_tensor(tensor->view_src, j);
-            if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
+            if (shard_slice) {
+                // a slice of mirrored data: the source's strides, the offset moved to this device's first row
+                t_ij->view_offs = tensor->view_offs + shard_row0*tensor->nb[split_dim];
+                shard_row0 += ne[split_dim];
+            } else if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
                 GGML_ASSERT(tensor->ne[split_dim] != 0);
                 const int split_dim_view_src = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis;
                 GGML_ASSERT(split_dim_view_src >= 0 && split_dim_view_src < GGML_MAX_DIMS);

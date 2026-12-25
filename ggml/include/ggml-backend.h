@@ -493,6 +493,18 @@ extern "C" {
     // create a new meta device from "simple" devices, meta buffer type/buffer/backend is then derived from this:
     // TODO: this looks a bit strange - a backend API creates a device. I think we should try
     //       express this as a backend registry functionality instead
+    // TP views, marked in op_params[2..3] of a GGML_OP_VIEW; plain backends see a full view.
+    // shard: a full view of a MIRRORED tensor, split evenly along `axis` on a meta device; views and copies
+    //        derived from it address each device's slice of the mirrored data.
+    // gather: a full view of a zero-filled MIRRORED tensor into which every device copied its slices; the meta
+    //         backend reduces it like a PARTIAL sum (exactly: each value comes from one device) and it is
+    //         MIRRORED after. deps are the copies, they come first in the graph.
+#define GGML_META_VIEW_MAGIC  0x4d455441
+#define GGML_META_VIEW_GATHER 10
+    GGML_API struct ggml_tensor * ggml_meta_shard(struct ggml_context * ctx, struct ggml_tensor * a, int axis);
+    GGML_API struct ggml_tensor * ggml_meta_gather(struct ggml_context * ctx, struct ggml_tensor * z, struct ggml_tensor * dep);
+    GGML_API bool                 ggml_meta_is_gather(const struct ggml_tensor * t);
+
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
