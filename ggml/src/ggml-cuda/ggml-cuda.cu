@@ -1951,7 +1951,13 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
 
     // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
-    const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
+    // GGML_CUDA_AR_F32_MAX_NE=N: reduce F32 tensors below N elements in F32 at any rank count (A/B knob)
+    static const int64_t ar_f32_max_ne = [] {
+        const char * s = getenv("GGML_CUDA_AR_F32_MAX_NE");
+        return s ? (int64_t) atoll(s) : (int64_t) -1;
+    }();
+    const bool small = ar_f32_max_ne >= 0 ? (int64_t) ne < ar_f32_max_ne :
+        (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
     if (type != GGML_TYPE_F32 || small) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
