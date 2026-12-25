@@ -662,6 +662,21 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
     // Padded slots are masked out; comp cache buffers are zero-initialized.
     plan.n_kv = std::max<int64_t>(GGML_PAD(plan.n_kv, 256u), 256);
 
+    // LLAMA_DSV4_COMP_PAD=T: prefill ubatches round the compressed view up to T tokens' worth of rows, so consecutive
+    // ubatches of one prompt keep the same shapes and the graph is reused instead of rebuilt and reallocated. The extra
+    // rows are past every row's n_visible and masked like the 256-row padding.
+    static const int64_t comp_pad_tokens = [] {
+        const char * v = getenv("LLAMA_DSV4_COMP_PAD");
+        return v != nullptr ? std::max<int64_t>(0, atoll(v)) : 0;
+    }();
+    if (comp_pad_tokens > 0 && ubatch.n_tokens >= 512) {
+        const int64_t step   = std::max<int64_t>(256, (comp_pad_tokens/ratio + 255)/256*256);
+        const int64_t padded = (plan.n_kv + step - 1)/step*step;
+        if (padded <= (int64_t) kv_size) {
+            plan.n_kv = padded;
+        }
+    }
+
     std::sort(persist_rows.begin(), persist_rows.end(),
             [](const persist_row & a, const persist_row & b) {
                 return a.dst < b.dst;
