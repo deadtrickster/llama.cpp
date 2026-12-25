@@ -345,6 +345,9 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     if (model.output) {
         return model.output;
     }
+    if (model.output_copy) {
+        return model.output_copy;
+    }
     GGML_ASSERT(g.cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 

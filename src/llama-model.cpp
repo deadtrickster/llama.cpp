@@ -23,6 +23,8 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 
+#include <mutex>
+
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -1493,6 +1495,11 @@ struct llama_model::impl {
     uint64_t n_elements = 0;
 
     size_t n_bytes = 0;
+
+    // copy_head_from
+    std::mutex              output_copy_mtx;
+    ggml_context_ptr        output_copy_ctx;
+    ggml_backend_buffer_ptr output_copy_buf;
 
     std::string desc_str;
 
@@ -3149,6 +3156,40 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
 
 ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
+}
+
+bool llama_model::copy_head_from(const llama_model & target) const {
+    std::lock_guard<std::mutex> lock(pimpl->output_copy_mtx);
+    if (output_copy != nullptr) {
+        return true;
+    }
+    const ggml_tensor * src = target.output;
+    ggml_backend_dev_t  dev = dev_output();
+    if (src == nullptr || src->buffer == nullptr || dev == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    if (ggml_backend_buffer_get_type(src->buffer) == buft) {
+        return false;
+    }
+    const ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor * dst = ggml_dup_tensor(ctx.get(), src);
+    ggml_set_name(dst, "output.weight");
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: no room for a %.1f MiB head copy on %s\n", __func__, ggml_nbytes(src) / 1048576.0,
+                       ggml_backend_dev_name(dev));
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_copy(const_cast<ggml_tensor *>(src), dst);
+    LLAMA_LOG_INFO("%s: draft head %s (%.1f MiB) copied from %s to %s\n", __func__, ggml_type_name(dst->type),
+                   ggml_nbytes(dst) / 1048576.0, ggml_backend_buffer_name(src->buffer), ggml_backend_dev_name(dev));
+    pimpl->output_copy_ctx = std::move(ctx);
+    pimpl->output_copy_buf = std::move(buf);
+    output_copy = dst;
+    return true;
 }
 
 template<typename F>

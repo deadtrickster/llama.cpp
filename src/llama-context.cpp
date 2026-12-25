@@ -308,6 +308,15 @@ llama_context::llama_context(
         }
     }
 
+    // LLAMA_DRAFT_HEAD_COPY=1: a DFlash/DSpark draft that borrows the target's head gets its own copy on its output
+    // device, so the draft logits are computed where the draft runs instead of on the target's head device
+    if (model.arch == LLM_ARCH_DFLASH && model.output == nullptr && cparams.ctx_other != nullptr) {
+        static const bool head_copy = getenv("LLAMA_DRAFT_HEAD_COPY") != nullptr && atoi(getenv("LLAMA_DRAFT_HEAD_COPY")) != 0;
+        if (head_copy) {
+            model.copy_head_from(*llama_get_model(cparams.ctx_other));
+        }
+    }
+
     // older DFlash GGUFs for M-RoPE targets have no rope sections
     // NeoX rope == degenerate M-RoPE [n_rot/2, 0, 0, 0], so switch the draft to M-RoPE to follow the target positions
     if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
