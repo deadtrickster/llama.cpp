@@ -24,6 +24,9 @@
 #include <sstream>
 #include <fstream>
 #include <limits>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 #include <cstring>
 #include <type_traits>
 #include <atomic>
@@ -1324,6 +1327,85 @@ server_tokens process_mtmd_prompt(
     return result;
 }
 
+// LLAMA_SERVER_TOKEN_CACHE_MIB=N: tokens of large chat prompt parts kept by their text (LRU, N MiB of text and ids).
+// Each part is tokenized on its own, so a conversation's earlier messages come back unchanged each turn
+namespace {
+struct part_token_cache {
+    struct entry {
+        std::string  text;
+        bool         special;
+        llama_tokens tokens;
+    };
+    std::mutex                                                     mtx;
+    std::list<entry>                                               lru;
+    std::unordered_map<uint64_t, std::list<entry>::iterator>      map;
+    size_t                                                         bytes = 0;
+    size_t                                                         limit = 0;
+
+    static size_t cost(const entry & e) { return e.text.size() + e.tokens.size()*sizeof(llama_token) + 64; }
+
+    static part_token_cache & get() {
+        static part_token_cache c = [] {
+            part_token_cache c;
+            const char * env = getenv("LLAMA_SERVER_TOKEN_CACHE_MIB");
+            c.limit = env ? (size_t) std::max(0LL, atoll(env)) << 20 : 0;
+            return c;
+        }();
+        return c;
+    }
+
+    static uint64_t key(const std::string & text, bool special) {
+        return std::hash<std::string>{}(text) ^ (special ? 0x9e3779b97f4a7c15ull : 0);
+    }
+
+    llama_tokens tokenize(const llama_vocab * vocab, const std::string & text, bool special) {
+        if (limit == 0 || text.size() < 4096) {
+            return common_tokenize(vocab, text, false, special);
+        }
+        const uint64_t k = key(text, special);
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            auto it = map.find(k);
+            if (it != map.end() && it->second->special == special && it->second->text == text) {
+                lru.splice(lru.begin(), lru, it->second);
+                return it->second->tokens;
+            }
+        }
+        llama_tokens tokens = common_tokenize(vocab, text, false, special);
+        entry e { text, special, tokens };
+        const size_t c = cost(e);
+        if (c > limit / 4) {
+            return tokens;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = map.find(k);
+        if (it != map.end()) {
+            bytes -= cost(*it->second);
+            lru.erase(it->second);
+            map.erase(it);
+        }
+        lru.push_front(std::move(e));
+        map[k] = lru.begin();
+        bytes += c;
+        while (bytes > limit && !lru.empty()) {
+            auto & last = lru.back();
+            bytes -= cost(last);
+            map.erase(key(last.text, last.special));
+            lru.pop_back();
+        }
+        return tokens;
+    }
+};
+}
+
+bool token_cache_enabled() {
+    return part_token_cache::get().limit > 0;
+}
+
+llama_tokens tokenize_part_cached(const llama_vocab * vocab, const std::string & text, bool parse_special) {
+    return part_token_cache::get().tokenize(vocab, text, parse_special);
+}
+
 server_tokens tokenize_chat_prompt(
         const llama_vocab * vocab,
         mtmd_context * mctx,
@@ -1335,20 +1417,25 @@ server_tokens tokenize_chat_prompt(
     // with chat_input_special, the whole prompt is one template part
     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
 
-    if (mctx == nullptr) {
+    // a prompt without media tokenizes the same with or without a projector: one text chunk, BOS/EOS around it
+    const bool text_only = mctx == nullptr || (token_cache_enabled() && files.empty() && (session.media_marker().empty() ||
+        std::none_of(prompt.parts.begin(), prompt.parts.end(), [&](const common_chat_prompt_part & p) {
+            return p.text.find(session.media_marker()) != std::string::npos;
+        })));
+    if (text_only) {
         // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
         llama_tokens tokens;
         if (llama_vocab_get_add_bos(vocab)) {
             tokens.push_back(llama_vocab_bos(vocab));
         }
         for (const auto & part : prompt.parts) {
-            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            auto tmp = tokenize_part_cached(vocab, part.text, /* parse_special */ !part.is_input());
             tokens.insert(tokens.end(), tmp.begin(), tmp.end());
         }
         if (llama_vocab_get_add_eos(vocab)) {
             tokens.push_back(llama_vocab_eos(vocab));
         }
-        return server_tokens(tokens, false);
+        return server_tokens(tokens, mctx != nullptr);
     }
 
     // the marker is new for each request, so user text cannot contain it

@@ -357,6 +357,10 @@ server_tokens process_mtmd_prompt(
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
 
+// LLAMA_SERVER_TOKEN_CACHE_MIB: tokens of large prompt parts, cached by their text
+bool         token_cache_enabled();
+llama_tokens tokenize_part_cached(const llama_vocab * vocab, const std::string & text, bool parse_special);
+
 // tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
 // only the session's media marker is replaced by files, other markers are normal text
 // see process_mtmd_prompt() for is_placeholder
