@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2576,10 +2577,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    // GGML_SCHED_SPLIT_PROF=<ms>: host time of each split (input copies, compute submit) of graphs that took >= ms
+    static const int split_prof_ms = getenv("GGML_SCHED_SPLIT_PROF") ? atoi(getenv("GGML_SCHED_SPLIT_PROF")) : -1;
+    const int64_t sp_t0 = split_prof_ms >= 0 ? ggml_time_us() : 0;
+    std::string sp_line;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const int64_t sp_a = split_prof_ms >= 0 ? ggml_time_us() : 0;
+        int64_t sp_b = 0;
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2625,6 +2633,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (split_prof_ms >= 0) {
+            sp_b = ggml_time_us();
+        }
         if (!sched->callback_eval && sched->callback_yield) {
             enum ggml_status ec = ggml_backend_sched_compute_split_yield(sched, split, split_backend, split_id == sched->n_splits - 1);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2675,6 +2686,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+        if (split_prof_ms >= 0) {
+            const int64_t sp_c = ggml_time_us();
+            if (sp_c - sp_a >= 1000) {
+                char buf[160];
+                snprintf(buf, sizeof(buf), " | #%d %s n%d in%d: copy %.1f compute %.1f", split_id, ggml_backend_name(split_backend),
+                    split->graph.n_nodes, split->n_inputs, (sp_b - sp_a)/1e3, (sp_c - sp_b)/1e3);
+                sp_line += buf;
+            }
+        }
+    }
+
+    if (split_prof_ms >= 0 && ggml_time_us() - sp_t0 >= split_prof_ms*1000LL) {
+        GGML_LOG_WARN("sched-split-prof: %d splits, host %.1f ms%s\n", sched->n_splits, (ggml_time_us() - sp_t0)/1e3, sp_line.c_str());
     }
 
     if (prof && prof_n > 0) {
