@@ -674,11 +674,26 @@ static void ggml_backend_meta_split_state_prewarm(ggml_backend_meta_simple_tenso
     }
 }
 
+static thread_local const ggml_tensor * ggml_backend_meta_diag_init = nullptr;
+
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
     // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
+    if (tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        if (ggml_backend_meta_diag_init) {
+            const ggml_tensor * p = ggml_backend_meta_diag_init;
+            GGML_LOG_ERROR("%s: while initializing %s (%s), view_src %s, src0 %s, src1 %s\n", __func__, p->name, ggml_op_name(p->op),
+                p->view_src ? p->view_src->name : "-", p->src[0] ? p->src[0]->name : "-", p->src[1] ? p->src[1]->name : "-");
+        }
+        GGML_LOG_ERROR("%s: %s (%s, %s, ne %lld %lld %lld %lld, flags 0x%x) is in buffer %s, view_src %s (%s), src0 %s (%s)\n", __func__,
+            tensor->name, ggml_op_name(tensor->op), ggml_type_name(tensor->type), (long long) tensor->ne[0], (long long) tensor->ne[1],
+            (long long) tensor->ne[2], (long long) tensor->ne[3], (unsigned) tensor->flags,
+            tensor->buffer ? ggml_backend_buffer_name(tensor->buffer) : "(none)", tensor->view_src ? tensor->view_src->name : "-",
+            tensor->view_src && tensor->view_src->buffer ? ggml_backend_buffer_name(tensor->view_src->buffer) : "-",
+            tensor->src[0] ? tensor->src[0]->name : "-", tensor->src[0] && tensor->src[0]->buffer ? ggml_backend_buffer_name(tensor->src[0]->buffer) : "-");
+    }
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
 
@@ -1533,7 +1548,9 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
 
+    ggml_backend_meta_diag_init = tensor;
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(stc, tensor, /*assume_sync =*/ true);
+    ggml_backend_meta_diag_init = nullptr;
     GGML_ASSERT(ggml_nelements(tensor) == 0 || split_state.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
     GGML_ASSERT(split_state.n_segments <= 16);
 
