@@ -1134,6 +1134,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
                 continue;
             }
+            if (tensor->src[i]->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->src[i]->buffer)) {
+                const ggml_tensor * s = tensor->src[i];
+                GGML_LOG_ERROR("%s: %s (%s) src[%zu] %s (%s, flags 0x%x) is in buffer %s, view_src %s (%s)\n", __func__,
+                    tensor->name, ggml_op_name(tensor->op), i, s->name, ggml_op_name(s->op), (unsigned) s->flags,
+                    s->buffer ? ggml_backend_buffer_name(s->buffer) : "(none)", s->view_src ? s->view_src->name : "-",
+                    s->view_src && s->view_src->buffer ? ggml_backend_buffer_name(s->view_src->buffer) : "-");
+            }
             src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
             GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         }
