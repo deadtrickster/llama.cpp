@@ -1528,6 +1528,18 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
 
+    // The split state reads the sources' states. A source that is a view the allocator has not reached yet (e.g. a
+    // reshape of a view node that is not itself in the graph) has no buffer: initialize it from its view_src first.
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        ggml_tensor * s = tensor->src[i];
+        if (s != nullptr && s != tensor && s->buffer == nullptr && s->view_src != nullptr && s->view_src->buffer != nullptr) {
+            const ggml_status st = ggml_backend_view_init(s);
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+        }
+    }
+
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(stc, tensor, /*assume_sync =*/ true);
     GGML_ASSERT(ggml_nelements(tensor) == 0 || split_state.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
     GGML_ASSERT(split_state.n_segments <= 16);
