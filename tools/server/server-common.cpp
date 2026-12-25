@@ -1344,13 +1344,13 @@ struct part_token_cache {
 
     static size_t cost(const entry & e) { return e.text.size() + e.tokens.size()*sizeof(llama_token) + 64; }
 
+    part_token_cache() {
+        const char * env = getenv("LLAMA_SERVER_TOKEN_CACHE_MIB");
+        limit = env ? (size_t) std::max(0LL, atoll(env)) << 20 : 0;
+    }
+
     static part_token_cache & get() {
-        static part_token_cache c = [] {
-            part_token_cache c;
-            const char * env = getenv("LLAMA_SERVER_TOKEN_CACHE_MIB");
-            c.limit = env ? (size_t) std::max(0LL, atoll(env)) << 20 : 0;
-            return c;
-        }();
+        static part_token_cache c;
         return c;
     }
 
