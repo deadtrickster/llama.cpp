@@ -2571,6 +2571,9 @@ void llama_model_base::init_ple_cache(llama_model_loader & ml) {
         LLAMA_LOG_WARN("[engram-direct] cannot wrap the row cache in a host buffer, keeping the table\n");
         return;
     }
+    // a weight in host memory keeps its gather on the CPU; otherwise the scheduler may place the gather on a GPU
+    // and copy the whole cache there as a split input
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     pimpl->ple_cache_ctx = std::move(ctx);
     pimpl->ple_cache_buf = std::move(buf);
