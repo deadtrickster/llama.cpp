@@ -1928,6 +1928,11 @@ struct ggml_backend_cuda_comm_context {
     // handles that call.
     try_allreduce_fn            try_allreduce = nullptr;
 
+    // GGML_CUDA_AR_CE=1: two-device BF16 reductions move their data with peer copies issued from the compute thread
+    // (copy engines, no NCCL proxy thread). ce_ev[i][0]: device i converted its input, ce_ev[i][1]: its push landed.
+    bool                        ce_p2p = false;
+    cudaEvent_t                 ce_ev[2][2] = {};
+
     ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
 
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
@@ -1947,6 +1952,13 @@ struct ggml_backend_cuda_comm_context {
 #endif // GGML_USE_NCCL
 
     ~ggml_backend_cuda_comm_context() {
+        for (auto & dev_ev : ce_ev) {
+            for (cudaEvent_t & ev : dev_ev) {
+                if (ev != nullptr) {
+                    (void) cudaEventDestroy(ev);
+                }
+            }
+        }
 #ifdef GGML_USE_NCCL
         for (ncclComm_t comm : comms) {
             NCCL_CHECK(ncclCommDestroy(comm));
@@ -1957,6 +1969,59 @@ struct ggml_backend_cuda_comm_context {
 };
 
 #ifdef GGML_USE_NCCL
+static __global__ void k_ar_ce_sum_bf16(const nv_bfloat16 * __restrict__ a, const nv_bfloat16 * __restrict__ b,
+        float * __restrict__ dst, const int64_t n) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        // rounded to BF16 like the NCCL BF16 sum it replaces
+        dst[i] = __bfloat162float(__float2bfloat16_rn(__bfloat162float(a[i]) + __bfloat162float(b[i])));
+    }
+}
+
+// Each device converts to BF16, pushes its copy into a buffer on the peer with a peer memcpy on its own stream, waits
+// for the peer's push, then sums. The waits are stream-ordered, so no host thread ever has to make progress: a CUDA
+// call that synchronizes a device (cudaFree, lazy module load) cannot deadlock it, unlike NCCL's copy-engine mode.
+static void ggml_backend_cuda_comm_allreduce_ce(ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors, const int64_t ne) {
+    to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+
+    ggml_backend_cuda_context * ctx[2];
+    ggml_cuda_pool_alloc<nv_bfloat16> own[2];
+    ggml_cuda_pool_alloc<nv_bfloat16> peer[2];
+    for (int i = 0; i < 2; ++i) {
+        ctx[i] = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+        ggml_cuda_set_device(ctx[i]->device);
+        own[i].pool  = &ctx[i]->pool();
+        peer[i].pool = &ctx[i]->pool();
+        own[i].alloc(ne);
+        peer[i].alloc(ne);
+        if (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) {
+            to_bf16(tensors[i]->data, own[i].get(), ne, ctx[i]->stream());
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(own[i].get(), 0, ne * sizeof(nv_bfloat16), ctx[i]->stream()));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        // after this, everything device i queued before is done, including its earlier use of peer[i]
+        CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev[i][0], ctx[i]->stream()));
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int j = 1 - i;
+        ggml_cuda_set_device(ctx[i]->device);
+        CUDA_CHECK(cudaStreamWaitEvent(ctx[i]->stream(), comm_ctx->ce_ev[j][0], 0));
+        CUDA_CHECK(cudaMemcpyPeerAsync(peer[j].get(), ctx[j]->device, own[i].get(), ctx[i]->device,
+                                       ne * sizeof(nv_bfloat16), ctx[i]->stream()));
+        CUDA_CHECK(cudaEventRecord(comm_ctx->ce_ev[i][1], ctx[i]->stream()));
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int j = 1 - i;
+        ggml_cuda_set_device(ctx[i]->device);
+        CUDA_CHECK(cudaStreamWaitEvent(ctx[i]->stream(), comm_ctx->ce_ev[j][1], 0));
+        const int threads = 256;
+        const int64_t blocks = std::min<int64_t>((ne + threads - 1) / threads, 65535);
+        k_ar_ce_sum_bf16<<<(unsigned int) blocks, threads, 0, ctx[i]->stream()>>>(own[i].get(), peer[i].get(), (float *) tensors[i]->data, ne);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 // AllReduce via NCCL. F32 tensors are reduced as FP32 if they are small and as BF16 if they are large
 // (bandwidth-bound), then converted back to FP32. F16 and BF16 tensors are reduced in their own type.
 static bool ggml_backend_cuda_comm_allreduce_nccl(
@@ -2022,6 +2087,11 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
             NCCL_CHECK(ncclAllReduce(tensors[i]->data, tensors[i]->data, ne, nccl_type, ncclSum, comm_ctx->comms[i], cuda_ctx->stream()));
         }
         NCCL_CHECK(ncclGroupEnd());
+        return true;
+    }
+
+    if (comm_ctx->ce_p2p && n_backends == 2 && comm_ctx->world_size == 0) {
+        ggml_backend_cuda_comm_allreduce_ce(comm_ctx, tensors, ne);
         return true;
     }
 
@@ -2183,6 +2253,28 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+        const char * ce_env = getenv("GGML_CUDA_AR_CE");
+        if (ce_env != nullptr && atoi(ce_env) != 0 && n == 2) {
+            bool ok = true;
+            for (int i = 0; i < 2 && ok; ++i) {
+                int can = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can, ret->dev_ids[i], ret->dev_ids[1 - i]));
+                ok = can != 0;
+            }
+            for (int i = 0; i < 2 && ok; ++i) {
+                ggml_cuda_set_device(ret->dev_ids[i]);
+                const cudaError_t err = cudaDeviceEnablePeerAccess(ret->dev_ids[1 - i], 0);
+                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                    ok = false;
+                }
+                (void) cudaGetLastError();
+                for (int k = 0; k < 2 && ok; ++k) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&ret->ce_ev[i][k], cudaEventDisableTiming));
+                }
+            }
+            ret->ce_p2p = ok;
+            GGML_LOG_INFO("%s: BF16 all-reduce through peer copies (GGML_CUDA_AR_CE): %s\n", __func__, ok ? "on" : "off, no peer access");
+        }
         return;
     }
 
