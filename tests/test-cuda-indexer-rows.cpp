@@ -138,6 +138,7 @@ static bool run(ggml_backend_t be, const shape & s, int reps) {
 
 int main(int argc, char ** argv) {
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1); // a captured graph would replay the first arm's kernel
+    setenv("GGML_CUDA_INDEXER_ROWS_MIN", "2", 1); // the tail shapes have few rows
 
     ggml_backend_dev_t dev = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {

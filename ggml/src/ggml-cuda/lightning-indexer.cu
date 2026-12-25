@@ -841,11 +841,14 @@ static int lightning_indexer_tile_min() {
 
 // GGML_CUDA_INDEXER_ROWS=1 sends 16- and 32-head prompt scoring on NVIDIA to lightning_indexer_kernel_mma_rows, =2 to its
 // form capped at 128 registers (two blocks an SM). Read per call, so one process can compare the kernels.
+// GGML_CUDA_INDEXER_ROWS_MIN (default 64): fewer rows a stream keep the old kernel, so verify steps run as before.
 static int lightning_indexer_rows_mode(int cc, int n_head, int n_batch) {
     const char * e = getenv("GGML_CUDA_INDEXER_ROWS");
     const int    v = e != nullptr ? atoi(e) : 0;
+    const char * m = getenv("GGML_CUDA_INDEXER_ROWS_MIN");
+    const int    n_min = m != nullptr ? std::max(2, atoi(m)) : 64;
     return (v == 1 || v == 2) && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
-        (n_head == 16 || n_head == 32) && n_batch >= 2 ? v : 0;
+        (n_head == 16 || n_head == 32) && n_batch >= n_min ? v : 0;
 }
 
 #define LIGHTNING_INDEXER_ROWS_CASE(n_embd, n_head, K, type_K)                              \
