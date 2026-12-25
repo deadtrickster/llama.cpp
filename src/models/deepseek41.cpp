@@ -1172,6 +1172,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             } else {
                 ggml_build_forward_expand(gf, k_all);
                 // one stream's query rows per chunk: the mask is [window + n_comp, rows], not per ubatch; same ops per row
+                static const bool join_q = [] {
+                    const char * v = getenv("LLAMA_DSV4_CHUNK_JOIN");
+                    return v && atoi(v) > 0;
+                }();
+                // each chunk's output goes over its own query rows, which only that chunk read: one copy, no concat tree
+                ggml_tensor * q2 = join_q && q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) ?
+                        ggml_reshape_2d(ctx0, q, q->ne[0]*q->ne[1], q->ne[2]) : nullptr;
                 std::vector<ggml_tensor *> parts;
                 for (const auto & c : chunks) {
                     ggml_tensor * top_k_c = ggml_view_4d(ctx0, top_k, top_k->ne[0], c.nc, 1, 1, top_k->nb[1], top_k->nb[1]*c.nc,
@@ -1182,21 +1189,17 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], c.nc, q->nb[1], q->nb[2], (c.s*n_tps + c.t0)*q->nb[2]);
                     ggml_tensor * k_s = ggml_view_4d(ctx0, k_all, k_all->ne[0], k_all->ne[1], k_all->ne[2], 1,
                             k_all->nb[1], k_all->nb[2], k_all->nb[3], c.s*k_all->nb[3]);
-                    parts.push_back(build_attn_mha(q_c, k_s, k_s, mask_c, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il));
-                }
-                static const bool join_q = [] {
-                    const char * v = getenv("LLAMA_DSV4_CHUNK_JOIN");
-                    return v && atoi(v) > 0;
-                }();
-                // each chunk's output goes over its own query rows, which only that chunk read: one copy, no concat tree
-                if (join_q && q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && parts[0]->type == GGML_TYPE_F32 &&
-                        parts[0]->ne[0] == q->ne[0]*q->ne[1]) {
-                    ggml_tensor * q2 = ggml_reshape_2d(ctx0, q, q->ne[0]*q->ne[1], q->ne[2]);
-                    for (size_t i = 0; i < chunks.size(); ++i) {
-                        const auto & c = chunks[i];
+                    ggml_tensor * o = build_attn_mha(q_c, k_s, k_s, mask_c, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+                    if (q2 && o->type == GGML_TYPE_F32 && o->ne[0] == q2->ne[0]) {
                         ggml_tensor * dst = ggml_view_2d(ctx0, q2, q2->ne[0], c.nc, q2->nb[1], (c.s*n_tps + c.t0)*q2->nb[1]);
-                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, parts[i], dst));
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, o, dst));
+                    } else {
+                        GGML_ASSERT(parts.size() == size_t(&c - chunks.data()));
+                        q2 = nullptr;
+                        parts.push_back(o);
                     }
+                }
+                if (q2) {
                     parts.assign(1, q2);
                 }
                 while (parts.size() > 1) {
