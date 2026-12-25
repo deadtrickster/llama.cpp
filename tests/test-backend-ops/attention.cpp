@@ -2449,6 +2449,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // DeepSeek V4.1 prefill per TP card: 32 Q heads on one K=V head, 64-row chunk, window + top-k columns
+    for (bool v_is_k : {false, true}) {
+        for (int64_t kv : {12288, 65536}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {32, 1}, kv, 256, true, true, 0, 0, GGML_PREC_F32,
+                        GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, v_is_k, 640));
+        }
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
