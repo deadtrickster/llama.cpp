@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "lim-mask.cuh"
 
 #define CUDA_LIM_MASK_BLOCK_SIZE 256
