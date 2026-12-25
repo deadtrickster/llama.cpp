@@ -1121,6 +1121,15 @@ static void dsv4_set_kq_mask(
     }
 }
 
+// LLAMA_DSV4_DEVICE_MASK=1: compressed masks are built on the device from per-row limits, not uploaded
+static bool dsv4_device_mask() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_DSV4_DEVICE_MASK");
+        return v && atoi(v) > 0;
+    }();
+    return on;
+}
+
 static ggml_tensor * dsv4_build_raw_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_dsv4_raw_context * mctx,
@@ -1201,7 +1210,14 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i32(inp.state_read_idxs, plan.state_read_idxs);
     dsv4_set_i64(inp.state_write_idxs, plan.state_write_idxs);
     dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
-    dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    if (inp.kq_lim) {
+        if (inp.kq_lim->buffer) {
+            GGML_ASSERT(ggml_nelements(inp.kq_lim) == (int64_t) plan.n_visible.size());
+            ggml_backend_tensor_set(inp.kq_lim, plan.n_visible.data(), 0, plan.n_visible.size()*sizeof(int32_t));
+        }
+    } else {
+        dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    }
 
     if (debug || dsv4_compress_debug()) {
         LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
@@ -1294,8 +1310,17 @@ static void dsv4_build_comp_inputs(
         GGML_ASSERT(n_stream > 0);
         GGML_ASSERT(n_tokens%n_stream == 0);
 
-        inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
-        ggml_set_input(inp.kq_mask);
+        const ggml_type type = (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (dsv4_device_mask()) {
+            // the mask is causal per row: upload each row's limit, build the [n_kv, rows] mask where it is read
+            inp.kq_lim = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.kq_lim);
+            ggml_set_name(inp.kq_lim, (std::string("dsv4_") + name + "_kq_lim").c_str());
+            inp.kq_mask = ggml_lim_mask(ctx, inp.kq_lim, plan.n_kv, type);
+        } else {
+            inp.kq_mask = ggml_new_tensor_4d(ctx, type, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.kq_mask);
+        }
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
     }
 }

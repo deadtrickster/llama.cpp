@@ -1111,6 +1111,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_READ",
     "TOP_K_MASK",
     "MOE_ROUTE",
+    "LIM_MASK",
 
     "UNARY",
 
@@ -1132,7 +1133,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1229,6 +1230,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "moe_route(cand, probs)",
+    "lim_mask(lim)",
 
     "unary(x)",
 
@@ -1250,7 +1252,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6955,6 +6957,25 @@ struct ggml_tensor * ggml_dsv4_hc_read(
     result->src[0] = x;
     result->src[1] = w_down;
     result->src[2] = w_inject;
+
+    return result;
+}
+
+// ggml_lim_mask
+
+struct ggml_tensor * ggml_lim_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * lim,
+        int64_t               n,
+        enum ggml_type        type) {
+    GGML_ASSERT(lim->type == GGML_TYPE_I32 && lim->ne[0] == 1);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(n > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n, lim->ne[1], lim->ne[2], lim->ne[3]);
+
+    result->op     = GGML_OP_LIM_MASK;
+    result->src[0] = lim;
 
     return result;
 }

@@ -1044,6 +1044,59 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_LIM_MASK
+struct test_lim_mask : public test_case {
+    const ggml_type type;
+    const int64_t   n;
+    const int64_t   nr;
+    const int64_t   ns;
+    const bool      strided; // lim is a view of every other row
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, n, nr, ns, strided);
+    }
+
+    // 0 or -inf: exact
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return (double) bad;
+    }
+
+    test_lim_mask(ggml_type type = GGML_TYPE_F16, int64_t n = 1000, int64_t nr = 37, int64_t ns = 1, bool strided = false)
+        : type(type), n(n), nr(nr), ns(ns), strided(strided) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * lim = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1, strided ? 2*nr : nr, 1, ns);
+        ggml_set_name(lim, "lim");
+        if (strided) {
+            lim = ggml_view_4d(ctx, lim, 1, nr, 1, ns, 2*lim->nb[1], lim->nb[2], lim->nb[3], lim->nb[1]);
+        }
+        ggml_tensor * out = ggml_lim_mask(ctx, lim, n, type);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x11A5);
+        // limits past both ends are clamped
+        std::uniform_int_distribution<int32_t> dist(-3, (int32_t) n + 3);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            std::vector<int32_t> data(ggml_nelements(t));
+            for (auto & v : data) {
+                v = dist(gen);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -1383,6 +1436,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_lim_mask(type));
+        test_cases.emplace_back(new test_lim_mask(type, 4097, 64, 4));
+        test_cases.emplace_back(new test_lim_mask(type, 333, 19, 3, true));
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {

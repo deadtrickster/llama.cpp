@@ -12098,6 +12098,44 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+// ggml_compute_forward_lim_mask
+
+template <typename T>
+static void ggml_compute_forward_lim_mask_t(const ggml_compute_params * params, ggml_tensor * dst, T zero, T ninf) {
+    const ggml_tensor * lim = dst->src[0];
+
+    const int64_t n     = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+
+    for (int64_t ir = params->ith; ir < nrows; ir += params->nth) {
+        const int64_t i1 = ir % dst->ne[1];
+        const int64_t i2 = (ir / dst->ne[1]) % dst->ne[2];
+        const int64_t i3 = ir / (dst->ne[1]*dst->ne[2]);
+
+        const int32_t l  = *(const int32_t *) ((const char *) lim->data + i1*lim->nb[1] + i2*lim->nb[2] + i3*lim->nb[3]);
+        const int64_t nv = std::clamp<int64_t>(l, 0, n);
+
+        T * row = (T *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        std::fill_n(row,      nv,     zero);
+        std::fill_n(row + nv, n - nv, ninf);
+    }
+}
+
+void ggml_compute_forward_lim_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+            ggml_compute_forward_lim_mask_t<float>(params, dst, 0.0f, -INFINITY);
+            break;
+        case GGML_TYPE_F16:
+            ggml_compute_forward_lim_mask_t<ggml_fp16_t>(params, dst, GGML_CPU_FP32_TO_FP16(0.0f), GGML_CPU_FP32_TO_FP16(-INFINITY));
+            break;
+        default:
+            GGML_ABORT("unsupported type for ggml_compute_forward_lim_mask: %s", ggml_type_name(dst->type));
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

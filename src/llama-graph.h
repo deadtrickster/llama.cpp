@@ -706,6 +706,7 @@ public:
         ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]
 
         ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
+        ggml_tensor * kq_lim     = nullptr; // I32 [1, n_batch/n_stream, 1, n_stream]: kq_mask is built from it on the device
 
         std::vector<ggml_tensor *> k_rot;
     };

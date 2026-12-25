@@ -1645,6 +1645,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::vector<attn_chunk_t> attn_chunks(int64_t n_tok, int64_t n_stream) const;
         ggml_tensor * input_rows(ggml_tensor * t, const attn_chunk_t & c);
         std::map<std::tuple<ggml_tensor *, int64_t, int64_t, int64_t>, ggml_tensor *> input_rows_of;
+        // the compressed mask of a comp input, built on the device of layer il when the input carries row limits
+        ggml_tensor * comp_mask(const llm_graph_input_dsv4::comp_input & ci, int il);
+        std::map<std::pair<ggml_tensor *, ggml_backend_dev_t>, ggml_tensor *> dev_mask_of;
         // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
         // the sorted top-k and the mask per top-k source (one input copy per split)
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;

@@ -667,6 +667,19 @@ std::vector<llama_model_deepseek41::graph::attn_chunk_t> llama_model_deepseek41:
     return res;
 }
 
+ggml_tensor * llama_model_deepseek41::graph::comp_mask(const llm_graph_input_dsv4::comp_input & ci, int il) {
+    if (!ci.kq_lim) {
+        return ci.kq_mask;
+    }
+    // one mask per device that reads it: built from the row limits there, never copied between devices
+    ggml_tensor *& m = dev_mask_of[{ ci.kq_lim, model.dev_layer(il) }];
+    if (!m) {
+        m = ggml_lim_mask(ctx0, ci.kq_lim, ci.kq_mask->ne[0], ci.kq_mask->type);
+        cb(m, "dsv4_dev_mask", il);
+    }
+    return m;
+}
+
 ggml_tensor * llama_model_deepseek41::graph::input_rows(ggml_tensor * t, const attn_chunk_t & c) {
     // contiguous, and one view per chunk for all layers: the scheduler copies a view of a host input whole, with its
     // strides, at the start of the split
@@ -801,7 +814,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         // no compressed row visible yet: window only
         out = build_raw_attention(inp_attn, q, kv, layer.attn_sinks, kq_scale, il, gap_a(inp_attn->self_attn_mask.raw));
     } else {
-        ggml_tensor * kq_mask_c = gap_a(ci.kq_mask);
+        ggml_tensor * kq_mask_c = gap_a(comp_mask(ci, il));
         const int64_t n_comp = kq_mask_c->ne[0];
 
         ggml_tensor * comp_all = comp_ctx->get_k(ctx0, rd);
@@ -1399,8 +1412,14 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                             t->nb[1], t->nb[2], t->nb[3], offset * t->nb[1]));
                 };
 
-                inp_dsv4_pruned->inp_csa.kq_mask = slice_4d(inp_dsv4->get_csa().kq_mask);
-                inp_dsv4_pruned->inp_hca.kq_mask = slice_4d(inp_dsv4->get_hca().kq_mask);
+                for (auto * ci : { &inp_dsv4_pruned->inp_csa, &inp_dsv4_pruned->inp_hca }) {
+                    if (ci->kq_lim) {
+                        ci->kq_lim  = slice_4d(ci->kq_lim);
+                        ci->kq_mask = ggml_lim_mask(ctx0, ci->kq_lim, ci->kq_mask->ne[0], ci->kq_mask->type);
+                    } else {
+                        ci->kq_mask = slice_4d(ci->kq_mask);
+                    }
+                }
 
                 inpL = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_view_4d(ctx0, inpL,
                         n_embd, hc, n_slice_rows, n_stream,

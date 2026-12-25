@@ -1059,6 +1059,7 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_LIM_MASK:
         case GGML_OP_LIGHTNING_INDEXER:
             return TEST_GROUP_ATTENTION;
         case GGML_OP_SSM_CONV:

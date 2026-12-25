@@ -419,6 +419,7 @@ extern "C" {
         GGML_OP_DSV4_HC_READ,
         GGML_OP_TOP_K_MASK,
         GGML_OP_MOE_ROUTE,
+        GGML_OP_LIM_MASK,
 
         GGML_OP_UNARY,
 
@@ -2647,6 +2648,14 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // causal limit mask: res[j, i1, i2, i3] = j < lim[0, i1, i2, i3] ? 0 : -inf
+    // lim: [1, ne1, ne2, ne3] i32; res: [n, ne1, ne2, ne3] f16 or f32
+    GGML_API struct ggml_tensor * ggml_lim_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * lim,
+            int64_t               n,
+            enum ggml_type        type);
 
 #define GGML_MOE_ROUTE_MAX_USED 16
 
