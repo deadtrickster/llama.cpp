@@ -186,6 +186,159 @@ static __global__ void lightning_indexer_kernel_mma(
     }
 }
 
+// GGML_CUDA_INDEXER_ROWS=1: a warp owns one query row and holds its queries as mma tiles over a whole key range, so a
+// staged key tile serves WARPS rows; lightning_indexer_kernel_mma reloads 32 keys and all queries per row. Same tiles,
+// same order of sums, same bytes.
+template <int WARPS, int MIN_BLOCKS, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+static __global__ void __launch_bounds__(WARPS*32, MIN_BLOCKS) lightning_indexer_kernel_mma_rows(
+        const float * Q, const char * K, const int32_t * K_ids, const float * W, const half * M, float * dst,
+        int64_t n_batch, int64_t n_kv, int64_t kv_per_block,
+        size_t nb1, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3,
+        int64_t nem3
+    ) {
+#ifdef TURING_MMA_AVAILABLE
+    constexpr int MMA_DIM       = 16;
+    constexpr int K_VECS        = 32; // one key per lane in the head sum
+    constexpr int N_EMBD_PADDED = N_EMBD + 8;
+    constexpr int K_VECS_PADDED = K_VECS + 8;
+    constexpr int HEAD_CHUNK    = MMA_DIM;
+    constexpr int N_HEAD_CHUNKS = N_HEAD / HEAD_CHUNK;
+    constexpr int N_KV_TILES    = K_VECS / MMA_DIM;
+    constexpr int N_EMBD_TILES  = N_EMBD / MMA_DIM;
+    constexpr int THREADS       = WARPS * WARP_SIZE;
+
+    static_assert(N_HEAD % MMA_DIM == 0 && N_EMBD % MMA_DIM == 0, "heads and embedding must be multiples of 16");
+
+    constexpr ggml_cuda_mma::data_layout input_layout = ggml_cuda_mma::get_input_data_layout();
+    using tile_in = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout>;
+    using tile_qk = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM, float>;
+
+    const int i_warp   = threadIdx.y;
+    const int i_lane   = threadIdx.x;
+    const int tid      = i_warp * WARP_SIZE + i_lane;
+    const int i_stream = blockIdx.z;
+
+    const int64_t i_batch = (int64_t) blockIdx.y * WARPS + i_warp;
+    const bool    live    = i_batch < n_batch;
+    const int64_t kv0     = (int64_t) blockIdx.x * kv_per_block;
+    const int64_t kv1     = min(kv0 + kv_per_block, n_kv);
+
+    __shared__ half  k_shared[K_VECS][N_EMBD_PADDED];
+    __shared__ float qk_chunk[WARPS][HEAD_CHUNK][K_VECS_PADDED];
+    __shared__ float w_shared[WARPS][N_HEAD];
+
+    // the row's queries, converted as lightning_indexer_kernel_mma stages them
+    tile_in aq[N_HEAD_CHUNKS][N_EMBD_TILES];
+    if (live) {
+        const char * q_base = (const char *) Q + i_batch*nbq2 + i_stream*nbq3;
+#pragma unroll
+        for (int hc = 0; hc < N_HEAD_CHUNKS; ++hc) {
+#pragma unroll
+            for (int et = 0; et < N_EMBD_TILES; ++et) {
+#pragma unroll
+                for (int l = 0; l < tile_in::ne; ++l) {
+                    const int i_head = hc*HEAD_CHUNK + tile_in::get_i(l);
+                    const int i_embd = et*MMA_DIM + 2*tile_in::get_j(l);
+                    const float2 q = *(const float2 *) (q_base + i_head*nbq1 + i_embd*sizeof(float));
+                    aq[hc][et].x[l] = make_half2(q.x, q.y);
+                }
+            }
+        }
+        const float * w_base = (const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3);
+        for (int i = i_lane; i < N_HEAD; i += WARP_SIZE) {
+            w_shared[i_warp][i] = w_base[i];
+        }
+    }
+    __syncwarp();
+
+    const half * m_base   = live ? (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3) : nullptr;
+    float      * dst_base = live ? (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3) : nullptr;
+
+    constexpr int N_K_VEC = K_VECS * (N_EMBD / 4);
+    for (int64_t base = kv0; base < kv1; base += K_VECS) {
+        __syncthreads(); // every warp is done with the previous key tile
+
+        if constexpr (TYPE_K == GGML_TYPE_F16) {
+            for (int i = tid; i < N_K_VEC; i += THREADS) {
+                const int     i_k_vec = i / (N_EMBD / 4);
+                const int     i_embd4 = i % (N_EMBD / 4);
+                const int64_t i_kv    = base + i_k_vec;
+                if (i_kv < n_kv) {
+                    const int2 * k_ptr = (const int2 *) ((const char *) K + (int64_t) (K_ids ? K_ids[i_kv] : i_kv)*nbk2 + i_stream*nbk3);
+                    *(int2 *) &k_shared[i_k_vec][i_embd4*4] = k_ptr[i_embd4];
+                } else {
+                    *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
+                }
+            }
+        } else {
+            constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, half, 4>();
+            for (int i = tid; i < N_K_VEC; i += THREADS) {
+                const int     i_k_vec = i / (N_EMBD / 4);
+                const int     i_embd4 = i % (N_EMBD / 4);
+                const int64_t i_kv    = base + i_k_vec;
+                if (i_kv < n_kv) {
+                    const void * k_ptr = (const void *) ((const char *) K + (int64_t) (K_ids ? K_ids[i_kv] : i_kv)*nbk2 + i_stream*nbk3);
+                    dequantize_k(k_ptr, &k_shared[i_k_vec][i_embd4*4], i_embd4*4);
+                } else {
+                    *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
+                }
+            }
+        }
+
+        __syncthreads();
+
+        if (!live) {
+            continue;
+        }
+
+        float score = 0.0f;
+#pragma unroll
+        for (int hc = 0; hc < N_HEAD_CHUNKS; ++hc) {
+            tile_qk Dqk[N_KV_TILES];
+#pragma unroll
+            for (int et = 0; et < N_EMBD_TILES; ++et) {
+#pragma unroll
+                for (int kt = 0; kt < N_KV_TILES; ++kt) {
+                    tile_in Bk;
+                    ggml_cuda_mma::load_generic(Bk, (const half2 *) &k_shared[kt*MMA_DIM][et*MMA_DIM], N_EMBD_PADDED/2);
+                    ggml_cuda_mma::mma(Dqk[kt], aq[hc][et], Bk);
+                }
+            }
+#pragma unroll
+            for (int kt = 0; kt < N_KV_TILES; ++kt) {
+#pragma unroll
+                for (int l = 0; l < tile_qk::ne; ++l) {
+                    qk_chunk[i_warp][tile_qk::get_i(l)][kt*MMA_DIM + tile_qk::get_j(l)] = Dqk[kt].x[l];
+                }
+            }
+            __syncwarp();
+
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < HEAD_CHUNK; ++h) {
+                const float qk = qk_chunk[i_warp][h][i_lane];
+                s += (qk > 0.0f ? qk : 0.0f) * w_shared[i_warp][hc*HEAD_CHUNK + h];
+            }
+            score += s;
+            __syncwarp();
+        }
+
+        const int64_t i_kv = base + i_lane;
+        if (i_kv < kv1) {
+            dst_base[i_kv] = score + __half2float(m_base[i_kv]);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, K_ids, W, M, dst, n_batch, n_kv, kv_per_block, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3,
+        nbw1, nbw3, nbm1, nbm3, nem3);
+    NO_DEVICE_CODE;
+#endif // TURING_MMA_AVAILABLE
+}
+
 // TODO there is one ugly assumption used in this kernel - that WARP_SIZE is equal to 32
 // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
 // 32 * 4 = 128 (N_EMBD)
@@ -686,6 +839,32 @@ static int lightning_indexer_tile_min() {
     return n;
 }
 
+// GGML_CUDA_INDEXER_ROWS=1 sends 16- and 32-head prompt scoring on NVIDIA to lightning_indexer_kernel_mma_rows, =2 to its
+// form capped at 128 registers (two blocks an SM). Read per call, so one process can compare the kernels.
+static int lightning_indexer_rows_mode(int cc, int n_head, int n_batch) {
+    const char * e = getenv("GGML_CUDA_INDEXER_ROWS");
+    const int    v = e != nullptr ? atoi(e) : 0;
+    return (v == 1 || v == 2) && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
+        (n_head == 16 || n_head == 32) && n_batch >= 2 ? v : 0;
+}
+
+#define LIGHTNING_INDEXER_ROWS_CASE(n_embd, n_head, K, type_K)                              \
+    if (K->type == (type_K)) {                                                              \
+        auto kernel = rows_mode == 2 ?                                                      \
+            lightning_indexer_kernel_mma_rows<ROWS_WARPS, 2, n_embd, n_head, type_K> :      \
+            lightning_indexer_kernel_mma_rows<ROWS_WARPS, 1, n_embd, n_head, type_K>;       \
+        kernel<<<grid, block, 0, ctx.stream()>>>(                                           \
+            q_d, k_d, k_ids, w_d, m_d, dst_d,                                               \
+            n_batch, n_kv, kv_per_block,                                                    \
+            nb1, nb3,                                                                       \
+            nbq1, nbq2, nbq3,                                                               \
+            kb2, kb3,                                                                       \
+            nbw1, nbw3,                                                                     \
+            nbm1, nbm3,                                                                     \
+            nem3                                                                            \
+        );                                                                                  \
+    } else
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * k_rows,
         const int32_t * k_ids) {
     const ggml_tensor * q = dst->src[0];
@@ -740,6 +919,41 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+    const int rows_mode = lightning_indexer_rows_mode(cc, n_head, n_batch);
+    if (rows_mode && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16 && n_embd == 128) {
+        constexpr int ROWS_WARPS = 8;
+        // split the keys so the grid fills the device about four times; the split does not change any score
+        const int     n_sm         = ggml_cuda_info().devices[device].nsm;
+        const int64_t row_blocks   = (int64_t) ((n_batch + ROWS_WARPS - 1) / ROWS_WARPS) * n_stream;
+        const int64_t kv_blocks    = std::max<int64_t>(1, (4*n_sm + row_blocks - 1) / row_blocks);
+        const int64_t kv_per_block = std::max<int64_t>(32, ((n_kv + kv_blocks - 1) / kv_blocks + 31) / 32 * 32);
+
+        dim3 block(WARP_SIZE, ROWS_WARPS);
+        dim3 grid((n_kv + kv_per_block - 1) / kv_per_block, (n_batch + ROWS_WARPS - 1) / ROWS_WARPS, n_stream);
+
+        if (n_head == 32) {
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_Q8_0)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 32, k, GGML_TYPE_F8_E4M3)
+            GGML_ABORT("fatal error");
+        } else {
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_Q8_0)
+            LIGHTNING_INDEXER_ROWS_CASE(128, 16, k, GGML_TYPE_F8_E4M3)
+            GGML_ABORT("fatal error");
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
