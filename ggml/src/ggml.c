@@ -7022,6 +7022,32 @@ struct ggml_tensor * ggml_top_k_mask(
     return result;
 }
 
+// ggml_top_k_mask_pre
+
+struct ggml_tensor * ggml_top_k_mask_pre(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * pre,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * top_k) {
+    GGML_ASSERT(pre->type == mask->type);
+    GGML_ASSERT(pre->nb[0] == ggml_type_size(pre->type));
+    GGML_ASSERT(pre->ne[1] == top_k->ne[1] && pre->ne[2] == top_k->ne[2] && pre->ne[3] == top_k->ne[3]);
+
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(top_k->ne[1] % mask->ne[1] == 0 && top_k->ne[2] % mask->ne[2] == 0 && top_k->ne[3] % mask->ne[3] == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, mask->type, pre->ne[0] + mask->ne[0], top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = mask;
+    result->src[1] = top_k;
+    result->src[5] = pre;
+
+    return result;
+}
+
 // ggml_moe_route
 
 struct ggml_tensor * ggml_moe_route(

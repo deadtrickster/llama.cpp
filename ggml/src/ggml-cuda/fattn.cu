@@ -507,7 +507,8 @@ static const ggml_tensor * ggml_cuda_qsa_selection(const ggml_tensor * mask) {
     const ggml_tensor * t = mask;
     for (int hop = 0; t != nullptr && hop < 4; ++hop) {
         if (t->op == GGML_OP_TOP_K_MASK) {
-            return t;
+            // a prefixed selection's columns are shifted: the scan reads it
+            return t->src[5] == nullptr ? t : nullptr;
         }
         if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW) {
             return nullptr;

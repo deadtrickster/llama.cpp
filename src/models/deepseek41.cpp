@@ -667,6 +667,22 @@ std::vector<llama_model_deepseek41::graph::attn_chunk_t> llama_model_deepseek41:
     return res;
 }
 
+ggml_tensor * llama_model_deepseek41::graph::sel_mask_with_window(ggml_tensor * raw_mask, ggml_tensor * kq_mask_c, ggml_tensor * top_k, int il) {
+    static const bool pre = [] {
+        const char * v = getenv("LLAMA_DSV4_MASK_PRE");
+        return v && atoi(v) > 0;
+    }();
+    if (pre && cparams.fused_top_k_mask && raw_mask->type == kq_mask_c->type) {
+        // [window | selection] in one write: the selection op copies the window cells in front, no concat
+        top_k = ggml_reshape_4d(ctx0, top_k, top_k->ne[0], kq_mask_c->ne[1], kq_mask_c->ne[2], kq_mask_c->ne[3]);
+        ggml_tensor * cur = ggml_top_k_mask_pre(ctx0, raw_mask, kq_mask_c, top_k);
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, cur, il});
+        return cur;
+    }
+    ggml_tensor * sel_mask = build_top_k_mask(kq_mask_c, top_k, "comp_top_k_mask", il);
+    return ggml_concat(ctx0, raw_mask, sel_mask, 0);
+}
+
 ggml_tensor * llama_model_deepseek41::graph::comp_mask(const llm_graph_input_dsv4::comp_input & ci, int il) {
     if (!ci.kq_lim) {
         return ci.kq_mask;
@@ -1123,8 +1139,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * kq_mask = nullptr;
             if (chunks.empty()) {
                 // mask first: else the indexer scores and the sel mask are live beside the [window | comp] K copy
-                ggml_tensor * sel_mask = build_top_k_mask(kq_mask_c, top_k, "comp_top_k_mask", il);
-                kq_mask = ggml_concat(ctx0, raw_mask, sel_mask, 0);
+                kq_mask = sel_mask_with_window(raw_mask, kq_mask_c, top_k, il);
                 cb(kq_mask, "comp_kq_mask", il);
                 ggml_build_forward_expand(gf, kq_mask);
             }
@@ -1161,8 +1176,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 for (const auto & c : chunks) {
                     ggml_tensor * top_k_c = ggml_view_4d(ctx0, top_k, top_k->ne[0], c.nc, 1, 1, top_k->nb[1], top_k->nb[1]*c.nc,
                             top_k->nb[1]*c.nc, c.s*top_k->nb[3] + c.t0*top_k->nb[1]);
-                    ggml_tensor * sel_mask = build_top_k_mask(input_rows(kq_mask_c, c), top_k_c, "comp_top_k_mask", il);
-                    ggml_tensor * mask_c   = ggml_concat(ctx0, input_rows(raw_mask, c), sel_mask, 0);
+                    ggml_tensor * mask_c = sel_mask_with_window(input_rows(raw_mask, c), input_rows(kq_mask_c, c), top_k_c, il);
                     cb(mask_c, "comp_kq_mask", il);
 
                     ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], c.nc, q->nb[1], q->nb[2], (c.s*n_tps + c.t0)*q->nb[2]);

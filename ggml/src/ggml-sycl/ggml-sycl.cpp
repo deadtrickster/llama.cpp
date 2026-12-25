@@ -8204,7 +8204,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 k > 0 && k <= src0->ne[0];
         }
         case GGML_OP_TOP_K_MASK:
-            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+            return op->src[5] == nullptr && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
         case GGML_OP_CUSTOM:
             {
                 const char * id = ggml_internal_op_id(op);

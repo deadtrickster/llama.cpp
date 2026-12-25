@@ -20873,7 +20873,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_TOP_K_MASK:
             {
                 const ggml_tensor * mask = op->src[0];
-                if ((op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) || mask->type != op->type) {
+                if ((op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) || mask->type != op->type || op->src[5] != nullptr) {
                     return false;
                 }
 

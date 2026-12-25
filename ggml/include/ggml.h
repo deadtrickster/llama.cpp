@@ -2657,6 +2657,14 @@ extern "C" {
             int64_t               n,
             enum ggml_type        type);
 
+    // top_k_mask with the cells of pre in front: res[0:n_pre, i] = pre[:, i], res[n_pre:, i] = ggml_top_k_mask(mask, top_k)
+    // pre: [n_pre, ne1, ne2, ne3] same type as mask; one write instead of a concat behind the selection
+    GGML_API struct ggml_tensor * ggml_top_k_mask_pre(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pre,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k);
+
 #define GGML_MOE_ROUTE_MAX_USED 16
 
     // [moe-route] rewrites a MoE routing. cand: I32 [n_cand, n_rows], each row's experts by descending selection

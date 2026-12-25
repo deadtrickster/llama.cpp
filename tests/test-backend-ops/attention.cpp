@@ -1097,6 +1097,76 @@ struct test_lim_mask : public test_case {
     }
 };
 
+// GGML_OP_TOP_K_MASK with window cells in front (ggml_top_k_mask_pre)
+struct test_top_k_mask_pre : public test_case {
+    const ggml_type type;
+    const int64_t   n_pre;
+    const int64_t   n_kv;
+    const int64_t   n_top;
+    const int64_t   nr;
+    const int64_t   ns;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, n_pre, n_kv, n_top, nr, ns);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        size_t bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+            bad += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        }
+        return (double) bad;
+    }
+
+    test_top_k_mask_pre(ggml_type type = GGML_TYPE_F16, int64_t n_pre = 136, int64_t n_kv = 1000, int64_t n_top = 64,
+            int64_t nr = 9, int64_t ns = 1)
+        : type(type), n_pre(n_pre), n_kv(n_kv), n_top(n_top), nr(nr), ns(ns) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * pre = ggml_new_tensor_4d(ctx, type, n_pre, nr, 1, ns);
+        ggml_set_name(pre, "pre");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, type, n_kv, nr, 1, ns);
+        ggml_set_name(m, "m");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_top, nr, 1, ns);
+        ggml_set_name(k, "k");
+        ggml_tensor * out = ggml_top_k_mask_pre(ctx, pre, m, k);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x7A5E);
+        std::uniform_int_distribution<int32_t> cell(-2, (int32_t) n_kv + 1);
+        std::uniform_real_distribution<float> val(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (auto & c : data) {
+                    c = cell(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+                continue;
+            }
+            // finite values and -inf, as a causal mask has
+            std::vector<float> data(ggml_nelements(t));
+            for (auto & v : data) {
+                v = gen() % 4 == 0 ? -INFINITY : val(gen);
+            }
+            if (type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> h(data.size());
+                ggml_fp32_to_fp16_row(data.data(), h.data(), (int64_t) data.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else {
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -1442,6 +1512,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lim_mask(type));
         test_cases.emplace_back(new test_lim_mask(type, 4097, 64, 4));
         test_cases.emplace_back(new test_lim_mask(type, 333, 19, 3, true));
+        test_cases.emplace_back(new test_top_k_mask_pre(type));
+        test_cases.emplace_back(new test_top_k_mask_pre(type, 2176, 4096, 512, 33, 1));
+        test_cases.emplace_back(new test_top_k_mask_pre(type, 13, 517, 31, 5, 3));
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {

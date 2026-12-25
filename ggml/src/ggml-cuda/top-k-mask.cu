@@ -13,6 +13,7 @@
 template <typename T>
 static __global__ void top_k_mask_kernel(
         const T * mask, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        const T * pre, const int64_t n_pre, const int64_t sp1, const int64_t sp2, const int64_t sp3,
         const int64_t n_kv, const int64_t ne1, const int64_t ne2,
         const int64_t m1, const int64_t m2, const int64_t m3,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
@@ -35,6 +36,14 @@ static __global__ void top_k_mask_kernel(
     const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
 
     ggml_cuda_pdl_sync();
+
+    if (pre) {
+        const T * pre_row = pre + i1*sp1 + i2*sp2 + i3*sp3;
+        for (int64_t i = threadIdx.x; i < n_pre; i += blockDim.x) {
+            dst_row[i] = pre_row[i];
+        }
+        dst_row += n_pre;
+    }
 
     const T ninf = ggml_cuda_cast<T>(-INFINITY);
     if (vec) {
@@ -95,14 +104,17 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_tensor * score  = dst->src[2];
     const ggml_tensor * blocks = dst->src[3];
     const ggml_tensor * extra  = dst->src[4];
+    const ggml_tensor * pre    = dst->src[5];
 
-    const int64_t n_kv = mask->ne[0];
+    const int64_t n_kv  = mask->ne[0];
+    const int64_t n_pre = pre ? pre->ne[0] : 0;
 
     GGML_ASSERT(dst->nb[0] == sizeof(T) && mask->nb[0] == sizeof(T));
+    GGML_ASSERT(!pre || (pre->nb[0] == sizeof(T) && pre->nb[1] % sizeof(T) == 0 && pre->nb[2] % sizeof(T) == 0 && pre->nb[3] % sizeof(T) == 0));
     GGML_ASSERT(dst->nb[1] % sizeof(T) == 0 && mask->nb[1] % sizeof(T) == 0);
 
     // 16-byte stores need every dst row aligned
-    const bool vec = (n_kv*sizeof(T)) % sizeof(int4) == 0 &&
+    const bool vec = (n_kv*sizeof(T)) % sizeof(int4) == 0 && (n_pre*sizeof(T)) % sizeof(int4) == 0 &&
         dst->nb[1] % sizeof(int4) == 0 && dst->nb[2] % sizeof(int4) == 0 && dst->nb[3] % sizeof(int4) == 0 &&
         (uintptr_t) dst->data % sizeof(int4) == 0;
 
@@ -121,6 +133,8 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
+            pre ? (const T *) pre->data : nullptr, n_pre,
+            pre ? pre->nb[1]/sizeof(T) : 0, pre ? pre->nb[2]/sizeof(T) : 0, pre ? pre->nb[3]/sizeof(T) : 0,
             n_kv, dst->ne[1], dst->ne[2],
             mask->ne[1], mask->ne[2], mask->ne[3],
             top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
