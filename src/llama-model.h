@@ -875,6 +875,10 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    // a draft without a head of its own: the target's output projection copied to the draft's output device
+    // (copy_head_from), so the draft head does not run where the target placed its head
+    mutable struct ggml_tensor * output_copy = nullptr;
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
@@ -1109,6 +1113,9 @@ struct llama_model {
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+
+    // copies target.output into a buffer on dev_output() once; false when there is nothing to copy
+    bool copy_head_from(const llama_model & target) const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 
