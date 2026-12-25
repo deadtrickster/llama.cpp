@@ -1693,12 +1693,14 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
         const std::vector<ggml_tensor *> * extra_simple = buf_ctx->find((const ggml_tensor *) tensor->extra);
         if (extra_simple != nullptr) {
             const ggml_tensor * extra_meta = (const ggml_tensor *) tensor->extra;
+            // A tensor mapped again (its arena was reset) gets new simple tensors, so a partner's back-pointer can
+            // name the previous ones: re-link both directions whenever the meta pair points at each other.
             for (size_t j = 0; j < n_simple_bufs; j++) {
-                if (simple_tensors[j]->extra == nullptr) {
+                if (simple_tensors[j]->extra == nullptr || simple_tensors[j]->extra == tensor->extra) {
                     simple_tensors[j]->extra = (*extra_simple)[j];
-                    if (extra_meta->extra == tensor && (*extra_simple)[j]->extra == nullptr) {
-                        (*extra_simple)[j]->extra = simple_tensors[j];
-                    }
+                }
+                if (extra_meta->extra == tensor && simple_tensors[j]->extra == (*extra_simple)[j]) {
+                    (*extra_simple)[j]->extra = simple_tensors[j];
                 }
             }
         }
