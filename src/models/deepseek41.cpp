@@ -1448,7 +1448,19 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                     }
                     if ((size_t) jl < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[jl]) {
                         if (!dummy_layer_inp) {
-                            dummy_layer_inp = ggml_scale(ctx0, inp, 0.0f);
+                            // LLAMA_DSV4_ZERO_LOCAL=1: the zeros read one element of inp, not all of it, so the
+                            // device that stores them (the output device) is not sent the whole ubatch input
+                            static const bool zero_local = [] {
+                                const char * v = getenv("LLAMA_DSV4_ZERO_LOCAL");
+                                return v != nullptr && atoi(v) != 0;
+                            }();
+                            if (zero_local) {
+                                ggml_tensor * one = ggml_view_1d(ctx0, inp, 1, 0);
+                                dummy_layer_inp = ggml_fill_inplace(ctx0,
+                                        ggml_repeat_4d(ctx0, one, inp->ne[0], inp->ne[1], inp->ne[2], inp->ne[3]), 0.0f);
+                            } else {
+                                dummy_layer_inp = ggml_scale(ctx0, inp, 0.0f);
+                            }
                             ggml_build_forward_expand(gf, dummy_layer_inp);
                         }
                         res->t_layer_inp[jl] = dummy_layer_inp;
