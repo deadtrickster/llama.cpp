@@ -47,7 +47,56 @@ static size_t heap_bytes() {
     return mi.uordblks + mi.hblkhd;
 }
 
+// A meta (tensor parallel) split runs one graph per all-reduce on each device: DeepSeek V4.1 on the TP pair computes
+// ~70 subgraphs per pass on one CUDA context, cycling through the same keys every step. Returns the share of
+// subgraph computes that replayed a captured graph.
+static double meta_cycle(const ggml_graph_cache_limits & lim, size_t * max_entries) {
+    const int n_sub = 70;
+    const int widths[] = { 12, 12, 16, 12, 6, 6, 12, 16, 4, 12 };
+    ctx c;
+    int64_t now = 1'000'000;
+    int64_t computes = 0, replays = 0;
+    *max_entries = 0;
+    for (int step = 0; step < 2000; step++) {
+        const int w = widths[(step / 7) % 10];
+        for (int i = 0; i < n_sub; i++) {
+            const uint64_t key = (uint64_t) w * 1000 + i;
+            auto it = c.graphs.find(key);
+            const bool captured = it != c.graphs.end() && !it->second->instances.empty();
+            if (step >= 200) {
+                computes++;
+                replays += captured;
+            }
+            compute(c, key, now, 32, lim, true);
+            now += 250;
+        }
+        now += 20'000;
+        *max_entries = std::max(*max_entries, c.graphs.size());
+    }
+    return computes ? (double) replays / computes : 0.0;
+}
+
 int main() {
+    int fail = 0;
+    {
+        size_t me_def = 0, me_raised = 0;
+        const ggml_graph_cache_limits def    = { 10'000'000, 64, 16 };
+        const ggml_graph_cache_limits raised = { 10'000'000, 0, 0 };
+        const double r_def    = meta_cycle(def, &me_def);
+        const double r_raised = meta_cycle(raised, &me_raised);
+        printf("test-cuda-graph-cache: meta cycle of 70 subgraphs x 4 widths: replayed %.1f%% at max 64 / uncaptured 16 "
+               "(%zu entries), %.1f%% with no caps at keep 10 s (%zu entries)\n",
+               100 * r_def, me_def, 100 * r_raised, me_raised);
+        if (r_raised < 0.95) {
+            fprintf(stderr, "FAIL: the meta cycle replayed only %.1f%% with no caps\n", 100 * r_raised);
+            fail = 1;
+        }
+        if (me_raised > 4 * 70) {
+            fprintf(stderr, "FAIL: the uncapped map grew to %zu entries for 4 widths\n", me_raised);
+            fail = 1;
+        }
+    }
+
     setenv("GGML_CUDA_GRAPH_KEEP_S", "3600", 1); // as on the halos
     const ggml_graph_cache_limits lim = ggml_graph_cache_limits_env();
 
@@ -87,7 +136,6 @@ int main() {
            n_req, max_entries, c.graphs.size(), growth / 1048576.0, c.captures, (long long) (lim.keep_us / 1'000'000),
            lim.max_entries, lim.max_uncaptured);
 
-    int fail = 0;
     if (max_entries > 64) {
         fprintf(stderr, "FAIL: the map grew to %zu entries\n", max_entries);
         fail = 1;
