@@ -2188,7 +2188,7 @@ static __global__ void flash_attn_ext_f16(
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
 
-template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool bias_indexed>
+template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool bias_indexed, bool V_is_K_view = DKQ == 576>
 void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
@@ -2211,7 +2211,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
     const int nwarps         = nthreads / warp_size_host;
 
-    constexpr bool V_is_K_view = DKQ == 576; // Guaranteed by the kernel selection logic in fattn.cu
+    // DKQ == 576: guaranteed by the kernel selection logic in fattn.cu; DKQ == 512: checked by the caller
     constexpr int  DKQp        = GGML_PAD(DKQ, 16);
 
     // KV tile strides must match flash_attn_ext_f16_iter / _process_tile.
@@ -2304,6 +2304,23 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         }
     }
     GGML_ASSERT(!ggml_flash_attn_ext_bias_is_indexed(dst));
+    // GGML_CUDA_FA_VK_REUSE=1: at D512, V that is the same data as K reuses the K tile still in shared memory for
+    // the first V columns instead of loading them again (as the D576 MLA kernel does). Same values, same order.
+    if constexpr (DKQ == 512 && DV == 512 && type_K == type_V) {
+        static const bool vk_reuse = [] {
+            const char * v = getenv("GGML_CUDA_FA_VK_REUSE");
+            return v != nullptr && atoi(v) != 0;
+        }();
+        const ggml_tensor * K = dst->src[1];
+        const ggml_tensor * V = dst->src[2];
+        const bool same = V == K || (V->data == K->data && V->type == K->type &&
+            V->ne[0] == K->ne[0] && V->ne[1] == K->ne[1] && V->ne[2] == K->ne[2] && V->ne[3] == K->ne[3] &&
+            V->nb[1] == K->nb[1] && V->nb[2] == K->nb[2] && V->nb[3] == K->nb[3]);
+        if (vk_reuse && same) {
+            ggml_cuda_flash_attn_ext_mma_f16_case_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, false, true>(ctx, dst);
+            return;
+        }
+    }
     ggml_cuda_flash_attn_ext_mma_f16_case_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, false>(ctx, dst);
 }
 
