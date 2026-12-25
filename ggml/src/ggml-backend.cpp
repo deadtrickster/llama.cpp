@@ -2822,6 +2822,21 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        // GGML_SCHED_META_ASYNC_INPUT=1: a meta backend whose devices all take async host input uploads to them
+        // concurrently, one synchronize per split, instead of one blocking copy per input and device
+        static const bool meta_async_input = [] {
+            const char * v = getenv("GGML_SCHED_META_ASYNC_INPUT");
+            return v != nullptr && atoi(v) != 0;
+        }();
+        if (meta_async_input && ggml_backend_is_meta(backends[b]) && backends[b]->iface.set_tensor_async != NULL) {
+            bool all = ggml_backend_meta_n_backends(backends[b]) > 0;
+            for (size_t j = 0; j < ggml_backend_meta_n_backends(backends[b]); j++) {
+                struct ggml_backend_dev_props sp;
+                ggml_backend_dev_get_props(ggml_backend_get_device(ggml_backend_meta_simple_backend(backends[b], j)), &sp);
+                all = all && sp.caps.fast_async_host_input;
+            }
+            sched->fast_async_host_input[b] = all;
+        }
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
