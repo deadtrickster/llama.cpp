@@ -1282,5 +1282,5 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 // llama_ple_hint for qwen4exp: computes the announced positions' table rows and queues their gather
 void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead);
 
-// llama_ple_hint for deepseek41 with LLAMA_ENGRAM_DIRECT: the announced positions' rows are read ahead into the row cache
+// llama_ple_hint for deepseek41: announced rows go into the row cache (LLAMA_ENGRAM_DIRECT) or get readahead advice (LLAMA_ENGRAM_AHEAD)
 void llama_deepseek41_ple_hint(const llama_model & model, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead);

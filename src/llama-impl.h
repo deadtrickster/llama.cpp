@@ -82,6 +82,10 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 
+// LLAMA_ENGRAM_AHEAD=1: rows of a coming batch get their readahead advice now, on a worker the caller never waits for
+bool llama_prefetch_ahead_enabled();
+void llama_prefetch_rows_ahead(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
+
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);
     ~time_meas();

@@ -1136,6 +1136,82 @@ struct case_keep_per_seq : ctx_test {
     }
 };
 
+// LLAMA_ENGRAM_AHEAD: the next chunk's Engram rows get readahead advice while this chunk runs, as the server hints
+// them. Advice only, so the logits of a chunked prefill are those without it. Sets the variable, so run it on its own.
+struct case_engram_ahead : ctx_test {
+    const char * name() const override { return "engram_ahead"; }
+
+    const char * description() const override {
+        return "hinting the next chunk's Engram rows leaves the logits unchanged";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        return llama_arch_from_string(arch_name) == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4.1 (sets process environment)";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const int n_chunk = 32;
+        const int n_prompt = 4*n_chunk;
+        const int n_gen = 4;
+
+        std::vector<llama_token> prompt(n_prompt);
+        for (int p = 0; p < n_prompt; ++p) {
+            prompt[p] = gen_token(n_vocab, 0, p);
+        }
+
+        std::vector<float> out[2];
+        for (int arm = 0; arm < 2; ++arm) {
+            struct env_scope {
+                const char * name;
+                env_scope(const char * n, const char * v) : name(n) { setenv(n, v, 1); }
+                ~env_scope() { unsetenv(name); }
+            } ahead("LLAMA_ENGRAM_AHEAD", arm == 0 ? "0" : "1");
+
+            ctx_opts opts;
+            opts.n_ctx    = 512;
+            opts.n_batch  = n_chunk;
+            opts.n_ubatch = n_chunk;
+
+            auto ctx = mr.ctx(opts);
+            CTX_REQUIRE(ctx, "failed to create the context");
+            const int n_out = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+            for (int p0 = 0; p0 < n_prompt; p0 += n_chunk) {
+                common_batch batch(ctx.get());
+                for (int p = p0; p < p0 + n_chunk; ++p) {
+                    batch.add(prompt[p], p, 0, p == p0 + n_chunk - 1);
+                }
+                // as the server: the next chunk with 16 predecessors, while this one is decoded
+                const int p_next = p0 + n_chunk;
+                if (p_next < n_prompt) {
+                    const int p_lead = std::max(0, p_next - 16);
+                    llama_ple_hint(ctx.get(), 0, p_lead, prompt.data() + p_lead, n_prompt - p_lead, p_next - p_lead);
+                }
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "prefill failed");
+                const float * lg = llama_get_logits_ith(ctx.get(), -1);
+                CTX_REQUIRE(lg != nullptr, "missing logits");
+                out[arm].insert(out[arm].end(), lg, lg + n_out);
+            }
+            for (int i = 0; i < n_gen; ++i) {
+                const llama_pos p = n_prompt + i;
+                CTX_REQUIRE(decode_one(ctx.get(), gen_token(n_vocab, 0, p), p, 0), "decode failed");
+                const float * lg = llama_get_logits_ith(ctx.get(), -1);
+                CTX_REQUIRE(lg != nullptr, "missing logits");
+                out[arm].insert(out[arm].end(), lg, lg + n_out);
+            }
+        }
+
+        CTX_REQUIRE(out[0].size() == out[1].size() && std::memcmp(out[0].data(), out[1].data(), out[0].size()*sizeof(float)) == 0,
+                "the Engram hint changed the logits");
+        TLOG_INF("%s: %zu logits identical with and without the hint\n", __func__, out[0].size());
+
+        return case_result::pass();
+    }
+};
+
 // LLAMA_DSV4_ATTN_CHUNK splits the indexer and the dense compressed attention into query-row chunks: every row's
 // logits stay those of the whole ubatch and the compute buffer shrinks. Sets the variable, so run it on its own.
 struct case_attn_chunk : ctx_test {
@@ -1543,6 +1619,7 @@ struct case_kv_blob_split : ctx_test {
     cases.push_back(std::make_unique<case_attn_chunk>());
     cases.push_back(std::make_unique<case_seq_gap>());
     cases.push_back(std::make_unique<case_keep_per_seq>());
+    cases.push_back(std::make_unique<case_engram_ahead>());
 
     return cases;
 }

@@ -288,9 +288,14 @@ void llama_model_deepseek41::engram_hash_one(int e, llama_token tok, const llama
     }
 }
 
-// [engram-direct] llama_ple_hint for deepseek41: the announced positions' rows of every module, read ahead
+// llama_ple_hint for deepseek41: the announced positions' rows of every module, read ahead into the row cache
+// ([engram-direct]) or, from the mapped table, advised ahead (LLAMA_ENGRAM_AHEAD)
 void llama_deepseek41_ple_hint(const llama_model & model, llama_pos pos0, const llama_token * tokens, int32_t n, int32_t n_lead) {
     const auto & m = static_cast<const llama_model_deepseek41 &>(model);
+    const bool advise = !model.ple_cache && model.can_prefetch.count(model.per_layer_tok_embd) && llama_prefetch_ahead_enabled();
+    if (!model.ple_cache && !advise) {
+        return;
+    }
     const int64_t n_prev = m.hparams.ple_ngram_size - 1;
     const int64_t n_cols = m.hparams.ple_n_heads;
     // a position needs its predecessors in the hint, unless they fall before the sequence start
@@ -310,7 +315,11 @@ void llama_deepseek41_ple_hint(const llama_model & model, llama_pos pos0, const 
             at += n_cols;
         }
     }
-    model.ple_warm(ids.data(), ids.size());
+    if (advise) {
+        llama_prefetch_rows_ahead(model.per_layer_tok_embd, ids.data(), ids.size());
+    } else {
+        model.ple_warm(ids.data(), ids.size());
+    }
 }
 
 static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context * mctx, int64_t keep_window) {

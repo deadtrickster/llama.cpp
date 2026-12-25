@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -113,6 +115,80 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
         return;
     }
     llama_prefetch(std::move(mr));
+}
+
+bool llama_prefetch_ahead_enabled() {
+    const char * env = getenv("LLAMA_ENGRAM_AHEAD");
+    return env != nullptr && atoi(env) != 0;
+}
+
+namespace {
+// one batch running, the newest one waiting: an older waiting batch is dropped, it is advice for rows already passed
+struct llama_prefetch_ahead_worker {
+    std::mutex                         mtx;
+    std::condition_variable            cv;
+    std::optional<llama_memory_ranges> next;
+    bool                               stop = false;
+    std::thread                        worker;
+
+    void post(llama_memory_ranges mr) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            next = std::move(mr);
+            if (!worker.joinable()) {
+                worker = std::thread([this] { loop(); });
+            }
+        }
+        cv.notify_one();
+    }
+
+    void loop() {
+        for (;;) {
+            llama_memory_ranges mr;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [this] { return stop || next.has_value(); });
+                if (stop) {
+                    return;
+                }
+                mr = std::move(*next);
+                next.reset();
+            }
+            llama_prefetch(std::move(mr));
+        }
+    }
+
+    ~llama_prefetch_ahead_worker() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv.notify_one();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+}
+
+void llama_prefetch_rows_ahead(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
+    if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
+        return;
+    }
+    GGML_ASSERT(ggml_is_matrix(tensor));
+
+    const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+    const auto * base = (const char *) tensor->data;
+
+    llama_memory_ranges mr;
+    mr.reserve(n_rows);
+    for (size_t i = 0; i < n_rows; ++i) {
+        GGML_ASSERT(rows[i] >= 0 && rows[i] < tensor->ne[1]);
+        mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
+    }
+
+    static llama_prefetch_ahead_worker worker;
+    worker.post(std::move(mr));
 }
 
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
