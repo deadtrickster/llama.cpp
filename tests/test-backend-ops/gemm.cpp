@@ -2188,6 +2188,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // DeepSeek V4.1 Flash experts (384, 6 used, n_embd 5120, ffn 1152): rows per expert at 1, 2 and 4 prefill ubatches
+    for (int64_t n_tok : {2048, 4096, 8192}) {
+        for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 384, 6, false, 1152, n_tok, 5120));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 384, 6, false, 5120, n_tok, 1152));
+    }
     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
     for (int64_t n : {3072, 3072*512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read
