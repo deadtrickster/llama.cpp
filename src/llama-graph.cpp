@@ -1936,6 +1936,41 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+std::string llm_graph_result::reuse_fail_reason(const llm_graph_params & params) {
+    const auto & a = this->params;
+    const auto & b = params;
+    if (a.ubatch.n_tokens     != b.ubatch.n_tokens)     { return "n_tokens"; }
+    if (a.ubatch.n_seqs       != b.ubatch.n_seqs)       { return "n_seqs"; }
+    if (a.ubatch.n_seqs_unq   != b.ubatch.n_seqs_unq)   { return "n_seqs_unq"; }
+    if (a.ubatch.n_seq_tokens != b.ubatch.n_seq_tokens) { return "n_seq_tokens"; }
+    if (a.ubatch.equal_seqs() != b.ubatch.equal_seqs()) { return "equal_seqs"; }
+    if (a.ubatch.is_mixed()   != b.ubatch.is_mixed())   { return "mixed"; }
+    if (!a.ubatch.embd_state != !b.ubatch.embd_state)   { return "embd_state"; }
+    if (!a.ubatch.embd_row   != !b.ubatch.embd_row)     { return "embd_row"; }
+    if (a.n_outputs != b.n_outputs)                     { return "n_outputs"; }
+    if (a.snap_at != b.snap_at || a.snap_base != b.snap_base) { return "snap"; }
+    if (a.gtype != b.gtype)                             { return "gtype"; }
+    if (!a.allow_reuse(b)) {
+        if (a.ubatch.equal_seqs()) {
+            for (uint32_t s = 0; a.ubatch.data && s < a.ubatch.n_seqs_unq; ++s) {
+                if (a.ubatch.seq_id_unq[s] != b.ubatch.seq_id_unq[s]) {
+                    return "seq_id_unq";
+                }
+            }
+        }
+        if (!a.samplers.empty() || !b.samplers.empty()) {
+            return "samplers";
+        }
+        return "params";
+    }
+    for (auto & input : inputs) {
+        if (!input->can_reuse(params)) {
+            return std::string("input:") + typeid(*input).name();
+        }
+    }
+    return {};
+}
+
 llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
     inputs.emplace_back(std::move(input));
     return inputs.back().get();
