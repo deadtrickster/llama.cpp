@@ -462,6 +462,8 @@ struct common_chat_session_params {
 
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
+
+    bool message_spans = true; // find the user-turn starts (renders and tokenizes the prefixes); false leaves them empty
 };
 
 class common_chat_session {
@@ -491,6 +493,10 @@ class common_chat_session {
     // the last. Found from the template's own render of those messages, so it does not depend on the delimiters
     // being extractable - a specialized handler produces none, and then first/last_user_message_pos() were -1
     const common_chat_msg_spans & message_spans() const { return spans; }
+
+    // where message k begins in prompt(), in bytes: the common prefix of the template's render of messages [0, k)
+    // with the full render (how message_spans() finds a turn, before it tokenizes)
+    size_t message_start_chars(size_t k) const;
 
     void apply_sampling(common_params_sampling & sampling) const;
 

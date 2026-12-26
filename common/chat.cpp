@@ -2165,6 +2165,22 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     return msg;
 }
 
+size_t common_chat_session::message_start_chars(size_t k) const {
+    if (k == 0 || tmpls == nullptr || prompt_parts.parts.empty()) {
+        return 0;
+    }
+    const std::string full = prompt_parts.str();
+    common_chat_templates_inputs in = inputs;
+    in.messages.assign(inputs.messages.begin(), inputs.messages.begin() + std::min(k, inputs.messages.size()));
+    in.add_generation_prompt = false;
+    const std::string past = common_chat_templates_apply(tmpls, in).prompt.str();
+    size_t chars = 0;
+    while (chars < past.size() && chars < full.size() && past[chars] == full[chars]) {
+        chars++;
+    }
+    return chars;
+}
+
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
                                          const common_chat_templates_inputs & inputs,
@@ -2180,7 +2196,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     this->tmpls  = tmpls;
     this->inputs = inputs;
 
-    if (vocab != nullptr) {
+    if (vocab != nullptr && params.message_spans) {
         const std::string full = prompt_parts.str();
         const auto & msgs = inputs.messages;
 
