@@ -2882,6 +2882,9 @@ struct state_buf_pool {
         }
     }
 
+    size_t n_fresh = 0;       // slabs mapped since start, and their bytes: a steady state maps none
+    size_t b_fresh = 0;
+
     uint8_t * fresh(size_t need) {
         void * p = mmap(nullptr, need, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
@@ -2890,6 +2893,8 @@ struct state_buf_pool {
         }
         {
             std::lock_guard<std::mutex> lk(mtx);
+            n_fresh++;
+            b_fresh += need;
             live_total += need;
             n_live++;
             if (locked_total + need <= locked_cap && mlock(p, need) == 0) {
@@ -2929,6 +2934,13 @@ void common_state_buf_pool_set_cap(size_t bytes) {
 
 common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_ms) {
     return pool().trim(cap_bytes, idle_ms);
+}
+
+void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes) {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    n_slabs = p.n_fresh;
+    bytes   = p.b_fresh;
 }
 
 size_t common_state_buf_pool_release(size_t keep_bytes) {

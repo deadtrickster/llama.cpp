@@ -1197,6 +1197,101 @@ bool cache_pack_store::append(const cache_group_key & key, const void * data, si
     return true;
 }
 
+// [direct] a group's payload goes to the disk with O_DIRECT through an aligned buffer taken from a small process-wide
+// pool (allocated once per concurrent writer, then reused), so an eviction never sits in the page cache as dirty
+// pages. false with `refused` set: this file or range cannot take a direct write, and the caller writes buffered
+namespace {
+struct pack_direct_bufs {
+    static constexpr size_t CAP = 8u << 20;
+    std::mutex             mtx;
+    std::vector<uint8_t *> free;
+
+    uint8_t * take() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!free.empty()) {
+                uint8_t * b = free.back();
+                free.pop_back();
+                return b;
+            }
+        }
+        void * b = nullptr;
+        return ::posix_memalign(&b, cache_pack_store::ALIGN, CAP) == 0 ? (uint8_t *) b : nullptr;
+    }
+
+    void give(uint8_t * b) {
+        std::lock_guard<std::mutex> lk(mtx);
+        free.push_back(b);
+    }
+};
+
+pack_direct_bufs & direct_bufs() {
+    static pack_direct_bufs * b = new pack_direct_bufs(); // never destroyed: writers may run at exit
+    return *b;
+}
+}
+
+static bool pack_write_direct(const std::string & path, const void * data, size_t n, uint64_t offset, uint64_t padded,
+                              bool & refused, std::string & why) {
+    refused = false;
+#if defined(__linux__) && defined(O_DIRECT)
+    static const bool off = [] {
+        const char * v = std::getenv("LLAMA_SERVER_PACK_DIRECT");
+        return v != nullptr && std::atoi(v) == 0;
+    }();
+    if (off || offset % cache_pack_store::ALIGN != 0 || padded % cache_pack_store::ALIGN != 0 || padded < offset + n) {
+        refused = true;
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_WRONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) {
+        refused = true;
+        return false;
+    }
+    uint8_t * buf = direct_bufs().take();
+    if (buf == nullptr) {
+        ::close(fd);
+        refused = true;
+        return false;
+    }
+    bool ok = true;
+    const uint64_t total = padded - offset;
+    for (uint64_t at = 0; at < total && ok;) {
+        const size_t len = (size_t) std::min<uint64_t>(pack_direct_bufs::CAP, total - at);
+        const size_t have = at < n ? (size_t) std::min<uint64_t>(len, n - at) : 0;
+        if (have > 0) {
+            std::memcpy(buf, (const uint8_t *) data + at, have);
+        }
+        if (have < len) {
+            std::memset(buf + have, 0, len - have);
+        }
+        for (size_t done = 0; done < len;) {
+            const ssize_t w = ::pwrite(fd, buf + done, len - done, (off_t) (offset + at + done));
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            if (w <= 0) {
+                if (at == 0 && done == 0 && w < 0 && errno == EINVAL) {
+                    refused = true;   // the filesystem takes no direct writes: nothing was written
+                }
+                why = std::string("direct write failed: ") + std::strerror(errno);
+                ok = false;
+                break;
+            }
+            done += (size_t) w;
+        }
+        at += len;
+    }
+    direct_bufs().give(buf);
+    ::close(fd);
+    return ok;
+#else
+    (void) path; (void) data; (void) n; (void) offset; (void) padded; (void) why;
+    refused = true;
+    return false;
+#endif
+}
+
 bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const void * data, size_t n,
                                uint64_t offset, uint64_t padded, std::string & why) {
     // a write that fails on a pack's first group leaves a pack that holds nothing: a disk that filled created it
@@ -1228,6 +1323,16 @@ bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const
             }
         }
 
+        bool        refused = false;
+        std::string dwhy;
+
+        if (!cache_vfs_remote(p.path) && pack_write_direct(p.path, data, n, offset, padded, refused, dwhy)) {
+            goto journal;
+        }
+        if (!refused) {
+            return fail(dwhy + " (" + p.path + ")");
+        }
+
         std::fstream f(p.path, std::ios::binary | std::ios::in | std::ios::out);
 
         if (!f) {
@@ -1257,6 +1362,7 @@ bool cache_pack_store::write_at(const pack & p, const cache_group_id & id, const
         }
     }
 
+journal:
     record rec;
 
     rec.magic      = REC_MAGIC;

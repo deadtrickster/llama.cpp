@@ -11585,6 +11585,18 @@ private:
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
                 {
+                    size_t n_fr = 0, b_fr = 0;
+                    common_state_buf_fresh_stats(n_fr, b_fr);
+                    uint64_t n_al = 0, b_al = 0;
+                    using alloc_fn_t = void (*)(uint64_t *, uint64_t *);
+                    static const alloc_fn_t alloc_fn = (alloc_fn_t) dlsym(RTLD_DEFAULT, "llama_alloc_counts");
+                    if (alloc_fn != nullptr) {
+                        alloc_fn(&n_al, &b_al);
+                    }
+                    SRV_INF("[mem] allocs since start: %zu state slabs mapped (%.1f MiB), %llu heap allocations (%.1f MiB)\n",
+                            n_fr, b_fr / (1024.0 * 1024.0), (unsigned long long) n_al, b_al / (1024.0 * 1024.0));
+                }
+                {
                     int n_in = 0, n_wait = 0;
                     size_t b_in = 0, b_wait = 0;
                     server_http_admit_stats(n_in, b_in, n_wait, b_wait);

@@ -1740,6 +1740,8 @@ struct common_state_buf_trim {
 common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_ms);
 // unmap pooled slabs until at most keep_bytes are pooled, leaving the cap alone; returns the bytes released
 size_t common_state_buf_pool_release(size_t keep_bytes);
+// slabs mapped since the process started and their bytes (fresh mmaps, not reuses from the pool)
+void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;
