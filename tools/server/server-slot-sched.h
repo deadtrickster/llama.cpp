@@ -437,6 +437,14 @@ struct server_prompt_cache {
     std::mutex            ingest_mtx;
     std::vector<ingested> ingest_done;
 
+    // [ingest] one forwarded body at a time, streamed through two buffers kept for the next one: the group frames
+    // (flushed to the stores when the next does not fit; at least the largest frame) and the record frame
+    std::mutex              ingest_run_mtx;
+    std::unique_ptr<char[]> ingest_stage;
+    size_t                  ingest_stage_cap = 0;
+    std::unique_ptr<char[]> ingest_rec;
+    size_t                  ingest_rec_cap = 0;
+
     // [shard] what this box already forwarded and the owner took: a later forward names these instead of sending
     // them again (the owner's index as listed here lags until the next miss re-lists it)
     mutable std::mutex       fwd_mtx;
