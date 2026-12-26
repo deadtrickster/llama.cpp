@@ -2928,9 +2928,7 @@ int32_t llama_sampler_grammar_forced_prefix(const struct llama_sampler * smpl, c
         return 0;
     }
 
-    const std::string text = llama_grammar_forced_prefix(*ctx->grammar, (size_t) buf_size);
-    memcpy(buf, text.data(), text.size());
-    return (int32_t) text.size();
+    return (int32_t) llama_grammar_forced_prefix(*ctx->grammar, buf, (size_t) buf_size);
 }
 
 // penalties

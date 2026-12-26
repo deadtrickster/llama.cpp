@@ -95,6 +95,47 @@ std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
         const std::string  & src,
         llama_partial_utf8   partial_start);
 
+// every token's code points decoded once per vocab, as llama_grammar_decode_utf8 from a clean state
+struct llama_grammar_vocab {
+    enum : uint8_t {
+        FLAG_EOG   = 1,
+        FLAG_EMPTY = 2, // empty piece or one starting with NUL, never matches
+        FLAG_CONT  = 4, // starts with a continuation byte, the only kind that can finish a partial character
+    };
+
+    std::vector<uint32_t>           cps;   // each token's code points and a terminating 0, in token order
+    std::vector<uint32_t>           off;   // token -> its first code point in cps
+    std::vector<llama_partial_utf8> end;   // token -> the partial sequence its piece ends in
+    std::vector<uint8_t>            flags; // token -> FLAG_*
+
+    uint32_t              max_cps  = 0; // longest run in cps, terminator included
+    size_t                cont_cps = 0; // room to re-decode every FLAG_CONT token after a partial character
+    std::vector<uint32_t> n_len_ge;     // [d]: tokens with at least d code points, d in [0, max_cps]
+
+    explicit llama_grammar_vocab(const llama_vocab & vocab);
+};
+
+// a parse stack is a node id: its top element and the id of the stack below, -1 for the empty stack.
+// nodes are hash-consed, so two stacks are equal iff their ids are; a parent is always created before its child.
+struct llama_grammar_node {
+    const llama_grammar_element * pos;
+    int32_t                       parent;
+};
+
+struct llama_grammar_arena {
+    std::vector<llama_grammar_node> nodes;
+    std::vector<int32_t>            table; // open addressing over node ids, -1 free; holds nodes inserted in id order
+
+    int32_t intern(const llama_grammar_element * pos, int32_t parent);
+
+    // drops the nodes from n on; exact because linear probing undoes inserts in reverse order
+    void rollback(size_t n);
+    void rehash(size_t n_slots);
+    void unindex();  // empties the table, keeps the nodes
+    void reinsert(); // inserts every node into an empty table
+    void clear();
+};
+
 struct llama_grammar_parser {
     const llama_vocab * vocab;
     std::map<std::string, uint32_t> symbol_ids;
@@ -145,6 +186,9 @@ struct llama_grammar {
     const llama_vocab * vocab;
 
     const std::shared_ptr<const llama_grammar_rules> rules;
+
+    // the stacks as element vectors, kept only once llama_grammar_get_stacks() or llama_grammar_accept() asked for
+    // them (tests and tools); then they are the parse state between calls and may be assigned
     llama_grammar_stacks stacks;
 
     // buffer for partially generated UTF-8 sequence from accepted tokens
@@ -164,6 +208,18 @@ struct llama_grammar {
 
     // token ids named by token rules, as sorted inclusive ranges. char rules never match these tokens.
     std::vector<std::pair<uint32_t, uint32_t>> opaque_tokens;
+
+    // the parse state: the live stacks in order, -1 is the empty stack (the grammar may end here).
+    // apply adds nodes and rolls them back, so both are mutable and one grammar takes one apply at a time.
+    mutable llama_grammar_arena  arena;
+    mutable std::vector<int32_t> live;
+
+    bool mirror = false; // stacks is kept, see above
+
+    // stacks -> live when mirrored
+    void sync_in() const;
+    // live -> stacks when mirrored
+    void sync_out();
 };
 
 //
@@ -218,3 +274,6 @@ bool llama_grammar_is_opaque(const llama_grammar & grammar, llama_token token);
 // the text every stack admits next, up to max_bytes: stops at a choice, at a point where the grammar may end,
 // at a token rule, and before anything while a lazy grammar awaits its trigger
 std::string llama_grammar_forced_prefix(const llama_grammar & grammar, size_t max_bytes);
+
+// the same into buf, returns the byte count
+size_t llama_grammar_forced_prefix(const llama_grammar & grammar, char * buf, size_t max_bytes);
