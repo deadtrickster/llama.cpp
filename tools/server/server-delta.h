@@ -29,6 +29,9 @@ struct server_delta_record {
     uint32_t    seam_mark = 0;
     int32_t     n_seam    = -1;
     bool        single    = false; // --chat-input-special: the prompt is one part, special tokens parsed everywhere
+    // single: the seam starts at a special token; cuts are the special-token starts in it (offset into the seam,
+    // tokens before), farthest first, so a template that re-renders the history's last message still resumes
+    std::vector<std::pair<int32_t, int32_t>> cuts;
 
     // the history messages a render of new messages needs, as the client sent them: the leading system messages and
     // the last user turn (n_keep), then the recent run. The check render drops n_drop messages after the kept ones
@@ -144,4 +147,6 @@ struct server_delta_req {
     std::shared_ptr<json> state; // delta_state of the final chunk; prefilled/reused are filled in from the result
     std::map<std::string, std::string> headers;
     std::function<void()> after_post; // runs once the prompt is queued
+    // runs with the final result, before it is sent: a cancelled request has none
+    std::shared_ptr<std::function<void()>> on_final = std::make_shared<std::function<void()>>();
 };

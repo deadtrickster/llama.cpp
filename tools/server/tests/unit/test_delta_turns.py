@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 
 import pytest
 import requests
@@ -24,9 +25,11 @@ SYSTEM = {"role": "system", "content": "You are a careful assistant. " * 20}
 
 
 def make_server(tmp_path, *, slots: int = 1, cache_ram: int = 256, disk: bool = False, disk_mib: int = 256,
-                delta: bool = True, n_ctx: int = 8192, extra_env: dict | None = None) -> ServerProcess:
+                delta: bool = True, n_ctx: int = 8192, extra_env: dict | None = None,
+                template: str | None = None) -> ServerProcess:
     if not os.path.exists(MODEL) or not os.path.exists(TEMPLATE):
         pytest.skip(f"test model or template not available: {MODEL} {TEMPLATE}")
+    os.makedirs(tmp_path, exist_ok=True)
     sp = ServerProcess()
     sp.model_file = MODEL
     sp.model_hf_repo = None
@@ -42,7 +45,7 @@ def make_server(tmp_path, *, slots: int = 1, cache_ram: int = 256, disk: bool = 
     sp.temperature = 0.0
     sp.n_predict = 8
     sp.jinja = True
-    sp.chat_template_file = TEMPLATE
+    sp.chat_template_file = template or TEMPLATE
     sp.cache_ram = cache_ram
     if disk:
         cache_dir = str(tmp_path / "cache")
@@ -72,9 +75,9 @@ def body_bytes(messages: list, extra: dict | None = None, **after) -> tuple[byte
     return b, hashlib.sha256(b[:end]).hexdigest()
 
 
-def post(server: ServerProcess, b: bytes) -> requests.Response:
+def post(server: ServerProcess, b: bytes, headers: dict | None = None) -> requests.Response:
     return requests.post(server.make_url("/v1/chat/completions"), data=b,
-                         headers={"Content-Type": "application/json"}, timeout=600)
+                         headers={"Content-Type": "application/json", **(headers or {})}, timeout=600)
 
 
 def reply_of(body: dict) -> dict:
@@ -342,3 +345,144 @@ def test_concurrent_sessions(tmp_path):
     assert not errors, errors
     assert hits.count("409") < len(hits), hits
     print("hits", hits)
+
+
+# [shadow] a second, compacted lineage of the same conversation, extended by prefill-only turns in the background
+# and switched to at compaction with a short tail (docs/delta-turns.md, "Shadow lineage")
+
+def summary(i: int, n: int = 60) -> list:
+    """one compacted chunk, a user message"""
+    return [{"role": "user", "content": f"Summary {i}: " + " ".join(f"fact{i}-{k} holds" for k in range(n))}]
+
+
+# darwin's template writes an effort line after the last non-assistant message, so each extension re-renders the end
+# of the one before. The server resumes at the special token before it, which needs a vocab with the template's
+# special tokens (tests/test-delta-turns.cpp --shadow covers that with the fleet's vocab); stories15M has none, so
+# these tests run the Qwen4 template, which renders a message the same whatever follows it
+SHADOW_TEMPLATE = os.environ.get("DELTA_TEST_SHADOW_TEMPLATE") or os.path.join(DATA, "qwen4.tmpl.jinja")
+
+
+class Lineage:
+    """a client lineage: a full body first, then deltas; extensions are prefill-only"""
+
+    def __init__(self, server: ServerProcess, first: list, session: str):
+        self.server = server
+        self.history = list(first)
+        self.sent = 0
+        self.prev_id = None
+        self.prev_hash = None
+        self.headers = {"X-Session-Id": session}
+
+    def send(self, new: list, *, extend: bool, priority: str | None = None, **after) -> requests.Response:
+        self.history += new
+        vol = {"max_tokens": 0, "add_generation_prompt": False} if extend else {"max_tokens": 16}
+        vol.update(after)
+        if self.prev_id is None:
+            b, h = body_bytes(self.history, None, **vol)
+        else:
+            b, h = body_bytes(self.history[self.sent:], None, previous_response_id=self.prev_id,
+                              conversation_hash=self.prev_hash, **vol)
+        hdr = dict(self.headers)
+        if priority:
+            hdr["x-llama-priority"] = priority
+        res = post(self.server, b, hdr)
+        if res.status_code == 200:
+            st = res.json()["delta_state"]
+            self.prev_id, self.prev_hash, self.sent = st["response_id"], h, len(self.history)
+        return res
+
+
+def test_shadow_lineage_matches_a_full_prefill(tmp_path):
+    """three prefill-only extensions and a tail give the answer a full prefill of the same compacted body gives"""
+    server = make_server(tmp_path, slots=1, template=SHADOW_TEMPLATE)
+    server.start()
+    shadow = Lineage(server, [SYSTEM], "s-1")
+    for i in range(3):
+        res = shadow.send(summary(i), extend=True, priority="batch")
+        st = state_of(res)
+        assert st["response_id"] and st["tier"] == "seat", st
+        assert res.json()["usage"]["completion_tokens"] == 0
+    tail = [{"role": "user", "content": "Now continue from the summaries."}]
+    res = shadow.send(tail, extend=False)
+    st = state_of(res)
+    assert st["hit"] == "seat", st
+    got = res.json()
+    server.stop()
+
+    ref = make_server(tmp_path / "ref", slots=1, template=SHADOW_TEMPLATE)
+    ref.start()
+    b, _ = body_bytes([SYSTEM] + [m for i in range(3) for m in summary(i)] + tail, None, max_tokens=16)
+    want = post(ref, b).json()
+    ref.stop()
+
+    assert got["usage"]["prompt_tokens"] == want["usage"]["prompt_tokens"]
+    assert got["choices"][0]["message"] == want["choices"][0]["message"], (got["choices"], want["choices"])
+
+
+def test_a_cancelled_extension_leaves_the_lineage_where_it_was(tmp_path):
+    server = make_server(tmp_path, slots=1, n_ctx=65536, template=SHADOW_TEMPLATE)
+    server.start()
+    shadow = Lineage(server, [SYSTEM] + summary(0), "s-2")
+    state_of(shadow.send([], extend=True))
+    kept_id, kept_hash, kept_sent = shadow.prev_id, shadow.prev_hash, shadow.sent
+
+    # a long extension, cancelled while it prefills
+    big = summary(1, n=6000)
+    b, _ = body_bytes(big, None, previous_response_id=kept_id, conversation_hash=kept_hash,
+                      max_tokens=0, add_generation_prompt=False, stream=True, return_progress=True)
+    res = requests.post(server.make_url("/v1/chat/completions"), data=b, stream=True, timeout=600,
+                        headers={"Content-Type": "application/json", "x-llama-priority": "batch"})
+    assert res.status_code == 200
+    cancelled_id = None
+    for line in res.iter_lines():
+        line = line.decode()
+        if line.startswith("data: ") and "[DONE]" not in line:
+            chunk = json.loads(line[6:])
+            cancelled_id = chunk.get("id")
+            assert "delta_state" not in chunk, "the extension finished before it could be cancelled"
+            break
+    res.close()
+    assert cancelled_id
+    time.sleep(2)
+
+    assert server.make_request("GET", f"/v1/delta/{cancelled_id}").status_code == 404
+    assert server.make_request("GET", f"/v1/delta/{kept_id}").status_code == 200
+    # the lineage goes on from its last complete extension
+    shadow.history = shadow.history[:kept_sent]
+    shadow.prev_id, shadow.prev_hash, shadow.sent = kept_id, kept_hash, kept_sent
+    st = state_of(shadow.send(summary(2), extend=True))
+    assert st["hit"] in ("seat", "ram"), st
+    server.stop()
+
+
+def test_two_lineages_of_one_session_and_the_old_one_ages_out(tmp_path):
+    # two seats and a RAM tier: both lineages stay warm while they are used
+    server = make_server(tmp_path, slots=2, cache_ram=256, template=SHADOW_TEMPLATE)
+    server.start()
+    main = Lineage(server, [SYSTEM, {"role": "user", "content": "Long conversation " * 40}], "s-3")
+    state_of(main.send([], extend=False))
+    shadow = Lineage(server, [SYSTEM] + summary(0), "s-3")
+    state_of(shadow.send([], extend=True, priority="batch"))
+    for i in range(2):
+        main.history.append({"role": "assistant", "content": "ok"})
+        st = state_of(main.send([{"role": "user", "content": f"more {i}"}], extend=False))
+        assert st["hit"] in ("seat", "ram"), st
+        st = state_of(shadow.send(summary(i + 1), extend=True, priority="batch"))
+        assert st["hit"] in ("seat", "ram"), st
+    server.stop()
+
+    # no RAM tier and one seat: once the session moves to the shadow lineage, the old one is collected by the
+    # normal eviction and a delta on it is a 409, not a pin
+    server = make_server(tmp_path / "gc", slots=1, cache_ram=0, template=SHADOW_TEMPLATE)
+    server.start()
+    main = Lineage(server, [SYSTEM, {"role": "user", "content": "Long conversation " * 40}], "s-4")
+    state_of(main.send([], extend=False))
+    shadow = Lineage(server, [SYSTEM] + summary(0), "s-4")
+    for i in range(3):
+        state_of(shadow.send(summary(i + 1) if i else [], extend=True, priority="batch"))
+    main.history.append({"role": "assistant", "content": "ok"})
+    err = error_of(main.send([{"role": "user", "content": "still there?"}], extend=False))
+    assert err["reason"] == "gone", err
+    st = state_of(shadow.send([{"role": "user", "content": "go on"}], extend=False))
+    assert st["hit"] == "seat", st
+    server.stop()
