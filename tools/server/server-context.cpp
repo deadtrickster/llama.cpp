@@ -4831,6 +4831,20 @@ private:
         return true;
     }
 
+    // a mid-flight generation off its seat and its id for longer than --slot-resume-after
+    bool seq_offloaded_aged() const {
+        if (params_base.slot_resume_after_ms < 0) {
+            return false;
+        }
+        const int64_t now = ggml_time_ms();
+        for (const auto & s : seqs) {
+            if (s.mid_flight() && s.offloaded() && now - s.t_suspended_ms >= params_base.slot_resume_after_ms) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // the disk move when it is possible, the host copy otherwise
     void seq_move_out(server_sequence & s) {
         if (!seq_move_to_disk(s)) {
@@ -9419,6 +9433,15 @@ private:
                     // rather than starting a new one
                     server_slot * install_slot = resume_install_slot(task);
                     const bool    resuming     = install_slot != nullptr;
+
+                    // [move] a generation moved off its seat that has waited past --slot-resume-after comes before new
+                    // work: new prompts would take the cells it is waiting for, and with every seat busy it would
+                    // never get them back. New work waits instead, holding only its request
+                    if (!resuming && (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                            seq_offloaded_aged()) {
+                        defer_task(std::move(task));
+                        break;
+                    }
 
                     server_slot * slot = install_slot != nullptr ? install_slot : get_available_slot(task, &cache_io);
 
