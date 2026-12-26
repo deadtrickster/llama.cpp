@@ -91,6 +91,8 @@ add_library(${TARGET}
     json-schema.cpp
     json-schema.h
     json.cpp
+    json-writer.cpp
+    json-writer.h
     json.h
     llguidance.cpp
     log.cpp
@@ -102,6 +104,8 @@ add_library(${TARGET}
     ngram-mod.cpp
     ngram-mod.h
     peg-parser.cpp
+    peg-vm.cpp
+    peg-vm.h
     peg-parser.h
     preset.cpp
     preset.h

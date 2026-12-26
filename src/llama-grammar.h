@@ -191,6 +191,9 @@ void llama_grammar_free_impl(struct llama_grammar * grammar);
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar);
 
+// the parse state of src into dst, two grammars sharing one set of rules; reuses dst's buffers
+void llama_grammar_copy_state(const struct llama_grammar & src, struct llama_grammar & dst);
+
 // TODO: move the API below as member functions of llama_grammar
 void llama_grammar_apply_impl(
         const struct llama_grammar & grammar,

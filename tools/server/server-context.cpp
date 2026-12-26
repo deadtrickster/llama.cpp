@@ -8511,7 +8511,7 @@ private:
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
-        auto res = std::make_unique<server_task_result_cmpl_partial>();
+        auto res = server_task_result_cmpl_partial::acquire();
 
         res->id    = slot.task->id;
         res->index = slot.task->index;
@@ -8526,7 +8526,10 @@ private:
         if (is_begin) {
             res->is_begin = true;
         } else {
-            res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
+            // into the result's own buffers, what generated.substr() gives
+            const size_t pos = slot.n_sent_text - tkn.text_to_send.size();
+            res->content.text.assign(slot.generated.text, pos, tkn.text_to_send.size());
+            res->content.tokens.assign(slot.generated.tokens.begin() + pos, slot.generated.tokens.begin() + pos + res->content.text.size());
             res->tokens.assign(1, tkn.tok);
         }
 
@@ -14994,7 +14997,7 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                common_sampler_save(slot.smpl.get());
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -15065,7 +15068,7 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         slot.wt_cut((int) ckpt.n_tokens, prompt_cache ? prompt_cache->group_tokens : 0);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        common_sampler_restore(slot.smpl.get());
 
                         return;
                     }
@@ -16043,6 +16046,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
+                    // [sse] the chat stream is written straight into the stream's buffer, no JSON per token
+                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && output.empty() && result->write_sse_oaicompat_chat(output)) {
+                        return true;
+                    }
                     json res_json = result->to_json();
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);

@@ -6,6 +6,7 @@
 #include "llama-cparams.h"
 
 #include <array>
+#include <initializer_list>
 #include <vector>
 #include <set>
 #include <bitset>
@@ -112,6 +113,75 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
 // MTP contexts also take the target model's hidden state (n_embd_out size), 0 = no state input
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
+// the sequences of one batch entry: a fixed bitset, so adding an entry never allocates. Iterates in ascending id
+// order. An id outside [0, LLAMA_MAX_SEQ) is kept in one extra slot, so llama_batch_allocr::init can reject it
+class llama_seq_id_set {
+public:
+    llama_seq_id_set() = default;
+    llama_seq_id_set(std::initializer_list<llama_seq_id> ids) {
+        for (const llama_seq_id id : ids) {
+            insert(id);
+        }
+    }
+
+    void insert(llama_seq_id id) {
+        if (id >= 0 && id < LLAMA_MAX_SEQ) {
+            if (!bits.test(id)) {
+                bits.set(id);
+                n++;
+            }
+        } else if (!has_other) {
+            other     = id;
+            has_other = true;
+            n++;
+        }
+    }
+
+    size_t size()  const { return n; }
+    bool   empty() const { return n == 0; }
+
+    size_t count(llama_seq_id id) const {
+        if (id >= 0 && id < LLAMA_MAX_SEQ) {
+            return bits.test(id) ? 1 : 0;
+        }
+        return has_other && other == id ? 1 : 0;
+    }
+
+    bool operator==(const llama_seq_id_set & o) const {
+        return n == o.n && bits == o.bits && has_other == o.has_other && (!has_other || other == o.other);
+    }
+    bool operator!=(const llama_seq_id_set & o) const { return !(*this == o); }
+
+    class iterator {
+    public:
+        iterator(const llama_seq_id_set * s, int32_t i) : s(s), i(i) { skip(); }
+        llama_seq_id operator*() const { return i < LLAMA_MAX_SEQ ? i : s->other; }
+        iterator & operator++() { ++i; skip(); return *this; }
+        bool operator!=(const iterator & o) const { return i != o.i; }
+        bool operator==(const iterator & o) const { return i == o.i; }
+    private:
+        void skip() {
+            while (i < LLAMA_MAX_SEQ && !s->bits.test(i)) {
+                ++i;
+            }
+            if (i == LLAMA_MAX_SEQ && !s->has_other) {
+                ++i;
+            }
+        }
+        const llama_seq_id_set * s;
+        int32_t i;
+    };
+
+    iterator begin() const { return iterator(this, 0); }
+    iterator end()   const { return iterator(this, LLAMA_MAX_SEQ + 1); }
+
+private:
+    std::bitset<LLAMA_MAX_SEQ> bits;
+    uint32_t     n         = 0;
+    llama_seq_id other     = 0;
+    bool         has_other = false;
+};
+
 struct llama_batch_ext {
     const size_t n_tokens_max;     // max number of tokens that can be stored in the batch
     const size_t n_embd_inp;       // decoder embd row width
@@ -140,7 +210,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
-        std::unordered_set<llama_seq_id> seq_ids;
+        llama_seq_id_set seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
     std::vector<token> tokens;
@@ -278,13 +348,19 @@ private:
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
 
-    using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;
 
     // helper flag to quickly determine if there are any coupled sequences in the batch
     bool has_cpl = false;
 
-    std::vector<pos_set_t> seq_pos; // seq_pos[s]: the set of positions in sequence s
+    // the positions of sequence s in the batch: n entries between min and max, n == 0 if s is not in the batch
+    struct seq_pos_info {
+        llama_pos min = -1;
+        llama_pos max = -1;
+        uint32_t  n   = 0;
+    };
+
+    std::array<seq_pos_info, LLAMA_MAX_SEQ> seq_pos;
     std::vector<seq_cpl_t> seq_cpl; // seq_cpl[s0][s1]: if sequence s0 is coupled to sequence s1
 
     using idx_vec_t = std::vector<int32_t>;
@@ -292,7 +368,17 @@ private:
 
     std::vector<seq_set_t> seq_set; // seq_set[i]: the sequence set of token i
 
-    std::unordered_map<seq_set_t, idx_vec_t> seq_set_map; // the indices at which the sequence set appears
+    // the distinct sequence sets of the batch and the indices at which each appears. Only the first n_seq_sets
+    // entries are live; the rest keep their capacity for the next batch
+    struct seq_set_entry {
+        seq_set_t set;
+        idx_vec_t idxs;
+    };
+    std::vector<seq_set_entry> seq_sets;
+    uint32_t                   n_seq_sets = 0;
+    std::vector<int32_t>       seq_set_id; // seq_set_id[i]: index in seq_sets of the set of token i
+
+    uint32_t seq_set_find(const seq_set_t & set) const; // index in seq_sets, n_seq_sets if absent
 
     // batch indices of the output
     std::vector<int32_t> out_ids;
@@ -301,6 +387,23 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    // scratch reused by init and the splits, so that a steady stream of batches does not allocate
+    std::vector<uint8_t>   pos_seen;
+    std::vector<uint32_t>  pos_distinct;
+    std::vector<int32_t>   span_seen;
+    std::vector<seq_set_t> split_sets;
+    std::vector<uint32_t>  split_set_ids;
+    std::vector<int32_t>   split_order;
+    std::vector<int32_t>   split_cur_idx;
+    std::vector<idx_vec_t> split_idxs_per_seq;
+    std::vector<int32_t>   split_idxs;
+    std::vector<std::pair<llama_seq_id, uint32_t>> split_whole_seqs;
+
+    // ubatch data: an entry is reused once no ubatch refers to it any more (use_count() == 1). The pool grows to
+    // the number of ubatches alive at once, which the graph caches bound
+    std::vector<std::shared_ptr<llama_ubatch::data_t>> udata_pool;
+    std::shared_ptr<llama_ubatch::data_t> udata_get();
 
     int debug;
 };

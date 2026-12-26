@@ -211,6 +211,10 @@ static void common_reasoning_budget_free(struct llama_sampler * smpl) {
     delete (common_reasoning_budget_ctx *) smpl->ctx;
 }
 
+static void common_reasoning_budget_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    *(common_reasoning_budget_ctx *) dst->ctx = *(const common_reasoning_budget_ctx *) src->ctx;
+}
+
 static struct llama_sampler_i common_reasoning_budget_i = {
     /* .name              = */ common_reasoning_budget_name,
     /* .accept            = */ common_reasoning_budget_accept,
@@ -223,7 +227,7 @@ static struct llama_sampler_i common_reasoning_budget_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ common_reasoning_budget_copy_state,
 };
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl) {

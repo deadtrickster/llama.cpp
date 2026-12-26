@@ -4728,6 +4728,10 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
   auto ok = true;
   DataSink data_sink;
 
+  // reused for every chunk of this body, so a long stream does not allocate per chunk
+  std::string payload;
+  std::string chunk;
+
   data_sink.write = [&](const char *d, size_t l) -> bool {
     // Only done()/done_with_trailer() end a chunked body. A pass with nothing
     // to hand over is ordinary (an empty buffer popped off a queue), and a
@@ -4735,7 +4739,7 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
     if (ok && l > 0) {
       offset += l;
 
-      std::string payload;
+      payload.clear();
       if (compressor.compress(d, l, false,
                               [&](const char *data, size_t data_len) {
                                 payload.append(data, data_len);
@@ -4743,8 +4747,16 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
                               })) {
         if (!payload.empty()) {
           // Emit chunked response header and footer for each chunk
-          auto chunk =
-              from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
+          char hex[2 * sizeof(size_t) + 1];
+          size_t n_hex = 0;
+          for (size_t v = payload.size(); n_hex == 0 || v > 0; v >>= 4) {
+            hex[n_hex++] = "0123456789abcdef"[v & 15];
+          }
+          chunk.clear();
+          while (n_hex > 0) { chunk += hex[--n_hex]; }
+          chunk += "\r\n";
+          chunk += payload;
+          chunk += "\r\n";
           if (!write_data(strm, chunk.data(), chunk.size())) { ok = false; }
         }
       } else {

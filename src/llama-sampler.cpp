@@ -503,6 +503,10 @@ static void llama_sampler_empty_backend_set_input(struct llama_sampler * smpl) {
     GGML_UNUSED(smpl);
 }
 
+static void llama_sampler_empty_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    ((llama_sampler_empty *) dst->ctx)->name = ((const llama_sampler_empty *) src->ctx)->name;
+}
+
 static struct llama_sampler_i llama_sampler_empty_i = {
     /* .name              = */ llama_sampler_empty_name,
     /* .accept            = */ llama_sampler_empty_accept,
@@ -515,7 +519,7 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .backend_apply     = */ llama_sampler_empty_backend_apply,
     /* .backend_set_input = */ llama_sampler_empty_backend_set_input,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_empty_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_empty(const char * name) {
@@ -2001,6 +2005,10 @@ static void llama_sampler_typical_free(struct llama_sampler * smpl) {
     delete (llama_sampler_typical *) smpl->ctx;
 }
 
+// no state beyond the parameters, which the copy shares
+static void llama_sampler_typical_copy_state(const struct llama_sampler * /*src*/, struct llama_sampler * /*dst*/) {
+}
+
 static struct llama_sampler_i llama_sampler_typical_i = {
     /* .name              = */ llama_sampler_typical_name,
     /* .accept            = */ nullptr,
@@ -2013,7 +2021,7 @@ static struct llama_sampler_i llama_sampler_typical_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_typical_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_typical(float p, size_t min_keep) {
@@ -2423,6 +2431,13 @@ static void llama_sampler_xtc_reset(struct llama_sampler * smpl) {
     ctx->rng.seed(ctx->seed_cur);
 }
 
+static void llama_sampler_xtc_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * s = (const llama_sampler_xtc *) src->ctx;
+    auto       * d = (llama_sampler_xtc *) dst->ctx;
+    d->seed_cur = s->seed_cur;
+    d->rng      = s->rng;
+}
+
 static struct llama_sampler_i llama_sampler_xtc_i = {
     /* .name              = */ llama_sampler_xtc_name,
     /* .accept            = */ nullptr,
@@ -2435,7 +2450,7 @@ static struct llama_sampler_i llama_sampler_xtc_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_xtc_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_xtc(float p, float t, size_t min_keep, uint32_t seed) {
@@ -2544,6 +2559,14 @@ static void llama_sampler_mirostat_free(struct llama_sampler * smpl) {
     delete (llama_sampler_mirostat *) smpl->ctx;
 }
 
+static void llama_sampler_mirostat_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * s = (const llama_sampler_mirostat *) src->ctx;
+    auto       * d = (llama_sampler_mirostat *) dst->ctx;
+    d->seed_cur = s->seed_cur;
+    d->mu       = s->mu;
+    d->rng      = s->rng;
+}
+
 static struct llama_sampler_i llama_sampler_mirostat_i = {
     /* .name              = */ llama_sampler_mirostat_name,
     /* .accept            = */ nullptr,
@@ -2556,7 +2579,7 @@ static struct llama_sampler_i llama_sampler_mirostat_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_mirostat_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_mirostat(int32_t n_vocab, uint32_t seed, float tau, float eta, int32_t m) {
@@ -2650,6 +2673,14 @@ static void llama_sampler_mirostat_v2_free(struct llama_sampler * smpl) {
     delete (llama_sampler_mirostat_v2 *) smpl->ctx;
 }
 
+static void llama_sampler_mirostat_v2_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * s = (const llama_sampler_mirostat_v2 *) src->ctx;
+    auto       * d = (llama_sampler_mirostat_v2 *) dst->ctx;
+    d->seed_cur = s->seed_cur;
+    d->mu       = s->mu;
+    d->rng      = s->rng;
+}
+
 static struct llama_sampler_i llama_sampler_mirostat_v2_i = {
     /* .name              = */ llama_sampler_mirostat_v2_name,
     /* .accept            = */ nullptr,
@@ -2662,7 +2693,7 @@ static struct llama_sampler_i llama_sampler_mirostat_v2_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_mirostat_v2_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_mirostat_v2(uint32_t seed, float tau, float eta) {
@@ -2771,6 +2802,37 @@ static void llama_sampler_grammar_free(struct llama_sampler * smpl) {
     delete ctx;
 }
 
+// same result as a clone: within one grammar (shared rules) only the parse state is copied, which reuses the
+// destination's buffers; otherwise the grammar is cloned
+static void llama_sampler_grammar_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * s = (const llama_sampler_grammar *) src->ctx;
+    auto       * d = (llama_sampler_grammar *) dst->ctx;
+
+    d->vocab = s->vocab;
+
+    if (!s->grammar) {
+        if (d->grammar) {
+            llama_grammar_free_impl(d->grammar);
+            d->grammar = nullptr;
+        }
+        d->grammar_str.clear();
+        d->grammar_root.clear();
+        return;
+    }
+
+    if (d->grammar && d->grammar->rules == s->grammar->rules) {
+        llama_grammar_copy_state(*s->grammar, *d->grammar);
+        return;
+    }
+
+    if (d->grammar) {
+        llama_grammar_free_impl(d->grammar);
+    }
+    d->grammar_str  = s->grammar_str;
+    d->grammar_root = s->grammar_root;
+    d->grammar      = llama_grammar_clone_impl(*s->grammar);
+}
+
 static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .name              = */ llama_sampler_grammar_name,
     /* .accept            = */ llama_sampler_grammar_accept_impl,
@@ -2783,7 +2845,7 @@ static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_grammar_copy_state,
 };
 
 static struct llama_sampler * llama_sampler_init_grammar_impl(
@@ -3302,6 +3364,10 @@ static void llama_sampler_top_n_sigma_free(struct llama_sampler * smpl) {
     delete (llama_sampler_top_n_sigma *) smpl->ctx;
 }
 
+// no state beyond the parameters, which the copy shares
+static void llama_sampler_top_n_sigma_copy_state(const struct llama_sampler * /*src*/, struct llama_sampler * /*dst*/) {
+}
+
 static struct llama_sampler_i llama_sampler_top_n_sigma_i = {
     /* .name              = */ llama_sampler_top_n_sigma_name,
     /* .accept            = */ nullptr,
@@ -3314,7 +3380,7 @@ static struct llama_sampler_i llama_sampler_top_n_sigma_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_top_n_sigma_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_top_n_sigma(float n) {
@@ -3649,6 +3715,16 @@ static void llama_sampler_dry_free(struct llama_sampler * smpl) {
     delete (llama_sampler_dry *) smpl->ctx;
 }
 
+// assignment reuses the destination's nodes and capacity, so a copy between samplers of one lineage does not allocate
+static void llama_sampler_dry_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    const auto * s = (const llama_sampler_dry *) src->ctx;
+    auto       * d = (llama_sampler_dry *) dst->ctx;
+    d->dry_processed_breakers = s->dry_processed_breakers;
+    d->dry_repeat_count       = s->dry_repeat_count;
+    d->dry_max_token_repeat   = s->dry_max_token_repeat;
+    d->last_tokens            = s->last_tokens;
+}
+
 static struct llama_sampler_i llama_sampler_dry_i = {
     /* .name              = */ llama_sampler_dry_name,
     /* .accept            = */ llama_sampler_dry_accept,
@@ -3661,7 +3737,7 @@ static struct llama_sampler_i llama_sampler_dry_i = {
     /* .backend_apply     = */ nullptr,
     /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
+    /* .copy_state        = */ llama_sampler_dry_copy_state,
 };
 
 struct llama_sampler * llama_sampler_init_dry(const struct llama_vocab * vocab, float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const char** seq_breakers, size_t num_breakers) {

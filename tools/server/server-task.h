@@ -148,6 +148,7 @@ struct task_result_state {
     std::vector<common_chat_msg_diff> diffs;
     common_chat_session chat_session; // owns all parsing for this generation
     common_chat_msg chat_msg;
+    common_chat_msg chat_msg_prev; // the message before the last update, kept so its buffers are reused
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
@@ -169,7 +170,7 @@ struct task_result_state {
     task_result_state(common_chat_session session = {});
 
     // parse partial tool calls and update the internal state
-    common_chat_msg update_chat_msg(
+    const common_chat_msg & update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
@@ -450,14 +451,40 @@ struct server_task_result {
         // only used by server_task_result_cmpl_*
     }
     virtual json to_json() = 0;
+
+    // [sse] appends the OpenAI chat stream events of this result to out, the bytes format_oai_sse(to_json()) gives,
+    // without building JSON. False when the result needs the JSON path (another format, logprobs, verbose)
+    virtual bool write_sse_oaicompat_chat(std::string & out) {
+        (void) out;
+        return false;
+    }
+
     virtual ~server_task_result() = default;
     virtual server_task_result * clone() const {
         GGML_ABORT("not implemented for this task type");
     }
+
+    // called when the last owner lets go; a type that keeps its objects for reuse takes this one back
+    virtual void recycle() {
+        delete this;
+    }
+};
+
+struct server_task_result_deleter {
+    server_task_result_deleter() = default;
+    // so a unique_ptr from make_unique converts
+    template <typename T>
+    server_task_result_deleter(const std::default_delete<T> &) noexcept {}
+
+    void operator()(server_task_result * r) const {
+        if (r) {
+            r->recycle();
+        }
+    }
 };
 
 // using shared_ptr for polymorphism of server_task_result
-using server_task_result_ptr = std::unique_ptr<server_task_result>;
+using server_task_result_ptr = std::unique_ptr<server_task_result, server_task_result_deleter>;
 
 struct completion_token_output {
     llama_token tok;
@@ -559,6 +586,8 @@ struct server_task_result_cmpl_final : server_task_result {
     json to_json_anthropic();
 
     json to_json_anthropic_stream();
+
+    bool write_sse_oaicompat_chat(std::string & out) override;
 };
 
 struct server_task_result_cmpl_partial : server_task_result {
@@ -609,6 +638,11 @@ struct server_task_result_cmpl_partial : server_task_result {
 
     virtual json to_json() override;
 
+    // [sse] one of these per streamed token and seat: they come from a free list and go back to it with their
+    // buffers, so a steady stream does not allocate them. A taken result starts out as a default-built one
+    static std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter> acquire();
+    void recycle() override;
+
     json to_json_non_oaicompat();
 
     json to_json_oaicompat();
@@ -620,6 +654,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     json to_json_oaicompat_asr();
 
     json to_json_anthropic();
+
+    bool write_sse_oaicompat_chat(std::string & out) override;
 };
 
 struct server_task_result_embd : server_task_result {

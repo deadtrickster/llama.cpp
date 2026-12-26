@@ -1,4 +1,5 @@
 #include "chat-peg-parser.h"
+#include "json-writer.h"
 
 #include "chat-auto-parser.h"
 #include "ggml.h"
@@ -69,10 +70,8 @@ static int json_brace_depth(const std::string & s) {
 
 // JSON-escape a string and return the inner content (without surrounding quotes).
 static std::string escape_json_string_inner(const std::string & s) {
-    std::string escaped = ordered_json(s).dump();
-    if (escaped.size() >= 2 && escaped.front() == '"' && escaped.back() == '"') {
-        return escaped.substr(1, escaped.size() - 2);
-    }
+    std::string escaped;
+    common_json_writer(escaped).str_strict(s, false);
     return escaped;
 }
 
@@ -81,10 +80,7 @@ static std::string escape_json_string_inner(const std::string & s) {
 // - {'key': 'value'} -> {"key": "value"}
 // - {'code': 'print(\'hello\')'} -> {"code": "print('hello')"}
 // - {'msg': 'He said "hi"'} -> {"msg": "He said \"hi\""}
-static std::string normalize_quotes_to_json(const std::string & input) {
-    std::string result;
-    result.reserve(input.size() + 16);  // May need extra space for escaping
-
+static void normalize_quotes_to_json_into(std::string & result, std::string_view input) {
     bool in_single_quoted = false;
     bool in_double_quoted = false;
 
@@ -133,7 +129,7 @@ static std::string normalize_quotes_to_json(const std::string & input) {
 
         // Models can emit raw control characters inside string literals; escape them to keep the JSON valid.
         if ((in_single_quoted || in_double_quoted) && static_cast<unsigned char>(c) < 0x20) {
-            result += escape_json_string_inner(std::string(1, c));
+            common_json_writer(result).str_strict(std::string_view(&input[i], 1), false);
             continue;
         }
 
@@ -187,7 +183,12 @@ static std::string normalize_quotes_to_json(const std::string & input) {
             result += c;
         }
     }
+}
 
+static std::string normalize_quotes_to_json(const std::string & input) {
+    std::string result;
+    result.reserve(input.size() + 16);  // May need extra space for escaping
+    normalize_quotes_to_json_into(result, input);
     return result;
 }
 
@@ -393,18 +394,22 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     }
 
     if (is_arg_name && current_tool) {
-        std::string arg_entry;
-        if (arg_count > 0) {
-            arg_entry = ",";
-        }
-        arg_entry += ordered_json(trim(node.text)).dump() + ":";
-        ++arg_count;
-
+        // written straight into the arguments; a name that does not escape leaves them as they were
         auto & target = args_target();
-        if (target.empty()) {
-            target = "{";
+        const size_t n0 = target.size();
+        try {
+            if (target.empty()) {
+                target = "{";
+            }
+            if (arg_count > 0) {
+                target += ",";
+            }
+            common_json_writer(target).str_strict(trim(node.text)).raw(":");
+        } catch (...) {
+            target.resize(n0);
+            throw;
         }
-        target += arg_entry;
+        ++arg_count;
     }
 
     if ((is_arg_value || is_arg_string_value) && current_tool) {
@@ -421,7 +426,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
                 value_to_add          = "\"";
                 closing_quote_pending = true;
             }
-            value_to_add += escape_json_string_inner(value_content);
+            common_json_writer(value_to_add).str_strict(value_content, false);
         } else if (!value_content.empty()) {
             // Pythonic scalars/containers -> JSON.
             value_to_add += normalize_container_value(value_content);
@@ -1245,5 +1250,338 @@ void common_chat_peg_minimax_m3_mapper::visit(const common_peg_ast_arena & arena
 
     for (auto child_id : node.children) {
         visit(arena, child_id);
+    }
+}
+
+// common_chat_peg_vm_mapper: common_chat_peg_mapper::map() and from_ast() over the vm's node chains
+
+#include "peg-vm.h"
+
+std::string & common_chat_peg_vm_mapper::args_target(common_chat_msg & msg) {
+    return (cur != CUR_NONE && !current(msg).name.empty()) ? current(msg).arguments : args_buffer;
+}
+
+void common_chat_peg_vm_mapper::set_tool_count(common_chat_msg & msg, size_t n) {
+    while (msg.tool_calls.size() > n) {
+        spare_calls.push_back(std::move(msg.tool_calls.back()));
+        msg.tool_calls.pop_back();
+    }
+    while (msg.tool_calls.size() < n) {
+        if (spare_calls.empty()) {
+            msg.tool_calls.emplace_back();
+        } else {
+            msg.tool_calls.push_back(std::move(spare_calls.back()));
+            spare_calls.pop_back();
+        }
+    }
+}
+
+void common_chat_peg_vm_mapper::push_pending(common_chat_msg & msg) {
+    if (n_tools >= msg.tool_calls.size()) {
+        set_tool_count(msg, n_tools + 1);
+    }
+    msg.tool_calls[n_tools] = pending;
+    n_tools++;
+}
+
+void common_chat_peg_vm_mapper::assign_msg(common_chat_msg & dst, const common_chat_msg & src) {
+    dst.role              = src.role;
+    dst.content           = src.content;
+    dst.content_parts     = src.content_parts;
+    dst.reasoning_content = src.reasoning_content;
+    dst.tool_name         = src.tool_name;
+    dst.tool_call_id      = src.tool_call_id;
+    dst.extra_json        = src.extra_json;
+    set_tool_count(dst, src.tool_calls.size());
+    for (size_t i = 0; i < src.tool_calls.size(); i++) {
+        dst.tool_calls[i] = src.tool_calls[i];
+    }
+}
+
+// the text of the node with every invalid run replaced by U+FFFD, as common_peg_ast_node::sanitized_text()
+static void vm_append_sanitized(std::string & out, const common_peg_vm & vm, const common_peg_vm_node & nd) {
+    std::string_view text;
+    if (nd.start < vm.text.size()) {
+        text = std::string_view(vm.text).substr(nd.start, nd.end - nd.start);
+    }
+    if (nd.iu_first == COMMON_PEG_VM_NONE) {
+        out.append(text);
+        return;
+    }
+    size_t seg_start = nd.start;
+    for (uint32_t k = nd.iu_first; k != COMMON_PEG_VM_NONE; k = vm.iu[k].next) {
+        const auto & inv = vm.iu[k];
+        out.append(text.data() + (seg_start - nd.start), inv.pos - seg_start);
+        out.append("\xEF\xBF\xBD");
+        seg_start = inv.pos + inv.len;
+        if (k == nd.iu_last) {
+            break;
+        }
+    }
+    out.append(text.data() + (seg_start - nd.start), nd.end - seg_start);
+}
+
+static std::string_view vm_text(const common_peg_vm & vm, const common_peg_vm_node & nd) {
+    if (nd.start < vm.text.size()) {
+        return std::string_view(vm.text).substr(nd.start, nd.end - nd.start);
+    }
+    return {};
+}
+
+void common_chat_peg_vm_mapper::map(const common_peg_arena & arena, const common_peg_vm & vm,
+                                    const common_peg_vm_result & res, common_chat_msg & msg) {
+    using B = common_chat_peg_builder;
+    if (effects_for != &arena || effects_size != arena.size()) {
+        static const std::pair<const char *, effect> by_tag[] = {
+            { B::REASONING, E_REASONING },         { B::CONTENT, E_CONTENT },
+            { B::TOOL_OPEN, E_TOOL_OPEN },         { B::TOOL_CLOSE, E_TOOL_CLOSE },
+            { B::TOOL_NAME, E_TOOL_NAME },         { B::TOOL_ID, E_TOOL_ID },
+            { B::TOOL_ARGS, E_TOOL_ARGS },         { B::TOOL_ARG_OPEN, E_ARG_OPEN },
+            { B::TOOL_ARG_CLOSE, E_ARG_CLOSE },    { B::TOOL_ARG_NAME, E_ARG_NAME },
+            { B::TOOL_ARG_VALUE, E_ARG_VALUE },    { B::TOOL_ARG_STRING_VALUE, E_ARG_STRING_VALUE },
+        };
+        effects.assign(arena.size(), E_NONE);
+        for (size_t i = 0; i < arena.size(); i++) {
+            if (const auto * t = std::get_if<common_peg_tag_parser>(&arena.get(i))) {
+                for (const auto & [name, e] : by_tag) {
+                    if (t->tag == name) {
+                        effects[i] = e;
+                        break;
+                    }
+                }
+            }
+        }
+        effects_for  = &arena;
+        effects_size = arena.size();
+    }
+
+    msg.role = "assistant";
+    msg.content.clear();
+    msg.content_parts.clear();
+    msg.reasoning_content.clear();
+    msg.tool_name.clear();
+    msg.tool_call_id.clear();
+    msg.extra_json.clear();
+
+    has_pending = false;
+    cur         = CUR_NONE;
+    arg_count   = 0;
+    closing_quote_pending = false;
+    args_buffer.clear();
+    n_tools = 0;
+
+    // pre-order, as common_peg_ast_arena::visit(): each entry is the next sibling to visit and the chain's last
+    walk.clear();
+    if (res.first != COMMON_PEG_VM_NONE) {
+        walk.push_back(res.first);
+        walk.push_back(res.last);
+    }
+    while (!walk.empty()) {
+        const uint32_t id   = walk[walk.size() - 2];
+        const uint32_t last = walk[walk.size() - 1];
+        if (id == last) {
+            walk.resize(walk.size() - 2);
+        } else {
+            walk[walk.size() - 2] = vm.nodes[id].next;
+        }
+        const auto & nd = vm.nodes[id];
+        if (nd.first != COMMON_PEG_VM_NONE) {
+            walk.push_back(nd.first);
+            walk.push_back(nd.last);
+        }
+        if (!nd.is_tag) {
+            continue;
+        }
+
+        switch ((effect) effects[nd.pid]) {
+            case E_NONE:
+                break;
+            case E_REASONING:
+                vm_append_sanitized(msg.reasoning_content, vm, nd);
+                break;
+            case E_CONTENT:
+                vm_append_sanitized(msg.content, vm, nd);
+                break;
+            case E_TOOL_OPEN:
+                pending.name.clear();
+                pending.arguments.clear();
+                pending.id.clear();
+                has_pending = true;
+                cur         = CUR_PENDING;
+                arg_count   = 0;
+                args_buffer.clear();
+                closing_quote_pending = false;
+                break;
+            case E_TOOL_ID:
+                if (cur != CUR_NONE) {
+                    scratch.clear();
+                    vm_append_sanitized(scratch, vm, nd);
+                    auto text = trim_trailing_space(scratch);
+                    if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+                        text = text.substr(1, text.size() - 2);
+                    }
+                    current(msg).id.assign(text);
+                }
+                break;
+            case E_TOOL_NAME:
+                if (cur != CUR_NONE) {
+                    auto & tool = current(msg);
+                    tool.name.assign(trim_trailing_space(vm_text(vm, nd)));
+                    if (!args_buffer.empty()) {
+                        tool.arguments = args_buffer;
+                        args_buffer.clear();
+                    } else if (tool.arguments.empty()) {
+                        tool.arguments = "{";
+                    }
+                    if (has_pending) {
+                        push_pending(msg);
+                        has_pending = false;
+                        cur         = (int) n_tools - 1;
+                    }
+                }
+                break;
+            case E_TOOL_ARGS:
+                if (cur != CUR_NONE) {
+                    auto text = trim_trailing_space(vm_text(vm, nd));
+                    if (!text.empty() && text.front() == '{') {
+                        args_target(msg).assign(text);
+                    }
+                }
+                break;
+            case E_ARG_OPEN:
+                closing_quote_pending = false;
+                break;
+            case E_ARG_NAME:
+                if (cur != CUR_NONE) {
+                    // a throw fails the whole parse, the msg is not used then
+                    auto & target = args_target(msg);
+                    if (target.empty()) {
+                        target = "{";
+                    }
+                    if (arg_count > 0) {
+                        target += ",";
+                    }
+                    common_json_writer(target).str_strict(trim(vm_text(vm, nd))).raw(":");
+                    ++arg_count;
+                }
+                break;
+            case E_ARG_VALUE:
+            case E_ARG_STRING_VALUE:
+                if (cur != CUR_NONE && effects[nd.pid] == E_ARG_STRING_VALUE && nd.iu_first == COMMON_PEG_VM_NONE &&
+                    nd.start < vm.text.size() && nd.end - nd.start >= 64) {
+                    escaped_value * e = nullptr;
+                    for (auto & c : escaped) {
+                        if (c.pid == nd.pid && c.start == nd.start && c.end <= nd.end) {
+                            e = &c;
+                            break;
+                        }
+                    }
+                    if (e == nullptr) {
+                        e = &escaped[0];
+                        for (auto & c : escaped) {
+                            if (c.used < e->used) {
+                                e = &c;
+                            }
+                        }
+                        e->pid   = nd.pid;
+                        e->start = nd.start;
+                        e->end   = nd.start;
+                        e->out.clear();
+                    }
+                    bool ok = true;
+                    try {
+                        common_json_writer(e->out).str_strict(
+                            std::string_view(vm.text).substr(e->end, nd.end - e->end), false);
+                    } catch (...) {
+                        // the error names a position in the whole value, that is the general path's
+                        e->pid = UINT32_MAX;
+                        ok     = false;
+                    }
+                    if (ok) {
+                        e->end  = nd.end;
+                        e->used = ++escaped_clock;
+                        auto & target = args_target(msg);
+                        if (!closing_quote_pending) {
+                            target += "\"";
+                            closing_quote_pending = true;
+                        }
+                        target.append(e->out);
+                        break;
+                    }
+                }
+                if (cur != CUR_NONE) {
+                    const bool is_string = effects[nd.pid] == E_ARG_STRING_VALUE;
+                    scratch.clear();
+                    vm_append_sanitized(scratch, vm, nd);
+                    auto & target = args_target(msg);
+                    if (scratch.empty() && is_string) {
+                        target += "\"";
+                        closing_quote_pending = true;
+                    } else if (!scratch.empty() && is_string) {
+                        if (!closing_quote_pending) {
+                            target += "\"";
+                            closing_quote_pending = true;
+                        }
+                        common_json_writer(target).str_strict(scratch, false);
+                    } else if (!scratch.empty()) {
+                        normalize_quotes_to_json_into(target, scratch);
+                    }
+                }
+                break;
+            case E_ARG_CLOSE:
+                if (cur != CUR_NONE && closing_quote_pending) {
+                    args_target(msg) += "\"";
+                    closing_quote_pending = false;
+                }
+                break;
+            case E_TOOL_CLOSE:
+                if (cur != CUR_NONE) {
+                    auto & tool = current(msg);
+                    if (tool.name.empty() && !args_buffer.empty()) {
+                        tool.arguments = args_buffer;
+                        args_buffer.clear();
+                    }
+                    if (closing_quote_pending) {
+                        tool.arguments += "\"";
+                        closing_quote_pending = false;
+                    }
+                    for (int d = json_brace_depth(tool.arguments); d > 0; d--) {
+                        tool.arguments += "}";
+                    }
+                    if (has_pending) {
+                        if (!tool.name.empty()) {
+                            push_pending(msg);
+                        }
+                        has_pending = false;
+                        cur         = CUR_NONE;
+                    }
+                }
+                break;
+        }
+    }
+
+    if (has_pending && !pending.name.empty()) {
+        if (!args_buffer.empty()) {
+            pending.arguments = args_buffer;
+        }
+        if (closing_quote_pending && !pending.arguments.empty()) {
+            pending.arguments += "\"";
+        }
+        push_pending(msg);
+        has_pending = false;
+    }
+    set_tool_count(msg, n_tools);
+
+    if (!msg.reasoning_content.empty()) {
+        bool all_whitespace = true;
+        for (char c : msg.reasoning_content) {
+            if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+                all_whitespace = false;
+                break;
+            }
+        }
+        if (all_whitespace) {
+            msg.reasoning_content.clear();
+        }
     }
 }

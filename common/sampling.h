@@ -49,6 +49,12 @@ void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
 
+// a snapshot kept inside the sampler, for the speculative verify step: save copies the state into it (cloned on the
+// first save), restore copies it back. After the first save neither allocates, as long as every sampler in the
+// chain has a copy_state
+void common_sampler_save   (struct common_sampler * gsmpl);
+void common_sampler_restore(struct common_sampler * gsmpl);
+
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
 
