@@ -7,10 +7,12 @@
 #include "server-common.h"
 #include "chat.h"
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 struct server_delta_record {
@@ -66,10 +68,10 @@ struct server_delta_store {
 };
 
 // one past the last byte of the last element of the top-level array `key` of a JSON object, npos when there is none
-size_t server_delta_array_end(const std::string & body, const char * key = "messages");
+size_t server_delta_array_end(std::string_view body, const char * key = "messages");
 
 // sha256 hex of the body through the last element of `messages`, empty when there is none
-std::string server_delta_body_hash(const std::string & body);
+std::string server_delta_body_hash(std::string_view body);
 
 // the render inputs other than the messages, as one comparable string
 std::string server_delta_params_key(const common_chat_templates_inputs & in);
@@ -90,16 +92,33 @@ server_delta_window server_delta_select_window(const json & msgs);
 // the prompt the chat path tokenizes: the session's parts, or one part with --chat-input-special
 common_chat_prompt server_delta_chat_prompt(const common_chat_session & session, bool single);
 
-// a record for a full request. tokens/part_ntok come from tokenize_chat_parts() of prompt
+// a record for a full request, from the window of its history. With part_ntok (tokenize_chat_parts() of prompt) the
+// seam is counted from the front; without, from the end, so prompt may hold stubs anywhere before its last messages
+server_delta_record_ptr server_delta_record_full(
+        const llama_vocab *           vocab,
+        const common_chat_session &   session,
+        const common_chat_prompt &    prompt,
+        bool                          single,
+        const server_delta_window &   win,
+        size_t                        n_hist,
+        const llama_tokens &          tokens,
+        const std::vector<size_t> *   part_ntok,
+        const common_chat_msg_spans & spans,
+        std::string &                 why);
+
+// the same from the parsed messages
 server_delta_record_ptr server_delta_record_full(
         const llama_vocab *          vocab,
         const common_chat_session &  session,
-        const common_chat_prompt &   prompt,   // the parts the tokens came from: session.prompt(), or one part when single
+        const common_chat_prompt &   prompt,
         bool                         single,
         const json &                 messages,
         const llama_tokens &         tokens,
         const std::vector<size_t> &  part_ntok,
         std::string &                why);
+
+// the window of a body's history from its bytes: only the window's messages are parsed. false on media or no messages
+bool server_delta_window_from_body(std::string_view body, server_delta_window & win, size_t & n_hist);
 
 struct server_delta_compose {
     std::string  refuse;    // empty, or the 409 reason
@@ -121,9 +140,8 @@ server_delta_compose server_delta_compose_prompt(
 
 // what a chat request hands handle_completions_impl when the delta path made its prompt
 struct server_delta_req {
-    bool          has_tokens = false;
-    server_tokens tokens;
     std::string   cmpl_id;
     std::shared_ptr<json> state; // delta_state of the final chunk; prefilled/reused are filled in from the result
     std::map<std::string, std::string> headers;
+    std::function<void()> after_post; // runs once the prompt is queued
 };

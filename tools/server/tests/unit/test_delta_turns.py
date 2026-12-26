@@ -54,7 +54,8 @@ def make_server(tmp_path, *, slots: int = 1, cache_ram: int = 256, disk: bool = 
     sp.extra_args = ["--override-kv", f"{arch}.context_length=int:{n_ctx}"] + (["--delta-turns"] if delta else ["--no-delta-turns"])
     sp.extra_args += os.environ.get("DELTA_TEST_ARGS", "").split()
     sp.log_path = str(tmp_path / "server.log")
-    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_DELTA_VERIFY": "1", **(extra_env or {})}
+    more = dict(kv.split("=", 1) for kv in os.environ.get("DELTA_TEST_ENV", "").split())
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_DELTA_VERIFY": "1", **more, **(extra_env or {})}
     return sp
 
 
