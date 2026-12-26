@@ -255,6 +255,7 @@ static void run_stream(const recorded_stream & rs, size_t index, bool include_us
 // common_json_writer against dump_safe() on random values
 static void test_writer_fuzz() {
     std::mt19937_64 rng(42);
+    int n_strict_err = 0;
     const char alphabet[] = "ab\"\\/\b\f\n\r\t\x01\x1f\x7f \xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\xff\xfe\xc0\x80\xed\xa0\x80";
     std::string got;
     for (int it = 0; it < 200000; ++it) {
@@ -274,6 +275,27 @@ static void test_writer_fuzz() {
             fprintf(stderr, "string %d differs\n  want %s\n  got  %s\n", it, want.c_str(), got.c_str());
             abort();
         }
+        // strict: the same text, or the same error, as dump()
+        std::string want_strict;
+        std::string err_want;
+        std::string err_got;
+        try {
+            want_strict = common_json(common_json_value(s)).dump();
+        } catch (const common_json_error & e) {
+            err_want = e.what();
+        }
+        got = "x";
+        try {
+            common_json_writer(got).str_strict(s);
+        } catch (const common_json_error & e) {
+            err_got = e.what();
+        }
+        if (err_want != err_got || (err_want.empty() && got != "x" + want_strict) || (!err_want.empty() && got != "x")) {
+            fprintf(stderr, "strict string %d differs\n  want %s|%s\n  got  %s|%s\n", it, want_strict.c_str(), err_want.c_str(),
+                    got.c_str(), err_got.c_str());
+            abort();
+        }
+        n_strict_err += !err_want.empty();
     }
     for (int it = 0; it < 200000; ++it) {
         double v;
@@ -301,7 +323,8 @@ static void test_writer_fuzz() {
         common_json_writer(got).u64((uint64_t) v);
         assert(got == common_json(common_json_value((uint64_t) v)).dump_safe());
     }
-    printf("writer: 200000 strings, 200000 doubles and the integer limits match dump_safe()\n");
+    printf("writer: 200000 strings (%d bad UTF-8 errors in strict mode), 200000 doubles and the integer limits match dump_safe() and dump()\n", n_strict_err);
+    assert(n_strict_err > 1000);
 }
 
 // a warm buffer takes another chunk without allocating

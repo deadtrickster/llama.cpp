@@ -1,6 +1,7 @@
 #include "json-writer.h"
 
 #include "ggml.h"
+#include "json.h"
 
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
@@ -37,11 +38,23 @@ static uint8_t utf8_decode(uint8_t & state, uint32_t & codep, uint8_t byte) {
     return state;
 }
 
-// nlohmann's dump_escaped(s, ensure_ascii = false) with error_handler_t::replace. Its output buffer is only flushed at
-// an accepted code point, so rewinding to the last accept within the output string is the same rewind
-common_json_writer & common_json_writer::str(std::string_view s) {
-    out += '"';
+static void throw_utf8_error(const char * what, size_t index, bool has_index, uint8_t byte) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string msg = "[json.exception.type_error.316] ";
+    msg += what;
+    if (has_index) {
+        msg += std::to_string(index);
+        msg += ": 0x";
+    }
+    msg += hex[byte >> 4];
+    msg += hex[byte & 15];
+    throw common_json_error(msg);
+}
 
+// nlohmann's dump_escaped(s, ensure_ascii = false) with error_handler_t::replace, or with error_handler_t::strict for
+// str_strict(). Its output buffer is only flushed at an accepted code point, so rewinding to the last accept within
+// the output string is the same rewind
+static void escape(std::string & out, std::string_view s, bool strict) {
     uint32_t codepoint = 0;
     uint8_t  state     = UTF8_ACCEPT;
     size_t   last_accept    = out.size();
@@ -77,6 +90,9 @@ common_json_writer & common_json_writer::str(std::string_view s) {
                 }
             case UTF8_REJECT:
                 {
+                    if (strict) {
+                        throw_utf8_error("invalid UTF-8 byte at index ", i, true, byte);
+                    }
                     // the byte may be fine on its own, only not after the bytes before it: read it again
                     if (undumped_chars > 0) {
                         --i;
@@ -100,11 +116,36 @@ common_json_writer & common_json_writer::str(std::string_view s) {
 
     if (state != UTF8_ACCEPT) {
         // the string ended inside a code point
+        if (strict) {
+            throw_utf8_error("incomplete UTF-8 string; last byte: 0x", 0, false, (uint8_t) s.back());
+        }
         out.resize(last_accept);
         out += "\xEF\xBF\xBD";
     }
+}
 
+common_json_writer & common_json_writer::str(std::string_view s) {
     out += '"';
+    escape(out, s, false);
+    out += '"';
+    return *this;
+}
+
+common_json_writer & common_json_writer::str_strict(std::string_view s, bool quotes) {
+    // nothing of a string that throws is left in the buffer
+    const size_t n0 = out.size();
+    try {
+        if (quotes) {
+            out += '"';
+        }
+        escape(out, s, true);
+        if (quotes) {
+            out += '"';
+        }
+    } catch (...) {
+        out.resize(n0);
+        throw;
+    }
     return *this;
 }
 

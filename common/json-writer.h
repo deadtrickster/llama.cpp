@@ -14,6 +14,10 @@ struct common_json_writer {
 
     common_json_writer & raw(std::string_view s) { out.append(s.data(), s.size()); return *this; }
     common_json_writer & str(std::string_view s);
+
+    // what common_json::dump() gives instead: bad UTF-8 throws common_json_error with the same message.
+    // with quotes = false only the escaped body is written
+    common_json_writer & str_strict(std::string_view s, bool quotes = true);
     common_json_writer & i64(int64_t v);
     common_json_writer & u64(uint64_t v);
     common_json_writer & f64(double v);
