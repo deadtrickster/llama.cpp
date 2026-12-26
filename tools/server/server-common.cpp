@@ -803,6 +803,15 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+void server_tokens::get_text_tokens(llama_tokens & out) const {
+    out.clear();
+    for (llama_token t : tokens) {
+        if (t != LLAMA_TOKEN_NULL) {
+            out.push_back(t);
+        }
+    }
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     // this cannot keep map_idx_to_media in sync, so the prompt must hold no media
     // note: the cache reuse loop calls this for text-only prompts on a multimodal server
