@@ -1688,6 +1688,13 @@ bool llama_context::compute_size_at(uint32_t n_seqs, std::vector<size_t> & sizes
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
                 sizes[i] = std::max(sizes_pp[i], sizes_tg[i]);
             }
+            if (getenv("LLAMA_SEQ_COST_DEBUG")) {
+                for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                    LLAMA_LOG_WARN("%s: [seq-cost] n_seqs %u %s: pp %.1f MiB, tg %.1f MiB, reserved now %.1f MiB\n", __func__, n_seqs,
+                            ggml_backend_buft_name(backend_buft[i]), sizes_pp[i] / 1048576.0, sizes_tg[i] / 1048576.0,
+                            backend_buf_exp_size[i] / 1048576.0);
+                }
+            }
         }
     } catch (const std::exception & e) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
@@ -1724,6 +1731,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::seq_max_cost(uint32_
     }
 
     res = memory->seq_max_cost(n_seq_max_new);
+    if (getenv("LLAMA_SEQ_COST_DEBUG")) {
+        for (const auto & [buft, b] : res) {
+            LLAMA_LOG_WARN("%s: [seq-cost] memory part for %u -> %u: %s %.1f MiB\n", __func__, n_seq_max_cur, n_seq_max_new,
+                    ggml_backend_buft_name(buft), b / 1048576.0);
+        }
+    }
 
     if (n_seq_max_cur >= 2 && !model.no_alloc()) {
         // the marginal compute cost is measured between two dry runs at the current ceiling and one below; the
