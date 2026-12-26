@@ -522,8 +522,10 @@ llama_context::llama_context(
         if (mask && !((atoi(mask) >> (int) cparams.ctx_type) & 1)) {
             gf_res_width_max = 0;
         }
+        // the default holds every (n_outputs <= n_tokens, n_tokens) key of a graph type, so nothing is evicted
         const char * cap = getenv("LLAMA_GRAPH_WIDTH_CACHE_MAX");
-        gf_res_width_cap = cap ? (size_t) std::max(0, atoi(cap)) : 16;
+        const size_t n_keys = (size_t) gf_res_width_max * (gf_res_width_max + 3) / 2;
+        gf_res_width_cap = cap ? (size_t) std::max(0, atoi(cap)) : std::max<size_t>(48, n_keys);
         if (gf_res_width_cap == 1) {
             gf_res_width_cap = 2;
         }
@@ -2809,8 +2811,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         kept.last_used = ++gf_res_width_tick;
         if (!kept.res) {
             kept.res = std::make_unique<llm_graph_result>(graph_max_nodes());
+            // a small hash set to start: the scheduler grows it to the graphs this key holds
             kept.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-                    graph_max_nodes(), false, cparams.op_offload));
+                    256, false, cparams.op_offload));
             ggml_backend_sched_set_copy_callback(kept.sched.get(), sched_copy_experts, this);
             ggml_backend_sched_set_realloc_callback(kept.sched.get(), sched_graph_realloc, this);
         }
