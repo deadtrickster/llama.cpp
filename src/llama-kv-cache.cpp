@@ -2441,7 +2441,7 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
-// LLAMA_DECODE_PAD=<cells>: n_kv of ubatches of <= 8 tokens (decode, verify, draft) is padded to this multiple of 256,
+// LLAMA_DECODE_PAD=<cells>: n_kv of decode ubatches (decode, verify, draft) is padded to this multiple of 256,
 // so their graphs keep their shapes, and their captured device graphs, for that many cells instead of 256
 uint32_t llama_kv_decode_pad() {
     static const uint32_t pad = [] {
