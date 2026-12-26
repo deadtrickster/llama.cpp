@@ -3285,7 +3285,8 @@ struct state_buf_pool {
         std::vector<int32_t> top_start;           // its first granule
         std::array<int32_t, 40> head;
         size_t used = 0;
-        size_t n_fallback = 0;
+        size_t n_fallback = 0;   // requests the arena could not place
+        size_t n_refused  = 0;   // of those, refused outright (strict): the caller's "not now"
 
         bool contains(const uint8_t * p) const { return base != nullptr && p >= base && p < base + n_g * G; }
 
@@ -3373,6 +3374,12 @@ struct state_buf_pool {
         }
     } arena;
     std::once_flag arena_once;
+    // LLAMA_STATE_BUF_ARENA_STRICT=1: a request the arena cannot place is refused (common_state_buf_full) instead
+    // of mapped; the server turns it into "not now" (a skipped checkpoint, a deferred write or restore)
+    const bool arena_strict = [] {
+        const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_STRICT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
 
     void arena_init() {
         std::call_once(arena_once, [this] {
@@ -3410,6 +3417,10 @@ struct state_buf_pool {
                 return a;
             }
             arena.n_fallback++;
+            if (arena_strict) {
+                arena.n_refused++;
+                return nullptr;
+            }
         }
         const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
         const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
@@ -3682,6 +3693,9 @@ void common_state_buf::resize(size_t n, bool pin) {
     size_t cap = 0;
     bool pinned = false;
     uint8_t * mem = pool().take(n, cap, pin, pinned);
+    if (!mem && pool().arena_strict && pool().arena.base != nullptr) {
+        throw common_state_buf_full(n);
+    }
     if (!mem) {
         // size classes: 2 MiB granules, then eight classes per power of two (at most 1/8 over the request), so
         // every request of a class fits every slab of it and the pool's slabs are reused instead of re-mapped

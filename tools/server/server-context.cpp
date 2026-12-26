@@ -2549,16 +2549,28 @@ private:
                 }
                 auto & cur = *it->ckpt;
                 const bool taken = ok && llama_snapshot_taken(ctx_tgt, i++);
+                bool filled = false;
                 if (taken) {
-                    llama_snapshot_select(ctx_tgt, i - 1);
-                    cur.update_tgt(ctx_tgt, slot.seq_id, flags);
-                    llama_snapshot_select(ctx_tgt, -1);
-                    if (ctx_dft != nullptr) {
-                        llama_snapshot_pos(ctx_dft, it->pos);
-                        cur.update_dft(ctx_dft, slot.seq_id, flags);
-                        llama_snapshot_pos(ctx_dft, -1);
+                    // [arena] no room for the copy now: the checkpoint is dropped like one the decode did not take
+                    try {
+                        llama_snapshot_select(ctx_tgt, i - 1);
+                        cur.update_tgt(ctx_tgt, slot.seq_id, flags);
+                        llama_snapshot_select(ctx_tgt, -1);
+                        if (ctx_dft != nullptr) {
+                            llama_snapshot_pos(ctx_dft, it->pos);
+                            cur.update_dft(ctx_dft, slot.seq_id, flags);
+                            llama_snapshot_pos(ctx_dft, -1);
+                        }
+                        common_speculative_get_state_row(spec.get(), slot.seq_id, it->row - off, cur.data_spec);
+                        filled = true;
+                    } catch (const common_state_buf_full &) {
+                        llama_snapshot_select(ctx_tgt, -1);
+                        if (ctx_dft != nullptr) {
+                            llama_snapshot_pos(ctx_dft, -1);
+                        }
                     }
-                    common_speculative_get_state_row(spec.get(), slot.seq_id, it->row - off, cur.data_spec);
+                }
+                if (filled) {
                     ckpt_dump(cur);
                     SLT_TRC(slot, "filled context checkpoint at n_tokens = %" PRId64 " from an in-pass snapshot (%.3f MiB)\n",
                             cur.n_tokens, (float) cur.size() / 1024 / 1024);
@@ -5023,24 +5035,37 @@ private:
     }
 
     // the disk move when it is possible, the host copy otherwise
-    void seq_move_out(server_sequence & s) {
-        if (!seq_move_to_disk(s)) {
-            seq_offload(s);
+    // false: neither was possible now, and the sequence is still resident under its id
+    bool seq_move_out(server_sequence & s) {
+        if (seq_move_to_disk(s)) {
+            return true;
         }
+        return seq_offload(s);
     }
 
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
-    void seq_offload(server_sequence & s) {
+    bool seq_offload(server_sequence & s) {
         GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
 
         const size_t sz_tgt =           llama_state_seq_get_size_ext(ctx_tgt, s.seq_id, state_flags(params_base));
         const size_t sz_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, s.seq_id, state_flags(params_base)) : 0;
 
-        s.data_tgt.resize(sz_tgt);
+        // [arena] no room for the copy: the sequence stays resident under its id, and the caller waits
+        try {
+            s.data_tgt.resize(sz_tgt);
+            if (sz_dft > 0) {
+                s.data_dft.resize(sz_dft);
+            }
+        } catch (const common_state_buf_full &) {
+            s.data_tgt = common_state_buf();
+            s.data_dft = common_state_buf();
+            SRV_WRN("[arena] no room to copy sequence %d (%.1f MiB) now: it stays resident\n", s.seq_id,
+                    (sz_tgt + sz_dft) / 1048576.0);
+            return false;
+        }
         llama_state_seq_get_data_ext(ctx_tgt, s.data_tgt.data(), sz_tgt, s.seq_id, state_flags(params_base));
         if (sz_dft > 0) {
-            s.data_dft.resize(sz_dft);
             llama_state_seq_get_data_ext(ctx_dft, s.data_dft.data(), sz_dft, s.seq_id, state_flags(params_base));
         }
 
@@ -5079,6 +5104,7 @@ private:
         s.seq_id = -1;
 
         pool_suspend_settle();
+        return true;
     }
 
     // [host-ram] rung 2: a suspended generation's copy is the largest class with no ceiling of its own, and it is
@@ -5192,13 +5218,19 @@ private:
                 return SEQ_CACHE_GROUPED;
             }
 
-            if (st.data.main.size() > 0) {
-                s.data_tgt.resize(st.data.main.size());
-                std::memcpy(s.data_tgt.data(), st.data.main.data(), st.data.main.size());
-            }
-            if (st.data.drft.size() > 0) {
-                s.data_dft.resize(st.data.drft.size());
-                std::memcpy(s.data_dft.data(), st.data.drft.data(), st.data.drft.size());
+            try {
+                if (st.data.main.size() > 0) {
+                    s.data_tgt.resize(st.data.main.size());
+                    std::memcpy(s.data_tgt.data(), st.data.main.data(), st.data.main.size());
+                }
+                if (st.data.drft.size() > 0) {
+                    s.data_dft.resize(st.data.drft.size());
+                    std::memcpy(s.data_dft.data(), st.data.drft.data(), st.data.drft.size());
+                }
+            } catch (const common_state_buf_full &) {
+                s.data_tgt = common_state_buf();
+                s.data_dft = common_state_buf();
+                return SEQ_CACHE_TRANSIENT;   // [arena] no room now: the resume pass retries
             }
 
             bytes_in = s.data_tgt.size() + s.data_dft.size();
@@ -6305,8 +6337,9 @@ private:
                 // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over
                 pool_suspend_admit(*cands.front(), "a sequence id for another conversation");
                 id = cands.front()->seq_id;
-                seq_move_out(*cands.front());
-                return id;
+                if (seq_move_out(*cands.front())) {
+                    return id;
+                }
             }
         }
 
@@ -6578,9 +6611,7 @@ private:
         // places --pool-suspend-host-max-mib applies
         pool_suspend_admit(*cands.front(), "a yielded generation giving its cells up");
 
-        seq_move_out(*cands.front());
-
-        return true;
+        return seq_move_out(*cands.front());
     }
 
     // the cells the sequences with an id occupy: one per token under --kv-unified, where the pool is one span
@@ -6923,7 +6954,10 @@ private:
             return false;
         }
 
-        seq_move_out(*s);
+        // [arena] no room to move it now: the seat is given up zero-copy, the sequence stays resident, no room made
+        if (!seq_move_out(*s)) {
+            return false;
+        }
 
         SRV_DBG("%s", "__TEST_TAG_POOL_SUSPEND_FOR_ROOM__\n");
 
@@ -7073,7 +7107,9 @@ private:
         server_sequence * s = slot.seq;
         const bool released = slot.seat_release();
         GGML_ASSERT(released);
-        seq_move_out(*s);
+        if (!seq_move_out(*s)) {
+            return false;   // [arena] parked zero-copy and still resident: no room was made
+        }
 
         SRV_DBG("%s", parking ? "__TEST_TAG_POOL_PARK_PREFILL__\n" : "__TEST_TAG_POOL_SUSPEND__\n");
         return true;
@@ -9400,10 +9436,16 @@ private:
         if (snap_row >= 0) {
             slot.snap_pending.push_back({ ckpt, pos_max, snap_row });
         } else {
-            cur.update_tgt(ctx_tgt, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-            cur.update_dft(ctx_dft, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-            // stash the draft's speculative state with the checkpoint
-            common_speculative_get_state(spec.get(), slot.seq_id, cur.data_spec);
+            try {
+                cur.update_tgt(ctx_tgt, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                cur.update_dft(ctx_dft, slot.seq_id, state_flags(params_base, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                // stash the draft's speculative state with the checkpoint
+                common_speculative_get_state(spec.get(), slot.seq_id, cur.data_spec);
+            } catch (const common_state_buf_full &) {
+                // [arena] no room for it now: this depth has no checkpoint, a rollback below it re-prefills
+                SLT_WRN(slot, "no room in the state arena for a context checkpoint at n_tokens = %" PRId64 ", skipped\n", cur.n_tokens);
+                return;
+            }
             ckpt_dump(cur);
         }
 
@@ -12962,7 +13004,14 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    // [arena] no room for the rollback point: this step verifies no draft
+                    try {
+                        ckpt.update_tgt(ctx_tgt, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    } catch (const common_state_buf_full &) {
+                        SLT_WRN(slot, "%s", "no room in the state arena for the speculative checkpoint, drafting off this step\n");
+                        draft.clear();
+                        return;
+                    }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -12974,7 +13023,13 @@ private:
                 }
 
                 if (use_ckpt_dft) {
-                    ckpt.update_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    try {
+                        ckpt.update_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    } catch (const common_state_buf_full &) {
+                        SLT_WRN(slot, "%s", "no room in the state arena for the draft checkpoint, drafting off this step\n");
+                        draft.clear();
+                        return;
+                    }
                 }
             }
         });
