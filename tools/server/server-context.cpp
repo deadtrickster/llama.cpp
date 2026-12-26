@@ -10871,13 +10871,16 @@ private:
 
     // [rt-sched] the plan for the batch about to be built. A rebuild after an empty fast step keeps the sets
     // and runs them all, so the tick is never empty while slow work could run
+    std::vector<server_rt_seq> rt_seqs_buf; // rt_plan_tick's sequences, kept for their capacity
+
     void rt_plan_tick() {
         if (rt_force_all) {
             rt_plan.kind = RT_FULL;
             rt_plan.why  = RT_WHY_FORCE;
             return;
         }
-        std::vector<server_rt_seq> seqs;
+        auto & seqs = rt_seqs_buf;
+        seqs.clear();
         for (const auto & slot : slots) {
             if (!slot.is_processing() || !slot.task || slot.pool_waiting ||
                     slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME ||
@@ -10897,7 +10900,7 @@ private:
             q.n_gen   = gen ? (int64_t) slot.stats.n_gen : 0;
             seqs.push_back(q);
         }
-        rt_plan = rt_sched.plan(ggml_time_us(), seqs, (int) slots.size());
+        rt_sched.plan_into(ggml_time_us(), seqs, (int) slots.size(), rt_plan);
         if (rt_trace) {
             rt_trace_begin();
         }

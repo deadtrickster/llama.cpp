@@ -67,6 +67,9 @@ struct server_rt_sched {
     // once per tick before the batch is built: emissions since the last tick are booked first
     server_rt_plan plan(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots);
 
+    // the same, written into res: its slow set keeps its capacity across ticks
+    void plan_into(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots, server_rt_plan & res);
+
     // once per tick after it ran: what the batch actually held and how long the tick took
     void observe(server_rt_kind kind, bool split, int64_t dt_us);
 
@@ -104,6 +107,8 @@ private:
 
     // an episode is one membership of the fast and slow sets; step prices are measured per episode
     std::vector<int64_t> ep_sig;
+    std::vector<int64_t> sig_buf;               // plan_into's scratch, kept for its capacity
+    mutable std::vector<float> sum_itl, sum_gap; // summarize's scratch, kept for its capacity
     // the median of the last few priced steps: one step stalled by another process must not decide a split
     struct price {
         static constexpr int N = 7;
