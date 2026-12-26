@@ -518,6 +518,9 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
     uint32_t pad         = 64; // the pool count is padded to a multiple of this, see kpool_pad
     uint32_t n_pool_cap  = 0;  // the reserved pool count, which a size of LLAMA_DECODE_PAD_GEOM never exceeds; 0 = none
+
+    // the pool count of the graph: padded, and never past the count the reserve sized
+    uint32_t n_pool_graph() const;
 };
 
 namespace {
@@ -527,11 +530,6 @@ uint32_t kpool_pad(uint32_t n_pool, uint32_t pad = 64) {
     return std::max<uint32_t>(pad, GGML_PAD(n_pool + 1, pad));
 }
 
-// The pool count of the graph: padded, and never past the count the reserve sized.
-uint32_t kpool_count(const llama_memory_hybrid_idx_context::kpool_state & st) {
-    const uint32_t n = kpool_pad(st.n_pool_ub, st.pad);
-    return st.n_pool_cap > 0 ? std::min(n, st.n_pool_cap) : n;
-}
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
 // In order mode the rank alone places a token: cells sharing a position (M-RoPE images) have distinct ranks.
@@ -540,6 +538,11 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
     return it != cells.end() && it->second == cell && it->first == pos ? it - cells.begin() : -1;
 }
 
+}
+
+uint32_t llama_memory_hybrid_idx_context::kpool_state::n_pool_graph() const {
+    const uint32_t n = kpool_pad(n_pool_ub, pad);
+    return n_pool_cap > 0 ? std::min(n, n_pool_cap) : n;
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
@@ -1012,7 +1015,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_count(kpool_cur());
+    return kpool_cur().n_pool_graph();
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -1046,7 +1049,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_count(st));
+    GGML_ASSERT(n_pool == st.n_pool_graph());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
