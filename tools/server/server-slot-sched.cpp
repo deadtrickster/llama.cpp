@@ -6507,7 +6507,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             // first groups already are, and the rest arrive while the earlier ones install. A group that cannot be read
             // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
             size_t            i = 0;
-            cache_group_bytes buf;
+            cache_group_view  buf;
             std::string       why;
 
             // [shard] sliced, the loop does not wait for a group still on its way: the next pass installs it
@@ -6671,7 +6671,7 @@ bool server_prompt_cache::install_step(l2_install_job & job, const int64_t * dea
             while (job.draft_ok && job.next_dft < job.it->draft_groups.size()) {
                 if (job.rows_dft != nullptr && job.rows_dft->started()) {
                     size_t            i = 0;
-                    cache_group_bytes buf;
+                    cache_group_view  buf;
                     std::string       why;
 
                     if (deadline_us != nullptr && !job.rows_dft->wait_ready(200)) {
@@ -7041,7 +7041,7 @@ bool server_prompt_cache::install_groups(std::list<server_prompt_cache_state>::i
         // stops the stream at its turn, so nothing past the hole is installed and the rollback empties the sequence
         for (;;) {
             size_t            i = 0;
-            cache_group_bytes buf;
+            cache_group_view  buf;
             std::string       why;
 
             if (!pre->next(i, buf, why)) {

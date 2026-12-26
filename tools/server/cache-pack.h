@@ -94,6 +94,52 @@ struct cache_pack_stats {
     bool   punch_supported = true;
 };
 
+// aligned buffers for group reads, kept between restores: every group of a model has one of a few sizes, so a
+// restore storm reuses what the last one freed instead of churning the heap. Reuse is best fit and only up to
+// 1/8 over the request, so a small read never pins a big buffer; the idle bytes are capped, not the count
+class cache_buf_pool {
+public:
+    // `max_idle_bytes` 0: nothing is kept, every buffer goes back to the heap
+    explicit cache_buf_pool(size_t max_idle_bytes);
+    ~cache_buf_pool();
+
+    cache_buf_pool(const cache_buf_pool &) = delete;
+    cache_buf_pool & operator=(const cache_buf_pool &) = delete;
+
+    // the process's pool, capped by LLAMA_SERVER_L2_BUF_POOL_MIB. Never destroyed: a store may free into it at exit
+    static cache_buf_pool & shared();
+
+    // at least `cap` bytes, ALIGN aligned; `got` is the real capacity. nullptr when the allocation failed
+    uint8_t * acquire(size_t cap, size_t & got);
+    void      give_back(uint8_t * p, size_t cap);
+
+    // what a fresh allocation is rounded to: 8 steps per power of two, so a class is within 1/8 of any request in it
+    static size_t size_class(size_t n);
+
+    struct counters {
+        uint64_t n_alloc    = 0; // fresh allocations
+        uint64_t n_reuse    = 0; // requests served from idle buffers
+        uint64_t n_free     = 0; // buffers handed back to the heap
+        size_t   n_idle     = 0;
+        size_t   bytes_idle = 0;
+        size_t   bytes_out  = 0; // held by readers now
+    };
+
+    counters stats() const;
+    size_t   max_idle_bytes() const { return max_idle_; }
+
+private:
+    struct item {
+        uint8_t * p;
+        size_t    cap;
+    };
+
+    mutable std::mutex mtx_;
+    std::vector<item>  idle_; // oldest first: an over-cap give_back frees from the front
+    const size_t       max_idle_;
+    counters           c_;
+};
+
 // the bytes of one group on their way out of a pack, aligned to ALIGN so a direct read can land in them: the
 // restore's own memory is then the only copy, and nothing memcpy's a pack out of the page cache. `size()` is what
 // the group holds, `capacity()` what the read asked the disk for - a direct read is rounded up to ALIGN
@@ -105,7 +151,9 @@ public:
     cache_group_bytes(const cache_group_bytes &) = delete;
     cache_group_bytes & operator=(const cache_group_bytes &) = delete;
 
-    cache_group_bytes(cache_group_bytes && other) noexcept : ptr_(other.ptr_), n_(other.n_), cap_(other.cap_) {
+    cache_group_bytes(cache_group_bytes && other) noexcept
+        : ptr_(other.ptr_), n_(other.n_), cap_(other.cap_), pool_(other.pool_) {
+        other.pool_ = nullptr;
         other.ptr_ = nullptr;
         other.n_   = 0;
         other.cap_ = 0;
@@ -117,6 +165,8 @@ public:
             ptr_ = other.ptr_;
             n_   = other.n_;
             cap_ = other.cap_;
+            pool_ = other.pool_;
+            other.pool_ = nullptr;
             other.ptr_ = nullptr;
             other.n_   = 0;
             other.cap_ = 0;
@@ -124,8 +174,9 @@ public:
         return *this;
     }
 
-    // room for a read of `cap` bytes, ALIGN aligned. false when the allocation failed
-    bool reserve(size_t cap);
+    // room for a read of `cap` bytes, ALIGN aligned. false when the allocation failed. With a pool the buffer
+    // comes from it and release() gives it back there
+    bool reserve(size_t cap, cache_buf_pool * pool = nullptr);
     // the group really holds `n` bytes: what a hash and an install are given
     void commit(size_t n) { n_ = n <= cap_ ? n : cap_; }
 
@@ -141,6 +192,17 @@ private:
     uint8_t * ptr_ = nullptr;
     size_t    n_   = 0;
     size_t    cap_ = 0;
+    cache_buf_pool * pool_ = nullptr;
+};
+
+// a group the stream lent out: valid until the next next() or cancel() on that stream
+struct cache_group_view {
+    const uint8_t * ptr = nullptr;
+    size_t          n   = 0;
+
+    const uint8_t * data() const { return ptr; }
+    size_t          size() const { return n; }
+    bool            empty() const { return ptr == nullptr || n == 0; }
 };
 
 // where a group's bytes go when the caller owns the memory: a checkpoint state's buffer, which the resume reads
@@ -264,6 +326,11 @@ public:
     // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
     // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
     void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+
+    // where read_many() and stream take their buffers: the process's pool unless a caller gives another, which
+    // must outlive the store and every buffer it handed out
+    void set_buf_pool(cache_buf_pool * pool) { buf_pool_ = pool != nullptr ? pool : &cache_buf_pool::shared(); }
+    cache_buf_pool * buf_pool() const { return buf_pool_; }
     size_t n_preferred() const { return n_preferred_.load(); }
 
     // a group read in flight, a ring of slots deep: the caller installs one group while the ones after it are still
@@ -283,8 +350,9 @@ public:
         bool begin(cache_pack_store & store, const std::vector<cache_group_id> & ids, size_t ring);
 
         // the next group in the order the ids were given: `i` is its index among them. False when the stream is
-        // finished or failed, and then `err` says which
-        bool next(size_t & i, cache_group_bytes & buf, std::string & err);
+        // finished or failed, and then `err` says which. The bytes stay the stream's: `buf` is valid until the next
+        // next() or cancel(), which is what lets a ring slot keep its buffer from one group to the next
+        bool next(size_t & i, cache_group_view & buf, std::string & err);
 
         // stop early: the workers give their slots back and the stream is finished. Called by the destructor
         void cancel();
@@ -311,7 +379,14 @@ public:
         };
 
         void finish();
+        // the group the caller holds is done with: its slot may take the group `ring` places ahead
+        void release_held();
+        // every slot's buffer back to the pool, once no worker can touch them
+        void drop_bufs();
 
+        cache_buf_pool *           pool_ = nullptr;
+        bool                       held_      = false;
+        size_t                     held_slot_ = 0;
         std::vector<located_group> want_;
         std::vector<job>           jobs_;
         std::vector<slot>          slots_;
@@ -511,6 +586,7 @@ private:
     bool parse_pack_name_any(const std::string & name, uint64_t & seq, std::string & key) const;
     std::vector<std::string> aliases_;
     const cache_pack_store * prefer_ = nullptr;
+    cache_buf_pool *         buf_pool_ = &cache_buf_pool::shared();
     mutable std::atomic<size_t> n_preferred_ {0};
 
     static std::string pack_path(const std::string & dir, const std::string & model_key, uint64_t seq, const std::string & prefix);
