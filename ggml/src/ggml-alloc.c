@@ -18,6 +18,16 @@
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
 #define AT_PRINTF(...)
 
+// GGML_ALLOC_TRACE=1: one line per allocation and free of the graph allocator, for finding what is live at the peak
+static int ggml_alloc_trace_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char * e = getenv("GGML_ALLOC_TRACE");
+        on = e != NULL && atoi(e) != 0;
+    }
+    return on;
+}
+
 // ops that return true for this function must not use restrict pointers for their backend implementations
 bool ggml_op_can_inplace(enum ggml_op op) {
     switch (op) {
@@ -267,6 +277,9 @@ static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * al
     }
 
     AT_PRINTF("block %d, offset %zu, chunk %d\n", best_fit_block, addr.offset, addr.chunk);
+    if (ggml_alloc_trace_on()) {
+        fprintf(stderr, "[alloc-trace] A %p %d %zu %zu %s\n", (const void *) alloc, addr.chunk, addr.offset, size, tensor ? tensor->name : "?");
+    }
 
 #ifdef GGML_ALLOCATOR_DEBUG
     add_allocated_tensor(alloc, addr, tensor);
@@ -772,6 +785,9 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     remove_allocated_tensor(alloc, hn->addr, node);
 #endif
 
+    if (ggml_alloc_trace_on()) {
+        fprintf(stderr, "[alloc-trace] F %p %d %zu %zu %s\n", (const void *) alloc, hn->addr.chunk, hn->addr.offset, size, node->name);
+    }
     ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
     hn->allocated = false;
 }
@@ -904,6 +920,12 @@ static bool ggml_gallocr_reserve_n_impl(
         GGML_ASSERT(galloc->hash_values != NULL);
     }
 
+    if (ggml_alloc_trace_on()) {
+        fprintf(stderr, "[alloc-trace] R %p nodes %d no_alloc %d\n", (const void *) galloc, graph->n_nodes, (int) no_alloc);
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            fprintf(stderr, "[alloc-trace] B %d %p %s\n", i, (const void *) galloc->buf_tallocs[i], ggml_backend_buft_name(galloc->bufts[i]));
+        }
+    }
     // reset allocators
     for (int i = 0; i < galloc->n_buffers; i++) {
         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
