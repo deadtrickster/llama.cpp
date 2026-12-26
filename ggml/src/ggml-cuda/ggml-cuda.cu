@@ -3144,6 +3144,30 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
         if (ggml_cuda_graph_stats_on()) {
             ggml_cuda_graph_change_reasons()[graph->node_props.empty() ? "new" : "n_nodes"]++;
+            // the first new entries of small graphs, one line each, to tell a churning key from a new shape
+            static int n_new_logged = 0;
+            if (graph->node_props.empty() && n_new_logged < 400) {
+                int64_t rows = 0;
+                for (int i = 0; i < cgraph->n_nodes; ++i) {
+                    const ggml_tensor * n = cgraph->nodes[i];
+                    if (n->op == GGML_OP_MUL_MAT && n->src[1] != nullptr) {
+                        rows = std::max(rows, n->src[1]->ne[1]);
+                    }
+                }
+                if (rows >= 1 && rows <= 20) {
+                    n_new_logged++;
+                    size_t n_unc = 0;
+                    for (const auto & [k, g] : cuda_ctx->cuda_graphs) {
+                        n_unc += g->instances.empty();
+                    }
+                    const ggml_tensor * a = cgraph->nodes[0];
+                    const ggml_tensor * b = cgraph->nodes[cgraph->n_nodes - 1];
+                    GGML_LOG_WARN("cuda-graph-new: key %016llx rows %lld nodes %d first %p %s [%lld,%lld] last %p %s [%lld,%lld] map %zu uncaptured %zu\n",
+                            (unsigned long long) graph_key, (long long) rows, cgraph->n_nodes, (const void *) a, a->name,
+                            (long long) a->ne[0], (long long) a->ne[1], (const void *) b, b->name, (long long) b->ne[0],
+                            (long long) b->ne[1], cuda_ctx->cuda_graphs.size(), n_unc);
+                }
+            }
         }
         res = true;
         cuda_ctx->cuda_graph_spares->resize(graph->node_props, cgraph->n_nodes);
