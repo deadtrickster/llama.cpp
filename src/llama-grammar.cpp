@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <numeric>
@@ -34,15 +35,16 @@ static std::pair<uint32_t, const char *> decode_utf8(const char * src) {
     return std::make_pair(value, pos);
 }
 
-std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
-        const std::string  & src,
-        llama_partial_utf8   partial_start) {
-    static const int      lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 4 };
-    const char          * pos      = src.c_str();
-    std::vector<uint32_t> code_points;
+// decodes the NUL-terminated src continuing partial_start into out (room for strlen(src) + 1), a 0 after the code
+// points; an invalid sequence yields the single 0 and n_remain < 0. returns the count written, the 0 included.
+static size_t llama_grammar_decode_utf8_into(
+        const char         * pos,
+        llama_partial_utf8   partial_start,
+        uint32_t           * out,
+        llama_partial_utf8 * partial_end) {
+    static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 4 };
 
-    // common english strings have the same number of codepoints and bytes. `+ 1` for the terminating 0.
-    code_points.reserve(src.size() + 1);
+    size_t   n        = 0;
     uint32_t value    = partial_start.value;
     int      n_remain = partial_start.n_remain;
 
@@ -51,8 +53,9 @@ std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
         uint8_t next_byte = static_cast<uint8_t>(*pos);
         if ((next_byte >> 6) != 2) {
             // invalid sequence, abort
-            code_points.push_back(0);
-            return std::make_pair(std::move(code_points), llama_partial_utf8{ 0, -1 });
+            out[0]       = 0;
+            *partial_end = { 0, -1 };
+            return 1;
         }
         value = (value << 6) + (next_byte & 0x3F);
         ++pos;
@@ -60,7 +63,7 @@ std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
     }
 
     if (partial_start.n_remain > 0 && n_remain == 0) {
-        code_points.push_back(value);
+        out[n++] = value;
     }
 
     // decode any subsequent utf-8 sequences, which may end in an incomplete one
@@ -71,9 +74,9 @@ std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
 
         if (n_remain < 0) {
             // invalid sequence, abort
-            code_points.clear();
-            code_points.push_back(0);
-            return std::make_pair(std::move(code_points), llama_partial_utf8{ 0, n_remain });
+            out[0]       = 0;
+            *partial_end = { 0, n_remain };
+            return 1;
         }
 
         uint8_t mask  = (1 << (7 - n_remain)) - 1;
@@ -86,12 +89,73 @@ std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
             --n_remain;
         }
         if (n_remain == 0) {
-            code_points.push_back(value);
+            out[n++] = value;
         }
     }
-    code_points.push_back(0);
+    out[n++] = 0;
 
-    return std::make_pair(std::move(code_points), llama_partial_utf8{ value, n_remain });
+    *partial_end = { value, n_remain };
+    return n;
+}
+
+std::pair<std::vector<uint32_t>, llama_partial_utf8> llama_grammar_decode_utf8(
+        const std::string  & src,
+        llama_partial_utf8   partial_start) {
+    std::vector<uint32_t> code_points(strlen(src.c_str()) + 1);
+    llama_partial_utf8    partial_end;
+    code_points.resize(llama_grammar_decode_utf8_into(src.c_str(), partial_start, code_points.data(), &partial_end));
+    return std::make_pair(std::move(code_points), partial_end);
+}
+
+llama_grammar_vocab::llama_grammar_vocab(const llama_vocab & vocab) {
+    const uint32_t n_vocab = vocab.n_tokens();
+
+    size_t n_cps = 0;
+    for (uint32_t id = 0; id < n_vocab; id++) {
+        n_cps += strlen(vocab.token_to_piece(id).c_str()) + 1;
+    }
+
+    cps.resize(n_cps);
+    off.resize(n_vocab);
+    end.resize(n_vocab);
+    flags.resize(n_vocab);
+
+    size_t at = 0;
+    for (uint32_t id = 0; id < n_vocab; id++) {
+        const std::string & piece = vocab.token_to_piece(id);
+
+        uint8_t f = 0;
+        if (vocab.is_eog(id)) {
+            f |= FLAG_EOG;
+        }
+        if (piece.empty() || piece[0] == 0) {
+            f |= FLAG_EMPTY;
+        } else if ((static_cast<uint8_t>(piece[0]) >> 6) == 2) {
+            f |= FLAG_CONT;
+            cont_cps += strlen(piece.c_str()) + 1;
+        }
+        flags[id] = f;
+
+        const size_t n = llama_grammar_decode_utf8_into(piece.c_str(), { 0, 0 }, cps.data() + at, &end[id]);
+        off[id] = (uint32_t) at;
+        at += n;
+        max_cps = std::max(max_cps, (uint32_t) n);
+    }
+    cps.resize(at);
+    cps.shrink_to_fit();
+
+    n_len_ge.assign(max_cps + 1, 0);
+    for (uint32_t id = 0; id < n_vocab; id++) {
+        const uint32_t * p = cps.data() + off[id];
+        uint32_t n = 0;
+        while (p[n] != 0) {
+            n++;
+        }
+        n_len_ge[n]++;
+    }
+    for (uint32_t d = max_cps; d-- > 0; ) {
+        n_len_ge[d] += n_len_ge[d + 1];
+    }
 }
 
 static bool is_digit_char(char c) {
@@ -967,60 +1031,236 @@ bool llama_grammar_is_opaque(const llama_grammar & grammar, llama_token token) {
     return it != grammar.opaque_tokens.begin() && std::prev(it)->second >= id;
 }
 
+//
+// stack arena
+//
+
+static inline size_t llama_grammar_node_hash(const llama_grammar_element * pos, int32_t parent) {
+    uint64_t h = (uint64_t) (uintptr_t) pos * 0x9E3779B97F4A7C15ull ^ (uint64_t) (uint32_t) parent * 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 29;
+    return (size_t) h;
+}
+
+int32_t llama_grammar_arena::intern(const llama_grammar_element * pos, int32_t parent) {
+    if ((nodes.size() + 1) * 2 > table.size()) {
+        rehash(std::max<size_t>(256, table.size() * 2));
+    }
+    const size_t mask = table.size() - 1;
+    size_t i = llama_grammar_node_hash(pos, parent) & mask;
+    for (; ; i = (i + 1) & mask) {
+        const int32_t id = table[i];
+        if (id < 0) {
+            break;
+        }
+        if (nodes[id].pos == pos && nodes[id].parent == parent) {
+            return id;
+        }
+    }
+    const int32_t id = (int32_t) nodes.size();
+    nodes.push_back({ pos, parent });
+    table[i] = id;
+    return id;
+}
+
+void llama_grammar_arena::rollback(size_t n) {
+    const size_t mask = table.size() - 1;
+    while (nodes.size() > n) {
+        const int32_t id = (int32_t) nodes.size() - 1;
+        const auto &  nd = nodes.back();
+        size_t i = llama_grammar_node_hash(nd.pos, nd.parent) & mask;
+        while (table[i] != id) {
+            i = (i + 1) & mask;
+        }
+        table[i] = -1;
+        nodes.pop_back();
+    }
+}
+
+void llama_grammar_arena::unindex() {
+    const size_t mask = table.size() - 1;
+    for (int32_t id = (int32_t) nodes.size() - 1; id >= 0; id--) {
+        size_t i = llama_grammar_node_hash(nodes[id].pos, nodes[id].parent) & mask;
+        while (table[i] != id) {
+            i = (i + 1) & mask;
+        }
+        table[i] = -1;
+    }
+}
+
+void llama_grammar_arena::rehash(size_t n_slots) {
+    table.assign(n_slots, -1);
+    reinsert();
+}
+
+void llama_grammar_arena::reinsert() {
+    const size_t mask = table.size() - 1;
+    for (int32_t id = 0; id < (int32_t) nodes.size(); id++) {
+        size_t i = llama_grammar_node_hash(nodes[id].pos, nodes[id].parent) & mask;
+        while (table[i] >= 0) {
+            i = (i + 1) & mask;
+        }
+        table[i] = id;
+    }
+}
+
+void llama_grammar_arena::clear() {
+    nodes.clear();
+    std::fill(table.begin(), table.end(), -1);
+}
+
+// per-thread scratch of the engine: buffers keep their capacity, so a warm thread allocates nothing.
+// a function that holds one of them never calls another that uses the same one.
+struct llama_grammar_scratch {
+    // stack sets: membership by node id + 1, a fresh tag per set, one array per set that can be open at once
+    std::vector<uint32_t> mark_seen;
+    std::vector<uint32_t> mark_a;
+    std::vector<uint32_t> mark_b;
+    uint32_t              tag = 0;
+
+    std::vector<int32_t> todo;
+    std::vector<int32_t> set_a;
+    std::vector<int32_t> set_b;
+    std::vector<int32_t> set_c;
+    std::vector<int32_t> remap;
+
+    std::vector<uint32_t> piece_cps;
+
+    // apply
+    struct level {
+        size_t                beg = 0;  // its stacks in lvl_stacks
+        size_t                end = 0;
+        size_t                i   = 0;  // the stack in progress
+        size_t                run = 1;  // the stacks checked with it
+        std::vector<uint32_t> cur;      // the candidates rejected by stacks [beg, beg + i)
+        std::vector<uint32_t> rejects;  // the rejects of the stack in progress
+    };
+    std::vector<level>                   levels;
+    std::vector<int32_t>                 lvl_stacks;
+    std::vector<llama_grammar_candidate> cands;
+    std::vector<uint32_t>                part_cps;
+    const llama_grammar_vocab *          sized_for = nullptr;
+
+    // sizes the apply buffers for a vocab: a candidate reaches level d only with at least d code points
+    void reserve(const llama_grammar_vocab & tv) {
+        if (sized_for == &tv) {
+            return;
+        }
+        sized_for = &tv;
+        const size_t n_vocab = tv.flags.size();
+        if (levels.size() < tv.max_cps + 1) {
+            levels.resize(tv.max_cps + 1);
+        }
+        for (size_t d = 0; d <= tv.max_cps; d++) {
+            const size_t n = d == 0 ? n_vocab : tv.n_len_ge[d];
+            levels[d].cur.reserve(n);
+            levels[d].rejects.reserve(n);
+        }
+        cands.reserve(n_vocab);
+        part_cps.resize(std::max(part_cps.size(), tv.cont_cps));
+    }
+
+    // the stack-side buffers get room for large grammars up front, they then only grow past it
+    llama_grammar_scratch() {
+        for (auto * m : { &mark_seen, &mark_a, &mark_b }) {
+            m->resize(65536, 0);
+        }
+        for (auto * v : { &todo, &set_a, &set_b, &set_c }) {
+            v->reserve(4096);
+        }
+        remap.reserve(65536);
+        lvl_stacks.reserve(16384);
+        piece_cps.resize(256);
+    }
+
+    uint32_t new_tag() {
+        if (++tag == 0) {
+            std::fill(mark_seen.begin(), mark_seen.end(), 0);
+            std::fill(mark_a.begin(),    mark_a.end(),    0);
+            std::fill(mark_b.begin(),    mark_b.end(),    0);
+            tag = 1;
+        }
+        return tag;
+    }
+};
+
+static llama_grammar_scratch & llama_grammar_scratch_get() {
+    static thread_local llama_grammar_scratch s;
+    return s;
+}
+
+// true if id was not in the set yet
+static inline bool llama_grammar_mark(std::vector<uint32_t> & mark, int32_t id, uint32_t tag) {
+    const size_t k = (size_t) (id + 1);
+    if (k >= mark.size()) {
+        mark.resize(std::max<size_t>(k + 1, mark.size() * 2), 0);
+    }
+    if (mark[k] == tag) {
+        return false;
+    }
+    mark[k] = tag;
+    return true;
+}
+
+// a stack list that drops duplicates
+struct llama_grammar_stack_out {
+    std::vector<int32_t>  & ids;
+    std::vector<uint32_t> & mark;
+    uint32_t                tag;
+
+    void add(int32_t id) {
+        if (llama_grammar_mark(mark, id, tag)) {
+            ids.push_back(id);
+        }
+    }
+};
+
 // transforms a grammar pushdown stack into N possible stacks, all ending
 // at a character range (terminal element)
 static void llama_grammar_advance_stack(
-        const llama_grammar_rules  & rules,
-        const llama_grammar_stack  & stack,
-        llama_grammar_stacks & new_stacks) {
-    std::vector<llama_grammar_stack> todo;
+        llama_grammar_arena     & arena,
+        const llama_grammar_rules & rules,
+        int32_t                   stack,
+        llama_grammar_stack_out & new_stacks) {
+    auto & s = llama_grammar_scratch_get();
+
+    auto & todo = s.todo;
+    todo.clear();
     todo.push_back(stack);
 
-    auto stack_cmp = [](const llama_grammar_stack & a, const llama_grammar_stack & b) {
-        return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
-            [](const llama_grammar_element * pa, const llama_grammar_element * pb) {
-                return pa < pb;  // Compare pointer addresses
-            }
-        );
-    };
-
-    std::set<llama_grammar_stack, decltype(stack_cmp)> seen(stack_cmp);
+    const uint32_t seen = s.new_tag();
 
     while (!todo.empty()) {
-        llama_grammar_stack curr_stack_candidate = std::move(todo.back());
+        const int32_t curr = todo.back();
         todo.pop_back();
 
-        auto [curr_stack_it, inserted] = seen.insert(std::move(curr_stack_candidate));
-        if (!inserted) {
-            continue;
-        }
-        const llama_grammar_stack & curr_stack = *curr_stack_it;
-
-        if (curr_stack.empty()) {
-            if (std::find(new_stacks.begin(), new_stacks.end(), curr_stack) == new_stacks.end()) {
-                new_stacks.emplace_back(curr_stack);
-            }
+        if (!llama_grammar_mark(s.mark_seen, curr, seen)) {
             continue;
         }
 
-        const llama_grammar_element * pos = curr_stack.back();
+        if (curr < 0) {
+            new_stacks.add(curr);
+            continue;
+        }
+
+        const llama_grammar_element * pos    = arena.nodes[curr].pos;
+        const int32_t                 parent = arena.nodes[curr].parent;
 
         switch (pos->type) {
         case LLAMA_GRETYPE_RULE_REF: {
             const size_t                  rule_id = static_cast<size_t>(pos->value);
             const llama_grammar_element * subpos  = rules[rule_id].data();
             do {
-                // init new stack without the top (pos)
-                llama_grammar_stack next_stack(curr_stack.begin(), curr_stack.end() - 1);
+                // the stack without the top (pos)
+                int32_t next = parent;
                 if (!llama_grammar_is_end_of_sequence(pos + 1)) {
                     // if this rule ref is followed by another element, add that to stack
-                    next_stack.push_back(pos + 1);
+                    next = arena.intern(pos + 1, next);
                 }
                 if (!llama_grammar_is_end_of_sequence(subpos)) {
                     // if alternate is nonempty, add to stack
-                    next_stack.push_back(subpos);
+                    next = arena.intern(subpos, next);
                 }
-                todo.push_back(std::move(next_stack));
+                todo.push_back(next);
                 while (!llama_grammar_is_end_of_sequence(subpos)) {
                     // scan to end of alternate def
                     subpos++;
@@ -1039,15 +1279,58 @@ static void llama_grammar_advance_stack(
         case LLAMA_GRETYPE_CHAR_ANY:
         case LLAMA_GRETYPE_TOKEN:
         case LLAMA_GRETYPE_TOKEN_NOT:
-            if (std::find(new_stacks.begin(), new_stacks.end(), curr_stack) == new_stacks.end()) {
-                // only add the stack if it's not a duplicate of one we already have
-                new_stacks.emplace_back(curr_stack);
-            }
+            new_stacks.add(curr);
             break;
         default:
             // end of alternate (LLAMA_GRETYPE_END, LLAMA_GRETYPE_ALT) or middle of char range
             // (LLAMA_GRETYPE_CHAR_ALT, LLAMA_GRETYPE_CHAR_RNG_UPPER) or token set (LLAMA_GRETYPE_TOKEN_ALT, LLAMA_GRETYPE_TOKEN_RNG_UPPER); stack should never be left on those
             GGML_ABORT("fatal error");
+        }
+    }
+}
+
+// the stack under the top with next on it, unless next ends the sequence
+static inline int32_t llama_grammar_replace_top(llama_grammar_arena & arena, int32_t stack, const llama_grammar_element * next) {
+    const int32_t parent = arena.nodes[stack].parent;
+    return llama_grammar_is_end_of_sequence(next) ? parent : arena.intern(next, parent);
+}
+
+// drops the nodes no live stack reaches and renumbers the rest in order
+static void llama_grammar_compact(llama_grammar_arena & arena, std::vector<int32_t> & live) {
+    auto & s = llama_grammar_scratch_get();
+    auto & remap = s.remap;
+
+    const size_t n = arena.nodes.size();
+    remap.assign(n, -1); // -1: dead, 0: live until renumbered
+    for (const int32_t id : live) {
+        if (id >= 0) {
+            remap[id] = 0;
+        }
+    }
+    for (size_t id = n; id-- > 0; ) {
+        if (remap[id] == 0 && arena.nodes[id].parent >= 0) {
+            remap[arena.nodes[id].parent] = 0;
+        }
+    }
+    if (std::find(remap.begin(), remap.end(), -1) == remap.end()) {
+        return;
+    }
+    // empty the table entry by entry: the table can be much larger than the nodes in it
+    arena.unindex();
+    int32_t k = 0;
+    for (size_t id = 0; id < n; id++) {
+        if (remap[id] < 0) {
+            continue;
+        }
+        const llama_grammar_node nd = arena.nodes[id];
+        remap[id] = k++;
+        arena.nodes[remap[id]] = { nd.pos, nd.parent < 0 ? -1 : remap[nd.parent] };
+    }
+    arena.nodes.resize(k);
+    arena.reinsert();
+    for (int32_t & id : live) {
+        if (id >= 0) {
+            id = remap[id];
         }
     }
 }
@@ -1268,19 +1551,54 @@ const llama_grammar_rules & llama_grammar_get_rules(const struct llama_grammar *
 }
 
 llama_grammar_stacks & llama_grammar_get_stacks(struct llama_grammar * grammar) {
+    if (!grammar->mirror) {
+        grammar->mirror = true;
+        grammar->sync_out();
+    }
     return grammar->stacks;
 }
 
+void llama_grammar::sync_in() const {
+    if (!mirror) {
+        return;
+    }
+    arena.clear();
+    live.clear();
+    for (const auto & stack : stacks) {
+        int32_t id = -1;
+        for (const auto * pos : stack) {
+            id = arena.intern(pos, id);
+        }
+        live.push_back(id);
+    }
+}
+
+void llama_grammar::sync_out() {
+    if (!mirror) {
+        return;
+    }
+    stacks.resize(live.size());
+    for (size_t i = 0; i < live.size(); i++) {
+        auto & stack = stacks[i];
+        stack.clear();
+        for (int32_t id = live[i]; id >= 0; id = arena.nodes[id].parent) {
+            stack.push_back(arena.nodes[id].pos);
+        }
+        std::reverse(stack.begin(), stack.end());
+    }
+}
+
 static void llama_grammar_accept_chr(
-        struct llama_grammar       & grammar,
-        const llama_grammar_stack  & stack,
-              uint32_t               chr,
-              llama_grammar_stacks & new_stacks) {
-    if (stack.empty()) {
+        llama_grammar_arena       & arena,
+        const llama_grammar_rules & rules,
+        int32_t                     stack,
+        uint32_t                    chr,
+        llama_grammar_stack_out   & new_stacks) {
+    if (stack < 0) {
         return;
     }
 
-    const llama_grammar_element * pos = stack.back();
+    const llama_grammar_element * pos = arena.nodes[stack].pos;
 
     // ignore if this turns into a token
     if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
@@ -1289,39 +1607,47 @@ static void llama_grammar_accept_chr(
 
     auto match = llama_grammar_match_char(pos, chr);
     if (match.first) {
-        llama_grammar_stack new_stack(stack.begin(), stack.end() - 1);
-        if (!llama_grammar_is_end_of_sequence(match.second)) {
-            new_stack.push_back(match.second);
-        }
-        llama_grammar_advance_stack(*grammar.rules, new_stack, new_stacks);
+        llama_grammar_advance_stack(arena, rules, llama_grammar_replace_top(arena, stack, match.second), new_stacks);
     }
+}
+
+// accepts chr on every live stack, the result into live
+static void llama_grammar_accept_live(const llama_grammar & grammar, uint32_t chr) {
+    auto & s = llama_grammar_scratch_get();
+
+    s.set_a.clear();
+    llama_grammar_stack_out out { s.set_a, s.mark_a, s.new_tag() };
+    for (const int32_t stack : grammar.live) {
+        llama_grammar_accept_chr(grammar.arena, *grammar.rules, stack, chr, out);
+    }
+    grammar.live.assign(s.set_a.begin(), s.set_a.end());
 }
 
 void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
-    llama_grammar_stacks stacks_new;
-    stacks_new.reserve(grammar->stacks.size());
-
-    for (const auto & stack : grammar->stacks) {
-        llama_grammar_accept_chr(*grammar, stack, chr, stacks_new);
-    }
-
-    grammar->stacks = std::move(stacks_new);
+    llama_grammar_get_stacks(grammar);
+    grammar->sync_in();
+    llama_grammar_accept_live(*grammar, chr);
+    llama_grammar_compact(grammar->arena, grammar->live);
+    grammar->sync_out();
 }
 
-// checks the code point at depth of each candidate (an index into the input) against the stack
-// returns true when some match: they go to next, and the stacks that follow to next_stacks
+// checks the code point at depth of each candidate (an index into the input) against the stacks
+// [run_beg, run_end) of stacks, which share their top element: the check depends on the top alone.
+// returns true when some match: they go to next, and the stacks that follow each of the run to next_stacks.
 static bool llama_grammar_reject_step(
+        llama_grammar_arena            & arena,
         const llama_grammar_rules      & rules,
-        const llama_grammar_stack      & stack,
-        const llama_grammar_candidates & candidates,
+        const std::vector<int32_t>     & stacks,
+        size_t                           run_beg,
+        size_t                           run_end,
+        const llama_grammar_candidate  * candidates,
         size_t                           depth,
         const std::vector<uint32_t>    & cur,
               std::vector<uint32_t>    & rejects,
               std::vector<uint32_t>    & next,
-              llama_grammar_stacks     & next_stacks) {
-    rejects.reserve(cur.size());
-
-    if (stack.empty()) {
+              llama_grammar_stack_out  & next_stacks) {
+    const int32_t stack = stacks[run_beg];
+    if (stack < 0) {
         for (const uint32_t i : cur) {
             const auto & tok = candidates[i];
             if (tok.code_points[depth] != 0 || tok.partial_utf8.n_remain != 0) {
@@ -1331,7 +1657,7 @@ static bool llama_grammar_reject_step(
         return false;
     }
 
-    const llama_grammar_element * stack_pos = stack.back();
+    const llama_grammar_element * stack_pos = arena.nodes[stack].pos;
 
     // if the top of the stack is a token rule, then we only need to check the token id
     if (stack_pos->type == LLAMA_GRETYPE_TOKEN || stack_pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
@@ -1349,8 +1675,6 @@ static bool llama_grammar_reject_step(
         }
         return false;
     }
-
-    next.reserve(cur.size());
 
     for (const uint32_t i : cur) {
         const auto & tok = candidates[i];
@@ -1371,89 +1695,199 @@ static bool llama_grammar_reject_step(
         }
     }
 
+    // no candidate goes deeper: the stacks that follow would check nobody
     if (next.empty()) {
         return false;
     }
 
+    // update top of stack to next element, if any. stacks may grow here, its run stays in place.
     const auto * stack_pos_after = llama_grammar_match_char(stack_pos, 0).second;
-
-    // update top of stack to next element, if any
-    llama_grammar_stack stack_after(stack.begin(), stack.end() - 1);
-    if (!llama_grammar_is_end_of_sequence(stack_pos_after)) {
-        stack_after.push_back(stack_pos_after);
+    for (size_t k = run_beg; k < run_end; k++) {
+        llama_grammar_advance_stack(arena, rules, llama_grammar_replace_top(arena, stacks[k], stack_pos_after), next_stacks);
     }
-    llama_grammar_advance_stack(rules, stack_after, next_stacks);
 
     return true;
 }
 
-// the candidates that no stack accepts, each stack narrows the rejects of the previous one
-// no recursion: a level per code point, a token from the GGUF can be long
-static llama_grammar_candidates llama_grammar_reject_candidates(
-        const llama_grammar_rules      & rules,
-        const llama_grammar_stacks     & stacks,
-        const llama_grammar_candidates & candidates) {
-    GGML_ASSERT(!stacks.empty()); // REVIEW
+static inline const llama_grammar_element * llama_grammar_top(const llama_grammar_arena & arena, int32_t stack) {
+    return stack < 0 ? nullptr : arena.nodes[stack].pos;
+}
 
-    // a level checks the candidates that reach its code point against its stacks in turn
-    struct level {
-        llama_grammar_stacks  stacks;
-        size_t                i;       // the stack in progress
-        std::vector<uint32_t> cur;     // the candidates rejected by stacks[0, i)
-        std::vector<uint32_t> rejects; // the rejects of stacks[i] at this code point
-    };
+// the candidates that no stack accepts, as indices into candidates in s.levels[0].cur;
+// each stack narrows the rejects of the previous one, a level per code point.
+// group: stacks of a level that share their top element are checked as one, their continuations merged. the
+// rejected set is the same, a token is accepted if some stack accepts it; only the order of the rejects differs.
+// the nodes it adds to arena are rolled back before it returns.
+static const std::vector<uint32_t> & llama_grammar_reject_candidates(
+        llama_grammar_arena           & arena,
+        const llama_grammar_rules     & rules,
+        const int32_t                 * stacks,
+        size_t                          n_stacks,
+        const llama_grammar_candidate * candidates,
+        size_t                          n_candidates,
+        size_t                          max_cps,
+        bool                            group) {
+    GGML_ASSERT(n_stacks > 0); // REVIEW
 
-    std::vector<uint32_t> all(candidates.size());
-    std::iota(all.begin(), all.end(), 0u);
+    auto & s = llama_grammar_scratch_get();
+    auto & levels = s.levels;
 
-    std::vector<level> levels;
-    levels.push_back({ stacks, 0, std::move(all), {} });
+    // a candidate goes one level deeper per code point it matched, the terminator is never matched
+    if (levels.size() < max_cps + 1) {
+        levels.resize(max_cps + 1);
+    }
 
+    const size_t watermark = arena.nodes.size();
+
+    s.lvl_stacks.assign(stacks, stacks + n_stacks);
+    {
+        auto & lv0 = levels[0];
+        lv0.beg = 0;
+        lv0.end = n_stacks;
+        lv0.i   = 0;
+        lv0.cur.resize(n_candidates);
+        std::iota(lv0.cur.begin(), lv0.cur.end(), 0u);
+        lv0.rejects.clear();
+    }
+
+    size_t d = 0;
     while (true) {
-        level & lv = levels.back();
+        auto & lv = levels[d];
 
-        if (lv.i == lv.stacks.size() || lv.cur.empty()) {
-            if (levels.size() == 1) {
+        if (lv.i == lv.end - lv.beg || lv.cur.empty()) {
+            if (d == 0) {
                 break;
             }
-            // the rejects at the next code point belong to stacks[i] of the parent level
-            level & parent = levels[levels.size() - 2];
+            // the rejects at the next code point belong to the stack in progress of the parent level
+            auto & parent = levels[d - 1];
             parent.rejects.insert(parent.rejects.end(), lv.cur.begin(), lv.cur.end());
-            levels.pop_back();
-            parent.cur = std::move(parent.rejects);
-            parent.rejects = {};
-            parent.i++;
+            s.lvl_stacks.resize(lv.beg);
+            d--;
+            std::swap(parent.cur, parent.rejects);
+            parent.rejects.clear();
+            parent.i += parent.run;
             continue;
         }
 
-        std::vector<uint32_t> rejects;
-        std::vector<uint32_t> next;
-        llama_grammar_stacks  next_stacks;
+        GGML_ASSERT(d + 1 < levels.size());
+        auto & child = levels[d + 1];
+        child.cur.clear();
+        lv.rejects.clear();
 
-        if (!llama_grammar_reject_step(rules, lv.stacks[lv.i], candidates, levels.size() - 1, lv.cur, rejects, next, next_stacks)) {
-            lv.cur = std::move(rejects);
-            lv.i++;
+        const size_t run_beg = lv.beg + lv.i;
+        size_t       run_end = run_beg + 1;
+        if (group) {
+            if (lv.i == 0) {
+                std::sort(s.lvl_stacks.begin() + lv.beg, s.lvl_stacks.begin() + lv.end, [&](int32_t a, int32_t b) {
+                    const auto * pa = llama_grammar_top(arena, a);
+                    const auto * pb = llama_grammar_top(arena, b);
+                    return pa != pb ? pa < pb : a < b;
+                });
+            }
+            const auto * top = llama_grammar_top(arena, s.lvl_stacks[run_beg]);
+            while (run_end < lv.end && llama_grammar_top(arena, s.lvl_stacks[run_end]) == top) {
+                run_end++;
+            }
+        }
+        lv.run = run_end - run_beg;
+
+        const size_t child_beg = s.lvl_stacks.size();
+        llama_grammar_stack_out next_stacks { s.lvl_stacks, s.mark_a, s.new_tag() };
+
+        if (!llama_grammar_reject_step(arena, rules, s.lvl_stacks, run_beg, run_end, candidates, d, lv.cur, lv.rejects, child.cur, next_stacks)) {
+            std::swap(lv.cur, lv.rejects);
+            lv.rejects.clear();
+            lv.i += lv.run;
             continue;
         }
 
-        GGML_ASSERT(!next_stacks.empty());
-        lv.rejects = std::move(rejects);
-        levels.push_back({ std::move(next_stacks), 0, std::move(next), {} });
+        GGML_ASSERT(s.lvl_stacks.size() > child_beg);
+        child.beg = child_beg;
+        child.end = s.lvl_stacks.size();
+        child.i   = 0;
+        child.rejects.clear();
+        d++;
     }
 
-    llama_grammar_candidates rejects;
-    rejects.reserve(levels[0].cur.size());
-    for (const uint32_t i : levels[0].cur) {
-        rejects.push_back(candidates[i]);
-    }
-    return rejects;
+    arena.rollback(watermark);
+
+    return levels[0].cur;
 }
 
 llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
         const llama_grammar_rules      & rules,
         const llama_grammar_stack      & stack,
         const llama_grammar_candidates & candidates) {
-    return llama_grammar_reject_candidates(rules, llama_grammar_stacks{ stack }, candidates);
+    llama_grammar_arena arena;
+    int32_t id = -1;
+    for (const auto * pos : stack) {
+        id = arena.intern(pos, id);
+    }
+
+    size_t max_cps = 1;
+    for (const auto & tok : candidates) {
+        size_t n = 1;
+        while (tok.code_points[n - 1] != 0) {
+            n++;
+        }
+        max_cps = std::max(max_cps, n);
+    }
+
+    const auto & idx = llama_grammar_reject_candidates(arena, rules, &id, 1, candidates.data(), candidates.size(), max_cps, false);
+
+    llama_grammar_candidates rejects;
+    rejects.reserve(idx.size());
+    for (const uint32_t i : idx) {
+        rejects.push_back(candidates[i]);
+    }
+    return rejects;
+}
+
+// the stacks of the start rule's alternates become the live stacks.
+// the stacks point into the rules, which the grammar owns and never moves.
+static void llama_grammar_init_live(llama_grammar & grammar, size_t start_rule_index) {
+    auto & s = llama_grammar_scratch_get();
+
+    // room for the stacks of a deep parse: twice the grammar's elements, so that only rare depths grow it
+    size_t n_elements = 0;
+    for (const auto & rule : *grammar.rules) {
+        n_elements += rule.size();
+    }
+    size_t cap = 1024;
+    while (cap < 2 * n_elements && cap < 8192) {
+        cap *= 2;
+    }
+    grammar.arena.nodes.reserve(cap);
+    grammar.arena.rehash(2 * cap);
+    grammar.live.reserve(256);
+
+    // the vocab's decode table is built by the first grammar, not by the first apply
+    if (grammar.vocab != nullptr) {
+        grammar.vocab->grammar_vocab();
+    }
+
+    s.set_a.clear();
+    llama_grammar_stack_out out { s.set_a, s.mark_a, s.new_tag() };
+
+    const llama_grammar_element * pos = (*grammar.rules)[start_rule_index].data();
+    do {
+        // if alternate is nonempty, add to stack
+        const int32_t stack = llama_grammar_is_end_of_sequence(pos) ? -1 : grammar.arena.intern(pos, -1);
+        llama_grammar_advance_stack(grammar.arena, *grammar.rules, stack, out);
+        while (!llama_grammar_is_end_of_sequence(pos)) {
+            // scan to end of alternate def
+            pos++;
+        }
+        if (pos->type == LLAMA_GRETYPE_ALT) {
+            // there's another alternate def of this rule to process
+            pos++;
+        } else {
+            break;
+        }
+    } while (true);
+
+    grammar.live.assign(s.set_a.begin(), s.set_a.end());
+    llama_grammar_compact(grammar.arena, grammar.live);
 }
 
 ////////////////////
@@ -1509,37 +1943,12 @@ struct llama_grammar * llama_grammar_init_impl(
         return nullptr;
     }
 
-    // loop over alternates of start rule to build initial stacks
-    llama_grammar_stacks stacks;
-    pos = vec_rules[start_rule_index].data();
-    do {
-        llama_grammar_stack stack;
-        if (!llama_grammar_is_end_of_sequence(pos)) {
-            // if alternate is nonempty, add to stack
-            stack.push_back(pos);
-        }
-        llama_grammar_advance_stack(vec_rules, stack, stacks);
-        while (!llama_grammar_is_end_of_sequence(pos)) {
-            // scan to end of alternate def
-            pos++;
-        }
-        if (pos->type == LLAMA_GRETYPE_ALT) {
-            // there's another alternate def of this rule to process
-            pos++;
-        } else {
-            break;
-        }
-    } while (true);
-
     auto opaque_tokens = llama_grammar_opaque_tokens(vec_rules);
 
-    // Important: vec_rules has to be moved here, not copied, because stacks contains
-    // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
-    // then the pointers would be invalidated when the local vec_rules goes out of scope.
-    return new llama_grammar {
+    auto * grammar = new llama_grammar {
         vocab,
         std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
-        std::move(stacks),
+        /* .stacks = */                   {},
         /* .partial_utf8 = */             {},
         /* .lazy = */                     false,
         /* .awaiting_trigger = */         false,
@@ -1548,7 +1957,12 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
         /* .opaque_tokens = */            std::move(opaque_tokens),
+        /* .arena = */                    {},
+        /* .live = */                     {},
+        /* .mirror = */                   false,
     };
+    llama_grammar_init_live(*grammar, start_rule_index);
+    return grammar;
 }
 
 struct llama_grammar * llama_grammar_init_impl(
@@ -1614,28 +2028,6 @@ struct llama_grammar * llama_grammar_init_impl(
         return nullptr;
     }
 
-    // loop over alternates of start rule to build initial stacks
-    llama_grammar_stacks stacks;
-    pos = vec_rules[start_rule_index].data();
-    do {
-        llama_grammar_stack stack;
-        if (!llama_grammar_is_end_of_sequence(pos)) {
-            // if alternate is nonempty, add to stack
-            stack.push_back(pos);
-        }
-        llama_grammar_advance_stack(vec_rules, stack, stacks);
-        while (!llama_grammar_is_end_of_sequence(pos)) {
-            // scan to end of alternate def
-            pos++;
-        }
-        if (pos->type == LLAMA_GRETYPE_ALT) {
-            // there's another alternate def of this rule to process
-            pos++;
-        } else {
-            break;
-        }
-    } while (true);
-
     std::vector<llama_token>    vec_trigger_tokens;
     std::vector<llama_grammar_trigger_pattern> vec_trigger_patterns;
     for (size_t i = 0; i < num_trigger_tokens; i++) {
@@ -1651,13 +2043,10 @@ struct llama_grammar * llama_grammar_init_impl(
 
     auto opaque_tokens = llama_grammar_opaque_tokens(vec_rules);
 
-    // Important: vec_rules has to be moved here, not copied, because stacks contains
-    // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
-    // then the pointers would be invalidated when the local vec_rules goes out of scope.
-    return new llama_grammar {
+    auto * grammar = new llama_grammar {
         vocab,
         std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
-        std::move(stacks),
+        /* .stacks = */                   {},
         /* .partial_utf8 = */             {},
         /* .lazy = */                     lazy,
         /* .awaiting_trigger = */         lazy,
@@ -1666,7 +2055,12 @@ struct llama_grammar * llama_grammar_init_impl(
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
         std::move(opaque_tokens),
+        /* .arena = */                    {},
+        /* .live = */                     {},
+        /* .mirror = */                   false,
     };
+    llama_grammar_init_live(*grammar, start_rule_index);
+    return grammar;
 }
 
 void llama_grammar_free_impl(struct llama_grammar * grammar) {
@@ -1678,13 +2072,23 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
 }
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar) {
-    return new llama_grammar(grammar);
+    auto * clone = new llama_grammar(grammar);
+    // a copied vector keeps only its size, the clone gets the arena's room too
+    clone->arena.nodes.reserve(grammar.arena.nodes.capacity());
+    clone->live.reserve(grammar.live.capacity());
+    return clone;
 }
 
 void llama_grammar_copy_state(const struct llama_grammar & src, struct llama_grammar & dst) {
     GGML_ASSERT(src.rules == dst.rules);
 
+    src.sync_in();
+
     // rules, vocab, trigger patterns and opaque tokens are fixed when the grammar is built
+    dst.arena.nodes              = src.arena.nodes;
+    dst.arena.table              = src.arena.table;
+    dst.live                     = src.live;
+    dst.mirror                   = src.mirror;
     dst.stacks                   = src.stacks;
     dst.partial_utf8             = src.partial_utf8;
     dst.lazy                     = src.lazy;
@@ -1701,40 +2105,73 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
         return;
     }
 
+    grammar.sync_in();
+
     bool allow_eog = false;
-    for (const auto & stack : grammar.stacks) {
-        if (stack.empty()) {
+    for (const int32_t stack : grammar.live) {
+        if (stack < 0) {
             allow_eog = true;
             break;
         }
     }
 
-    std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
-    candidates_decoded.reserve(cur_p->size);
+    const auto & tv = grammar.vocab->grammar_vocab();
+    auto       & s  = llama_grammar_scratch_get();
 
-    llama_grammar_candidates candidates_grammar;
-    candidates_grammar.reserve(cur_p->size);
+    // after a partial character a piece decodes differently, only one that starts with a continuation byte can
+    // finish it; the table holds the clean decode
+    const bool     partial = grammar.partial_utf8.n_remain > 0;
+    const uint32_t n_vocab = (uint32_t) tv.flags.size();
+    static const uint32_t zero = 0;
+
+    s.reserve(tv);
+    if (partial && s.part_cps.size() < tv.cont_cps) {
+        s.part_cps.resize(tv.cont_cps);
+    }
+    size_t part_at = 0;
+
+    auto & cands = s.cands;
+    cands.clear();
+
+    const bool any_opaque = !grammar.opaque_tokens.empty();
 
     for (size_t i = 0; i < cur_p->size; ++i) {
-        const llama_token id      = cur_p->data[i].id;
-        const std::string & piece = grammar.vocab->token_to_piece(id);
+        const llama_token id = cur_p->data[i].id;
+        GGML_ASSERT(id >= 0 && (uint32_t) id < n_vocab);
 
-        if (grammar.vocab->is_eog(id)) {
+        const uint8_t f = tv.flags[id];
+        if (f & llama_grammar_vocab::FLAG_EOG) {
             if (!allow_eog) {
                 cur_p->data[i].logit = -INFINITY;
             }
-        } else if (piece.empty() || piece[0] == 0) {
-            cur_p->data[i].logit = -INFINITY;
-        } else {
-            candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
-            candidates_grammar.push_back({ i, candidates_decoded.back().first.data(), candidates_decoded.back().second, id,
-                                           llama_grammar_is_opaque(grammar, id) });
+            continue;
         }
+        if (f & llama_grammar_vocab::FLAG_EMPTY) {
+            cur_p->data[i].logit = -INFINITY;
+            continue;
+        }
+
+        const uint32_t *   cps;
+        llama_partial_utf8 end;
+        if (!partial) {
+            cps = tv.cps.data() + tv.off[id];
+            end = tv.end[id];
+        } else if (!(f & llama_grammar_vocab::FLAG_CONT)) {
+            cps = &zero;
+            end = { 0, -1 };
+        } else {
+            cps = s.part_cps.data() + part_at;
+            part_at += llama_grammar_decode_utf8_into(grammar.vocab->token_to_piece(id).c_str(), grammar.partial_utf8,
+                                                      s.part_cps.data() + part_at, &end);
+        }
+
+        cands.push_back({ i, cps, end, id, any_opaque && llama_grammar_is_opaque(grammar, id) });
     }
 
-    const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar);
-    for (const auto & reject : rejects) {
-        cur_p->data[reject.index].logit = -INFINITY;
+    const auto & rejects = llama_grammar_reject_candidates(grammar.arena, *grammar.rules, grammar.live.data(), grammar.live.size(),
+                                                           cands.data(), cands.size(), tv.max_cps, true);
+    for (const uint32_t k : rejects) {
+        cur_p->data[cands[k].index].logit = -INFINITY;
     }
 }
 
@@ -1786,8 +2223,9 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
     }
 
     if (grammar.vocab->is_eog(token)) {
-        for (const auto & stack : grammar.stacks) {
-            if (stack.empty()) {
+        grammar.sync_in();
+        for (const int32_t stack : grammar.live) {
+            if (stack < 0) {
                 return;
             }
         }
@@ -1797,81 +2235,103 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
     llama_grammar_accept_token(grammar, token, piece);
 }
 
-void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string & piece) {
-    // Note terminating 0 in decoded string
-    const auto   decoded     = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
-    const auto & code_points = decoded.first;
-
-    for (auto it = code_points.begin(), end = code_points.end() - 1; it != end; ++it) {
-        llama_grammar_accept(&grammar, *it);
+// the piece's code points in scratch, its terminator included
+static const uint32_t * llama_grammar_decode_piece(const std::string & piece, llama_partial_utf8 partial_start, size_t & n, llama_partial_utf8 & partial_end) {
+    auto & buf = llama_grammar_scratch_get().piece_cps;
+    const size_t need = strlen(piece.c_str()) + 1;
+    if (buf.size() < need) {
+        buf.resize(std::max<size_t>(need, 64));
     }
+    n = llama_grammar_decode_utf8_into(piece.c_str(), partial_start, buf.data(), &partial_end);
+    return buf.data();
+}
 
-    grammar.partial_utf8 = decoded.second;
-    if (grammar.stacks.empty()) {
+void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string & piece) {
+    grammar.sync_in();
+
+    // Note terminating 0 in decoded string
+    size_t             n;
+    llama_partial_utf8 partial_end;
+    const uint32_t *   code_points = llama_grammar_decode_piece(piece, grammar.partial_utf8, n, partial_end);
+
+    for (size_t k = 0; k + 1 < n; k++) {
+        llama_grammar_accept_live(grammar, code_points[k]);
+    }
+    llama_grammar_compact(grammar.arena, grammar.live);
+    grammar.sync_out();
+
+    grammar.partial_utf8 = partial_end;
+    if (grammar.live.empty()) {
         throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece);
     }
 }
 
 void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token token, const std::string & piece) {
+    grammar.sync_in();
+
     // Note terminating 0 in decoded string
-    const auto   decoded     = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
-    const auto & code_points = decoded.first;
+    size_t             n;
+    llama_partial_utf8 partial_end;
+    const uint32_t *   code_points = llama_grammar_decode_piece(piece, grammar.partial_utf8, n, partial_end);
 
     // the mask rejects a piece that does not continue a partial character, so accepting one has to fail too
-    if (decoded.second.n_remain < 0) {
+    if (partial_end.n_remain < 0) {
         throw std::runtime_error("Invalid UTF-8 continuation in piece: " + piece + " (" + std::to_string(token) + ")");
     }
 
     const bool opaque = llama_grammar_is_opaque(grammar, token);
 
-    llama_grammar_stacks stacks_new;
-    stacks_new.reserve(grammar.stacks.size());
+    auto & s     = llama_grammar_scratch_get();
+    auto & arena = grammar.arena;
+    const auto & rules = *grammar.rules;
 
-    for (const auto & stack : grammar.stacks) {
-        if (stack.empty()) {
+    auto & stacks_new = s.set_a;
+    stacks_new.clear();
+    llama_grammar_stack_out out_new { stacks_new, s.mark_a, s.new_tag() };
+
+    for (const int32_t stack : grammar.live) {
+        if (stack < 0) {
             continue;
         }
 
-        const llama_grammar_element * pos = stack.back();
+        const llama_grammar_element * pos = arena.nodes[stack].pos;
 
         if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
             auto match = llama_grammar_match_token(pos, token);
             if (match.first) {
-                llama_grammar_stack new_stack(stack.begin(), stack.end() - 1);
-                if (!llama_grammar_is_end_of_sequence(match.second)) {
-                    new_stack.push_back(match.second);
-                }
-                llama_grammar_advance_stack(*grammar.rules, new_stack, stacks_new);
+                llama_grammar_advance_stack(arena, rules, llama_grammar_replace_top(arena, stack, match.second), out_new);
             }
         } else if (!opaque) {
-            llama_grammar_stacks current_stacks = {stack};
+            auto & current_stacks = s.set_b;
+            current_stacks.assign(1, stack);
 
-            for (auto it = code_points.begin(), end = code_points.end() - 1; it != end; ++it) {
-                llama_grammar_stacks next_stacks;
+            for (size_t k = 0; k + 1 < n; k++) {
+                auto & next_stacks = s.set_c;
+                next_stacks.clear();
+                llama_grammar_stack_out out_next { next_stacks, s.mark_b, s.new_tag() };
 
-                for (const auto & cur_stack : current_stacks) {
-                    llama_grammar_accept_chr(grammar, cur_stack, *it, next_stacks);
+                for (const int32_t cur_stack : current_stacks) {
+                    llama_grammar_accept_chr(arena, rules, cur_stack, code_points[k], out_next);
                 }
 
-                current_stacks = std::move(next_stacks);
+                std::swap(current_stacks, next_stacks);
                 if (current_stacks.empty()) {
                     break;
                 }
             }
 
-            for (auto & surviving_stack : current_stacks) {
-                if (std::find(stacks_new.begin(), stacks_new.end(), surviving_stack) == stacks_new.end()) {
-                    stacks_new.emplace_back(surviving_stack);
-                }
+            for (const int32_t surviving_stack : current_stacks) {
+                out_new.add(surviving_stack);
             }
         }
     }
 
-    grammar.stacks = std::move(stacks_new);
-    grammar.partial_utf8 = decoded.second;
+    grammar.live.assign(stacks_new.begin(), stacks_new.end());
+    llama_grammar_compact(arena, grammar.live);
+    grammar.sync_out();
+    grammar.partial_utf8 = partial_end;
 
-    if (grammar.stacks.empty()) {
+    if (grammar.live.empty()) {
         throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece + " (" + std::to_string(token) + ")");
     }
 }
-

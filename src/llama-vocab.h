@@ -216,6 +216,9 @@ struct llama_vocab {
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
 
+    // the pieces decoded for grammar matching, built on first use
+    const struct llama_grammar_vocab & grammar_vocab() const;
+
     int32_t detokenize(
             const llama_token * tokens,
                       int32_t   n_tokens,
