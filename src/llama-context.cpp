@@ -1564,6 +1564,13 @@ bool llama_context::compute_size_at(uint32_t n_seqs, std::vector<size_t> & sizes
     return ok;
 }
 
+size_t llama_context::seq_cost_projection(size_t i, uint32_t n_seq_max_new) const {
+    if (!backend_buf_seq_cost_valid || i >= backend_buf_size_cur.size() || n_seq_max_new < cparams.n_seq_max) {
+        return 0;
+    }
+    return backend_buf_size_cur[i] + backend_buf_seq_cost[i] * (n_seq_max_new - cparams.n_seq_max);
+}
+
 // [seq-max] What one more sequence costs, asked of THIS model: the per-sequence memory exactly (the
 // recurrent module knows its rows; a unified attention cache adds nothing), plus the compute buffer's
 // marginal cost measured here - the reserved size against a dry run one sequence below. Unknown, and
@@ -1582,13 +1589,17 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::seq_max_cost(uint32_
     res = memory->seq_max_cost(n_seq_max_new);
 
     if (n_seq_max_cur >= 2 && !model.no_alloc()) {
+        // the marginal compute cost is measured between two dry runs at the current ceiling and one below; the
+        // buffer may already hold more (reserved at a higher ceiling at load), so only the excess over it is a cost
         if (!backend_buf_seq_cost_valid) {
-            std::vector<size_t> sizes;
-            if (compute_size_at(n_seq_max_cur - 1, sizes)) {
+            std::vector<size_t> at_cur;
+            std::vector<size_t> at_prev;
+            if (compute_size_at(n_seq_max_cur, at_cur) && compute_size_at(n_seq_max_cur - 1, at_prev)) {
                 backend_buf_seq_cost.assign(backend_ptrs.size(), 0);
+                backend_buf_size_cur = at_cur;
                 for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                    if (backend_buf_exp_size[i] > sizes[i]) {
-                        backend_buf_seq_cost[i] = backend_buf_exp_size[i] - sizes[i];
+                    if (at_cur[i] > at_prev[i]) {
+                        backend_buf_seq_cost[i] = at_cur[i] - at_prev[i];
                     }
                 }
                 backend_buf_seq_cost_valid = true;
@@ -1596,8 +1607,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::seq_max_cost(uint32_
         }
         if (backend_buf_seq_cost_valid) {
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
-                if (backend_buf_seq_cost[i] > 0) {
-                    res[backend_buft[i]] += backend_buf_seq_cost[i] * (n_seq_max_new - n_seq_max_cur);
+                const size_t need = seq_cost_projection(i, n_seq_max_new);
+                size_t have = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                // a child allocates in its parent's buffers: whatever the parent's projection asks for is counted there
+                if (sched_child && ctx_parent != nullptr && ctx_parent->backend_buf_seq_cost_valid &&
+                        i < ctx_parent->backend_ptrs.size()) {
+                    have = std::max(have, ctx_parent->seq_cost_projection(i, n_seq_max_new));
+                }
+                if (need > have) {
+                    res[backend_buft[i]] += need - have;
                 }
             }
         }
