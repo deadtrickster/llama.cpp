@@ -1088,6 +1088,9 @@ public:
     // return true if the graph was updated and can be reused
     bool can_reuse(const llm_graph_params & params);
 
+    // LLAMA_GRAPH_REUSE_STATS: the first check that keeps can_reuse() from reusing the graph, nullptr if none
+    std::string reuse_fail_reason(const llm_graph_params & params);
+
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void add_fused_node(llm_graph_fused_node result);
