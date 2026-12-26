@@ -7,6 +7,7 @@
 
 #include "common.h"
 
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -325,6 +326,170 @@ struct case_layer_yield : ctx_test {
     }
 };
 
+// the server's shape at saturation: a prompt prefills in ubatches without outputs while decoders step inside the
+// pauses with logit-bias chains bound, and one of them is released inside a pause. The next prompt ubatch re-reserves
+// the scheduler, which builds the samplers into the reserve graph; a lane graph reused after that wrote the
+// reserve graph's never-allocated inputs
+struct case_layer_yield_unbind : ctx_test {
+    const char * name() const override { return "yield-bs-unbind"; }
+
+    const char * description() const override {
+        return "a sampler released inside a pause, then a re-reserve between prompt ubatches without outputs: the lane "
+               "graph is rebuilt, tokens and probs bit-identical";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const int32_t n_layer = llama_model_n_layer(mr.model);
+
+        constexpr llama_pos    n_dec_prompt = 8;
+        constexpr llama_pos    n_part       = 64;
+        constexpr int32_t      n_parts      = 3;
+        constexpr llama_seq_id seq_free     = 3;
+
+        if (n_layer < 2) {
+            return case_result::skip("one layer: nothing to pause between");
+        }
+        if (arch_reserves_single_seq(mr.model)) {
+            return case_result::skip("the graph reserve takes one sequence");
+        }
+
+        std::vector<llama_sampler_ptr> chains;
+        const auto bind = [&](llama_context * ctx) {
+            const llama_logit_bias lb = { 1, -INFINITY };
+            for (llama_seq_id s : { YIELD_SEQ_DEC[0], YIELD_SEQ_PREFILL, YIELD_SEQ_DEC[1], seq_free }) {
+                chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_logit_bias(n_vocab, 1, &lb));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_top_k(16));
+                llama_sampler_chain_add(chains.back().get(), llama_sampler_init_dist(1234 + s));
+                if (!llama_set_sampler(ctx, s, chains.back().get())) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const auto make = [&]() {
+            ctx_opts opts;
+            opts.n_ctx      = 1024;
+            opts.n_batch    = n_part;
+            opts.n_ubatch   = n_part;
+            opts.n_seq_max  = 4;
+            opts.kv_unified = 0;
+            return mr.ctx(opts);
+        };
+
+        // one prompt ubatch, an output only on the last row of the last part
+        const auto part = [&](llama_context * ctx, int32_t p) {
+            common_batch batch(ctx);
+            for (llama_pos i = 0; i < n_part; ++i) {
+                const llama_pos pos = p * n_part + i;
+                batch.add(gen_token(n_vocab, YIELD_SEQ_PREFILL, pos), pos, YIELD_SEQ_PREFILL,
+                        p == n_parts - 1 && i == n_part - 1);
+            }
+            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        };
+
+        const auto warm = [&](llama_context * ctx) {
+            return decode_gen(ctx, n_vocab, YIELD_SEQ_DEC[0], 0, n_dec_prompt) &&
+                   decode_gen(ctx, n_vocab, YIELD_SEQ_DEC[1], 0, n_dec_prompt);
+        };
+
+        // the decoder work of one pause: two steps, and in the first pause the release of seq_free between them
+        struct run_state {
+            llama_context *                 ctx = nullptr;
+            int32_t                         n_vocab = 0;
+            llama_pos                       pos = n_dec_prompt;
+            int32_t                         n_pause = 0;
+            bool                            ok = true;
+            std::vector<std::vector<float>> dec;
+        };
+        const auto pause_work = [](run_state & st) {
+            for (int k = 0; k < 2 && st.ok; ++k) {
+                if (k == 1 && st.n_pause == 0) {
+                    st.ok = llama_set_sampler(st.ctx, seq_free, nullptr);
+                }
+                st.dec.emplace_back();
+                st.ok = st.ok && decode_step(st.ctx, st.n_vocab, true, st.pos, st.dec.back());
+                st.pos++;
+            }
+            st.n_pause++;
+        };
+
+        // reference: the same steps after each part, without pauses
+        run_state ref;
+        {
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail("context init failed");
+            }
+            if (llama_get_memory(ctx.get()) == nullptr) {
+                return case_result::skip("no memory: nothing to decode beside a prefill");
+            }
+            if (!bind(ctx.get())) {
+                return case_result::skip("backend sampling is not available");
+            }
+            CTX_REQUIRE(warm(ctx.get()), "reference: decoder prompts failed");
+            ref.ctx     = ctx.get();
+            ref.n_vocab = n_vocab;
+            for (int32_t p = 0; p < n_parts; ++p) {
+                CTX_REQUIRE(part(ctx.get(), p), "reference: prompt part failed");
+                for (int32_t i = 0; i < n_layer - 1; ++i) {
+                    pause_work(ref);
+                }
+                CTX_REQUIRE(ref.ok, "reference: decoder step failed");
+            }
+        }
+
+        run_state got;
+        int64_t   n_yield = 0;
+        {
+            llama_context_ptr ctx = make();
+            if (!ctx) {
+                return case_result::fail("context init failed");
+            }
+            chains.clear();
+            CTX_REQUIRE(bind(ctx.get()), "yield: binding the samplers failed");
+            CTX_REQUIRE(warm(ctx.get()), "yield: decoder prompts failed");
+            got.ctx     = ctx.get();
+            got.n_vocab = n_vocab;
+
+            const llama_yield_callback cb = [](void * ud) {
+                auto * st = static_cast<std::pair<run_state *, decltype(pause_work) *> *>(ud);
+                (*st->second)(*st->first);
+            };
+            std::pair<run_state *, decltype(pause_work) *> ud = { &got, &pause_work };
+            CTX_REQUIRE(llama_set_layer_yield(ctx.get(), 1, 32, cb, &ud), "llama_set_layer_yield refused");
+            if (!llama_layer_yield_ready(ctx.get())) {
+                return case_result::skip("the context cannot pause");
+            }
+            for (int32_t p = 0; p < n_parts; ++p) {
+                CTX_REQUIRE(part(ctx.get(), p), "yield: prompt part failed");
+                CTX_REQUIRE(got.ok, "yield: a decode step inside a pause failed");
+            }
+            n_yield = llama_layer_yield_count(ctx.get());
+            llama_set_layer_yield(ctx.get(), 0, 0, nullptr, nullptr);
+        }
+
+        if (n_yield == 0) {
+            return case_result::skip("no l_out-<il> or l_last-<il> node in the graph");
+        }
+        CTX_REQUIRE(n_yield == n_parts * (n_layer - 1),
+                std::to_string(n_yield) + " pauses, expected " + std::to_string(n_parts * (n_layer - 1)));
+        CTX_REQUIRE(got.dec.size() == ref.dec.size(), "step count differs");
+        for (size_t k = 0; k < ref.dec.size(); ++k) {
+            logits_diff d;
+            CTX_REQUIRE(rows_equal(got.dec[k], ref.dec[k], d),
+                    "decoder step " + std::to_string(k) + " differs (max diff " + std::to_string(d.diff_max) + ")");
+        }
+
+        TLOG_INF("%s: %s: %lld pauses, %zu decoder steps, all bit-identical\n", __func__, name(), (long long) n_yield,
+                got.dec.size());
+
+        return case_result::pass();
+    }
+};
+
 } // namespace
 
 std::vector<ctx_test_ptr> make_yield_cases() {
@@ -334,5 +499,6 @@ std::vector<ctx_test_ptr> make_yield_cases() {
     res.emplace_back(new case_layer_yield(false, true,  2, 1024));
     res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true));
     res.emplace_back(new case_layer_yield(true,  false, 1, 1024, true, 4));
+    res.emplace_back(new case_layer_yield_unbind());
     return res;
 }
