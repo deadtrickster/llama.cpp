@@ -691,6 +691,9 @@ struct server_metrics {
     uint64_t n_spec_round_fb_budget  = 0;
     uint64_t n_spec_round_fb_other   = 0;
 
+    // sliced restores dropped because their task went away; each one released the seat it was filling
+    uint64_t n_restore_dropped = 0;
+
     // live counters, moved after every successful decode of the main batch: the totals above are only settled
     // when a request finishes, so a long prefill would read as one jump instead of as work in progress
     uint64_t batch_prompt_tokens = 0; // prompt tokens decoded

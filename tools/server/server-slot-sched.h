@@ -625,6 +625,7 @@ struct server_prompt_cache {
     std::vector<std::unique_ptr<l2_install_job>> install_live;
     uint64_t                                    install_seq  = 0;
     size_t                                      install_done = 0;
+    uint64_t                                    install_dropped_total = 0;   // installs dropped for a gone task
     void stage_release(const std::shared_ptr<l2_fetch_job> & job);   // give a job's bytes back, once
     void prune_fetches();                                            // drop reads nobody can install (server thread)
     // does a deferred task still carry this read's key? The queue answers; without it a finished read is kept

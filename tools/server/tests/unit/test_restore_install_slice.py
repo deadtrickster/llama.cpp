@@ -550,3 +550,70 @@ def test_a_restore_does_not_stall_the_other_seats_decode(tmp_path):
         assert install["slices"] > 1, (
             f"precondition: the install was not spread over passes of the loop, so this release does not slice it:\n"
             f"{l2_lines(text)}")
+
+
+# --- a restore whose task is cancelled mid-install has to give its seat back ----
+#
+# Production (darwin on lu3, 2026-12-26): a client went away while its conversation was installed in slices. The
+# loop dropped the install and rolled its rows back, but the seat stayed marked as installing, so no picker chose
+# it again. Two such cancels took both seats; 8 requests sat deferred with every seat idle until a restart.
+# One seat here, so a single leaked seat is the whole server: without the fix the next request never runs.
+
+CANCEL_DELAY_US = 100000   # 100 ms a group: the ~37-group install lasts ~4 s, and the cancel lands inside it
+CANCEL_AFTER_S  = 1.0
+AFTER_TIMEOUT_S = 60
+
+
+def test_a_cancelled_restore_releases_its_seat(tmp_path):
+    cache = cache_dir_of(tmp_path, "cancel")
+    one_seat = {"n_slots": 1, "parallel_max": 1, "server_metrics": True}
+
+    server = make_server(cache, str(tmp_path / "write.log"), slice_ms=0, **one_seat)
+    server.start()
+    try:
+        head = tok(server, HEAD, add_special=True)
+        rec = head + tok(server, END)
+        rec = rec + greedy(server, rec, n_predict=8)["tokens"]
+        probe = rec + tok(server, TAIL)
+        time.sleep(1.0)
+    finally:
+        server.stop()
+
+    log_r = str(tmp_path / "read.log")
+    server = make_server(cache, log_r, slice_ms=SLICE_MS, cache_write_at_reply_end="off", **one_seat)
+    server.env["LLAMA_SERVER_TEST_INSTALL_DELAY_US"] = str(CANCEL_DELAY_US)
+    server.start()
+    try:
+        other = tok(server, GEN_HEAD)
+
+        # the restore starts, and its client goes away while the install is still in slices
+        body = json.dumps({"prompt": probe, "n_predict": 8, "temperature": 0.0, "top_k": 1,
+                           "cache_prompt": True, "stream": True}).encode()
+        host, port = server.server_host, server.server_port
+        sock = socket.create_connection((host, port), timeout=30)
+        sock.sendall((f"POST /completion HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
+                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body)
+        time.sleep(CANCEL_AFTER_S)
+        sock.close()
+
+        deadline = time.time() + 30
+        while "is dropped: no task is waiting" not in read(log_r) and time.time() < deadline:
+            time.sleep(0.1)
+        assert "is dropped: no task is waiting" in read(log_r), (
+            "precondition: the cancel never dropped an install in flight, so this run proves nothing:\n"
+            + l2_lines(read(log_r)))
+
+        try:
+            r = server.make_request("POST", "/completion", data={
+                "prompt": other, "n_predict": 4, "temperature": 0.0, "top_k": 1, "cache_prompt": True},
+                timeout=AFTER_TIMEOUT_S)
+        except requests.exceptions.Timeout:
+            pytest.fail(f"the request after the cancelled restore did not run in {AFTER_TIMEOUT_S} s: the seat the "
+                        f"dropped install was filling was never released:\n" + l2_lines(read(log_r)))
+        assert r.status_code == 200, r.body
+
+        m = server.make_request("GET", "/metrics")
+        assert m.status_code == 200
+        assert re.search(r"^llamacpp:restores_dropped_total 1\b", m.body, re.M), m.body[-2000:]
+    finally:
+        server.stop()
