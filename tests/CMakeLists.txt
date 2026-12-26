@@ -194,6 +194,7 @@ llama_build_and_test(test-loop-guard.cpp LABEL behavior)
 llama_build_and_test(test-think-guard.cpp LABEL behavior)
 llama_build_and_test(test-longterm-pin.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
+llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
