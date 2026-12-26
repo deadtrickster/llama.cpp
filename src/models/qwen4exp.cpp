@@ -2358,12 +2358,21 @@ public:
 
     // the predecessor tokens live in the attention KV cells (ext.tok), or in the ubatch if there is no memory
     const llama_kv_cache_context * mctx;
+};
 
-    // scratch, reused across set_input() calls
+// set_input scratch: per thread rather than per input, as every rebuilt graph makes a new input
+struct qwen4exp_ple_scratch {
     std::vector<llama_token> prev;
     std::vector<int32_t>     idx;   // the n-gram rows this ubatch needs
-    std::vector<float>       host;    // gathered rows dequantized to F32, handed to the graph in one copy
+    std::vector<float>       host;  // gathered rows dequantized to F32, handed to the graph in one copy
+    std::vector<int32_t>     miss, mids;
+    std::vector<float>       mrows;
 };
+
+static qwen4exp_ple_scratch & qwen4exp_ple_scratch_get() {
+    static thread_local qwen4exp_ple_scratch s;
+    return s;
+}
 
 // the table rows of one position: tok and its n_gram - 1 predecessors (oldest first, LLAMA_TOKEN_NULL when missing)
 static void qwen4exp_ple_ids(const llama_hparams & hparams, llama_token tok, const llama_token * prev, int32_t * out) {
@@ -2412,8 +2421,10 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
     if (first >= n) {
         return;
     }
-    std::vector<int32_t>     ids((size_t) (n - first) * n_heads);
-    std::vector<llama_token> prev(n_prev);
+    static thread_local std::vector<int32_t>     ids;
+    static thread_local std::vector<llama_token> prev;
+    ids.resize((size_t) (n - first) * n_heads);
+    prev.resize(n_prev);
     for (int64_t i = first; i < n; ++i) {
         for (int64_t s = 1; s <= n_prev; ++s) {
             prev[n_prev - s] = i - s >= 0 ? tokens[i - s] : LLAMA_TOKEN_NULL;
@@ -2421,7 +2432,7 @@ void llama_qwen4exp_ple_hint(const llama_model & model, llama_seq_id seq, llama_
         qwen4exp_ple_ids(hparams, tokens[i], prev.data(), ids.data() + (size_t) (i - first) * n_heads);
     }
     if (pf) {
-        pf->announce(seq, pos0 + (int32_t) first, std::move(ids), n - first);
+        pf->announce(seq, pos0 + (int32_t) first, ids, n - first);
     } else {
         model.ple_warm(ids.data(), ids.size()); // [engram-direct] read while the current batch computes
     }
@@ -2445,6 +2456,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
     const int64_t n_prev   = n_gram - 1;
+
+    qwen4exp_ple_scratch & scr = qwen4exp_ple_scratch_get();
+    std::vector<llama_token> & prev = scr.prev;
+    std::vector<int32_t>     & idx  = scr.idx;
+    std::vector<float>       & host = scr.host;
 
     idx.resize(n_heads * n_tokens);
 
@@ -2497,12 +2513,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         } else {
             const float * direct = nullptr;
             int64_t t_wait = 0;
-            const std::vector<int32_t> miss = pf->take(seq, ubatch->pos, n_tokens, idx.data(), host.data(), &direct, &t_wait);
+            std::vector<int32_t> & miss = scr.miss;
+            pf->take(seq, ubatch->pos, n_tokens, idx.data(), host.data(), miss, &direct, &t_wait);
             if ((int64_t) miss.size() == n_tokens) {
                 model.ple_pread->gather_f32_par(idx.data(), idx.size(), host.data());
             } else if (!miss.empty()) {
-                std::vector<int32_t> mids(miss.size() * n_heads);
-                std::vector<float>   mrows(mids.size() * ple->ne[0]);
+                std::vector<int32_t> & mids  = scr.mids;
+                std::vector<float>   & mrows = scr.mrows;
+                mids.resize(miss.size() * n_heads);
+                mrows.resize(mids.size() * ple->ne[0]);
                 for (size_t m = 0; m < miss.size(); ++m) {
                     std::copy_n(idx.data() + (size_t) miss[m] * n_heads, n_heads, mids.data() + m * n_heads);
                 }

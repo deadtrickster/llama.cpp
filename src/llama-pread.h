@@ -62,16 +62,16 @@ struct llama_pread_prefetch {
     static int mode();
 
     // queue the rows of positions [p0, p0 + n) of seq, ids n * n_per_pos; positions already queued are dropped
-    void announce(int32_t seq, int32_t p0, std::vector<int32_t> && ids, int64_t n);
+    void announce(int32_t seq, int32_t p0, const std::vector<int32_t> & ids, int64_t n);
 
     // start the queued gathers; called once the current ubatch's inputs are in place
     void launch();
 
     // rows for ubatch token k at pos[k] (seq), ids[k * n_per_pos ...]: fills dst rows of matching
-    // positions, returns the token indices that did not match. *direct is set to a buffer holding all
+    // positions, sets miss to the token indices that did not match. *direct is set to a buffer holding all
     // n rows in order when one job covers them contiguously (dst then untouched), valid until release()
-    std::vector<int32_t> take(int32_t seq, const int32_t * pos, int64_t n, const int32_t * ids, float * dst,
-                              const float ** direct, int64_t * t_wait_us);
+    void take(int32_t seq, const int32_t * pos, int64_t n, const int32_t * ids, float * dst,
+              std::vector<int32_t> & miss, const float ** direct, int64_t * t_wait_us);
 
     // drop jobs of seq that end at or before pos_end
     void release(int32_t seq, int32_t pos_end);
@@ -87,8 +87,18 @@ private:
 
     void finish(job & j); // waits for a started gather
 
+    // a job for n_ids ids: a finished one whose buffers hold them if there is one
+    std::unique_ptr<job> new_job(size_t n_ids);
+    // finishes jobs[i] and keeps it for its buffers
+    void retire(size_t i);
+
     llama_pread_rows & src;
     int64_t ne0;
     int64_t n_per_pos;
     std::vector<std::unique_ptr<job>> jobs;
+
+    // finished jobs, at most 8 and twice the largest job in bytes, so steady ubatches allocate no rows
+    std::vector<std::unique_ptr<job>> spare;
+    size_t spare_bytes = 0;
+    size_t max_job_bytes = 0;
 };

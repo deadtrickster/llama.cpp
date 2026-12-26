@@ -362,7 +362,62 @@ void llama_pread_prefetch::finish(job & j) {
     }
 }
 
-void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t> && ids, int64_t n) {
+static size_t llama_pread_job_bytes(const std::vector<int32_t> & ids, const std::vector<float> & rows) {
+    return ids.capacity() * sizeof(int32_t) + rows.capacity() * sizeof(float);
+}
+
+std::unique_ptr<llama_pread_prefetch::job> llama_pread_prefetch::new_job(size_t n_ids) {
+    const size_t n_rows = n_ids * (size_t) ne0;
+    size_t best = spare.size();
+    for (size_t i = 0; i < spare.size(); ++i) {
+        const size_t cap = spare[i]->rows.capacity();
+        if (cap >= n_rows && spare[i]->ids.capacity() >= n_ids && (best == spare.size() || cap < spare[best]->rows.capacity())) {
+            best = i;
+        }
+    }
+    if (best == spare.size()) {
+        return std::make_unique<job>();
+    }
+    std::unique_ptr<job> j = std::move(spare[best]);
+    spare_bytes -= llama_pread_job_bytes(j->ids, j->rows);
+    spare[best] = std::move(spare.back());
+    spare.pop_back();
+    return j;
+}
+
+void llama_pread_prefetch::retire(size_t i) {
+    std::unique_ptr<job> j = std::move(jobs[i]);
+    jobs.erase(jobs.begin() + i);
+    finish(*j);
+    j->started = false;
+    j->ids.clear();
+    j->rows.clear();
+
+    const size_t b = llama_pread_job_bytes(j->ids, j->rows);
+    max_job_bytes = std::max(max_job_bytes, b);
+    // the smallest go first, the retired job too if it is the smallest
+    while (!spare.empty() && (spare.size() >= 8 || spare_bytes + b > 2 * max_job_bytes)) {
+        size_t smallest = 0;
+        for (size_t k = 1; k < spare.size(); ++k) {
+            if (spare[k]->rows.capacity() < spare[smallest]->rows.capacity()) {
+                smallest = k;
+            }
+        }
+        if (spare[smallest]->rows.capacity() >= j->rows.capacity()) {
+            return;
+        }
+        spare_bytes -= llama_pread_job_bytes(spare[smallest]->ids, spare[smallest]->rows);
+        spare[smallest] = std::move(spare.back());
+        spare.pop_back();
+    }
+    if (spare.capacity() == 0) {
+        spare.reserve(8);
+    }
+    spare_bytes += b;
+    spare.push_back(std::move(j));
+}
+
+void llama_pread_prefetch::announce(int32_t seq, int32_t p0, const std::vector<int32_t> & ids, int64_t n) {
     GGML_ASSERT(ids.size() == (size_t) n * n_per_pos);
     const int32_t p1 = p0 + (int32_t) n;
 
@@ -376,8 +431,7 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t
                                 (size_t) (o1 - o0) * n_per_pos * sizeof(int32_t)) != 0;
         }
         if (stale) {
-            finish(j);
-            jobs.erase(jobs.begin() + i);
+            retire(i);
             continue;
         }
         ++i;
@@ -408,11 +462,10 @@ void llama_pread_prefetch::announce(int32_t seq, int32_t p0, std::vector<int32_t
     // a bounded queue: the oldest job is finished and dropped
     // a verify hinted token by token holds up to n_max + 1 one-position jobs
     while (jobs.size() >= 8) {
-        finish(*jobs.front());
-        jobs.erase(jobs.begin());
+        retire(0);
     }
 
-    auto j = std::make_unique<job>();
+    auto j = new_job((size_t) (end - start) * n_per_pos);
     j->seq = seq;
     j->p0  = start;
     j->p1  = end;
@@ -432,9 +485,9 @@ void llama_pread_prefetch::launch() {
     }
 }
 
-std::vector<int32_t> llama_pread_prefetch::take(int32_t seq, const int32_t * pos, int64_t n, const int32_t * ids,
-                                                float * dst, const float ** direct, int64_t * t_wait_us) {
-    std::vector<int32_t> miss;
+void llama_pread_prefetch::take(int32_t seq, const int32_t * pos, int64_t n, const int32_t * ids,
+                                float * dst, std::vector<int32_t> & miss, const float ** direct, int64_t * t_wait_us) {
+    miss.clear();
     *direct = nullptr;
     *t_wait_us = 0;
 
@@ -475,7 +528,7 @@ std::vector<int32_t> llama_pread_prefetch::take(int32_t seq, const int32_t * pos
     // one job holds every row in ubatch order: hand its buffer over without copying
     if (contiguous && first) {
         *direct = first->rows.data() + (size_t) (pos[0] - first->p0) * row_f;
-        return miss;
+        return;
     }
 
     cur = nullptr;
@@ -496,14 +549,12 @@ std::vector<int32_t> llama_pread_prefetch::take(int32_t seq, const int32_t * pos
         }
         std::memcpy(dst + k * row_f, cur->rows.data() + (size_t) (p - cur->p0) * row_f, row_f * sizeof(float));
     }
-    return miss;
 }
 
 void llama_pread_prefetch::release(int32_t seq, int32_t pos_end) {
     for (size_t i = 0; i < jobs.size();) {
         if (jobs[i]->seq == seq && jobs[i]->p1 <= pos_end) {
-            finish(*jobs[i]);
-            jobs.erase(jobs.begin() + i);
+            retire(i);
             continue;
         }
         ++i;
