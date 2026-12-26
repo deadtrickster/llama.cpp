@@ -47,6 +47,13 @@ int server_queue::post(server_task && task, bool front) {
     return task_id;
 }
 
+void server_queue::post_next_response() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    next_response  = true;
+    time_last_task = ggml_time_ms();
+    condition_tasks.notify_one();
+}
+
 int server_queue::post(std::vector<server_task> && tasks, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     bool reset_timer = false;
@@ -245,6 +252,10 @@ void server_queue::terminate() {
 }
 
 bool server_queue::process_new_tasks(bool is_yielding) {
+    if (!is_yielding) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        next_response = false; // this pass is the one it asked for
+    }
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         if (!running) {
@@ -435,7 +446,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
+            if (!running || !queue_tasks.empty() || next_response) {
                 break; // go back to process new tasks or terminate
             }
 
@@ -479,7 +490,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms, std::function<bool()> ram_p
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || next_response || !running);
                 });
                 if (res) {
                     break; // new task arrived or terminate

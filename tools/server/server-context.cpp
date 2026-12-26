@@ -11924,9 +11924,8 @@ private:
             } else {
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
-                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-                task.id = queue_tasks.get_new_id();
-                queue_tasks.post(std::move(task));
+                queue_tasks.get_new_id(); // the task it stands for took an id: later ids stay what they were
+                queue_tasks.post_next_response();
             }
         }
         spec_round_lap(__LINE__);
