@@ -434,6 +434,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         return true;
     }
 
+    std::vector<bool> drafting_buf; // draft()'s per-sequence flags, kept for its capacity
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -441,7 +443,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        auto & drafting = drafting_buf;
+        drafting.assign(n_seq, false);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -926,6 +929,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return true;
     }
 
+    std::vector<bool> drafting_buf; // draft()'s per-sequence flags, kept for its capacity
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -933,7 +938,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        auto & drafting = drafting_buf;
+        drafting.assign(n_seq, false);
 
         // Complete the deferred boundary pair (dp.id_last, pending_g_last) at memory
         // pos pending_pos_last. dp.id_last is target's freshest sample (= corrected
@@ -2603,6 +2609,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int64_t t_round = 0, t_proc = 0, t_sync = 0, t_sample = 0, t_gap = 0, t_last_end = 0;
     } prof;
 
+    std::vector<bool> drafting_buf; // draft()'s per-sequence flags, kept for its capacity
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -2615,7 +2623,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        auto & drafting = drafting_buf;
+        drafting.assign(n_seq, false);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];

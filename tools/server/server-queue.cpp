@@ -341,7 +341,7 @@ void server_queue::worker_stop() {
     worker.thread.join();
 }
 
-void server_queue::yield_to_queue(std::function<void()> && work) {
+void server_queue::yield_run(void * work, void (*fn)(void *)) {
     GGML_ASSERT(worker.thread.joinable() && "yield_to_queue() requires start_loop() to be running");
 
     QUE_DBG("%s", "yielding to queue\n");
@@ -357,7 +357,7 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     // run the work on the current thread, so that all ggml compute stays on the same thread
     std::exception_ptr exception;
     try {
-        work();
+        fn(work);
     } catch (...) {
         exception = std::current_exception();
     }
