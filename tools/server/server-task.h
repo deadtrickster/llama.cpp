@@ -148,6 +148,7 @@ struct task_result_state {
     std::vector<common_chat_msg_diff> diffs;
     common_chat_session chat_session; // owns all parsing for this generation
     common_chat_msg chat_msg;
+    common_chat_msg chat_msg_prev; // the message before the last update, kept so its buffers are reused
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
@@ -169,7 +170,7 @@ struct task_result_state {
     task_result_state(common_chat_session session = {});
 
     // parse partial tool calls and update the internal state
-    common_chat_msg update_chat_msg(
+    const common_chat_msg & update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,

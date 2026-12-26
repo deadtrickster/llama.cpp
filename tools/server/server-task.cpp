@@ -161,16 +161,18 @@ task_result_state::task_result_state(common_chat_session session)
     , oai_resp_message_id("msg_" + random_string()) {
 }
 
-common_chat_msg task_result_state::update_chat_msg(
+const common_chat_msg & task_result_state::update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
-    auto msg_prv_copy = chat_msg;
-    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    const common_chat_msg & new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
     if (!new_msg.empty()) {
-        new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+        // the previous message moves to chat_msg_prev, and the new one is assigned into the buffers of the one before
+        std::swap(chat_msg, chat_msg_prev);
         chat_msg = new_msg;
+        chat_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+        const common_chat_msg & msg_prv_copy = chat_msg_prev;
         auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
 
         if (!filter_tool_calls) {
@@ -1098,10 +1100,13 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     asr_text_started       = state.asr_text_started;
 
     oai_resp_created       = state.oai_resp_created;
-    oai_resp_id            = state.oai_resp_id;
-    oai_resp_reasoning_id  = state.oai_resp_reasoning_id;
-    oai_resp_message_id    = state.oai_resp_message_id;
-    oai_resp_fc_id         = state.oai_resp_fc_id;
+    if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+        // only the Responses format reads the ids, and copying them is four allocations per token
+        oai_resp_id           = state.oai_resp_id;
+        oai_resp_reasoning_id = state.oai_resp_reasoning_id;
+        oai_resp_message_id   = state.oai_resp_message_id;
+        oai_resp_fc_id        = state.oai_resp_fc_id;
+    }
 
     // track if the accumulated message has any reasoning content
     anthropic_has_reasoning = !state.chat_msg.reasoning_content.empty();
