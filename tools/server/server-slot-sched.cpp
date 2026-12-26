@@ -4197,7 +4197,13 @@ size_t server_prompt_cache::write_through_groups(const server_prompt & prompt, i
     }
 
     if (bytes_tail > 0) {
-        job->tail.resize(bytes_tail);
+        try {
+            job->tail.resize(bytes_tail);
+        } catch (const std::bad_alloc &) {
+            SRV_WRN(" - L2: no room for %.3f MiB of tail rows, the write-through waits for the next pass\n", bytes_tail / (1024.0 * 1024.0));
+            groups_out.clear();
+            return 0;
+        }
 
         const size_t got = llama_state_seq_get_data_span(ctx_tgt,
                 reinterpret_cast<uint8_t *>(job->tail.data()), bytes_tail, seq_id, p_tail0, (llama_pos) n_tokens);
@@ -5093,6 +5099,15 @@ void server_prompt_cache::l2_append_rows(l2_write_job & job) {
 }
 
 bool server_prompt_cache::l2_split(l2_write_job & job) {
+    try {
+        return l2_split_inner(job);
+    } catch (const common_state_buf_full &) {
+        SRV_WRN("%s", " - L2: no room in the state arena to split this write now: the entry stays in RAM\n");
+        return false;
+    }
+}
+
+bool server_prompt_cache::l2_split_inner(l2_write_job & job) {
     const int gt = job.split_window;
 
     // windows are positions. A text prompt has one per token; media has fewer positions than tokens, so its windows
@@ -5878,7 +5893,20 @@ server_prompt_cache::l2_read_result server_prompt_cache::unspill_into(server_pro
     return L2_READ_OK;
 }
 
+// [arena] a restore that finds no room in the state arena is a transient miss: the record stays, the seat waits
 bool server_prompt_cache::unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
+    try {
+        return unspill_meta_inner(meta, sink, yield_units, corrupt);
+    } catch (const common_state_buf_full & e) {
+        SRV_WRN(" - L2: no room in the state arena for %.1f MiB of this restore now: it waits\n", e.need / (1024.0 * 1024.0));
+        if (corrupt != nullptr) {
+            *corrupt = false;
+        }
+        return false;
+    }
+}
+
+bool server_prompt_cache::unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt) {
     // a record from a peer is read from the peers' packs: read-only, over every peer directory, and a group a
     // peer punched since the index was built simply fails its read below, which is a miss
     cache_pack_store * rows = packs.get();
@@ -9001,6 +9029,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     try {
         state_data_tgt.resize(state_size_tgt);
         state_data_dft.resize(state_size_dft);
+    } catch (const common_state_buf_full &) {
+        SRV_WRN("%s", " - the state arena has no room for this entry now: it goes to disk instead\n");
+        return nullptr;
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 

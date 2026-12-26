@@ -15,6 +15,8 @@
 #include <list>
 #include <set>
 #include <sstream>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1680,6 +1682,14 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // through a free list. std::vector zero-fills pages the copy overwrites anyway,
 // and its pages fault during DMA. Locked pages let the driver DMA straight in:
 // 6.17 -> 24.94 GiB/s on gfx1201.
+// thrown by common_state_buf::resize when the state arena is strict and cannot place the request: nothing was
+// allocated and the buffer is as it was. The caller's answer is "not now"
+struct common_state_buf_full : std::bad_alloc {
+    size_t need;
+    explicit common_state_buf_full(size_t n) : need(n) {}
+    const char * what() const noexcept override { return "state arena full"; }
+};
+
 class common_state_buf {
     // Shared payload with copy-on-write. Checkpoints are immutable once
     // captured, so the cache and the slot can share one instead of copying

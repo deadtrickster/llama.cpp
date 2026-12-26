@@ -416,6 +416,7 @@ struct server_prompt_cache {
     // [wear] on the writer thread: split an entry's blobs into row groups, stage the ones the store lacks, and build
     // the header that names them. false: the job fails and the entry stays in RAM
     bool l2_split(l2_write_job & job);
+    bool l2_split_inner(l2_write_job & job);
     void l2_append_rows(l2_write_job & job);
 
     // [shard] the writer thread's sends for a job whose conversation another box owns
@@ -1155,6 +1156,7 @@ struct server_prompt_cache {
 
     // the same read from the metadata, so a fetch job can do it without the entry
     bool unspill_meta(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt = nullptr);
+    bool unspill_meta_inner(const l2_record_meta & meta, l2_sink & sink, bool yield_units, bool * corrupt);
 
     // a row-group read in flight: the groups are read and verified on other threads while this thread reads the
     // record's payload off the file, and the caller installs each one as it becomes ready. Nothing is installed by
