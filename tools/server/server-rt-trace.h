@@ -67,6 +67,9 @@ struct server_rt_trace_rec {
     int64_t  pool_held  = -1;
     int64_t  pool_size  = -1;
     float    slow_share = 0;
+    // allocations in the whole process since the previous record, -1 without the counting shim
+    int64_t  n_alloc    = -1;
+    int64_t  b_alloc    = -1;
     std::vector<server_rt_trace_seq>  seqs;
     std::vector<server_rt_trace_view> views;
 };
