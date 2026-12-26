@@ -822,12 +822,13 @@ static void compare_full(const A & a, const B & b, std::mt19937 & rng) {
 
 // one random operation applied to both; preconditions are read from the reference
 template <typename A, typename B>
-static void random_op(A & a, B & b, std::mt19937 & rng) {
+static void random_op(A & a, B & b, std::mt19937 & rng, bool fill) {
     const uint32_t n = b.size();
     const llama_seq_id s = k_seqs[rng() % k_n_seqs];
     uint32_t i = rng() % n;
 
-    const int kind = (int) (rng() % 100);
+    // fill phases push occupancy up, so dense and near-full pools are covered too
+    const int kind = fill && rng() % 10 < 8 ? 0 : (int) (rng() % 100);
     g_kind = kind;
 
     if (kind < 40) {
@@ -986,8 +987,10 @@ static int test_differential(uint32_t n_cells, long n_ops, uint32_t seed) {
     b.resize(n_cells);
 
     std::mt19937 qa(seed + 1);
+    uint32_t used_max = 0;
     for (g_op = 0; g_op < n_ops; ++g_op) {
-        random_op(a, b, rng);
+        random_op(a, b, rng, (g_op/(4*(long) n_cells)) % 2 == 1);
+        used_max = std::max(used_max, b.get_used());
         compare_cheap(a, b, qa);
         if (g_op % 97 == 0) {
             compare_full(a, b, qa);
@@ -995,7 +998,7 @@ static int test_differential(uint32_t n_cells, long n_ops, uint32_t seed) {
     }
     compare_full(a, b, qa);
 
-    printf("differential: %u cells, %ld ops, seed %u: ok (used %u)\n", n_cells, n_ops, seed, a.get_used());
+    printf("differential: %u cells, %ld ops, seed %u: ok (peak used %u)\n", n_cells, n_ops, seed, used_max);
     return 0;
 }
 
