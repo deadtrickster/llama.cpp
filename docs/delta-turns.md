@@ -97,7 +97,7 @@ what it sent.
 - `media` - the tail holds images or audio; media go through the full path.
 - `render_error` - the template raised on the shortened history.
 - `verify_mismatch` - only with `LLAMA_DELTA_VERIFY=1`: the delta prompt differs from a full render.
-- `disabled` - the server runs without `--delta-turns`.
+- `disabled` - the server runs with `--no-delta-turns`.
 
 No silent cold prefill: the server never rebuilds a delta request into a full one by itself.
 
