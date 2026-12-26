@@ -18773,7 +18773,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         body2["messages"] = std::move(msgs);
 
         const int64_t t0 = ggml_time_us();
-        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session);
+        llama_params = oaicompat_chat_params_parse(vocab, body2, meta->chat_params, files, session, false, /* message_spans */ false);
         if (server_delta_params_key(session.templates_inputs()) != prev->params_key) {
             return miss("params_changed", "tools, template kwargs or reasoning settings differ from the previous request");
         }

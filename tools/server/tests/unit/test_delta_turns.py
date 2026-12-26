@@ -196,18 +196,28 @@ def test_ram_hit_after_the_seat_is_taken(tmp_path):
     server.stop()
 
 
+def push_until(server: ServerProcess, a: Conversation, want: str, limit: int = 12) -> dict:
+    """other conversations take the seat and the RAM tier until the probe puts a's state in `want`. How many it
+    takes depends on the tier's budget and on how the model's state is sized, so the probe decides, not a count"""
+    probe = {}
+    for i in range(limit):
+        state_of(Conversation(server, f"other{i}").turn())
+        probe = server.make_request("GET", f"/v1/delta/{a.prev_id}").body
+        if probe.get("tier") == want:
+            break
+    return probe
+
+
 def test_disk_hit_after_ram_is_full(tmp_path):
     server = make_server(tmp_path, slots=1, cache_ram=1, disk=True)
     server.start()
     a = Conversation(server, "A")
     state_of(a.turn())
-    others = [Conversation(server, t) for t in "BCD"]
-    for o in others:
-        state_of(o.turn())
-    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    probe = push_until(server, a, "disk")
+    assert probe.get("tier") == "disk", probe
     a.add_user("Continue the story.")
     st = state_of(a.turn())
-    assert st["hit"] == "disk", (st, probe.body)
+    assert st["hit"] == "disk", (st, probe)
     server.stop()
 
 
@@ -217,7 +227,8 @@ def test_gone_after_eviction_is_409(tmp_path):
     server.start()
     a = Conversation(server, "A")
     state_of(a.turn())
-    state_of(Conversation(server, "B").turn())
+    probe = push_until(server, a, "gone")
+    assert probe.get("tier") == "gone", probe
     a.add_user("Continue the story.")
     err = error_of(a.turn())
     assert err["reason"] == "gone", err
@@ -233,14 +244,10 @@ def test_gone_after_disk_gc_is_409(tmp_path):
     server.start()
     a = Conversation(server, "A")
     state_of(a.turn())
-    for t in "BCDEFG":
-        state_of(Conversation(server, t).turn())
-    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    probe = push_until(server, a, "gone", limit=24)
+    assert probe.get("tier") == "gone", f"the disk tier kept the state: {probe}"
     a.add_user("Continue the story.")
-    res = a.turn()
-    if res.status_code == 200:
-        pytest.fail(f"expected the state to be collected, the delta hit {res.json()['delta_state']} (probe {probe.body})")
-    assert error_of(res)["reason"] == "gone"
+    assert error_of(a.turn())["reason"] == "gone"
     server.stop()
 
 
