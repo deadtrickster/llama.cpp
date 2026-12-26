@@ -1,11 +1,6 @@
-// A scheduler's memory must follow the graphs it runs, not its graph size: a context that keeps one scheduler per
-// batch shape otherwise holds the worst case once per shape. Checked here:
-// - schedulers of a large graph size stay small, resident and virtual (the split context and the node id arrays
-//   used to be sized at ~61x the graph size)
-// - a child made as the llama graph width cache makes them costs a few KiB beyond its graphs
-// - splitting and allocating a graph already seen allocates nothing
-// - chains of growing and shrinking length still compute (the previous ids are read past the part the last graph
-//   wrote), and a pipelined scheduler whose input copies outgrow the first context chunk still computes
+// A scheduler's memory follows the graphs it runs, not its graph size, and a graph already seen splits without
+// allocating: a context keeps one scheduler per batch shape. Chains of varying length read the previous ids past
+// what the last graph wrote; a pipelined sum spreads its input copies over several context chunks.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
