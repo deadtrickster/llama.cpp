@@ -2092,7 +2092,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     this->tmpls  = tmpls;
     this->inputs = inputs;
 
-    if (vocab != nullptr) {
+    if (vocab != nullptr && params.message_spans) {
         const std::string full = prompt_parts.str();
         const auto & msgs = inputs.messages;
 

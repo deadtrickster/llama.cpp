@@ -445,7 +445,8 @@ json oaicompat_chat_params_parse(
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
-    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
+    bool allow_media_marker_parts = false, // only for messages built by the server, never from the request
+    bool message_spans = true);            // [delta] false: the caller sets the session's message spans
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

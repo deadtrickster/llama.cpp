@@ -148,7 +148,7 @@ static step_result delta_step(path_ctx & pc, const json & base, const json & tai
         body["messages"] = msgs;
         std::vector<raw_buffer> files;
         common_chat_session s;
-        oaicompat_chat_params_parse(pc.vocab, body, pc.opt, files, s);
+        oaicompat_chat_params_parse(pc.vocab, body, pc.opt, files, s, false, /* message_spans */ false);
         if (server_delta_params_key(s.templates_inputs()) != rec->params_key) {
             r.refuse = "params_changed";
         } else {
@@ -414,6 +414,8 @@ int main(int argc, char ** argv) {
 
         const int reps = 3;
         double t_full = 1e9, t_delta = 1e9;
+        double d_json = 0, d_parse = 0, d_render = 0, d_tok = 0, d_rest = 0;
+        double f_json = 0, f_parse = 0, f_tok = 0, f_rec = 0;
         size_t n_full = 0, n_delta_tok = 0;
         bool same = false;
         llama_tokens want;
@@ -423,13 +425,22 @@ int main(int argc, char ** argv) {
             json msgs = b["messages"];
             std::vector<raw_buffer> files;
             common_chat_session s;
+            const double t1 = now_ms();
             oaicompat_chat_params_parse(vocab, b, opt, files, s);
+            const double t2 = now_ms();
             std::vector<size_t> ntok;
             const common_chat_prompt prompt = server_delta_chat_prompt(s, single);
             want = tokenize_chat_parts(vocab, prompt, &ntok);
+            const double t3 = now_ms();
             std::string why;
             auto r = server_delta_record_full(vocab, s, prompt, single, msgs, want, ntok, why);
             const std::string h = server_delta_body_hash(fbody_s);
+            if (now_ms() - t0 < t_full) {
+                f_json = t1 - t0;
+                f_parse = t2 - t1;
+                f_tok = t3 - t2;
+                f_rec = now_ms() - t3;
+            }
             t_full = std::min(t_full, now_ms() - t0);
             n_full = want.size();
             (void) r;
@@ -448,10 +459,20 @@ int main(int argc, char ** argv) {
             b["messages"] = msgs;
             std::vector<raw_buffer> files;
             common_chat_session s;
-            oaicompat_chat_params_parse(vocab, b, opt, files, s);
+            const double t1 = now_ms();
+            oaicompat_chat_params_parse(vocab, b, opt, files, s, false, /* message_spans */ false);
+            const double t2 = now_ms();
             const bool pk = server_delta_params_key(s.templates_inputs()) == rec->params_key;
             auto c = server_delta_compose_prompt(vocab, *rec, s, tl);
             const std::string h = server_delta_body_hash(dbody_s);
+            const double t3 = now_ms();
+            if (now_ms() - t0 < t_delta) {
+                d_json = t1 - t0;
+                d_parse = t2 - t1;
+                d_render = c.t_render_ms;
+                d_tok = c.t_tokenize_ms;
+                d_rest = t3 - t2 - c.t_render_ms - c.t_tokenize_ms;
+            }
             t_delta = std::min(t_delta, now_ms() - t0);
             n_delta_tok = c.tokens.size();
             same = pk && c.refuse.empty() && c.tokens == want;
@@ -463,6 +484,9 @@ int main(int argc, char ** argv) {
         printf("time %s depth %zu tokens (body %.1f KiB, tail %.1f KiB): full %.2f ms, delta %.2f ms (%zu tokens, %s)\n",
                tmpl_path.c_str(), n_full, fbody_s.size() / 1024.0, dbody_s.size() / 1024.0, t_full, t_delta,
                n_delta_tok, same ? "identical" : "DIFFERENT");
+        printf("  full: json %.1f, parse+render %.1f, tokenize %.1f, record+hash %.1f | delta: json %.1f, parse+window render %.1f, "
+               "delta renders %.1f, tokenize %.1f, record+hash %.1f (ms)\n", f_json, f_parse, f_tok, f_rec, d_json, d_parse,
+               d_render, d_tok, d_rest);
         if (!same) {
             n_bad++;
         }

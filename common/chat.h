@@ -468,6 +468,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
     bool debug = false; // enable debug output for the PEG parser
+    bool message_spans = true; // [delta] false: the caller sets the spans, the session renders no partial histories
 
     std::string media_marker; // text of the media_marker parts in the messages, kept for the caller
 
