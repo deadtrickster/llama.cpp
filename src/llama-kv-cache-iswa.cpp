@@ -171,7 +171,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         balloc.split_reset();
 
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
         while (true) {
             auto ubatch = balloc.split_simple(n_ubatch);
 
@@ -211,7 +211,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         const bool whole  = embd_all && balloc.embd_all_split_equal(n_ubatch);
         const bool by_seq = embd_all && !whole;
 
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
         while (true) {
             auto ubatch = whole ? balloc.split_whole(n_ubatch) : by_seq ? balloc.split_seq(n_ubatch) :
                 balloc.split_equal(n_ubatch, !unified, 0);
@@ -408,7 +408,7 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
         llama_kv_cache_iswa * kv,
         slot_info_vec_t sinfos_base,
         slot_info_vec_t sinfos_swa,
-        std::vector<llama_ubatch> ubatches) :
+        llama_ubatch_vec ubatches) :
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),

@@ -5,6 +5,7 @@
 
 #include "llama-arch.h"
 #include "llama-cparams.h"
+#include "llama-recycle.h"
 
 #include <array>
 #include <initializer_list>
@@ -97,6 +98,9 @@ struct llama_ubatch {
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
 };
+
+// the ubatch list of one decode: recycled, so building and dropping it per decode reaches no heap once warm
+using llama_ubatch_vec = std::vector<llama_ubatch, llama_recycle_allocator<llama_ubatch>>;
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
 struct llama_ubatch_span {

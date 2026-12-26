@@ -177,8 +177,8 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
     return res;
 }
 
-static std::vector<llama_ubatch> dsv4_build_raw_write_ubatches(const std::vector<llama_ubatch> & ubatches) {
-    std::vector<llama_ubatch> res;
+static llama_ubatch_vec dsv4_build_raw_write_ubatches(const llama_ubatch_vec & ubatches) {
+    llama_ubatch_vec res;
     res.reserve(ubatches.size());
     for (const llama_ubatch & ubatch : ubatches) {
         res.push_back(dsv4_build_raw_write_ubatch(ubatch));
@@ -774,7 +774,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
 }
 
 static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans(
-        const std::vector<llama_ubatch> & ubatches,
+        const llama_ubatch_vec & ubatches,
         uint32_t ratio,
         bool overlap,
         bool pad_blocks,
@@ -803,7 +803,7 @@ static std::vector<llama_kv_cache_dsv4_context::comp_plan> dsv4_build_comp_plans
 }
 
 static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
-        const std::vector<llama_ubatch> & ubatches,
+        const llama_ubatch_vec & ubatches,
         uint32_t n_stream) {
     llama_kv_cache::slot_info_vec_t sinfos;
     sinfos.reserve(ubatches.size());
@@ -842,7 +842,7 @@ static llama_kv_cache::slot_info_vec_t dsv4_build_comp_sinfos(
 
 static llama_kv_cache::slot_info_vec_t dsv4_build_raw_read_sinfos(
         const llama_kv_cache::slot_info_vec_t & sinfos_write,
-        const std::vector<llama_ubatch> & ubatches) {
+        const llama_ubatch_vec & ubatches) {
     llama_kv_cache::slot_info_vec_t sinfos;
     sinfos.reserve(ubatches.size());
 
@@ -1529,7 +1529,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     const bool comp_per_seq = csa_state->get_n_stream() > 1;
     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
-    const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
+    const auto make_context = [&](llama_ubatch_vec ubatches) -> llama_memory_context_ptr {
         auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
 
         auto sinfos_raw_base_write = kv_raw->get_base()->prepare(ubatches_raw);
@@ -1579,7 +1579,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     do {
         balloc.split_reset();
 
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
         while (true) {
             llama_ubatch ubatch;
             if (has_coupled) {
@@ -1923,7 +1923,7 @@ const std::vector<uint32_t> & llama_kv_cache_dsv4::get_rs_idx() const {
     return rs_idx;
 }
 
-void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches) {
+void llama_kv_cache_dsv4::update_rs_for_ubatches(const llama_ubatch_vec & ubatches) {
     if (n_rs_seq == 0) {
         return;
     }
@@ -2058,8 +2058,8 @@ llama_kv_cache_dsv4_raw_context::llama_kv_cache_dsv4_raw_context(
         slot_info_vec_t sinfos_base_write,
         slot_info_vec_t sinfos_swa_write,
         slot_info_vec_t sinfos_swa_read,
-        std::vector<llama_ubatch> ubatches,
-        std::vector<llama_ubatch> ubatches_write) :
+        llama_ubatch_vec ubatches,
+        llama_ubatch_vec ubatches_write) :
     kv_swa(kv->get_swa()),
     sinfos_write(std::move(sinfos_swa_write)),
     sinfos_read(std::move(sinfos_swa_read)),
@@ -2231,7 +2231,7 @@ llama_kv_cache_dsv4_comp_context::llama_kv_cache_dsv4_comp_context(llama_kv_cach
 llama_kv_cache_dsv4_comp_context::llama_kv_cache_dsv4_comp_context(
         llama_kv_cache * kv,
         slot_info_vec_t sinfos,
-        std::vector<llama_ubatch> ubatches) :
+        llama_ubatch_vec ubatches) :
     kv(kv),
     sinfos(std::move(sinfos)),
     ubatches(std::move(ubatches)),
@@ -2322,8 +2322,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
         slot_info_vec_t sinfos_raw_base_write,
         slot_info_vec_t sinfos_raw_swa_write,
         slot_info_vec_t sinfos_raw_swa_read,
-        std::vector<llama_ubatch> ubatches,
-        std::vector<llama_ubatch> ubatches_raw) :
+        llama_ubatch_vec ubatches,
+        llama_ubatch_vec ubatches_raw) :
     ubatches(std::move(ubatches)),
     plans_csa(dsv4_build_comp_plans(this->ubatches, kv->get_csa_state()->get_ratio(), kv->get_csa_state()->is_overlap(), true,
                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),

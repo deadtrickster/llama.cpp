@@ -162,7 +162,7 @@ public:
 
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
-    void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+    void update_rs_for_ubatches(const llama_ubatch_vec & ubatches);
 
     uint32_t get_n_seq_max() const;
 
@@ -238,8 +238,8 @@ public:
             slot_info_vec_t sinfos_base_write,
             slot_info_vec_t sinfos_swa_write,
             slot_info_vec_t sinfos_swa_read,
-            std::vector<llama_ubatch> ubatches,
-            std::vector<llama_ubatch> ubatches_write);
+            llama_ubatch_vec ubatches,
+            llama_ubatch_vec ubatches_write);
 
     bool next() override;
     bool apply() override;
@@ -276,8 +276,8 @@ private:
 
     slot_info_vec_t sinfos_write;
     slot_info_vec_t sinfos_read;
-    std::vector<llama_ubatch> ubatches;
-    std::vector<llama_ubatch> ubatches_write;
+    llama_ubatch_vec ubatches;
+    llama_ubatch_vec ubatches_write;
 
     const llama_memory_context_ptr ctx_base_mem;
     const llama_memory_context_ptr ctx_swa_mem;
@@ -298,7 +298,7 @@ public:
     llama_kv_cache_dsv4_comp_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
-            std::vector<llama_ubatch> ubatches);
+            llama_ubatch_vec ubatches);
 
     bool next();
 
@@ -314,7 +314,7 @@ private:
 
     size_t i_cur = 0;
     slot_info_vec_t sinfos;
-    std::vector<llama_ubatch> ubatches;
+    llama_ubatch_vec ubatches;
 
     uint32_t n_kv;
 };
@@ -390,8 +390,8 @@ public:
             slot_info_vec_t sinfos_raw_base_write,
             slot_info_vec_t sinfos_raw_swa_write,
             slot_info_vec_t sinfos_raw_swa_read,
-            std::vector<llama_ubatch> ubatches,
-            std::vector<llama_ubatch> ubatches_raw);
+            llama_ubatch_vec ubatches,
+            llama_ubatch_vec ubatches_raw);
 
     virtual ~llama_kv_cache_dsv4_context();
 
@@ -435,7 +435,7 @@ public:
 private:
     size_t i_next = 0;
 
-    std::vector<llama_ubatch> ubatches;
+    llama_ubatch_vec ubatches;
 
     std::vector<comp_plan> plans_csa;
     std::vector<comp_plan> plans_hca;
