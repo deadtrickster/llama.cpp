@@ -19,6 +19,7 @@ private:
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool next_response = false; // a NEXT_RESPONSE without its task object, see post_next_response()
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
     bool shutting_down = false; // set once, before the cache is flushed on the way out
@@ -53,6 +54,10 @@ public:
     ~server_queue() { worker_stop(); }
 
     // Add a new task to the end of the queue
+    // what posting a SERVER_TASK_TYPE_NEXT_RESPONSE does (one more pass of the loop, the idle timer reset), as a
+    // flag: no task is built, and a yield's worker does not decline and re-queue it
+    void post_next_response();
+
     int post(server_task && task, bool front = false);
 
     // multi-task version of post()
