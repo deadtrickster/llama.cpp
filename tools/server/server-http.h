@@ -55,6 +55,7 @@ struct server_http_req {
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
     const std::function<bool()> & should_stop;
     std::shared_ptr<void> admit; // [admit] held until the response is done
+    struct ingest_slot * ingest = nullptr; // [ingest] the body is in this slot's ring, not in `body`
 
     std::string get_param(const std::string & key, const std::string & def = "") const {
         auto it = params.find(key);
@@ -106,6 +107,8 @@ struct server_http_context {
 
     void get(const std::string & path, const handler_t & handler) const;
     void post(const std::string & path, const handler_t & handler) const;
+    // [ingest] like post(), with the body received into a fixed ring when LLAMA_SERVER_INGEST is set
+    void post_ingest(const std::string & path, const handler_t & handler) const;
     void del(const std::string & path, const handler_t & handler) const;
     void ws(const std::string & path, const ws_handler_t & handler) const;
 
