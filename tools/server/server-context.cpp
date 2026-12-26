@@ -11742,6 +11742,14 @@ private:
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
+                // restore read buffers: allocs should stop growing once the first restores have run
+                const auto bp = cache_buf_pool::shared().stats();
+                if (bp.n_alloc > 0) {
+                    SRV_INF("[mem] l2 read bufs: idle %zu MiB in %zu of a %zu MiB cap, in use %zu MiB | allocs %llu, reuses %llu, frees %llu\n",
+                            bp.bytes_idle >> 20, bp.n_idle, cache_buf_pool::shared().max_idle_bytes() >> 20,
+                            bp.bytes_out >> 20, (unsigned long long) bp.n_alloc, (unsigned long long) bp.n_reuse,
+                            (unsigned long long) bp.n_free);
+                }
             }
         }
         spec_round_lap(__LINE__);

@@ -1299,7 +1299,7 @@ static void test_read_stream(const std::string & dir_a, const std::string & dir_
 
             for (;;) {
                 size_t             i = 0;
-                cache_group_bytes  buf;
+                cache_group_view   buf;
                 std::string        why;
 
                 if (!s.next(i, buf, why)) {
@@ -1344,7 +1344,7 @@ static void test_read_stream(const std::string & dir_a, const std::string & dir_
 
         for (;;) {
             size_t            i = 0;
-            cache_group_bytes buf;
+            cache_group_view  buf;
 
             if (!torn.next(i, buf, why)) {
                 failed = true;
@@ -1394,7 +1394,7 @@ static void test_read_stream(const std::string & dir_a, const std::string & dir_
         CHECK(s.begin(store, ids, 4), "the stream did not start");
 
         size_t            i = 0;
-        cache_group_bytes buf;
+        cache_group_view  buf;
         std::string        why;
 
         CHECK(s.next(i, buf, why), "the stream dropped the group before the damaged one: %s", why.c_str());
@@ -1402,6 +1402,271 @@ static void test_read_stream(const std::string & dir_a, const std::string & dir_
 
         CHECK(!s.next(i, buf, why), "the stream read past a group with a byte changed under it");
         CHECK(!why.empty(), "a refused group said nothing about why");
+    }
+
+    printf("\n");
+}
+
+//
+// the restore's read buffers come from a pool: after the first stream of a record, streaming it again - or
+// reading it in one call - takes no fresh allocation, a slot grows only for a group bigger than it holds, and a
+// cancelled stream gives every buffer back
+//
+static bool drain_stream(cache_pack_store & store, const std::vector<cache_group_id> & ids,
+                         const std::vector<std::vector<uint8_t>> & expect, size_t ring, const char * what) {
+    cache_pack_store::stream s;
+
+    if (!s.begin(store, ids, ring)) {
+        CHECK(false, "%s: the stream did not start", what);
+        return false;
+    }
+
+    size_t n_out = 0;
+    bool   ok    = true;
+
+    for (;;) {
+        size_t           i = 0;
+        cache_group_view buf;
+        std::string      why;
+
+        if (!s.next(i, buf, why)) {
+            CHECK(why.empty(), "%s: the stream failed: %s", what, why.c_str());
+            ok = ok && why.empty();
+            break;
+        }
+
+        uint64_t hi = 0;
+        uint64_t lo = 0;
+
+        cache_pack_store::hash128(buf.data(), buf.size(), hi, lo);
+
+        const bool same = i == n_out && i < expect.size() && buf.size() == expect[i].size() &&
+                          memcmp(buf.data(), expect[i].data(), buf.size()) == 0 &&
+                          hi == ids[i].hash_hi && lo == ids[i].hash_lo;
+
+        CHECK(same, "%s: group %zu (turn %zu) is not the bytes that were written", what, i, n_out);
+        ok = ok && same;
+        n_out++;
+    }
+
+    CHECK(n_out == ids.size(), "%s: the stream handed out %zu of %zu groups", what, n_out, ids.size());
+    CHECK(store.buf_pool()->stats().bytes_out == 0, "%s: a finished stream still holds %zu bytes of the pool", what,
+          store.buf_pool()->stats().bytes_out);
+
+    return ok && n_out == ids.size();
+}
+
+static void test_buf_pool(const std::string & dir) {
+    SECTION("restore buffers come from a pool");
+
+    // the pool's own rules: best fit, nothing more than 1/8 over the request, idle bytes capped
+    {
+        cache_buf_pool pool(1u << 20);
+
+        size_t    got_big = 0;
+        uint8_t * big     = pool.acquire(512u << 10, got_big);
+
+        CHECK(big != nullptr && got_big >= (512u << 10) && (uintptr_t) big % cache_pack_store::ALIGN == 0,
+              "an acquire did not give an aligned buffer of the size asked");
+
+        pool.give_back(big, got_big);
+
+        size_t    got_small = 0;
+        uint8_t * small     = pool.acquire(64u << 10, got_small);
+
+        CHECK(small != big && pool.stats().n_alloc == 2, "a 64 KiB request took a 512 KiB idle buffer");
+
+        size_t    got_again = 0;
+        uint8_t * again     = pool.acquire(480u << 10, got_again);
+
+        CHECK(again == big && pool.stats().n_alloc == 2, "a request within 1/8 of an idle buffer allocated anew");
+
+        pool.give_back(small, got_small);
+        pool.give_back(again, got_again);
+
+        uint8_t * p3 = nullptr;
+        size_t    g3 = 0;
+
+        p3 = pool.acquire(768u << 10, g3);
+        pool.give_back(p3, g3);
+
+        const auto st = pool.stats();
+
+        CHECK(st.bytes_idle <= (1u << 20), "the pool keeps %zu idle bytes over a cap of %u", st.bytes_idle, 1u << 20);
+        CHECK(st.n_free >= 1, "a give_back over the cap freed nothing");
+        CHECK(st.bytes_out == 0, "the pool counts %zu bytes out with nothing out", st.bytes_out);
+
+        cache_buf_pool none(0);
+        size_t         g = 0;
+        uint8_t *      q = none.acquire(8192, g);
+
+        none.give_back(q, g);
+        q = none.acquire(8192, g);
+        none.give_back(q, g);
+
+        CHECK(none.stats().n_alloc == 2 && none.stats().n_free == 2 && none.stats().n_idle == 0,
+              "a pool capped at 0 kept a buffer");
+
+        for (size_t n : { (size_t) 1, (size_t) 4096, (size_t) 5000, (size_t) 65536, (size_t) 4270000,
+                          (size_t) 8u << 20, (size_t) 9000000 }) {
+            const size_t c = cache_buf_pool::size_class(n);
+            const size_t a = (size_t) cache_pack_store::align_up(n);
+
+            CHECK(c >= a && c - a <= a / 8 && c % cache_pack_store::ALIGN == 0,
+                  "size class %zu of %zu is not within 1/8 of the request", c, n);
+        }
+    }
+
+    cache_buf_pool pool(64u << 20);
+
+    {
+        cache_pack_store store(dir, MODEL, WINDOW);
+
+        store.set_buf_pool(&pool);
+
+        std::string err;
+
+        if (!store.open(err)) {
+            CHECK(false, "open: %s", err.c_str());
+            return;
+        }
+
+        // full windows and a short last one, as a record's groups are
+        const size_t N = 24;
+
+        std::vector<cache_group_id>       ids;
+        std::vector<std::vector<uint8_t>> expect;
+
+        for (size_t i = 0; i < N; ++i) {
+            const auto payload = make_payload((llama_pos) i * WINDOW, 21, i + 1 < N ? 70000 : 20000);
+
+            cache_group_append res;
+
+            if (!store.append(make_key((llama_pos) i * WINDOW), payload.data(), payload.size(), res, err)) {
+                CHECK(false, "append %zu: %s", i, err.c_str());
+                return;
+            }
+
+            ids.push_back(res.id);
+            expect.push_back(payload);
+        }
+
+        const size_t ring = 4;
+
+        drain_stream(store, ids, expect, ring, "first stream");
+
+        const uint64_t warm = pool.stats().n_alloc;
+
+        CHECK(warm > 0 && warm <= ring + 1, "the first stream allocated %llu buffers for a ring of %zu",
+              (unsigned long long) warm, ring);
+
+        for (int pass = 0; pass < 4; ++pass) {
+            drain_stream(store, ids, expect, ring, "warm stream");
+        }
+
+        CHECK(pool.stats().n_alloc == warm, "streaming again allocated %llu more buffers",
+              (unsigned long long) (pool.stats().n_alloc - warm));
+
+        // the one-call read takes the same pool: the first may allocate, the second may not
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint64_t before = pool.stats().n_alloc;
+
+            {
+                std::vector<cache_group_bytes> out;
+
+                CHECK(store.read_many(ids, out, err) > 0, "read_many: %s", err.c_str());
+
+                for (size_t i = 0; i < N && i < out.size(); ++i) {
+                    CHECK(out[i].size() == expect[i].size() &&
+                          memcmp(out[i].data(), expect[i].data(), expect[i].size()) == 0,
+                          "read_many group %zu does not hold the bytes that were written", i);
+                }
+            }
+
+            CHECK(pool.stats().bytes_out == 0, "read_many's buffers did not come back to the pool");
+
+            if (pass == 1) {
+                CHECK(pool.stats().n_alloc == before, "a warm read_many allocated %llu buffers",
+                      (unsigned long long) (pool.stats().n_alloc - before));
+            }
+        }
+
+        const uint64_t warm2 = pool.stats().n_alloc;
+
+        drain_stream(store, ids, expect, ring, "stream after read_many");
+
+        CHECK(pool.stats().n_alloc == warm2, "a stream after read_many allocated");
+
+        // a group bigger than any slot holds: its slot trades up once, and the next pass takes it from the pool
+        {
+            const auto big = make_payload((llama_pos) N * WINDOW, 21, 300000);
+
+            cache_group_append res;
+
+            if (!store.append(make_key((llama_pos) N * WINDOW), big.data(), big.size(), res, err)) {
+                CHECK(false, "append big: %s", err.c_str());
+                return;
+            }
+
+            std::vector<cache_group_id>       ids_big    = ids;
+            std::vector<std::vector<uint8_t>> expect_big = expect;
+
+            ids_big.push_back(res.id);
+            expect_big.push_back(big);
+
+            const uint64_t before = pool.stats().n_alloc;
+
+            drain_stream(store, ids_big, expect_big, ring, "stream with a big group");
+
+            CHECK(pool.stats().n_alloc == before + 1, "a slot that grew allocated %llu buffers, expected 1",
+                  (unsigned long long) (pool.stats().n_alloc - before));
+
+            const uint64_t after = pool.stats().n_alloc;
+
+            drain_stream(store, ids_big, expect_big, ring, "warm stream with a big group");
+
+            CHECK(pool.stats().n_alloc == after, "the big group allocated again on a warm pass");
+        }
+
+        // a stream stopped part way gives every slot back, the one the caller holds included
+        {
+            const auto idle_before = pool.stats().bytes_idle;
+
+            cache_pack_store::stream s;
+
+            CHECK(s.begin(store, ids, ring), "the stream did not start");
+
+            for (int k = 0; k < 3; ++k) {
+                size_t           i = 0;
+                cache_group_view buf;
+                std::string      why;
+
+                CHECK(s.next(i, buf, why) && i == (size_t) k, "the stream to cancel stopped early: %s", why.c_str());
+            }
+
+            CHECK(pool.stats().bytes_out > 0, "a running stream holds nothing of the pool");
+
+            s.cancel();
+
+            CHECK(pool.stats().bytes_out == 0, "a cancelled stream kept %zu bytes", pool.stats().bytes_out);
+            CHECK(pool.stats().bytes_idle == idle_before, "a cancelled stream left the pool with %zu idle bytes, had %zu",
+                  pool.stats().bytes_idle, idle_before);
+
+            {
+                cache_pack_store::stream d;
+
+                CHECK(d.begin(store, ids, ring), "the stream did not start");
+
+                size_t           i = 0;
+                cache_group_view buf;
+                std::string      why;
+
+                CHECK(d.next(i, buf, why), "the stream to drop gave nothing: %s", why.c_str());
+            }
+
+            CHECK(pool.stats().bytes_out == 0, "a stream dropped part way kept %zu bytes", pool.stats().bytes_out);
+            CHECK(pool.stats().n_alloc == warm2 + 1, "cancelling streams allocated");
+        }
     }
 
     printf("\n");
@@ -1468,6 +1733,7 @@ int main(void) {
     { test_dir d("into");    test_dir e("into-b"); test_read_many_into(d.str(), e.str()); }
     { test_dir d("stream");  test_dir e("stream-b"); test_read_stream(d.str(), e.str()); }
     { test_dir d("pinned");  test_exists_or_pinned(d.str()); }
+    { test_dir d("bufpool"); test_buf_pool(d.str()); }
     { test_read_direct_range(); }
 
     printf("\n%d checks, %d failed\n", n_checks, n_failed);
