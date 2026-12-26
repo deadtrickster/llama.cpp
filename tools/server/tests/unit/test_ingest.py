@@ -46,14 +46,15 @@ def _body(msgs, max_tokens=1):
     return json.dumps(b, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def _server(ingest, verify=True, ring_mib=None):
+def _server(ingest, verify=True, ring_mib=None, chat_input_special=None):
     s = ServerPreset.tinyllama2()
+    s.chat_input_special = chat_input_special
     s.n_slots = 1
     s.n_ctx = 16384
     s.n_batch = 512
     s.n_predict = 1
     s.jinja = True
-    s.chat_template_file = "../../../models/templates/Qwen3.5-4B.jinja"
+    s.chat_template_file = "../../../models/templates/Qwen4-35B-A3B.jinja"
     s.env = {"CUDA_VISIBLE_DEVICES": ""}
     if ingest:
         s.env["LLAMA_SERVER_INGEST"] = "1"
@@ -97,15 +98,18 @@ def _collect(s, key):
     return out
 
 
-def test_ingest_same_tokens_and_errors_as_the_old_path():
-    old = _server(ingest=False)
+# the test model's vocab has none of the template's special tokens, so a prompt tokenized as one string
+# (--chat-input-special, the default) is one segment: the tail path runs and gives up, nothing is reused
+@pytest.mark.parametrize("cis", [False, True])
+def test_ingest_same_tokens_and_errors_as_the_old_path(cis):
+    old = _server(ingest=False, chat_input_special=cis)
     old.start()
     try:
         ref = _collect(old, "conv")
     finally:
         old.stop()
 
-    new = _server(ingest=True)
+    new = _server(ingest=True, chat_input_special=cis)
     new.start()
     try:
         got = _collect(new, "conv")
@@ -114,10 +118,12 @@ def test_ingest_same_tokens_and_errors_as_the_old_path():
         new.stop()
 
     assert got == ref
-    # every turn after the first of each conversation matched its prefix, and every hit was verified
-    assert st["hits"] >= 2 * 8 - 2, st
     assert st["verify_fail"] == 0, st
-    assert st["verify_ok"] >= st["hits"], st
+    # every turn after the first of each conversation matched its prefix
+    assert st["hits"] + st["fallback"] >= 2 * 8 - 2, st
+    if not cis:
+        assert st["hits"] >= 2 * 8 - 2, st
+        assert st["verify_ok"] >= st["hits"], st
 
 
 def test_ingest_without_session_key_takes_the_full_path():
