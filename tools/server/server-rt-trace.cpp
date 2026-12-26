@@ -98,6 +98,18 @@ void server_rt_trace::push(server_rt_trace_rec && rec) {
     enqueue(std::move(it));
 }
 
+void server_rt_trace::take_buffers(server_rt_trace_rec & rec) {
+    std::lock_guard<std::mutex> lk(mtx);
+    if (!free_seqs.empty()) {
+        rec.seqs.swap(free_seqs.back());
+        free_seqs.pop_back();
+    }
+    if (!free_views.empty()) {
+        rec.views.swap(free_views.back());
+        free_views.pop_back();
+    }
+}
+
 void server_rt_trace::push_line(std::string && line) {
     item it;
     it.line = std::move(line);
@@ -184,8 +196,10 @@ static void fmt_rec(std::string & o, const server_rt_trace_rec & r, uint64_t n_d
         if (s.ended) {
             o += ",\"x\":1";
         }
-        if (!s.key.empty()) {
-            o += ",\"key\":\"" + s.key + "\"";
+        if (s.key[0] != '\0') {
+            o += ",\"key\":\"";
+            o += s.key;
+            o += "\"";
         }
         o += "}";
     }
@@ -217,6 +231,18 @@ void server_rt_trace::run() {
                 open_file();
                 if (f == nullptr) {
                     return;
+                }
+            }
+        }
+        {
+            // the written records' vectors go back for take_buffers(); the list is bounded by the queue's records
+            std::lock_guard<std::mutex> lk(mtx);
+            for (auto & it : batch) {
+                if (it.line.empty() && free_seqs.size() < 1024) {
+                    it.rec.seqs.clear();
+                    it.rec.views.clear();
+                    free_seqs.push_back(std::move(it.rec.seqs));
+                    free_views.push_back(std::move(it.rec.views));
                 }
             }
         }
