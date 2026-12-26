@@ -166,7 +166,13 @@ private:
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session = {});
+            const common_chat_session & chat_session = {},
+            server_tokens * pretokenized = nullptr,
+            const common_chat_msg_spans * spans = nullptr);
+    // [ingest] a chat request whose body is in an ingest ring: the matched prefix reuses the conversation's
+    // tokens, the tail is parsed, rendered and tokenized; returns the parsed params like oaicompat_chat_params_parse
+    json ingest_chat(const server_http_req & req, std::vector<raw_buffer> & files, common_chat_session & session,
+                     server_tokens & tokens, common_chat_msg_spans & spans, bool & have_tokens);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

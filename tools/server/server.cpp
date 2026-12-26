@@ -1,6 +1,7 @@
 #include "server-connect.h"
 #include "server-context.h"
 #include "server-http.h"
+#include "server-ingest.h"
 #include "server-slot-sched.h"
 #include "server-models.h"
 #include "server-service.h"
@@ -221,8 +222,25 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
     ctx_http.post("/completions",              ex_wrapper(routes.post_completions));
     ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
-    ctx_http.post("/chat/completions",         ex_wrapper(routes.post_chat_completions));
-    ctx_http.post("/v1/chat/completions",      ex_wrapper(routes.post_chat_completions));
+    ctx_http.post_ingest("/chat/completions",  ex_wrapper(routes.post_chat_completions));
+    // [ingest] counters of the byte-match path, for tests and benches
+    ctx_http.get ("/ingest/stats",             ex_wrapper([](const server_http_req &) {
+        const ingest_stats st = ingest_get_stats();
+        auto res = std::make_unique<server_http_res>();
+        res->data = safe_json_to_str({
+            {"enabled",       ingest_get_config().enabled},
+            {"requests",      st.requests},
+            {"hits",          st.hits},
+            {"full",          st.full},
+            {"fallback",      st.fallback},
+            {"verify_ok",     st.verify_ok},
+            {"verify_fail",   st.verify_fail},
+            {"bytes_matched", st.bytes_matched},
+            {"bytes_scanned", st.bytes_scanned},
+        });
+        return res;
+    }));
+    ctx_http.post_ingest("/v1/chat/completions", ex_wrapper(routes.post_chat_completions));
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
@@ -246,8 +264,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
     // token counting
-    ctx_http.post("/chat/completions/input_tokens",    ex_wrapper(routes.post_chat_completions_tok));
-    ctx_http.post("/v1/chat/completions/input_tokens", ex_wrapper(routes.post_chat_completions_tok));
+    ctx_http.post_ingest("/chat/completions/input_tokens", ex_wrapper(routes.post_chat_completions_tok));
+    ctx_http.post_ingest("/v1/chat/completions/input_tokens", ex_wrapper(routes.post_chat_completions_tok));
     ctx_http.post("/responses/input_tokens",           ex_wrapper(routes.post_responses_tok_oai));
     ctx_http.post("/v1/responses/input_tokens",        ex_wrapper(routes.post_responses_tok_oai));
     ctx_http.post("/v1/messages/count_tokens",         ex_wrapper(routes.post_anthropic_count_tokens)); // anthropic token counting
@@ -806,6 +824,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
         SRV_ERR("%s", "failed to initialize HTTP server\n");
         return 1;
     }
+
+    // [ingest] receive rings and the conversation table, before the chat routes are registered
+    ingest_init(params);
 
     server_register_routes(ctx_http, routes);
     server_register_stream_routes(ctx_http,

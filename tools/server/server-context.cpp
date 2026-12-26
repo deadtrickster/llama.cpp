@@ -20,6 +20,7 @@
 #include "cache-vfs.h"
 #include "gguf.h"
 #include "server-stream.h"
+#include "server-ingest-chat.h"
 
 #include "../../src/llama-ext.h" // staging API: the row-window serializer the slot file's draft half is read with
 
@@ -16274,7 +16275,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            server_tokens * pretokenized,
+            const common_chat_msg_spans * spans) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -16330,7 +16333,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             return has_number(p);
         }(prompt);
 
-        if (chat_session.has_template()) {
+        if (pretokenized != nullptr) {
+            // [ingest] tokens made from the conversation's previous prompt and the tokenized tail
+            inputs.push_back(std::move(*pretokenized));
+        } else if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
@@ -16374,6 +16380,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+            if (spans != nullptr) {
+                task.params.message_spans = *spans;
+            }
 
             task.id_slot = json_value(data, "id_slot", -1);
             read_hint(data, task);
@@ -17100,6 +17109,23 @@ void server_routes::init_routes() {
     };
 
     this->post_chat_completions = [this](const server_http_req & req) {
+        if (req.ingest != nullptr) {
+            std::vector<raw_buffer> files;
+            common_chat_session session;
+            server_tokens tokens;
+            common_chat_msg_spans spans;
+            bool have_tokens = false;
+            json body_parsed = ingest_chat(req, files, session, tokens, spans, have_tokens);
+            return handle_completions_impl(
+                req,
+                SERVER_TASK_TYPE_COMPLETION,
+                body_parsed,
+                files,
+                TASK_RESPONSE_TYPE_OAI_CHAT,
+                session,
+                have_tokens ? &tokens : nullptr,
+                have_tokens ? &spans : nullptr);
+        }
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
@@ -18579,9 +18605,33 @@ std::unique_ptr<server_res_generator> server_routes::handle_cache_probe(const se
     }
 }
 
+json server_routes::ingest_chat(const server_http_req & req, std::vector<raw_buffer> & files,
+                                common_chat_session & session, server_tokens & tokens,
+                                common_chat_msg_spans & spans, bool & have_tokens) {
+    ingest_chat_ctx c;
+    c.vocab              = ctx_server.vocab;
+    c.mctx               = ctx_server.mctx;
+    c.chat_params        = &meta->chat_params;
+    c.chat_input_special = params.chat_input_special;
+    c.init_opt           = ctx_server.init_opt;
+    return ingest_chat_run(c, *req.ingest, files, session, tokens, spans, have_tokens);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const server_http_req & req, task_response_type res_type) {
     auto res = create_response();
     std::vector<raw_buffer> files;
+    if (req.ingest != nullptr && res_type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+        // [ingest] the same tokens the chat endpoint would run
+        common_chat_session session;
+        server_tokens tokens;
+        common_chat_msg_spans spans;
+        bool have_tokens = false;
+        ingest_chat(req, files, session, tokens, spans, have_tokens);
+        const size_t n_tokens = have_tokens ? tokens.size()
+            : tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
+        res->ok({{"input_tokens", static_cast<int64_t>(n_tokens)}, {"object", "response.input_tokens"}});
+        return res;
+    }
     json body = json::parse(req.body);
     bool is_oai = false;
 
