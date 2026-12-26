@@ -168,6 +168,8 @@ struct task_result_state {
     std::string oai_resp_fc_id; // function call ID for current args delta
 
     task_result_state(common_chat_session session = {});
+    task_result_state(task_result_state &&) = default;
+    ~task_result_state();
 
     // parse partial tool calls and update the internal state
     const common_chat_msg & update_chat_msg(
@@ -175,6 +177,11 @@ struct task_result_state {
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls = false);
+
+  private:
+    // [chat-delta] LLAMA_SERVER_CHAT_DELTA: diff the parser's message against chat_msg and append only the change
+    bool update_chat_msg_delta(const common_chat_msg & new_msg, bool is_partial, std::vector<common_chat_msg_diff> & diffs);
+    std::vector<common_chat_msg_diff> raw_diffs; // before the tool-call filter
 };
 
 struct server_task {

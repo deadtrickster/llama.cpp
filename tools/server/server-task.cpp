@@ -1,6 +1,7 @@
 #include "server-task.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "build-info.h"
 #include "json-writer.h"
@@ -154,12 +155,176 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
+// [chat-delta] LLAMA_SERVER_CHAT_DELTA=1: the per-token update compares and copies only what the message gained,
+// and the message buffers come from a pool, so a stream allocates nothing once a message as long has been served.
+// LLAMA_SERVER_CHAT_DELTA_VERIFY=1 also runs the full copy and diff and aborts on any difference
+static int chat_delta_mode() {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_SERVER_CHAT_DELTA");
+        const char * v = getenv("LLAMA_SERVER_CHAT_DELTA_VERIFY");
+        const int m = e != nullptr && atoi(e) > 0 ? 1 : 0;
+        return m != 0 && v != nullptr && atoi(v) > 0 ? 2 : m;
+    }();
+    return mode;
+}
+
+static std::mutex                   g_msg_pool_mtx;
+static std::vector<common_chat_msg> g_msg_pool;
+static constexpr size_t             k_msg_pool_max = 64;
+
+static void msg_assign(common_chat_msg & dst, const common_chat_msg & src) {
+    dst.role.assign(src.role);
+    dst.content.assign(src.content);
+    dst.content_parts = src.content_parts;
+    dst.reasoning_content.assign(src.reasoning_content);
+    dst.tool_name.assign(src.tool_name);
+    dst.tool_call_id.assign(src.tool_call_id);
+    dst.tool_calls.resize(src.tool_calls.size());
+    for (size_t i = 0; i < src.tool_calls.size(); i++) {
+        dst.tool_calls[i].name.assign(src.tool_calls[i].name);
+        dst.tool_calls[i].arguments.assign(src.tool_calls[i].arguments);
+        dst.tool_calls[i].id.assign(src.tool_calls[i].id);
+    }
+}
+
 task_result_state::task_result_state(common_chat_session session)
     : chat_session(std::move(session))
-    , chat_msg(chat_session.msg())
     , oai_resp_id("resp_" + random_string())
     , oai_resp_reasoning_id("rs_" + random_string())
     , oai_resp_message_id("msg_" + random_string()) {
+    if (chat_delta_mode() > 0) {
+        std::lock_guard<std::mutex> lk(g_msg_pool_mtx);
+        if (!g_msg_pool.empty()) {
+            chat_msg = std::move(g_msg_pool.back());
+            g_msg_pool.pop_back();
+        }
+    }
+    msg_assign(chat_msg, chat_session.msg());
+}
+
+task_result_state::~task_result_state() {
+    if (chat_delta_mode() > 0 && chat_msg.content.capacity() + chat_msg.reasoning_content.capacity() > 256) {
+        std::lock_guard<std::mutex> lk(g_msg_pool_mtx);
+        if (g_msg_pool.size() < k_msg_pool_max) {
+            g_msg_pool.push_back(std::move(chat_msg));
+        }
+    }
+}
+
+// how cur relates to prev: equal, prev with bytes appended, a prefix of prev, or neither
+enum class field_change { same, grew, shrank, other };
+
+static field_change field_compare(const std::string & prev, const std::string & cur) {
+    if (cur.size() >= prev.size() && memcmp(cur.data(), prev.data(), prev.size()) == 0) {
+        return cur.size() == prev.size() ? field_change::same : field_change::grew;
+    }
+    if (cur.size() < prev.size() && memcmp(cur.data(), prev.data(), cur.size()) == 0) {
+        return field_change::shrank;
+    }
+    return field_change::other;
+}
+
+static void field_apply(std::string & prev, const std::string & cur, field_change c) {
+    if (c == field_change::grew) {
+        prev.append(cur, prev.size(), std::string::npos);
+    } else if (c == field_change::shrank) {
+        prev.resize(cur.size());
+    }
+}
+
+bool task_result_state::update_chat_msg_delta(const common_chat_msg & new_msg, bool is_partial,
+                                              std::vector<common_chat_msg_diff> & diffs) {
+    common_chat_msg & prv = chat_msg;
+    // the same checks and the same diffs as common_chat_msg_diff::compute_diffs(prv, new_msg with ids); anything
+    // compute_diffs would reject takes the full path, which reports it
+    if (new_msg.tool_calls.size() < prv.tool_calls.size() || new_msg.role != prv.role || new_msg.tool_name != prv.tool_name ||
+        new_msg.tool_call_id != prv.tool_call_id || new_msg.content_parts != prv.content_parts) {
+        return false;
+    }
+    const field_change c_reason  = field_compare(prv.reasoning_content, new_msg.reasoning_content);
+    const field_change c_content = field_compare(prv.content, new_msg.content);
+    if (c_reason == field_change::other || c_content == field_change::other) {
+        return false;
+    }
+    // ids as set_tool_call_ids() gives them
+    for (size_t i = generated_tool_call_ids.size(); i < new_msg.tool_calls.size(); i++) {
+        const std::string & id = new_msg.tool_calls[i].id;
+        generated_tool_call_ids.push_back(id.empty() ? gen_tool_call_id() : id);
+    }
+    const size_t n_prv = prv.tool_calls.size();
+    field_change c_args = field_change::same;
+    if (n_prv > 0) {
+        const auto & pref = prv.tool_calls[n_prv - 1];
+        const auto & newf = new_msg.tool_calls[n_prv - 1];
+        if (pref.name != newf.name && !pref.name.empty() && !newf.name.empty() && newf.name.rfind(pref.name, 0) != 0) {
+            return false;
+        }
+        c_args = field_compare(pref.arguments, newf.arguments);
+        if (c_args == field_change::other) {
+            return false;
+        }
+    }
+
+    diffs.clear();
+    diffs.reserve(new_msg.tool_calls.size() > n_prv ? new_msg.tool_calls.size() - n_prv + 3 : 3);
+    if (c_reason != field_change::same) {
+        auto & d = diffs.emplace_back();
+        if (c_reason == field_change::grew) {
+            d.reasoning_content_delta.assign(new_msg.reasoning_content, prv.reasoning_content.size(), std::string::npos);
+        } else {
+            d.reasoning_content_delta.clear();
+        }
+    }
+    if (c_content != field_change::same) {
+        auto & d = diffs.emplace_back();
+        if (c_content == field_change::grew) {
+            d.content_delta.assign(new_msg.content, prv.content.size(), std::string::npos);
+        } else {
+            d.content_delta.clear();
+        }
+    }
+    if (n_prv > 0) {
+        const size_t idx = n_prv - 1;
+        auto &       pref = prv.tool_calls[idx];
+        const auto & newf = new_msg.tool_calls[idx];
+        const std::string & new_id = generated_tool_call_ids[idx];
+        const bool head = pref.id != new_id || pref.name != newf.name;
+        if (c_args == field_change::grew || head) {
+            auto & d = diffs.emplace_back();
+            d.tool_call_index = idx;
+            if (head) {
+                d.tool_call_delta.id   = new_id;
+                d.tool_call_delta.name = newf.name;
+            }
+            if (c_args == field_change::grew) {
+                d.tool_call_delta.arguments.assign(newf.arguments, pref.arguments.size(), std::string::npos);
+            }
+        }
+        field_apply(pref.arguments, newf.arguments, c_args);
+        pref.name.assign(newf.name);
+        pref.id.assign(new_id);
+    }
+    for (size_t idx = n_prv; idx < new_msg.tool_calls.size(); idx++) {
+        auto & d = diffs.emplace_back();
+        d.tool_call_index = idx;
+        d.tool_call_delta = new_msg.tool_calls[idx];
+        d.tool_call_delta.id = generated_tool_call_ids[idx];
+        prv.tool_calls.push_back(d.tool_call_delta);
+    }
+    field_apply(prv.reasoning_content, new_msg.reasoning_content, c_reason);
+    field_apply(prv.content, new_msg.content, c_content);
+    // the calls before the last one are done: their names and ids follow the parser's, and the final message is
+    // the parser's whole
+    for (size_t i = 0; i + 1 < n_prv; i++) {
+        if (prv.tool_calls[i].name != new_msg.tool_calls[i].name) {
+            prv.tool_calls[i].name.assign(new_msg.tool_calls[i].name);
+        }
+    }
+    if (!is_partial) {
+        msg_assign(prv, new_msg);
+        prv.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+    }
+    return true;
 }
 
 const common_chat_msg & task_result_state::update_chat_msg(
@@ -168,19 +333,45 @@ const common_chat_msg & task_result_state::update_chat_msg(
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
     const common_chat_msg & new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
-    if (!new_msg.empty()) {
+    if (new_msg.empty()) {
+        return chat_msg;
+    }
+    std::vector<common_chat_msg_diff> & out = filter_tool_calls ? raw_diffs : diffs;
+    const int delta = chat_delta_mode();
+    common_chat_msg before;
+    if (delta == 2) {
+        before = chat_msg;
+    }
+    if (delta > 0 && update_chat_msg_delta(new_msg, is_partial, out)) {
+        if (delta == 2) {
+            common_chat_msg expect = new_msg;
+            std::vector<std::string> ids = generated_tool_call_ids;
+            expect.set_tool_call_ids(ids, gen_tool_call_id);
+            const auto want = common_chat_msg_diff::compute_diffs(before, expect);
+            bool ok = want.size() == out.size();
+            for (size_t i = 0; ok && i < want.size(); i++) {
+                ok = want[i] == out[i] && want[i].reasoning_content_delta == out[i].reasoning_content_delta;
+            }
+            ok = ok && expect.content == chat_msg.content && expect.reasoning_content == chat_msg.reasoning_content &&
+                 expect.tool_calls.size() == chat_msg.tool_calls.size() &&
+                 (expect.tool_calls.empty() || expect.tool_calls.back() == chat_msg.tool_calls.back());
+            if (!is_partial) {
+                ok = ok && expect == chat_msg;
+            }
+            if (!ok) {
+                GGML_ABORT("LLAMA_SERVER_CHAT_DELTA_VERIFY: the delta update differs from the full diff");
+            }
+        }
+    } else {
         // the previous message moves to chat_msg_prev, and the new one is assigned into the buffers of the one before
         std::swap(chat_msg, chat_msg_prev);
         chat_msg = new_msg;
         chat_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
-        const common_chat_msg & msg_prv_copy = chat_msg_prev;
-
-        if (!filter_tool_calls) {
-            // into the caller's vector, which keeps its capacity when the result is reused
-            common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg, diffs);
-        } else {
-            auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
-            for (auto & d : all_diffs) {
+        common_chat_msg_diff::compute_diffs(chat_msg_prev, chat_msg, out);
+    }
+    {
+        if (filter_tool_calls) {
+            for (auto & d : raw_diffs) {
                 // If this is a new type of delta, flush all currently pending tool call names
                 for (size_t i = 0; i < chat_msg.tool_calls.size(); ++i) {
                     if (sent_tool_call_names.count(i) || chat_msg.tool_calls[i].name.empty()) {
