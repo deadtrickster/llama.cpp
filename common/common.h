@@ -743,6 +743,9 @@ struct common_params {
     int32_t timeout_write       = timeout_read;  // http write timeout in seconds
     int32_t sse_ping_interval   = 30;            // SSE ping interval in seconds
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
+    int32_t http_admit          = -1;    // [admit] large POSTs parsed at once; -1 = the seats + 4, 0 = no gate
+    int32_t http_admit_mib      = 256;   // [admit] raw bytes of the admitted requests at once
+    int32_t http_wait_mib       = 512;   // [admit] raw bytes the waiting requests may hold; over it a 503
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
@@ -1735,6 +1738,8 @@ struct common_state_buf_trim {
 // release pooled slabs the operator bounded: the byte cap first, then any slab untouched for idle_ms. 0 on
 // either turns that rule off. Call it from a periodic path, never from take()/give()
 common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_ms);
+// unmap pooled slabs until at most keep_bytes are pooled, leaving the cap alone; returns the bytes released
+size_t common_state_buf_pool_release(size_t keep_bytes);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

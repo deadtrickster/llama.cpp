@@ -54,6 +54,7 @@ struct server_http_req {
     std::string body;
     std::map<std::string, uploaded_file> files; // used for file uploads (form data)
     const std::function<bool()> & should_stop;
+    std::shared_ptr<void> admit; // [admit] held until the response is done
 
     std::string get_param(const std::string & key, const std::string & def = "") const {
         auto it = params.find(key);
@@ -63,6 +64,9 @@ struct server_http_req {
         return def;
     }
 };
+
+// [admit] requests parsed and in the server, and those waiting with only their raw body
+void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t & bytes_wait);
 
 struct server_http_context {
     class Impl;
