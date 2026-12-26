@@ -107,3 +107,11 @@ install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
+# [ingest] body-to-tokens bench and identity check: old path against the ingest path, vocab only
+
+set(TARGET llama-ingest-bench)
+
+add_executable(${TARGET} ingest-bench.cpp)
+target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
+target_link_libraries(${TARGET} PRIVATE server-context ${CMAKE_DL_LIBS})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
