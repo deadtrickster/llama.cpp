@@ -11349,14 +11349,106 @@ private:
             live_slots_n_processing != live_n_processing ||
             t_now - live_slots_t_us >= (int64_t) params_base.slots_live_ms * 1000);
         if (rebuild) {
-            live_slots = json::array();
-            for (server_slot & slot : slots) {
-                live_slots.push_back(slot.to_json(slots_debug == 0));
+            if (slots_debug == 0) {
+                live_slots_update();
+            } else {
+                live_slots = json::array();
+                for (server_slot & slot : slots) {
+                    live_slots.push_back(slot.to_json(false));
+                }
             }
             live_slots_t_us         = t_now;
             live_slots_n_processing = live_n_processing;
         }
 
+    }
+
+    // [fixed-alloc] a slot's entry in live_slots is built once per task and its counters are written in place
+    // afterwards, so a pass with the same tasks allocates nothing. Fields point into live_slots, under live_mtx
+    struct live_slot_fields {
+        const server_task * task    = nullptr;
+        int                 id_task = -1;
+        json * n_ctx           = nullptr;
+        json * speculative     = nullptr;
+        json * is_processing   = nullptr;
+        json * n_prompt        = nullptr;
+        json * n_prompt_proc   = nullptr;
+        json * n_prompt_cache  = nullptr;
+        json * has_next_token  = nullptr;
+        json * has_new_line    = nullptr;
+        json * n_remain        = nullptr;
+        json * n_decoded       = nullptr;
+    };
+    std::vector<live_slot_fields> live_slot_cache;
+
+    void live_slot_bind(size_t i) {
+        const server_slot & slot = slots[i];
+        live_slot_fields  & f    = live_slot_cache[i];
+        const auto & ptask = slot.task ? slot.task : slot.task_prev;
+
+        live_slots[i] = slot.to_json(true);
+        json & o = live_slots[i];
+        f = {};
+        f.task          = ptask.get();
+        f.id_task       = ptask ? ptask->id : -1;
+        f.n_ctx         = &o["n_ctx"];
+        f.speculative   = &o["speculative"];
+        f.is_processing = &o["is_processing"];
+        if (ptask) {
+            f.n_prompt       = &o["n_prompt_tokens"];
+            f.n_prompt_proc  = &o["n_prompt_tokens_processed"];
+            f.n_prompt_cache = &o["n_prompt_tokens_cache"];
+            json & nt = o["next_token"][(size_t) 0];
+            f.has_next_token = &nt["has_next_token"];
+            f.has_new_line   = &nt["has_new_line"];
+            f.n_remain       = &nt["n_remain"];
+            f.n_decoded      = &nt["n_decoded"];
+        }
+    }
+
+    void live_slots_update() {
+        if (live_slot_cache.size() != slots.size() || !live_slots.is_array() || live_slots.size() != slots.size()) {
+            live_slots = json::array();
+            for (size_t i = 0; i < slots.size(); ++i) {
+                live_slots.push_back(json());
+            }
+            live_slot_cache.assign(slots.size(), {});
+            for (size_t i = 0; i < slots.size(); ++i) {
+                live_slot_bind(i);
+            }
+        }
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const server_slot & slot = slots[i];
+            live_slot_fields  & f    = live_slot_cache[i];
+            const auto & ptask = slot.task ? slot.task : slot.task_prev;
+            if (ptask.get() != f.task || (ptask ? ptask->id : -1) != f.id_task) {
+                live_slot_bind(i);
+                continue;
+            }
+            *f.n_ctx         = slot.n_ctx;
+            *f.speculative   = slot.can_speculate();
+            *f.is_processing = slot.is_processing();
+            if (ptask) {
+                *f.n_prompt       = (int32_t) slot.prompt.tokens.size();
+                *f.n_prompt_proc  = slot.stats.n_prompt_processed;
+                *f.n_prompt_cache = slot.stats.n_prompt_cached;
+                *f.has_next_token = slot.has_next_token;
+                *f.has_new_line   = slot.has_new_line;
+                *f.n_remain       = slot.n_remaining();
+                *f.n_decoded      = slot.stats.n_gen;
+            }
+        }
+        // LLAMA_SERVER_SLOTS_LIVE_CHECK=1: every pass, each entry must equal a fresh to_json (test hook)
+        static const bool check = getenv("LLAMA_SERVER_SLOTS_LIVE_CHECK") != nullptr;
+        if (check) {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const std::string want = slots[i].to_json(true).dump();
+                const std::string have = live_slots[i].dump();
+                if (want != have) {
+                    GGML_ABORT("live slot %zu differs:\n  have %s\n  want %s", i, have.c_str(), want.c_str());
+                }
+            }
+        }
     }
 
     void update_slots() {
