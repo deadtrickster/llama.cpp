@@ -425,6 +425,9 @@ private:
     };
     std::vector<prepare_state> prepare_states;
 
+    // the kv_rows slices of the current ubatch (get_n_kv_rows, set_input_attn_mask), kept for their capacity
+    mutable std::vector<llama_kv_rows_slice> rows_slices;
+
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
