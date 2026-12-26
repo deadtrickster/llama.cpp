@@ -1125,8 +1125,46 @@ static double bench_restore(uint32_t n_cells, uint32_t span, int n_rounds) {
     return ns/((double) n_rounds*4*span);
 }
 
+// what used_min()/used_max_p1() would cost if found by scanning the bitmap on each query instead
+static double bench_lazy_used(uint32_t n_cells, uint32_t window) {
+    steady<llama_kv_cells> st(n_cells);
+    std::vector<uint64_t> bits((n_cells + 63)/64);
+    double ns = 0;
+    long   n  = 0;
+    uint64_t sink = 0;
+    for (uint32_t t = 0; t < 4*window; ++t) {
+        st.tick(window, 4);
+        if (t % 1024 != 0) {
+            continue;
+        }
+        std::fill(bits.begin(), bits.end(), 0);
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            if (!st.cells.is_empty(i)) {
+                bits[i/64] |= 1ull << (i%64);
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 100; ++r) {
+            uint32_t lo = 0;
+            while (lo < bits.size() && bits[lo] == 0) {
+                ++lo;
+            }
+            uint32_t hi = bits.size();
+            while (hi > lo && bits[hi - 1] == 0) {
+                --hi;
+            }
+            sink += lo + hi + r;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        ns += std::chrono::duration<double, std::nano>(t1 - t0).count();
+        n  += 100;
+    }
+    return sink == 42 ? 0 : ns/n;
+}
+
 static void bench() {
     const uint32_t n_cells = 528384;
+    printf("lazy used_min+used_max_p1 scan: %.0f ns per query pair (incremental: two loads)\n", bench_lazy_used(n_cells, 100000));
     for (int rep = 0; rep < 3; ++rep) {
         const double d_ref = bench_decode<ref::llama_kv_cells>(n_cells, 100000, 20000);
         const double d_new = bench_decode<llama_kv_cells>     (n_cells, 100000, 20000);
