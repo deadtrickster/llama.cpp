@@ -15466,7 +15466,7 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                common_sampler_save(slot.smpl.get());
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -15537,7 +15537,7 @@ private:
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         slot.wt_cut((int) ckpt.n_tokens, prompt_cache ? prompt_cache->group_tokens : 0);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        common_sampler_restore(slot.smpl.get());
 
                         return;
                     }

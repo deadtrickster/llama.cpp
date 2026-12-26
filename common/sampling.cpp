@@ -174,6 +174,9 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // see common_sampler_save(); never copied by a clone
+    common_sampler * snapshot = nullptr;
 };
 
 std::string common_params_sampling::print() const {
@@ -463,6 +466,8 @@ void common_sampler_free(struct common_sampler * gsmpl) {
         return;
     }
 
+    common_sampler_free(gsmpl->snapshot);
+
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
@@ -579,6 +584,22 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     // the checkpoint outlives the round that took it: a sampler bound for lazy rounds must still read as one
     // after a restore, or the assert in common_sampler_sample fires on the next pick
     dst->backend_masks_lazy = src->backend_masks_lazy;
+}
+
+void common_sampler_save(struct common_sampler * gsmpl) {
+    if (!gsmpl) {
+        return;
+    }
+    if (!gsmpl->snapshot) {
+        gsmpl->snapshot = common_sampler_clone(gsmpl);
+        return;
+    }
+    common_sampler_copy(gsmpl, gsmpl->snapshot);
+}
+
+void common_sampler_restore(struct common_sampler * gsmpl) {
+    GGML_ASSERT(gsmpl && gsmpl->snapshot && "common_sampler_restore() without a save");
+    common_sampler_copy(gsmpl->snapshot, gsmpl);
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {

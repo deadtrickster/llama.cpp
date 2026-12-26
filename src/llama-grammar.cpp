@@ -1681,6 +1681,19 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     return new llama_grammar(grammar);
 }
 
+void llama_grammar_copy_state(const struct llama_grammar & src, struct llama_grammar & dst) {
+    GGML_ASSERT(src.rules == dst.rules);
+
+    // rules, vocab, trigger patterns and opaque tokens are fixed when the grammar is built
+    dst.stacks                   = src.stacks;
+    dst.partial_utf8             = src.partial_utf8;
+    dst.lazy                     = src.lazy;
+    dst.awaiting_trigger         = src.awaiting_trigger;
+    dst.trigger_buffer           = src.trigger_buffer;
+    dst.trigger_buffer_positions = src.trigger_buffer_positions;
+    dst.trigger_tokens           = src.trigger_tokens;
+}
+
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
