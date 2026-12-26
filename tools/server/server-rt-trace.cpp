@@ -156,6 +156,10 @@ static void fmt_rec(std::string & o, const server_rt_trace_rec & r, uint64_t n_d
         snprintf(b, sizeof(b), ",\"yp\":%d", r.n_yield);
         o += b;
     }
+    if (r.n_alloc >= 0) {
+        snprintf(b, sizeof(b), ",\"ma\":%" PRId64 ",\"mb\":%" PRId64, r.n_alloc, r.b_alloc);
+        o += b;
+    }
     o += ",\"v\":[";
     for (size_t i = 0; i < r.views.size(); i++) {
         const auto & v = r.views[i];

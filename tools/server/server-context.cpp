@@ -37,6 +37,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <dlfcn.h>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -11265,9 +11266,29 @@ private:
             q.dp   = (int32_t) std::max<int64_t>(0, (int64_t) slot->stats.n_draft_tokens - q.n_dp0);
             q.da   = (int32_t) std::max<int64_t>(0, (int64_t) slot->stats.n_draft_accepted - q.n_da0);
         }
+        rt_trace_alloc_counts(r);
         rt_trace->push(std::move(r));
         r = server_rt_trace_rec{};
     }
+
+    // [alloc-count] the LD_PRELOAD counting shim (tools/server/bench/alloc-count.c) exports llama_alloc_counts;
+    // without it the fields stay -1. The zero-allocation gate reads these per step
+    void rt_trace_alloc_counts(server_rt_trace_rec & r) {
+        using fn_t = void (*)(uint64_t *, uint64_t *);
+        static const fn_t fn = (fn_t) dlsym(RTLD_DEFAULT, "llama_alloc_counts");
+        if (fn == nullptr) {
+            return;
+        }
+        uint64_t n = 0;
+        uint64_t b = 0;
+        fn(&n, &b);
+        r.n_alloc = (int64_t) (n - rt_alloc_n0);
+        r.b_alloc = (int64_t) (b - rt_alloc_b0);
+        rt_alloc_n0 = n;
+        rt_alloc_b0 = b;
+    }
+    uint64_t rt_alloc_n0 = 0;
+    uint64_t rt_alloc_b0 = 0;
 
     // request lifecycle: start (prompt cache settled), ft (first token), end (release). Numbers only
     void rt_trace_req(const server_slot & slot, const char * ev) {
