@@ -4083,11 +4083,13 @@ int ggml_cpu_has_sme2(void) {
 }
 
 void ggml_cpu_init(void) {
-    // needed to initialize ggml_time
-    {
+    // needed to initialize ggml_time; once, as every graph compute calls this and ggml_init allocates the context
+    static atomic_bool time_ready = false;
+    if (!atomic_load_explicit(&time_ready, memory_order_acquire)) {
         struct ggml_init_params params = { 0, NULL, false };
         struct ggml_context * ctx = ggml_init(params);
         ggml_free(ctx);
+        atomic_store_explicit(&time_ready, true, memory_order_release);
     }
 
     ggml_critical_section_start();
