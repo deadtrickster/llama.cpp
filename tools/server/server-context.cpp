@@ -888,6 +888,11 @@ struct server_slot {
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
+
+    // the verify's second buffers: the round swaps into these instead of moving out, so no buffer loses its capacity
+    std::vector<int32_t> spec_i_batch_cur;
+    llama_tokens         spec_accepted;
+    llama_tokens         spec_ids;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
 
@@ -15018,7 +15023,9 @@ private:
                 (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
             // batch indices of the draft tokens, used to get the token probabilities below
-            auto spec_i_batch = std::move(slot.spec_i_batch);
+            slot.spec_i_batch_cur.swap(slot.spec_i_batch);
+            slot.spec_i_batch.clear();
+            auto & spec_i_batch = slot.spec_i_batch_cur;
             spec_round_lap(__LINE__);
 
             // verify and try to accept the draft
@@ -15032,7 +15039,8 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
-                std::vector<llama_token> accepted;
+                auto & accepted = slot.spec_accepted;
+                accepted.clear();
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -15041,21 +15049,21 @@ private:
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    common_sampler_sample_and_accept_n_rejection_into(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, accepted);
                 } else {
                     // the device picked every row already, so the verdict is a compare of ints. Rejection and a
                     // replay both need the target's distribution, which only the host path can hand them
                     if (slot.spec_device_round) {
                         enum common_sampler_backend_fallback fb = COMMON_SAMPLER_BACKEND_FALLBACK_NONE;
 
-                        accepted = common_sampler_sample_and_accept_n_backend(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_device_round_lazy, &fb);
+                        common_sampler_sample_and_accept_n_backend_into(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted, slot.spec_device_round_lazy, &fb);
 
                         // counted per round, not per token: the flag being on is not the same as it deciding anything
                         metrics.add_spec_round(!accepted.empty(), (int) fb);
                     }
 
                     if (accepted.empty()) {
-                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                        common_sampler_sample_and_accept_n_into(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, accepted);
                     }
                 }
 
@@ -15078,7 +15086,7 @@ private:
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
-                        slot.spec_draft = std::move(accepted);
+                        slot.spec_draft.swap(accepted);
 
                         const auto & ckpt = slot.spec_ckpt;
 
@@ -15107,10 +15115,12 @@ private:
                 common_speculative_accept(spec.get(), slot.seq_id, accepted.size() - 1);
                 spec_round_lap(__LINE__);
 
-                slot.spec_draft = std::move(accepted);
+                slot.spec_draft.swap(accepted);
             }
 
-            const auto ids = std::move(slot.spec_draft);
+            auto & ids = slot.spec_ids;
+            ids.swap(slot.spec_draft);
+            slot.spec_draft.clear();
 
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
@@ -15248,7 +15258,7 @@ private:
             spec_round_lap(__LINE__);
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
             slot.wt_cut(slot.prompt.n_tokens(), prompt_cache ? prompt_cache->group_tokens : 0);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+            slot.prompt.tokens.insert(ids.data(), ids.size() - 1);
 
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
