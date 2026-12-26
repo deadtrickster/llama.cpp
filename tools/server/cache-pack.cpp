@@ -2011,6 +2011,7 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
     turn_      = 0;
     delivered_ = 0;
     failed_    = false;
+    fail_turn_ = SIZE_MAX;
     stop_      = false;
     disk_us_   = 0;
     verify_us_ = 0;
@@ -2089,7 +2090,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     if (err_.empty()) {
                         err_ = "cannot open " + jb.path;
                     }
-                    failed_ = true;
+                    failed_    = true;
+                    fail_turn_ = std::min(fail_turn_, jb.at.front());
 
                     cv_.notify_all();
                     return;
@@ -2161,7 +2163,8 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                             if (err_.empty()) {
                                 err_ = why;
                             }
-                            failed_ = true;
+                            failed_    = true;
+                            fail_turn_ = std::min(fail_turn_, turn);
                         }
 
                         cv_.notify_all();
@@ -2197,7 +2200,7 @@ bool cache_pack_store::stream::ready() {
 
     std::lock_guard<std::mutex> lk(mtx_);
 
-    return slots_[turn_ % slots_.size()].state == 2 || failed_ || stop_;
+    return slots_[turn_ % slots_.size()].state == 2 || (failed_ && fail_turn_ <= turn_) || stop_;
 }
 
 bool cache_pack_store::stream::wait_ready(int64_t us) {
@@ -2208,7 +2211,9 @@ bool cache_pack_store::stream::wait_ready(int64_t us) {
     std::unique_lock<std::mutex> lk(mtx_);
     const size_t s = turn_ % slots_.size();
 
-    return cv_.wait_for(lk, std::chrono::microseconds(us), [&] { return slots_[s].state == 2 || failed_ || stop_; });
+    return cv_.wait_for(lk, std::chrono::microseconds(us), [&] {
+        return slots_[s].state == 2 || (failed_ && fail_turn_ <= turn_) || stop_;
+    });
 }
 
 bool cache_pack_store::stream::next(size_t & i, cache_group_view & buf, std::string & err) {
@@ -2240,7 +2245,8 @@ bool cache_pack_store::stream::next(size_t & i, cache_group_view & buf, std::str
     {
         std::unique_lock<std::mutex> lk(mtx_);
 
-        cv_.wait(lk, [&] { return slots_[s].state == 2 || failed_ || stop_; });
+        // a failure past this turn does not stop it: the groups before a hole are still handed out
+        cv_.wait(lk, [&] { return slots_[s].state == 2 || (failed_ && fail_turn_ <= turn) || stop_; });
 
         if (slots_[s].state != 2) {
             // a group that could not be read, or a read that was stopped: nothing past this turn is handed out, so
