@@ -16312,11 +16312,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             return has_number(p);
         }(prompt);
 
-        if (delta != nullptr && delta->has_tokens) {
-            // [delta] the prompt was built from the conversation's record, or tokenized for one
-            inputs.push_back(std::move(delta->tokens));
-        } else if (pretokenized != nullptr) {
-            // [ingest] tokens made from the conversation's previous prompt and the tokenized tail
+        if (pretokenized != nullptr) {
+            // [ingest] [delta] tokens made from the conversation's previous prompt and the tokenized tail
             inputs.push_back(std::move(*pretokenized));
         } else if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
