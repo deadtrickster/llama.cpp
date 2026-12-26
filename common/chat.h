@@ -540,6 +540,13 @@ class common_chat_session {
 
     void apply_sampling(common_params_sampling & sampling) const;
 
+    // [delta] what the session was rendered from, for renders of a shortened history
+    const common_chat_templates *        templates()        const { return tmpls; }
+    const common_chat_templates_inputs & templates_inputs() const { return inputs; }
+
+    // [delta] spans of the whole conversation when the session rendered only its newest messages
+    void set_message_spans(const common_chat_msg_spans & s) { spans = s; spans_filled = !s.spans.empty(); }
+
     bool has_template() const { return templated; }
 
     const common_chat_msg & feed(const common_chat_input & chunk);

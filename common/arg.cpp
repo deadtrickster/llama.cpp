@@ -5507,6 +5507,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_SLOTS"));
     add_opt(common_arg(
+        {"--delta-turns"},
+        {"--no-delta-turns"},
+        string_format("stateful delta turns: a chat request may send previous_response_id and only its new messages, docs/delta-turns.md (default: %s)", params.delta_turns ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.delta_turns = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_TURNS"));
+    add_opt(common_arg(
+        {"--delta-turns-mib"}, "N",
+        string_format("host memory for delta-turn records (prompt tokens and history windows), MiB (default: %d)", params.delta_turns_mib),
+        [](common_params & params, int value) {
+            params.delta_turns_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DELTA_TURNS_MIB"));
+    add_opt(common_arg(
         {"--slot-save-path"}, "PATH",
         "path to save slot kv cache (default: disabled)",
         [](common_params & params, const std::string & value) {

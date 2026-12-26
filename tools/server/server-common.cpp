@@ -1415,6 +1415,42 @@ llama_tokens tokenize_part_cached(const llama_vocab * vocab, const std::string &
     return part_token_cache::get().tokenize(vocab, text, parse_special);
 }
 
+llama_tokens tokenize_chat_parts(const llama_vocab * vocab, const common_chat_prompt & prompt, std::vector<size_t> * part_ntok) {
+    // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+    llama_tokens tokens;
+    if (llama_vocab_get_add_bos(vocab)) {
+        tokens.push_back(llama_vocab_bos(vocab));
+    }
+    if (part_ntok) {
+        part_ntok->clear();
+        part_ntok->reserve(prompt.parts.size());
+    }
+    for (const auto & part : prompt.parts) {
+        auto tmp = tokenize_part_cached(vocab, part.text, /* parse_special */ !part.is_input());
+        tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        if (part_ntok) {
+            part_ntok->push_back(tmp.size());
+        }
+    }
+    if (llama_vocab_get_add_eos(vocab)) {
+        tokens.push_back(llama_vocab_eos(vocab));
+    }
+    return tokens;
+}
+
+bool tokenize_chat_text_only(const mtmd_context * mctx, const common_chat_session & session, const std::vector<raw_buffer> & files, bool chat_input_special) {
+    if (chat_input_special) {
+        return false;
+    }
+    if (mctx == nullptr) {
+        return true;
+    }
+    return token_cache_enabled() && files.empty() && (session.media_marker().empty() ||
+        std::none_of(session.prompt().parts.begin(), session.prompt().parts.end(), [&](const common_chat_prompt_part & p) {
+            return p.text.find(session.media_marker()) != std::string::npos;
+        }));
+}
+
 server_tokens tokenize_chat_prompt(
         const llama_vocab * vocab,
         mtmd_context * mctx,
@@ -1432,19 +1468,7 @@ server_tokens tokenize_chat_prompt(
             return p.text.find(session.media_marker()) != std::string::npos;
         })));
     if (text_only) {
-        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
-        llama_tokens tokens;
-        if (llama_vocab_get_add_bos(vocab)) {
-            tokens.push_back(llama_vocab_bos(vocab));
-        }
-        for (const auto & part : prompt.parts) {
-            auto tmp = tokenize_part_cached(vocab, part.text, /* parse_special */ !part.is_input());
-            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
-        }
-        if (llama_vocab_get_add_eos(vocab)) {
-            tokens.push_back(llama_vocab_eos(vocab));
-        }
-        return server_tokens(tokens, mctx != nullptr);
+        return server_tokens(tokenize_chat_parts(vocab, prompt), mctx != nullptr);
     }
 
     // the marker is new for each request, so user text cannot contain it
