@@ -436,6 +436,19 @@ static llama_state_seq_flags state_flags(const common_params & params, llama_sta
 // save a sequence's state into the prompt cache, straight from the contexts. false = nothing to save, already
 // cached, or refused (over the limit, or the tier full of entries waiting for the disk unless must_save, for a
 // caller that cannot keep it otherwise); contains() tells the first two apart. n_written: rows already in a file
+// [alloc-count] what the server was doing, for the shim's big-allocation log (LLAMA_ALLOC_BIG_LOG). Read from
+// inside malloc on any thread, so plain atomics and a formatter that never allocates
+static std::atomic<int> g_actx_processing{0};
+static std::atomic<int> g_actx_deferred{0};
+static std::atomic<int> g_actx_installing{0};
+static thread_local int g_actx_task   = -1;
+static thread_local int g_actx_prompt = -1;
+
+static void alloc_ctx_format(char * buf, size_t n) {
+    snprintf(buf, n, "processing=%d deferred=%d installing=%d thread_task=%d thread_task_prompt=%d",
+             g_actx_processing.load(), g_actx_deferred.load(), g_actx_installing.load(), g_actx_task, g_actx_prompt);
+}
+
 static bool prompt_state_save(server_prompt_cache & prompt_cache, llama_context * ctx_tgt, llama_context * ctx_dft, llama_seq_id seq_id, const server_prompt & prompt, int n_written = 0,
         const std::vector<cache_group_id> * wt_groups = nullptr, const std::vector<cache_group_id> * wt_draft_groups = nullptr, bool must_save = false,
         int ckpt_tokens = -1, int recorded_ckpt = 0) {
@@ -9232,6 +9245,11 @@ private:
             return false;
         }
 
+        struct actx_guard {
+            actx_guard(int id, int n) { g_actx_task = id; g_actx_prompt = n; }
+            ~actx_guard() { g_actx_task = -1; g_actx_prompt = -1; }
+        } actx(task.id, (int) task.tokens.size());
+
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -10781,6 +10799,9 @@ private:
         };
         std::string body = h.dump();
         rt_trace = server_rt_trace::from_env(body.substr(1, body.size() - 2));
+        if (auto * set_ctx = (void (*)(void (*)(char *, size_t))) dlsym(RTLD_DEFAULT, "llama_alloc_set_ctx")) {
+            set_ctx(alloc_ctx_format);
+        }
         if (rt_trace) {
             SRV_INF("[rt-trace] on: %s.jsonl%s\n", getenv("LLAMA_RT_TRACE"),
                     server_rt_trace::session_key("x").empty() ? ", LLAMA_RT_TRACE_SALT unset: no session keys" : "");
@@ -10991,6 +11012,15 @@ private:
     // atomics, the rest of the payload copied here once per iteration. A scrape that cannot reach the loop in
     // live_read_ms answers from this instead of waiting for the batch to finish
     void publish_live() {
+        {
+            int n_proc = 0;
+            for (const auto & slot : slots) {
+                n_proc += slot.is_processing() ? 1 : 0;
+            }
+            g_actx_processing.store(n_proc);
+            g_actx_deferred.store((int) queue_tasks.queue_tasks_deferred_size());
+            g_actx_installing.store(prompt_cache && prompt_cache->install_in_flight() ? 1 : 0);
+        }
         pool_size_pub.store(pool_size());
         pool_cells_held_pub.store((uint32_t) pool_cells_held());
         int64_t prefill_queued[2];
