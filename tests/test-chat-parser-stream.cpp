@@ -230,12 +230,15 @@ static run_result run(const generation & g, const std::vector<common_chat_input>
     return r;
 }
 
-static bool same(const common_chat_msg & a, const common_chat_msg & b) {
+// the server path gives tool calls random ids
+static bool same(const common_chat_msg & a, const common_chat_msg & b, bool ids) {
     if (a.content != b.content || a.reasoning_content != b.reasoning_content || a.tool_calls.size() != b.tool_calls.size()) {
         return false;
     }
     for (size_t i = 0; i < a.tool_calls.size(); i++) {
-        if (!(a.tool_calls[i] == b.tool_calls[i])) {
+        const auto & x = a.tool_calls[i];
+        const auto & y = b.tool_calls[i];
+        if (x.name != y.name || x.arguments != y.arguments || (ids && x.id != y.id)) {
             return false;
         }
     }
@@ -271,7 +274,7 @@ int main(int argc, char ** argv) {
             if (mode == 0) {
                 ref = r.msg;
                 assert(!ref.empty());
-            } else if (!same(ref, r.msg)) {
+            } else if (!same(ref, r.msg, !server)) {
                 fprintf(stderr, "mode %d: the final message differs from mode 0\n", mode);
                 return 1;
             }
