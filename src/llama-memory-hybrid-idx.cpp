@@ -513,6 +513,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
     uint32_t pad         = 64; // the pool count is padded to a multiple of this, see kpool_pad
+    uint32_t n_pool_cap  = 0;  // the reserved pool count, which a size of LLAMA_DECODE_PAD_GEOM never exceeds; 0 = none
 };
 
 namespace {
@@ -520,6 +521,12 @@ namespace {
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool, uint32_t pad = 64) {
     return std::max<uint32_t>(pad, GGML_PAD(n_pool + 1, pad));
+}
+
+// The pool count of the graph: padded, and never past the count the reserve sized.
+uint32_t kpool_count(const llama_memory_hybrid_idx_context::kpool_state & st) {
+    const uint32_t n = kpool_pad(st.n_pool_ub, st.pad);
+    return st.n_pool_cap > 0 ? std::min(n, st.n_pool_cap) : n;
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -674,7 +681,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.n_new   = mem->get_n_new_max();
         st.n_new_g = std::max(st.n_new, 1u);
         // the widest pad a ubatch can take, so no runtime pool count pads past the reserve
-        st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells_max((st.n_pool_ub + 1)*mem->get_kpool()) / std::max<uint32_t>(1u, mem->get_kpool()));
+        st.pad = std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, mem->get_kpool()));
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -882,6 +889,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // a series of sizes pads to the size holding n_pool + 1 pools, as kpool_pad keeps the last one unused
     const uint32_t n_pool_cells = (st.n_pool_ub + (llama_kv_pad_geom().empty() ? 0 : 1))*kpool;
     st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, n_pool_cells) / std::max<uint32_t>(1u, kpool));
+    if (!llama_kv_pad_geom().empty()) {
+        const uint32_t n_res = mem->get_n_pool_reserve(mem->get_mem_idx()->get_n_seq_max());
+        st.n_pool_cap = kpool_pad(n_res, std::max<uint32_t>(64u, llama_kv_decode_pad() / std::max<uint32_t>(1u, kpool)));
+    }
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();
@@ -927,7 +938,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub, kpool_cur().pad);
+    return kpool_count(kpool_cur());
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -961,7 +972,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub, st.pad));
+    GGML_ASSERT(n_pool == kpool_count(st));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);

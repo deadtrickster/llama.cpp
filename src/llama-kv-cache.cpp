@@ -2443,7 +2443,7 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 
 // LLAMA_DECODE_PAD=<cells>: n_kv of ubatches of <= 8 tokens (decode, verify, draft) is padded to this multiple of 256,
 // so their graphs keep their shapes, and their captured device graphs, for that many cells instead of 256
-static uint32_t llama_kv_decode_pad() {
+uint32_t llama_kv_decode_pad() {
     static const uint32_t pad = [] {
         const char * e = getenv("LLAMA_DECODE_PAD");
         const int v = e != nullptr ? atoi(e) : 0;
@@ -2494,14 +2494,6 @@ const std::vector<uint32_t> & llama_kv_pad_geom() {
         return v;
     }();
     return geom;
-}
-
-uint32_t llama_kv_pad_cells_max(uint32_t n_used_max) {
-    const auto & geom = llama_kv_pad_geom();
-    if (geom.empty()) {
-        return llama_kv_pad_cells(1, UINT32_MAX);
-    }
-    return llama_kv_pad_cells(1, n_used_max);
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {

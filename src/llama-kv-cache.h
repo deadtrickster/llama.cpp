@@ -26,8 +26,8 @@ uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used);
 // the LLAMA_DECODE_PAD_GEOM series of decode sizes, empty when off
 const std::vector<uint32_t> & llama_kv_pad_geom();
 
-// the widest pad a decode ubatch over at most n_used_max cells can take, for reserving
-uint32_t llama_kv_pad_cells_max(uint32_t n_used_max);
+// LLAMA_DECODE_PAD, the base of the series
+uint32_t llama_kv_decode_pad();
 
 class llama_kv_cache : public llama_memory_i {
 public:
