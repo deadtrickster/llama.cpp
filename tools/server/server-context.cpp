@@ -16114,6 +16114,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
 
         rd.post_tasks(std::move(tasks), chat_session);
+        if (delta != nullptr && delta->after_post) {
+            try {
+                delta->after_post();
+            } catch (const std::exception & e) {
+                SRV_WRN("[delta] the record for %s failed: %s\n", completion_id.c_str(), e.what());
+            }
+        }
     } catch (const std::exception & e) {
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -18384,7 +18391,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
 
     server_delta_req dreq;
     dreq.cmpl_id = gen_chatcmplid();
-    dreq.state   = std::make_shared<json>();
+    dreq.state   = std::make_shared<json>(json::object());
 
     const bool is_delta = body.contains("previous_response_id") && !body.at("previous_response_id").is_null();
     const auto * vocab  = ctx_server.vocab;
@@ -18393,6 +18400,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
     server_delta_record_ptr next;
     std::string hit = "full";
     std::string next_why;
+    bool deferred = false;
+
+    // the record for this response, and what delta_state says about it
+    auto finish = [&](server_delta_record_ptr rec, const std::string & why) {
+        if (rec) {
+            rec->id        = dreq.cmpl_id;
+            rec->body_hash = server_delta_body_hash(req.body);
+            delta_store->put(rec);
+        } else {
+            SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), why.c_str());
+        }
+        (*dreq.state)["response_id"] = rec ? json(dreq.cmpl_id) : json(nullptr);
+        (*dreq.state)["tier"]        = rec ? "seat" : "gone";
+        (*dreq.state)["age_s"]       = 0;
+        if (!rec) {
+            (*dreq.state)["reason"] = why;
+        }
+    };
     double t_render_ms = 0.0, t_tokenize_ms = 0.0, t_probe_ms = 0.0;
 
     if (!is_delta) {
@@ -18401,17 +18426,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         llama_params = oaicompat_chat_params_parse(vocab, body, meta->chat_params, files, session);
         const int64_t t1 = ggml_time_us();
         if (tokenize_chat_text_only(ctx_server.mctx, session, files, params.chat_input_special)) {
-            std::vector<size_t> ntok;
-            const common_chat_prompt prompt = server_delta_chat_prompt(session, params.chat_input_special);
-            llama_tokens toks = tokenize_chat_parts(vocab, prompt, &ntok);
+            auto ntok   = std::make_shared<std::vector<size_t>>();
+            auto prompt = std::make_shared<common_chat_prompt>(server_delta_chat_prompt(session, params.chat_input_special));
+            auto toks   = std::make_shared<llama_tokens>(tokenize_chat_parts(vocab, *prompt, ntok.get()));
             const int64_t t2 = ggml_time_us();
-            next = server_delta_record_full(vocab, session, prompt, params.chat_input_special, messages, toks, ntok, next_why);
-            if (next && delta_verify()) {
-                next->history = messages;
-            }
-            dreq.tokens     = server_tokens(toks, ctx_server.mctx != nullptr);
+            dreq.tokens     = server_tokens(*toks, ctx_server.mctx != nullptr);
             dreq.has_tokens = true;
             t_tokenize_ms = (t2 - t1) / 1000.0;
+            // the record is for the next turn: it is made while the prompt is being processed
+            dreq.after_post = [&, ntok, prompt, toks, messages]() {
+                std::string why;
+                auto rec = server_delta_record_full(vocab, session, *prompt, params.chat_input_special, messages, *toks, *ntok, why);
+                if (rec && delta_verify()) {
+                    rec->history = messages;
+                }
+                finish(rec, why);
+            };
+            deferred = true;
         } else {
             next_why = "not_text_only";
         }
@@ -18516,24 +18547,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
                 comp.tokens.size(), comp.n_prefix, comp.tokens.size() - comp.n_prefix, t_render_ms, t_tokenize_ms, t_probe_ms);
     }
 
-    if (next) {
-        next->id        = dreq.cmpl_id;
-        next->body_hash = server_delta_body_hash(req.body);
-        delta_store->put(next);
-    } else {
-        SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), next_why.c_str());
-    }
-
     const double host_ms = (ggml_time_us() - t_start) / 1000.0;
-    *dreq.state = {
-        { "response_id", next ? json(dreq.cmpl_id) : json(nullptr) },
-        { "tier",        next ? "seat" : "gone" },
-        { "age_s",       0 },
-        { "hit",         hit },
-        { "host_ms",     host_ms },
-    };
-    if (!next) {
-        (*dreq.state)["reason"] = next_why;
+    (*dreq.state)["hit"]     = hit;
+    (*dreq.state)["host_ms"] = host_ms;
+    if (!deferred) {
+        finish(next, next_why);
     }
     dreq.headers["x-llama-delta-hit"]     = hit;
     dreq.headers["x-llama-delta-host-ms"] = string_format("%.2f", host_ms);

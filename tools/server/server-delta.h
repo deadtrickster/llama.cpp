@@ -7,6 +7,7 @@
 #include "server-common.h"
 #include "chat.h"
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -126,4 +127,5 @@ struct server_delta_req {
     std::string   cmpl_id;
     std::shared_ptr<json> state; // delta_state of the final chunk; prefilled/reused are filled in from the result
     std::map<std::string, std::string> headers;
+    std::function<void()> after_post; // runs once the prompt is queued
 };
