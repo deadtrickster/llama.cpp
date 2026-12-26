@@ -1439,9 +1439,7 @@ llama_tokens tokenize_chat_parts(const llama_vocab * vocab, const common_chat_pr
 }
 
 bool tokenize_chat_text_only(const mtmd_context * mctx, const common_chat_session & session, const std::vector<raw_buffer> & files, bool chat_input_special) {
-    if (chat_input_special) {
-        return false;
-    }
+    (void) chat_input_special; // the whole prompt is then one part, still the text-only path
     if (mctx == nullptr) {
         return true;
     }

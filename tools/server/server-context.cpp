@@ -18660,9 +18660,16 @@ static std::pair<std::string, int> delta_best_tier(const json & probe, int need)
 static float delta_min_reuse() {
     static const float v = [] {
         const char * e = getenv("LLAMA_DELTA_MIN_REUSE");
-        return e != nullptr ? (float) atof(e) : 0.5f;
+        return e != nullptr ? (float) atof(e) : 0.9f;
     }();
     return v;
+}
+
+// the depth a state must reach to be this conversation's: past its first user turn (a shared system prompt and
+// tools are any conversation's), and a share of the previous prompt
+static int delta_need(const server_delta_record & rec) {
+    const int floor_share = (int) ((float) rec.tokens->size() * delta_min_reuse());
+    return std::max(floor_share, rec.spans.first_user_message_pos() + 1);
 }
 
 static bool delta_verify() {
@@ -18716,9 +18723,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         const int64_t t1 = ggml_time_us();
         if (tokenize_chat_text_only(ctx_server.mctx, session, files, params.chat_input_special)) {
             std::vector<size_t> ntok;
-            llama_tokens toks = tokenize_chat_parts(vocab, session.prompt(), &ntok);
+            const common_chat_prompt prompt = server_delta_chat_prompt(session, params.chat_input_special);
+            llama_tokens toks = tokenize_chat_parts(vocab, prompt, &ntok);
             const int64_t t2 = ggml_time_us();
-            next = server_delta_record_full(vocab, session, messages, toks, ntok, next_why);
+            next = server_delta_record_full(vocab, session, prompt, params.chat_input_special, messages, toks, ntok, next_why);
             if (next && delta_verify()) {
                 next->history = messages;
             }
@@ -18751,8 +18759,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (server_delta_has_media(tail)) {
             return miss("media", "media in a delta tail is not supported");
         }
-        if (!text_only_server || params.chat_input_special) {
-            return miss("template_unsafe", "this server does not tokenize chat prompts part by part");
+        if (!text_only_server || prev->single != params.chat_input_special) {
+            return miss("template_unsafe", "this server does not tokenize chat prompts as text");
         }
 
         json body2 = body;
@@ -18789,7 +18797,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
             std::vector<raw_buffer> files3;
             common_chat_session     s3;
             oaicompat_chat_params_parse(vocab, body3, meta->chat_params, files3, s3);
-            const llama_tokens full = tokenize_chat_parts(vocab, s3.prompt());
+            const llama_tokens full = tokenize_chat_parts(vocab, server_delta_chat_prompt(s3, params.chat_input_special));
             if (full != comp.tokens) {
                 size_t i = 0;
                 while (i < full.size() && i < comp.tokens.size() && full[i] == comp.tokens[i]) {
@@ -18807,7 +18815,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         const int64_t tp0 = ggml_time_us();
         const json probe = delta_probe(req, comp.tokens);
         t_probe_ms = (ggml_time_us() - tp0) / 1000.0;
-        const int need = (int) ((float) prev->n_stable * delta_min_reuse());
+        const int need = delta_need(*prev);
         const auto [tier, depth] = delta_best_tier(probe, need);
         if (tier == "gone") {
             return miss("gone", string_format("the state of %s is gone from every tier (deepest %d of %d tokens)",
@@ -18873,7 +18881,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_delta_state(const se
         return res;
     }
     const json probe = delta_probe(req, *rec->tokens);
-    const auto [tier, depth] = delta_best_tier(probe, (int) ((float) rec->n_stable * delta_min_reuse()));
+    const auto [tier, depth] = delta_best_tier(probe, delta_need(*rec));
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     res->ok({

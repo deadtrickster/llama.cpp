@@ -26,6 +26,7 @@ struct server_delta_record {
     std::string seam;
     uint32_t    seam_mark = 0;
     int32_t     n_seam    = -1;
+    bool        single    = false; // --chat-input-special: the prompt is one part, special tokens parsed everywhere
 
     // the history messages a render of new messages needs, as the client sent them: the leading system messages and
     // the last user turn (n_keep), then the recent run. The check render drops n_drop messages after the kept ones
@@ -86,10 +87,15 @@ struct server_delta_window {
 // one message before the last assistant message)
 server_delta_window server_delta_select_window(const json & msgs);
 
-// a record for a full request. tokens/part_ntok come from tokenize_chat_parts() of the session's prompt
+// the prompt the chat path tokenizes: the session's parts, or one part with --chat-input-special
+common_chat_prompt server_delta_chat_prompt(const common_chat_session & session, bool single);
+
+// a record for a full request. tokens/part_ntok come from tokenize_chat_parts() of prompt
 server_delta_record_ptr server_delta_record_full(
         const llama_vocab *          vocab,
         const common_chat_session &  session,
+        const common_chat_prompt &   prompt,   // the parts the tokens came from: session.prompt(), or one part when single
+        bool                         single,
         const json &                 messages,
         const llama_tokens &         tokens,
         const std::vector<size_t> &  part_ntok,
