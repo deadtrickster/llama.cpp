@@ -16488,6 +16488,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
+                    // [sse] the chat stream is written straight into the stream's buffer, no JSON per token
+                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && output.empty() && result->write_sse_oaicompat_chat(output)) {
+                        return true;
+                    }
                     json res_json = result->to_json();
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);

@@ -4967,8 +4967,12 @@ bool write_content_chunked(Stream &strm,
   auto canceled = false;
   DataSink data_sink;
 
+  // reused for every chunk of this body, so a long stream does not allocate per chunk
+  std::string payload;
+  std::string chunk;
+
   auto write_chunk = [&](const char *d, size_t l, bool last) {
-    std::string payload;
+    payload.clear();
     if (!compressor.compress(d, l, last,
                              [&](const char *data, size_t data_len) {
                                payload.append(data, data_len);
@@ -4978,7 +4982,16 @@ bool write_content_chunked(Stream &strm,
     }
     if (payload.empty()) { return true; }
     // Emit chunked response header and footer for each chunk
-    auto chunk = from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
+    char hex[2 * sizeof(size_t) + 1];
+    size_t n_hex = 0;
+    for (size_t v = payload.size(); n_hex == 0 || v > 0; v >>= 4) {
+      hex[n_hex++] = "0123456789abcdef"[v & 15];
+    }
+    chunk.clear();
+    while (n_hex > 0) { chunk += hex[--n_hex]; }
+    chunk += "\r\n";
+    chunk += payload;
+    chunk += "\r\n";
     if (!write_data(strm, chunk.data(), chunk.size())) { return false; }
     written += payload.size();
     if (progress && !progress(written, 0)) {

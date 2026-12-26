@@ -873,7 +873,12 @@ static void process_handler_response(server_http_req_ptr && request, server_http
         std::shared_ptr<server_http_res> r_ptr = std::move(response);
 
         const auto chunked_content_provider = [response = r_ptr](size_t, httplib::DataSink & sink) -> bool {
-            std::string chunk;
+            // one buffer per HTTP worker, reused for every chunk of every stream it serves
+            static thread_local std::string chunk;
+            chunk.clear();
+            if (chunk.capacity() > (4u << 20)) {
+                chunk.shrink_to_fit();
+            }
             const bool has_next = response->next(chunk);
             if (!chunk.empty()) {
                 if (!sink.write(chunk.data(), chunk.size())) {
