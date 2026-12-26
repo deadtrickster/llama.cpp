@@ -1,4 +1,5 @@
 #include "chat-peg-parser.h"
+#include "json-writer.h"
 
 #include "chat-auto-parser.h"
 #include "ggml.h"
@@ -69,10 +70,8 @@ static int json_brace_depth(const std::string & s) {
 
 // JSON-escape a string and return the inner content (without surrounding quotes).
 static std::string escape_json_string_inner(const std::string & s) {
-    std::string escaped = ordered_json(s).dump();
-    if (escaped.size() >= 2 && escaped.front() == '"' && escaped.back() == '"') {
-        return escaped.substr(1, escaped.size() - 2);
-    }
+    std::string escaped;
+    common_json_writer(escaped).str_strict(s, false);
     return escaped;
 }
 
@@ -393,18 +392,22 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     }
 
     if (is_arg_name && current_tool) {
-        std::string arg_entry;
-        if (arg_count > 0) {
-            arg_entry = ",";
-        }
-        arg_entry += ordered_json(trim(node.text)).dump() + ":";
-        ++arg_count;
-
+        // written straight into the arguments; a name that does not escape leaves them as they were
         auto & target = args_target();
-        if (target.empty()) {
-            target = "{";
+        const size_t n0 = target.size();
+        try {
+            if (target.empty()) {
+                target = "{";
+            }
+            if (arg_count > 0) {
+                target += ",";
+            }
+            common_json_writer(target).str_strict(trim(node.text)).raw(":");
+        } catch (...) {
+            target.resize(n0);
+            throw;
         }
-        target += arg_entry;
+        ++arg_count;
     }
 
     if ((is_arg_value || is_arg_string_value) && current_tool) {
@@ -421,7 +424,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
                 value_to_add          = "\"";
                 closing_quote_pending = true;
             }
-            value_to_add += escape_json_string_inner(value_content);
+            common_json_writer(value_to_add).str_strict(value_content, false);
         } else if (!value_content.empty()) {
             // Pythonic scalars/containers -> JSON.
             value_to_add += normalize_container_value(value_content);
