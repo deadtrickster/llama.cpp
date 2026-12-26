@@ -401,6 +401,7 @@ public:
         bool                       started_   = false;
         bool                       stop_      = false;
         bool                       failed_    = false;
+        size_t                     fail_turn_ = SIZE_MAX; // the earliest turn that failed
 
         // what the read cost, for the restore's phase line: the disk time and the verify time summed over the
         // reader threads, and when the read began. Read by the caller once the drain is done
