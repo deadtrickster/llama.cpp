@@ -32,6 +32,73 @@ class common_chat_peg_mapper {
       std::string & args_target();
 };
 
+class common_peg_vm;
+struct common_peg_vm_result;
+
+// common_chat_peg_mapper over the AST of common_peg_vm. Writes into the msg's own buffers, so a msg that is mapped
+// again allocates nothing once its strings have grown.
+class common_chat_peg_vm_mapper {
+  public:
+    void map(const common_peg_arena & arena, const common_peg_vm & vm, const common_peg_vm_result & res,
+             common_chat_msg & msg);
+
+    // the arena of a new session may sit where the last one was, and its input is another
+    void forget_arena() {
+        effects_for = nullptr;
+        for (auto & e : escaped) {
+            e.pid  = UINT32_MAX;
+            e.used = 0;
+        }
+        escaped_clock = 0;
+    }
+
+    void reserve(size_t n_tool_calls) { spare_calls.reserve(n_tool_calls); }
+
+    // dst = src, keeping the buffers of dst's tool calls for later
+    void assign_msg(common_chat_msg & dst, const common_chat_msg & src);
+
+  private:
+    enum effect : uint8_t {
+        E_NONE, E_REASONING, E_CONTENT, E_TOOL_OPEN, E_TOOL_CLOSE, E_TOOL_NAME, E_TOOL_ID, E_TOOL_ARGS,
+        E_ARG_OPEN, E_ARG_CLOSE, E_ARG_NAME, E_ARG_VALUE, E_ARG_STRING_VALUE,
+    };
+    static constexpr int CUR_NONE    = -1;
+    static constexpr int CUR_PENDING = -2;
+
+    const common_peg_arena * effects_for = nullptr;
+    size_t                   effects_size = 0;
+    std::vector<uint8_t>     effects;
+    std::vector<uint32_t>    walk;
+
+    common_chat_tool_call pending;
+    bool                  has_pending           = false;
+    int                   cur                   = CUR_NONE;
+    int                   arg_count             = 0;
+    bool                  closing_quote_pending = false;
+    std::string           args_buffer;
+    std::string           scratch;
+    size_t                n_tools = 0;
+
+    // JSON escapes of the longest string values, extended by the bytes a node gained since the last map().
+    // Escaping is per code point, and a node ends at a code point boundary
+    struct escaped_value {
+        uint32_t    pid   = UINT32_MAX;
+        size_t      start = 0;
+        size_t      end   = 0;
+        uint64_t    used  = 0;
+        std::string out;
+    };
+    escaped_value escaped[4];
+    uint64_t      escaped_clock = 0;
+    std::vector<common_chat_tool_call> spare_calls; // tool calls a message had more of before, with their buffers
+
+    void set_tool_count(common_chat_msg & msg, size_t n);
+
+    common_chat_tool_call & current(common_chat_msg & msg) { return cur == CUR_PENDING ? pending : msg.tool_calls[cur]; }
+    std::string &           args_target(common_chat_msg & msg);
+    void                    push_pending(common_chat_msg & msg);
+};
+
 class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {
   public:
     // Tags of the Gemma 4 argument syntax. The parser may wrap them in any rules.

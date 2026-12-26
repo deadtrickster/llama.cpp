@@ -16,6 +16,7 @@
 #include "jinja/runtime.h"
 #include "jinja/caps.h"
 #include "peg-parser.h"
+#include "peg-vm.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -26,6 +27,8 @@
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <set>
+#include <mutex>
 
 #include <optional>
 #include <sstream>
@@ -2075,6 +2078,12 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
     return input;
 }
 
+static const common_peg_arena & chat_content_only_parser() {
+    static const common_peg_arena content_only =
+        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
+    return content_only;
+}
+
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
                                   const common_chat_parser_params & params) {
@@ -2086,9 +2095,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
                                       bool                              is_partial,
                                       const common_chat_parser_params & params) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
-    static const common_peg_arena content_only =
-        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
-    const common_peg_arena & parser = src_parser.empty() ? content_only : src_parser;
+    const common_peg_arena & parser = src_parser.empty() ? chat_content_only_parser() : src_parser;
 
     if (src_parser.empty()) {
         // the logger writes what it is given and adds nothing, so a record without its own newline glues the
@@ -2296,6 +2303,9 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
 
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
+    if (common_chat_parser_mode() != 0 && !parser_params.debug) {
+        return feed_vm(chunk, true);
+    }
     input.append(chunk);
     auto msg = common_chat_parse(input, true, parser_params);
     if (!msg.empty()) {
@@ -2307,10 +2317,342 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
 const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
+    if (common_chat_parser_mode() != 0 && !parser_params.debug) {
+        return feed_vm(chunk, false);
+    }
     input.append(chunk);
     auto msg = common_chat_parse(input, false, parser_params);
     if (!msg.empty()) {
         result = std::move(msg);
+    }
+    return result;
+}
+
+//
+// allocation-free output parser
+//
+
+struct common_chat_vm_state {
+    common_peg_vm             vm;
+    common_chat_peg_vm_mapper mapper;
+    common_chat_msg           scratch;
+    common_chat_msg           spare; // the buffers the session's result had, while it uses the pooled ones
+    common_peg_vm_result      last;
+    bool                      started = false;
+
+    common_chat_vm_state() { mapper.reserve(16); }
+};
+
+static std::mutex                           g_chat_vm_pool_mutex;
+static std::vector<common_chat_vm_state *> g_chat_vm_pool;
+
+static common_chat_vm_state * chat_vm_pool_get() {
+    {
+        std::lock_guard<std::mutex> lock(g_chat_vm_pool_mutex);
+        if (!g_chat_vm_pool.empty()) {
+            auto * st = g_chat_vm_pool.back();
+            g_chat_vm_pool.pop_back();
+            return st;
+        }
+    }
+    return new common_chat_vm_state();
+}
+
+static void chat_vm_pool_put(common_chat_vm_state * st) {
+    if (st == nullptr) {
+        return;
+    }
+    st->started = false;
+    st->vm.invalidate();
+    std::lock_guard<std::mutex> lock(g_chat_vm_pool_mutex);
+    g_chat_vm_pool.push_back(st);
+}
+
+common_chat_vm_handle::common_chat_vm_handle(const common_chat_vm_handle & other) {
+    if (other.p != nullptr) {
+        p  = chat_vm_pool_get();
+        *p = *other.p;
+    }
+}
+
+common_chat_vm_handle & common_chat_vm_handle::operator=(const common_chat_vm_handle & other) {
+    if (this != &other) {
+        if (other.p == nullptr) {
+            chat_vm_pool_put(p);
+            p = nullptr;
+        } else {
+            if (p == nullptr) {
+                p = chat_vm_pool_get();
+            }
+            *p = *other.p;
+        }
+    }
+    return *this;
+}
+
+common_chat_vm_handle & common_chat_vm_handle::operator=(common_chat_vm_handle && other) noexcept {
+    if (this != &other) {
+        chat_vm_pool_put(p);
+        p       = other.p;
+        other.p = nullptr;
+    }
+    return *this;
+}
+
+common_chat_vm_handle::~common_chat_vm_handle() {
+    chat_vm_pool_put(p);
+}
+
+common_chat_vm_state & common_chat_vm_handle::acquire() {
+    if (p == nullptr) {
+        p = chat_vm_pool_get();
+    }
+    return *p;
+}
+
+static int  g_chat_parser_mode   = -1;
+static bool g_chat_parser_verify = false;
+
+int common_chat_parser_mode() {
+    if (g_chat_parser_mode < 0) {
+        const char * m = getenv("LLAMA_CHAT_PARSER");
+        const char * v = getenv("LLAMA_CHAT_PARSER_VERIFY");
+        g_chat_parser_mode   = m ? std::max(0, std::min(2, atoi(m))) : 0;
+        g_chat_parser_verify = v && atoi(v) != 0;
+    }
+    return g_chat_parser_mode;
+}
+
+void common_chat_parser_set_mode(int mode, bool verify) {
+    g_chat_parser_mode   = mode;
+    g_chat_parser_verify = verify;
+}
+
+static thread_local common_chat_parser_stats g_chat_parser_stats;
+
+const common_chat_parser_stats & common_chat_parser_last_stats() {
+    return g_chat_parser_stats;
+}
+
+// per format: calls compared, and of them the final ones
+struct chat_vm_verify_counts {
+    std::mutex                                           mutex;
+    std::map<std::string, std::pair<size_t, size_t>>     by_format;
+    std::set<size_t>                                     grammars;
+    ~chat_vm_verify_counts() {
+        if (by_format.empty()) {
+            return;
+        }
+        size_t total = 0;
+        for (const auto & [name, n] : by_format) {
+            total += n.first;
+        }
+        fprintf(stderr, "LLAMA_CHAT_PARSER_VERIFY: %zu calls identical, %zu distinct grammars, %zu formats\n", total,
+                grammars.size(), by_format.size());
+        for (const auto & [name, n] : by_format) {
+            fprintf(stderr, "  %-40s %8zu calls %6zu final\n", name.c_str(), n.first, n.second);
+        }
+    }
+};
+static chat_vm_verify_counts g_chat_vm_verify_counts;
+
+static void chat_vm_dump(const common_peg_arena & arena, const common_chat_vm_state & st, common_peg_parse_flags flags) {
+    common_peg_ast_arena    ast;
+    common_peg_parse_result pr;
+    st.vm.to_ast(arena, st.last, ast, pr);
+    fprintf(stderr, "--- vm result %s %zu..%zu, resumed at %zu\n%s\n", common_peg_parse_result_type_name(st.last.type),
+            st.last.start, st.last.end, st.vm.last_resume_pos, ast.dump().c_str());
+    common_peg_parse_context ctx(st.vm.text, st.vm.tokens, flags);
+    auto r = arena.parse(ctx);
+    fprintf(stderr, "--- recursive result %s %zu..%zu, top nodes:", common_peg_parse_result_type_name(r.type), r.start, r.end);
+    for (auto id : r.nodes) {
+        fprintf(stderr, " %zu", id);
+    }
+    fprintf(stderr, "\n%s\n", ctx.ast.dump().c_str());
+    fprintf(stderr, "--- vm top nodes:");
+    for (auto id : pr.nodes) {
+        fprintf(stderr, " %zu", id);
+    }
+    fprintf(stderr, "\n");
+}
+
+static void chat_vm_compare(const common_chat_msg & a, const std::string & a_err, const common_chat_msg & b,
+                            const std::string & b_err, const std::string & text, bool is_partial,
+                            const common_peg_arena & arena, const common_chat_vm_state & st, common_peg_parse_flags flags) {
+    auto fail = [&](const char * what) {
+        chat_vm_dump(arena, st, flags);
+        fprintf(stderr, "LLAMA_CHAT_PARSER_VERIFY: %s differs (%s, %zu bytes)\n--- input\n%s\n", what,
+                is_partial ? "partial" : "final", text.size(), text.c_str());
+        fprintf(stderr, "--- recursive: error '%s'\ncontent '%s'\nreasoning '%s'\n", a_err.c_str(), a.content.c_str(),
+                a.reasoning_content.c_str());
+        for (const auto & tc : a.tool_calls) {
+            fprintf(stderr, "tool '%s' id '%s' args '%s'\n", tc.name.c_str(), tc.id.c_str(), tc.arguments.c_str());
+        }
+        fprintf(stderr, "--- vm: error '%s'\ncontent '%s'\nreasoning '%s'\n", b_err.c_str(), b.content.c_str(),
+                b.reasoning_content.c_str());
+        for (const auto & tc : b.tool_calls) {
+            fprintf(stderr, "tool '%s' id '%s' args '%s'\n", tc.name.c_str(), tc.id.c_str(), tc.arguments.c_str());
+        }
+        fflush(stderr);
+        abort();
+    };
+    if (a_err != b_err) {
+        fail("error");
+    }
+    if (!a_err.empty()) {
+        return;
+    }
+    if (a.role != b.role) {
+        fail("role");
+    }
+    if (a.content != b.content) {
+        fail("content");
+    }
+    if (a.reasoning_content != b.reasoning_content) {
+        fail("reasoning_content");
+    }
+    if (a.tool_calls.size() != b.tool_calls.size()) {
+        fail("tool call count");
+    }
+    for (size_t i = 0; i < a.tool_calls.size(); i++) {
+        if (!(a.tool_calls[i] == b.tool_calls[i])) {
+            fail("tool call");
+        }
+    }
+    if (a.content_parts.size() != b.content_parts.size() || a.tool_name != b.tool_name ||
+        a.tool_call_id != b.tool_call_id || a.extra_json != b.extra_json) {
+        fail("other fields");
+    }
+}
+
+common_chat_session::~common_chat_session() {
+    if (auto * st = vm.get(); st != nullptr && st->started) {
+        std::swap(st->spare, result);
+    }
+}
+
+const common_chat_msg & common_chat_session::feed_vm(const common_chat_input & chunk, bool is_partial) {
+    auto &                   st     = vm.acquire();
+    const common_peg_arena & arena  = parser_params.parser.empty() ? chat_content_only_parser() : parser_params.parser;
+    const int                mode   = common_chat_parser_mode();
+
+    if (!st.started) {
+        st.vm.bind(arena);
+        st.mapper.forget_arena();
+        if (g_chat_parser_verify) {
+            const size_t h = std::hash<std::string>{}(arena.dump(arena.root()));
+            std::lock_guard<std::mutex> lock(g_chat_vm_verify_counts.mutex);
+            g_chat_vm_verify_counts.grammars.insert(h);
+        }
+        // the result takes pooled buffers too, they come back in the destructor
+        st.mapper.assign_msg(st.spare, result);
+        std::swap(st.spare, result);
+        st.vm.reset_input();
+        st.vm.append(parser_params.generation_prompt.text, parser_params.generation_prompt.tokens);
+        st.vm.append(input.text, input.tokens);
+        st.started = true;
+    } else if (!st.vm.bound_to(arena)) {
+        // a copied or moved session: the same grammar in another arena object
+        st.vm.rebind(arena);
+    }
+    st.vm.append(chunk.text, chunk.tokens);
+
+    if (parser_params.parser.empty()) {
+        LOG_DBG("No parser definition detected, assuming pure content parser.\n");
+    }
+
+    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    if (!is_partial) {
+        flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+    }
+
+    std::string err;
+    bool        use = false; // the parse gave a message to take
+    try {
+        const auto t0  = ggml_time_us();
+        const auto res = st.vm.run(arena, flags, mode >= 2);
+        const auto t1  = ggml_time_us();
+        st.last        = res;
+        g_chat_parser_stats.parse_us = (double) (t1 - t0);
+
+        g_chat_parser_stats.input_bytes = st.vm.text.size();
+        g_chat_parser_stats.resume_pos  = st.vm.last_resume_pos;
+        g_chat_parser_stats.steps       = st.vm.last_steps;
+        g_chat_parser_stats.nodes       = st.vm.nodes.size();
+
+        if (res.fail()) {
+            if (!(is_partial && res.end > 0)) {
+                // the recursive parser's log lines, word for word
+                LOG_WRN("%s: unparsed %s output: %s\n", "common_chat_peg_parse",
+                        common_chat_format_name(parser_params.format), st.vm.text.substr(res.end).c_str());
+                LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n",
+                        "common_chat_peg_parse", common_chat_format_name(parser_params.format), st.vm.text.c_str());
+                throw std::runtime_error(std::string("The model produced output that does not match the expected ") +
+                                         common_chat_format_name(parser_params.format) + " format");
+            }
+            // what the mapper makes of a failed result, which has no nodes
+            st.scratch.role = "assistant";
+            st.scratch.content.clear();
+            st.scratch.content_parts.clear();
+            st.scratch.reasoning_content.clear();
+            st.mapper.assign_msg(st.scratch, common_chat_msg());
+            st.scratch.role = "assistant";
+            st.scratch.tool_name.clear();
+            st.scratch.tool_call_id.clear();
+            st.scratch.extra_json.clear();
+        } else if (parser_params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4 ||
+                   parser_params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
+            // these mappers read the AST by id, they get the one the recursive parser builds
+            common_peg_ast_arena    ast;
+            common_peg_parse_result pr;
+            st.vm.to_ast(arena, res, ast, pr);
+            common_chat_msg msg;
+            msg.role = "assistant";
+            if (parser_params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+                common_chat_peg_gemma4_mapper(msg).from_ast(ast, pr);
+            } else {
+                common_chat_peg_minimax_m3_mapper(msg).from_ast(ast, pr);
+            }
+            st.scratch = std::move(msg);
+        } else {
+            st.mapper.map(arena, st.vm, res, st.scratch);
+        }
+        g_chat_parser_stats.map_us = (double) (ggml_time_us() - t1);
+        use = true;
+    } catch (const std::exception & e) {
+        if (!g_chat_parser_verify) {
+            throw;
+        }
+        err = e.what();
+    }
+
+    if (g_chat_parser_verify) {
+        const size_t gp = parser_params.generation_prompt.size();
+        common_chat_input old_in;
+        old_in.text.assign(st.vm.text, gp, std::string::npos);
+        old_in.tokens.assign(st.vm.tokens.begin() + gp, st.vm.tokens.end());
+        common_chat_msg old_msg;
+        std::string     old_err;
+        try {
+            old_msg = common_chat_parse(old_in, is_partial, parser_params);
+        } catch (const std::exception & e) {
+            old_err = e.what();
+        }
+        static const common_chat_msg none;
+        chat_vm_compare(old_msg, old_err, err.empty() ? st.scratch : none, err, st.vm.text, is_partial, arena, st, flags);
+        {
+            std::lock_guard<std::mutex> lock(g_chat_vm_verify_counts.mutex);
+            auto & n = g_chat_vm_verify_counts.by_format[common_chat_format_name(parser_params.format)];
+            n.first++;
+            n.second += !is_partial;
+        }
+        if (!err.empty()) {
+            throw std::runtime_error(err);
+        }
+    }
+
+    if (use && !st.scratch.empty()) {
+        std::swap(result, st.scratch);
     }
     return result;
 }

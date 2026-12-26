@@ -464,9 +464,34 @@ struct common_chat_session_params {
     std::function<common_chat_input(const std::string &)> tokenize;
 };
 
+// the output parser's state of one session, see common_chat_session::feed(): kept in a pool so a session allocates
+// nothing once a state of the pool has served a message as long as this one
+struct common_chat_vm_state;
+
+class common_chat_vm_handle {
+  public:
+    common_chat_vm_handle() = default;
+    common_chat_vm_handle(const common_chat_vm_handle & other);
+    common_chat_vm_handle(common_chat_vm_handle && other) noexcept : p(other.p) { other.p = nullptr; }
+    common_chat_vm_handle & operator=(const common_chat_vm_handle & other);
+    common_chat_vm_handle & operator=(common_chat_vm_handle && other) noexcept;
+    ~common_chat_vm_handle();
+
+    common_chat_vm_state & acquire();
+    common_chat_vm_state * get() const { return p; }
+
+  private:
+    common_chat_vm_state * p = nullptr;
+};
+
 class common_chat_session {
   public:
     common_chat_session() { result.role = "assistant"; }
+    common_chat_session(const common_chat_session &)             = default;
+    common_chat_session(common_chat_session &&)                  = default;
+    common_chat_session & operator=(const common_chat_session &) = default;
+    common_chat_session & operator=(common_chat_session &&)      = default;
+    ~common_chat_session();
 
     common_chat_session(const common_chat_templates *        tmpls,
                         const llama_vocab *                  vocab,
@@ -523,7 +548,27 @@ class common_chat_session {
     common_chat_msg            result;
     bool                       templated = false;
     bool                       finished  = false;
+    common_chat_vm_handle      vm;
+
+    const common_chat_msg & feed_vm(const common_chat_input & chunk, bool is_partial);
 };
+
+// LLAMA_CHAT_PARSER: 0 (default) the recursive parser over the whole message per token, 1 the allocation-free
+// parser over the whole message, 2 the allocation-free parser resumed at its checkpoint.
+// LLAMA_CHAT_PARSER_VERIFY=1 also runs the recursive parser on every call and aborts on any difference.
+int  common_chat_parser_mode();
+void common_chat_parser_set_mode(int mode, bool verify);
+
+// what the last feed()/finish() of this thread did, for tests and benchmarks
+struct common_chat_parser_stats {
+    size_t input_bytes = 0;
+    size_t resume_pos  = 0; // input position the parser resumed at
+    size_t steps       = 0; // executor steps
+    size_t nodes       = 0;
+    double parse_us    = 0;
+    double map_us      = 0;
+};
+const common_chat_parser_stats & common_chat_parser_last_stats();
 
 // used by arg and server
 const char *            common_reasoning_format_name(common_reasoning_format format);

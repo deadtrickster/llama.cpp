@@ -104,6 +104,8 @@ add_library(${TARGET}
     ngram-mod.cpp
     ngram-mod.h
     peg-parser.cpp
+    peg-vm.cpp
+    peg-vm.h
     peg-parser.h
     preset.cpp
     preset.h
