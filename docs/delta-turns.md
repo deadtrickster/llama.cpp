@@ -1,17 +1,20 @@
-# Delta turns (client contract, draft)
+# Delta turns (client contract)
 
 A client continues a conversation by sending only the messages that are new since its previous
-request, plus the id of the previous response. The server keeps that conversation's rendered
-prompt, tokens and KV state in its cache tiers and prefills only the new tail. When the state is
-gone the server says so with a `409` and the client resends the full conversation.
+request, plus the id of the previous response. The server keeps that conversation's prompt tokens
+and a short window of its history, renders only the new messages, and prefills only them on top of
+the cached KV state. When the state is gone the server says so with a `409` and the client resends
+the full conversation.
 
-Off by default. The server enables it with `--delta-turns`. A client may send
-`previous_response_id` only to a server whose `GET /props` returns `"delta_turns": {"enabled": true}`.
-An older server ignores the field and would treat the tail as the whole conversation.
+Off by default. The server enables it with `--delta-turns` (`LLAMA_ARG_DELTA_TURNS=1`).
+`GET /props` returns `"delta_turns": {"enabled": true}` when it is on. A client sends
+`previous_response_id` only to a server that says so. A server built with this code but running
+without the flag answers a delta request with `409 resend_full` (reason `disabled`). An older server
+ignores the field and would treat the tail as the whole conversation.
 
 ## Request
 
-`POST /v1/chat/completions` (also `/chat/completions`, `/v1/responses` input as messages).
+`POST /v1/chat/completions` (or `/chat/completions`). `/v1/responses` is not covered yet.
 
 - `previous_response_id` - the `id` of the response the previous request produced (`chatcmpl-...`).
 - `conversation_hash` - lowercase hex SHA-256 of the previous request's body bytes, from byte 0
@@ -19,12 +22,13 @@ An older server ignores the field and would treat the tail as the whole conversa
   the `]` and everything after it are excluded). The previous request is the one that produced
   `previous_response_id`, whether it was a full body or a delta body.
 - `messages` - only the messages after the previous request's `messages`: the assistant reply
-  the client stored for `previous_response_id` (as the client will keep it in its history), then
-  the new user/tool messages. Must not be empty.
+  for `previous_response_id` as the client keeps it in its history, then the new user/tool
+  messages. Must not be empty.
 - Everything else (`model`, `tools`, `tool_choice`, `chat_template_kwargs`, `reasoning_effort`,
   sampling, `stream`) is sent as for a full request. Fields that change the rendered prompt
-  (`tools`, `chat_template_kwargs`, reasoning settings, template) must be the same as in the
-  previous request, otherwise the answer is `409 resend_full` with reason `params_changed`.
+  (`tools`, `tool_choice`, `chat_template_kwargs`, reasoning settings, `json_schema`, `grammar`)
+  must be the same as in the previous request, otherwise the answer is `409 resend_full`
+  (reason `params_changed`).
 - `n` must be 1.
 
 Bodies are byte-stable: stable fields first (`model`, `tools`, system), `messages` next, volatile
@@ -35,8 +39,8 @@ what it sent.
 
 - The response id is the existing `id` (`chatcmpl-...`): the `id` of every SSE chunk, or of the
   non-streamed body. Every response, full or delta, gets a state the next turn can refer to.
-- `delta_state` (extension field) - in the non-streamed body, and in the final SSE chunk (the one
-  that carries `finish_reason`). This is the one place to read it:
+- `delta_state` (extension field) is on the SSE chunk that carries `finish_reason` (not the
+  separate usage chunk), and on the non-streamed body. This is the one place to read it:
 
   ```json
   "delta_state": {
@@ -45,22 +49,27 @@ what it sent.
     "age_s": 0,
     "hit": "ram",
     "prefilled": 812,
-    "reused": 241337
+    "reused": 241337,
+    "host_ms": 3.1
   }
   ```
 
-  - `tier` - where the new response's state is now: `seat` | `ram` | `disk` | `gone`.
-  - `age_s` - seconds since that state was last written.
-  - `hit` - where this request found the previous state (`seat` | `ram` | `disk`), or `full`
-    for a request without `previous_response_id`.
+  - `response_id` - the id the next delta names; `null` when this response has no state to
+    continue from (then `tier` is `gone` and `reason` says why; the next turn is a full request).
+  - `tier` - where the new response's state is: `seat` | `ram` | `disk` | `peer` | `gone`.
+  - `age_s` - seconds since that state was last used.
+  - `hit` - where this request found the previous state (`seat` | `ram` | `disk` | `peer`), or
+    `full` for a request without `previous_response_id`.
   - `prefilled` / `reused` - prompt tokens computed / taken from the cache.
+  - `host_ms` - server time from receiving the body to queueing the prompt.
 
-- Headers mirror the lookup for the request, sent before the stream starts:
-  `x-llama-delta-hit: seat|ram|disk|full`. They do not carry the new state; use the body.
+- Headers, on every `200` answer of a server running `--delta-turns`, full or delta, sent before
+  the stream starts: `x-llama-delta-hit: seat|ram|disk|peer|full` and `x-llama-delta-host-ms`.
+  They do not carry the new state; use the body.
 
-- `GET /v1/delta/{response_id}` returns `{"response_id", "tier", "age_s", "n_tokens"}` without
-  touching the state, so a client can price the next turn before sending it (`tier: "gone"` with
-  `404` when unknown).
+- `GET /v1/delta/{response_id}` returns `{"response_id", "tier", "age_s", "n_tokens", "depth"}`
+  without touching the state, so a client can price the next turn before sending it. Unknown ids
+  answer `404` with `"tier": "gone"`.
 
 ## Errors
 
@@ -72,25 +81,48 @@ what it sent.
 
 `reason` is for logs; the client acts on `code` only:
 
-- `unknown_id` - the server never had this id, or has restarted.
-- `gone` - the state was evicted from every tier (seat, RAM, disk) or garbage collected.
-- `hash_mismatch` - `conversation_hash` does not match the stored hash for the id.
+- `unknown_id` - the server never had this id, evicted its record, or restarted.
+- `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected; the
+  deepest state found covers less than half of the previous prompt (`LLAMA_DELTA_MIN_REUSE`).
+- `hash_mismatch` - `conversation_hash` is missing or does not match.
 - `params_changed` - tools, template kwargs or reasoning settings differ from the previous request.
-- `template_unsafe` - this model's template does not render a tail the same way as the full
-  conversation (see below), or the tail holds something the delta path refuses (media under a
-  template that numbers images).
+- `prefix_changed` - the template renders the earlier messages differently once the new ones are
+  appended (reasoning dropped before the newest user turn, for example). The full request still
+  reuses the cache up to the point where the render changed.
+- `template_unsafe` - the template renders the new messages differently with a shorter history,
+  or the server does not tokenize chat prompts part by part (a projector loaded without
+  `LLAMA_SERVER_TOKEN_CACHE_MIB`, or `--chat-input-special`).
+- `media` - the tail holds images or audio; media go through the full path.
+- `render_error` - the template raised on the shortened history.
+- `verify_mismatch` - only with `LLAMA_DELTA_VERIFY=1`: the delta prompt differs from a full render.
+- `disabled` - the server runs without `--delta-turns`.
 
 No silent cold prefill: the server never rebuilds a delta request into a full one by itself.
 
 ## Retry rule
 
 On `409 resend_full`: resend once with the full conversation and without `previous_response_id`
-and `conversation_hash`. Never retry the delta. The full request pays a re-prefill (the client may
-say so). Its response carries a new id, so the following turn can be a delta again. Any other
-error is handled as for a full request.
+and `conversation_hash`. Never retry the delta. The full request pays a re-prefill only for what
+the cache no longer holds (the client may say so). Its response carries a new id, so the following
+turn can be a delta again. Any other error is handled as for a full request.
+
+## What the letibot client relies on
+
+`crates/provider/src/delta_turns.rs`:
+
+- `x-llama-delta-hit` is present on every `200` answer to a delta. When it is absent the client
+  treats the server as old, drops the stream, resends the full body and distrusts the door for
+  10 minutes.
+- It sends a delta only after a response whose final chunk carried `delta_state` with a non-null
+  `response_id`.
+- It acts on `error.code` only.
+- It caches `GET /props` for 10 s.
 
 ## Templates
 
-Delta-safe when the template renders the earlier messages of a conversation the same way after
-messages are appended, and the tail the same way with a shortened history. Status per fleet
-template is filled in by the tests in `tools/server/tests/unit/test_delta_turns.py`.
+The server renders the new messages after a window of the history: the leading system messages,
+the last user turn before the recent run, and the recent run (from one message before the last
+assistant message). A second render with one message less in the window must give the same tail,
+or the delta is refused. Token identity with the full path per fleet template is measured by
+`tests/test-delta-turns.cpp`; the results and the list of delta-safe templates are in the results
+file of the 2026-12-24 window (`results-delta-turns.md`).
