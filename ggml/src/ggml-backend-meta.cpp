@@ -1840,11 +1840,38 @@ static void ggml_backend_meta_buffer_ensure_tensor(ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_meta_buffer_init_tensor(tensor->buffer, tensor) == GGML_STATUS_SUCCESS);
 }
 
+// A shard slice holds no data of its own: each device's part is rows of the MIRRORED tensor it views. Outside the
+// meta backend (a split on another device copying it out) it is the whole view, read from or written to each
+// device's copy of that tensor; the split layout only describes how ops on the meta device divide the work.
+static bool ggml_meta_shard_full_view(const ggml_tensor * tensor, const ggml_backend_meta_split_state & split_state, size_t j,
+        ggml_tensor & full) {
+    if (split_state.axis < 0 || split_state.axis >= GGML_MAX_DIMS || tensor->view_src == nullptr ||
+            !ggml_backend_buffer_is_meta(tensor->view_src->buffer) || !ggml_meta_from_shard(tensor) ||
+            ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return false;
+    }
+    ggml_tensor * src = ggml_backend_meta_buffer_simple_tensor(tensor->view_src, j);
+    GGML_ASSERT(src != nullptr && src->data != nullptr);
+    full          = *tensor;
+    full.buffer   = src->buffer;
+    full.view_src = src;
+    full.extra    = src->extra;
+    full.data     = (char *) src->data + tensor->view_offs;
+    return true;
+}
+
 static void ggml_backend_meta_buffer_memset_tensor(
         ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state =
             ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (ggml_tensor full; ggml_meta_shard_full_view(tensor, split_state, 0, full)) {
+        for (size_t j = 0; j < n_bufs; j++) {
+            GGML_ASSERT(ggml_meta_shard_full_view(tensor, split_state, j, full));
+            ggml_backend_tensor_memset(&full, value, offset, size);
+        }
+        return;
+    }
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
 
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
@@ -1948,26 +1975,6 @@ static void ggml_backend_meta_buffer_memset_tensor(
             GGML_ABORT("fatal error");
         }
     }
-}
-
-// A shard slice holds no data of its own: each device's part is rows of the MIRRORED tensor it views. Outside the
-// meta backend (a split on another device copying it out) it is the whole view, read from or written to each
-// device's copy of that tensor; the split layout only describes how ops on the meta device divide the work.
-static bool ggml_meta_shard_full_view(const ggml_tensor * tensor, const ggml_backend_meta_split_state & split_state, size_t j,
-        ggml_tensor & full) {
-    if (split_state.axis < 0 || split_state.axis >= GGML_MAX_DIMS || tensor->view_src == nullptr ||
-            !ggml_backend_buffer_is_meta(tensor->view_src->buffer) || !ggml_meta_from_shard(tensor) ||
-            ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-        return false;
-    }
-    ggml_tensor * src = ggml_backend_meta_buffer_simple_tensor(tensor->view_src, j);
-    GGML_ASSERT(src != nullptr && src->data != nullptr);
-    full          = *tensor;
-    full.buffer   = src->buffer;
-    full.view_src = src;
-    full.extra    = src->extra;
-    full.data     = (char *) src->data + tensor->view_offs;
-    return true;
 }
 
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
