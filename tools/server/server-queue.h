@@ -6,6 +6,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <type_traits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -178,7 +179,13 @@ public:
     // ref: https://github.com/ggml-org/llama.cpp/pull/27041
     //
     // tasks declined by callback_new_task are put back in the queue once this returns
-    void yield_to_queue(std::function<void()> && work);
+    // work is called by reference, not wrapped in a std::function: a capturing lambda costs no allocation
+    template <typename F>
+    void yield_to_queue(F && work) {
+        yield_run(const_cast<void *>(static_cast<const void *>(&work)),
+                  [](void * w) { (*static_cast<std::remove_reference_t<F> *>(w))(); });
+    }
+    void yield_run(void * work, void (*fn)(void *));
 
     // for metrics
     // how many deferred tasks satisfy `pred`: the yield trigger asks for the ones a given seat could serve

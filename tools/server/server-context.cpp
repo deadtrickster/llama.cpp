@@ -3851,7 +3851,7 @@ private:
             // restores a seat that cannot speculate, and no prefill of it is cheap at the depth a spill is for
             prompt_cache->degrade_keep_draft = params_base.cache_degrade_keep_draft;
             prompt_cache->restore_yield    = [this](const std::function<void()> & work) {
-                queue_tasks.yield_to_queue(std::function<void()>(work));
+                queue_tasks.yield_to_queue(work);
             };
             // [mover] a read finished on the mover thread: wake the loop so it polls, pops the deferred task that
             // was waiting for it, and installs from the staging
@@ -16050,19 +16050,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
 
                 // receive subsequent results
-                bool timeout = false;
-                int64_t start_time = ggml_time_ms();
-                auto result = rd.next([&timeout, &start_time, sse_ping_interval, &effective_should_stop]() {
-                    if (effective_should_stop()) {
+                // one captured pointer, so the std::function next() takes holds the lambda inline instead of on the heap
+                struct wait_state {
+                    bool    timeout;
+                    int64_t start_time;
+                    int     ping_s;
+                    decltype(effective_should_stop) * should_stop;
+                } ws { false, ggml_time_ms(), sse_ping_interval, &effective_should_stop };
+                auto result = rd.next([&ws]() {
+                    if ((*ws.should_stop)()) {
                         return true; // should_stop condition met
-                    } else if (sse_ping_interval > 0 && ggml_time_ms() - start_time > (int64_t)sse_ping_interval * 1000) {
-                        timeout = true;
+                    } else if (ws.ping_s > 0 && ggml_time_ms() - ws.start_time > (int64_t)ws.ping_s * 1000) {
+                        ws.timeout = true;
                         return true; // timeout
                     }
                     return false;
                 });
 
-                if (timeout) {
+                if (ws.timeout) {
                     // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
                     SRV_DBG("%s", "sending SSE ping\n");
                     output = ":\n\n";
