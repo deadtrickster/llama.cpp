@@ -82,6 +82,33 @@ static std::string strip_created(const std::string & s) {
 
 static long g_n_chunks = 0;
 
+static long g_n_final_errors = 0;
+
+// tool call ids are random per stream
+static std::string strip_ids(const std::string & s) {
+    std::string out;
+    const std::string key = "\"id\":\"";
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s.compare(i, key.size(), key) == 0) {
+            size_t j = i + key.size();
+            while (j < s.size() && isalnum((unsigned char) s[j])) {
+                ++j;
+            }
+            if (j < s.size() && s[j] == '"' && j - (i + key.size()) == 32) {
+                out += key + "<id>\"";
+                i = j + 1;
+                continue;
+            }
+        }
+        out += s[i++];
+    }
+    return out;
+}
+
+// every chunk written, to compare the parser modes
+static std::vector<std::string> * g_capture = nullptr;
+
 // what the compared chunks covered, so a recorded set that stops exercising a field fails the test
 static const char * k_fields[] = { "\"reasoning_content\":", "\"content\":\"", "\"tool_calls\":", "\"arguments\":",
                                    "\"prompt_progress\":", "\"usage\":", "\"timings\":", "\"finish_reason\":\"tool_calls\"",
@@ -99,6 +126,9 @@ static void expect_same(server_task_result & r, const char * what) {
     if (strip_created(want) != strip_created(got)) {
         fprintf(stderr, "%s: bytes differ\n--- json path\n%s\n--- writer\n%s\n", what, want.c_str(), got.c_str());
         abort();
+    }
+    if (g_capture != nullptr) {
+        g_capture->push_back(strip_ids(strip_created(got)));
     }
     g_n_chunks += std::count(got.begin(), got.end(), '\n') / 2;
     for (size_t i = 0; i < sizeof(k_fields) / sizeof(k_fields[0]); ++i) {
@@ -149,6 +179,26 @@ static std::vector<recorded_stream> recorded() {
           "<parameter=offset>\n200\n</parameter>\n</function>\n</tool_call>" },
         { "qwen3-coder text only", "models/templates/Qwen3-Coder.jinja", false, "",
           "17 * 23 = 391. Done; nothing else to add {\"json\": [1, 2]} </tool_call> stays text." },
+        { "qwen3 reasoning with partial markers", "models/templates/Qwen-Qwen3-0.6B.jinja", true, k_tools,
+          "<think>\nmaybe </thin and </think nope, <tool_ca is not a call either\n</think>\n\n"
+          "answer with <tool_call nearly and </tool_call> stray" },
+        { "qwen3 tool call cut in its arguments", "models/templates/Qwen-Qwen3-0.6B.jinja", false, k_tools,
+          "Reading it.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"src/llama-con" },
+        { "qwen3-coder two calls, number and JSON parameters", "models/templates/Qwen3-Coder.jinja", false, k_tools,
+          "<tool_call>\n<function=bash>\n<parameter=command>\nls -la | head -n 3\n</parameter>\n"
+          "<parameter=timeout_s>\n2.5\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=edit>\n"
+          "<parameter=path>\na.txt\n</parameter>\n<parameter=old>\n{\"k\": [1, 2], 'q': True}\n</parameter>\n"
+          "<parameter=new>\nx\n</parameter>\n</function>\n</tool_call>" },
+        { "qwen3-coder long string parameter", "models/templates/Qwen3-Coder.jinja", false, k_tools,
+          "<tool_call>\n<function=edit>\n<parameter=path>\nsrc/main.cpp\n</parameter>\n<parameter=old>\nint x;\n"
+          "</parameter>\n<parameter=new>\nint main() {\n\tprintf(\"%d \\\\ %s\\n\", 1, \"\xc3\xa9t\xc3\xa9\");\n"
+          "\t// \xe2\x80\x94 a longer body so the value is escaped in pieces \xf0\x9f\x98\x80 </para not yet\n"
+          "\treturn 0;\n}\n</parameter>\n</function>\n</tool_call>" },
+        { "qwen3-coder bad bytes in a parameter", "models/templates/Qwen3-Coder.jinja", false, k_tools,
+          std::string("<tool_call>\n<function=bash>\n<parameter=command>\necho \xff\xfe and a cut \xe2\x82 euro and "
+                      "enough text after it to pass sixty-four bytes\n</parameter>\n</function>\n</tool_call>") },
+        { "hermes 2 pro tool call", "models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja", false,
+          k_tools, "<tool_call>\n{\"arguments\": {\"command\": \"make -j\"}, \"name\": \"bash\"}\n</tool_call>" },
     };
 }
 
@@ -247,7 +297,16 @@ static void run_stream(const recorded_stream & rs, size_t index, bool include_us
     f.n_prompt_tokens_cache = 8192;
     f.stop                  = stop;
     f.stats                 = make_stats(n_decoded);
-    f.update(state);
+    // output that does not parse fails the final result, the same way in every parser mode
+    try {
+        f.update(state);
+    } catch (const std::exception & e) {
+        if (g_capture != nullptr) {
+            g_capture->push_back(std::string("error: ") + e.what());
+        }
+        ++g_n_final_errors;
+        return;
+    }
     snprintf(what, sizeof(what), "%s, final", rs.name);
     expect_same(f, what);
 }
@@ -436,15 +495,35 @@ int main() {
     const auto streams = recorded();
     const stop_type stops[] = { STOP_TYPE_EOS, STOP_TYPE_LIMIT_TOKEN, STOP_TYPE_WORD };
     int n_runs = 0;
-    for (const auto & rs : streams) {
-        for (size_t index = 0; index < 2; ++index) {
-            for (int usage = 0; usage < 2; ++usage) {
-                run_stream(rs, index, usage == 1, stops[(index + usage) % 3], index == 1);
-                ++n_runs;
+    // every LLAMA_CHAT_PARSER mode writes the same bytes as the recursive parser
+    std::vector<std::string> by_mode[3];
+    for (int mode = 0; mode <= 2; ++mode) {
+        common_chat_parser_set_mode(mode, false);
+        g_capture = &by_mode[mode];
+        for (const auto & rs : streams) {
+            for (size_t index = 0; index < 2; ++index) {
+                for (int usage = 0; usage < 2; ++usage) {
+                    run_stream(rs, index, usage == 1, stops[(index + usage) % 3], index == 1);
+                    ++n_runs;
+                }
+            }
+        }
+        g_capture = nullptr;
+        if (mode > 0) {
+            assert(by_mode[mode].size() == by_mode[0].size());
+            for (size_t i = 0; i < by_mode[0].size(); ++i) {
+                if (by_mode[mode][i] != by_mode[0][i]) {
+                    fprintf(stderr, "parser mode %d, result %zu differs\n--- mode 0\n%s\n--- mode %d\n%s\n", mode, i,
+                            by_mode[0][i].c_str(), mode, by_mode[mode][i].c_str());
+                    abort();
+                }
             }
         }
     }
+    common_chat_parser_set_mode(0, false);
     printf("streams: %zu recorded generations, %d runs, %ld chunks identical to the JSON path\n", streams.size(), n_runs, g_n_chunks);
+    printf("parser modes 1 and 2: %zu results each, byte for byte those of mode 0 (%ld final results fail to parse, "
+           "in each mode)\n", by_mode[0].size(), g_n_final_errors / 3);
     for (size_t i = 0; i < sizeof(k_fields) / sizeof(k_fields[0]); ++i) {
         printf("  %-34s in %ld results\n", k_fields[i], g_field_hits[i]);
         // the writer never emits an escaped replacement character, only the raw one
