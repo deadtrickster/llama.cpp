@@ -478,7 +478,9 @@ struct common_chat_session_params {
     // tokenize the generation prompt when there is no vocab for testing
     std::function<common_chat_input(const std::string &)> tokenize;
 
-    bool message_spans = true; // find the user-turn starts (renders and tokenizes the prefixes); false leaves them empty
+    // find the user-turn starts (renders and tokenizes the prefixes); false leaves them empty, for a caller that
+    // finds or sets them itself
+    bool message_spans = true;
 };
 
 // the output parser's state of one session, see common_chat_session::feed(): kept in a pool so a session allocates
