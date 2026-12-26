@@ -1712,23 +1712,18 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 }
 
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
-    // set the inputs only for the active samplers in the current ubatch
-    std::unordered_set<llama_seq_id> active_samplers;
-    for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
-        if (ubatch->output[i]) {
-            llama_seq_id seq_id = ubatch->seq_id[i][0];
-            active_samplers.insert(seq_id);
-        }
-    }
-
-    for (auto seq_id : active_samplers) {
-        if (samplers.find(seq_id) == samplers.end()) {
+    // set the inputs only for the active samplers in the current ubatch: one with an output row in it
+    for (auto & [seq_id, sampler] : samplers) {
+        if (!sampler->iface->backend_set_input) {
             continue;
         }
 
-        auto & sampler = samplers[seq_id];
+        bool active = false;
+        for (uint32_t i = 0; i < ubatch->n_tokens && !active; i++) {
+            active = ubatch->output[i] && ubatch->seq_id[i][0] == seq_id;
+        }
 
-        if (sampler->iface->backend_set_input) {
+        if (active) {
             sampler->iface->backend_set_input(sampler);
         }
     }
