@@ -674,6 +674,8 @@ bool ingest_tokenize_tail(const llama_vocab * vocab, const ingest_conv & conv, c
 static constexpr uint32_t CHUNK = 4096;
 
 void ingest_request::begin(ingest_ring * r, uint64_t content_length, ingest_conv * c) {
+    // the slot's ring holds one body at a time: starting at 0 keeps its resident pages to the largest body seen
+    r->head = r->tail = 0;
     ring    = r;
     base    = r->head;
     size    = 0;
