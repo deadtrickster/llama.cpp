@@ -1512,8 +1512,8 @@ static void test_buf_pool(const std::string & dir) {
             const size_t c = cache_buf_pool::size_class(n);
             const size_t a = (size_t) cache_pack_store::align_up(n);
 
-            CHECK(c >= a && c - a <= a / 8 && c % cache_pack_store::ALIGN == 0,
-                  "size class %zu of %zu is not within 1/8 of the request", c, n);
+            CHECK(c >= a && c - a <= a / 16 && c % cache_pack_store::ALIGN == 0,
+                  "size class %zu of %zu is not within 1/16 of the request", c, n);
         }
     }
 

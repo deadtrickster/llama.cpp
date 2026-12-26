@@ -113,7 +113,8 @@ public:
     uint8_t * acquire(size_t cap, size_t & got);
     void      give_back(uint8_t * p, size_t cap);
 
-    // what a fresh allocation is rounded to: 8 steps per power of two, so a class is within 1/8 of any request in it
+    // what a fresh allocation is rounded to: 16 steps per power of two, so a class is within 1/16 of any request
+    // in it and the reuse rule always finds it
     static size_t size_class(size_t n);
 
     struct counters {
