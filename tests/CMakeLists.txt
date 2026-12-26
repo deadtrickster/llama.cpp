@@ -387,6 +387,18 @@ set_tests_properties(test-kpool-resize-qwen4exp PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
+# warm decode steps reuse their graph with every node in place, so a captured device graph replays
+llama_build(test-graph-replay.cpp)
+llama_test(
+    test-graph-replay
+    NAME test-graph-replay-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-graph-replay-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
 # the indexer cache is the one the top-k selection reads, so it stays f16 whatever -ctk asks for
 llama_build(test-indexer-type.cpp LINK llama llama-common)
 llama_test(
