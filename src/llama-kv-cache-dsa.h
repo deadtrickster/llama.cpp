@@ -120,7 +120,7 @@ public:
             llama_kv_cache_dsa * kv,
             slot_info_vec_t sinfos_base,
             slot_info_vec_t sinfos_ik,
-            std::vector<llama_ubatch> ubatches);
+            llama_ubatch_vec ubatches);
 
     virtual ~llama_kv_cache_dsa_context();
 
@@ -147,7 +147,7 @@ private:
     // the index of the next ubatch to process
     size_t i_next = 0;
 
-    std::vector<llama_ubatch> ubatches;
+    llama_ubatch_vec ubatches;
 
     const llama_memory_context_ptr ctx_mla;
     const llama_memory_context_ptr ctx_lid;

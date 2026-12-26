@@ -43,14 +43,15 @@ public:
     //   KV cells. for example, cell indices for each token, such that: token[i] -> goes to cells[idxs[i]]
     struct slot_info {
         // data for ggml_set_rows
-        using idx_vec_t = std::vector<uint32_t>;
+        // recycled (llama-recycle.h): a decode builds and drops a few of these
+        using idx_vec_t = std::vector<uint32_t, llama_recycle_allocator<uint32_t>>;
 
         // number of streams: ns = s1 - s0 + 1
         uint32_t s0;
         uint32_t s1;
 
-        std::vector<llama_seq_id> strm; // [ns]
-        std::vector<idx_vec_t>    idxs; // [ns]
+        std::vector<llama_seq_id, llama_recycle_allocator<llama_seq_id>> strm; // [ns]
+        std::vector<idx_vec_t, llama_recycle_allocator<idx_vec_t>>       idxs; // [ns]
 
         uint32_t head() const {
             GGML_ASSERT(idxs.size() == 1);
@@ -101,7 +102,7 @@ public:
         }
     };
 
-    using slot_info_vec_t = std::vector<slot_info>;
+    using slot_info_vec_t = std::vector<slot_info, llama_recycle_allocator<slot_info>>;
 
     // TODO: refactor the memory instances to not depend on `llama_model`
     //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
@@ -292,7 +293,7 @@ public:
 
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
-    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    slot_info_vec_t prepare(const llama_ubatch_vec & ubatches);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
@@ -537,7 +538,7 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
-            std::vector<llama_ubatch> ubatches);
+            llama_ubatch_vec ubatches);
 
     virtual ~llama_kv_cache_context();
 
@@ -633,7 +634,7 @@ private:
 
     slot_info_vec_t sinfos;
 
-    std::vector<llama_ubatch> ubatches;
+    llama_ubatch_vec ubatches;
 
     //
     // data needed for building the compute graph for the current ubatch:

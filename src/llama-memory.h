@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "llama-graph.h"
+#include "llama-recycle.h"
 
 #include <map>
 #include <initializer_list>
@@ -91,6 +92,10 @@ bool llama_memory_status_is_fail(llama_memory_status status);
 // the only method that should mutate the memory and the memory context is llama_memory_i::apply()
 struct llama_memory_context_i {
     virtual ~llama_memory_context_i() = default;
+
+    // one is made and dropped per decode, and per memory update: recycled, see llama-recycle.h
+    static void * operator new(size_t size) { return llama_recycle_alloc(size); }
+    static void   operator delete(void * ptr, size_t size) { llama_recycle_free(ptr, size); }
 
     // consume the current ubatch from the context and proceed to the next one
     // return false if we are done

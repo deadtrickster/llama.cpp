@@ -199,7 +199,7 @@ private:
     stale_pos_t mem_idx_stale = stale_pos_clean();
 
     // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
-    bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
+    bool kpool_shared_update(const llama_ubatch_vec & ubatches);
 
     bool kpool_shared = false; // kpool_n_max() is per sequence
     bool kpool_stale  = false;
@@ -242,7 +242,7 @@ public:
             llama_memory_hybrid_idx * mem,
                     slot_info_vec_t   sinfos_attn,
                     slot_info_vec_t   sinfos_idx,
-          std::vector<llama_ubatch>   ubatches);
+          llama_ubatch_vec   ubatches);
 
     ~llama_memory_hybrid_idx_context(); // Defined out of line because kpool_state is incomplete here.
 
