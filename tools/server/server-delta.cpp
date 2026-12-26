@@ -1,0 +1,634 @@
+#include "server-delta.h"
+
+#include "hash/hash.h"
+#include "log.h"
+
+#include <chrono>
+#include <functional>
+
+static int64_t delta_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+size_t server_delta_record::bytes() const {
+    size_t n = sizeof(*this) + id.size() + body_hash.size() + params_key.size() + seam.size();
+    if (tokens) {
+        n += tokens->size() * sizeof(llama_token);
+    }
+    // the windows are a few messages; their text is what costs
+    std::function<size_t(const json &)> text = [&](const json & v) -> size_t {
+        if (v.is_string()) {
+            return v.get<std::string>().size();
+        }
+        size_t s = 16;
+        if (v.is_array() || v.is_object()) {
+            for (const auto & e : v) {
+                s += text(e);
+            }
+        }
+        return s;
+    };
+    n += text(window) + text(history);
+    return n;
+}
+
+void server_delta_store::put(server_delta_record_ptr rec) {
+    const size_t cost = rec->bytes();
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = map.find(rec->id);
+    if (it != map.end()) {
+        bytes -= (*it->second)->bytes();
+        lru.erase(it->second);
+        map.erase(it);
+    }
+    lru.push_front(std::move(rec));
+    map[lru.front()->id] = lru.begin();
+    bytes += cost;
+    while (bytes > budget && lru.size() > 1) {
+        const auto & last = lru.back();
+        bytes -= last->bytes();
+        map.erase(last->id);
+        lru.pop_back();
+    }
+}
+
+server_delta_record_ptr server_delta_store::get(const std::string & id, bool touch) {
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = map.find(id);
+    if (it == map.end()) {
+        return nullptr;
+    }
+    if (touch) {
+        lru.splice(lru.begin(), lru, it->second);
+    }
+    return *it->second;
+}
+
+size_t server_delta_store::size() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return lru.size();
+}
+
+size_t server_delta_store::bytes_held() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return bytes;
+}
+
+//
+// body bytes
+//
+
+static size_t json_skip_ws(const std::string & s, size_t i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) {
+        i++;
+    }
+    return i;
+}
+
+static size_t json_skip_string(const std::string & s, size_t i) {
+    // s[i] == '"'
+    for (i++; i < s.size(); i++) {
+        if (s[i] == '\\') {
+            i++;
+        } else if (s[i] == '"') {
+            return i + 1;
+        }
+    }
+    return std::string::npos;
+}
+
+static size_t json_skip_value(const std::string & s, size_t i) {
+    if (i >= s.size()) {
+        return std::string::npos;
+    }
+    if (s[i] == '"') {
+        return json_skip_string(s, i);
+    }
+    if (s[i] == '{' || s[i] == '[') {
+        int depth = 0;
+        while (i < s.size()) {
+            const char c = s[i];
+            if (c == '"') {
+                i = json_skip_string(s, i);
+                if (i == std::string::npos) {
+                    return i;
+                }
+                continue;
+            }
+            if (c == '{' || c == '[') {
+                depth++;
+            } else if (c == '}' || c == ']') {
+                if (--depth == 0) {
+                    return i + 1;
+                }
+            }
+            i++;
+        }
+        return std::string::npos;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') {
+        i++;
+    }
+    return i;
+}
+
+size_t server_delta_array_end(const std::string & body, const char * key) {
+    const std::string want = std::string("\"") + key + "\"";
+    size_t i = json_skip_ws(body, 0);
+    if (i >= body.size() || body[i] != '{') {
+        return std::string::npos;
+    }
+    i++;
+    while (true) {
+        i = json_skip_ws(body, i);
+        if (i >= body.size() || body[i] != '"') {
+            return std::string::npos;
+        }
+        const size_t k_end = json_skip_string(body, i);
+        if (k_end == std::string::npos) {
+            return std::string::npos;
+        }
+        const bool match = body.compare(i, k_end - i, want) == 0;
+        i = json_skip_ws(body, k_end);
+        if (i >= body.size() || body[i] != ':') {
+            return std::string::npos;
+        }
+        i = json_skip_ws(body, i + 1);
+        if (match) {
+            if (i >= body.size() || body[i] != '[') {
+                return std::string::npos;
+            }
+            i++;
+            size_t last = std::string::npos;
+            while (true) {
+                i = json_skip_ws(body, i);
+                if (i >= body.size()) {
+                    return std::string::npos;
+                }
+                if (body[i] == ']') {
+                    return last;
+                }
+                const size_t e = json_skip_value(body, i);
+                if (e == std::string::npos) {
+                    return e;
+                }
+                last = e;
+                i = json_skip_ws(body, e);
+                if (i < body.size() && body[i] == ',') {
+                    i++;
+                }
+            }
+        }
+        i = json_skip_value(body, i);
+        if (i == std::string::npos) {
+            return i;
+        }
+        i = json_skip_ws(body, i);
+        if (i < body.size() && body[i] == ',') {
+            i++;
+            continue;
+        }
+        return std::string::npos;
+    }
+}
+
+std::string server_delta_body_hash(const std::string & body) {
+    const size_t end = server_delta_array_end(body, "messages");
+    if (end == std::string::npos) {
+        return "";
+    }
+    return hash_sha256_hex(body.data(), end);
+}
+
+std::string server_delta_params_key(const common_chat_templates_inputs & in) {
+    std::string s;
+    auto add = [&](const std::string & v) {
+        s += std::to_string(v.size());
+        s += ':';
+        s += v;
+    };
+    for (const auto & t : in.tools) {
+        add(t.name);
+        add(t.description);
+        add(t.parameters);
+        add(t.defer_loading ? "1" : "0");
+    }
+    add("|");
+    add(std::to_string((int) in.tool_choice.mode));
+    for (const auto & a : in.tool_choice.allowed) {
+        add(a);
+    }
+    add(in.grammar);
+    add(in.json_schema);
+    add(in.use_jinja ? "1" : "0");
+    add(in.prompt_hints ? "1" : "0");
+    add(in.parallel_tool_calls ? "1" : "0");
+    add(std::to_string((int) in.reasoning_format));
+    add(in.enable_thinking ? "1" : "0");
+    add(in.force_pure_content ? "1" : "0");
+    add(in.tool_grammar_lazy ? "1" : "0");
+    add(in.tool_none_strip ? "1" : "0");
+    add(in.add_bos ? "1" : "0");
+    add(in.add_eos ? "1" : "0");
+    for (const auto & [k, v] : in.chat_template_kwargs) {
+        add(k);
+        add(v);
+    }
+    return hash_sha256_hex(s.data(), s.size());
+}
+
+bool server_delta_has_media(const json & messages) {
+    for (const auto & m : messages) {
+        if (!m.is_object()) {
+            continue;
+        }
+        if (!m.contains("content") || !m.at("content").is_array()) {
+            continue;
+        }
+        for (const auto & p : m.at("content")) {
+            const std::string type = p.is_object() ? p.value("type", std::string()) : std::string();
+            if (type != "text" && type != "input_text" && type != "output_text") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::string delta_role(const json & m) {
+    return m.is_object() ? m.value("role", std::string()) : std::string();
+}
+
+server_delta_window server_delta_select_window(const json & msgs) {
+    server_delta_window w;
+    const size_t n = msgs.size();
+    size_t nh = 0;
+    while (nh < n && (delta_role(msgs[nh]) == "system" || delta_role(msgs[nh]) == "developer")) {
+        nh++;
+    }
+    size_t rs = nh;
+    for (size_t i = n; i-- > nh; ) {
+        if (delta_role(msgs[i]) == "assistant") {
+            rs = i;
+            break;
+        }
+    }
+    const size_t rs2 = rs > nh ? rs - 1 : rs;
+    size_t anchor = std::string::npos;
+    for (size_t i = rs2; i-- > nh; ) {
+        if (delta_role(msgs[i]) == "user") {
+            anchor = i;
+            break;
+        }
+    }
+    for (size_t i = 0; i < nh; i++) {
+        w.msgs.push_back(msgs[i]);
+    }
+    if (anchor != std::string::npos) {
+        w.msgs.push_back(msgs[anchor]);
+    }
+    for (size_t i = rs2; i < n; i++) {
+        w.msgs.push_back(msgs[i]);
+    }
+    w.n_keep = nh + (anchor != std::string::npos ? 1 : 0);
+    w.n_drop = rs - rs2;
+    return w;
+}
+
+//
+// renders
+//
+
+static common_chat_prompt delta_apply(const common_chat_templates * tmpls, const common_chat_templates_inputs & in) {
+    return common_chat_templates_apply(tmpls, in).prompt;
+}
+
+static bool starts_with(const std::string & s, const std::string & prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+// the parts of p from char pos on; a part cut by pos keeps its end
+static common_chat_prompt delta_prompt_from(const common_chat_prompt & p, size_t pos) {
+    common_chat_prompt out;
+    size_t at = 0;
+    for (const auto & part : p.parts) {
+        const size_t end = at + part.text.size();
+        if (end > pos) {
+            out.append(part.text.substr(pos > at ? pos - at : 0), part.mark);
+        }
+        at = end;
+    }
+    return out;
+}
+
+static bool delta_same_parts(const common_chat_prompt & a, const common_chat_prompt & b) {
+    if (a.parts.size() != b.parts.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.parts.size(); i++) {
+        if (a.parts[i].mark != b.parts[i].mark || a.parts[i].text != b.parts[i].text) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// cut the generation prompt (suffix) off the end of parts; the last part left is the seam
+static bool delta_cut_seam(
+        const std::vector<common_chat_prompt_part> & parts,
+        const std::vector<size_t> &                  ntok,
+        int32_t                                      base,
+        const std::string &                          suffix,
+        server_delta_record &                        rec) {
+    size_t total = 0;
+    for (const auto & p : parts) {
+        total += p.text.size();
+    }
+    if (suffix.size() >= total) {
+        return false;
+    }
+    const size_t cut = total - suffix.size();
+
+    size_t at = 0;
+    size_t k  = std::string::npos;
+    size_t start_k = 0;
+    for (size_t j = 0; j < parts.size(); j++) {
+        const size_t end = at + parts[j].text.size();
+        if (k == std::string::npos && at < cut && cut <= end) {
+            k = j;
+            start_k = at;
+        }
+        // the text after the cut must be the generation prompt
+        if (end > cut) {
+            const size_t from = cut > at ? cut - at : 0;
+            if (parts[j].text.compare(from, std::string::npos, suffix, (at + from) - cut, end - (at + from)) != 0) {
+                return false;
+            }
+        }
+        at = end;
+    }
+    if (k == std::string::npos) {
+        return false;
+    }
+
+    int32_t n = base;
+    for (size_t j = 0; j < k; j++) {
+        n += (int32_t) ntok[j];
+    }
+    rec.n_stable  = n;
+    rec.seam      = parts[k].text.substr(0, cut - start_k);
+    rec.seam_mark = parts[k].mark;
+    rec.n_seam    = cut - start_k == parts[k].text.size() ? (int32_t) ntok[k] : -1;
+    return true;
+}
+
+server_delta_record_ptr server_delta_record_full(
+        const llama_vocab *          vocab,
+        const common_chat_session &  session,
+        const json &                 messages,
+        const llama_tokens &         tokens,
+        const std::vector<size_t> &  part_ntok,
+        std::string &                why) {
+    if (!session.has_template() || session.templates() == nullptr) {
+        why = "no_template";
+        return nullptr;
+    }
+    const auto & in = session.templates_inputs();
+    if (!in.add_generation_prompt || in.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
+        why = "no_generation_prompt";
+        return nullptr;
+    }
+    if (server_delta_has_media(messages)) {
+        why = "media";
+        return nullptr;
+    }
+
+    auto win = server_delta_select_window(messages);
+
+    std::string suffix;
+    try {
+        common_chat_templates_inputs w_in = in;
+        w_in.messages = common_chat_msgs_parse_oaicompat(win.msgs);
+        const std::string gen = delta_apply(session.templates(), w_in).str();
+        w_in.add_generation_prompt = false;
+        const std::string nogen = delta_apply(session.templates(), w_in).str();
+        if (!starts_with(gen, nogen)) {
+            why = "prefix_changed";
+            return nullptr;
+        }
+        suffix = gen.substr(nogen.size());
+    } catch (const std::exception & e) {
+        why = std::string("render_error: ") + e.what();
+        return nullptr;
+    }
+
+    auto rec = std::make_shared<server_delta_record>();
+    const int32_t n_bos = llama_vocab_get_add_bos(vocab) ? 1 : 0;
+    if (!delta_cut_seam(session.prompt().parts, part_ntok, n_bos, suffix, *rec)) {
+        why = "generation_prompt_not_a_suffix";
+        return nullptr;
+    }
+    rec->params_key = server_delta_params_key(in);
+    rec->tokens     = std::make_shared<const llama_tokens>(tokens);
+    rec->window     = std::move(win.msgs);
+    rec->n_keep     = win.n_keep;
+    rec->n_drop     = win.n_drop;
+    rec->n_hist     = messages.size();
+    rec->spans      = session.message_spans();
+    rec->t_made_ms  = rec->t_used_ms = delta_now_ms();
+    return rec;
+}
+
+server_delta_compose server_delta_compose_prompt(
+        const llama_vocab *         vocab,
+        const server_delta_record & prev,
+        const common_chat_session & session,
+        const json &                tail) {
+    server_delta_compose out;
+    const int64_t t0 = ggml_time_us();
+
+    const auto * tmpls = session.templates();
+    const auto & in    = session.templates_inputs();
+    const size_t n_win = prev.window.size();
+    if (tmpls == nullptr || in.messages.size() != n_win + tail.size()) {
+        out.refuse = "render_error";
+        out.detail = "the session does not hold the window and the new messages";
+        return out;
+    }
+
+    const common_chat_prompt & full = session.prompt();
+    common_chat_prompt tail_p;
+    std::string        hist_s;
+    std::string        gen_suffix;
+    bool               can_record = false;
+    try {
+        const std::string full_s = full.str();
+
+        common_chat_templates_inputs w_in = in;
+        w_in.messages.resize(n_win);
+        w_in.add_generation_prompt  = false;
+        w_in.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+        hist_s = delta_apply(tmpls, w_in).str();
+        if (!starts_with(full_s, hist_s)) {
+            out.refuse = "prefix_changed";
+            out.detail = "the new messages change how the earlier ones render";
+            return out;
+        }
+        tail_p = delta_prompt_from(full, hist_s.size());
+
+        if (in.add_generation_prompt && in.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
+            common_chat_templates_inputs n_in = in;
+            n_in.add_generation_prompt = false;
+            const std::string nogen = delta_apply(tmpls, n_in).str();
+            if (starts_with(full_s, nogen) && nogen.size() >= hist_s.size()) {
+                gen_suffix = full_s.substr(nogen.size());
+                can_record = true;
+            }
+        }
+
+        // the same tail from a window one message shorter: a template that reads further back than the window
+        // renders it differently, and then the window is not enough
+        if (prev.n_drop > 0 && n_win > prev.n_keep + prev.n_drop) {
+            common_chat_templates_inputs c_in = in;
+            c_in.messages.erase(c_in.messages.begin() + prev.n_keep, c_in.messages.begin() + prev.n_keep + prev.n_drop);
+            const common_chat_prompt c_full = delta_apply(tmpls, c_in);
+            common_chat_templates_inputs c_w = c_in;
+            c_w.messages.resize(n_win - prev.n_drop);
+            c_w.add_generation_prompt  = false;
+            c_w.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+            const std::string c_hist = delta_apply(tmpls, c_w).str();
+            if (!starts_with(c_full.str(), c_hist) || !delta_same_parts(delta_prompt_from(c_full, c_hist.size()), tail_p)) {
+                out.refuse = "template_unsafe";
+                out.detail = "the new messages render differently with a shorter history";
+                return out;
+            }
+        }
+    } catch (const std::exception & e) {
+        out.refuse = "render_error";
+        out.detail = e.what();
+        return out;
+    }
+    const int64_t t1 = ggml_time_us();
+
+    // the prompt: the previous one up to the seam part, then the seam and the new parts as the full render splits them
+    const auto & prev_toks = *prev.tokens;
+    auto & toks = out.tokens;
+    toks.reserve(prev.n_stable + 4096);
+    toks.assign(prev_toks.begin(), prev_toks.begin() + prev.n_stable);
+
+    std::vector<common_chat_prompt_part> q;
+    std::vector<size_t>                  qn;
+    size_t first = 0;
+    if (!tail_p.parts.empty() && tail_p.parts[0].mark == prev.seam_mark) {
+        common_chat_prompt_part merged { prev.seam + tail_p.parts[0].text, prev.seam_mark };
+        auto t = tokenize_part_cached(vocab, merged.text, !merged.is_input());
+        toks.insert(toks.end(), t.begin(), t.end());
+        q.push_back(std::move(merged));
+        qn.push_back(t.size());
+        first = 1;
+        out.n_prefix = prev.n_stable;
+    } else {
+        common_chat_prompt_part seam { prev.seam, prev.seam_mark };
+        if (prev.n_seam >= 0) {
+            toks.insert(toks.end(), prev_toks.begin() + prev.n_stable, prev_toks.begin() + prev.n_stable + prev.n_seam);
+            qn.push_back(prev.n_seam);
+            out.n_prefix = prev.n_stable + prev.n_seam;
+        } else {
+            auto t = tokenize_part_cached(vocab, seam.text, !seam.is_input());
+            toks.insert(toks.end(), t.begin(), t.end());
+            qn.push_back(t.size());
+            out.n_prefix = prev.n_stable;
+        }
+        q.push_back(std::move(seam));
+    }
+    for (size_t j = first; j < tail_p.parts.size(); j++) {
+        const auto & p = tail_p.parts[j];
+        auto t = tokenize_part_cached(vocab, p.text, !p.is_input());
+        toks.insert(toks.end(), t.begin(), t.end());
+        q.push_back(p);
+        qn.push_back(t.size());
+    }
+    if (llama_vocab_get_add_eos(vocab)) {
+        toks.push_back(llama_vocab_eos(vocab));
+    }
+    const int64_t t2 = ggml_time_us();
+
+    // user-turn starts of the whole conversation: the history's from the previous record, the newest from the tail
+    common_chat_msg_spans spans = prev.spans;
+    {
+        int32_t first_user = spans.first_user_message_pos();
+        int32_t last_user  = spans.last_user_message_pos();
+        size_t  u = std::string::npos;
+        for (size_t i = tail.size(); i-- > 0; ) {
+            if (delta_role(tail[i]) == "user") {
+                u = i;
+                break;
+            }
+        }
+        if (u != std::string::npos) {
+            try {
+                common_chat_templates_inputs u_in = in;
+                u_in.messages.resize(n_win + u);
+                u_in.add_generation_prompt  = false;
+                u_in.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
+                const std::string before = delta_apply(tmpls, u_in).str();
+                if (before.size() >= hist_s.size()) {
+                    // chars into q: the seam, then the tail
+                    size_t  c   = prev.seam.size() + (before.size() - hist_s.size());
+                    int32_t pos = prev.n_stable;
+                    for (size_t j = 0; j < q.size(); j++) {
+                        if (c <= q[j].text.size()) {
+                            pos += c == q[j].text.size() ? (int32_t) qn[j]
+                                 : (int32_t) tokenize_part_cached(vocab, q[j].text.substr(0, c), !q[j].is_input()).size();
+                            break;
+                        }
+                        c   -= q[j].text.size();
+                        pos += (int32_t) qn[j];
+                    }
+                    last_user = pos;
+                    if (first_user < 0) {
+                        first_user = pos;
+                    }
+                }
+            } catch (const std::exception &) {
+                // the span is a placement hint, the prompt does not depend on it
+            }
+        }
+        spans.spans.clear();
+        if (first_user >= 0) {
+            spans.add(COMMON_CHAT_ROLE_USER, first_user, 0);
+        }
+        if (last_user >= 0) {
+            spans.add(COMMON_CHAT_ROLE_USER, last_user, 0);
+        }
+    }
+
+    out.spans         = spans;
+    out.t_render_ms   = (t1 - t0) / 1000.0;
+    out.t_tokenize_ms = (t2 - t1) / 1000.0;
+
+    if (!can_record) {
+        return out;
+    }
+
+    auto rec = std::make_shared<server_delta_record>();
+    if (!delta_cut_seam(q, qn, prev.n_stable, gen_suffix, *rec)) {
+        return out;
+    }
+    json hist = prev.window;
+    for (const auto & m : tail) {
+        hist.push_back(m);
+    }
+    auto win = server_delta_select_window(hist);
+    rec->params_key = prev.params_key;
+    rec->tokens     = std::make_shared<const llama_tokens>(toks);
+    rec->window     = std::move(win.msgs);
+    rec->n_keep     = win.n_keep;
+    rec->n_drop     = win.n_drop;
+    rec->n_hist     = prev.n_hist + tail.size();
+    rec->spans      = spans;
+    rec->t_made_ms  = rec->t_used_ms = delta_now_ms();
+    out.next = rec;
+    return out;
+}

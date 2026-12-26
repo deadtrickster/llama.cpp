@@ -361,6 +361,12 @@ void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, 
 bool         token_cache_enabled();
 llama_tokens tokenize_part_cached(const llama_vocab * vocab, const std::string & text, bool parse_special);
 
+// [delta] the text-only chat tokenization: each part on its own, BOS/EOS around the whole; part_ntok gets each part's count
+llama_tokens tokenize_chat_parts(const llama_vocab * vocab, const common_chat_prompt & prompt, std::vector<size_t> * part_ntok = nullptr);
+
+// [delta] whether tokenize_chat_prompt() takes the text-only path for this session, the one the delta path reproduces
+bool tokenize_chat_text_only(const mtmd_context * mctx, const common_chat_session & session, const std::vector<raw_buffer> & files, bool chat_input_special);
+
 // tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
 // only the session's media marker is replaced by files, other markers are normal text
 // see process_mtmd_prompt() for is_placeholder

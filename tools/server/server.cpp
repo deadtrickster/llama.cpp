@@ -259,6 +259,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
     // [probe] read-only warmth check, see docs/HARNESS-HINTS.md
     ctx_http.post("/v1/cache/probe",            ex_wrapper(routes.post_cache_probe));
+    // [delta] the state a response id names, docs/delta-turns.md
+    ctx_http.get ("/v1/delta/:response_id",     ex_wrapper(routes.get_delta_state));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
