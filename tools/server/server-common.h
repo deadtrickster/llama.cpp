@@ -260,6 +260,8 @@ public:
     const llama_tokens & get_tokens() const;
 
     llama_tokens get_text_tokens() const;
+    // the same into out, reusing its capacity: the per-step caller allocates nothing once out is large enough
+    void get_text_tokens(llama_tokens & out) const;
 
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);

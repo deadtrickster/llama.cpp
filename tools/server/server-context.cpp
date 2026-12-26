@@ -12116,7 +12116,7 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        slot.prompt.tokens.get_text_tokens(slot.spec_prompt);
 
                         const bool spec_reject = slot.use_spec_rejection();
 
