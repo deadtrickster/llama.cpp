@@ -3062,11 +3062,13 @@ static int ggml_cuda_try_fuse_shexp_tail(ggml_backend_cuda_context * cuda_ctx, g
     return 3;
 }
 
-// GGML_HIP_INDEXER_GATHER: GET_ROWS of the pooled keys -> (views) -> LIGHTNING_INDEXER reads the keys in place
+// GGML_HIP_INDEXER_GATHER: GET_ROWS of the pooled keys -> (views) -> LIGHTNING_INDEXER reads the keys in place.
+// =2 takes the f32 route only for prompts (more than 8 tokens): in place it wins on a prompt, and the copy is
+// faster for a decode or verify of a few rows.
 static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static const bool on = [] {
+    static const int on = [] {
         const char * e = getenv("GGML_HIP_INDEXER_GATHER");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr ? atoi(e) : 0;
     }();
     // GGML_HIP_INDEXER_GATHER_F16=1: also an f16 key cache, for up to 8 tokens (decode, verify, draft). The indexer
     // kernels widen f16 keys exactly and the tile kernel rounds f32 keys to f16, so the scores are the same
@@ -3078,7 +3080,7 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     if (!(on || on_f16) || gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32) {
         return 0;
     }
-    const bool src_f32 = on && gr->src[0]->type == GGML_TYPE_F32 && gr->src[0]->nb[0] == sizeof(float);
+    const bool src_f32 = on != 0 && gr->src[0]->type == GGML_TYPE_F32 && gr->src[0]->nb[0] == sizeof(float);
     const bool src_f16 = on_f16 && gr->src[0]->type == GGML_TYPE_F16 && gr->src[0]->nb[0] == sizeof(half);
     if (!(src_f32 || src_f16) ||
             gr->src[1]->type != GGML_TYPE_I32 || gr->src[1]->ne[1] != 1 || gr->src[0]->ne[2] != 1 || gr->src[0]->ne[3] != 1 ||
@@ -3096,7 +3098,8 @@ static int ggml_cuda_try_fuse_indexer_gather(ggml_backend_cuda_context * cuda_ct
     ggml_tensor * li = cgraph->nodes[j];
     const ggml_tensor * k = li->src[1];
     if (!(k->view_src == gr && k->view_offs == 0 && ggml_is_contiguous(k) && k->ne[0] == gr->ne[0] && k->ne[1] == 1 &&
-            k->ne[2] == gr->ne[1] && k->ne[3] == 1) || li->src[0]->ne[3] != 1 || (src_f16 && li->src[0]->ne[2] > 8)) {
+            k->ne[2] == gr->ne[1] && k->ne[3] == 1) || li->src[0]->ne[3] != 1 || (src_f16 && li->src[0]->ne[2] > 8) ||
+            (src_f32 && on == 2 && li->src[0]->ne[2] <= 8)) {
         return 0;
     }
     int idxs[8];
