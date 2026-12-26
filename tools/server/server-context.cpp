@@ -15364,6 +15364,19 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
+                // [delta] max_tokens 0 is a prefill-only turn: the prompt is in the cache and nothing is sampled
+                if (params_base.delta_turns && slot.n_predict_max == 0) {
+                    slot.i_batch = -1;
+                    slot.stats.update_prompt_last();
+                    slot.print_timings();
+                    send_final_response(slot);
+                    if (prompt_cache && (prompt_cache->wt_tokens > 0 || prompt_cache->write_at_reply_end)) {
+                        prompt_write_through_slot(slot, /*force*/ true, /*at_reply_end*/ true);
+                    }
+                    slot.release();
+                    return;
+                }
+
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.seq_id, slot.prompt.tokens.get_text_tokens());
                     common_speculative_set_prediction(spec.get(), slot.seq_id, slot.task->params.prediction);
@@ -16219,10 +16232,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     }
     // [delta] delta_state goes on the chunk that carries finish_reason, with what the prompt reused
     std::shared_ptr<json> delta_state = delta != nullptr ? delta->state : nullptr;
-    auto attach_delta_state = [delta_state](json & out, const server_task_result * r) {
+    auto delta_final = delta != nullptr ? delta->on_final : std::make_shared<std::function<void()>>();
+    auto attach_delta_state = [delta_state, delta_final](json & out, const server_task_result * r) {
         const auto * fin = dynamic_cast<const server_task_result_cmpl_final *>(r);
         if (delta_state == nullptr || fin == nullptr) {
             return;
+        }
+        if (*delta_final) {
+            (*delta_final)();
+            *delta_final = nullptr;
         }
         json st = *delta_state;
         st["prefilled"] = fin->n_prompt_tokens - fin->n_prompt_tokens_cache;
@@ -18749,7 +18767,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_chat_delta(const ser
         if (rec) {
             rec->id        = dreq.cmpl_id;
             rec->body_hash = server_delta_body_hash(raw);
-            delta_store->put(rec);
+            // the id is usable once the prompt is in the cache: a cancelled extension leaves the lineage where it was
+            *dreq.on_final = [store = delta_store.get(), rec]() { store->put(rec); };
         } else {
             SRV_DBG("[delta] %s gets no record: %s\n", dreq.cmpl_id.c_str(), why.c_str());
         }

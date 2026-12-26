@@ -198,6 +198,7 @@ int main(int argc, char ** argv) {
     uint32_t seed = 1;
     bool use_tools = true;
     bool single    = true;
+    bool shadow    = false; // prefill-only extensions: user summaries, no generation prompt
     bool reasoning = true;
     for (int i = 3; i < argc; i++) {
         const std::string a = argv[i];
@@ -211,6 +212,8 @@ int main(int argc, char ** argv) {
             kwargs_s = argv[++i];
         } else if (a == "--no-tools") {
             use_tools = false;
+        } else if (a == "--shadow") {
+            shadow = true;
         } else if (a == "--parts") {
             single = false;
         } else if (a == "--no-reasoning") {
@@ -280,6 +283,9 @@ int main(int argc, char ** argv) {
     if (!kwargs_s.empty()) {
         base["chat_template_kwargs"] = json::parse(kwargs_s);
     }
+    if (shadow) {
+        base["add_generation_prompt"] = false;
+    }
 
     // identity: every request of a growing conversation, delta against full
     int n_delta = 0, n_refused = 0, n_bad = 0;
@@ -341,6 +347,15 @@ int main(int argc, char ** argv) {
             }
             sent = history.size();
 
+            if (shadow) {
+                // the next compacted chunk: a summary, sometimes with an assistant acknowledgement
+                history.push_back(g.user(20 + g.pick(200)));
+                if (g.pick(3) == 0) {
+                    history.push_back({ { "role", "assistant" }, { "content", "Noted." } });
+                    history.push_back(g.user(10));
+                }
+                continue;
+            }
             // the reply, then the next tail: tool results, or a new user turn
             const bool final = g.tools.empty() || g.pick(4) == 0;
             json a = g.assistant(final);

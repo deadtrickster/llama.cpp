@@ -108,6 +108,32 @@ and `conversation_hash`. Never retry the delta. The full request pays a re-prefi
 the cache no longer holds (the client may say so). Its response carries a new id, so the following
 turn can be a delta again. Any other error is handled as for a full request.
 
+## Shadow lineage (background compaction)
+
+A client may keep a second, compacted lineage of a conversation and extend it in the background, then switch to
+it at compaction with a short tail.
+
+- Extension turns are prefill-only: `max_tokens: 0` and `add_generation_prompt: false`, as a full body or as a
+  delta on the lineage's previous id. The prompt is computed into the cache, nothing is sampled, and the answer
+  carries a new `id` and `delta_state` as any other turn (`completion_tokens: 0`). Without
+  `add_generation_prompt: false` the state ends in a generation prompt the next extension does not continue,
+  and a recurrent model then resumes from an earlier checkpoint.
+- Do not end an extension with an assistant message: the server reads a trailing assistant message as a reply
+  to continue (`continue_final_message`), and on the darwin template that request fails today. End it with the
+  chunk's user (or system) message.
+- Templates that write something after the last message (darwin's effort line follows the last non-assistant
+  message) re-render the end of the previous extension. With `--chat-input-special` (the default) the server
+  resumes at the special token before that point; with `--no-chat-input-special` such an extension is a
+  `409 prefix_changed`.
+- Send extensions with `x-llama-priority: batch`: interactive turns go first.
+- A cancelled extension (the client closes the connection, or the server stops it) gets no id: an id becomes
+  usable only when its prompt is in the cache. The lineage stays at its last complete extension; send the next
+  extension on that id.
+- Several lineages under one `X-Session-Id` coexist: ids are independent. The old lineage needs no pin and no
+  delete; it ages out through the normal cache eviction and record LRU, and a delta on it then answers `409`.
+- At compaction, send the short tail as a delta on the shadow's id with the request's normal `max_tokens` and
+  generation prompt. The prompt is token for token the one a full body of the compacted conversation renders.
+
 ## What the letibot client relies on
 
 `crates/provider/src/delta_turns.rs`:

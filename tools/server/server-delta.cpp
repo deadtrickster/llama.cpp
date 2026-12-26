@@ -372,10 +372,10 @@ static const std::vector<std::string> & delta_special_texts(const llama_vocab * 
 
 // the start of the last special token in text, npos when the last `window` chars hold none. A text cut there
 // tokenizes the same on both sides as whole: the tokenizer splits at special tokens before anything else
-static size_t delta_last_special(const llama_vocab * vocab, const std::string & text, size_t window = 1 << 16) {
+static size_t delta_last_special(const llama_vocab * vocab, std::string_view text, size_t window = 1 << 16) {
     size_t best = std::string::npos;
     const size_t lo = text.size() > window ? text.size() - window : 0;
-    const std::string_view tail = std::string_view(text).substr(lo);
+    const std::string_view tail = text.substr(lo);
     for (const auto & sp : delta_special_texts(vocab)) {
         const size_t at = tail.rfind(sp);
         if (at != std::string::npos && (best == std::string::npos || lo + at > best)) {
@@ -383,6 +383,52 @@ static size_t delta_last_special(const llama_vocab * vocab, const std::string & 
         }
     }
     return best;
+}
+
+// the starts of the last special tokens before `end`, nearest first, at most n
+static std::vector<size_t> delta_specials_before(const llama_vocab * vocab, std::string_view text, size_t end, size_t n,
+                                                 size_t window = 1 << 16) {
+    std::vector<size_t> out;
+    const size_t lo = end > window ? end - window : 0;
+    while (out.size() < n && end > lo) {
+        const size_t at = delta_last_special(vocab, text.substr(lo, end - lo), end - lo);
+        if (at == std::string::npos) {
+            break;
+        }
+        out.push_back(lo + at);
+        end = lo + at;
+    }
+    return out;
+}
+
+// single: seam and cuts of a text tokenized as one string, whose tokens up to its end number n_through_end, and
+// whose history ends at hist_end. Without a special token the text start is the only cut, when it is a clean one
+static bool delta_single_cuts(const llama_vocab * vocab, const std::string & text, size_t hist_end, int32_t n_through_end,
+                              bool start_is_clean, server_delta_record & rec) {
+    (void) start_is_clean;
+    std::vector<size_t> at = delta_specials_before(vocab, text, hist_end, 4);
+    if (at.empty()) {
+        return false; // a vocab without special tokens in the template: the seam is the whole text
+    }
+    // tokens from each cut to the end, nearest cut first: a cut is clean, so the counts add up segment by segment
+    std::vector<int32_t> after(at.size());
+    int32_t n = (int32_t) tokenize_part_cached(vocab, text.substr(at[0]), true).size();
+    after[0] = n;
+    for (size_t i = 1; i < at.size(); i++) {
+        n += (int32_t) tokenize_part_cached(vocab, text.substr(at[i], at[i - 1] - at[i]), true).size();
+        after[i] = n;
+    }
+    const size_t far = at.back();
+    rec.seam      = text.substr(far, hist_end - far);
+    rec.seam_mark = 0;
+    rec.n_seam    = -1;
+    rec.single    = true;
+    rec.cuts.clear();
+    for (size_t i = at.size(); i-- > 0; ) {
+        rec.cuts.emplace_back((int32_t) (at[i] - far), n_through_end - after[i]);
+    }
+    rec.n_stable = rec.cuts.back().second;
+    return rec.n_stable >= 0 && rec.cuts.front().second >= 0;
 }
 
 // cut the generation prompt (suffix) off the end of parts; the last part left is the seam. With single, the seam
@@ -394,7 +440,8 @@ static bool delta_cut_seam(
         const std::vector<size_t> *                  ntok,    // per-part token counts, or null to count from the end
         int32_t                                      base,    // tokens before parts[0] (with ntok), or after the last
         const std::string &                          suffix,  // part (without: the prompt's count without EOS)
-        server_delta_record &                        rec) {
+        server_delta_record &                        rec,
+        bool                                         start_clean = false) {
     size_t total = 0;
     for (const auto & p : parts) {
         total += p.text.size();
@@ -447,15 +494,12 @@ static bool delta_cut_seam(
     rec.seam      = parts[k].text.substr(0, cut - start_k);
     rec.seam_mark = parts[k].mark;
     rec.single    = single;
-    size_t c = std::string::npos;
-    if (single && parts[k].mark == 0) {
-        c = delta_last_special(vocab, rec.seam);
+    if (single && parts.size() == 1 && parts[k].mark == 0 &&
+        delta_single_cuts(vocab, parts[k].text, cut - start_k, n_through_k, start_clean, rec)) {
+        return true;
     }
-    if (c != std::string::npos && c > 0) {
-        rec.n_stable = n_through_k - (int32_t) tokenize_part_cached(vocab, parts[k].text.substr(c), true).size();
-        rec.seam     = rec.seam.substr(c);
-        rec.n_seam   = -1;
-    } else {
+    rec.cuts.clear();
+    {
         const int32_t n_k = count(k);
         rec.n_stable = n_through_k - n_k;
         rec.n_seam   = cut - start_k == parts[k].text.size() ? n_k : -1;
@@ -479,13 +523,14 @@ server_delta_record_ptr server_delta_record_full(
         return nullptr;
     }
     const auto & in = session.templates_inputs();
-    if (!in.add_generation_prompt || in.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
-        why = "no_generation_prompt";
+    if (in.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
+        why = "continuation";
         return nullptr;
     }
 
+    // without a generation prompt (a prefill-only extension) the history ends where the prompt ends
     std::string suffix;
-    try {
+    if (in.add_generation_prompt) try {
         common_chat_templates_inputs w_in = in;
         w_in.messages = common_chat_msgs_parse_oaicompat(win.msgs);
         const std::string gen = delta_apply(session.templates(), w_in).str();
@@ -610,29 +655,76 @@ server_delta_compose server_delta_compose_prompt(
     std::string        hist_s;
     std::string        gen_suffix;
     bool               can_record = false;
+    // where the new text starts in the window render, and what of the previous prompt goes before it
+    size_t      tail_start = 0;
+    std::string seam_text  = prev.seam;
+    int32_t     seam_base  = prev.n_stable;
+    int32_t     seam_ntok  = prev.n_seam;
+    size_t      cut_off    = 0; // single: the chosen cut, as an offset into prev.seam
+    std::string full_s;
+
+    // single: the deepest cut at or before the first character where the new render departs from the history's
+    // render. A template that rewrites the end of the last message (a trailer after the last non-assistant message)
+    // resumes at the special token before it
+    auto pick_cut = [&](const std::string & hist, const std::string & fulls, size_t & at, size_t & j) -> bool {
+        size_t d = 0;
+        while (d < hist.size() && d < fulls.size() && hist[d] == fulls[d]) {
+            d++;
+        }
+        for (size_t i = prev.cuts.size(); i-- > 0; ) {
+            // the window's render ends with the history text after this cut, and the new render keeps it up to the cut
+            const size_t n = prev.seam.size() - (size_t) prev.cuts[i].first;
+            if (hist.size() < n || hist.compare(hist.size() - n, n, prev.seam, prev.cuts[i].first, n) != 0) {
+                return false;
+            }
+            if (hist.size() - n <= d) {
+                at = hist.size() - n;
+                j  = i;
+                return true;
+            }
+        }
+        return false;
+    };
     try {
-        const std::string full_s = full.str();
+        full_s = full.str();
 
         common_chat_templates_inputs w_in = in;
         w_in.messages.resize(n_win);
         w_in.add_generation_prompt  = false;
         w_in.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
         hist_s = delta_apply(tmpls, w_in).str();
-        if (!starts_with(full_s, hist_s)) {
-            out.refuse = "prefix_changed";
-            out.detail = "the new messages change how the earlier ones render";
-            return out;
-        }
-        tail_p = delta_prompt_from(full, hist_s.size());
-        if (prev.single && !tail_p.parts.empty()) {
-            tail_p = common_chat_prompt(tail_p.str());
+        if (prev.single && !prev.cuts.empty()) {
+            size_t j = 0;
+            if (!pick_cut(hist_s, full_s, tail_start, j)) {
+                out.refuse = "prefix_changed";
+                out.detail = "the new messages change how the earlier ones render";
+                return out;
+            }
+            cut_off   = prev.cuts[j].first;
+            seam_text.clear();
+            seam_base = prev.cuts[j].second;
+            seam_ntok = 0;
+            tail_p = common_chat_prompt(full_s.substr(tail_start));
+        } else {
+            if (!starts_with(full_s, hist_s)) {
+                out.refuse = "prefix_changed";
+                out.detail = "the new messages change how the earlier ones render";
+                return out;
+            }
+            tail_start = hist_s.size();
+            tail_p = delta_prompt_from(full, hist_s.size());
+            if (prev.single && !tail_p.parts.empty()) {
+                tail_p = common_chat_prompt(tail_p.str());
+            }
         }
 
-        if (in.add_generation_prompt && in.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
+        if (!in.add_generation_prompt && in.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
+            can_record = true;
+        } else if (in.add_generation_prompt && in.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
             common_chat_templates_inputs n_in = in;
             n_in.add_generation_prompt = false;
             const std::string nogen = delta_apply(tmpls, n_in).str();
-            if (starts_with(full_s, nogen) && nogen.size() >= hist_s.size()) {
+            if (starts_with(full_s, nogen) && nogen.size() >= tail_start) {
                 gen_suffix = full_s.substr(nogen.size());
                 can_record = true;
             }
@@ -649,11 +741,21 @@ server_delta_compose server_delta_compose_prompt(
             c_w.add_generation_prompt  = false;
             c_w.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
             const std::string c_hist = delta_apply(tmpls, c_w).str();
-            common_chat_prompt c_tail = delta_prompt_from(c_full, c_hist.size());
-            if (prev.single && !c_tail.parts.empty()) {
-                c_tail = common_chat_prompt(c_tail.str());
+            const std::string c_full_s = c_full.str();
+            bool same = false;
+            if (prev.single && !prev.cuts.empty()) {
+                size_t c_at = 0, c_j = 0;
+                const size_t n = prev.seam.size() - cut_off;
+                same = pick_cut(c_hist, c_full_s, c_at, c_j) && c_hist.size() >= n && c_hist.size() - n <= c_at &&
+                       c_full_s.compare(c_hist.size() - n, std::string::npos, full_s, tail_start, std::string::npos) == 0;
+            } else {
+                common_chat_prompt c_tail = delta_prompt_from(c_full, c_hist.size());
+                if (prev.single && !c_tail.parts.empty()) {
+                    c_tail = common_chat_prompt(c_tail.str());
+                }
+                same = starts_with(c_full_s, c_hist) && delta_same_parts(c_tail, tail_p);
             }
-            if (!starts_with(c_full.str(), c_hist) || !delta_same_parts(c_tail, tail_p)) {
+            if (!same) {
                 out.refuse = "template_unsafe";
                 out.detail = "the new messages render differently with a shorter history";
                 return out;
@@ -669,31 +771,31 @@ server_delta_compose server_delta_compose_prompt(
     // the prompt: the previous one up to the seam part, then the seam and the new parts as the full render splits them
     const auto & prev_toks = *prev.tokens;
     auto & toks = out.tokens;
-    toks.reserve(prev.n_stable + 4096);
-    toks.assign(prev_toks.begin(), prev_toks.begin() + prev.n_stable);
+    toks.reserve(seam_base + 4096);
+    toks.assign(prev_toks.begin(), prev_toks.begin() + seam_base);
 
     std::vector<common_chat_prompt_part> q;
     std::vector<size_t>                  qn;
     size_t first = 0;
     if (!tail_p.parts.empty() && tail_p.parts[0].mark == prev.seam_mark) {
-        common_chat_prompt_part merged { prev.seam + tail_p.parts[0].text, prev.seam_mark };
+        common_chat_prompt_part merged { seam_text + tail_p.parts[0].text, prev.seam_mark };
         auto t = tokenize_part_cached(vocab, merged.text, !merged.is_input());
         toks.insert(toks.end(), t.begin(), t.end());
         q.push_back(std::move(merged));
         qn.push_back(t.size());
         first = 1;
-        out.n_prefix = prev.n_stable;
+        out.n_prefix = seam_base;
     } else {
-        common_chat_prompt_part seam { prev.seam, prev.seam_mark };
-        if (prev.n_seam >= 0) {
-            toks.insert(toks.end(), prev_toks.begin() + prev.n_stable, prev_toks.begin() + prev.n_stable + prev.n_seam);
-            qn.push_back(prev.n_seam);
-            out.n_prefix = prev.n_stable + prev.n_seam;
+        common_chat_prompt_part seam { seam_text, prev.seam_mark };
+        if (seam_ntok >= 0) {
+            toks.insert(toks.end(), prev_toks.begin() + seam_base, prev_toks.begin() + seam_base + seam_ntok);
+            qn.push_back(seam_ntok);
+            out.n_prefix = seam_base + seam_ntok;
         } else {
             auto t = tokenize_part_cached(vocab, seam.text, !seam.is_input());
             toks.insert(toks.end(), t.begin(), t.end());
             qn.push_back(t.size());
-            out.n_prefix = prev.n_stable;
+            out.n_prefix = seam_base;
         }
         q.push_back(std::move(seam));
     }
@@ -728,10 +830,10 @@ server_delta_compose server_delta_compose_prompt(
                 u_in.add_generation_prompt  = false;
                 u_in.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
                 const std::string before = delta_apply(tmpls, u_in).str();
-                if (before.size() >= hist_s.size()) {
+                if (before.size() >= tail_start) {
                     // chars into q: the seam, then the tail
-                    size_t  c   = prev.seam.size() + (before.size() - hist_s.size());
-                    int32_t pos = prev.n_stable;
+                    size_t  c   = seam_text.size() + (before.size() - tail_start);
+                    int32_t pos = seam_base;
                     for (size_t j = 0; j < q.size(); j++) {
                         if (c <= q[j].text.size()) {
                             pos += c == q[j].text.size() ? (int32_t) qn[j]
@@ -768,7 +870,7 @@ server_delta_compose server_delta_compose_prompt(
     }
 
     auto rec = std::make_shared<server_delta_record>();
-    if (!delta_cut_seam(vocab, prev.single, q, &qn, prev.n_stable, gen_suffix, *rec)) {
+    if (!delta_cut_seam(vocab, prev.single, q, &qn, seam_base, gen_suffix, *rec, /* start_clean */ prev.single)) {
         return out;
     }
     json hist = prev.window;
