@@ -1,0 +1,145 @@
+import json
+
+import pytest
+import requests
+
+from utils import *
+
+# [ingest] LLAMA_SERVER_INGEST: chat bodies through a fixed receive ring, matched by bytes against the previous
+# body of the same conversation (X-Session-Id). The matched prefix reuses the previous prompt's tokens; only the
+# tail is parsed, rendered and tokenized. LLAMA_SERVER_INGEST_VERIFY runs the old path on every hit and counts
+# any difference. Each test fails on a server without ingest: /ingest/stats is missing there.
+
+TOOLS = [
+    {"type": "function", "function": {"name": "read", "description": "Read a file.",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                                                     "required": ["path"]}}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a command.",
+                                      "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                                                     "required": ["command"]}}},
+]
+
+FILLER = ("the caravan crossed the desert counting wells and arguing about maps; water was rationed\n" * 60)
+
+
+def _turns(n):
+    msgs = [{"role": "system", "content": "You are a careful assistant.\n" + FILLER},
+            {"role": "user", "content": "Find the bug in src/main.c"}]
+    out = []
+    for t in range(n):
+        out.append([dict(m) for m in msgs])
+        if t % 4 == 3:
+            msgs.append({"role": "assistant", "reasoning_content": "thinking " * 50, "content": "Found it.\n" + FILLER})
+            msgs.append({"role": "user", "content": "And the next one? " + "x" * 300})
+        else:
+            cid = f"call_{t}"
+            msgs.append({"role": "assistant", "reasoning_content": "step " * 80 if t % 2 else "", "content": "",
+                         "tool_calls": [{"id": cid, "type": "function",
+                                         "function": {"name": "read", "arguments": json.dumps({"path": f"src/{t}.c"})}}]})
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": f"// file {t}\n" + FILLER})
+    return out
+
+
+def _body(msgs, max_tokens=1):
+    # letibot's byte-stable layout: fixed fields, then messages, then the per-request ones; compact JSON
+    b = {"model": "x", "tools": TOOLS, "messages": msgs, "temperature": 0, "max_tokens": max_tokens}
+    return json.dumps(b, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _server(ingest, verify=True, ring_mib=None):
+    s = ServerPreset.tinyllama2()
+    s.n_slots = 1
+    s.n_ctx = 16384
+    s.n_batch = 512
+    s.n_predict = 1
+    s.jinja = True
+    s.chat_template_file = "../../../models/templates/Qwen3.5-4B.jinja"
+    s.env = {"CUDA_VISIBLE_DEVICES": ""}
+    if ingest:
+        s.env["LLAMA_SERVER_INGEST"] = "1"
+        s.env["LLAMA_SERVER_INGEST_VERIFY"] = "1" if verify else "0"
+        if ring_mib is not None:
+            s.env["LLAMA_SERVER_INGEST_RING_MIB"] = str(ring_mib)
+    return s
+
+
+def _post(s, path, body, key=None):
+    h = {"Content-Type": "application/json"}
+    if key is not None:
+        h["X-Session-Id"] = key
+    r = requests.post(s.make_url(path), data=body, headers=h, timeout=120)
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, r.text
+
+
+def _stats(s):
+    r = requests.get(s.make_url("/ingest/stats"), timeout=10)
+    assert r.status_code == 200, "no ingest on this server"
+    return r.json()
+
+
+def _collect(s, key):
+    """status and token count of every turn, and of a few odd bodies, on both endpoints"""
+    out = []
+    for i, msgs in enumerate(_turns(9)):
+        body = _body(msgs)
+        out.append(("tok", i) + _post(s, "/v1/chat/completions/input_tokens", body, key))
+        st, res = _post(s, "/v1/chat/completions", body, key + "-chat")
+        out.append(("chat", i, st, res["usage"]["prompt_tokens"] if st == 200 else res))
+    good = _body(_turns(3)[-1])
+    for bad in [good[:-3], good[:-1] + b",}", good.replace(b'"Find', b'"Fi\\qnd'),
+                good.replace(b'"temperature":0', b'"temperature":01'), good + b"x",
+                good.replace(b'"messages":', b'"messag\\u0065s":')]:
+        st, res = _post(s, "/v1/chat/completions", bad, key + "-bad")
+        out.append(("bad", st, res["error"]["message"] if st != 200 else res["usage"]["prompt_tokens"]))
+    return out
+
+
+def test_ingest_same_tokens_and_errors_as_the_old_path():
+    old = _server(ingest=False)
+    old.start()
+    try:
+        ref = _collect(old, "conv")
+    finally:
+        old.stop()
+
+    new = _server(ingest=True)
+    new.start()
+    try:
+        got = _collect(new, "conv")
+        st = _stats(new)
+    finally:
+        new.stop()
+
+    assert got == ref
+    # every turn after the first of each conversation matched its prefix, and every hit was verified
+    assert st["hits"] >= 2 * 8 - 2, st
+    assert st["verify_fail"] == 0, st
+    assert st["verify_ok"] >= st["hits"], st
+
+
+def test_ingest_without_session_key_takes_the_full_path():
+    s = _server(ingest=True)
+    s.start()
+    try:
+        for msgs in _turns(4):
+            assert _post(s, "/v1/chat/completions/input_tokens", _body(msgs))[0] == 200
+        st = _stats(s)
+    finally:
+        s.stop()
+    assert st["hits"] == 0 and st["full"] == 4, st
+
+
+def test_ingest_refuses_a_body_larger_than_the_ring():
+    s = _server(ingest=True, ring_mib=1)
+    s.start()
+    try:
+        big = _body([{"role": "user", "content": "a" * (2 << 20)}])
+        st, res = _post(s, "/v1/chat/completions", big, "big")
+        assert st == 413, res
+        # a body that fits still works on the same connection pool
+        assert _post(s, "/v1/chat/completions/input_tokens", _body(_turns(2)[-1]), "small")[0] == 200
+    finally:
+        s.stop()
