@@ -1009,12 +1009,30 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
+#ifdef USE_CUDA_GRAPH
+    cuda_graph_spares = std::make_unique<ggml_cuda_graph_spares>();
+#endif
 }
 
 #ifdef USE_CUDA_GRAPH
+// GGML_CUDA_GRAPH_MAP_STATS=<n>: one line per n new map entries (how fast keys churn, and what the spares absorb)
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(ggml_cuda_graph_key key, int64_t time_now) {
     static const ggml_graph_cache_limits lim = ggml_graph_cache_limits_env();
-    return ggml_graph_cache_get(cuda_graphs, key, time_now, next_graph_eviction_time, last_graph_use_time, lim);
+    static const int64_t map_stats = ggml_graph_cache_env("GGML_CUDA_GRAPH_MAP_STATS", 0);
+    ggml_graph_cache_spares<decltype(cuda_graphs)> * spares = cuda_graph_spares.get();
+    ggml_cuda_graph * graph = ggml_graph_cache_get(cuda_graphs, key, time_now, next_graph_eviction_time, last_graph_use_time, lim, spares);
+    ggml_cuda_graph_spares & sp = *cuda_graph_spares;
+    if (map_stats > 0 && sp.n_created >= sp.n_logged + (size_t) map_stats) {
+        sp.n_logged = sp.n_created;
+        size_t n_unc = 0;
+        for (const auto & [k, g] : cuda_graphs) {
+            n_unc += g->instances.empty();
+        }
+        GGML_LOG_INFO("cuda-graph-map: dev %d, %zu entries (%zu uncaptured), %zu created, %zu evicted, node props %zu reused %zu allocated, "
+                "%zu spare buffers (%.1f MiB)\n", device, cuda_graphs.size(), n_unc, sp.n_created, sp.n_evicted, sp.n_reused,
+                sp.n_allocated, sp.bufs.size(), sp.bytes / 1048576.0);
+    }
+    return graph;
 }
 
 bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
@@ -2907,7 +2925,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
             ggml_cuda_graph_change_reasons()[graph->node_props.empty() ? "new" : "n_nodes"]++;
         }
         res = true;
-        graph->node_props.resize(cgraph->n_nodes);
+        cuda_ctx->cuda_graph_spares->resize(graph->node_props, cgraph->n_nodes);
     }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -3632,6 +3650,17 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, gg
 
     return graph->is_enabled();
 }
+
+// ggml_cuda_graph_set_enabled without creating an entry: graph_optimize sees the split before it is reordered, under
+// a key compute may never use
+static bool ggml_cuda_graph_enabled_peek(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph_key graph_key) {
+    if (cuda_ctx->cuda_graphs.find(graph_key) != cuda_ctx->cuda_graphs.end()) {
+        return ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    }
+    ggml_cuda_graph fresh;
+    fresh.disable_due_to_gpu_arch = ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA;
+    return fresh.is_enabled();
+}
 #endif // USE_CUDA_GRAPH
 
 // GGML_CUDA_GRAPH_STATS=<n>: how graphs of <= 8 rows ran (no graph, eager after a property change, capture, replay) and
@@ -3716,13 +3745,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    // a new graph that cannot be captured gets no entry: it would only push capturable ones out of the capped map
+    const bool graph_known = cuda_ctx->cuda_graphs.find(graph_key) != cuda_ctx->cuda_graphs.end();
+    const bool new_compatible = !graph_known && ggml_cuda_graph_check_compability(cgraph);
 
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    ggml_cuda_graph * graph = nullptr;
+    if (graph_known || new_compatible) {
+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+        graph = cuda_ctx->cuda_graph(graph_key);
+    }
+    if (graph && graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
-        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+        const bool graph_compatible = graph_reused || new_compatible || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
             stats_path = properties_changed ? 1 : 0;
@@ -4060,7 +4095,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph_key graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const bool use_cuda_graph = ggml_cuda_graph_enabled_peek(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);

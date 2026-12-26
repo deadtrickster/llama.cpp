@@ -3,6 +3,7 @@
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
 #include "common-context.cuh"
+#include "graph-cache.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -70,6 +71,12 @@ struct ggml_cuda_graph {
     }
 #endif
 };
+
+#ifdef USE_CUDA_GRAPH
+struct ggml_cuda_graph_spares : ggml_graph_cache_spares<decltype(ggml_backend_cuda_context::cuda_graphs)> {
+    size_t n_logged = 0; // n_created at the last GGML_CUDA_GRAPH_MAP_STATS line
+};
+#endif
 
 struct ggml_cuda_concurrent_event {
     std::vector<cudaEvent_t> join_events;

@@ -1281,6 +1281,10 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+// tensors in the first context chunk, each next chunk holds twice as many
+#define GGML_SCHED_CTX_CHUNK      64
+#define GGML_SCHED_MAX_CTX_CHUNKS 26
+
 struct ggml_backend_sched_split_input {
     struct ggml_tensor * tensor;
     struct ggml_tensor * copy; // copy of tensor when n_copies == 1, a host weight can have a copy in each split
@@ -1338,7 +1342,12 @@ struct ggml_backend_sched {
     int n_graph_inputs;
     int graph_inputs_capacity;
 
+    // the current chunk of ctx_chunks: the tensors a split adds (input copies, deps, scratch) go in chunks made as
+    // graphs need them and kept, so the context follows the largest graph seen rather than one split per node
     struct ggml_context * ctx;
+    struct ggml_context * ctx_chunks[GGML_SCHED_MAX_CTX_CHUNKS];
+    int n_ctx_chunks;
+    int cur_ctx_chunk;
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
@@ -1348,9 +1357,6 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
-
-    char * context_buffer;
-    size_t context_buffer_size;
 
     bool op_offload;
 
@@ -1362,7 +1368,7 @@ struct ggml_backend_sched {
     int graph_size;
     int prev_graph_size;
 
-    size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
+    size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies, grown with graph.size
     // entries of the id arrays written or zeroed so far: the capacity is ~61x the graph size and mostly never used,
     // so zeroing it up front made every scheduler resident at its worst case
     size_t node_ids_init;
@@ -1386,6 +1392,31 @@ struct ggml_backend_sched {
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
+
+// a context with room for one more tensor: the current chunk, else the next one, made on first use
+static struct ggml_context * ggml_backend_sched_ctx(ggml_backend_sched_t sched) {
+    const size_t per_tensor = ggml_tensor_overhead();
+    if (ggml_get_mem_size(sched->ctx) - ggml_used_mem(sched->ctx) >= per_tensor) {
+        return sched->ctx;
+    }
+    const int next = sched->cur_ctx_chunk + 1;
+    GGML_ASSERT(next < GGML_SCHED_MAX_CTX_CHUNKS);
+    if (next == sched->n_ctx_chunks) {
+        struct ggml_init_params params = {
+            /* .mem_size   = */ ((size_t) GGML_SCHED_CTX_CHUNK << next) * per_tensor,
+            /* .mem_buffer = */ NULL,
+            /* .no_alloc   = */ true,
+        };
+        sched->ctx_chunks[next] = ggml_init(params);
+        GGML_ASSERT(sched->ctx_chunks[next] != NULL);
+        sched->n_ctx_chunks++;
+    } else {
+        ggml_reset(sched->ctx_chunks[next]);
+    }
+    sched->cur_ctx_chunk = next;
+    sched->ctx = sched->ctx_chunks[next];
+    return sched->ctx;
+}
 
 static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split * split) {
     int new_cap = GGML_SCHED_MAX_SPLIT_INPUTS;
@@ -1635,18 +1666,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->n_graph_inputs = 0;
     sched->is_reset = false;
 
-    struct ggml_init_params params = {
-        /* .mem_size =   */ sched->context_buffer_size,
-        /* .mem_buffer = */ sched->context_buffer,
-        /* .no_alloc =   */ true
-    };
-
-    ggml_free(sched->ctx);
-
-    sched->ctx = ggml_init(params);
-    if (sched->ctx == NULL) {
-        GGML_ABORT("%s: failed to initialize context\n", __func__);
+    if (sched->n_ctx_chunks == 0) {
+        struct ggml_init_params params = {
+            /* .mem_size   = */ GGML_SCHED_CTX_CHUNK * ggml_tensor_overhead(),
+            /* .mem_buffer = */ NULL,
+            /* .no_alloc   = */ true,
+        };
+        sched->ctx_chunks[0] = ggml_init(params);
+        if (sched->ctx_chunks[0] == NULL) {
+            GGML_ABORT("%s: failed to initialize context\n", __func__);
+        }
+        sched->n_ctx_chunks = 1;
     }
+    ggml_reset(sched->ctx_chunks[0]);
+    sched->cur_ctx_chunk = 0;
+    sched->ctx = sched->ctx_chunks[0];
 
     graph->uid = ggml_graph_next_uid();
 
@@ -1973,7 +2007,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (new_copy) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
-                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(ggml_backend_sched_ctx(sched), src);
                             if (is_split_host_copy) {
                                 ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), src->name);
                             } else {
@@ -2037,7 +2071,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (c == sched->cur_copy) {
                         tensor_copy = leaf; // use the original tensor as the current copy
                     } else {
-                        tensor_copy = ggml_dup_tensor_layout(sched->ctx, leaf);
+                        tensor_copy = ggml_dup_tensor_layout(ggml_backend_sched_ctx(sched), leaf);
                         ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), leaf->name, c);
                     }
                     ggml_set_input(tensor_copy);
@@ -2070,13 +2104,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // this needs to happen before we make graph_copy, so they are in sync
     // TODO: this may create many small allocations in the scheduler, restructure to use a flat array
     struct optimize_state {
-        ggml_context * ctx;
+        ggml_backend_sched_t sched;
         // node -> tensors kept allocated until the node has been computed
         std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> alloc_deps;
         // node -> scratch tensors allocated before the node is computed
         std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> scratch;
     } opt_state;
-    opt_state.ctx = sched->ctx;
+    opt_state.sched = sched;
 
     struct ggml_backend_graph_optimize_params opt_params = {
         /* .add_alloc_dep = */ [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
@@ -2089,7 +2123,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         /* .add_scratch   = */ [](void * user_data, size_t nbytes, ggml_tensor * first, ggml_tensor * last) {
             auto & state = *(optimize_state *) user_data;
             GGML_ASSERT(nbytes > 0);
-            ggml_tensor * t = ggml_new_tensor_1d(state.ctx, GGML_TYPE_I8, (int64_t) nbytes);
+            ggml_tensor * t = ggml_new_tensor_1d(ggml_backend_sched_ctx(state.sched), GGML_TYPE_I8, (int64_t) nbytes);
             std::vector<ggml_tensor *> & first_scratch = state.scratch[first];
             ggml_format_name(t, "scratch-%zu (%s)", first_scratch.size(), first->name);
             first_scratch.push_back(t);
@@ -2140,6 +2174,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(sched->graph.nodes != NULL);
         GGML_ASSERT(sched->graph.leafs != NULL);
     }
+    // the ids are indexed like graph_copy's nodes and leafs; realloc keeps the previous ids below node_ids_init
+    if (sched->nodes_capacity < (size_t) graph_size) {
+        int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
+        for (int ** p : ids) {
+            *p = (int *) realloc(*p, graph_size * sizeof(int));
+            GGML_ASSERT(*p != NULL);
+        }
+        sched->nodes_capacity = graph_size;
+    }
     sched->graph.n_nodes = 0;
     sched->graph.n_leafs = 0;
 
@@ -2159,7 +2202,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, j);
 
             // add a dependency to the input source so that it is not freed before the copy is done
-            struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
+            struct ggml_tensor * input_dep = ggml_view_tensor(ggml_backend_sched_ctx(sched), input);
             input_dep->src[0] = input;
             sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[input_id];
             graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
@@ -2196,7 +2239,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             if (it != alloc_deps.end()) {
                 const std::vector<ggml_tensor *> & keep = it->second;
                 for (size_t k = 0; k < keep.size(); k += GGML_MAX_SRC) {
-                    struct ggml_tensor * dep = ggml_view_tensor(sched->ctx, keep[k]);
+                    struct ggml_tensor * dep = ggml_view_tensor(ggml_backend_sched_ctx(sched), keep[k]);
                     for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); s++) {
                         // a scratch tensor freed before it was allocated: its `last` comes before its `first`
                         GGML_ASSERT(scratch_pending.count(keep[k + s]) == 0 && "add_scratch: last is before first");
@@ -2622,7 +2665,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 }
 
 // the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and the backend ids of the previous graph are kept
-// the tensor copies are not kept, the ones created by the split live in the context buffer freed below
+// the tensor copies are not kept: the next split makes them again
 static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t graph_size) {
     struct ggml_hash_set hash_set = ggml_hash_set_new(graph_size);
 
@@ -2655,20 +2698,6 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
     sched->hv_tensor_backend_ids   = backend_ids;
     sched->hv_tensor_copies        = copies;
     sched->hv_tensor_requires_copy = requires_copy;
-
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
-    for (int ** p : ids) {
-        *p = (int *) realloc(*p, nodes_size * sizeof(int));
-        GGML_ASSERT(*p != NULL);
-    }
-    sched->nodes_capacity = nodes_size;
-
-    free(sched->context_buffer);
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
-    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
-    GGML_ASSERT(sched->context_buffer != NULL);
 }
 
 static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struct ggml_cgraph * graph) {
@@ -2676,7 +2705,7 @@ static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struc
     if (sched->hash_set.size >= n) {
         return;
     }
-    // the previous graph may still use the split inputs in the context buffer
+    // the previous graph may still read the tensor copies of the hash arrays replaced below
     // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
@@ -2758,7 +2787,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
-    ggml_free(sched->ctx);
+    for (int i = 0; i < sched->n_ctx_chunks; i++) {
+        ggml_free(sched->ctx_chunks[i]);
+    }
     ggml_hash_set_free(&sched->hash_set);
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
@@ -2772,7 +2803,6 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);
     free(sched->prev_leaf_backend_ids);
-    free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
     free(sched);

@@ -584,8 +584,8 @@ private:
     // speculative verify whose width varies re-allocates a kept graph instead of building a new one
     std::map<uint32_t, llama_graph_kept> gf_res_width;
     uint32_t gf_res_width_max = 0;
-    // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no cap. Each holds a scheduler and a graph
-    // result sized for the largest graph (~20-50 MiB of host RAM), and the keys keep growing with (n_outputs, n_tokens)
+    // LLAMA_GRAPH_WIDTH_CACHE_MAX: kept graphs per context, LRU, 0 = no cap. Each holds a scheduler sized by its
+    // graphs and a graph result; the default covers every key, as an evicted key rebuilds both
     size_t   gf_res_width_cap  = 0;
     uint64_t gf_res_width_tick = 0;
     void graph_width_evict_lru();
