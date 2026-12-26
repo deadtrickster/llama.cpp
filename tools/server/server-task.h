@@ -450,6 +450,14 @@ struct server_task_result {
         // only used by server_task_result_cmpl_*
     }
     virtual json to_json() = 0;
+
+    // [sse] appends the OpenAI chat stream events of this result to out, the bytes format_oai_sse(to_json()) gives,
+    // without building JSON. False when the result needs the JSON path (another format, logprobs, verbose)
+    virtual bool write_sse_oaicompat_chat(std::string & out) {
+        (void) out;
+        return false;
+    }
+
     virtual ~server_task_result() = default;
     virtual server_task_result * clone() const {
         GGML_ABORT("not implemented for this task type");
@@ -559,6 +567,8 @@ struct server_task_result_cmpl_final : server_task_result {
     json to_json_anthropic();
 
     json to_json_anthropic_stream();
+
+    bool write_sse_oaicompat_chat(std::string & out) override;
 };
 
 struct server_task_result_cmpl_partial : server_task_result {
@@ -620,6 +630,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     json to_json_oaicompat_asr();
 
     json to_json_anthropic();
+
+    bool write_sse_oaicompat_chat(std::string & out) override;
 };
 
 struct server_task_result_embd : server_task_result {

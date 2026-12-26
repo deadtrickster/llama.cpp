@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "build-info.h"
+#include "json-writer.h"
 #include "server-chat.h"
 #include "chat.h"
 #include "common.h"
@@ -2014,4 +2015,179 @@ json server_task_result_get_lora::to_json() {
 
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
+}
+
+//
+// [sse] OpenAI chat stream events written straight into the stream's buffer. Each writer mirrors the JSON its
+// to_json_oaicompat_chat*() builds, key for key and in the same order, so the bytes are the same
+//
+
+static void sse_write_stats(common_json_writer & w, const server_slot_stats & st) {
+    w.raw("{").key("cache_n").u64(st.n_prompt_cached);
+    w.raw(",").key("prompt_n").u64(st.n_prompt_processed);
+    w.raw(",").key("prompt_ms").f64(st.t_prompt_ms());
+    w.raw(",").key("prompt_per_token_ms").f64(st.t_prompt_per_token_ms());
+    w.raw(",").key("prompt_per_second").f64(st.n_prompt_tps());
+    w.raw(",").key("predicted_n").u64(st.n_gen);
+    w.raw(",").key("predicted_ms").f64(st.t_gen_ms());
+    w.raw(",").key("predicted_per_token_ms").f64(st.t_gen_per_token_ms());
+    w.raw(",").key("predicted_per_second").f64(st.n_gen_tps());
+    if (st.n_draft_tokens > 0) {
+        w.raw(",").key("draft_n").u64(st.n_draft_tokens);
+        w.raw(",").key("draft_n_accepted").u64(st.n_draft_accepted);
+    }
+    if (st.n_draft_grammar > 0) {
+        w.raw(",").key("draft_n_grammar").u64(st.n_draft_grammar);
+    }
+    w.raw("}");
+}
+
+static void sse_write_progress(common_json_writer & w, const result_prompt_progress & p) {
+    w.raw("{").key("total").i64(p.total);
+    w.raw(",").key("cache").i64(p.cache);
+    w.raw(",").key("processed").i64(p.processed);
+    w.raw(",").key("time_ms").i64(p.time_ms);
+    w.raw("}");
+}
+
+// server_chat_msg_diff_to_json_oaicompat()
+static void sse_write_diff(common_json_writer & w, const common_chat_msg_diff & diff) {
+    bool any = false;
+    const auto sep = [&]() {
+        if (any) {
+            w.raw(",");
+        }
+        any = true;
+    };
+    w.raw("{");
+    if (!diff.reasoning_content_delta.empty()) {
+        sep();
+        w.key("reasoning_content").str(diff.reasoning_content_delta);
+    }
+    if (!diff.content_delta.empty()) {
+        sep();
+        w.key("content").str(diff.content_delta);
+    }
+    if (diff.tool_call_index != std::string::npos) {
+        sep();
+        w.key("tool_calls").raw("[{").key("index").u64(diff.tool_call_index);
+        if (!diff.tool_call_delta.id.empty()) {
+            w.raw(",").key("id").str(diff.tool_call_delta.id);
+            w.raw(",").key("type").raw("\"function\"");
+        }
+        const auto & name = diff.tool_call_delta.name;
+        const auto & args = diff.tool_call_delta.arguments;
+        if (!name.empty() || !args.empty()) {
+            w.raw(",").key("function").raw("{");
+            if (!name.empty()) {
+                w.key("name").str(name);
+            }
+            if (!args.empty()) {
+                if (!name.empty()) {
+                    w.raw(",");
+                }
+                w.key("arguments").str(args);
+            }
+            w.raw("}");
+        }
+        w.raw("}]");
+    }
+    w.raw("}");
+}
+
+// the fields after "choices" that every chunk carries
+static void sse_write_chunk_tail(common_json_writer & w, std::time_t t, const std::string & id, const std::string & model) {
+    w.raw(",").key("created").i64((int64_t) t);
+    w.raw(",").key("id").str(id);
+    w.raw(",").key("model").str(model);
+    w.raw(",").key("system_fingerprint").str(llama_build_info());
+    w.raw(",").key("object").raw("\"chat.completion.chunk\"");
+}
+
+bool server_task_result_cmpl_partial::write_sse_oaicompat_chat(std::string & out) {
+    GGML_ASSERT(is_updated && "update() must be called before write_sse_oaicompat_chat()");
+    if (is_begin || res_type != TASK_RESPONSE_TYPE_OAI_CHAT || !prob_output.probs.empty()) {
+        return false;
+    }
+
+    const bool        first = n_decoded == 1;
+    const std::time_t t     = std::time(0);
+
+    const size_t n_chunks = (first || is_progress ? 1 : 0) + oaicompat_msg_diffs.size();
+
+    common_json_writer w(out);
+    for (size_t k = 0; k < n_chunks; ++k) {
+        w.raw("data: {").key("choices").raw("[{").key("finish_reason").null();
+        w.raw(",").key("index").u64(index);
+        w.raw(",").key("delta");
+        if (k == 0 && (first || is_progress)) {
+            // the initial update OpenAI clients expect
+            w.raw("{").key("role").raw("\"assistant\"").raw(",").key("content").null().raw("}");
+        } else {
+            sse_write_diff(w, oaicompat_msg_diffs[k - (first || is_progress ? 1 : 0)]);
+        }
+        w.raw("}]");
+        sse_write_chunk_tail(w, t, oaicompat_cmpl_id, oaicompat_model);
+        if (k + 1 == n_chunks) {
+            if (stats.is_set()) {
+                w.raw(",").key("timings");
+                sse_write_stats(w, stats);
+            }
+            if (is_progress) {
+                w.raw(",").key("prompt_progress");
+                sse_write_progress(w, progress);
+            }
+        }
+        w.raw("}\n\n");
+    }
+
+    return true;
+}
+
+bool server_task_result_cmpl_final::write_sse_oaicompat_chat(std::string & out) {
+    GGML_ASSERT(is_updated && "update() must be called before write_sse_oaicompat_chat()");
+    if (res_type != TASK_RESPONSE_TYPE_OAI_CHAT || !stream || verbose) {
+        return false;
+    }
+
+    const std::time_t t = std::time(0);
+    const char * finish_reason = "length";
+    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+        finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
+    }
+
+    common_json_writer w(out);
+    for (const auto & diff : oaicompat_msg_diffs) {
+        w.raw("data: {").key("choices").raw("[{").key("finish_reason").null();
+        w.raw(",").key("index").u64(index);
+        w.raw(",").key("delta");
+        sse_write_diff(w, diff);
+        w.raw("}]");
+        sse_write_chunk_tail(w, t, oaicompat_cmpl_id, oaicompat_model);
+        w.raw("}\n\n");
+    }
+
+    w.raw("data: {").key("choices").raw("[{").key("finish_reason").str(finish_reason);
+    w.raw(",").key("index").u64(index);
+    w.raw(",").key("delta").raw("{}");
+    w.raw("}]");
+    sse_write_chunk_tail(w, t, oaicompat_cmpl_id, oaicompat_model);
+    if (include_usage) {
+        // OpenAI ends with an empty `choices` chunk that carries the usage
+        w.raw("}\n\n");
+        w.raw("data: {").key("choices").raw("[]");
+        sse_write_chunk_tail(w, t, oaicompat_cmpl_id, oaicompat_model);
+        w.raw(",").key("usage").raw("{").key("completion_tokens").i64(n_decoded);
+        w.raw(",").key("prompt_tokens").i64(n_prompt_tokens);
+        w.raw(",").key("total_tokens").i64(n_decoded + n_prompt_tokens);
+        w.raw(",").key("prompt_tokens_details").raw("{").key("cached_tokens").i64(n_prompt_tokens_cache).raw("}");
+        w.raw("}");
+    }
+    if (stats.is_set()) {
+        w.raw(",").key("timings");
+        sse_write_stats(w, stats);
+    }
+    w.raw("}\n\n");
+
+    return true;
 }

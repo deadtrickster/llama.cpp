@@ -1,0 +1,360 @@
+// golden test of the OpenAI chat stream writer: for recorded generations (reasoning, content, tool calls, bad UTF-8,
+// several choices) fed token by token through the server's request parsing and result state, every chunk written by
+// write_sse_oaicompat_chat() must be byte for byte what format_oai_sse(to_json()) gives, progress and usage included.
+// Also the JSON writer against common_json::dump_safe() on random strings and numbers, and no allocation per chunk.
+
+#if defined(NDEBUG)
+#    undef NDEBUG
+#endif
+
+#include "server-common.h"
+#include "server-chat.h"
+#include "server-task.h"
+
+#include "chat.h"
+#include "json-writer.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <new>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static long g_n_alloc  = 0;
+static bool g_counting = false;
+
+static void * counted_alloc(size_t n) {
+    if (g_counting) {
+        ++g_n_alloc;
+    }
+    void * p = std::malloc(n ? n : 1);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+void * operator new(size_t n) { return counted_alloc(n); }
+void * operator new[](size_t n) { return counted_alloc(n); }
+void * operator new(size_t n, const std::nothrow_t &) noexcept { try { return counted_alloc(n); } catch (...) { return nullptr; } }
+void * operator new[](size_t n, const std::nothrow_t &) noexcept { try { return counted_alloc(n); } catch (...) { return nullptr; } }
+void operator delete(void * p) noexcept { std::free(p); }
+void operator delete[](void * p) noexcept { std::free(p); }
+void operator delete(void * p, size_t) noexcept { std::free(p); }
+void operator delete[](void * p, size_t) noexcept { std::free(p); }
+
+static std::string read_file(const std::string & path) {
+    std::ifstream f(path);
+    assert(f.good());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// the clock can tick between the two calls, so "created" is compared without its value
+static std::string strip_created(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    const std::string key = "\"created\":";
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s.compare(i, key.size(), key) == 0) {
+            out += key;
+            i += key.size();
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                ++i;
+            }
+            out += '0';
+            continue;
+        }
+        out += s[i++];
+    }
+    return out;
+}
+
+static long g_n_chunks = 0;
+
+// what the compared chunks covered, so a recorded set that stops exercising a field fails the test
+static const char * k_fields[] = { "\"reasoning_content\":", "\"content\":\"", "\"tool_calls\":", "\"arguments\":",
+                                   "\"prompt_progress\":", "\"usage\":", "\"timings\":", "\"finish_reason\":\"tool_calls\"",
+                                   "\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"", "\\ufffd", "\xef\xbf\xbd",
+                                   "\\u0001", "\"index\":1" };
+static long g_field_hits[sizeof(k_fields) / sizeof(k_fields[0])] = {};
+
+static void expect_same(server_task_result & r, const char * what) {
+    std::string got;
+    if (!r.write_sse_oaicompat_chat(got)) {
+        fprintf(stderr, "%s: the writer refused a result it should take\n", what);
+        abort();
+    }
+    const std::string want = format_oai_sse(r.to_json());
+    if (strip_created(want) != strip_created(got)) {
+        fprintf(stderr, "%s: bytes differ\n--- json path\n%s\n--- writer\n%s\n", what, want.c_str(), got.c_str());
+        abort();
+    }
+    g_n_chunks += std::count(got.begin(), got.end(), '\n') / 2;
+    for (size_t i = 0; i < sizeof(k_fields) / sizeof(k_fields[0]); ++i) {
+        g_field_hits[i] += got.find(k_fields[i]) != std::string::npos;
+    }
+}
+
+// a recorded generation: the template it came from, the request's tools and the model's raw text
+struct recorded_stream {
+    const char * name;
+    const char * tmpl;
+    bool         thinking;
+    const char * tools;  // JSON array, may be empty
+    std::string  text;
+};
+
+static const char * k_tools = R"([
+  {"type": "function", "function": {"name": "read", "description": "Read a file",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"},
+                   "limit": {"type": "integer"}}, "required": ["path"]}}},
+  {"type": "function", "function": {"name": "bash", "description": "Run a command",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "number"}},
+                   "required": ["command"]}}},
+  {"type": "function", "function": {"name": "edit", "description": "Replace text",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"},
+                   "new": {"type": "string"}}, "required": ["path", "old", "new"]}}}
+])";
+
+static std::vector<recorded_stream> recorded() {
+    return {
+        { "qwen3 reasoning and text", "models/templates/Qwen-Qwen3-0.6B.jinja", true, "",
+          "<think>\nOkay, the user wants a haiku about memory allocators. Let me count syllables: \"free lists\" "
+          "is two, \"arena\" three.\n</think>\n\nFree lists drift and fold,\narenas hold what we forget,\n"
+          "malloc dreams in heaps." },
+        { "qwen3 reasoning then a tool call", "models/templates/Qwen-Qwen3-0.6B.jinja", true, k_tools,
+          "<think>\nI need README.md, so call read with the path.\n</think>\n\n"
+          "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"README.md\", \"limit\": 40}}\n</tool_call>" },
+        { "qwen3 two tool calls, escapes and unicode", "models/templates/Qwen-Qwen3-0.6B.jinja", false, k_tools,
+          "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"grep -rn \\\"TODO\\\" src/ | head\\n\", "
+          "\"timeout_s\": 2.5}}\n</tool_call>\n<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"path\": "
+          "\"notes.txt\", \"old\": \"foo\\tbar\", \"new\": \"b\\u00e4r \\u2014 \xe2\x9c\x93 \xf0\x9f\x98\x80\"}}\n"
+          "</tool_call>" },
+        { "qwen3 text with control and bad bytes", "models/templates/Qwen-Qwen3-0.6B.jinja", false, "",
+          std::string("tab\there, bell\x07, nul-free \x01\x1f, a stray \xff byte, a cut \xe2\x82 euro, "
+                      "quote \" backslash \\ and \xc3\xa9t\xc3\xa9.") },
+        { "qwen3-coder xml tool call", "models/templates/Qwen3-Coder.jinja", false, k_tools,
+          "Let me look.\n<tool_call>\n<function=read>\n<parameter=path>\nsrc/llama-batch.cpp\n</parameter>\n"
+          "<parameter=offset>\n200\n</parameter>\n</function>\n</tool_call>" },
+        { "qwen3-coder text only", "models/templates/Qwen3-Coder.jinja", false, "",
+          "17 * 23 = 391. Done; nothing else to add {\"json\": [1, 2]} </tool_call> stays text." },
+    };
+}
+
+static server_slot_stats make_stats(int n_gen) {
+    server_slot_stats st;
+    st.n_prompt_cached    = 8192;
+    st.n_prompt_processed = 731;
+    st.n_gen              = n_gen;
+    st.n_draft_tokens     = n_gen > 4 ? n_gen * 2 : 0;
+    st.n_draft_accepted   = n_gen > 4 ? n_gen - 3 : 0;
+    st.t_start            = 1000000;
+    st.t_prompt_last      = 1000000 + 1733417;
+    st.t_gen_last         = st.t_prompt_last + 31337 * n_gen + 7;
+    return st;
+}
+
+static void run_stream(const recorded_stream & rs, size_t index, bool include_usage, stop_type stop, bool timings_per_token) {
+    server_chat_params opt;
+    opt.tmpls            = common_chat_templates_ptr(common_chat_templates_init(nullptr, read_file(rs.tmpl)));
+    opt.use_jinja        = true;
+    opt.enable_thinking  = rs.thinking;
+    opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    json body = json::parse(std::string(R"({"messages": [{"role": "system", "content": "You are careful."},
+        {"role": "user", "content": "Go."}], "stream": true})"));
+    if (rs.tools[0] != '\0') {
+        body["tools"] = json::parse(std::string(rs.tools));
+    }
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+
+    task_result_state state(session);
+
+    const std::string model = "darwin";
+    const std::string id    = "chatcmpl-6f1Xq2ZJ0bNwR8kTtA3sVmCe9LdUyPhG";
+    char what[256];
+
+    // prompt progress before the first token, the way return_progress sends it
+    for (int i = 0; i < 3; ++i) {
+        server_task_result_cmpl_partial p;
+        p.index             = index;
+        p.res_type          = TASK_RESPONSE_TYPE_OAI_CHAT;
+        p.oaicompat_model   = model;
+        p.oaicompat_cmpl_id = id;
+        p.n_decoded         = 0;
+        p.is_progress       = true;
+        p.progress          = { 4096, 1024, 1024 + 1000 * i, 12 + 340 * i };
+        p.update(state);
+        snprintf(what, sizeof(what), "%s, progress %d", rs.name, i);
+        expect_same(p, what);
+    }
+
+    // the generation in pieces of 1 to 7 bytes, not cut inside a UTF-8 sequence (the server holds those back)
+    std::mt19937 rng(1234 + (uint32_t) index);
+    size_t pos = 0;
+    int n_decoded = 0;
+    std::string last;
+    while (pos < rs.text.size()) {
+        size_t n = 1 + rng() % 7;
+        n = std::min(n, rs.text.size() - pos);
+        while (pos + n < rs.text.size() && ((unsigned char) rs.text[pos + n] & 0xC0) == 0x80 && n < 12) {
+            ++n;
+        }
+        const std::string piece = rs.text.substr(pos, n);
+        pos += n;
+        if (pos == rs.text.size()) {
+            last = piece; // the final result carries the last piece
+            break;
+        }
+        server_task_result_cmpl_partial p;
+        p.index             = index;
+        p.res_type          = TASK_RESPONSE_TYPE_OAI_CHAT;
+        p.oaicompat_model   = model;
+        p.oaicompat_cmpl_id = id;
+        p.content           = common_chat_input(piece);
+        p.n_decoded         = ++n_decoded;
+        if (timings_per_token) {
+            p.stats = make_stats(n_decoded);
+        }
+        p.update(state);
+        snprintf(what, sizeof(what), "%s, token %d", rs.name, n_decoded);
+        expect_same(p, what);
+    }
+
+    server_task_result_cmpl_final f;
+    f.index                 = index;
+    f.res_type              = TASK_RESPONSE_TYPE_OAI_CHAT;
+    f.stream                = true;
+    f.include_usage         = include_usage;
+    f.oaicompat_model       = model;
+    f.oaicompat_cmpl_id     = id;
+    f.content               = common_chat_input(last);
+    f.n_decoded             = ++n_decoded;
+    f.n_prompt_tokens       = 9123;
+    f.n_prompt_tokens_cache = 8192;
+    f.stop                  = stop;
+    f.stats                 = make_stats(n_decoded);
+    f.update(state);
+    snprintf(what, sizeof(what), "%s, final", rs.name);
+    expect_same(f, what);
+}
+
+// common_json_writer against dump_safe() on random values
+static void test_writer_fuzz() {
+    std::mt19937_64 rng(42);
+    const char alphabet[] = "ab\"\\/\b\f\n\r\t\x01\x1f\x7f \xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\xff\xfe\xc0\x80\xed\xa0\x80";
+    std::string got;
+    for (int it = 0; it < 200000; ++it) {
+        std::string s;
+        const int len = (int) (rng() % 24);
+        for (int i = 0; i < len; ++i) {
+            if (rng() % 4 == 0) {
+                s += (char) (rng() & 0xFF);
+            } else {
+                s += alphabet[rng() % (sizeof(alphabet) - 1)];
+            }
+        }
+        got.clear();
+        common_json_writer(got).str(s);
+        const std::string want = common_json(common_json_value(s)).dump_safe();
+        if (got != want) {
+            fprintf(stderr, "string %d differs\n  want %s\n  got  %s\n", it, want.c_str(), got.c_str());
+            abort();
+        }
+    }
+    for (int it = 0; it < 200000; ++it) {
+        double v;
+        switch (it % 5) {
+            case 0:  v = (double) (int64_t) (rng() % 2000000) - 1000000.0; break;
+            case 1:  v = (double) (rng() % 100000000) / 1000.0; break;
+            case 2:  { uint64_t b = rng(); memcpy(&v, &b, sizeof(v)); } break;
+            case 3:  v = 1e3 / (double) (1 + rng() % 1000000) * (double) (rng() % 5000); break;
+            default: v = std::ldexp((double) (rng() % 1000), (int) (rng() % 2100) - 1074); break;
+        }
+        got.clear();
+        common_json_writer(got).f64(v);
+        const std::string want = common_json(common_json_value(v)).dump_safe();
+        if (got != want) {
+            fprintf(stderr, "double %d differs: want %s got %s\n", it, want.c_str(), got.c_str());
+            abort();
+        }
+    }
+    const int64_t ints[] = { 0, -1, 1, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max() };
+    for (const int64_t v : ints) {
+        got.clear();
+        common_json_writer(got).i64(v);
+        assert(got == common_json(common_json_value(v)).dump_safe());
+        got.clear();
+        common_json_writer(got).u64((uint64_t) v);
+        assert(got == common_json(common_json_value((uint64_t) v)).dump_safe());
+    }
+    printf("writer: 200000 strings, 200000 doubles and the integer limits match dump_safe()\n");
+}
+
+// a warm buffer takes another chunk without allocating
+static void test_no_alloc() {
+    server_task_result_cmpl_partial p;
+    p.index             = 0;
+    p.res_type          = TASK_RESPONSE_TYPE_OAI_CHAT;
+    p.oaicompat_model   = "darwin";
+    p.oaicompat_cmpl_id = "chatcmpl-6f1Xq2ZJ0bNwR8kTtA3sVmCe9LdUyPhG";
+    p.n_decoded         = 7;
+    p.stats             = make_stats(7);
+    p.is_updated        = true;
+    p.oaicompat_msg_diffs.resize(2);
+    p.oaicompat_msg_diffs[0].reasoning_content_delta = "thinking about \"it\"\n";
+    p.oaicompat_msg_diffs[1].tool_call_index                = 0;
+    p.oaicompat_msg_diffs[1].tool_call_delta.arguments      = "{\"path\": \"src/\xc3\xa9.cpp\"";
+
+    std::string buf;
+    for (int i = 0; i < 4; ++i) {
+        buf.clear();
+        assert(p.write_sse_oaicompat_chat(buf));
+    }
+    g_n_alloc  = 0;
+    g_counting = true;
+    for (int i = 0; i < 1000; ++i) {
+        buf.clear();
+        p.write_sse_oaicompat_chat(buf);
+    }
+    g_counting = false;
+    printf("writer: 1000 chunks into a warm buffer, %ld allocations\n", g_n_alloc);
+    assert(g_n_alloc == 0);
+}
+
+int main() {
+    test_writer_fuzz();
+    test_no_alloc();
+
+    const auto streams = recorded();
+    const stop_type stops[] = { STOP_TYPE_EOS, STOP_TYPE_LIMIT_TOKEN, STOP_TYPE_WORD };
+    int n_runs = 0;
+    for (const auto & rs : streams) {
+        for (size_t index = 0; index < 2; ++index) {
+            for (int usage = 0; usage < 2; ++usage) {
+                run_stream(rs, index, usage == 1, stops[(index + usage) % 3], index == 1);
+                ++n_runs;
+            }
+        }
+    }
+    printf("streams: %zu recorded generations, %d runs, %ld chunks identical to the JSON path\n", streams.size(), n_runs, g_n_chunks);
+    for (size_t i = 0; i < sizeof(k_fields) / sizeof(k_fields[0]); ++i) {
+        printf("  %-34s in %ld results\n", k_fields[i], g_field_hits[i]);
+        // the writer never emits an escaped replacement character, only the raw one
+        assert(g_field_hits[i] > 0 || strcmp(k_fields[i], "\\ufffd") == 0);
+    }
+    return 0;
+}
