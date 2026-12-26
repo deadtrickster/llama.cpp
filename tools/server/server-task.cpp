@@ -1797,6 +1797,10 @@ std::string server_task_result_metrics::to_metrics() {
             "Speculative: fallback rounds declined by a grammar mask (trigger seen, or its state cannot be read)",
             (double) metrics.n_spec_round_fb_grammar
         }, {
+            "restores_dropped_total",
+            "Sliced restores dropped because their task went away, each releasing the seat it was filling",
+            (double) metrics.n_restore_dropped
+        }, {
             "spec_rounds_fallback_budget_total",
             "Speculative: fallback rounds declined by a reasoning budget that is forcing",
             (double) metrics.n_spec_round_fb_budget
