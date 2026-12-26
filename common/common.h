@@ -558,7 +558,7 @@ struct common_params {
     bool    pool_restore_evict    = false;
     // [pool-restore-wait] a restore refused for cells defers its launch and retries instead of prefilling from 0,
     // bounded by the prefill it replaces and capped by this (0 = off). see --pool-restore-wait-ms
-    int32_t pool_restore_wait_ms  = 0;
+    int32_t pool_restore_wait_ms  = 1800000; // a restore refused for cells waits this long before it may prefill
 
     // the n_seq_max the context is actually created with. llama sizes per-sequence state (recurrent memory,
     // KV streams, samplers, output reservation) by this, not by n_parallel - so must anything that feeds it

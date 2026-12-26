@@ -7136,7 +7136,10 @@ private:
             if (cur == nullptr) {
                 return 0;
             }
-            const size_t need = cur->prompt.tokens.size() + 1 + slots.size();
+            // [restore-wait] admitted only with room for the whole request: the record, the new tail and a decode margin,
+            // so a seat that took the restore does not sit on it waiting for the next cells
+            const size_t tail = tokens_new.size() > cur->prompt.tokens.size() ? tokens_new.size() - cur->prompt.tokens.size() : 0;
+            const size_t need = cur->prompt.tokens.size() + tail + 2048 + 1 + slots.size();
             const size_t have = pool_cells_free() + (slot.bound() ? (size_t) slot.prompt.n_tokens() : 0);
             return need > have ? need - have : 0;
         };
@@ -7169,7 +7172,9 @@ private:
             // computing the tokens again, so a longer wait is pointless - capped by --pool-restore-wait-ms
             // and by pool_restore_wait_max_ms. Non-zero on return means "defer and retry by then"; zero means
             // prefill now
-            const int64_t cap_ms = std::min<int64_t>(params_base.pool_restore_wait_ms, pool_restore_wait_max_ms);
+            // [restore-wait] a saved state is never discarded for a prefill while it can still come back: the wait is
+            // the flag's time cap alone (an escape hatch), every resend waits again, and a fallthrough is logged
+            const int64_t cap_ms = params_base.pool_restore_wait_ms;
             if (cap_ms > 0 && wait_deadline_ms != nullptr) {
                 const int64_t now_ms = ggml_time_ms();
                 if (*wait_deadline_ms == 0) {
@@ -7177,7 +7182,7 @@ private:
                     // new task, and a per-task budget would arm a fresh wait every time, so the prefill the
                     // wait exists for would never run
                     const server_prompt_cache_state * live = prompt_cache->find(slot.prompt, tokens_new, slot.prompt.lora);
-                    if (live != nullptr && live->restore_wait_spent) {
+                    if (false && live != nullptr && live->restore_wait_spent) {
                         SRV_WRN("[pool] restore wait budget already spent for this conversation: prefilling now (%zu tokens, reading %.3f MiB %s)\n",
                                 n_tokens, read_now() / (1024.0 * 1024.0), read_src());
                         SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_NO_WAIT__\n");
@@ -7186,7 +7191,8 @@ private:
                             ? (double) metrics.prompt.count / metrics.prompt.time * 1e6
                             : 0.0;
                         const int64_t est_ms   = tps > 0.0 ? (int64_t) (n_tokens / tps * 1000.0) : cap_ms;
-                        const int64_t bound_ms = std::min(est_ms, cap_ms);
+                        (void) est_ms;
+                        const int64_t bound_ms = cap_ms;
                         if (bound_ms > 0) {
                             if (live != nullptr) {
                                 live->restore_wait_spent = true;
