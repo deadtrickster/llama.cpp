@@ -3086,6 +3086,17 @@ static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     // GGML_CUDA_GRAPH_KEY_PROPS=1: every node's data pointer and shape are part of the key, so a graph whose layout
     // alternates between a few placements keeps one captured graph per placement and replays it, instead of
     // resetting its warmup and running eagerly every time the placement changes
+    // GGML_CUDA_GRAPH_KEY_SHAPES=1: every node's shape and op are part of the key, not its placement: graphs rebuilt in
+    // the same node structs with another output count or gather size get keys of their own, and each structure, whose
+    // allocation is deterministic, keeps its captured graph
+    static const bool key_shapes = ggml_cuda_env_flag("GGML_CUDA_GRAPH_KEY_SHAPES");
+    if (key_shapes) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * t = cgraph->nodes[i];
+            h = (h ^ (uint64_t) t->op ^ ((uint64_t) t->ne[0] << 8) ^ ((uint64_t) t->ne[1] << 28) ^ ((uint64_t) t->ne[2] << 44)) * 1099511628211ull;
+            h = (h ^ (uint64_t) t->ne[3]) * 1099511628211ull;
+        }
+    }
     static const bool key_props = ggml_cuda_env_flag("GGML_CUDA_GRAPH_KEY_PROPS");
     if (key_props) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
