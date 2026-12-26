@@ -2672,8 +2672,8 @@ struct state_buf_pool {
 
     // register a slab within the cap; false leaves it as it was (still locked, plain DMA speed)
     bool try_pin(uint8_t * p, size_t cap) {
-        if (pin_cap == 0) {
-            return false;
+        if (pin_cap == 0 || arena.contains(p)) {
+            return false;   // an arena block is registered with the arena or not at all
         }
         resolve_pin();
         if (!pin_fn) {
@@ -2733,12 +2733,147 @@ struct state_buf_pool {
         return kib ? kib << 10 : SIZE_MAX;
     }
 
+    // [arena] LLAMA_STATE_BUF_ARENA_MIB: one mapping made at first use, locked, and carved by a buddy allocator in
+    // 2 MiB granules. Every state buffer comes out of it and goes back into it, so the serving path maps nothing; a
+    // request the arena cannot place (full or fragmented) falls back to a counted mapping of its own. Fixed-size
+    // bookkeeping, no allocation on take or give
+    struct arena_t {
+        static constexpr size_t G = 2ull << 20;   // granule
+        uint8_t * base = nullptr;
+        size_t    n_g  = 0;                       // granules
+        std::vector<int32_t> next, prev;          // free-list links per granule index, -1 = none
+        std::vector<int8_t>  free_order;          // order of a free block starting here, -1 = not a free head
+        std::vector<int8_t>  used_order;          // order of an allocated block starting here, -1 = none
+        std::vector<int8_t>  top_order;           // order of the top block containing granule i
+        std::vector<int32_t> top_start;           // its first granule
+        std::array<int32_t, 40> head;
+        size_t used = 0;
+        size_t n_fallback = 0;
+
+        bool contains(const uint8_t * p) const { return base != nullptr && p >= base && p < base + n_g * G; }
+
+        void push(int32_t i, int k) {
+            free_order[i] = (int8_t) k;
+            prev[i] = -1;
+            next[i] = head[k];
+            if (head[k] >= 0) { prev[head[k]] = i; }
+            head[k] = i;
+        }
+        void unlink(int32_t i, int k) {
+            if (prev[i] >= 0) { next[prev[i]] = next[i]; } else { head[k] = next[i]; }
+            if (next[i] >= 0) { prev[next[i]] = prev[i]; }
+            free_order[i] = -1;
+        }
+
+        bool init(size_t bytes) {
+            n_g = bytes / G;
+            if (n_g == 0) {
+                return false;
+            }
+            void * m = mmap(nullptr, n_g * G, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+            if (m == MAP_FAILED) {
+                n_g = 0;
+                return false;
+            }
+            base = (uint8_t *) m;
+            mlock(base, n_g * G);
+            next.assign(n_g, -1); prev.assign(n_g, -1);
+            free_order.assign(n_g, -1); used_order.assign(n_g, -1);
+            top_order.assign(n_g, 0); top_start.assign(n_g, 0);
+            head.fill(-1);
+            // top blocks: the arena split greedily into powers of two, each its own buddy tree
+            size_t at = 0;
+            while (at < n_g) {
+                int k = 0;
+                while (((size_t) 1 << (k + 1)) <= n_g - at) { k++; }
+                for (size_t j = at; j < at + ((size_t) 1 << k); ++j) { top_order[j] = (int8_t) k; top_start[j] = (int32_t) at; }
+                push((int32_t) at, k);
+                at += (size_t) 1 << k;
+            }
+            return true;
+        }
+
+        uint8_t * take(size_t need, size_t & cap) {
+            const size_t ng = (need + G - 1) / G;
+            int k = 0;
+            while (((size_t) 1 << k) < ng) { k++; }
+            int j = k;
+            while (j < (int) head.size() && head[j] < 0) { j++; }
+            if (j >= (int) head.size()) {
+                return nullptr;
+            }
+            int32_t i = head[j];
+            unlink(i, j);
+            while (j > k) {   // split, the upper half goes back free
+                j--;
+                push(i + (1 << j), j);
+            }
+            used_order[i] = (int8_t) k;
+            cap = ((size_t) 1 << k) * G;
+            used += cap;
+            return base + (size_t) i * G;
+        }
+
+        size_t give(uint8_t * p) {
+            int32_t i = (int32_t) ((p - base) / G);
+            int k = used_order[i];
+            used_order[i] = -1;
+            const size_t cap = ((size_t) 1 << k) * G;
+            used -= cap;
+            // coalesce with free buddies inside the same top block
+            while (k < top_order[i]) {
+                const int32_t rel   = i - top_start[i];
+                const int32_t buddy = top_start[i] + (rel ^ (1 << k));
+                if (free_order[buddy] != k) {
+                    break;
+                }
+                unlink(buddy, k);
+                i = std::min(i, buddy);
+                k++;
+            }
+            push(i, k);
+            return cap;
+        }
+    } arena;
+    std::once_flag arena_once;
+
+    void arena_init() {
+        std::call_once(arena_once, [this] {
+            const char * v = std::getenv("LLAMA_STATE_BUF_ARENA_MIB");
+            const size_t mib = v != nullptr ? (size_t) std::strtoull(v, nullptr, 10) : 0;
+            if (mib > 0 && arena.init(mib << 20)) {
+                locked_total += arena.n_g * arena_t::G;
+                n_fresh++;
+                b_fresh += arena.n_g * arena_t::G;
+                if (pin_cap >= arena.n_g * arena_t::G) {
+                    resolve_pin();
+                    if (pin_fn && pin_fn(arena.base, arena.n_g * arena_t::G)) {
+                        pinned_total += arena.n_g * arena_t::G;
+                        arena_pinned = true;
+                    }
+                }
+            }
+        });
+    }
+    bool arena_pinned = false;
+
     // Best fit, and never a slab much bigger than the request: a small blob in a big slab sits resident behind a
     // small size() for its whole life. The slack is an eighth of the request over a floor of 2 MiB, and a deep
     // conversation keeps its 256 MiB floor so the next turn reuses its slab (the 4x DMA path)
     // a slab of the asked kind (pinned or not) first, then any that fits
     uint8_t * take(size_t need, size_t & cap_out, bool want_pin, bool & pinned_out) {
+        arena_init();
         std::lock_guard<std::mutex> lk(mtx);
+        if (arena.base != nullptr) {
+            uint8_t * a = arena.take(need, cap_out);
+            if (a != nullptr) {
+                pinned_out = arena_pinned;
+                live_total += cap_out;
+                n_live++;
+                return a;
+            }
+            arena.n_fallback++;
+        }
         const size_t floor = need >= (256ull<<20) ? (256ull<<20) : (2ull<<20);
         const size_t waste_bound = need + std::max<size_t>(need / 8, floor);
         auto best = slabs.end();
@@ -2764,6 +2899,13 @@ struct state_buf_pool {
 
     void give(uint8_t * p, size_t cap, bool pinned) {
         std::unique_lock<std::mutex> lk(mtx);
+        if (arena.contains(p)) {
+            const size_t c = arena.give(p);
+            if (live_total >= c) live_total -= c; else live_total = 0;
+            if (n_live > 0) n_live--;
+            (void) cap; (void) pinned;
+            return;
+        }
         const int64_t now = ggml_time_ms();
         if (live_total >= cap) live_total -= cap; else live_total = 0;
         if (n_live > 0) n_live--;
