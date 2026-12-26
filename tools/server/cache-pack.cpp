@@ -110,7 +110,7 @@ cache_buf_pool & cache_buf_pool::shared() {
     static cache_buf_pool * pool = [] {
         size_t mib = 512;
 
-        if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_POOL_MIB")) {
+        if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_POOL_MIB"); env != nullptr && *env != '\0') {
             mib = (size_t) std::max(0LL, std::atoll(env));
         }
 
