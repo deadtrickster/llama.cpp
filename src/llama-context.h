@@ -374,6 +374,21 @@ private:
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
 
+    // graph_params() written into an existing object: its map and vectors keep their nodes and capacity, so a
+    // decode step that reuses its graph allocates nothing here
+    void graph_params_fill(
+                     llm_graph_params & out,
+                     llm_graph_result * res,
+                   const llama_ubatch & ubatch,
+         const llama_memory_context_i * mctx,
+                         llm_graph_type gtype) const;
+
+    // process_ubatch()'s parameters, kept for their capacity
+    llm_graph_params gparams_step = {};
+
+    // decode()'s per-sequence output count under backend sampling, kept for its capacity
+    std::vector<int32_t> seq_output_count_buf;
+
     llm_graph_cb graph_get_cb() const;
 
     // parameters defining the backend scheduler instance

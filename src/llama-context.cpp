@@ -3083,7 +3083,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    graph_params_fill(gparams_step, res, ubatch, mctx, gtype);
+    const auto & gparams = gparams_step;
     phase(acc.t_params);
     hp_lap(3);
 
@@ -3630,7 +3631,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // TODO: avoid this workaround in the future
     // embedding contexts output every token even when no token is explicitly marked as output
     if (has_samplers) {
-        std::vector<int32_t> seq_output_count(n_seq_max, 0);
+        auto & seq_output_count = seq_output_count_buf;
+        seq_output_count.assign(n_seq_max, 0);
 
         for (const auto & tok : batch_inp.tokens) {
             if (!output_all && !tok.output) {
@@ -4674,6 +4676,38 @@ llm_graph_params llama_context::graph_params(
         /*.snap_at     =*/ snap_cur_at,
         /*.snap_base   =*/ snap_cur_base,
     };
+}
+
+void llama_context::graph_params_fill(
+                     llm_graph_params & out,
+                     llm_graph_result * res,
+                   const llama_ubatch & ubatch,
+         const llama_memory_context_i * mctx,
+                         llm_graph_type gtype) const {
+    out.model         = &model;
+    out.cparams       = cparams;
+    out.ubatch        = ubatch;
+    out.gtype         = gtype;
+    out.sched         = sched.get();
+    out.backend_cpu   = backend_cpu;
+    out.cvec          = cvec.get();
+    out.loras         = loras.get();
+    out.mctx          = mctx;
+    out.cross         = &cross;
+    out.moe_cache     = moe_cache.get();
+    out.layer_inp_dev = layer_inp_dev;
+    out.layer_inp_src = supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    out.h_nextn_dev   = cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr;
+    out.h_nextn_src   = supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+    out.w_scales      = &model.w_scales;
+    out.samplers      = sampling.samplers;
+    out.n_outputs     = n_outputs;
+    if (!out.cb) {
+        out.cb = graph_get_cb();
+    }
+    out.res           = res;
+    out.snap_at       = snap_cur_at;
+    out.snap_base     = snap_cur_base;
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
