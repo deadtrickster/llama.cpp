@@ -292,9 +292,10 @@ static void ggml_log_internal_v(enum ggml_log_level level, const char * format, 
     }
     va_list args_copy;
     va_copy(args_copy, args);
-    char buffer[128];
-    int len = vsnprintf(buffer, 128, format, args);
-    if (len < 128) {
+    // a debug line is formatted even when the callback drops it, so lines of normal length must not reach the heap
+    char buffer[1024];
+    int len = vsnprintf(buffer, sizeof(buffer), format, args);
+    if (len < (int) sizeof(buffer)) {
         g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
     } else {
         char * buffer2 = (char *) calloc(len + 1, sizeof(char));
