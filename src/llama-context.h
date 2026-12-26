@@ -87,6 +87,8 @@ struct llama_context {
     // [seq-max] extra bytes per buffer type that raising the ceiling to n_seq_max would need.
     // ok = false when the ceiling cannot change at all (non-unified cache, no memory, out of range)
     std::map<ggml_backend_buffer_type_t, size_t> seq_max_cost(uint32_t n_seq_max, bool & ok);
+    // the compute buffer size the given ceiling is projected to need on backend i, 0 when unknown
+    size_t seq_cost_projection(size_t i, uint32_t n_seq_max_new) const;
 
     // [pool] change the KV cell count of this live context; false = refused, nothing changed
     bool set_n_ctx(uint32_t n_ctx);
@@ -602,6 +604,7 @@ private:
     // [seq-max] marginal compute bytes per sequence, per backend, measured against the last reserve;
     // valid until the next sched_reserve()
     std::vector<size_t> backend_buf_seq_cost;
+    std::vector<size_t> backend_buf_size_cur; // compute buffer the current ceiling needs (dry run)
     bool                backend_buf_seq_cost_valid = false;
 
     // [pool] the compute buffers' marginal cost per KV cell, per backend, measured by a dry run at
