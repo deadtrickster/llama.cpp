@@ -71,7 +71,10 @@ static void smp_log(size_t sz) {
     }
     g_in_big = 1;
     char line[128];
-    const int n = snprintf(line, sizeof(line), "SAMPLE tid %ld size %zu\n", (long) gettid(), sz);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    const int n = snprintf(line, sizeof(line), "SAMPLE tid %ld size %zu ms %lld\n", (long) gettid(), sz,
+                           (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
     if (n > 0 && write(g_smp_fd, line, (size_t) n) == n) {
         void * fr[24];
         const int nf = backtrace(fr, 24);
