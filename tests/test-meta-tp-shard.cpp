@@ -213,6 +213,14 @@ std::vector<std::vector<float>> run(ggml_backend_t backend, bool shard) {
         }
         res.push_back(v);
     }
+    // a memset through the first view reaches what the view reads back, on every device
+    {
+        ggml_tensor * t = reads[0];
+        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        std::vector<int32_t> iv(ggml_nelements(t), -1);
+        ggml_backend_tensor_get(t, iv.data(), 0, ggml_nbytes(t));
+        res.push_back({ (float) std::count(iv.begin(), iv.end(), 0) });
+    }
     ggml_gallocr_free(ga);
     ggml_free(ctx);
     return res;
@@ -246,7 +254,13 @@ int main() {
     // the reads hold the candidate blocks: compare them with the reference's
     const size_t ref_of[] = { 0, 1, 2, 1, 1 };
     int fails = 0;
-    for (size_t i = 0; i < ref.size(); i++) {
+    for (const auto * r : { &ref, &ref_shard, &tp_plain, &tp_shard }) {
+        if (r->back()[0] != (float) (TOPB * CHUNK)) {
+            printf("memset through a view: %.0f of %lld zero\n", r->back()[0], (long long) (TOPB * CHUNK));
+            fails++;
+        }
+    }
+    for (size_t i = 0; i + 1 < ref.size(); i++) {
         const auto a = sorted_rows(ref[ref_of[i]], ks[i]);
         for (const auto * other : { &ref_shard, &tp_plain, &tp_shard }) {
             const auto b = sorted_rows((*other)[i], ks[i]);
