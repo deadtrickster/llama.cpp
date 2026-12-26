@@ -162,6 +162,7 @@ struct ggml_tensor_extra_gpu {
 
 // defined in graph.cuh
 struct ggml_cuda_graph;
+struct ggml_cuda_graph_spares;
 struct ggml_cuda_stream_context;
 
 // defined in internal-ops.cuh
@@ -233,6 +234,8 @@ struct ggml_backend_cuda_context {
     // Map from graph key to cuda_graph - allows multiple graphs per context when the computation is
     // split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // map nodes and node properties of evicted graphs, for the next new key
+    std::unique_ptr<ggml_cuda_graph_spares> cuda_graph_spares;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;

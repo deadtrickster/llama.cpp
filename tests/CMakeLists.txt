@@ -197,6 +197,7 @@ llama_build_and_test(test-longterm-pin.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
 # [indexer-rows] needs a CUDA device, so it is built and not registered: run it by hand in a GPU window
 llama_build(test-cuda-indexer-rows.cpp)
+llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
