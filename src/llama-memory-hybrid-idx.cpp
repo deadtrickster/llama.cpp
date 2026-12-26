@@ -732,7 +732,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.n_new   = mem->get_n_new_max();
         st.n_new_g = std::max(st.n_new, 1u);
         // the widest pad a ubatch can take, so no runtime pool count pads past the reserve
-        st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(1, UINT32_MAX) / std::max<uint32_t>(1u, mem->get_kpool()));
+        st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells_max((st.n_pool_ub + 1)*mem->get_kpool()) / std::max<uint32_t>(1u, mem->get_kpool()));
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
     }
@@ -945,7 +945,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
 
     // LLAMA_DECODE_PAD: small ubatches pad the pool count like n_kv, so the graph keeps its shape as long
-    st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, st.n_pool_ub*kpool) / std::max<uint32_t>(1u, kpool));
+    // a series of sizes pads to the size holding n_pool + 1 pools, as kpool_pad keeps the last one unused
+    const uint32_t n_pool_cells = (st.n_pool_ub + (llama_kv_pad_geom().empty() ? 0 : 1))*kpool;
+    st.pad = std::max<uint32_t>(64u, llama_kv_pad_cells(ubatch.n_tokens, n_pool_cells) / std::max<uint32_t>(1u, kpool));
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
     const bool by_order = mem->get_kpool_by_order();
