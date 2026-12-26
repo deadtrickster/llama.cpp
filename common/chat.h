@@ -148,6 +148,10 @@ struct common_chat_msg_diff {
     static std::vector<common_chat_msg_diff> compute_diffs(const common_chat_msg & msg_prv,
                                                            const common_chat_msg & msg_new);
 
+    // the same, into diffs (cleared first), so a vector kept by the caller keeps its capacity
+    static void compute_diffs(const common_chat_msg & msg_prv, const common_chat_msg & msg_new,
+                              std::vector<common_chat_msg_diff> & diffs);
+
     bool operator==(const common_chat_msg_diff & other) const {
         return content_delta == other.content_delta && tool_call_index == other.tool_call_index &&
                tool_call_delta == other.tool_call_delta;

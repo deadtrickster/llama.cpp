@@ -463,10 +463,28 @@ struct server_task_result {
     virtual server_task_result * clone() const {
         GGML_ABORT("not implemented for this task type");
     }
+
+    // called when the last owner lets go; a type that keeps its objects for reuse takes this one back
+    virtual void recycle() {
+        delete this;
+    }
+};
+
+struct server_task_result_deleter {
+    server_task_result_deleter() = default;
+    // so a unique_ptr from make_unique converts
+    template <typename T>
+    server_task_result_deleter(const std::default_delete<T> &) noexcept {}
+
+    void operator()(server_task_result * r) const {
+        if (r) {
+            r->recycle();
+        }
+    }
 };
 
 // using shared_ptr for polymorphism of server_task_result
-using server_task_result_ptr = std::unique_ptr<server_task_result>;
+using server_task_result_ptr = std::unique_ptr<server_task_result, server_task_result_deleter>;
 
 struct completion_token_output {
     llama_token tok;
@@ -619,6 +637,11 @@ struct server_task_result_cmpl_partial : server_task_result {
     virtual void update(task_result_state & state) override;
 
     virtual json to_json() override;
+
+    // [sse] one of these per streamed token and seat: they come from a free list and go back to it with their
+    // buffers, so a steady stream does not allocate them. A taken result starts out as a default-built one
+    static std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter> acquire();
+    void recycle() override;
 
     json to_json_non_oaicompat();
 

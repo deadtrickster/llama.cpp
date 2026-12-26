@@ -245,6 +245,13 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
 std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const common_chat_msg & msg_prv,
                                                                       const common_chat_msg & msg_new) {
     std::vector<common_chat_msg_diff> diffs;
+    compute_diffs(msg_prv, msg_new, diffs);
+    return diffs;
+}
+
+void common_chat_msg_diff::compute_diffs(const common_chat_msg & msg_prv, const common_chat_msg & msg_new,
+                                         std::vector<common_chat_msg_diff> & diffs) {
+    diffs.clear();
     if (msg_new.tool_calls.size() > msg_prv.tool_calls.size()) {
         diffs.reserve(msg_new.tool_calls.size() - msg_prv.tool_calls.size() + 3);
     } else {
@@ -306,8 +313,6 @@ std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const comm
         diff.tool_call_index = idx;
         diff.tool_call_delta = msg_new.tool_calls[idx];
     }
-
-    return diffs;
 }
 
 using chat_template_caps = jinja::caps;

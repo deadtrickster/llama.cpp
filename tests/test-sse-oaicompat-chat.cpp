@@ -358,9 +358,80 @@ static void test_no_alloc() {
     assert(g_n_alloc == 0);
 }
 
+// a partial result back from the free list is a default-built one, and a token's worth of reuse does not allocate
+static void test_recycle() {
+    server_task_result_cmpl_partial * first = nullptr;
+    {
+        auto p = server_task_result_cmpl_partial::acquire();
+        first = p.get();
+        p->id = 7; p->id_slot = 3; p->index = 2;
+        p->content = common_chat_input(std::string("a piece longer than the small string buffer"));
+        p->tokens = { 1, 2, 3 };
+        p->n_decoded = 9; p->n_prompt_tokens = 10; p->n_prompt_tokens_cache = 11;
+        p->post_sampling_probs = true; p->is_progress = true; p->is_begin = true; p->audio_commit_drained = true;
+        p->prob_output.tok = 5; p->prob_output.text_to_send = "xyz"; p->prob_output.probs.push_back({ 1, "a", 0.5f });
+        p->stats = make_stats(3);
+        p->progress = { 1, 2, 3, 4 };
+        p->verbose = true; p->res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+        p->oaicompat_model = "model name longer than sixteen"; p->oaicompat_cmpl_id = "chatcmpl-0123456789abcdefghijklmnop";
+        p->oaicompat_msg_diffs.resize(3);
+        p->is_updated = true; p->thinking_block_started = true; p->text_block_started = true; p->asr_text_started = true;
+        p->oai_resp_created = true; p->oai_resp_id = "resp_0123456789abcdefghijklmnop";
+        p->anthropic_has_reasoning = true;
+    }
+    auto q = server_task_result_cmpl_partial::acquire();
+    assert(q.get() == first);
+    server_task_result_cmpl_partial fresh{};
+    const task_response_type types[] = { TASK_RESPONSE_TYPE_NONE, TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_CMPL,
+                                         TASK_RESPONSE_TYPE_ANTHROPIC, TASK_RESPONSE_TYPE_OAI_RESP };
+    for (const auto t : types) {
+        q->res_type = fresh.res_type = t;
+        q->is_updated = fresh.is_updated = true;
+        q->n_decoded = fresh.n_decoded = 1;
+        const std::string a = strip_created(q->to_json().dump());
+        const std::string b = strip_created(fresh.to_json().dump());
+        if (a != b) {
+            fprintf(stderr, "recycled result differs from a new one (type %d)\n  %s\n  %s\n", (int) t, a.c_str(), b.c_str());
+            abort();
+        }
+    }
+    assert(q->content.text.empty() && q->content.tokens.empty() && q->tokens.empty() && q->oaicompat_msg_diffs.empty());
+    assert(q->prob_output.probs.empty() && q->prob_output.text_to_send.empty() && !q->stats.is_set());
+    assert(q->id == -1 && q->index == 0 && !q->is_progress && !q->is_begin && q->oai_resp_id.empty());
+    q.reset();
+
+    // one token: acquire, fill as send_partial_response does, recycle
+    const std::string id = "chatcmpl-6f1Xq2ZJ0bNwR8kTtA3sVmCe9LdUyPhG";
+    common_chat_input generated(std::string("some generated text, token by token"));
+    const auto one = [&](int i) {
+        auto r = server_task_result_cmpl_partial::acquire();
+        r->id = 1;
+        r->res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+        r->content.text.assign(generated.text, i % 20, 4);
+        r->content.tokens.assign(generated.tokens.begin() + i % 20, generated.tokens.begin() + i % 20 + 4);
+        r->tokens.assign(1, 42);
+        r->oaicompat_model = "darwin";
+        r->oaicompat_cmpl_id = id;
+        r->oaicompat_msg_diffs.resize(1);
+        r->oaicompat_msg_diffs[0].content_delta = "tok";
+    };
+    for (int i = 0; i < 8; ++i) {
+        one(i);
+    }
+    g_n_alloc  = 0;
+    g_counting = true;
+    for (int i = 0; i < 1000; ++i) {
+        one(i);
+    }
+    g_counting = false;
+    printf("recycle: a reused result is a clean one; 1000 tokens through acquire/recycle, %ld allocations\n", g_n_alloc);
+    assert(g_n_alloc == 0);
+}
+
 int main() {
     test_writer_fuzz();
     test_no_alloc();
+    test_recycle();
 
     const auto streams = recorded();
     const stop_type stops[] = { STOP_TYPE_EOS, STOP_TYPE_LIMIT_TOKEN, STOP_TYPE_WORD };

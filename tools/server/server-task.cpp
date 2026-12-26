@@ -13,6 +13,7 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <mutex>
 #include <sstream>
 
 //
@@ -173,11 +174,12 @@ const common_chat_msg & task_result_state::update_chat_msg(
         chat_msg = new_msg;
         chat_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
         const common_chat_msg & msg_prv_copy = chat_msg_prev;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
 
         if (!filter_tool_calls) {
-            diffs = std::move(all_diffs);
+            // into the caller's vector, which keeps its capacity when the result is reused
+            common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg, diffs);
         } else {
+            auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
             for (auto & d : all_diffs) {
                 // If this is a new type of delta, flush all currently pending tool call names
                 for (size_t i = 0; i < chat_msg.tool_calls.size(); ++i) {
@@ -1087,6 +1089,39 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 //
 // server_task_result_cmpl_partial
 //
+// the free list of partial results: bounded, the rest are deleted
+static std::mutex                                     g_partial_pool_mtx;
+static std::vector<server_task_result_cmpl_partial *> g_partial_pool;
+static constexpr size_t                               k_partial_pool_max = 256;
+
+std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter> server_task_result_cmpl_partial::acquire() {
+    {
+        std::lock_guard<std::mutex> lock(g_partial_pool_mtx);
+        if (!g_partial_pool.empty()) {
+            server_task_result_cmpl_partial * res = g_partial_pool.back();
+            g_partial_pool.pop_back();
+            return std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter>(res);
+        }
+    }
+    return std::unique_ptr<server_task_result_cmpl_partial, server_task_result_deleter>(new server_task_result_cmpl_partial());
+}
+
+void server_task_result_cmpl_partial::recycle() {
+    // assigning a default-built result resets every field and keeps the strings' and vectors' capacity
+    static const server_task_result_cmpl_partial k_clean{};
+    *this = k_clean;
+
+    std::lock_guard<std::mutex> lock(g_partial_pool_mtx);
+    if (g_partial_pool.capacity() == 0) {
+        g_partial_pool.reserve(k_partial_pool_max);
+    }
+    if (g_partial_pool.size() < k_partial_pool_max) {
+        g_partial_pool.push_back(this);
+        return;
+    }
+    delete this;
+}
+
 void server_task_result_cmpl_partial::update(task_result_state & state) {
     is_updated = true;
     if (is_begin) {

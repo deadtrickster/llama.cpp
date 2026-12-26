@@ -8459,7 +8459,7 @@ private:
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
-        auto res = std::make_unique<server_task_result_cmpl_partial>();
+        auto res = server_task_result_cmpl_partial::acquire();
 
         res->id    = slot.task->id;
         res->index = slot.task->index;
@@ -8474,7 +8474,10 @@ private:
         if (is_begin) {
             res->is_begin = true;
         } else {
-            res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
+            // into the result's own buffers, what generated.substr() gives
+            const size_t pos = slot.n_sent_text - tkn.text_to_send.size();
+            res->content.text.assign(slot.generated.text, pos, tkn.text_to_send.size());
+            res->content.tokens.assign(slot.generated.tokens.begin() + pos, slot.generated.tokens.begin() + pos + res->content.text.size());
             res->tokens.assign(1, tkn.tok);
         }
 
