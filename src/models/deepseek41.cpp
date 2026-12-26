@@ -879,7 +879,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             // reduce per layer (zero-filled F32 ids, each written by one card). Plain backends see full views.
             // a graph input is a host tensor the scheduler copies whole: its slices are views of a device copy
             const auto is_input = [](const ggml_tensor * t) { return (t->view_src ? t->view_src : t)->op == GGML_OP_NONE; };
+            // LLAMA_DSV4_SHARD_SINGLE=1: single-stream ubatches only
+            static const bool shard_single = [] {
+                const char * v = getenv("LLAMA_DSV4_SHARD_SINGLE");
+                return v != nullptr && atoi(v) != 0;
+            }();
             const bool shard = index_tp_shard > 0 && !chunks.empty() && (!use_blk || n_blk*bs == n_comp) && !is_input(kq_mask_c) &&
+                (!shard_single || n_stream == 1) &&
                 std::all_of(chunks.begin(), chunks.end(), [&](const attn_chunk_t & c) { return c.nc >= index_tp_shard; });
             const auto sh = [&](ggml_tensor * t, int axis) {
                 if (!shard) {
