@@ -2698,7 +2698,12 @@ struct state_buf_pool {
     // page cache, so an unbounded pool would be antisocial on a shared box.
     // locked pages cannot be swapped: never lock more than half of what was free at first use
     const size_t            locked_cap  = std::min<size_t>(24ull<<30, host_mem_available() / 2);
-    static constexpr size_t MAX_SLABS   = 12;
+    // the free list's length; LLAMA_STATE_BUF_POOL_SLABS raises it where the byte cap is the real bound and every
+    // slab unmapped here is mapped again by the next save of its size
+    const size_t            MAX_SLABS   = [] {
+        const char * v = std::getenv("LLAMA_STATE_BUF_POOL_SLABS");
+        return v != nullptr && *v != '\0' ? (size_t) std::max(1ll, std::atoll(v)) : (size_t) 12;
+    }();
 
     // Cap on how many BYTES the free slabs may hold, on top of the count. Measured 2026-09-18 on lab2x1:
     // with 262144-token conversations a slab is ~24 GB, twelve of them are ~290 GB, and the kernel
