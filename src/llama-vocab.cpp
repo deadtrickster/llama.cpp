@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-grammar.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
 
@@ -19,6 +20,7 @@
 #include <forward_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2485,6 +2487,9 @@ struct llama_vocab::impl {
 
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
+
+    mutable std::once_flag                               grammar_vocab_once;
+    mutable std::unique_ptr<const llama_grammar_vocab>   grammar_vocab;
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
         size_t operator()(const bpe_rank_key & p) const {
@@ -5025,6 +5030,13 @@ std::vector<llama_token> llama_vocab::tokenize(
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
     return pimpl->token_to_piece(token);
+}
+
+const llama_grammar_vocab & llama_vocab::grammar_vocab() const {
+    std::call_once(pimpl->grammar_vocab_once, [this] {
+        pimpl->grammar_vocab = std::make_unique<const llama_grammar_vocab>(*this);
+    });
+    return *pimpl->grammar_vocab;
 }
 
 int32_t llama_vocab::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {
