@@ -3714,7 +3714,7 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
                 line += buf;
             }
         }
-        GGML_LOG_INFO("cuda-graph-stats: %" PRId64 " graphs, %" PRId64 " incompatible (count/host ms: nograph eager capture replay)%s\n",
+        GGML_LOG_WARN("cuda-graph-stats: %" PRId64 " graphs, %" PRId64 " incompatible (count/host ms: nograph eager capture replay)%s\n",
                 s.n, s.n_incompatible, line.c_str());
         std::vector<std::pair<int64_t, std::string>> why;
         for (const auto & [k, v] : ggml_cuda_graph_change_reasons()) {
@@ -3725,7 +3725,7 @@ static void ggml_cuda_graph_stats_add(const ggml_cgraph * cgraph, int path, int6
         for (size_t i = 0; i < why.size() && i < 10; ++i) {
             top += " " + why[i].second + "=" + std::to_string(why[i].first);
         }
-        GGML_LOG_INFO("cuda-graph-stats: first changed node:%s\n", top.c_str());
+        GGML_LOG_WARN("cuda-graph-stats: first changed node:%s\n", top.c_str());
     }
 }
 
