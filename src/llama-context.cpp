@@ -3080,6 +3080,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     phase(acc.t_params);
     hp_lap(3);
 
+    // LLAMA_GRAPH_REUSE_STATS=<n>: why small graphs (<= 64 tokens) were rebuilt, by context type, every n graphs
+    static const int64_t reuse_stats_every = [] {
+        const char * e = getenv("LLAMA_GRAPH_REUSE_STATS");
+        return e != nullptr ? (int64_t) std::max(1, atoi(e)) : (int64_t) 0;
+    }();
+    std::string reuse_why;
+    if (reuse_stats_every > 0 && ubatch.n_tokens <= 64) {
+        if (graph_reuse_disable) {
+            reuse_why = "disabled";
+        } else if (!(keep || gf_res_prev_active == res)) {
+            reuse_why = "inactive";
+        } else if (res->get_gf() == nullptr || ggml_graph_n_nodes(res->get_gf()) == 0) {
+            reuse_why = "empty";
+        } else {
+            reuse_why = res->reuse_fail_reason(gparams);
+            if (reuse_why.empty() && !ggml_backend_sched_can_reuse(sched_use)) {
+                reuse_why = "sched";
+            }
+        }
+    }
+
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && (lane ? gf_res_lane_alloc : (keep || gf_res_prev_active == res)) &&
             (sampling.samplers.empty() || sampling_res == res || !res->sampling_bound) &&
@@ -3185,6 +3206,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
     hp_lap(5);
+    if (reuse_stats_every > 0 && ubatch.n_tokens <= 64) {
+        static std::map<std::string, int64_t> why_cnt;
+        static int64_t n_seen = 0, n_hit = 0;
+        const std::string tag = std::string(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "tgt") + ":";
+        n_seen++;
+        if (hp_reused) {
+            n_hit++;
+        } else {
+            why_cnt[tag + (reuse_why.empty() ? std::string("?") : reuse_why)]++;
+        }
+        if (n_seen % reuse_stats_every == 0) {
+            std::vector<std::pair<int64_t, std::string>> v;
+            for (const auto & [k, c] : why_cnt) {
+                v.emplace_back(c, k);
+            }
+            std::sort(v.rbegin(), v.rend());
+            std::string line;
+            for (size_t i = 0; i < v.size() && i < 12; ++i) {
+                line += " " + v[i].second + "=" + std::to_string(v[i].first);
+            }
+            LLAMA_LOG_WARN("graph-reuse-stats: %" PRId64 " graphs <= 64 tokens, %" PRId64 " reused, %zu width keys; rebuilt:%s\n",
+                    n_seen, n_hit, gf_res_width.size(), line.c_str());
+        }
+    }
 
     // set the input data for the input tensors
     {
