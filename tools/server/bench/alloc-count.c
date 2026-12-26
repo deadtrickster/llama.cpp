@@ -1,7 +1,9 @@
 // LD_PRELOAD shim: counts heap allocations process-wide for the zero-allocation gate. The server reads the
 // counters through llama_alloc_counts() into its rt-trace step records ("ma" calls, "mb" bytes).
 // LLAMA_ALLOC_BIG_LOG=<file>: one backtrace per allocation of LLAMA_ALLOC_BIG_MIB (default 256) or more, with the
-// server's context line (llama_alloc_set_ctx). Nothing else is traced.
+// server's context line (llama_alloc_set_ctx).
+// LLAMA_ALLOC_SAMPLE_LOG=<file>: one backtrace per LLAMA_ALLOC_SAMPLE_EVERY (default 997) allocations of any size, for
+// attributing the steady-state calls by site. Nothing else is traced.
 // Build: gcc -O2 -shared -fPIC -o libllama-alloc-count.so alloc-count.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -28,6 +30,8 @@ static size_t g_big_min;   // 0 = big-allocation log off
 static int    g_big_fd = -1;
 static void (*_Atomic g_ctx_fn)(char *, size_t);
 static __thread int g_in_big;
+static int      g_smp_fd = -1;
+static uint64_t g_smp_every;
 
 void llama_alloc_set_ctx(void (*fn)(char *, size_t)) {
     g_ctx_fn = fn;
@@ -47,6 +51,33 @@ __attribute__((constructor)) static void big_init(void) {
     void * fr[2];
     backtrace(fr, 2);
     g_big_min = (size_t) (mib != NULL && *mib != '\0' ? atoll(mib) : 256) << 20;
+}
+
+__attribute__((constructor)) static void smp_init(void) {
+    const char * path = getenv("LLAMA_ALLOC_SAMPLE_LOG");
+    if (path == NULL || *path == '\0') {
+        return;
+    }
+    const char * ev = getenv("LLAMA_ALLOC_SAMPLE_EVERY");
+    void * fr[2];
+    backtrace(fr, 2);
+    g_smp_every = ev != NULL && atoll(ev) > 0 ? (uint64_t) atoll(ev) : 997;
+    g_smp_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+}
+
+static void smp_log(size_t sz) {
+    if (g_in_big) {
+        return;
+    }
+    g_in_big = 1;
+    char line[128];
+    const int n = snprintf(line, sizeof(line), "SAMPLE tid %ld size %zu\n", (long) gettid(), sz);
+    if (n > 0 && write(g_smp_fd, line, (size_t) n) == n) {
+        void * fr[24];
+        const int nf = backtrace(fr, 24);
+        backtrace_symbols_fd(fr, nf, g_smp_fd);
+    }
+    g_in_big = 0;
 }
 
 static void big_log(size_t sz) {
@@ -75,7 +106,10 @@ static void big_log(size_t sz) {
 }
 
 static inline void count(size_t sz) {
-    atomic_fetch_add_explicit(&g_n, 1, memory_order_relaxed);
+    const uint64_t i = atomic_fetch_add_explicit(&g_n, 1, memory_order_relaxed);
+    if (g_smp_fd >= 0 && i % g_smp_every == 0) {
+        smp_log(sz);
+    }
     atomic_fetch_add_explicit(&g_b, sz, memory_order_relaxed);
     if (g_big_min != 0 && sz >= g_big_min) {
         big_log(sz);

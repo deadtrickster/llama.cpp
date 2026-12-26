@@ -2463,7 +2463,26 @@ uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used) {
         const int v = e != nullptr ? atoi(e) : 0;
         return v > 0 ? (uint32_t) v : 8u;
     }();
-    return n_tokens <= pad_rows && n_used >= pad_from ? pad : 256u;
+    if (n_tokens > pad_rows || n_used < pad_from) {
+        return 256u;
+    }
+    // LLAMA_DECODE_PAD_GEOM=<percent>: decode pads to the smallest of a fixed series of sizes that holds n_used, each
+    // the one before plus <percent>, rounded up to LLAMA_DECODE_PAD. The shape changes only when the depth crosses
+    // into the next size, and the padding stays near <percent> of the real depth
+    static const std::vector<uint32_t> geom = [] {
+        std::vector<uint32_t> v;
+        const char * e = getenv("LLAMA_DECODE_PAD_GEOM");
+        const int pct = e != nullptr ? atoi(e) : 0;
+        for (uint64_t b = pad; pct > 0 && b < (1ull << 31); b = GGML_PAD(b + b*(uint64_t) pct/100 + 1, pad)) {
+            v.push_back((uint32_t) b);
+        }
+        return v;
+    }();
+    if (!geom.empty()) {
+        const auto it = std::lower_bound(geom.begin(), geom.end(), std::max<uint32_t>(n_used, 1));
+        return it != geom.end() ? *it : geom.back();
+    }
+    return pad;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
