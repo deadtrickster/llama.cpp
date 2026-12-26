@@ -413,6 +413,18 @@ set_tests_properties(test-kpool-resize-qwen4exp PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
+# warm decode steps reuse their graph with every node in place, so a captured device graph replays
+llama_build(test-graph-replay.cpp)
+llama_test(
+    test-graph-replay
+    NAME test-graph-replay-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-graph-replay-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+)
+
 # the KV cell count of a live context: grown, shrunk with live cells packed, refused without a throw
 foreach(n_ctx_model llama-dense qwen35-dense glm5next-moe)
     llama_test(
