@@ -2699,6 +2699,8 @@ private:
     // [l2-spill] last time the periodic mirror ran, 0 until the first. --cache-tier-spill-seconds drives how often
     int64_t t_last_cache_spill_ms = 0;
     int64_t t_last_mem_log_ms     = 0; // [mem] the once-a-minute memory line
+    // [restore-wait] restores the pool refused and deferred, and the two ways one still ends in a prefill
+    uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
@@ -7157,7 +7159,7 @@ private:
                     const size_t reach = pool_cells_reclaimable(slot);
                     const size_t need  = n_tokens + 1 + slots.size();
                     if (need > reach) {
-                        SRV_WRN("[pool] %s: %zu tokens do not fit and the pool cannot grow (%u cells, %zu held, %zu free, %zu reachable); it will be prefilled\n",
+                        SRV_WRN("[pool] %s: %zu tokens do not fit and the pool cannot grow (%u cells, %zu held, %zu free, %zu reachable); the restore waits\n",
                                 why, n_tokens, pool_size(), pool_cells_held(), pool_cells_free(), reach);
                         return false;
                     }
@@ -7200,7 +7202,7 @@ private:
             }
         }
 
-        SRV_WRN("[pool] %s: %zu tokens do not fit and the pool cannot grow (%u cells, %zu held, %zu free); it will be prefilled\n",
+        SRV_WRN("[pool] %s: %zu tokens do not fit and the pool cannot grow (%u cells, %zu held, %zu free); the restore waits\n",
                 why, n_tokens, pool_size(), pool_cells_held(), pool_cells_free());
         return false;
     }
@@ -7338,6 +7340,7 @@ private:
                                         n_tokens, read_now() / (1024.0 * 1024.0), read_src(), (long long) bound_ms);
                             }
                             SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT__\n");
+                            n_restore_waits++;
                             return false;
                         }
                     }
@@ -7349,6 +7352,7 @@ private:
                     // the bound passed: the wait is over and the prefill starts now
                     const int64_t waited = wait_started_ms != nullptr && *wait_started_ms != 0
                         ? now_ms - *wait_started_ms : 0;
+                    n_restore_timeouts++;
                     SRV_WRN("[pool] restore wait timed out after %lld ms: prefilling %zu tokens now\n",
                             (long long) waited, n_tokens);
                     SRV_DBG("%s", "__TEST_TAG_POOL_RESTORE_WAIT_TIMEOUT__\n");
@@ -8055,6 +8059,8 @@ private:
                     slots.size(), &not_ready, fetch_key)) {
                 // the install is gone (it was cancelled, or its seat could not be held): what it wrote is already
                 // rolled back, and the caller prefills this prompt from the top
+                n_install_lost++;
+                SLT_WRN(slot, "%s", "[restore-wait] the install was lost: this prompt is prefilled from the top\n");
                 slot.prompt_clear();
             }
 
@@ -11944,6 +11950,9 @@ private:
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
+                SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost\n",
+                        (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
+                        (unsigned long long) n_install_lost);
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);
