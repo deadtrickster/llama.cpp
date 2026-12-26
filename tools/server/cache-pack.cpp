@@ -105,10 +105,10 @@ cache_buf_pool::~cache_buf_pool() {
 }
 
 cache_buf_pool & cache_buf_pool::shared() {
-    // 4 seats x (rows + draft stream) x (ring 8 + the group the caller holds) x 8 MiB, rounded down: a storm of
-    // that shape runs from idle buffers, a bigger one frees its excess
+    // idle buffers are resident memory: keep about three restore streams' rings (9 x 4.25 MiB each); a storm frees
+    // what it took beyond that when it ends
     static cache_buf_pool * pool = [] {
-        size_t mib = 512;
+        size_t mib = 128;
 
         if (const char * env = std::getenv("LLAMA_SERVER_L2_BUF_POOL_MIB"); env != nullptr && *env != '\0') {
             mib = (size_t) std::max(0LL, std::atoll(env));
