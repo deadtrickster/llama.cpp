@@ -2600,7 +2600,14 @@ uint32_t llama_kv_pad_cells(uint32_t n_tokens, uint32_t n_used) {
         const int v = e != nullptr ? atoi(e) : 0;
         return v > 0 ? (uint32_t) v : 0u;
     }();
-    return n_tokens <= 8 && n_used >= pad_from ? pad : 256u;
+    // LLAMA_DECODE_PAD_ROWS=<n>: ubatches of up to n tokens count as decode (default 8). Several seats verify
+    // together in ubatches of seats x (draft + 1) rows, which must keep their shapes too
+    static const uint32_t pad_rows = [] {
+        const char * e = getenv("LLAMA_DECODE_PAD_ROWS");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return v > 0 ? (uint32_t) v : 8u;
+    }();
+    return n_tokens <= pad_rows && n_used >= pad_from ? pad : 256u;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
