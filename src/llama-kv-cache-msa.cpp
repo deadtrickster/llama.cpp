@@ -109,7 +109,7 @@ llama_memory_context_ptr llama_kv_cache_msa::init_batch(
     do {
         balloc.split_reset();
 
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
         while (true) {
             auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
 
@@ -239,7 +239,7 @@ llama_kv_cache_msa_context::llama_kv_cache_msa_context(
         llama_kv_cache_msa * kv,
         slot_info_vec_t sinfos_base,
         slot_info_vec_t sinfos_idx,
-        std::vector<llama_ubatch> ubatches) :
+        llama_ubatch_vec ubatches) :
     kv(kv),
     ubatches(std::move(ubatches)),
     // here we copy the ubatches. not sure if this is ideal

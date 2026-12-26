@@ -136,7 +136,7 @@ public:
            llama_memory_hybrid_iswa * mem,
                     slot_info_vec_t   sinfos_base,
                     slot_info_vec_t   sinfos_swa,
-          std::vector<llama_ubatch>   ubatches);
+          llama_ubatch_vec   ubatches);
 
     ~llama_memory_hybrid_iswa_context() = default;
 
@@ -157,7 +157,7 @@ private:
     // the index of the next ubatch to process
     size_t i_next = 0;
 
-    std::vector<llama_ubatch> ubatches;
+    llama_ubatch_vec ubatches;
 
     const llama_memory_context_ptr ctx_attn;
     const llama_memory_context_ptr ctx_recr;

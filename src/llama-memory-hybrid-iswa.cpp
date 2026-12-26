@@ -71,7 +71,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         balloc.split_reset();
 
         // follow the recurrent pattern for creating the ubatch splits
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
 
         while (true) {
             llama_ubatch ubatch;
@@ -313,7 +313,7 @@ llama_memory_hybrid_iswa_context::llama_memory_hybrid_iswa_context(
            llama_memory_hybrid_iswa * mem,
                     slot_info_vec_t   sinfos_base,
                     slot_info_vec_t   sinfos_swa,
-          std::vector<llama_ubatch>   ubatches) :
+          llama_ubatch_vec   ubatches) :
     ubatches(std::move(ubatches)),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_attn(new llama_kv_cache_iswa_context(mem->get_mem_attn(), std::move(sinfos_base), std::move(sinfos_swa), this->ubatches)),

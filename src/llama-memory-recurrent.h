@@ -56,7 +56,7 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
-    bool prepare(const std::vector<llama_ubatch> & ubatches);
+    bool prepare(const llama_ubatch_vec & ubatches);
 
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
@@ -138,6 +138,10 @@ public:
 
     std::vector<mem_cell> cells;
 
+    // prepare()'s copy of cells and find_slot()'s refcounts, kept for their capacity
+    std::vector<mem_cell> prepare_cells;
+    std::vector<int32_t>  refcounts_buf;
+
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
@@ -212,7 +216,7 @@ public:
     // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem,
-            std::vector<llama_ubatch> ubatches);
+            llama_ubatch_vec ubatches);
 
     virtual ~llama_memory_recurrent_context();
 
@@ -259,7 +263,7 @@ private:
 
     size_t i_next = 0;
 
-    std::vector<llama_ubatch> ubatches;
+    llama_ubatch_vec ubatches;
 
     //
     // data needed for building the compute graph for the current ubatch:

@@ -412,7 +412,8 @@ public:
     }
 
     // copy the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
-    llama_kv_cells cp(const std::vector<uint32_t> & idxs) const {
+    template <typename V>
+    llama_kv_cells cp(const V & idxs) const {
         llama_kv_cells res;
 
         res.resize(idxs.size());
@@ -438,7 +439,8 @@ public:
         std::vector<seq_set_t>         seq;
     };
 
-    void cp(const std::vector<uint32_t> & idxs, snapshot & res) const {
+    template <typename V>
+    void cp(const V & idxs, snapshot & res) const {
         res.pos.resize(idxs.size());
         res.ext.resize(idxs.size());
         res.seq.resize(idxs.size());
@@ -455,7 +457,8 @@ public:
     }
 
     // same as set(idxs, other) for a snapshot taken by cp(idxs, res)
-    void set(const std::vector<uint32_t> & idxs, const snapshot & other) {
+    template <typename V>
+    void set(const V & idxs, const snapshot & other) {
         gen = next_generation();
         assert(idxs.size() == other.pos.size());
 
@@ -519,7 +522,8 @@ public:
     }
 
     // set the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
-    void set(const std::vector<uint32_t> & idxs, const llama_kv_cells & other) {
+    template <typename V>
+    void set(const V & idxs, const llama_kv_cells & other) {
         gen = next_generation();
         assert(idxs.size() == other.pos.size());
 

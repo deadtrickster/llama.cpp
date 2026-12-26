@@ -224,7 +224,7 @@ public:
             llama_memory_hybrid_idx * mem,
                     slot_info_vec_t   sinfos_attn,
                     slot_info_vec_t   sinfos_idx,
-          std::vector<llama_ubatch>   ubatches);
+          llama_ubatch_vec   ubatches);
 
     ~llama_memory_hybrid_idx_context(); // Defined out of line because kpool_state is incomplete here.
 

@@ -77,7 +77,7 @@ struct range_memory : public llama_memory_i {
 
 // a decode step of n_seq sequences with n_rows rows each (1 sampled token + drafts), split like llama_context does
 static void step(llama_batch_ext & b, llama_batch_allocr & ba, const llama_vocab & vocab, range_memory & mem,
-        std::vector<llama_ubatch> & live, std::vector<llama_ubatch> & cached, int n_seq, int n_rows, bool equal, int it) {
+        llama_ubatch_vec & live, llama_ubatch_vec & cached, int n_seq, int n_rows, bool equal, int it) {
     b.clear();
     for (int s = 0; s < n_seq; ++s) {
         for (int j = 0; j < n_rows; ++j) {
@@ -121,8 +121,8 @@ static void test_steady_state(const char * name, bool equal) {
     llama_batch_ext b(/*n_tokens_max*/ 2048, /*n_embd*/ 8, 8, /*n_seq_max*/ 8, &mem, /*n_vocab*/ 100, /*n_pos_per_embd*/ 1);
     llama_batch_allocr ba(1);
 
-    std::vector<llama_ubatch> live;
-    std::vector<llama_ubatch> cached(4);
+    llama_ubatch_vec live;
+    llama_ubatch_vec cached(4);
     live.reserve(64);
 
     // warm-up: the widest step first, then the mix

@@ -913,7 +913,7 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
     do {
         balloc.split_reset();
 
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
         while (true) {
             llama_ubatch ubatch;
 
@@ -962,10 +962,11 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 }
 
-bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
+bool llama_memory_recurrent::prepare(const llama_ubatch_vec & ubatches) {
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
-    auto org_cells = cells;
+    // copied into a kept buffer: its cells and their seq_id sets keep their nodes, so no decode reaches the heap here
+    prepare_cells = cells;
     auto org_used = used;
     auto org_head = head;
 
@@ -979,7 +980,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     }
 
     // restore the original state
-    cells = std::move(org_cells);
+    cells = prepare_cells;
     used = org_used;
     head = org_head;
 
@@ -1160,18 +1161,23 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
         }
-        cell.seq_id.clear();
+        // a cell that already holds exactly this one sequence keeps its set node
+        if (!(ubatch.n_seq_id[i] == 1 && cell.seq_id.size() == 1 && *cell.seq_id.begin() == ubatch.seq_id[i][0])) {
+            cell.seq_id.clear();
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                cell.seq_id.insert(ubatch.seq_id[i][j]);
+            }
+        }
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
-            const llama_seq_id seq_id = ubatch.seq_id[i][j];
-            cell.seq_id.insert(seq_id);
-            cells[seq_id].tail = cell_id;
+            cells[ubatch.seq_id[i][j]].tail = cell_id;
         }
     }
 
     // Find first cell without src refs, to use as the zero-ed state
     {
         // TODO: bake-in src refcounts in the cell metadata
-        std::vector<int32_t> refcounts(size, 0);
+        auto & refcounts = refcounts_buf;
+        refcounts.assign(size, 0);
         for (size_t i = 0; i < size; ++i) {
             const int32_t src = cells[i].src;
             if (src >= 0) {
@@ -1962,7 +1968,7 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
 
 llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
-        std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
+        llama_ubatch_vec ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
 
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 

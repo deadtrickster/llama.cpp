@@ -87,7 +87,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         balloc.split_reset();
 
         // follow the recurrent pattern for creating the ubatch splits
-        std::vector<llama_ubatch> ubatches;
+        llama_ubatch_vec ubatches;
 
         while (true) {
             llama_ubatch ubatch;
@@ -694,7 +694,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
         llama_memory_hybrid_idx * mem,
                 slot_info_vec_t   sinfos_attn,
                 slot_info_vec_t   sinfos_idx,
-      std::vector<llama_ubatch>   ubatches) :
+      llama_ubatch_vec   ubatches) :
     // note: the base copies the ubatches; ctx_idx gets a copy of its own
     llama_memory_hybrid_context(mem, std::move(sinfos_attn), ubatches),
     mem(mem),
