@@ -2649,23 +2649,29 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
 }
 
 // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
-static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type) {
-    std::vector<llama_kv_rows_slice> res(n_slices);
+// res only grows, so its entries keep their seq_ids capacity from one ubatch to the next; the first n_slices are set
+static void get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type,
+                               std::vector<llama_kv_rows_slice> & res) {
+    if (res.size() < n_slices) {
+        res.resize(n_slices);
+    }
 
     if (n_slices == 1) {
         res[0].seq_ids.assign(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq);
+        res[0].p_min = -1;
     } else {
         const uint32_t n_tps = ubatch.n_tokens/n_slices;
 
         for (uint32_t s = 0; s < n_slices; ++s) {
-            res[s].seq_ids = { ubatch.seq_id[s*n_tps][0] };
+            res[s].seq_ids.assign(1, ubatch.seq_id[s*n_tps][0]);
+            res[s].p_min = -1;
         }
     }
 
     // the cells below these positions are masked by the SWA for all tokens of the slice
     // only for SWA types that mask more cells as the token position grows
     if (n_swa == 0 || (swa_type != LLAMA_SWA_TYPE_STANDARD && swa_type != LLAMA_SWA_TYPE_CHUNKED)) {
-        return res;
+        return;
     }
 
     const uint32_t n_tps = ubatch.n_tokens/n_slices;
@@ -2678,8 +2684,6 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
 
         res[s].p_min = swa_type == LLAMA_SWA_TYPE_STANDARD ? p - (llama_pos) n_swa + 1 : (p/(llama_pos) n_swa)*(llama_pos) n_swa;
     }
-
-    return res;
 }
 
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
@@ -2693,7 +2697,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     uint32_t n_max = 0;
 
-    const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+    get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type, rows_slices);
+    const auto & slices = rows_slices;
 
     for (uint32_t s = 0; s < n_slices; ++s) {
         // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
@@ -3254,7 +3259,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        get_kv_rows_slices(*ubatch, (uint32_t) n_slices, n_swa, swa_type, rows_slices);
+        cells.get_seq_cells(rows_slices.data(), n_slices, data, n_rows);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending

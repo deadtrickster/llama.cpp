@@ -742,9 +742,13 @@ public:
     // the cells of slice s at a position below slices[s].p_min are skipped
     LLAMA_ATTRIBUTE_NOINLINE
     void get_seq_cells(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq) const {
-        assert(slices.size() >= 1);
+        get_seq_cells(slices.data(), (int64_t) slices.size(), data, n_per_seq);
+    }
 
-        const int64_t n_slices = (int64_t) slices.size();
+    // the first n_slices entries of slices, so a caller can keep a scratch array that only grows
+    LLAMA_ATTRIBUTE_NOINLINE
+    void get_seq_cells(const llama_kv_rows_slice * slices, int64_t n_slices, int32_t * data, int64_t n_per_seq) const {
+        assert(n_slices >= 1);
 
         const uint32_t n_words = (used_max_p1() + 63)/64;
 
