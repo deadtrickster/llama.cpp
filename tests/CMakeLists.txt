@@ -398,6 +398,17 @@ llama_test(
 set_tests_properties(test-graph-replay-qwen4exp PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
+# the same with decode padded to a series of sizes, 256 cells apart at the start
+llama_test(
+    test-graph-replay
+    NAME test-graph-replay-geom-qwen4exp
+    LABEL main
+    ARGS "${MODEL_DIR}/qwen4exp-moe.gguf"
+)
+set_tests_properties(test-graph-replay-geom-qwen4exp PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "LLAMA_DECODE_PAD=256;LLAMA_DECODE_PAD_GEOM=12"
+)
 
 # the indexer cache is the one the top-k selection reads, so it stays f16 whatever -ctk asks for
 llama_build(test-indexer-type.cpp LINK llama llama-common)
