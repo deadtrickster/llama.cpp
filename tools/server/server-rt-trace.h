@@ -39,7 +39,7 @@ struct server_rt_trace_seq {
     float       age_ms = -1;   // since the last emission, -1 before the first
     uint8_t     so     = RT_SO_NONE;
     bool        ended  = false;
-    std::string key;           // salted session hash, empty when none
+    char        key[17] = {};  // salted session hash (16 hex), empty when none
     int64_t     n_gen0 = 0, n_dp0 = 0, n_da0 = 0;
 };
 
@@ -89,6 +89,9 @@ public:
     uint64_t step() const { return n_tick; }
 
     void push(server_rt_trace_rec && rec);
+
+    // hands rec the empty seqs/views vectors of a record already written, so a step record allocates nothing
+    void take_buffers(server_rt_trace_rec & rec);
     void push_line(std::string && line);  // a whole JSON object, no newline
 
 private:
@@ -116,6 +119,8 @@ private:
     std::mutex              mtx;
     std::condition_variable cv;
     std::vector<item>       queue;
+    std::vector<std::vector<server_rt_trace_seq>>  free_seqs;  // written records' vectors, cleared, for reuse
+    std::vector<std::vector<server_rt_trace_view>> free_views;
     uint64_t                n_drop = 0;
     bool                    stop   = false;
 
