@@ -11871,6 +11871,8 @@ private:
                         seq_mem.seq_rm(sid, -1, -1);
                     });
 
+                metrics.n_restore_dropped = prompt_cache->install_dropped_total;
+
                 for (size_t i = prompt_cache->poll_installs(); i > 0; --i) {
                     queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
                 }
@@ -12139,6 +12141,10 @@ private:
                         SRV_INF("[mem] http: %d admitted (%.1f MiB of bodies), %d waiting (%.1f MiB)\n",
                                 n_in, b_in / (1024.0 * 1024.0), n_wait, b_wait / (1024.0 * 1024.0));
                     }
+                }
+                if (metrics.n_restore_dropped > 0) {
+                    SRV_INF("[mem] restores dropped for a gone task: %llu, each released its seat\n",
+                            (unsigned long long) metrics.n_restore_dropped);
                 }
                 // restore read buffers: allocs should stop growing once the first restores have run
                 const auto bp = cache_buf_pool::shared().stats();

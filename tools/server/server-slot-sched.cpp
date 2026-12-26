@@ -8090,12 +8090,18 @@ void server_prompt_cache::install_slices(int64_t budget_us,
         if (task_waiting && !task_waiting(job.key)) {
             // the task that asked for this restore is gone - cancelled, or handed another seat. Its sequence goes
             // back to empty, the record still stands for the conversation, and the next request restores it again
-            SRV_INF(" - L2: the restore of %zu tokens is dropped: no task is waiting for it any more\n",
-                    job.it->prompt.n_tokens());
+            SRV_WRN(" - L2: the restore of %zu tokens is dropped: no task is waiting for it any more - seat of "
+                    "sequence %d released\n", job.it->prompt.n_tokens(), (int) job.seq_id);
 
-            install_end(job, true);
+            // seat_ok passed, so the seat is still this job's: empty it and hand it back. Left marked as installing,
+            // no picker chooses it again and the deferred queue waits for a seat that never frees
+            forget(job.seq_id);
+
+            install_end(job, /*rollback*/ false);
 
             install_live.erase(install_live.begin() + i);
+            install_dropped_total++;
+            install_done++;   // the freed seat is a wake for one deferred task
             continue;
         }
 
