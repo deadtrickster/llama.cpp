@@ -728,9 +728,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+    std::vector<llama_token> result;
+    common_sampler_sample_and_accept_n_into(gsmpl, ctx, idxs, draft, result, grammar_first);
+    return result;
+}
+
+void common_sampler_sample_and_accept_n_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
-    std::vector<llama_token> result;
+    result.clear();
     result.reserve(idxs.size());
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
@@ -757,8 +763,6 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         result.push_back(id);
     }
-
-    return result;
 }
 
 // The round's verdict read from the device's own picks. What it saves is the vocab of logits per verify row:
@@ -766,7 +770,15 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // all rows comes before any accept, so a row the device did not sample leaves the sampler untouched and the
 // caller's host fallback starts from the state it expects.
 std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool lazy_masks, enum common_sampler_backend_fallback * fallback) {
+    std::vector<llama_token> result;
+    common_sampler_sample_and_accept_n_backend_into(gsmpl, ctx, idxs, draft, result, lazy_masks, fallback);
+    return result;
+}
+
+void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool lazy_masks, enum common_sampler_backend_fallback * fallback) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    result.clear();
 
     llama_synchronize(ctx);
 
@@ -788,10 +800,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
             *fallback = veto;
         }
 
-        return {};
+        return;
     }
 
-    std::vector<llama_token> ids(idxs.size());
+    // every row's pick is read before any accept; result holds them and is cut to the accepted prefix below
+    auto & ids = result;
+    ids.resize(idxs.size());
 
     for (size_t i = 0; i < idxs.size(); ++i) {
         ids[i] = llama_get_sampled_token_ith(ctx, idxs[i]);
@@ -801,20 +815,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
                 *fallback = COMMON_SAMPLER_BACKEND_FALLBACK_NO_ROWS;
             }
 
-            return {};
+            result.clear();
+            return;
         }
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
-    std::vector<llama_token> result;
-    result.reserve(ids.size());
-
     size_t i = 0;
     for (; i < draft.size(); i++) {
         common_sampler_accept(gsmpl, ids[i], true);
-
-        result.push_back(ids[i]);
 
         // same rule as common_sampler_sample_and_accept_n: draft tokens past an EOG are not output; and under
         // lazy_masks, a row whose acceptance turns a mask on ends the round - the device picks past it were
@@ -827,11 +837,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct commo
 
     if (i == draft.size()) {
         common_sampler_accept(gsmpl, ids[i], true);
-
-        result.push_back(ids[i]);
     }
 
-    return result;
+    result.resize(i + 1);
 }
 
 bool common_sampler_backend_sampling(const struct common_sampler * gsmpl, bool lazy_masks) {
@@ -887,10 +895,16 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
+    std::vector<llama_token> result;
+    common_sampler_sample_and_accept_n_rejection_into(gsmpl, ctx, idxs, draft, draft_q, result, grammar_first);
+    return result;
+}
+
+void common_sampler_sample_and_accept_n_rejection_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, std::vector<llama_token> & result, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
-    std::vector<llama_token> result;
+    result.clear();
     result.reserve(idxs.size());
 
     // draws come from the sampler's own stream, so they stay independent of what was drafted
@@ -989,7 +1003,6 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         result.push_back(id);
     }
 
-    return result;
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {

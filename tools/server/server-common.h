@@ -258,6 +258,7 @@ public:
 
     // for compatibility with context shift and prompt truncation
     void insert(const llama_tokens & inp_tokens);
+    void insert(const llama_token * inp_tokens, size_t n); // no temporary vector for a slice
 
     // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;

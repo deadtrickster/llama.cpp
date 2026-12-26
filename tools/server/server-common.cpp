@@ -720,6 +720,10 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
     tokens.insert(tokens.end(), inp_tokens.begin(), inp_tokens.end());
 }
 
+void server_tokens::insert(const llama_token * inp_tokens, size_t n) {
+    tokens.insert(tokens.end(), inp_tokens, inp_tokens + n);
+}
+
 const llama_tokens & server_tokens::get_tokens() const {
     GGML_ASSERT(!has_mtmd);
     return tokens;
