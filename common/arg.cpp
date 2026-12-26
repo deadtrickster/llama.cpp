@@ -4223,10 +4223,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         add_opt(common_arg(
             {"--pool-restore-wait-ms"}, "N",
             string_format(
-                "[pool-restore-wait] a state restore the pool refuses for cells defers its launch and waits\n"
-                "instead of prefilling the whole prompt from 0. It restores if the pool has room when the wait\n"
-                "ends, and prefills otherwise. The wait is bounded by the prefill it replaces; this caps it.\n"
-                "(default: %d, 0 = off)", params.pool_restore_wait_ms
+                "[pool-restore-wait] a state restore the pool refuses for cells defers its launch and waits, seat\n"
+                "free, instead of prefilling the whole prompt from 0; it is admitted once the record, the new tail\n"
+                "and a decode margin fit. This caps the wait; past it the prefill runs and says so.\n"
+                "(default: %d, 0 = prefill at once)", params.pool_restore_wait_ms
             ),
             [](common_params & params, int value) {
                 if (value < 0) {
