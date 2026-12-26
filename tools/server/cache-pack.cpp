@@ -2125,7 +2125,12 @@ bool cache_pack_store::stream::begin(cache_pack_store & store, const std::vector
                     const int64_t t_disk = cache_pack_store::now_us();
                     const size_t  need   = (size_t) cache_pack_store::align_up(l.size);
 
-                    // a slot keeps its buffer from group to group and trades it in only for a bigger one
+                    // a slot keeps its buffer from group to group and trades it in only for a bigger one. A pool
+                    // capped at 0 is the unpooled path: a fresh buffer per group
+                    if (pool_->max_idle_bytes() == 0) {
+                        buf.release();
+                    }
+
                     if (buf.capacity() >= need || buf.reserve(need, pool_)) {
                         ok = l2_read_group_into(fd, direct, l.path, l.offset, l.size,
                                                 l2_group_dst{ buf.data(), buf.capacity() }, why);
