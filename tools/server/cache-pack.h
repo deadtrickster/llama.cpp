@@ -327,12 +327,12 @@ public:
     // [shard] a store this one's reads try first: a peer's store over the network prefers this box's own packs,
     // so the part of a conversation this box already holds (a shared preamble) is not fetched. Set before use
     void set_prefer(const cache_pack_store * other) { prefer_ = other; }
+    size_t n_preferred() const { return n_preferred_.load(); }
 
     // where read_many() and stream take their buffers: the process's pool unless a caller gives another, which
     // must outlive the store and every buffer it handed out
     void set_buf_pool(cache_buf_pool * pool) { buf_pool_ = pool != nullptr ? pool : &cache_buf_pool::shared(); }
     cache_buf_pool * buf_pool() const { return buf_pool_; }
-    size_t n_preferred() const { return n_preferred_.load(); }
 
     // a group read in flight, a ring of slots deep: the caller installs one group while the ones after it are still
     // being read, so a restore of hundreds of groups holds `ring` of them at a time instead of all of them. The
