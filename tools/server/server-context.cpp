@@ -10375,7 +10375,9 @@ private:
         return true;
     }
 
-    void iterate(std::deque<server_slot> & slots, std::function<void(server_slot &)> callback) {
+    // templates, not std::function: a capturing lambda wider than two pointers would be heap-allocated per call
+    template <typename F>
+    void iterate(std::deque<server_slot> & slots, F && callback) {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto & slot : slots) {
                 const bool is_child = slot.is_processing() && slot.task->is_child();
@@ -10393,7 +10395,8 @@ private:
         }
     }
 
-    void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
+    template <typename F>
+    void iterate(std::vector<server_slot *> & slots, F && callback) {
         for (auto & slot : slots) {
             try {
                 callback(*slot);
@@ -12804,6 +12807,10 @@ private:
         }
     }
 
+    // pre_decode_once()'s slot lists, kept for their capacity
+    std::vector<server_slot *> pre_generating;
+    std::vector<server_slot *> pre_drafting;
+
     void pre_decode_once() {
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -12890,8 +12897,10 @@ private:
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
-        std::vector<server_slot *> generating;
-        std::vector<server_slot *> drafting;
+        auto & generating = pre_generating;
+        auto & drafting   = pre_drafting;
+        generating.clear();
+        drafting.clear();
 
         // [spec-group-rows] how many sequences will verify this round, so each can be held to its share of the rows
         const int32_t group_rows = spec ? params_base.speculative.draft.group_rows : 0;
