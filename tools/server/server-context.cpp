@@ -4903,6 +4903,98 @@ private:
         }
     }
 
+    // [move] give a yielded generation's id and cells up through the disk tier instead of a host copy: its state is
+    // written as a grouped record at its tip, the cells go, and the resume installs that record the way a cached
+    // prompt's restore does. The host holds no copy, so a full KV pool costs a write and a read, never a multi-GiB
+    // allocation. False = not possible here (no grouped disk tier, media, the write did not land): the caller copies
+    bool seq_move_to_disk(server_sequence & s) {
+        GGML_ASSERT(!s.seated() && !s.offloaded() && s.mid_flight());
+
+        static const bool off = [] {
+            const char * v = std::getenv("LLAMA_SERVER_MOVE_TO_DISK");
+            return v != nullptr && std::atoi(v) == 0;
+        }();
+        if (off || prompt_cache == nullptr || ctx_tgt == nullptr || prompt_cache->disk_dir.empty() ||
+                !prompt_cache->groups_enabled(ctx_tgt)) {
+            return false;
+        }
+
+        const server_prompt & prompt = s.prompt;
+        const int n = (int) prompt.tokens.size();
+        // a conversation another box owns is forwarded there, and its record is not this tier's to resume from
+        if (n <= 0 || prompt.tokens.has_media() || !prompt_cache->forward_of(prompt).empty()) {
+            return false;
+        }
+
+        llama_context * dft = s.spec_off ? nullptr : ctx_dft;
+
+        prompt_cache->poll_writes();
+
+        const auto write = [&]() -> size_t {
+            std::vector<cache_group_id> groups_out;
+            std::vector<cache_group_id> draft_out;
+            return prompt_cache->write_through_groups(prompt, n, s.wt_groups, ctx_tgt, dft, s.seq_id, groups_out,
+                    /*tail*/ true, 0, -1, s.wt_draft_groups, dft != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
+                    /*trigger*/ L2_WEAR_EVICT, prompt_cache->ckpt_tokens, s.wt_ckpt_depth);
+        };
+
+        size_t staged = write();
+        if (staged == 0 && prompt_cache->wt_staged_bytes > 0) {
+            prompt_cache->wait_writes();   // the permit was full: let the writes in flight land, then once more
+            prompt_cache->poll_writes();
+            staged = write();
+        }
+        if (staged == 0 || prompt_cache->states.empty()) {
+            return false;
+        }
+
+        server_prompt_cache_state & st = prompt_cache->states.back();
+        if ((int) st.prompt.n_tokens() != n || st.uid == 0) {
+            return false;
+        }
+        const uint64_t uid = st.uid;
+
+        prompt_cache->wait_write(st);
+
+        bool landed = false;
+        for (const auto & e : prompt_cache->states) {
+            if (e.uid == uid) {
+                landed = e.spilled() && !e.resident;
+                break;
+            }
+        }
+        if (!landed) {
+            return false;
+        }
+
+        const int64_t free_tgt_before = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+        const int64_t free_dft_before = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+
+        seq_mem.seq_rm(s.seq_id, -1, -1);
+
+        const int64_t free_tgt_after = llama_memory_n_cells_free(llama_get_memory(ctx_tgt));
+        const int64_t free_dft_after = ctx_dft ? llama_memory_n_cells_free(llama_get_memory(ctx_dft)) : -1;
+        const size_t  n_cells_tgt    = free_tgt_after > free_tgt_before ? (size_t) (free_tgt_after - free_tgt_before) : 0;
+        s.n_cells_dft = free_dft_before >= 0 && free_dft_after > free_dft_before
+                ? (size_t) (free_dft_after - free_dft_before) : 0;
+
+        s.cache_uid = uid;
+
+        SRV_INF("[move] sequence %d mid-flight (task %d, %d tokens, %zu cells) went to disk as record %llu "
+                "(%.1f MiB staged), no host copy\n", s.seq_id, s.task->id, n, n_cells_tgt, (unsigned long long) uid,
+                staged / 1048576.0);
+
+        s.seq_id = -1;
+        return true;
+    }
+
+    // the disk move when it is possible, the host copy otherwise
+    void seq_move_out(server_sequence & s) {
+        if (!seq_move_to_disk(s)) {
+            seq_offload(s);
+        }
+    }
+
     // [seq] copy a yielded generation's state out and give up its id: the last rung, taken only when no id
     // can be had any other way. This is the 1.4-13 GB path on GLM; T2.7 routes it through the prompt cache.
     void seq_offload(server_sequence & s) {
@@ -6169,7 +6261,7 @@ private:
                 // [pool-suspend] the third place a pool reason makes a copy: handing this sequence's id over
                 pool_suspend_admit(*cands.front(), "a sequence id for another conversation");
                 id = cands.front()->seq_id;
-                seq_offload(*cands.front());
+                seq_move_out(*cands.front());
                 return id;
             }
         }
@@ -6361,7 +6453,7 @@ private:
         }
 
         if (offload) {
-            seq_offload(*v);
+            seq_move_out(*v);
         }
 
         SRV_DBG("%s", "__TEST_TAG_DEADLINE_PREEMPT__\n");
@@ -6442,7 +6534,7 @@ private:
         // places --pool-suspend-host-max-mib applies
         pool_suspend_admit(*cands.front(), "a yielded generation giving its cells up");
 
-        seq_offload(*cands.front());
+        seq_move_out(*cands.front());
 
         return true;
     }
@@ -6787,7 +6879,7 @@ private:
             return false;
         }
 
-        seq_offload(*s);
+        seq_move_out(*s);
 
         SRV_DBG("%s", "__TEST_TAG_POOL_SUSPEND_FOR_ROOM__\n");
 
@@ -6937,7 +7029,7 @@ private:
         server_sequence * s = slot.seq;
         const bool released = slot.seat_release();
         GGML_ASSERT(released);
-        seq_offload(*s);
+        seq_move_out(*s);
 
         SRV_DBG("%s", parking ? "__TEST_TAG_POOL_PARK_PREFILL__\n" : "__TEST_TAG_POOL_SUSPEND__\n");
         return true;
