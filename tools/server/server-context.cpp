@@ -4930,11 +4930,23 @@ private:
 
         prompt_cache->poll_writes();
 
+        // continue from the longest list the disk holds for this prompt: a seat restored from another record has an
+        // empty cursor, and walking every window again would stage the whole conversation in host memory
+        std::vector<cache_group_id> groups_in = s.wt_groups;
+        std::vector<cache_group_id> draft_in  = s.wt_draft_groups;
+        {
+            auto cover = prompt_cache->covered_by(prompt);
+            if (cover.groups.size() > groups_in.size()) {
+                groups_in = std::move(cover.groups);
+                draft_in  = std::move(cover.draft_groups);
+            }
+        }
+
         const auto write = [&]() -> size_t {
             std::vector<cache_group_id> groups_out;
             std::vector<cache_group_id> draft_out;
-            return prompt_cache->write_through_groups(prompt, n, s.wt_groups, ctx_tgt, dft, s.seq_id, groups_out,
-                    /*tail*/ true, 0, -1, s.wt_draft_groups, dft != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
+            return prompt_cache->write_through_groups(prompt, n, groups_in, ctx_tgt, dft, s.seq_id, groups_out,
+                    /*tail*/ true, 0, -1, draft_in, dft != nullptr ? &draft_out : nullptr, /*rec*/ nullptr,
                     /*trigger*/ L2_WEAR_EVICT, prompt_cache->ckpt_tokens, s.wt_ckpt_depth);
         };
 
