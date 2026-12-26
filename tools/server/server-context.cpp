@@ -4750,10 +4750,16 @@ private:
             return false;
         }
 
+        // a conversation another box owns would be forwarded there; the move is this box's own resume point, so the
+        // conversation is written here and this box writes it from now on, as --cache-peer-fallback makes it do
+        if (!prompt_cache->forward_of(s.prompt).empty()) {
+            SRV_INF("[move] task %d's conversation was owned by %s: it is written here from now on\n", s.task->id,
+                    s.prompt.owner.c_str());
+            s.prompt.owner.clear();
+        }
         const server_prompt & prompt = s.prompt;
         const int n = (int) prompt.tokens.size();
-        // a conversation another box owns is forwarded there, and its record is not this tier's to resume from
-        if (n <= 0 || prompt.tokens.has_media() || !prompt_cache->forward_of(prompt).empty()) {
+        if (n <= 0 || prompt.tokens.has_media()) {
             return false;
         }
 
