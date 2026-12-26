@@ -2991,10 +2991,17 @@ void common_state_buf::resize(size_t n, bool pin) {
     bool pinned = false;
     uint8_t * mem = pool().take(n, cap, pin, pinned);
     if (!mem) {
-        // round big states to 64 MiB (a conversation re-saved a turn later fits its old slab), small ones to
-        // 2 MiB: a checkpoint's draft/spec blobs are a few MB and mapped 64 MiB each, ~4 GB per conversation
-        const size_t unit = n >= (256ull<<20) ? (64ull<<20) : (2ull<<20);
-        cap = ((n + unit - 1) / unit) * unit;
+        // size classes: 2 MiB granules, then eight classes per power of two (at most 1/8 over the request), so
+        // every request of a class fits every slab of it and the pool's slabs are reused instead of re-mapped
+        cap = ((n + (2ull<<20) - 1) >> 21) << 21;
+        if (cap > (16ull<<20)) {
+            size_t p2 = 1;
+            while ((p2 << 1) <= cap) {
+                p2 <<= 1;
+            }
+            const size_t step = p2 / 8;
+            cap = ((cap + step - 1) / step) * step;
+        }
         mem = pool().fresh(cap);
         if (!mem) { cap = n; mem = pool().fresh(cap); }
         if (!mem) { throw std::runtime_error("common_state_buf: mmap failed"); }

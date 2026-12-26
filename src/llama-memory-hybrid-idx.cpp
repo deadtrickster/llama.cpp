@@ -706,7 +706,15 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
-llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
+// a context lives for one decode: its k-pool state goes back here for the next one instead of being freed, so its
+// per-cell vectors keep their capacity (every field is rebuilt by kpool_build_state; generations only compare equal)
+static thread_local std::unique_ptr<llama_memory_hybrid_idx_context::kpool_state> g_kpool_spare;
+
+llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
+    if (kpool_st && !g_kpool_spare) {
+        g_kpool_spare = std::move(kpool_st);
+    }
+}
 
 bool llama_memory_hybrid_idx_context::next() {
     // Clear only after a successful ubatch.
@@ -734,7 +742,7 @@ bool llama_memory_hybrid_idx_context::apply() {
     if (res && kpool_track()) {
         mem->kpool_layout_update();
         if (!kpool_st) {
-            kpool_st = std::make_unique<kpool_state>();
+            kpool_st = g_kpool_spare ? std::move(g_kpool_spare) : std::make_unique<kpool_state>();
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
@@ -1050,7 +1058,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // qwen4exp: 256 bytes at offset 34652 of a 32-token window's blob - the indexer's row 0, the pooled half
     // of a 512-byte row - and one duplicate group per run of the same conversation)
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> cell_state(n_new_g > n_new ? n_cells : 0, 0);
+    static thread_local std::vector<uint8_t> cell_state;   // kept across steps: assign() reuses its capacity
+    cell_state.assign(n_new_g > n_new ? n_cells : 0, 0);
 
     if (!cell_state.empty()) {
         for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {

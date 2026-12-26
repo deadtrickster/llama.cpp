@@ -273,7 +273,9 @@ private:
     size_t i_cur = 0;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
-    struct kpool_state;
+public:
+    struct kpool_state;   // public so the spare kept between decodes can name it
+private:
     kpool_state kpool_build_sizes() const;
     void kpool_build_state(const llama_ubatch & ubatch);
     const kpool_state & kpool_cur() const;
