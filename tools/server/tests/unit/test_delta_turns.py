@@ -51,7 +51,7 @@ def make_server(tmp_path, *, slots: int = 1, cache_ram: int = 256, disk: bool = 
         sp.cache_tier_disk_mib = disk_mib
     # stories15M was trained on 128 tokens and the server caps a slot at that: the test needs longer prompts
     arch = os.environ.get("DELTA_TEST_ARCH", "llama")
-    sp.extra_args = ["--override-kv", f"{arch}.context_length=int:{n_ctx}"] + (["--delta-turns"] if delta else [])
+    sp.extra_args = ["--override-kv", f"{arch}.context_length=int:{n_ctx}"] + (["--delta-turns"] if delta else ["--no-delta-turns"])
     sp.extra_args += os.environ.get("DELTA_TEST_ARGS", "").split()
     sp.log_path = str(tmp_path / "server.log")
     sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_DELTA_VERIFY": "1", **(extra_env or {})}

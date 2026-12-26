@@ -61,6 +61,8 @@ def _server(ingest, verify=True, ring_mib=None, chat_input_special=None):
         s.env["LLAMA_SERVER_INGEST_VERIFY"] = "1" if verify else "0"
         if ring_mib is not None:
             s.env["LLAMA_SERVER_INGEST_RING_MIB"] = str(ring_mib)
+    else:
+        s.env["LLAMA_SERVER_INGEST"] = "0"
     return s
 
 

@@ -2378,7 +2378,7 @@ int common_chat_parser_mode() {
     if (g_chat_parser_mode < 0) {
         const char * m = getenv("LLAMA_CHAT_PARSER");
         const char * v = getenv("LLAMA_CHAT_PARSER_VERIFY");
-        g_chat_parser_mode   = m ? std::max(0, std::min(2, atoi(m))) : 0;
+        g_chat_parser_mode   = m ? std::max(0, std::min(2, atoi(m))) : 2;
         g_chat_parser_verify = v && atoi(v) != 0;
     }
     return g_chat_parser_mode;

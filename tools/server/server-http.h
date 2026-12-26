@@ -107,7 +107,7 @@ struct server_http_context {
 
     void get(const std::string & path, const handler_t & handler) const;
     void post(const std::string & path, const handler_t & handler) const;
-    // [ingest] like post(), with the body received into a fixed ring when LLAMA_SERVER_INGEST is set
+    // [ingest] like post(), with the body received into a fixed ring unless LLAMA_SERVER_INGEST=0
     void post_ingest(const std::string & path, const handler_t & handler) const;
     void del(const std::string & path, const handler_t & handler) const;
     void ws(const std::string & path, const ws_handler_t & handler) const;
