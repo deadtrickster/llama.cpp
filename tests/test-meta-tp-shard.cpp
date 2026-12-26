@@ -43,8 +43,10 @@ ggml_tensor * view_rows(ggml_context * ctx, ggml_tensor * t, int64_t t0, int64_t
     return ggml_view_4d(ctx, t, t->ne[0], nc, 1, 1, t->nb[1], t->nb[1] * nc, t->nb[1] * nc, t0 * t->nb[1]);
 }
 
-// returns {top_k of layer 1, candidate blocks of layer 1, top_k of layer 2} as F32
-std::vector<ggml_tensor *> build(ggml_context * ctx, ggml_cgraph * gf, const inputs & in, bool shard) {
+// returns {top_k of layer 1, candidate blocks of layer 1, top_k of layer 2} as F32. reads gets layer 2's views of the
+// candidate blocks, per chunk: shard views of a mirrored tensor, as a split on another device copies them out
+std::vector<ggml_tensor *> build(ggml_context * ctx, ggml_cgraph * gf, const inputs & in, bool shard,
+        std::vector<ggml_tensor *> & reads) {
     const auto sh = [&](ggml_tensor * t, int axis) { return shard ? ggml_meta_shard(ctx, t, axis) : t; };
     const auto filled = [&](int64_t ne0, int64_t ne1, float v) {
         return ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1), v);
@@ -101,7 +103,8 @@ std::vector<ggml_tensor *> build(ggml_context * ctx, ggml_cgraph * gf, const inp
                 ggml_tensor * zr = shard ? sh(filled(TOPB, nc, 0.0f), 1) : filled(1, TOPB * nc, 0.0f);
                 ggml_tensor * bm = ggml_cont(ctx, ggml_view_3d(ctx, score, 1, NBLK, nc, BS * ggml_element_size(score), score->nb[1], 0));
                 bm = ggml_fill(ctx, bm, -INFINITY);
-                bm = ggml_set_rows(ctx, bm, ggml_reshape_3d(ctx, zr, 1, TOPB, nc), ggml_reshape_3d(ctx, bsel, TOPB, nc, 1));
+                reads.push_back(ggml_reshape_3d(ctx, bsel, TOPB, nc, 1));
+                bm = ggml_set_rows(ctx, bm, ggml_reshape_3d(ctx, zr, 1, TOPB, nc), reads.back());
                 bm = ggml_reshape_4d(ctx, bm, 1, NBLK, nc, 1);
                 score = ggml_add(ctx, ggml_reshape_4d(ctx, score, BS, NBLK, nc, 1), bm);
                 score = ggml_reshape_4d(ctx, score, nkv, nc, 1, 1);
@@ -117,6 +120,7 @@ std::vector<ggml_tensor *> build(ggml_context * ctx, ggml_cgraph * gf, const inp
         if (pick) {
             cand_sel = shard ? ggml_cast(ctx, ggml_meta_gather(ctx, z_sel, last_sel), GGML_TYPE_I32) : join(parts_sel);
             outs.push_back(ggml_cast(ctx, cand_sel, GGML_TYPE_F32));
+            ggml_set_output(cand_sel); // read again through the views after the graph
         }
     }
     for (ggml_tensor * o : outs) {
@@ -141,7 +145,8 @@ std::vector<std::vector<float>> run(ggml_backend_t backend, bool shard) {
         ggml_set_input(t);
     }
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
-    std::vector<ggml_tensor *> outs = build(ctx, gf, in, shard);
+    std::vector<ggml_tensor *> reads;
+    std::vector<ggml_tensor *> outs = build(ctx, gf, in, shard, reads);
 
     ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     GGML_ASSERT(ggml_gallocr_alloc_graph(ga, gf));
@@ -193,6 +198,21 @@ std::vector<std::vector<float>> run(ggml_backend_t backend, bool shard) {
         }
         res.push_back(v);
     }
+    // the candidate blocks as layer 2's views read them out of the buffer, sync and async
+    for (int async = 0; async < 2; async++) {
+        std::vector<float> v;
+        for (ggml_tensor * t : reads) {
+            std::vector<int32_t> iv(ggml_nelements(t));
+            if (async) {
+                ggml_backend_tensor_get_async(backend, t, iv.data(), 0, ggml_nbytes(t));
+                ggml_backend_synchronize(backend);
+            } else {
+                ggml_backend_tensor_get(t, iv.data(), 0, ggml_nbytes(t));
+            }
+            v.insert(v.end(), iv.begin(), iv.end());
+        }
+        res.push_back(v);
+    }
     ggml_gallocr_free(ga);
     ggml_free(ctx);
     return res;
@@ -221,11 +241,13 @@ int main() {
     const auto tp_plain  = run(meta_be, false);
     const auto tp_shard  = run(meta_be, true);
 
-    const int64_t ks[] = { TOPK, TOPB, TOPK };
-    const char * names[] = { "l1 top-k", "l1 cand blocks", "l2 top-k" };
+    const int64_t ks[] = { TOPK, TOPB, TOPK, TOPB, TOPB };
+    const char * names[] = { "l1 top-k", "l1 cand blocks", "l2 top-k", "l2 cand read", "l2 cand read async" };
+    // the reads hold the candidate blocks: compare them with the reference's
+    const size_t ref_of[] = { 0, 1, 2, 1, 1 };
     int fails = 0;
     for (size_t i = 0; i < ref.size(); i++) {
-        const auto a = sorted_rows(ref[i], ks[i]);
+        const auto a = sorted_rows(ref[ref_of[i]], ks[i]);
         for (const auto * other : { &ref_shard, &tp_plain, &tp_shard }) {
             const auto b = sorted_rows((*other)[i], ks[i]);
             const bool same = a.size() == b.size() && memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
