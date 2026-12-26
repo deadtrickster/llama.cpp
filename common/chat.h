@@ -583,8 +583,8 @@ class common_chat_session {
     const common_chat_msg & feed_vm(const common_chat_input & chunk, bool is_partial);
 };
 
-// LLAMA_CHAT_PARSER: 0 (default) the recursive parser over the whole message per token, 1 the allocation-free
-// parser over the whole message, 2 the allocation-free parser resumed at its checkpoint.
+// LLAMA_CHAT_PARSER: 0 the recursive parser over the whole message per token, 1 the allocation-free
+// parser over the whole message, 2 (default) the allocation-free parser resumed at its checkpoint.
 // LLAMA_CHAT_PARSER_VERIFY=1 also runs the recursive parser on every call and aborts on any difference.
 int  common_chat_parser_mode();
 void common_chat_parser_set_mode(int mode, bool verify);

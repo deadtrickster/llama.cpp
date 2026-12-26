@@ -1080,7 +1080,7 @@ struct common_params {
 
     // "advanced" endpoints are disabled by default for better security
     bool endpoint_slots   = true;
-    bool    delta_turns     = false; // [delta] previous_response_id + new messages, docs/delta-turns.md
+    bool    delta_turns     = true;  // [delta] previous_response_id + new messages, docs/delta-turns.md
     int32_t delta_turns_mib = 512;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;

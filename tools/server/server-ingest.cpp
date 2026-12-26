@@ -898,7 +898,7 @@ const ingest_config & ingest_get_config() {
 void ingest_init(const common_params & params) {
     auto & g = G();
     const char * on = getenv("LLAMA_SERVER_INGEST");
-    g.cfg.enabled = on != nullptr && atoi(on) > 0;
+    g.cfg.enabled = on == nullptr || atoi(on) > 0;
     if (!g.cfg.enabled) {
         return;
     }

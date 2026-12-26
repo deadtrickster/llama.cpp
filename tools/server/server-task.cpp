@@ -154,14 +154,14 @@ json task_params::to_json(bool only_metrics) const {
 //
 // task_result_state
 //
-// [chat-delta] LLAMA_SERVER_CHAT_DELTA=1: the per-token update compares and copies only what the message gained,
+// [chat-delta] on unless LLAMA_SERVER_CHAT_DELTA=0: the per-token update compares and copies only what the message gained,
 // and the message buffers come from a pool, so a stream allocates nothing once a message as long has been served.
 // LLAMA_SERVER_CHAT_DELTA_VERIFY=1 also runs the full copy and diff and aborts on any difference
 static int chat_delta_mode() {
     static const int mode = [] {
         const char * e = getenv("LLAMA_SERVER_CHAT_DELTA");
         const char * v = getenv("LLAMA_SERVER_CHAT_DELTA_VERIFY");
-        const int m = e != nullptr && atoi(e) > 0 ? 1 : 0;
+        const int m = e == nullptr || atoi(e) > 0 ? 1 : 0;
         return m != 0 && v != nullptr && atoi(v) > 0 ? 2 : m;
     }();
     return mode;

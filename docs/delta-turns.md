@@ -6,10 +6,10 @@ and a short window of its history, renders only the new messages, and prefills o
 the cached KV state. When the state is gone the server says so with a `409` and the client resends
 the full conversation.
 
-Off by default. The server enables it with `--delta-turns` (`LLAMA_ARG_DELTA_TURNS=1`).
+On by default. `--no-delta-turns` (`LLAMA_ARG_DELTA_TURNS=0`) turns it off.
 `GET /props` returns `"delta_turns": {"enabled": true}` when it is on. A client sends
 `previous_response_id` only to a server that says so. A server built with this code but running
-without the flag answers a delta request with `409 resend_full` (reason `disabled`). An older server
+with it off answers a delta request with `409 resend_full` (reason `disabled`). An older server
 ignores the field and would treat the tail as the whole conversation.
 
 ## Request
