@@ -90,9 +90,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 // returns at least 1 token, up to idxs.size()
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+// the same into result, which keeps its capacity across rounds
+void common_sampler_sample_and_accept_n_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool grammar_first = false);
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+void common_sampler_sample_and_accept_n_rejection_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, std::vector<llama_token> & result, bool grammar_first = false);
 
 // The verdict of a speculative round from tokens the backend already sampled: one int per verify row instead of
 // a vocab of logits per row. Empty result means a row was not sampled on the device - nothing has been accepted
@@ -109,6 +112,7 @@ enum common_sampler_backend_fallback {
 };
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_backend(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool lazy_masks = false, enum common_sampler_backend_fallback * fallback = nullptr);
+void common_sampler_sample_and_accept_n_backend_into(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, std::vector<llama_token> & result, bool lazy_masks = false, enum common_sampler_backend_fallback * fallback = nullptr);
 
 // Whether the chain survived the checks that rule backend sampling out (a grammar, a reasoning budget). Binding a
 // chain the device cannot run would have it pick a token the host's mask never saw, so callers ask the sampler.
