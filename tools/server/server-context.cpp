@@ -11172,6 +11172,7 @@ private:
         }
         auto & r = rt_tr;
         r = server_rt_trace_rec{};
+        rt_trace->take_buffers(r);
         r.step    = rt_trace->step();
         r.t_ns    = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         r.wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -11189,7 +11190,7 @@ private:
             q.st    = gen ? 'd' : pre ? 'p' : 'w';
             q.depth = slot.prompt.n_tokens();
             q.rem   = pre ? std::max<int64_t>(0, (int64_t) slot.task->n_tokens() - q.depth) : 0;
-            q.key   = slot.task->trace_key;
+            snprintf(q.key, sizeof(q.key), "%s", slot.task->trace_key.c_str());
             if (rt_sched.task_of(slot.id) == slot.task->id) {
                 q.credit = (float) rt_sched.credit(slot.id);
                 const int64_t te = rt_sched.t_emit_us(slot.id);
@@ -11203,6 +11204,8 @@ private:
     }
 
     // the built batch: rows per sequence, and why a live sequence has none
+    std::vector<llama_seq_id> rt_tr_sid; // rt_trace_batch()'s sequence ids, kept for their capacity
+
     void rt_trace_batch() {
         auto & r = rt_tr;
         r.kind  = (uint8_t) rt_actual;
@@ -11210,7 +11213,8 @@ private:
         r.why   = (uint8_t) rt_plan.why;
         r.n     = batch.size();
         r.np    = 0;
-        std::vector<llama_seq_id> sid;
+        auto & sid = rt_tr_sid;
+        sid.clear();
         for (auto & q : r.seqs) {
             const server_slot * slot = rt_trace_slot(q.id);
             sid.push_back(slot ? slot->seq_id : -1);
