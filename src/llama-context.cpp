@@ -2860,6 +2860,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
+    // backend_init probes the chain in a throwaway graph and resets its inputs; a decode inside a layer-yield pause
+    // runs before any reserve, so its lane graph must not be reused with them
+    sampling_res = nullptr;
+
     // a hybrid split samples on its output device, which is a plain one unless the last layers are tensor-parallel
     if (sampler && (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.dev_is_meta(model.dev_output()))) {
         static bool warned = false;
@@ -4590,6 +4594,10 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    // the build pointed the bound samplers' inputs at this graph, which is never allocated: no kept graph (the
+    // layer-yield lane survives a reserve) may set its sampling inputs again before a rebuild
+    sampling_res = nullptr;
 
     if (gf && n_tokens > n_seqs) {
         llama_graph_size_dump(gf, n_tokens);
