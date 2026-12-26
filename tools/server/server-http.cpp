@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-http.h"
 #include "server-common.h"
+#include "server-ingest.h"
 #include "ui.h"
 
 #include <cpp-httplib/httplib.h>
@@ -927,79 +928,224 @@ void server_http_context::get(const std::string & path, const server_http_contex
     }
 }
 
+static int request_class(const httplib::Request & req) {
+    int cls = 0;
+    for (const auto & [key, value] : req.headers) {
+        std::string k = key, v = value;
+        std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        if (k == "x-llama-priority" && (v == "batch" || v == "background")) {
+            cls = 1;
+        }
+    }
+    return cls;
+}
+
+static void set_admit_refusal(httplib::Response & res, int status) {
+    res.status = status;
+    res.set_header("Retry-After", "5");
+    res.set_content(safe_json_to_str(json {
+        {"error", {
+            {"message", status == 503 ? "too many request bytes waiting (see --http-wait-mib)" : "client gone"},
+            {"type", "unavailable_error"},
+            {"code", status}
+        }}
+    }), "application/json; charset=utf-8");
+}
+
+// the body is in hand (or, with ingest, in the slot's ring): admit, translate a form, run the handler
+static void post_body(const server_http_context::handler_t & handler, const httplib::Request & req,
+                      httplib::Response & res, std::string body, std::map<std::string, uploaded_file> files,
+                      std::shared_ptr<void> admit, size_t n_body, ingest_slot * slot) {
+    if (!admit && g_admit.cap > 0 && n_body >= g_admit.min_body) {
+        int status = 0;
+        admit = g_admit.acquire(request_class(req), n_body, req.is_connection_closed, status);
+        if (!admit) {
+            set_admit_refusal(res, status);
+            return;
+        }
+    }
+
+    if (slot == nullptr && req.is_multipart_form_data()) {
+        // translate text fields to a JSON object and use it as the body
+        json form_json = json::object();
+        for (const auto & [key, field] : req.form.fields) {
+            if (form_json.contains(key)) {
+                // if the key already exists, convert it to an array
+                if (!form_json[key].is_array()) {
+                    json existing_value = form_json[key];
+                    form_json[key] = json::array({existing_value});
+                }
+                form_json[key].push_back(field.content);
+            } else {
+                form_json[key] = field.content;
+            }
+        }
+        body = form_json.dump();
+
+        // populate files from multipart form
+        for (const auto & [key, file] : req.form.files) {
+            files[key] = uploaded_file{
+                raw_buffer(file.content.begin(), file.content.end()),
+                file.filename,
+                file.content_type,
+            };
+        }
+    }
+
+    server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
+        get_params(req),
+        get_headers(req),
+        req.path,
+        build_query_string(req),
+        std::move(body),
+        std::move(files),
+        req.is_connection_closed,
+        std::move(admit)
+    });
+    request->ingest = slot;
+    const uint64_t lease = slot != nullptr ? ingest_slot_lease(slot) : 0;
+    server_http_res_ptr response = handler(*request);
+    // the handler is done with the ring and the conversation (it may have let them go already); the response
+    // may stream on without them
+    request->ingest = nullptr;
+    ingest_release_slot_if(slot, lease);
+    process_handler_response(std::move(request), response, res);
+}
+
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
     auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
         // the body is taken, not copied: httplib does not read it after the handler
         std::string body = std::move(const_cast<httplib::Request &>(req).body);
-        std::map<std::string, uploaded_file> files;
+        const size_t n = body.size();
+        post_body(handler, req, res, std::move(body), {}, nullptr, n, nullptr);
+    };
+    const std::string full_path = path_prefix + path;
+    for (const auto & srv : pimpl->servers) {
+        srv->Post(full_path, callback);
+    }
+}
 
-        std::shared_ptr<void> admit;
-        if (g_admit.cap > 0 && body.size() >= g_admit.min_body) {
-            int cls = 0;
-            for (const auto & [key, value] : req.headers) {
-                std::string k = key, v = value;
-                std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-                if (k == "x-llama-priority" && (v == "batch" || v == "background")) {
-                    cls = 1;
-                }
+void server_http_context::post_ingest(const std::string & path, const server_http_context::handler_t & handler) const {
+    if (!ingest_get_config().enabled) {
+        post(path, handler);
+        return;
+    }
+    handlers.emplace(path, handler);
+    // [ingest] the body goes from the socket into a fixed ring as it arrives, see server-ingest.h
+    auto callback = [handler](const httplib::Request & req, httplib::Response & res,
+                              const httplib::ContentReader & reader) {
+        const std::string cl = req.get_header_value("Content-Length");
+        const bool chunked = !req.get_header_value("Transfer-Encoding").empty();
+        if (req.is_multipart_form_data() || cl.empty() || chunked) {
+            // the old way: the whole body in a string
+            std::string body;
+            std::map<std::string, uploaded_file> files;
+            if (req.is_multipart_form_data()) {
+                json form_json = json::object();
+                std::string name, filename, content_type, content;
+                bool is_file = false;
+                const auto flush = [&] {
+                    if (name.empty()) {
+                        return;
+                    }
+                    if (is_file) {
+                        files[name] = uploaded_file{ raw_buffer(content.begin(), content.end()), filename, content_type };
+                    } else if (form_json.contains(name)) {
+                        if (!form_json[name].is_array()) {
+                            json existing_value = form_json[name];
+                            form_json[name] = json::array({existing_value});
+                        }
+                        form_json[name].push_back(content);
+                    } else {
+                        form_json[name] = content;
+                    }
+                    name.clear();
+                    content.clear();
+                };
+                reader(
+                    [&](const httplib::FormData & fd) {
+                        flush();
+                        name = fd.name;
+                        filename = fd.filename;
+                        content_type = fd.content_type;
+                        is_file = !fd.filename.empty();
+                        return true;
+                    },
+                    [&](const char * data, size_t len) {
+                        content.append(data, len);
+                        return true;
+                    });
+                flush();
+                body = form_json.dump();
+            } else {
+                reader([&](const char * data, size_t len) {
+                    body.append(data, len);
+                    return true;
+                });
             }
+            const size_t n = body.size();
+            post_body(handler, req, res, std::move(body), std::move(files), nullptr, n, nullptr);
+            return;
+        }
+
+        const auto & cfg = ingest_get_config();
+        const size_t n = (size_t) std::strtoull(cl.c_str(), nullptr, 10);
+        if (n > cfg.ring_bytes) {
+            // read and drop the body so the client sees the answer, not a reset; a very large one is not read
+            if (n <= 16 * cfg.ring_bytes) {
+                reader([](const char *, size_t) { return true; });
+            } else {
+                res.set_header("Connection", "close");
+            }
+            res.status = 413;
+            res.set_content(safe_json_to_str(json {
+                {"error", {
+                    {"message", string_format("request body of %zu bytes is larger than the receive ring (%zu MiB, LLAMA_SERVER_INGEST_RING_MIB)",
+                                              n, cfg.ring_bytes >> 20)},
+                    {"type", "invalid_request_error"},
+                    {"code", 413}
+                }}
+            }), "application/json; charset=utf-8");
+            return;
+        }
+
+        // admitted on the declared length, before the body is read: a waiting request holds its socket only
+        std::shared_ptr<void> admit;
+        if (g_admit.cap > 0 && n >= g_admit.min_body) {
             int status = 0;
-            admit = g_admit.acquire(cls, body.size(), req.is_connection_closed, status);
+            admit = g_admit.acquire(request_class(req), n, req.is_connection_closed, status);
             if (!admit) {
-                res.status = status;
-                res.set_header("Retry-After", "5");
-                res.set_content(safe_json_to_str(json {
-                    {"error", {
-                        {"message", status == 503 ? "too many request bytes waiting (see --http-wait-mib)" : "client gone"},
-                        {"type", "unavailable_error"},
-                        {"code", status}
-                    }}
-                }), "application/json; charset=utf-8");
+                set_admit_refusal(res, status);
                 return;
             }
         }
-
-        if (req.is_multipart_form_data()) {
-            // translate text fields to a JSON object and use it as the body
-            json form_json = json::object();
-            for (const auto & [key, field] : req.form.fields) {
-                if (form_json.contains(key)) {
-                    // if the key already exists, convert it to an array
-                    if (!form_json[key].is_array()) {
-                        json existing_value = form_json[key];
-                        form_json[key] = json::array({existing_value});
-                    }
-                    form_json[key].push_back(field.content);
-                } else {
-                    form_json[key] = field.content;
-                }
-            }
-            body = form_json.dump();
-
-            // populate files from multipart form
-            for (const auto & [key, file] : req.form.files) {
-                files[key] = uploaded_file{
-                    raw_buffer(file.content.begin(), file.content.end()),
-                    file.filename,
-                    file.content_type,
-                };
-            }
+        ingest_slot * slot = ingest_acquire_slot(req.is_connection_closed);
+        if (slot == nullptr) {
+            set_admit_refusal(res, 499);
+            return;
         }
-
-        server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
-            get_params(req),
-            get_headers(req),
-            req.path,
-            build_query_string(req),
-            std::move(body),
-            std::move(files),
-            req.is_connection_closed,
-            std::move(admit)
+        ingest_request & ir = slot->req;
+        ir.key = req.get_header_value("X-Session-Id");
+        ingest_conv * conv = ingest_find_conv(ir.key, ir.conv_lock);
+        ir.begin(&slot->ring, n, conv);
+        const bool ok = reader([&](const char * data, size_t len) {
+            if (ir.size + len > n) {
+                return false;
+            }
+            slot->ring.write(data, len);
+            ir.size += len;
+            ir.on_bytes();
+            return true;
         });
-        server_http_res_ptr response = handler(*request);
-        process_handler_response(std::move(request), response, res);
+        if (!ok || ir.size != n) {
+            ingest_release_slot(slot);
+            res.status = 400;
+            return;
+        }
+        ir.finish();
+        post_body(handler, req, res, std::string(), {}, std::move(admit), n, slot);
     };
     const std::string full_path = path_prefix + path;
     for (const auto & srv : pimpl->servers) {

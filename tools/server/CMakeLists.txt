@@ -36,6 +36,10 @@ add_library(${TARGET} STATIC
     server-rt-trace.cpp
     server-rt-trace.h
     server-loop-guard.h
+    server-ingest.cpp
+    server-ingest.h
+    server-ingest-chat.cpp
+    server-ingest-chat.h
     cache-pack.cpp
     cache-pack.h
     cache-vfs.cpp
@@ -102,3 +106,4 @@ install(TARGETS ${TARGET} RUNTIME)
 
 target_link_libraries(${TARGET} PRIVATE llama-server-impl)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
