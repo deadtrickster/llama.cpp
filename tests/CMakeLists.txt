@@ -195,6 +195,11 @@ llama_build_and_test(test-think-guard.cpp LABEL behavior)
 llama_build_and_test(test-longterm-pin.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-cache.cpp LABEL behavior)
 llama_build_and_test(test-cuda-graph-spares.cpp LABEL behavior)
+# compiles llama-pread.cpp in: the prefetch is internal to libllama
+if (NOT WIN32)
+    llama_build_and_test(test-pread-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-pread.cpp LINK ggml LABEL behavior)
+    target_include_directories(test-pread-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+endif()
 
 # the row-group store: dedup, journal, hole punching. No model and no server - one copy per group, a torn
 # journal tail costing only the records after it, a punch leaving its neighbour alone are all temp-directory questions
