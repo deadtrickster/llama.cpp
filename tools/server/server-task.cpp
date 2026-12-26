@@ -1136,7 +1136,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
 
     oai_resp_created       = state.oai_resp_created;
     if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-        // only the Responses format reads the ids, and copying them is four allocations per token
+        // only the Responses format reads the ids, and copying them allocates on every token
         oai_resp_id           = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id   = state.oai_resp_message_id;
