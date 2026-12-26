@@ -128,7 +128,7 @@ size_t cache_buf_pool::size_class(size_t n) {
         p <<= 1;
     }
 
-    const size_t step = std::max<size_t>(cache_pack_store::ALIGN, p / 8);
+    const size_t step = std::max<size_t>(cache_pack_store::ALIGN, p / 16);
 
     return (a + step - 1) / step * step;
 }
