@@ -1742,6 +1742,8 @@ common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_
 size_t common_state_buf_pool_release(size_t keep_bytes);
 // slabs mapped since the process started and their bytes (fresh mmaps, not reuses from the pool)
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes);
+// the fixed state arena (LLAMA_STATE_BUF_ARENA_MIB): its size, the bytes in use, and requests it could not place
+void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback);
 
 struct common_prompt_checkpoint {
     int64_t n_tokens;

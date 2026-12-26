@@ -3083,6 +3083,14 @@ common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_
     return pool().trim(cap_bytes, idle_ms);
 }
 
+void common_state_buf_arena_stats(size_t & size, size_t & used, size_t & n_fallback) {
+    auto & p = pool();
+    std::lock_guard<std::mutex> lk(p.mtx);
+    size       = p.arena.n_g * decltype(p.arena)::G;
+    used       = p.arena.used;
+    n_fallback = p.arena.n_fallback;
+}
+
 void common_state_buf_fresh_stats(size_t & n_slabs, size_t & bytes) {
     auto & p = pool();
     std::lock_guard<std::mutex> lk(p.mtx);

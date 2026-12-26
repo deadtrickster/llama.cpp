@@ -2941,6 +2941,10 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     graph->uid = cgraph->uid;
 
+    // the map's node digests come from buffers made once, one per entry the map may hold, each as large as a graph
+    // can be: entries that come and go take them and give them back, nothing is allocated per new graph
+    cuda_ctx->cuda_graph_spares->prealloc((size_t) cgraph->size);
+
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
         if (ggml_cuda_graph_stats_on()) {
@@ -2951,49 +2955,49 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_cuda_graph::node_properties prop = {};
-        memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        const ggml_tensor * n = cgraph->nodes[i];
 
-        // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
-        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
-            prop.extra_data = scratch->data;
+        // the same fields the full copy compared: the tensor, its sources' data/ne/nb, the convert scratch
+        uint64_t h0 = 0x9e3779b97f4a7c15ull, h1 = 0xc2b2ae3d27d4eb4full;
+        const auto mix = [&](const void * p, size_t len) {
+            const uint8_t * b = (const uint8_t *) p;
+            for (size_t k = 0; k + 8 <= len; k += 8) {
+                uint64_t w;
+                memcpy(&w, b + k, 8);
+                h0 = (h0 ^ w) * 0x100000001b3ull;
+                h1 = (h1 + w) * 0xff51afd7ed558ccdull;
+                h1 ^= h1 >> 29;
+            }
+            for (size_t k = len & ~(size_t) 7; k < len; ++k) {
+                h0 = (h0 ^ b[k]) * 0x100000001b3ull;
+            }
+        };
+        mix(n, sizeof(ggml_tensor));
+        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(n)) {
+            mix(&scratch->data, sizeof(void *));
         }
-
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (cgraph->nodes[i]->src[j]) {
-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
-                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+            if (n->src[j]) {
+                mix(&n->src[j]->data, sizeof(void *));
+                mix(n->src[j]->ne, sizeof(n->src[j]->ne));
+                mix(n->src[j]->nb, sizeof(n->src[j]->nb));
+            } else {
+                h0 = (h0 ^ (uint64_t) j) * 0x100000001b3ull;
             }
         }
 
-        if (memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            const auto & o = graph->node_props[i];
-            const char * what = memcmp(&o.node, &prop.node, sizeof(prop.node)) != 0 ? "node" :
-                memcmp(o.node_src_data_ptrs, prop.node_src_data_ptrs, sizeof(prop.node_src_data_ptrs)) != 0 ? "src data" :
-                memcmp(o.node_src_ne, prop.node_src_ne, sizeof(prop.node_src_ne)) != 0 ? "src ne" : "src nb";
-            GGML_LOG_DEBUG("CUDA graph key %llx: node %d/%d %s '%s' changed (%s; data %p->%p, ne0 %lld->%lld, src0 %p->%p)\n",
-                    (unsigned long long) graph_key, i, cgraph->n_nodes, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name, what,
-                    o.node.data, prop.node.data, (long long) o.node.ne[0], (long long) prop.node.ne[0],
-                    o.node_src_data_ptrs[0], prop.node_src_data_ptrs[0]);
+        ggml_cuda_graph::node_properties & o = graph->node_props[i];
+        if (o.h0 != h0 || o.h1 != h1) {
             if (ggml_cuda_graph_stats_on() && !res) {
-                std::string nm = cgraph->nodes[i]->name;
+                std::string nm = n->name;
                 const size_t dash = nm.rfind('-');
                 if (dash != std::string::npos) {
                     nm.resize(dash);
                 }
-                std::string w = what;
-                if (w == "node") {
-                    const ggml_tensor & a = o.node;
-                    const ggml_tensor & b = prop.node;
-                    w = a.data != b.data ? "node.data" : memcmp(a.ne, b.ne, sizeof(a.ne)) ? "node.ne" :
-                        memcmp(a.nb, b.nb, sizeof(a.nb)) ? "node.nb" : memcmp(a.op_params, b.op_params, sizeof(a.op_params)) ? "node.op_params" :
-                        a.view_src != b.view_src || a.view_offs != b.view_offs ? "node.view" : a.src[0] != b.src[0] || a.src[1] != b.src[1] ? "node.src" :
-                        "node.other";
-                }
-                ggml_cuda_graph_change_reasons()[std::string(ggml_op_name(cgraph->nodes[i]->op)) + ":" + nm + ":" + w]++;
+                ggml_cuda_graph_change_reasons()[std::string(ggml_op_name(n->op)) + ":" + nm]++;
             }
-            graph->node_props[i] = prop;
+            o.h0 = h0;
+            o.h1 = h1;
             res = true;
         }
     }
