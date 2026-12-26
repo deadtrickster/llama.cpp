@@ -1918,6 +1918,20 @@ std::string llm_graph_result::reuse_fail_reason(const llm_graph_params & params)
     }
     for (auto & input : inputs) {
         if (!input->can_reuse(params)) {
+            if (auto * hyb = dynamic_cast<llm_graph_input_mem_hybrid *>(input.get())) {
+                const auto * mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx);
+                const auto * attn = mctx->get_attn();
+                const auto * recr = mctx->get_recr();
+                const auto & m    = hyb->inp_attn->self_attn_mask;
+                if (hyb->inp_attn->self_k_idxs->ne[0] != params.ubatch.n_tokens) { return "hybrid:k_idxs"; }
+                if (m.n_kv != attn->get_n_kv()) { return "hybrid:n_kv"; }
+                if (!can_reuse_attn_mask(m, attn, params.ubatch, params.cparams)) { return "hybrid:mask"; }
+                if (hyb->inp_rs->s_copy->ne[0] != recr->get_n_rs()) { return "hybrid:n_rs"; }
+                if (hyb->inp_rs->s_copy_main->ne[0] != params.ubatch.n_seqs) { return "hybrid:rs_seqs"; }
+                if (hyb->inp_rs->head != recr->get_head()) { return "hybrid:rs_head"; }
+                if (hyb->inp_rs->rs_z != recr->get_rs_z()) { return "hybrid:rs_z"; }
+                return "hybrid:rs_in_place";
+            }
             return std::string("input:") + typeid(*input).name();
         }
     }

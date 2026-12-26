@@ -2803,7 +2803,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ggml_backend_sched_t sched_use = sched.get();
     const bool keep = gf_res_width_max > 0 && !graph_reuse_disable && !moe_cache && ubatch.n_tokens <= gf_res_width_max;
     if (keep) {
-        const uint32_t key = ((uint32_t) gtype << 16) | ((uint32_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
+        uint64_t key = ((uint64_t) gtype << 16) | ((uint64_t) std::min<int32_t>(n_outputs, 255) << 8) | ubatch.n_tokens;
+        // LLAMA_GRAPH_WIDTH_KEY_SEQS=1: the sequence layout is part of the key too (sequence count, tokens per
+        // sequence, which sequences), so layouts of one width keep graphs of their own instead of rebuilding one
+        static const bool key_seqs = getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS") != nullptr && atoi(getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS")) != 0;
+        if (key_seqs) {
+            uint64_t h = 1469598103934665603ull;
+            const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+            mix(ubatch.n_seqs);
+            mix(ubatch.n_seqs_unq);
+            mix(ubatch.n_seq_tokens);
+            mix(ubatch.equal_seqs());
+            mix((uint64_t) (int64_t) cparams.nextn_layer_offset);
+            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                mix((uint64_t) ubatch.seq_id_unq[s]);
+            }
+            key ^= h << 24;
+        }
         if (gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap && gf_res_width.find(key) == gf_res_width.end()) {
             graph_width_evict_lru();
         }
