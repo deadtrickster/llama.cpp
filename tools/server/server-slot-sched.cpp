@@ -10926,56 +10926,17 @@ void server_prompt_cache::l2_forward_record(l2_write_job & job) {
 // box's own, and the loop indexes it as a record of its own at its next pass
 int server_prompt_cache::ingest(const std::function<bool(const std::function<bool(const char *, size_t)> &)> & read,
                                 std::string & reply) {
-    std::string body;
+    // the body is never held whole: group frames are staged and written to the stores as the stage fills, and the
+    // record frame is kept for the end. Both buffers belong to the process and serve one body at a time
+    std::lock_guard<std::mutex> run(ingest_run_mtx);
 
-    const bool ok = read([&](const char * data, size_t len) {
-        if (body.size() + len > (16ull << 30)) {
-            return false;
-        }
-        body.append(data, len);
-        return true;
-    });
+    static constexpr size_t STAGE_MIN = 64ull << 20;
+    static constexpr size_t FRAME_MAX = 4ull << 30;
+    static constexpr size_t META_MAX  = 4096;
 
-    if (!ok || body.size() < sizeof(uint32_t)) {
-        reply = "short body";
-        return 400;
-    }
-
-    uint32_t magic = 0;
-    std::memcpy(&magic, body.data(), sizeof(magic));
-
-    if (magic != L2_FWD_MAGIC) {
-        reply = "not a forwarded record";
-        return 400;
-    }
-
-    struct frame {
-        uint32_t     type;
-        std::string  meta;
-        const char * data;
-        size_t       len;
-    };
-
-    std::vector<frame> frames;
-
-    for (size_t at = sizeof(uint32_t); at < body.size();) {
-        l2_fwd_frame_hdr fh;
-
-        if (at + sizeof(fh) > body.size()) {
-            reply = "torn frame";
-            return 400;
-        }
-
-        std::memcpy(&fh, body.data() + at, sizeof(fh));
-        at += sizeof(fh);
-
-        if (at + fh.meta_len + fh.len > body.size()) {
-            reply = "torn frame";
-            return 400;
-        }
-
-        frames.push_back(frame{ fh.type, body.substr(at, fh.meta_len), body.data() + at + fh.meta_len, (size_t) fh.len });
-        at += fh.meta_len + fh.len;
+    if (ingest_stage_cap < STAGE_MIN) {
+        ingest_stage.reset(new char[STAGE_MIN]);
+        ingest_stage_cap = STAGE_MIN;
     }
 
     const auto id_of = [&](const std::string & meta, cache_group_id & id) {
@@ -10992,16 +10953,207 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
         return true;
     };
 
+    struct staged {
+        uint32_t       type;
+        cache_group_id id;
+        size_t         off;
+        size_t         n;
+    };
+
+    std::vector<staged>         pending;
+    std::vector<cache_group_id> frame_pins_rows;   // every group from its frame to the end, so no punch takes it
+    std::vector<cache_group_id> frame_pins_ckpt;
+    size_t                      used = 0;
+
+    size_t written_rows = 0;
+    size_t written_ckpt = 0;
+    size_t n_new        = 0;
+
+    int         fail_status = 0;
+    std::string fail;
+
+    const auto unpin_frames = [&]() {
+        if (packs) {
+            packs->unpin(frame_pins_rows);
+        }
+        if (packs_ckpt) {
+            packs_ckpt->unpin(frame_pins_ckpt);
+        }
+    };
+
+    const auto flush = [&]() -> bool {
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint32_t     type  = pass == 0 ? L2_FWD_ROW : L2_FWD_CKPT;
+            cache_pack_store * store = pass == 0 ? packs.get() : packs_ckpt.get();
+
+            std::vector<cache_pack_store::group_write> batch;
+            for (const auto & f : pending) {
+                if (f.type == type) {
+                    batch.push_back(cache_pack_store::group_write{ f.id, ingest_stage.get() + f.off, f.n });
+                }
+            }
+            if (batch.empty()) {
+                continue;
+            }
+
+            std::vector<char> deduped;
+            std::vector<char> written;
+            std::string       err;
+
+            store->append_groups(batch, deduped, written, err);
+
+            for (size_t i = 0; i < batch.size(); ++i) {
+                if (!written[i]) {
+                    fail_status = 507;
+                    fail        = "a group did not land: " + err;
+                    return false;
+                }
+                if (!deduped[i]) {
+                    n_new++;
+                    (pass == 0 ? written_rows : written_ckpt) += batch[i].n;
+                }
+            }
+        }
+        pending.clear();
+        used = 0;
+        return true;
+    };
+
+    enum { S_MAGIC, S_HDR, S_META, S_DATA } st = S_MAGIC;
+
+    char             hbuf[sizeof(l2_fwd_frame_hdr)];
+    size_t           hgot = 0;
+    l2_fwd_frame_hdr fh   = {};
+    std::string      meta;
+    char *           dst  = nullptr;
+    uint64_t         got  = 0;
+    uint64_t         total = 0;
+
+    bool        have_rec = false;
+    std::string rec_name;
+    size_t      rec_len  = 0;
+
+    const auto begin_data = [&]() -> bool {
+        dst = nullptr;
+        got = 0;
+        if (fh.type == L2_FWD_RECORD) {
+            if (fh.len > ingest_rec_cap) {
+                ingest_rec.reset(new char[fh.len]);
+                ingest_rec_cap = fh.len;
+            }
+            have_rec = true;
+            rec_name = meta;
+            rec_len  = fh.len;
+            dst      = ingest_rec.get();
+        } else if (fh.type == L2_FWD_ROW || fh.type == L2_FWD_CKPT) {
+            cache_pack_store * store = fh.type == L2_FWD_ROW ? packs.get() : packs_ckpt.get();
+            cache_group_id     id;
+            if (!id_of(meta, id) || store == nullptr) {
+                fail_status = 400;
+                fail        = "bad group frame";
+                return false;
+            }
+            if (used + fh.len > ingest_stage_cap && !flush()) {
+                return false;
+            }
+            if (fh.len > ingest_stage_cap) {
+                ingest_stage.reset(new char[fh.len]);
+                ingest_stage_cap = fh.len;
+            }
+            store->pin({ id });
+            (fh.type == L2_FWD_ROW ? frame_pins_rows : frame_pins_ckpt).push_back(id);
+            pending.push_back(staged{ fh.type, id, used, (size_t) fh.len });
+            dst   = ingest_stage.get() + used;
+            used += fh.len;
+        }
+        st = fh.len > 0 ? S_DATA : S_HDR;
+        return true;
+    };
+
+    const bool ok = read([&](const char * data, size_t len) {
+        total += len;
+        while (len > 0) {
+            if (st == S_MAGIC || st == S_HDR) {
+                const size_t want = st == S_MAGIC ? sizeof(uint32_t) : sizeof(l2_fwd_frame_hdr);
+                const size_t n    = std::min(want - hgot, len);
+                std::memcpy(hbuf + hgot, data, n);
+                hgot += n; data += n; len -= n;
+                if (hgot < want) {
+                    continue;
+                }
+                hgot = 0;
+                if (st == S_MAGIC) {
+                    uint32_t magic = 0;
+                    std::memcpy(&magic, hbuf, sizeof(magic));
+                    if (magic != L2_FWD_MAGIC) {
+                        fail_status = 400;
+                        fail        = "not a forwarded record";
+                        return false;
+                    }
+                    st = S_HDR;
+                    continue;
+                }
+                std::memcpy(&fh, hbuf, sizeof(fh));
+                if (fh.len > FRAME_MAX || fh.meta_len > META_MAX) {
+                    fail_status = 400;
+                    fail        = "torn frame";
+                    return false;
+                }
+                meta.clear();
+                st = S_META;
+                if (fh.meta_len == 0 && !begin_data()) {
+                    return false;
+                }
+            } else if (st == S_META) {
+                const size_t n = std::min<size_t>(fh.meta_len - meta.size(), len);
+                meta.append(data, n);
+                data += n; len -= n;
+                if (meta.size() == fh.meta_len && !begin_data()) {
+                    return false;
+                }
+            } else {
+                const size_t n = (size_t) std::min<uint64_t>(fh.len - got, len);
+                if (dst != nullptr) {
+                    std::memcpy(dst + got, data, n);
+                }
+                got += n; data += n; len -= n;
+                if (got == fh.len) {
+                    st = S_HDR;
+                }
+            }
+        }
+        return true;
+    });
+
+    if (fail_status == 0 && (!ok || total < sizeof(uint32_t))) {
+        fail_status = 400;
+        fail        = "short body";
+    }
+    if (fail_status == 0 && (st != S_HDR || hgot != 0)) {
+        fail_status = 400;
+        fail        = "torn frame";
+    }
+    if (fail_status == 0) {
+        flush();
+    }
+    if (fail_status != 0) {
+        unpin_frames();
+        reply = fail;
+        return fail_status;
+    }
+
+    struct frame {
+        uint32_t     type;
+        std::string  meta;
+        const char * data;
+        size_t       len;
+    };
+    const frame rec_frame = { L2_FWD_RECORD, rec_name, ingest_rec.get(), rec_len };
+    const frame * rec = have_rec ? &rec_frame : nullptr;
+
     // the record names its groups and states: they are held from here until the loop has given them to the entry,
     // so a punch between the append and the index cannot take what the record is about to name
-    const frame * rec = nullptr;
     l2_spill_index_entry idx;
-
-    for (const auto & f : frames) {
-        if (f.type == L2_FWD_RECORD) {
-            rec = &f;
-        }
-    }
 
     std::vector<cache_group_id> pin_rows;
     std::vector<cache_group_id> pin_ckpt;
@@ -11014,14 +11166,35 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
 
         if (name.rfind(want, 0) != 0 || name.find('/') != std::string::npos || name.size() < 6 ||
             name.compare(name.size() - 6, 6, ".spill") != 0) {
+            unpin_frames();
             reply = "not this model's record: " + name;
             return 409;
         }
 
-        std::istringstream hs(std::string(rec->data, rec->len));
+        // read in place: the record is ingest_rec's bytes, and a string stream would copy it twice
+        struct mem_buf : std::streambuf {
+            mem_buf(const char * p, size_t n) {
+                char * b = const_cast<char *>(p);
+                setg(b, b, b + n);
+            }
+            pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override {
+                char * at = dir == std::ios_base::beg ? eback() : dir == std::ios_base::cur ? gptr() : egptr();
+                at += off;
+                if (at < eback() || at > egptr()) {
+                    return pos_type(off_type(-1));
+                }
+                setg(eback(), at, egptr());
+                return pos_type(at - eback());
+            }
+            pos_type seekpos(pos_type pos, std::ios_base::openmode m) override {
+                return seekoff(off_type(pos), std::ios_base::beg, m);
+            }
+        } hb(rec->data, rec->len);
+        std::istream hs(&hb);
         uint32_t           version = 0;
 
         if (!l2_read_header(hs, name, has_mtmd, &idx, &version, nullptr) || idx.tokens.size() == 0) {
+            unpin_frames();
             reply = "unreadable record header";
             return 400;
         }
@@ -11044,6 +11217,7 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
     }
 
     if ((!pin_rows.empty() && !packs) || (!pin_ckpt.empty() && !packs_ckpt)) {
+        unpin_frames();
         reply = "no store for the groups this record names";
         return 409;
     }
@@ -11064,51 +11238,8 @@ int server_prompt_cache::ingest(const std::function<bool(const std::function<boo
         }
     };
 
-    size_t written_rows = 0;
-    size_t written_ckpt = 0;
-    size_t n_new        = 0;
-
-    for (int pass = 0; pass < 2; ++pass) {
-        const uint32_t      type  = pass == 0 ? L2_FWD_ROW : L2_FWD_CKPT;
-        cache_pack_store *  store = pass == 0 ? packs.get() : packs_ckpt.get();
-
-        std::vector<cache_pack_store::group_write> batch;
-
-        for (const auto & f : frames) {
-            cache_group_id id;
-            if (f.type != type) {
-                continue;
-            }
-            if (!id_of(f.meta, id) || store == nullptr) {
-                unpin_all();
-                reply = "bad group frame";
-                return 400;
-            }
-            batch.push_back(cache_pack_store::group_write{ id, f.data, f.len });
-        }
-
-        if (batch.empty()) {
-            continue;
-        }
-
-        std::vector<char> deduped;
-        std::vector<char> written;
-        std::string       err;
-
-        store->append_groups(batch, deduped, written, err);
-
-        for (size_t i = 0; i < batch.size(); ++i) {
-            if (!written[i]) {
-                unpin_all();
-                reply = "a group did not land: " + err;
-                return 507;
-            }
-            if (!deduped[i]) {
-                n_new++;
-                (pass == 0 ? written_rows : written_ckpt) += batch[i].n;
-            }
-        }
-    }
+    // the record's own pins hold its groups from here on
+    unpin_frames();
 
     wear_add(L2_WEAR_ROWS,        L2_WEAR_INGEST, written_rows);
     wear_add(L2_WEAR_CHECKPOINTS, L2_WEAR_INGEST, written_ckpt);
