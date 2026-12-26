@@ -16467,7 +16467,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval, attach_delta_state](std::string & output) -> bool {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, attach_delta_state, delta_state](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -16552,8 +16552,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
-                    // [sse] the chat stream is written straight into the stream's buffer, no JSON per token
-                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && output.empty() && result->write_sse_oaicompat_chat(output)) {
+                    // [sse] the chat stream is written straight into the stream's buffer, no JSON per token.
+                    // A final result that carries delta_state takes the JSON path, which attaches it
+                    const bool with_delta_state = delta_state != nullptr &&
+                        dynamic_cast<server_task_result_cmpl_final *>(result.get()) != nullptr;
+                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && !with_delta_state && output.empty() &&
+                        result->write_sse_oaicompat_chat(output)) {
                         return true;
                     }
                     json res_json = result->to_json();
