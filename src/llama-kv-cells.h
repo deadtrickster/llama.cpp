@@ -4,14 +4,18 @@
 #include "llama-cparams.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <set>
+#include <type_traits>
 #include <vector>
 
 #if defined(__GNUC__)
@@ -43,6 +47,25 @@ static inline int ctz64(uint64_t x) {
 #endif
 }
 
+// index of the highest set bit counted from bit 63, x != 0
+static inline int clz64(uint64_t x) {
+#if defined(_MSC_VER)
+    unsigned long i;
+#if defined(_WIN64)
+    _BitScanReverse64(&i, x);
+    return 63 - (int) i;
+#else
+    if (_BitScanReverse(&i, (unsigned long) (x >> 32))) {
+        return 31 - (int) i;
+    }
+    _BitScanReverse(&i, (unsigned long) x);
+    return 63 - (int) i;
+#endif
+#else
+    return __builtin_clzll(x);
+#endif
+}
+
 struct llama_kv_cell_ext {
     // 2D spatial positions, typically used for M-RoPE
     llama_pos x = 0;
@@ -70,6 +93,179 @@ struct llama_kv_rows_slice {
 
     // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
     llama_pos p_min = -1;
+};
+
+// fixed-size node slab for the seq_pos sets: freed nodes go to a free list and are reused, so steady-state
+// serving never reaches the heap. The first chunk holds one node per cell; more only when cells are shared.
+class llama_kv_node_pool {
+public:
+    void * alloc(size_t size, size_t align) {
+        if (free_head) {
+            void * p = free_head;
+            std::memcpy(&free_head, p, sizeof(void *));
+            return p;
+        }
+
+        if (node_size == 0) {
+            node_size = (std::max(size, sizeof(void *)) + align - 1)/align*align;
+        }
+        assert(size <= node_size && align <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+
+        if (bump == bump_end) {
+            grow();
+        }
+
+        void * p = bump;
+        bump += node_size;
+        return p;
+    }
+
+    void free(void * p) {
+        std::memcpy(p, &free_head, sizeof(void *));
+        free_head = p;
+    }
+
+    // drop every chunk; call only when no node is live
+    void release(size_t n_nodes_hint) {
+        chunks.clear();
+        bump      = nullptr;
+        bump_end  = nullptr;
+        free_head = nullptr;
+        hint      = n_nodes_hint;
+    }
+
+    size_t get_hint() const {
+        return hint;
+    }
+
+private:
+    void grow() {
+        const size_t n = chunks.empty() ? std::max<size_t>(hint, 64) : std::max<size_t>(hint/8, 1024);
+
+        chunks.emplace_back(new std::byte[n*node_size]);
+        bump     = chunks.back().get();
+        bump_end = bump + n*node_size;
+    }
+
+    size_t hint      = 0;
+    size_t node_size = 0;
+
+    std::vector<std::unique_ptr<std::byte[]>> chunks;
+
+    std::byte * bump      = nullptr;
+    std::byte * bump_end  = nullptr;
+    void      * free_head = nullptr;
+};
+
+template <typename T>
+struct llama_kv_pool_allocator {
+    using value_type = T;
+
+    using propagate_on_container_copy_assignment = std::false_type;
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap            = std::true_type;
+    using is_always_equal                        = std::false_type;
+
+    llama_kv_node_pool * pool = nullptr;
+
+    llama_kv_pool_allocator() = default;
+    explicit llama_kv_pool_allocator(llama_kv_node_pool * pool) : pool(pool) {}
+
+    template <typename U>
+    llama_kv_pool_allocator(const llama_kv_pool_allocator<U> & other) : pool(other.pool) {}
+
+    T * allocate(size_t n) {
+        assert(n == 1 && pool != nullptr);
+        GGML_UNUSED(n);
+        return static_cast<T *>(pool->alloc(sizeof(T), alignof(T)));
+    }
+
+    void deallocate(T * p, size_t) {
+        pool->free(p);
+    }
+
+    template <typename U>
+    bool operator==(const llama_kv_pool_allocator<U> & other) const {
+        return pool == other.pool;
+    }
+
+    template <typename U>
+    bool operator!=(const llama_kv_pool_allocator<U> & other) const {
+        return pool != other.pool;
+    }
+};
+
+// the per-sequence (pos, cell) sets of one cells object, all drawing nodes from one slab
+class llama_kv_seq_pos_sets {
+public:
+    using value_t = std::pair<llama_pos, uint32_t>;
+    using set_t   = std::set<value_t, std::less<value_t>, llama_kv_pool_allocator<value_t>>;
+
+    llama_kv_seq_pos_sets() : pool(std::make_unique<llama_kv_node_pool>()) {
+        for (auto & sp : sets) {
+            sp = set_t(llama_kv_pool_allocator<value_t>(pool.get()));
+        }
+    }
+
+    llama_kv_seq_pos_sets(const llama_kv_seq_pos_sets & other) : llama_kv_seq_pos_sets() {
+        *this = other;
+    }
+
+    // copies the elements into this object's own slab
+    llama_kv_seq_pos_sets & operator=(const llama_kv_seq_pos_sets & other) {
+        if (this != &other) {
+            for (auto & sp : sets) {
+                sp.clear();
+            }
+            pool->release(other.pool->get_hint());
+            for (size_t s = 0; s < sets.size(); ++s) {
+                sets[s] = other.sets[s];
+            }
+        }
+        return *this;
+    }
+
+    llama_kv_seq_pos_sets(llama_kv_seq_pos_sets && other) noexcept : llama_kv_seq_pos_sets() {
+        swap(other);
+    }
+
+    llama_kv_seq_pos_sets & operator=(llama_kv_seq_pos_sets && other) noexcept {
+        swap(other);
+        return *this;
+    }
+
+    void swap(llama_kv_seq_pos_sets & other) noexcept {
+        std::swap(pool, other.pool);
+        for (size_t s = 0; s < sets.size(); ++s) {
+            sets[s].swap(other.sets[s]);
+        }
+    }
+
+    set_t & operator[](size_t s) {
+        return sets[s];
+    }
+
+    const set_t & operator[](size_t s) const {
+        return sets[s];
+    }
+
+    void clear() {
+        for (auto & sp : sets) {
+            sp.clear();
+        }
+    }
+
+    // empty every set and size the slab for a new cell count
+    void reset_capacity(uint32_t n_cells) {
+        clear();
+        pool->release(n_cells);
+    }
+
+private:
+    // declared before the sets, so the sets return their nodes before the slab goes away
+    std::unique_ptr<llama_kv_node_pool> pool;
+
+    std::array<set_t, LLAMA_MAX_SEQ> sets;
 };
 
 // meta information about KV cells that can be part of multiple sequences at the same time
@@ -104,10 +300,14 @@ public:
 
         has_shift = false;
 
-        used.clear();
+        std::fill(used_bits.begin(), used_bits.end(), 0);
+        used_n  = 0;
+        used_lo = 0;
+        used_hi = 0;
+
+        seq_pos.clear();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
     }
@@ -132,6 +332,10 @@ public:
         shift.resize(n);
         seq.resize(n);
 
+        used_bits.assign((n + 63)/64, 0);
+
+        seq_pos.reset_capacity(n);
+
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_bits[s].clear();
         }
@@ -147,19 +351,19 @@ public:
     }
 
     uint32_t get_used() const {
-        return used.size();
+        return used_n;
     }
 
     // the index of the first cell that is used
     // return 0 if no cells are used
     uint32_t used_min() const {
-        return used.empty() ? 0 : *used.begin();
+        return used_lo;
     }
 
     // the index of the last cell that is used + 1
     // return 0 if no cells are used
     uint32_t used_max_p1() const {
-        return used.empty() ? 0 : *used.rbegin() + 1;
+        return used_hi;
     }
 
     bool get_has_shift() const {
@@ -182,8 +386,8 @@ public:
     //    shift[isrc] =  0;
     //    seq  [isrc].reset();
 
-    //    used.erase (isrc);
-    //    used.insert(idst);
+    //    used_erase (isrc);
+    //    used_insert(idst);
     //}
 
     // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
@@ -259,11 +463,11 @@ public:
             const auto idx = idxs[j];
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(idx);
+                used_insert(idx);
             }
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(idx);
+                used_erase(idx);
             }
 
             if (pos[idx] != -1) {
@@ -291,11 +495,11 @@ public:
             const auto idx = i + j;
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(i + j);
+                used_insert(idx);
             }
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(i + j);
+                used_erase(idx);
             }
 
             if (pos[idx] != -1) {
@@ -323,11 +527,11 @@ public:
             const auto idx = idxs[j];
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(idx);
+                used_insert(idx);
             }
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(idx);
+                used_erase(idx);
             }
 
             if (pos[idx] != -1) {
@@ -359,7 +563,7 @@ public:
         ext[i].reset();
         shift[i] = 0;
 
-        used.erase(i);
+        used_erase(i);
     }
 
     // note: call only if the cell has seq_id
@@ -379,7 +583,7 @@ public:
             ext[i].reset();
             shift[i] = 0;
 
-            used.erase(i);
+            used_erase(i);
 
             return true;
         }
@@ -431,7 +635,7 @@ public:
             ext[i].reset();
             shift[i] = 0;
 
-            used.erase(i);
+            used_erase(i);
 
             return true;
         }
@@ -465,7 +669,7 @@ public:
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position
-    const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
+    const llama_kv_seq_pos_sets::set_t & seq_pos_get(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
@@ -674,7 +878,7 @@ public:
 
         pos[i] = p;
 
-        used.insert(i);
+        used_insert(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -703,7 +907,7 @@ public:
             pos[i] = -1;
             shift[i] = 0;
 
-            used.erase(i);
+            used_erase(i);
 
             return true;
         }
@@ -738,8 +942,12 @@ private:
 
     bool has_shift = false;
 
-    // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
-    std::set<uint32_t> used;
+    // bit i is set if cell i is used (i.e. pos[i] != -1, allowed to not have any seq_id)
+    // with the count and the exact [used_lo, used_hi) range kept alongside, so no query scans
+    std::vector<uint64_t> used_bits;
+    uint32_t used_n  = 0;
+    uint32_t used_lo = 0;
+    uint32_t used_hi = 0;
 
     std::vector<llama_pos> pos;
 
@@ -774,11 +982,62 @@ private:
     //  - during performing a cache reuse via (rm + add)
     //  - some vision models have input embeddings with repeating positions
     //
-    std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
+    llama_kv_seq_pos_sets seq_pos;
 
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
+
+    void used_insert(uint32_t i) {
+        uint64_t & w = used_bits[i/64];
+        const uint64_t b = 1ull << (i%64);
+        if (w & b) {
+            return;
+        }
+        w |= b;
+
+        if (used_n++ == 0) {
+            used_lo = i;
+            used_hi = i + 1;
+        } else {
+            used_lo = std::min(used_lo, i);
+            used_hi = std::max(used_hi, i + 1);
+        }
+    }
+
+    // an erase at either end rescans words toward the other end; the range stays exact
+    void used_erase(uint32_t i) {
+        uint64_t & w = used_bits[i/64];
+        const uint64_t b = 1ull << (i%64);
+        if (!(w & b)) {
+            return;
+        }
+        w &= ~b;
+
+        if (--used_n == 0) {
+            used_lo = 0;
+            used_hi = 0;
+            return;
+        }
+
+        if (i == used_lo) {
+            uint32_t k = i/64;
+            uint64_t x = used_bits[k] & (~0ull << (i%64));
+            while (x == 0) {
+                x = used_bits[++k];
+            }
+            used_lo = 64*k + ctz64(x);
+        }
+
+        if (i + 1 == used_hi) {
+            uint32_t k = i/64;
+            uint64_t x = used_bits[k] & ((1ull << (i%64)) - 1);
+            while (x == 0) {
+                x = used_bits[--k];
+            }
+            used_hi = 64*k + (63 - clz64(x)) + 1;
+        }
+    }
 
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
