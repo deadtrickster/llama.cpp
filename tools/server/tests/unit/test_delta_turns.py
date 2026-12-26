@@ -1,0 +1,336 @@
+import hashlib
+import json
+import os
+import threading
+
+import pytest
+import requests
+from utils import *
+
+# [delta] delta turns, docs/delta-turns.md: a request names the previous response and sends only the new messages.
+# Every server here runs with LLAMA_DELTA_VERIFY=1, so each delta prompt is also rendered in full and a difference
+# answers 409 verify_mismatch: a 200 on a delta is a token-identical prompt.
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.environ.get("DELTA_TEST_DATA", "/build/tmp/delta-turns-data")
+MODEL = os.environ.get("DELTA_TEST_MODEL") or os.path.join(DATA, "stories15M-q4_0.gguf")
+TEMPLATE = os.environ.get("DELTA_TEST_TEMPLATE") or os.path.join(DATA, "darwin-prod.jinja")
+
+TOOLS = [{"type": "function", "function": {
+    "name": "read_file", "description": "read a file",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+
+SYSTEM = {"role": "system", "content": "You are a careful assistant. " * 20}
+
+
+def make_server(tmp_path, *, slots: int = 1, cache_ram: int = 256, disk: bool = False, disk_mib: int = 256,
+                delta: bool = True, n_ctx: int = 8192, extra_env: dict | None = None) -> ServerProcess:
+    if not os.path.exists(MODEL) or not os.path.exists(TEMPLATE):
+        pytest.skip(f"test model or template not available: {MODEL} {TEMPLATE}")
+    sp = ServerProcess()
+    sp.model_file = MODEL
+    sp.model_hf_repo = None
+    sp.model_hf_file = None
+    sp.model_alias = "stories"
+    sp.offline = True
+    sp.n_gpu_layer = 0
+    sp.n_threads = 4
+    sp.n_slots = slots
+    sp.n_ctx = n_ctx
+    sp.n_batch = 256
+    sp.n_ubatch = 256
+    sp.temperature = 0.0
+    sp.n_predict = 8
+    sp.jinja = True
+    sp.chat_template_file = TEMPLATE
+    sp.cache_ram = cache_ram
+    if disk:
+        cache_dir = str(tmp_path / "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        sp.slot_save_path = cache_dir
+        sp.cache_tier_disk_mib = disk_mib
+    # stories15M was trained on 128 tokens and the server caps a slot at that: the test needs longer prompts
+    arch = os.environ.get("DELTA_TEST_ARCH", "llama")
+    sp.extra_args = ["--override-kv", f"{arch}.context_length=int:{n_ctx}"] + (["--delta-turns"] if delta else [])
+    sp.extra_args += os.environ.get("DELTA_TEST_ARGS", "").split()
+    sp.log_path = str(tmp_path / "server.log")
+    sp.env = {"CUDA_VISIBLE_DEVICES": "", "LLAMA_DELTA_VERIFY": "1", **(extra_env or {})}
+    return sp
+
+
+def body_bytes(messages: list, extra: dict | None = None, **after) -> tuple[bytes, str]:
+    """a byte-stable body: stable fields, messages, volatile fields. Returns the bytes and the hash a delta that
+    follows this request sends: sha256 of the bytes through the last message element"""
+    head = {"model": "stories", "tools": TOOLS, **(extra or {})}
+    s = "{" + ",".join(f"{json.dumps(k)}:{json.dumps(v)}" for k, v in head.items())
+    s += ',"messages":[' + ",".join(json.dumps(m) for m in messages)
+    end = len(s)
+    tail = {"max_tokens": 8, "temperature": 0.0, **after}
+    s += "]," + ",".join(f"{json.dumps(k)}:{json.dumps(v)}" for k, v in tail.items()) + "}"
+    b = s.encode()
+    return b, hashlib.sha256(b[:end]).hexdigest()
+
+
+def post(server: ServerProcess, b: bytes) -> requests.Response:
+    return requests.post(server.make_url("/v1/chat/completions"), data=b,
+                         headers={"Content-Type": "application/json"}, timeout=600)
+
+
+def reply_of(body: dict) -> dict:
+    msg = body["choices"][0]["message"]
+    out = {"role": "assistant", "content": msg.get("content") or ""}
+    if msg.get("reasoning_content"):
+        out["reasoning_content"] = msg["reasoning_content"]
+    if msg.get("tool_calls"):
+        out["tool_calls"] = msg["tool_calls"]
+    return out
+
+
+class Conversation:
+    """a client: full body first, then deltas; a 409 resend_full makes it resend the whole history once"""
+
+    def __init__(self, server: ServerProcess, tag: str):
+        self.server = server
+        self.history = [SYSTEM, {"role": "user", "content": f"Conversation {tag}. Tell me a long story about {tag}."}]
+        self.sent = 0
+        self.prev_id = None
+        self.prev_hash = None
+        self.last = None
+
+    def turn(self, delta: bool = True, extra: dict | None = None) -> requests.Response:
+        if delta and self.prev_id is not None:
+            tail = self.history[self.sent:]
+            b, h = body_bytes(tail, extra, previous_response_id=self.prev_id, conversation_hash=self.prev_hash)
+            # the delta fields are volatile: after the messages. The hash of this body is what the next turn sends
+        else:
+            b, h = body_bytes(self.history, extra)
+        res = post(self.server, b)
+        self.last = res
+        if res.status_code == 200:
+            body = res.json()
+            st = body.get("delta_state") or {}
+            self.prev_id = st.get("response_id")
+            self.prev_hash = h
+            self.sent = len(self.history)
+            self.history.append(reply_of(body))
+        return res
+
+    def add_user(self, text: str):
+        self.history.append({"role": "user", "content": text})
+
+    def add_tool_turn(self, text: str):
+        # the assistant asked for a tool: rewrite the reply as a call, then the result
+        call = {"id": f"call_{len(self.history)}", "type": "function",
+                "function": {"name": "read_file", "arguments": json.dumps({"path": "a.txt"})}}
+        self.history[-1] = {**self.history[-1], "tool_calls": [call]}
+        self.history.append({"role": "tool", "tool_call_id": call["id"], "content": text})
+
+
+def state_of(res: requests.Response) -> dict:
+    assert res.status_code == 200, f"{res.status_code}: {res.text[:500]}"
+    assert "x-llama-delta-hit" in {k.lower() for k in res.headers}, f"no x-llama-delta-hit: {dict(res.headers)}"
+    return res.json()["delta_state"]
+
+
+def error_of(res: requests.Response) -> dict:
+    assert res.status_code == 409, f"expected 409, got {res.status_code}: {res.text[:500]}"
+    err = res.json()["error"]
+    assert err["code"] == "resend_full"
+    return err
+
+
+def test_seat_hit_is_token_identical(tmp_path):
+    server = make_server(tmp_path)
+    server.start()
+    c = Conversation(server, "A")
+    st = state_of(c.turn())
+    assert st["hit"] == "full" and st["tier"] == "seat" and st["response_id"]
+    for i in range(4):
+        if i % 2:
+            c.add_user(f"And then? part {i}")
+        else:
+            c.add_tool_turn(f"file contents {i} " * 30)
+        res = c.turn()
+        st = state_of(res)
+        assert st["hit"] == "seat", st
+        assert res.headers["x-llama-delta-hit"] == "seat"
+        assert st["reused"] > st["prefilled"], st
+    server.stop()
+
+
+def test_stream_final_chunk_carries_state(tmp_path):
+    server = make_server(tmp_path)
+    server.start()
+    c = Conversation(server, "S")
+    state_of(c.turn())
+    c.add_user("Go on.")
+    b, _ = body_bytes(c.history[c.sent:], None, previous_response_id=c.prev_id, conversation_hash=c.prev_hash,
+                      stream=True, stream_options={"include_usage": True})
+    res = requests.post(server.make_url("/v1/chat/completions"), data=b, stream=True,
+                        headers={"Content-Type": "application/json"}, timeout=600)
+    assert res.status_code == 200
+    assert res.headers.get("x-llama-delta-hit") == "seat"
+    states = []
+    for line in res.iter_lines():
+        line = line.decode()
+        if line.startswith("data: ") and "[DONE]" not in line:
+            chunk = json.loads(line[6:])
+            if "delta_state" in chunk:
+                assert chunk["choices"] and chunk["choices"][0]["finish_reason"] is not None
+                states.append(chunk["delta_state"])
+    assert len(states) == 1, states
+    assert states[0]["hit"] == "seat" and states[0]["response_id"]
+    server.stop()
+
+
+def test_ram_hit_after_the_seat_is_taken(tmp_path):
+    server = make_server(tmp_path, slots=1, cache_ram=256)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    b = Conversation(server, "B")
+    state_of(b.turn())
+    a.add_user("Continue the story.")
+    st = state_of(a.turn())
+    assert st["hit"] == "ram", st
+    server.stop()
+
+
+def test_disk_hit_after_ram_is_full(tmp_path):
+    server = make_server(tmp_path, slots=1, cache_ram=1, disk=True)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    others = [Conversation(server, t) for t in "BCD"]
+    for o in others:
+        state_of(o.turn())
+    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    a.add_user("Continue the story.")
+    st = state_of(a.turn())
+    assert st["hit"] == "disk", (st, probe.body)
+    server.stop()
+
+
+def test_gone_after_eviction_is_409(tmp_path):
+    # no disk tier and a RAM tier too small to hold anything: the state lives only on the seat
+    server = make_server(tmp_path, slots=1, cache_ram=0)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    state_of(Conversation(server, "B").turn())
+    a.add_user("Continue the story.")
+    err = error_of(a.turn())
+    assert err["reason"] == "gone", err
+    # the retry rule: the whole conversation, which answers with a new id
+    st = state_of(a.turn(delta=False))
+    assert st["hit"] == "full" and st["response_id"]
+    server.stop()
+
+
+def test_gone_after_disk_gc_is_409(tmp_path):
+    # a 1 MiB disk tier keeps almost nothing: older conversations are collected
+    server = make_server(tmp_path, slots=1, cache_ram=1, disk=True, disk_mib=1)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    for t in "BCDEFG":
+        state_of(Conversation(server, t).turn())
+    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    a.add_user("Continue the story.")
+    res = a.turn()
+    if res.status_code == 200:
+        pytest.fail(f"expected the state to be collected, the delta hit {res.json()['delta_state']} (probe {probe.body})")
+    assert error_of(res)["reason"] == "gone"
+    server.stop()
+
+
+def test_restart_is_409_unknown_id(tmp_path):
+    server = make_server(tmp_path, disk=True)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    server.stop()
+    server.start()
+    a.add_user("Continue the story.")
+    assert error_of(a.turn())["reason"] == "unknown_id"
+    server.stop()
+
+
+def test_hash_and_params_mismatch_are_409(tmp_path):
+    server = make_server(tmp_path)
+    server.start()
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    a.add_user("Continue.")
+    good_hash = a.prev_hash
+    a.prev_hash = "0" * 64
+    assert error_of(a.turn())["reason"] == "hash_mismatch"
+    a.prev_hash = good_hash
+    assert error_of(a.turn(extra={"chat_template_kwargs": {"reasoning_effort": "low"}}))["reason"] == "params_changed"
+    state_of(a.turn())
+    server.stop()
+
+
+def test_unknown_id_and_probe(tmp_path):
+    server = make_server(tmp_path)
+    server.start()
+    b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id="chatcmpl-nope",
+                      conversation_hash="0")
+    assert error_of(post(server, b))["reason"] == "unknown_id"
+    assert server.make_request("GET", "/v1/delta/chatcmpl-nope").status_code == 404
+    a = Conversation(server, "A")
+    state_of(a.turn())
+    probe = server.make_request("GET", f"/v1/delta/{a.prev_id}")
+    assert probe.status_code == 200 and probe.body["tier"] == "seat", probe.body
+    props = server.make_request("GET", "/props")
+    assert props.body["delta_turns"]["enabled"] is True
+    server.stop()
+
+
+def test_disabled_server_refuses_a_delta(tmp_path):
+    server = make_server(tmp_path, delta=False)
+    server.start()
+    b, _ = body_bytes([{"role": "user", "content": "hi"}], None, previous_response_id="chatcmpl-x",
+                      conversation_hash="0")
+    assert error_of(post(server, b))["reason"] == "disabled"
+    assert server.make_request("GET", "/props").body["delta_turns"]["enabled"] is False
+    server.stop()
+
+
+def test_concurrent_sessions(tmp_path):
+    server = make_server(tmp_path, slots=2, cache_ram=512, disk=True)
+    server.start()
+    convs = [Conversation(server, t) for t in "ABCDEF"]
+    errors: list[str] = []
+    hits: list[str] = []
+    lock = threading.Lock()
+
+    def run(c: Conversation):
+        try:
+            res = c.turn()
+            state_of(res)
+            for i in range(5):
+                c.add_tool_turn(f"result {i} " * 20) if i % 2 else c.add_user(f"next {i}")
+                res = c.turn()
+                if res.status_code == 409:
+                    err = error_of(res)
+                    if err["reason"] != "gone":
+                        raise AssertionError(f"409 {err}")
+                    with lock:
+                        hits.append("409")
+                    res = c.turn(delta=False)
+                with lock:
+                    hits.append(state_of(res)["hit"])
+        except Exception as e:  # noqa: BLE001 - reported below
+            with lock:
+                errors.append(repr(e))
+
+    threads = [threading.Thread(target=run, args=(c,)) for c in convs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    server.stop()
+    assert not errors, errors
+    assert hits.count("409") < len(hits), hits
+    print("hits", hits)

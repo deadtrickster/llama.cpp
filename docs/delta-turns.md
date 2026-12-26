@@ -82,8 +82,10 @@ what it sent.
 `reason` is for logs; the client acts on `code` only:
 
 - `unknown_id` - the server never had this id, evicted its record, or restarted.
-- `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected; the
-  deepest state found covers less than half of the previous prompt (`LLAMA_DELTA_MIN_REUSE`).
+- `gone` - the KV state was evicted from every tier (seat, RAM, disk) or garbage collected: the
+  deepest state any tier holds for the new prompt covers less than 90% of the previous prompt
+  (`LLAMA_DELTA_MIN_REUSE`), or does not reach past the first user turn. Another conversation's
+  state that shares the system prompt and tools does not count.
 - `hash_mismatch` - `conversation_hash` is missing or does not match.
 - `params_changed` - tools, template kwargs or reasoning settings differ from the previous request.
 - `prefix_changed` - the template renders the earlier messages differently once the new ones are

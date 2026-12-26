@@ -5,6 +5,8 @@
 
 #include <chrono>
 #include <functional>
+#include <map>
+#include <string_view>
 
 static int64_t delta_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -334,8 +336,52 @@ static bool delta_same_parts(const common_chat_prompt & a, const common_chat_pro
     return true;
 }
 
-// cut the generation prompt (suffix) off the end of parts; the last part left is the seam
+common_chat_prompt server_delta_chat_prompt(const common_chat_session & session, bool single) {
+    return single ? common_chat_prompt(session.prompt().str()) : session.prompt();
+}
+
+// texts of the tokens the tokenizer splits a text at before anything else, when special tokens are parsed
+static const std::vector<std::string> & delta_special_texts(const llama_vocab * vocab) {
+    static std::mutex mtx;
+    static std::map<const llama_vocab *, std::vector<std::string>> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(vocab);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    std::vector<std::string> out;
+    const int32_t n = llama_vocab_n_tokens(vocab);
+    for (llama_token id = 0; id < n; id++) {
+        if (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) {
+            const char * t = llama_vocab_get_text(vocab, id);
+            if (t != nullptr && *t != 0) {
+                out.emplace_back(t);
+            }
+        }
+    }
+    return cache.emplace(vocab, std::move(out)).first->second;
+}
+
+// the start of the last special token in text, npos when the last `window` chars hold none. A text cut there
+// tokenizes the same on both sides as whole: the tokenizer splits at special tokens before anything else
+static size_t delta_last_special(const llama_vocab * vocab, const std::string & text, size_t window = 1 << 16) {
+    size_t best = std::string::npos;
+    const size_t lo = text.size() > window ? text.size() - window : 0;
+    const std::string_view tail = std::string_view(text).substr(lo);
+    for (const auto & sp : delta_special_texts(vocab)) {
+        const size_t at = tail.rfind(sp);
+        if (at != std::string::npos && (best == std::string::npos || lo + at > best)) {
+            best = lo + at;
+        }
+    }
+    return best;
+}
+
+// cut the generation prompt (suffix) off the end of parts; the last part left is the seam. With single, the seam
+// starts at the last special token instead of at the part start, so it stays short
 static bool delta_cut_seam(
+        const llama_vocab *                          vocab,
+        bool                                         single,
         const std::vector<common_chat_prompt_part> & parts,
         const std::vector<size_t> &                  ntok,
         int32_t                                      base,
@@ -380,12 +426,24 @@ static bool delta_cut_seam(
     rec.seam      = parts[k].text.substr(0, cut - start_k);
     rec.seam_mark = parts[k].mark;
     rec.n_seam    = cut - start_k == parts[k].text.size() ? (int32_t) ntok[k] : -1;
+    rec.single    = single;
+    if (single && parts[k].mark == 0) {
+        const size_t c = delta_last_special(vocab, rec.seam);
+        if (c != std::string::npos && c > 0) {
+            const size_t after = tokenize_part_cached(vocab, parts[k].text.substr(c), true).size();
+            rec.n_stable = n + (int32_t) ntok[k] - (int32_t) after;
+            rec.seam     = rec.seam.substr(c);
+            rec.n_seam   = -1;
+        }
+    }
     return true;
 }
 
 server_delta_record_ptr server_delta_record_full(
         const llama_vocab *          vocab,
         const common_chat_session &  session,
+        const common_chat_prompt &   prompt,
+        bool                         single,
         const json &                 messages,
         const llama_tokens &         tokens,
         const std::vector<size_t> &  part_ntok,
@@ -425,7 +483,7 @@ server_delta_record_ptr server_delta_record_full(
 
     auto rec = std::make_shared<server_delta_record>();
     const int32_t n_bos = llama_vocab_get_add_bos(vocab) ? 1 : 0;
-    if (!delta_cut_seam(session.prompt().parts, part_ntok, n_bos, suffix, *rec)) {
+    if (!delta_cut_seam(vocab, single, prompt.parts, part_ntok, n_bos, suffix, *rec)) {
         why = "generation_prompt_not_a_suffix";
         return nullptr;
     }
@@ -476,6 +534,9 @@ server_delta_compose server_delta_compose_prompt(
             return out;
         }
         tail_p = delta_prompt_from(full, hist_s.size());
+        if (prev.single && !tail_p.parts.empty()) {
+            tail_p = common_chat_prompt(tail_p.str());
+        }
 
         if (in.add_generation_prompt && in.continue_final_message == COMMON_CHAT_CONTINUATION_NONE) {
             common_chat_templates_inputs n_in = in;
@@ -498,7 +559,11 @@ server_delta_compose server_delta_compose_prompt(
             c_w.add_generation_prompt  = false;
             c_w.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
             const std::string c_hist = delta_apply(tmpls, c_w).str();
-            if (!starts_with(c_full.str(), c_hist) || !delta_same_parts(delta_prompt_from(c_full, c_hist.size()), tail_p)) {
+            common_chat_prompt c_tail = delta_prompt_from(c_full, c_hist.size());
+            if (prev.single && !c_tail.parts.empty()) {
+                c_tail = common_chat_prompt(c_tail.str());
+            }
+            if (!starts_with(c_full.str(), c_hist) || !delta_same_parts(c_tail, tail_p)) {
                 out.refuse = "template_unsafe";
                 out.detail = "the new messages render differently with a shorter history";
                 return out;
@@ -613,7 +678,7 @@ server_delta_compose server_delta_compose_prompt(
     }
 
     auto rec = std::make_shared<server_delta_record>();
-    if (!delta_cut_seam(q, qn, prev.n_stable, gen_suffix, *rec)) {
+    if (!delta_cut_seam(vocab, prev.single, q, qn, prev.n_stable, gen_suffix, *rec)) {
         return out;
     }
     json hist = prev.window;

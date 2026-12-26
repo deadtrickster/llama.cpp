@@ -120,12 +120,13 @@ struct gen_ctx {
 struct path_ctx {
     const llama_vocab *  vocab;
     server_chat_params & opt;
+    bool                 single; // --chat-input-special, the server default
 };
 
 static llama_tokens full_tokens(path_ctx & pc, json body, common_chat_session & s) {
     std::vector<raw_buffer> files;
     oaicompat_chat_params_parse(pc.vocab, body, pc.opt, files, s);
-    return tokenize_chat_parts(pc.vocab, s.prompt());
+    return tokenize_chat_parts(pc.vocab, server_delta_chat_prompt(s, pc.single));
 }
 
 struct step_result {
@@ -172,9 +173,10 @@ static step_result delta_step(path_ctx & pc, const json & base, const json & tai
     std::vector<raw_buffer> files;
     json msgs = history;
     oaicompat_chat_params_parse(pc.vocab, body, pc.opt, files, s);
-    r.tokens = tokenize_chat_parts(pc.vocab, s.prompt(), &ntok);
+    const common_chat_prompt prompt = server_delta_chat_prompt(s, pc.single);
+    r.tokens = tokenize_chat_parts(pc.vocab, prompt, &ntok);
     std::string why;
-    rec = server_delta_record_full(pc.vocab, s, msgs, r.tokens, ntok, why);
+    rec = server_delta_record_full(pc.vocab, s, prompt, pc.single, msgs, r.tokens, ntok, why);
     if (!rec && r.refuse.empty()) {
         r.refuse = "no_record: " + why;
     }
@@ -195,6 +197,7 @@ int main(int argc, char ** argv) {
     int  turns = 60;
     uint32_t seed = 1;
     bool use_tools = true;
+    bool single    = true;
     bool reasoning = true;
     for (int i = 3; i < argc; i++) {
         const std::string a = argv[i];
@@ -208,6 +211,8 @@ int main(int argc, char ** argv) {
             kwargs_s = argv[++i];
         } else if (a == "--no-tools") {
             use_tools = false;
+        } else if (a == "--parts") {
+            single = false;
         } else if (a == "--no-reasoning") {
             reasoning = false;
         } else if (a == "--time" && i + 1 < argc) {
@@ -233,9 +238,14 @@ int main(int argc, char ** argv) {
     opt.use_jinja        = true;
     opt.prefill_assistant = true;
     opt.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-    opt.tmpls            = common_chat_templates_init(model, read_file(tmpl_path));
+    const std::string tmpl_src = read_file(tmpl_path);
+    if (tmpl_src.empty()) {
+        fprintf(stderr, "cannot read %s\n", tmpl_path.c_str());
+        return 2;
+    }
+    opt.tmpls            = common_chat_templates_init(model, tmpl_src);
     opt.enable_thinking  = true;
-    path_ctx pc { vocab, opt };
+    path_ctx pc { vocab, opt, single };
 
     gen_ctx g(seed);
     g.reasoning = reasoning;
@@ -344,7 +354,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    printf("identity %s: %d turns, %d delta (token-identical %d), %d refused", tmpl_path.c_str(), turns, n_delta,
+    printf("identity %s%s: %d turns, %d delta (token-identical %d), %d refused", tmpl_path.c_str(), single ? "" : " (parts)", turns, n_delta,
            n_delta - n_bad, n_refused);
     for (const auto & [k, v] : reasons) {
         printf(" [%s %d]", k.c_str(), v);
@@ -415,9 +425,10 @@ int main(int argc, char ** argv) {
             common_chat_session s;
             oaicompat_chat_params_parse(vocab, b, opt, files, s);
             std::vector<size_t> ntok;
-            want = tokenize_chat_parts(vocab, s.prompt(), &ntok);
+            const common_chat_prompt prompt = server_delta_chat_prompt(s, single);
+            want = tokenize_chat_parts(vocab, prompt, &ntok);
             std::string why;
-            auto r = server_delta_record_full(vocab, s, msgs, want, ntok, why);
+            auto r = server_delta_record_full(vocab, s, prompt, single, msgs, want, ntok, why);
             const std::string h = server_delta_body_hash(fbody_s);
             t_full = std::min(t_full, now_ms() - t0);
             n_full = want.size();
