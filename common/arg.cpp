@@ -5443,6 +5443,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_THREADS_HTTP"));
     add_opt(common_arg(
+        {"--http-admit"}, "N",
+        string_format("[admit] POSTs of 64 KiB or more are parsed, rendered and tokenized only once admitted, N at a "
+            "time; the rest wait holding their raw body. Interactive before batch (X-Llama-Priority), then arrival "
+            "order. -1 = the seats + 4, 0 = no gate (default: %d)", params.http_admit),
+        [](common_params & params, int value) {
+            params.http_admit = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_ADMIT"));
+    add_opt(common_arg(
+        {"--http-admit-mib"}, "N",
+        string_format("[admit] raw request bytes admitted at once; one request alone is always admitted (default: %d)", params.http_admit_mib),
+        [](common_params & params, int value) {
+            params.http_admit_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_ADMIT_MIB"));
+    add_opt(common_arg(
+        {"--http-wait-mib"}, "N",
+        string_format("[admit] raw request bytes the waiting requests may hold; a request over it is answered 503 with "
+            "Retry-After. 0 = no cap (default: %d)", params.http_wait_mib),
+        [](common_params & params, int value) {
+            params.http_wait_mib = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HTTP_WAIT_MIB"));
+    add_opt(common_arg(
         {"--cache-prompt"},
         {"--no-cache-prompt"},
         string_format("whether to enable prompt caching (default: %s)", params.cache_prompt ? "enabled" : "disabled"),

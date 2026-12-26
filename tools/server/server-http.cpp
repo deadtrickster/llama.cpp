@@ -15,10 +15,85 @@
 #include <string>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
+#include <set>
 
 //
 // HTTP implementation using cpp-httplib
 //
+
+// [admit] --http-admit: a large POST is parsed, rendered and tokenized only once admitted, so the requests waiting
+// for a seat hold their raw body and nothing else. Interactive requests are admitted before batch ones (the
+// X-Llama-Priority header), then in arrival order
+struct server_http_admit_gate {
+    std::mutex              mtx;
+    std::condition_variable cv;
+    int      cap        = 0;          // requests admitted at once; 0 = no gate
+    size_t   cap_bytes  = 0;          // their raw bytes at once; a request alone is always admitted
+    size_t   wait_cap   = 0;          // raw bytes the waiting requests may hold; over it a request gets a 503
+    size_t   min_body   = 64u << 10;  // smaller POSTs are not gated
+    int      n_in       = 0;
+    size_t   bytes_in   = 0;
+    int      n_wait     = 0;
+    size_t   bytes_wait = 0;
+    uint64_t next       = 0;
+    std::set<std::pair<int, uint64_t>> waiting;
+
+    // a token whose release admits the next request; nullptr and a status when the request is not admitted
+    std::shared_ptr<void> acquire(int cls, size_t n, const std::function<bool()> & closed, int & status) {
+        std::unique_lock<std::mutex> lk(mtx);
+        if (wait_cap > 0 && n_wait > 0 && bytes_wait + n > wait_cap) {
+            status = 503;
+            return nullptr;
+        }
+        const auto key = std::make_pair(cls, next++);
+        waiting.insert(key);
+        n_wait++;
+        bytes_wait += n;
+        const auto fits = [&] {
+            return *waiting.begin() == key && n_in < cap && (n_in == 0 || cap_bytes == 0 || bytes_in + n <= cap_bytes);
+        };
+        while (!fits()) {
+            cv.wait_for(lk, std::chrono::milliseconds(250));
+            if (fits()) {
+                break;
+            }
+            lk.unlock();
+            const bool gone = closed && closed();
+            lk.lock();
+            if (gone) {
+                waiting.erase(key);
+                n_wait--;
+                bytes_wait -= n;
+                cv.notify_all();
+                status = 499;
+                return nullptr;
+            }
+        }
+        waiting.erase(key);
+        n_wait--;
+        bytes_wait -= n;
+        n_in++;
+        bytes_in += n;
+        cv.notify_all();
+        return std::shared_ptr<void>(this, [this, n](void *) {
+            std::lock_guard<std::mutex> g(mtx);
+            n_in--;
+            bytes_in -= n;
+            cv.notify_all();
+        });
+    }
+};
+
+static server_http_admit_gate g_admit;
+
+void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t & bytes_wait) {
+    std::lock_guard<std::mutex> g(g_admit.mtx);
+    n_in       = g_admit.n_in;
+    bytes_in   = g_admit.bytes_in;
+    n_wait     = g_admit.n_wait;
+    bytes_wait = g_admit.bytes_wait;
+}
 
 class server_http_context::Impl {
 public:
@@ -239,6 +314,18 @@ bool server_http_context::init(const common_params & params) {
         pimpl->n_threads_http = std::max(params.n_parallel + 4, static_cast<int32_t>(std::thread::hardware_concurrency() - 1));
     }
     SRV_TRC("using %d threads for HTTP server\n", pimpl->n_threads_http);
+
+    {
+        std::lock_guard<std::mutex> g(g_admit.mtx);
+        g_admit.cap       = params.http_admit >= 0 ? params.http_admit
+                                                   : std::max(params.n_parallel, params.n_parallel_max) + 4;
+        g_admit.cap_bytes = (size_t) std::max(0, params.http_admit_mib) << 20;
+        g_admit.wait_cap  = (size_t) std::max(0, params.http_wait_mib) << 20;
+    }
+    if (g_admit.cap > 0) {
+        SRV_INF("[admit] %d large request(s) parsed at once (%d MiB of bodies), waiting bodies capped at %d MiB\n",
+                g_admit.cap, params.http_admit_mib, params.http_wait_mib);
+    }
     return true;
 }
 
@@ -838,8 +925,36 @@ void server_http_context::get(const std::string & path, const server_http_contex
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
     auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
-        std::string body = req.body;
+        // the body is taken, not copied: httplib does not read it after the handler
+        std::string body = std::move(const_cast<httplib::Request &>(req).body);
         std::map<std::string, uploaded_file> files;
+
+        std::shared_ptr<void> admit;
+        if (g_admit.cap > 0 && body.size() >= g_admit.min_body) {
+            int cls = 0;
+            for (const auto & [key, value] : req.headers) {
+                std::string k = key, v = value;
+                std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                if (k == "x-llama-priority" && (v == "batch" || v == "background")) {
+                    cls = 1;
+                }
+            }
+            int status = 0;
+            admit = g_admit.acquire(cls, body.size(), req.is_connection_closed, status);
+            if (!admit) {
+                res.status = status;
+                res.set_header("Retry-After", "5");
+                res.set_content(safe_json_to_str(json {
+                    {"error", {
+                        {"message", status == 503 ? "too many request bytes waiting (see --http-wait-mib)" : "client gone"},
+                        {"type", "unavailable_error"},
+                        {"code", status}
+                    }}
+                }), "application/json; charset=utf-8");
+                return;
+            }
+        }
 
         if (req.is_multipart_form_data()) {
             // translate text fields to a JSON object and use it as the body
@@ -873,9 +988,10 @@ void server_http_context::post(const std::string & path, const server_http_conte
             get_headers(req),
             req.path,
             build_query_string(req),
-            body,
+            std::move(body),
             std::move(files),
-            req.is_connection_closed
+            req.is_connection_closed,
+            std::move(admit)
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);

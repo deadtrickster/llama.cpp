@@ -3368,6 +3368,27 @@ struct state_buf_pool {
         return out;
     }
 
+    // drop free slabs, smallest first, until the pool holds at most `keep`; the cap stays as it is
+    size_t release_to(size_t keep) {
+        std::vector<slab> drop;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            while (!slabs.empty() && pooled_total > keep) {
+                auto smallest = std::min_element(slabs.begin(), slabs.end(),
+                    [](const slab & a, const slab & b) { return a.cap < b.cap; });
+                drop.push_back(*smallest);
+                pooled_total -= smallest->cap;
+                slabs.erase(smallest);
+            }
+        }
+        size_t n = 0;
+        for (const auto & s : drop) {
+            unmap(s.ptr, s.cap, s.pinned);
+            n += s.cap;
+        }
+        return n;
+    }
+
     // drop free slabs until the pool is under `cap` (set_cap, and a cap of 0 empties it)
     void trim_to(size_t cap) {
         std::vector<slab> drop;
@@ -3445,6 +3466,10 @@ void common_state_buf_pool_set_cap(size_t bytes) {
 
 common_state_buf_trim common_state_buf_pool_trim(size_t cap_bytes, int64_t idle_ms) {
     return pool().trim(cap_bytes, idle_ms);
+}
+
+size_t common_state_buf_pool_release(size_t keep_bytes) {
+    return pool().release_to(keep_bytes);
 }
 
 common_state_buf::payload::~payload() {

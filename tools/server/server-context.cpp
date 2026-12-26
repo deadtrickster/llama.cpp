@@ -5170,6 +5170,13 @@ private:
         size_t deficit = mapped - budget;
         size_t want    = deficit;
 
+        // rung -1: freed slabs nobody owns; what is lost is the next save's page faults
+        {
+            const size_t keep  = live + staging >= budget ? 0 : budget - live - staging;
+            const size_t freed = pooled > keep ? common_state_buf_pool_release(keep) : 0;
+            deficit = freed >= deficit ? 0 : deficit - freed;
+        }
+
         // [ram-first] rung 0: batch conversations, idle ones first, written down before their RAM goes
         if (prompt_cache != nullptr) {
             while (deficit > 0) {
@@ -5188,6 +5195,29 @@ private:
         // rung 1: the RAM of cache entries whose own records already hold them - a read, no fidelity, no write
         if (prompt_cache != nullptr) {
             const size_t freed = prompt_cache->shed_recorded(deficit);
+            deficit = freed >= deficit ? 0 : deficit - freed;
+        }
+
+        // rung 1b: checkpoints of conversations off their seat, the least recently used conversation first and its
+        // oldest checkpoint first. A rollback below what is left restores from the record's states or re-prefills
+        while (deficit > 0) {
+            server_sequence * victim = nullptr;
+            for (auto & s : seqs) {
+                if (s.slot != nullptr || s.prompt.checkpoints.empty()) {
+                    continue;
+                }
+                if (victim == nullptr || s.t_last_used < victim->t_last_used) {
+                    victim = &s;
+                }
+            }
+            if (victim == nullptr) {
+                break;
+            }
+            size_t n0 = 0, live0 = 0, n1 = 0, live1 = 0;
+            common_state_buf_live_stats(n0, live0);
+            victim->prompt.checkpoints.pop_front();
+            common_state_buf_live_stats(n1, live1);
+            const size_t freed = live0 > live1 ? live0 - live1 : 0;
             deficit = freed >= deficit ? 0 : deficit - freed;
         }
 
@@ -11772,6 +11802,15 @@ private:
                         rss >> 20, live >> 20, cache_mapped >> 20, pooled >> 20, staging >> 20,
                         cache_data >> 20, cache_ckpt >> 20, cache_n, cache_n_res,
                         cache_held >> 20, n_held, prompt_cache ? prompt_cache->limit_size >> 20 : 0, seq_copies >> 20);
+                {
+                    int n_in = 0, n_wait = 0;
+                    size_t b_in = 0, b_wait = 0;
+                    server_http_admit_stats(n_in, b_in, n_wait, b_wait);
+                    if (n_in > 0 || n_wait > 0) {
+                        SRV_INF("[mem] http: %d admitted (%.1f MiB of bodies), %d waiting (%.1f MiB)\n",
+                                n_in, b_in / (1024.0 * 1024.0), n_wait, b_wait / (1024.0 * 1024.0));
+                    }
+                }
                 // restore read buffers: allocs should stop growing once the first restores have run
                 const auto bp = cache_buf_pool::shared().stats();
                 if (bp.n_alloc > 0) {
