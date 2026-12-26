@@ -3938,10 +3938,22 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    // GGML_CUDA_GRAPH_MAX_ROWS=<n>: graphs with matmuls of more than n rows (prompt ubatches) run without a graph and
+    // take no map entry. Their shapes move every ubatch, and their entries push the decode graphs out of the capped map
+    static const int64_t max_rows = ggml_graph_cache_env("GGML_CUDA_GRAPH_MAX_ROWS", 0);
+    bool too_wide = false;
+    for (int i = 0; max_rows > 0 && !too_wide && i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        too_wide = (n->op == GGML_OP_MUL_MAT    && n->src[1] != nullptr && n->src[1]->ne[1] > max_rows) ||
+                   (n->op == GGML_OP_MUL_MAT_ID && n->src[1] != nullptr && n->src[1]->ne[2] > max_rows);
+    }
 
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    ggml_cuda_graph * graph = nullptr;
+    if (!too_wide) {
+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+        graph = cuda_ctx->cuda_graph(graph_key);
+    }
+    if (graph != nullptr && graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
