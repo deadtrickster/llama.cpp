@@ -67,6 +67,24 @@ struct ggml_graph_cache_spares {
         bufs.push_back(std::move(v));
     }
 
+    // once: max_count buffers of n_max elements, and the byte cap raised to hold them
+    bool prealloced = false;
+    void prealloc(size_t n_max) {
+        if (prealloced || n_max == 0) {
+            return;
+        }
+        prealloced = true;
+        const size_t b = n_max * sizeof(typename V::value_type);
+        max_bytes = std::max(max_bytes, b * max_count);
+        bufs.reserve(max_count);
+        while (bufs.size() < max_count) {
+            V v;
+            v.reserve(n_max);
+            bytes += size_of(v);
+            bufs.push_back(std::move(v));
+        }
+    }
+
     // the same as v.resize(n), but a v that has to grow takes the smallest kept buffer that holds n
     void resize(V & v, size_t n) {
         if (n <= v.capacity()) {
@@ -195,7 +213,7 @@ typename Map::mapped_type::element_type * ggml_graph_cache_get(Map & graphs, con
             it = graphs.emplace(key, std::make_unique<entry_t>()).first;
         }
         if (spares) {
-            spares->max_bytes = lim.spare_bytes;
+            spares->max_bytes = std::max(spares->max_bytes, lim.spare_bytes);
             spares->n_created++;
         }
         if (lim.max_uncaptured > 0) {

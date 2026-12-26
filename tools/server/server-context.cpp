@@ -5268,38 +5268,17 @@ private:
         s.in_prefill = true;
     }
 
-    // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
-    // process maps for state, which is the same figure the [mem] line prints, so the number the operator tunes is
-    // the number the ladder acts on. Two rungs: what a record already holds, then the oldest suspended generation
-    void host_budget_pass() {
-        if (params_base.host_ram_budget_mib <= 0) {
-            return;
-        }
-
-        const size_t budget = (size_t) params_base.host_ram_budget_mib << 20;
-
-        size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0;
-        common_state_buf_live_stats(n_live, live);
+    // [host-ram] the rungs, asked for `want` bytes: pooled slabs, written-down batch entries, recorded cache RAM,
+    // off-seat checkpoints, suspended copies. Returns what is still missing. Used by the budget pass and by the state
+    // arena when it cannot place a request (on this thread only), so the arena evicts instead of mapping more
+    size_t host_reclaim(size_t want) {
+        size_t n_pooled = 0, pooled = 0;
         common_state_buf_pool_stats(n_pooled, pooled);
-        const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
-        const size_t mapped  = live + pooled + staging;
-
-        // a single spike must not shed a gigabyte: the overshoot has to survive two passes
-        if (mapped <= budget) {
-            n_host_ram_over = 0;
-            return;
-        }
-        if (++n_host_ram_over < 2) {
-            return;
-        }
-
-        size_t deficit = mapped - budget;
-        size_t want    = deficit;
+        size_t deficit = want;
 
         // rung -1: freed slabs nobody owns; what is lost is the next save's page faults
         {
-            const size_t keep  = live + staging >= budget ? 0 : budget - live - staging;
-            const size_t freed = pooled > keep ? common_state_buf_pool_release(keep) : 0;
+            const size_t freed = common_state_buf_pool_release(pooled > want ? pooled - want : 0);
             deficit = freed >= deficit ? 0 : deficit - freed;
         }
 
@@ -5371,6 +5350,37 @@ private:
 
             deficit = n >= deficit ? 0 : deficit - n;
         }
+
+        return deficit;
+    }
+
+    // [host-ram] the process's own ceiling (--host-ram-budget-mib). live + pooled + staging is exactly what this
+    // process maps for state, which is the same figure the [mem] line prints, so the number the operator tunes is
+    // the number the ladder acts on. Two rungs: what a record already holds, then the oldest suspended generation
+    void host_budget_pass() {
+        if (params_base.host_ram_budget_mib <= 0) {
+            return;
+        }
+
+        const size_t budget = (size_t) params_base.host_ram_budget_mib << 20;
+
+        size_t n_live = 0, live = 0, n_pooled = 0, pooled = 0;
+        common_state_buf_live_stats(n_live, live);
+        common_state_buf_pool_stats(n_pooled, pooled);
+        const size_t staging = prompt_cache ? prompt_cache->stage_bytes.load() : 0;
+        const size_t mapped  = live + pooled + staging;
+
+        // a single spike must not shed a gigabyte: the overshoot has to survive two passes
+        if (mapped <= budget) {
+            n_host_ram_over = 0;
+            return;
+        }
+        if (++n_host_ram_over < 2) {
+            return;
+        }
+
+        const size_t want    = mapped - budget;
+        const size_t deficit = host_reclaim(want);
 
         // one line per pass that gives something back; a stall where the rungs are spent says so once, not
         // every pass - the bytes that are left belong to seats and checkpoints, which this ladder cannot take
@@ -11964,6 +11974,12 @@ private:
                     }
                     SRV_INF("[mem] allocs since start: %zu state slabs mapped (%.1f MiB), %llu heap allocations (%.1f MiB)\n",
                             n_fr, b_fr / (1024.0 * 1024.0), (unsigned long long) n_al, b_al / (1024.0 * 1024.0));
+                    size_t ar_size = 0, ar_used = 0, ar_fb = 0;
+                    common_state_buf_arena_stats(ar_size, ar_used, ar_fb);
+                    if (ar_size > 0) {
+                        SRV_INF("[mem] state arena: %zu of %zu MiB in use, %zu request(s) it could not place\n",
+                                ar_used >> 20, ar_size >> 20, ar_fb);
+                    }
                 }
                 {
                     int n_in = 0, n_wait = 0;

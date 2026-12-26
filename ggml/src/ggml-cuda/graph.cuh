@@ -56,12 +56,11 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
+    // a node's captured properties as a 128-bit digest (16 bytes, not the ~1.1 KiB copy of the tensor and its
+    // sources): a 7600-node graph keeps 120 KiB per entry, so the map's memory is entries x nodes x 16 bytes
     struct node_properties {
-        ggml_tensor node;
-        void *   node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-        void *   extra_data;
+        uint64_t h0;
+        uint64_t h1;
     };
     std::vector<node_properties> node_props;
 
