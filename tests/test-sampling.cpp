@@ -188,6 +188,47 @@ static void test_penalties(
     tester.check();
 }
 
+// a long random token stream through a short window: the counts the sampler applies must match a recount of the
+// window after every accept, across clone and reset, whatever order the counts are kept in
+static void test_penalties_window() {
+    const int32_t n_vocab = 300;
+    const int32_t last_n  = 64;
+    auto * smpl = llama_sampler_init_penalties(n_vocab, last_n, 1.0f, 0.5f, 0.25f);
+    std::vector<llama_token> hist;
+    uint32_t rng = 12345;
+    std::vector<llama_token_data> data(n_vocab);
+    for (int step = 0; step < 4000; ++step) {
+        rng = rng * 1664525u + 1013904223u;
+        // a few hot tokens so that counts above 1 and long probe clusters both occur
+        const llama_token t = (rng >> 8) % 4 == 0 ? (llama_token) ((rng >> 16) % 8) : (llama_token) ((rng >> 12) % n_vocab);
+        llama_sampler_accept(smpl, t);
+        hist.push_back(t);
+        if (step % 997 == 996) {
+            auto * c = llama_sampler_clone(smpl);
+            llama_sampler_free(smpl);
+            smpl = c;
+        }
+        if (step == 2500) {
+            llama_sampler_reset(smpl);
+            hist.clear();
+        }
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            data[i] = { i, 0.0f, 0.0f };
+        }
+        llama_token_data_array arr = { data.data(), (size_t) n_vocab, -1, false };
+        llama_sampler_apply(smpl, &arr);
+        std::vector<int> cnt(n_vocab, 0);
+        for (size_t i = hist.size() > (size_t) last_n ? hist.size() - last_n : 0; i < hist.size(); ++i) {
+            cnt[hist[i]]++;
+        }
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            const float want = -(float(cnt[i]) * 0.5f + float(cnt[i] > 0) * 0.25f);
+            GGML_ASSERT(std::fabs(arr.data[i].logit - want) < 1e-6f);
+        }
+    }
+    llama_sampler_free(smpl);
+}
+
 static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
     const std::vector<float> & expected_probs, float dry_multiplier, float dry_base,
@@ -384,6 +425,7 @@ int main(void) {
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0},             {0.000011f, 0.249997f, 0.249997f, 0.249997f, 0.249997f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2},       {0.000023f, 0.000023f, 0.000023f, 0.499966f, 0.499966f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0.000000f, 0.000023f, 0.000023f, 0.499977f, 0.499977f}, 1.0f, 5.0f, 5.0f);
+    test_penalties_window();
 
 
     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});

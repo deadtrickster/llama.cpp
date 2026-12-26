@@ -2920,6 +2920,141 @@ bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl) {
 
 // penalties
 
+// token -> count of the last penalty_last_n tokens: open addressing with backward-shift deletion. It grows only
+// when half full and never shrinks, so accepting tokens and copying the state allocate nothing once warm
+struct llama_token_counts {
+    struct entry {
+        llama_token token;
+        int32_t     count; // 0 = empty
+    };
+
+    std::vector<entry> tab;
+    size_t             n = 0;
+
+    explicit llama_token_counts(size_t n_hint = 0) {
+        size_t cap = 16;
+        while (cap < 2*n_hint + 2 && cap < (1u << 20)) {
+            cap *= 2;
+        }
+        tab.assign(cap, entry{0, 0});
+    }
+
+    // same capacity copies in place; a smaller copy keeps this table's capacity
+    llama_token_counts & operator=(const llama_token_counts & o) {
+        if (this == &o) {
+            return *this;
+        }
+        if (tab.size() == o.tab.size()) {
+            std::copy(o.tab.begin(), o.tab.end(), tab.begin());
+            n = o.n;
+            return *this;
+        }
+        if (tab.size() < o.tab.size()) {
+            tab.assign(o.tab.size(), entry{0, 0});
+        } else {
+            std::fill(tab.begin(), tab.end(), entry{0, 0});
+        }
+        n = 0;
+        for (const auto & e : o.tab) {
+            if (e.count > 0) {
+                slot(e.token) = e;
+                n++;
+            }
+        }
+        return *this;
+    }
+    llama_token_counts(const llama_token_counts & o) : tab(o.tab), n(o.n) {}
+
+    size_t mask() const { return tab.size() - 1; }
+    static size_t hash(llama_token t) { return (size_t) ((uint32_t) t * 2654435761u); }
+
+    // the entry of token, or the empty entry where it would go
+    entry & slot(llama_token t) {
+        size_t i = hash(t) & mask();
+        while (tab[i].count > 0 && tab[i].token != t) {
+            i = (i + 1) & mask();
+        }
+        return tab[i];
+    }
+
+    int32_t get(llama_token t) const {
+        size_t i = hash(t) & mask();
+        while (tab[i].count > 0) {
+            if (tab[i].token == t) {
+                return tab[i].count;
+            }
+            i = (i + 1) & mask();
+        }
+        return 0;
+    }
+
+    void grow() {
+        std::vector<entry> old;
+        old.swap(tab);
+        tab.assign(old.size()*2, entry{0, 0});
+        for (const auto & e : old) {
+            if (e.count > 0) {
+                slot(e.token) = e;
+            }
+        }
+    }
+
+    void inc(llama_token t) {
+        if (2*(n + 1) > tab.size()) {
+            grow();
+        }
+        entry & e = slot(t);
+        if (e.count == 0) {
+            e.token = t;
+            n++;
+        }
+        e.count++;
+    }
+
+    void dec(llama_token t) {
+        size_t i = hash(t) & mask();
+        while (tab[i].count > 0 && tab[i].token != t) {
+            i = (i + 1) & mask();
+        }
+        if (tab[i].count == 0 || --tab[i].count > 0) {
+            return;
+        }
+        n--;
+        // backward shift: pull later entries of the cluster into the hole so lookups never stop early
+        size_t j = i;
+        for (;;) {
+            j = (j + 1) & mask();
+            if (tab[j].count == 0) {
+                break;
+            }
+            const size_t k = hash(tab[j].token) & mask();
+            if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) {
+                continue;
+            }
+            tab[i] = tab[j];
+            tab[j].count = 0;
+            i = j;
+        }
+    }
+
+    void clear() {
+        if (n > 0) {
+            std::fill(tab.begin(), tab.end(), entry{0, 0});
+            n = 0;
+        }
+    }
+
+    size_t size() const { return n; }
+
+    template <typename F> void for_each(F && f) const {
+        for (const auto & e : tab) {
+            if (e.count > 0) {
+                f(e.token, e.count);
+            }
+        }
+    }
+};
+
 struct llama_sampler_penalties : public llama_sampler_backend {
     const int32_t n_vocab;
     const int32_t penalty_last_n;
@@ -2930,7 +3065,7 @@ struct llama_sampler_penalties : public llama_sampler_backend {
     ring_buffer<llama_token> prev;
 
     // a frequency map to count token occurrences
-    std::unordered_map<llama_token, int> token_count;
+    llama_token_counts token_count;
 
     // backend graph inputs
     ggml_tensor * inp_token_ids = nullptr;
@@ -2942,6 +3077,7 @@ struct llama_sampler_penalties : public llama_sampler_backend {
 
     std::vector<int32_t> host_token_ids;
     std::vector<int32_t> host_counts;
+    std::vector<std::pair<int32_t, int32_t>> host_entries; // backend_set_input's sort buffer, sized with n_max
 
     void copy_state(const llama_sampler_penalties & src) {
         // note: inp_token_ids/inp_counts belong to the current sampling graph
@@ -2974,7 +3110,8 @@ struct llama_sampler_penalties : public llama_sampler_backend {
         , penalty_repeat  (penalty_repeat)
         , penalty_freq    (penalty_freq)
         , penalty_present (penalty_present)
-        , prev            (penalty_last_n) {
+        , prev            (penalty_last_n)
+        , token_count     (penalty_last_n > 0 ? std::min<size_t>(penalty_last_n, 4096) : 0) {
     }
 };
 
@@ -2989,29 +3126,17 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
         return;
     }
 
-    ctx->token_count[token]++;
+    ctx->token_count.inc(token);
 
     // if the ring buffer is full, remove the oldest token
     if (ctx->prev.size() >= (size_t) ctx->penalty_last_n) {
         const auto old = ctx->prev.front();
 
-        ctx->token_count[old]--;
-        if (ctx->token_count[old] == 0) {
-            ctx->token_count.erase(old);
-        }
+        ctx->token_count.dec(old);
     }
 
     ctx->prev.push_back(token);
 
-#if 0
-    // sanity check
-    std::unordered_map<llama_token, int> tmp;
-    for (int i = 0; i < std::min<int>(ctx->penalty_last_n, ctx->prev.size()); ++i) {
-        tmp[ctx->prev.rat(i)]++;
-    }
-
-    assert(ctx->token_count == tmp);
-#endif
 }
 
 static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
@@ -3023,12 +3148,10 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
 
     // Apply frequency and presence penalties to the cur_p
     for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
+        const int count = ctx->token_count.get(cur_p->data[i].id);
+        if (count == 0) {
             continue;
         }
-
-        const int count = token_iter->second;
 
         assert(count > 0 && count <= ctx->penalty_last_n);
 
@@ -3123,6 +3246,7 @@ static void llama_sampler_penalties_backend_apply(
     if ((int32_t) sctx->host_token_ids.size() != sctx->n_max) {
         sctx->host_token_ids.assign(sctx->n_max, 0);
         sctx->host_counts.assign(sctx->n_max, 0);
+        sctx->host_entries.reserve(sctx->n_max);
     }
 
     // flatten
@@ -3201,19 +3325,15 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
     // fill active entries from the map
     int32_t n_active = 0;
 
-    for (const auto & it : sctx->token_count) {
+    auto & entries = sctx->host_entries;
+    entries.clear();
+    sctx->token_count.for_each([&](llama_token t, int32_t c) {
         GGML_ASSERT(n_active < sctx->n_max);
-        sctx->host_token_ids[n_active] = it.first;
-        sctx->host_counts   [n_active] = it.second;
+        entries.emplace_back(t, c);
         ++n_active;
-    }
+    });
 
     // Sorting is required because backend_apply uses ggml_set_rows (a scatter-back operation)
-    std::vector<std::pair<int32_t, int32_t>> entries;
-    entries.reserve(n_active);
-    for (int32_t i = 0; i < n_active; ++i) {
-        entries.emplace_back(sctx->host_token_ids[i], sctx->host_counts[i]);
-    }
     std::sort(entries.begin(), entries.end(), [](const auto & a, const auto & b) {
         return a.first < b.first;
     });
@@ -3227,7 +3347,7 @@ static void llama_sampler_penalties_backend_set_input(struct llama_sampler * smp
     // The arrays must always have exactly n_max entries (the GPU tensor is a fixed size).
     int32_t filler = 0;
     if (n_active < sctx->n_max) {
-        while (sctx->token_count.find(filler) != sctx->token_count.end()) {
+        while (sctx->token_count.get(filler) != 0) {
             ++filler;
         }
         GGML_ASSERT(filler < sctx->n_vocab);
