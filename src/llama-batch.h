@@ -7,6 +7,7 @@
 #include "llama-cparams.h"
 
 #include <array>
+#include <initializer_list>
 #include <vector>
 #include <set>
 #include <bitset>
@@ -120,6 +121,75 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
 // MTP contexts also take the target model's hidden state (n_embd_nextn size), 0 = no state input
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
+// the sequences of one batch entry: a fixed bitset, so adding an entry never allocates. Iterates in ascending id
+// order. An id outside [0, LLAMA_MAX_SEQ) is kept in one extra slot, so llama_batch_allocr::init can reject it
+class llama_seq_id_set {
+public:
+    llama_seq_id_set() = default;
+    llama_seq_id_set(std::initializer_list<llama_seq_id> ids) {
+        for (const llama_seq_id id : ids) {
+            insert(id);
+        }
+    }
+
+    void insert(llama_seq_id id) {
+        if (id >= 0 && id < LLAMA_MAX_SEQ) {
+            if (!bits.test(id)) {
+                bits.set(id);
+                n++;
+            }
+        } else if (!has_other) {
+            other     = id;
+            has_other = true;
+            n++;
+        }
+    }
+
+    size_t size()  const { return n; }
+    bool   empty() const { return n == 0; }
+
+    size_t count(llama_seq_id id) const {
+        if (id >= 0 && id < LLAMA_MAX_SEQ) {
+            return bits.test(id) ? 1 : 0;
+        }
+        return has_other && other == id ? 1 : 0;
+    }
+
+    bool operator==(const llama_seq_id_set & o) const {
+        return n == o.n && bits == o.bits && has_other == o.has_other && (!has_other || other == o.other);
+    }
+    bool operator!=(const llama_seq_id_set & o) const { return !(*this == o); }
+
+    class iterator {
+    public:
+        iterator(const llama_seq_id_set * s, int32_t i) : s(s), i(i) { skip(); }
+        llama_seq_id operator*() const { return i < LLAMA_MAX_SEQ ? i : s->other; }
+        iterator & operator++() { ++i; skip(); return *this; }
+        bool operator!=(const iterator & o) const { return i != o.i; }
+        bool operator==(const iterator & o) const { return i == o.i; }
+    private:
+        void skip() {
+            while (i < LLAMA_MAX_SEQ && !s->bits.test(i)) {
+                ++i;
+            }
+            if (i == LLAMA_MAX_SEQ && !s->has_other) {
+                ++i;
+            }
+        }
+        const llama_seq_id_set * s;
+        int32_t i;
+    };
+
+    iterator begin() const { return iterator(this, 0); }
+    iterator end()   const { return iterator(this, LLAMA_MAX_SEQ + 1); }
+
+private:
+    std::bitset<LLAMA_MAX_SEQ> bits;
+    uint32_t     n         = 0;
+    llama_seq_id other     = 0;
+    bool         has_other = false;
+};
+
 struct llama_batch_ext {
     const size_t n_tokens_max;     // max number of tokens that can be stored in the batch
     const size_t n_embd_inp;       // decoder embd row width
@@ -148,7 +218,7 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
-        std::unordered_set<llama_seq_id> seq_ids;
+        llama_seq_id_set seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
     std::vector<token> tokens;

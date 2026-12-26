@@ -1422,6 +1422,7 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         embd_dev = model->dev_layer(0);
     }
     clear();
+    tokens.reserve(n_tokens_max);
 }
 
 llama_seq_id llama_batch_ext::seq_max() const {
@@ -1445,6 +1446,7 @@ llama_batch_ext::llama_batch_ext(
         n_vocab(n_vocab),
         n_pos_per_embd(n_pos_per_embd) {
     clear();
+    tokens.reserve(std::min<size_t>(n_tokens_max, 1u << 16));
 }
 
 void llama_batch_ext::clear() {
