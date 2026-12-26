@@ -11033,8 +11033,11 @@ private:
 
     // [rt-sched] the plan for the batch about to be built. A rebuild after an empty fast step keeps the sets
     // and runs them all, so the tick is never empty while slow work could run
-    std::vector<server_rt_seq> rt_seqs() const {
-        std::vector<server_rt_seq> seqs;
+    std::vector<server_rt_seq> rt_seqs_buf; // rt_seqs()' list, kept for its capacity
+
+    const std::vector<server_rt_seq> & rt_seqs() {
+        auto & seqs = rt_seqs_buf;
+        seqs.clear();
         for (const auto & slot : slots) {
             if (!slot.is_processing() || !slot.task || slot.pool_waiting ||
                     slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME ||
@@ -11063,7 +11066,7 @@ private:
             rt_plan.why  = RT_WHY_FORCE;
             return;
         }
-        rt_plan = rt_sched.plan(ggml_time_us(), rt_seqs(), (int) slots.size());
+        rt_sched.plan_into(ggml_time_us(), rt_seqs(), (int) slots.size(), rt_plan);
         if (rt_trace) {
             rt_trace_begin();
         }

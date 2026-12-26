@@ -62,8 +62,10 @@ void server_rt_sched::book(int64_t now_us, const std::vector<server_rt_seq> & se
     }
 }
 
-server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots) {
-    server_rt_plan res;
+void server_rt_sched::plan_into(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots, server_rt_plan & res) {
+    res.kind  = RT_ALL;
+    res.why   = RT_WHY_OFF;
+    res.split = false;
     res.slow.assign(std::max(n_slots, 0), false);
 
     for (const auto & s : seqs) {
@@ -72,7 +74,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     t_now_us = now_us;
 
     if (!p.on) {
-        return res;
+        return;
     }
     res.why = RT_WHY_NONE;
 
@@ -92,7 +94,8 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     int  n_slow = 0;
     bool fast_i = false;
     slow_interactive = false;
-    std::vector<int64_t> sig;
+    auto & sig = sig_buf;
+    sig.clear();
     for (const auto & s : seqs) {
         // a background prompt's chunk is a long step at any depth; an interactive one is a human's first token
         const bool slow = s.prefill ? s.cls == 1 : s.depth > cut;
@@ -110,7 +113,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     if (!any_i || n_slow == 0 || !fast_i) {
         ep_sig.clear();
         std::fill(res.slow.begin(), res.slow.end(), false);
-        return res;
+        return;
     }
 
     std::sort(sig.begin(), sig.end());
@@ -127,13 +130,13 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
         res.why   = RT_WHY_PROBE_FULL;
         res.kind  = RT_FULL;
         res.split = true;
-        return res;
+        return;
     }
     if (ep_fast.count() < 2) {
         res.why   = RT_WHY_PROBE_FAST;
         res.kind  = RT_FAST;
         res.split = true;
-        return res;
+        return;
     }
 
     // a split that does not pay merges once enough fast steps agree, and re-measures them every second as depths
@@ -150,7 +153,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
             res.kind  = RT_FULL;
             res.split = false;
         }
-        return res;
+        return;
     }
 
     res.split = true;
@@ -160,7 +163,7 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     if (share_all > 0 && share_slow / share_all < floor) {
         res.why  = RT_WHY_FLOOR;
         res.kind = RT_FULL;
-        return res;
+        return;
     }
 
     // then the slack: a full step is free when every fast interactive sequence stays on its rate through it.
@@ -178,6 +181,12 @@ server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt
     }
     res.kind = slack ? RT_FULL : RT_FAST;
     res.why  = slack ? RT_WHY_SLACK : RT_WHY_BEHIND;
+    return;
+}
+
+server_rt_plan server_rt_sched::plan(int64_t now_us, const std::vector<server_rt_seq> & seqs, int n_slots) {
+    server_rt_plan res;
+    plan_into(now_us, seqs, n_slots, res);
     return res;
 }
 
@@ -215,8 +224,10 @@ void server_rt_sched::observe(server_rt_kind kind, bool split, int64_t dt_us) {
 void server_rt_sched::summarize(int64_t now_us, server_rt_stats & out) const {
     const int64_t window_us = 30LL * 1000 * 1000;
     for (int c = 0; c < 2; c++) {
-        std::vector<float> itl;
-        std::vector<float> gap;
+        auto & itl = sum_itl;
+        auto & gap = sum_gap;
+        itl.clear();
+        gap.clear();
         double sum_gap = 0;
         double sum_n   = 0;
         for (const auto & s : ring[c]) {
