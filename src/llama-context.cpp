@@ -3034,6 +3034,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 h = (h ^ (uint32_t) ubatch.seq_id_unq[s]) * 16777619u;
             }
             key |= (uint64_t) h << 32;
+            // LLAMA_GRAPH_WIDTH_KEY_SEQS=1: the rest of the sequence layout too (sequence count, tokens per sequence),
+            // so layouts of one width keep graphs of their own instead of rebuilding one
+            static const bool key_seqs = getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS") != nullptr && atoi(getenv("LLAMA_GRAPH_WIDTH_KEY_SEQS")) != 0;
+            if (key_seqs) {
+                uint64_t h2 = 1469598103934665603ull;
+                const auto mix = [&h2](uint64_t v) { h2 = (h2 ^ v) * 1099511628211ull; };
+                mix(ubatch.n_seqs);
+                mix(ubatch.n_seqs_unq);
+                mix(ubatch.n_seq_tokens);
+                mix(ubatch.equal_seqs());
+                mix((uint64_t) (int64_t) cparams.nextn_layer_offset);
+                key ^= h2 << 24;
+            }
         }
         if (gf_res_width_cap > 0 && gf_res_width.size() >= gf_res_width_cap && gf_res_width.find(key) == gf_res_width.end()) {
             graph_width_evict_lru();
