@@ -68,6 +68,8 @@ struct server_http_req {
 
 // [admit] requests parsed and in the server, and those waiting with only their raw body
 void server_http_admit_stats(int & n_in, size_t & bytes_in, int & n_wait, size_t & bytes_wait);
+// [queue-pos] how many requests wait for a seat inside the server, ahead of those at the gate
+void server_http_set_queue_waiting(std::function<int()> fn);
 
 struct server_http_context {
     class Impl;

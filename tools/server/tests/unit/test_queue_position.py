@@ -37,10 +37,22 @@ def create_server():
 class Stream:
     """one streamed /completion read line by line on its own thread; `close()` is the client going away"""
 
-    def __init__(self, name: str, n_predict: int, stream: bool = True):
+    def __init__(self, name: str, n_predict: int, stream: bool = True, pad: int = 0, accept: bool = False,
+                 chat: bool = False):
         self.name = name
-        self.body = json.dumps({"prompt": f"Once upon a time {name}", "n_predict": n_predict, "temperature": 0.0,
-                                "ignore_eos": True, "stream": stream, "cache_prompt": False})
+        self.path = "/v1/chat/completions" if chat else "/completion"
+        if chat:
+            body = {"messages": [{"role": "user", "content": f"Once upon a time {name}"}], "max_tokens": n_predict,
+                    "temperature": 0.0, "stream": stream}
+        else:
+            body = {"prompt": f"Once upon a time {name}", "n_predict": n_predict, "temperature": 0.0,
+                    "ignore_eos": True, "stream": stream, "cache_prompt": False}
+        if pad:
+            body["x_pad"] = "x" * pad   # a body past the gate's 64 KiB floor; the server ignores the field
+        self.body = json.dumps(body)
+        self.req_headers = {"Content-Type": "application/json"}
+        if accept:
+            self.req_headers["Accept"] = "text/event-stream"
         self.status = None
         self.headers = {}
         self.lines: list[str] = []
@@ -58,7 +70,7 @@ class Stream:
     def run(self):
         try:
             self.conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=120)
-            self.conn.request("POST", "/completion", body=self.body, headers={"Content-Type": "application/json"})
+            self.conn.request("POST", self.path, body=self.body, headers=self.req_headers)
             resp = self.conn.getresponse()
             self.status = resp.status
             self.headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -271,3 +283,125 @@ def test_queue_feedback_off():
     assert b.done.wait(60)
     assert b.comments() == [], b.comments()
     assert "x-llama-queue-position" not in b.headers
+
+
+# --- the --http-admit gate: a stream that says Accept: text/event-stream is told its place there too ----
+
+PAD = 80 << 10
+
+
+def gate_server():
+    server.extra_args = ["--http-admit", "1"]
+
+
+def test_gate_stream_gets_positions_with_accept():
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()   # admitted at once: the gate holds it until it ends
+    assert a.got_data.wait(60), "A never started"
+    assert "x-llama-queue-position" not in a.headers, a.headers
+
+    b = Stream("B", HOLD_N, pad=PAD, accept=True).start()
+    assert b.got_headers.wait(HEADERS_S), "B: no headers while at the gate"
+    assert b.headers.get("x-llama-queue-position") == "1", b.headers
+    c = Stream("C", 16, pad=PAD, accept=True).start()
+    assert c.got_headers.wait(HEADERS_S), "C: no headers while at the gate"
+    assert c.headers.get("x-llama-queue-position") == "2", c.headers
+    assert c.headers.get("x-llama-queue-depth") == "2", c.headers
+    wait_for(lambda: (1, 2) in b.queued(), 5, "B to see the depth grow to 2")
+
+    body = metrics()
+    assert metric(body, "queue_depth") == 2, body[-1500:]
+
+    a.close()
+    wait_for(lambda: ": seated" in b.lines, 15, "B to be admitted and seated")
+    wait_for(lambda: (1, 1) in c.queued(), 15, "C to move to 1/1")
+    b.close()
+    assert c.done.wait(60), "C did not finish"
+
+    assert c.queued()[0] == (2, 2), c.lines[:5]
+    assert c.lines.index(": seated") < c.first_data(), c.lines[:8]
+    assert c.final(), c.lines[-3:]
+    assert metric(metrics(), "queue_depth") == 0
+
+
+def test_gate_stream_cancel_shifts_the_others():
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
+    assert a.got_data.wait(60)
+    b = Stream("B", 16, pad=PAD, accept=True).start()
+    assert b.got_headers.wait(HEADERS_S)
+    c = Stream("C", 16, pad=PAD, accept=True).start()
+    assert c.got_headers.wait(HEADERS_S)
+    assert c.headers.get("x-llama-queue-position") == "2", c.headers
+
+    b.close()
+    wait_for(lambda: (1, 1) in c.queued(), 10, "C to move to 1/1 after B's cancel")
+    assert not a.done.is_set()
+    assert metric(metrics(), "queue_depth") == 1
+
+    a.close()
+    assert c.done.wait(60)
+    assert c.final(), c.lines[-3:]
+
+
+def test_gate_stream_without_accept_waits_silent():
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
+    assert a.got_data.wait(60)
+    b = Stream("B", 8, pad=PAD).start()
+    time.sleep(1.5)
+    assert not b.got_headers.is_set(), "without Accept: text/event-stream a gate wait sends nothing"
+    a.close()
+    assert b.done.wait(60)
+    assert "x-llama-queue-position" not in b.headers
+    assert b.comments() == [] or b.comments()[0] == ": seated" or b.comments()[0].startswith(": queued"), b.comments()
+    assert b.final(), b.lines[-3:]
+
+
+def test_gate_stream_accept_without_stream_is_an_error_event():
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
+    assert a.got_data.wait(60)
+    b = Stream("B", 8, stream=False, pad=PAD, accept=True).start()
+    assert b.got_headers.wait(HEADERS_S)
+    assert b.headers.get("content-type", "").startswith("text/event-stream"), b.headers
+    a.close()
+    assert b.done.wait(60)
+    err = [l for l in b.lines if l.startswith("data:")]
+    assert len(err) == 1, b.lines
+    e = json.loads(err[0][5:])
+    assert "stream expected" in e["error"]["message"], e
+
+
+def test_gate_stream_chat_through_the_ingest_ring():
+    """/v1/chat/completions takes the ingest path: the held body is written into a ring once admitted"""
+    global server
+    gate_server()
+    server.start()
+
+    a = Stream("A", HOLD_N, pad=PAD, accept=True).start()
+    assert a.got_data.wait(60)
+    b = Stream("B", 16, pad=PAD, accept=True, chat=True).start()
+    assert b.got_headers.wait(HEADERS_S), "B: no headers while at the gate"
+    assert b.headers.get("x-llama-queue-position") == "1", b.headers
+    a.close()
+    assert b.done.wait(60), "B did not finish"
+    assert b.queued()[0] == (1, 1), b.lines[:4]
+    i = b.lines.index(": seated")
+    assert i < b.first_data(), b.lines[:6]
+    assert b.lines[-1] == "data: [DONE]", b.lines[-3:]
+    text = "".join(json.loads(l[5:])["choices"][0]["delta"].get("content") or ""
+                   for l in b.lines if l.startswith("data:") and l != "data: [DONE]" and json.loads(l[5:])["choices"])
+    assert text, b.lines[:8]

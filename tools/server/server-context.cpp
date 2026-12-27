@@ -17081,6 +17081,7 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           queue_results(ctx_server.impl->queue_results) {
     delta_store = std::make_unique<server_delta_store>((size_t) std::max(1, params.delta_turns_mib) << 20);
     init_routes();
+    server_http_set_queue_waiting([this]() { return queue_tasks.n_waiting(); });
 
     // note: this must be registered before load_model()
     //       so that on sleep phase, the callback is called before ctx is destroyed
