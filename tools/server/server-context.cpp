@@ -7767,8 +7767,9 @@ private:
         }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            // [pool-drop] a prefill whose move was refused is not parked again before something changed
-            if (!pool_parkable(slot, keep, asker) || !pool_changed_since(slot.seq->move_mark)) {
+            // [pool-drop] a prefill whose move was refused is not parked again before something changed. [backfill] A
+            // backfill is not parked here: its cells come back through pool_take_backfills, or are its own for good
+            if (!pool_parkable(slot, keep, asker) || !pool_changed_since(slot.seq->move_mark) || slot.backfill_head >= 0) {
                 continue;
             }
             if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
@@ -13319,8 +13320,16 @@ private:
         for (;;) {
             bool progressed = false;
 
+            const auto bf_head = params_base.kv_unified ? queue_tasks.cell_head() : server_queue::cell_head_info{};
             for (auto * sp : seq_mid_flight(/*resident_only*/ false)) {
                 server_sequence & s = *sp;
+
+                // [backfill] a later arrival that left the pool does not come back while the head it overran still
+                // waits for its cells: it would only grow into them and be moved out again
+                if (bf_head.set && s.offloaded() && s.task && s.task->id > bf_head.id &&
+                        std::max(0, s.task->lane) >= bf_head.lane) {
+                    continue;
+                }
 
                 const bool     nobody_new = queue_tasks.queue_tasks_deferred_size() == 0;
                 const int64_t  waited_ms  = ggml_time_ms() - s.t_suspended_ms;
