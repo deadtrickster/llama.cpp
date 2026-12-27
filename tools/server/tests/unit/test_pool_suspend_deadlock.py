@@ -274,3 +274,73 @@ def test_a_full_pool_of_image_conversations_moves_to_disk(tmp_path):
     streams, health, text = _run(_mk(log, str(tmp_path / "kv")), log, _image_body)
     _assert_drained(streams, health, text)
     assert MOVED.search(text), "the pool filled but no image conversation went to disk\n" + _pool_lines(text)
+
+
+
+PARK_RESTORE = re.compile(r"parking the largest prefill with a copy \((\d+) of (\d+) prompt tokens in the KV, (\d+) pending,"
+                          r".* - a cached conversation coming back")
+PROGRESS = re.compile(r"prompt batch: n_tokens_start = (\d+), n_tokens_cur = (\d+)")
+
+
+def test_a_park_between_passes_keeps_the_decoded_prefix(tmp_path):
+    """lu2 12-27 20:48: "parking the largest prefill with a copy (0 of 85093 prompt tokens in the KV, 2040 pending)
+    - a cached conversation coming back". A launch's restore ladder runs between two passes, when the batch is the
+    last one and already decoded: its chunk was counted as pending, cut off the prompt, and the sequence was copied
+    whole (185 MiB) and later prefilled from 0. The park must see the decoded prefix and nothing pending"""
+    kv = str(tmp_path / "kv")
+    kw = {"n_ctx": 2048, "n_batch": 128, "n_ubatch": 128, "n_slots": 2, "parallel_max": 2, "seq_max": 2,
+          "n_ctx_checkpoints": 4}
+
+    sp = _mk(str(tmp_path / "write.log"), kv, **kw)
+    sp.env.pop("LLAMA_STATE_BUF_ARENA_MIB")
+    sp.env.pop("LLAMA_STATE_BUF_ARENA_STRICT")
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        conv = sp.make_request("POST", "/tokenize", data={"content": "Saved conversation. " + SENTENCE * 30})
+        conv = conv.body["tokens"][:1100]
+        r = sp.make_request("POST", "/completion", data={"prompt": conv, "n_predict": 4, "temperature": 0.0,
+                                                         "top_k": 1, "cache_prompt": True, "return_tokens": True})
+        assert r.status_code == 200, r.body
+        conv = conv + r.body["tokens"]
+        tail = sp.make_request("POST", "/tokenize", data={"content": " And the knight rode on."}).body["tokens"]
+    finally:
+        sp.stop()
+
+    log = str(tmp_path / "read.log")
+    sp = _mk(log, kv, **kw)
+    sp.env.pop("LLAMA_STATE_BUF_ARENA_MIB")
+    sp.env.pop("LLAMA_STATE_BUF_ARENA_STRICT")
+    sp.debug = True
+    sp.start(timeout_seconds=180)
+    try:
+        _wait_ready(sp)
+        path, body = _text_body(sp, 9, 1700)
+        body["n_predict"] = 8
+        prefill = _Stream(sp, path, body)
+        tp = threading.Thread(target=prefill.drain, daemon=True)
+        tp.start()
+        # the prefill is well into the pool before the saved conversation comes back
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            with open(log, "r", errors="replace") as f:
+                done = [int(m.group(1)) for m in PROGRESS.finditer(f.read())]
+            if done and max(done) >= 800:
+                break
+            time.sleep(0.02)
+        back = sp.make_request("POST", "/completion", data={"prompt": conv + tail, "n_predict": 4,
+                                                            "temperature": 0.0, "top_k": 1, "cache_prompt": True})
+        tp.join(timeout=RUN_S)
+    finally:
+        sp.stop()
+
+    with open(log, "r", errors="replace") as f:
+        text = f.read()
+    assert back.status_code == 200, back.body
+    assert prefill.done and prefill.error is None, f"the prefill did not finish: {prefill.error}\n" + _pool_lines(text)
+    parks = [(int(a), int(b), int(c)) for a, b, c in PARK_RESTORE.findall(text)]
+    assert parks, "precondition: the restore never parked the prefill\n" + _pool_lines(text)
+    for in_kv, total, pending in parks:
+        assert pending == 0 and in_kv > 0, (
+            f"the park counted {pending} decoded tokens as pending ({in_kv} of {total} left in the KV)\n"
+            + _pool_lines(text))
