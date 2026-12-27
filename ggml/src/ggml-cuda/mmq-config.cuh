@@ -127,6 +127,14 @@ struct ggml_cuda_mmq_config {
         return ggml_cuda_mmq_config((type_), (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_)); \
     }                                                                                                                                     \
 
+// IQ2_XS and IQ2_S re-quantized to Q8_0 on load (#35243, #35307) round the smaller 16-value sub-block onto the
+// larger one's scale. Off by default on CUDA so the weights stay exact; -DGGML_CUDA_MMQ_IQ2_REQUANT turns it on.
+#ifdef GGML_CUDA_MMQ_IQ2_REQUANT
+#define GGML_CUDA_MMQ_IQ2_SRAM_LAYOUT GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0
+#else
+#define GGML_CUDA_MMQ_IQ2_SRAM_LAYOUT GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K
+#endif // GGML_CUDA_MMQ_IQ2_REQUANT
+
 #include "mmq-config-pascal-older.cuh"
 #include "mmq-config-pascal-dp4a.cuh"
 #include "mmq-config-volta.cuh"

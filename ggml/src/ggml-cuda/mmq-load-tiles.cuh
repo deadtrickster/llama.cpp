@@ -1093,6 +1093,44 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
 
+    if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K) {
+        // exact grid values with one scale per 16 values, read by the Q8_0_16 vec dot
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
+
+            const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+            const uint16_t * q2 = (const uint16_t *) &q2_packed;
+
+#pragma unroll
+            for (int l = 0; l < QR2_XS; ++l) {
+                const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
+                const uint32_t signs = unpack_ksigns(q2[l] >> 9);
+
+                const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+                const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+
+                const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+                const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            }
+
+            const int ls = bxi->scales[kqsx];
+            const float d = bxi->d;
+            x_df[i*sram_stride + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
+            x_df[i*sram_stride + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
+        }
+        return;
+    }
+
     // iq2xs_grid only contains 3 unique unsigned byte values {8, 25, 43} (with (g >> 4) in {0, 1, 2}).
     // Each thread owns one 32-element Q8_0 block (two 16-element sub-blocks with odd scales s0, s1 in {1, 3, ..., 31}).
     // Re-quantize to Q8_0 using shared scale d_q8 = d * max(s0, s1) / 16, so the larger sub-block maps
@@ -1194,6 +1232,48 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     int   * x_qs = (int   *)  x_tile;
     float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K) {
+        // exact grid values with one scale per 16 values, read by the Q8_0_16 vec dot
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_iq2_s * bxi = (const block_iq2_s *) x + kbx0 + i*stride;
+
+            const int       qs_packed = get_int_b2(bxi->qs, kqsx);
+            const uint8_t * qs        = (const uint8_t *) &qs_packed;
+
+            const int qh = bxi->qh[kqsx];
+
+            const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
+            const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+
+#pragma unroll
+            for (int l = 0; l < QR2_S; ++l) {
+                const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
+
+                const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
+                const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+
+                const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
+                const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
+                x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            }
+
+            const int ls = bxi->scales[kqsx];
+            const float d = bxi->d;
+            x_df[i*sram_stride + 2*kqsx+0] = ((ls &  0x0F)*d + d/2)/4;
+            x_df[i*sram_stride + 2*kqsx+1] = ((ls >>    4)*d + d/2)/4;
+        }
+        return;
+    }
 
     // iq2s_grid only contains 3 unique unsigned byte values {8, 25, 43} (with (g >> 4) in {0, 1, 2}).
     // Each thread owns one 32-element Q8_0 block (two 16-element sub-blocks with odd scales s0, s1 in {1, 3, ..., 31}).
