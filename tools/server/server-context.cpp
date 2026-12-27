@@ -2827,6 +2827,8 @@ private:
     uint64_t n_restore_waits = 0, n_restore_timeouts = 0, n_install_lost = 0;
     // [release] launches that waited for the sequence they take over to reach the disk, and drains that gave up
     uint64_t n_release_waits = 0, n_release_abandoned = 0;
+    // [release] forced evictions told "not now" for a busy seat, and the times a landed record asked the deferred again
+    uint64_t n_release_not_now = 0, n_release_woken = 0;
     int64_t t_last_pool_trim_ms   = 0; // [state-buf-pool] the pass that hands freed slabs back to the OS
     int64_t t_last_host_budget_ms = 0; // [host-ram] the pass that measures live + pooled + staging
     int64_t t_last_abandon_ms     = 0; // [pool-suspend] the pass that frees copies nobody resumed
@@ -3901,12 +3903,7 @@ private:
             }
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.slot_save_path, params_base.cache_disk_mib);
-            prompt_cache->seats_busy = [this]() {
-                return std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
-                    return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_DONE_PROMPT ||
-                           s.state == SLOT_STATE_GENERATING;
-                });
-            };
+            prompt_cache->seats_busy = [this]() { return seats_busy(); };
             // the pool: the directories this replica writes, --slot-save-path first. The parser gives slot_save_path
             // a trailing separator and a --cache-tier-dir may name the same directory without one, so they are compared
             // as directories and not as strings: as strings the first directory was in the pool twice - two devices
@@ -4446,6 +4443,14 @@ private:
     // [seq] the registry: sequences outlive seats (T2.3), and the ceiling of ids moves with them (seq-max)
     //
 
+    // a seat is prefilling or generating: the server thread must not wait for a write, the wait would stall it
+    bool seats_busy() const {
+        return std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
+            return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_DONE_PROMPT ||
+                   s.state == SLOT_STATE_GENERATING;
+        });
+    }
+
     bool seq_running(const server_sequence & s) const {
         return s.slot != nullptr && s.slot->is_processing();
     }
@@ -4724,10 +4729,12 @@ private:
             if (prompt_cache) {
                 // the seat's written point travels with the save: rows already on disk are adopted, not copied
                 // out of the pool a second time
-                // a forced eviction loses the conversation unless the save lands, so it waits for its pieces
+                // a forced eviction loses the conversation unless the save lands, so it waits for its pieces - on an
+                // idle server. With a seat busy the pieces go on the passes that follow and the caller waits for them
+                const bool wait_pieces = force && !seats_busy();
                 const bool saved = prompt_state_save(*prompt_cache, ctx_tgt, ctx_dft, s.seq_id, prompt,
                                                       seq_wt_written(s), seq_wt_groups(s), seq_wt_draft_groups(s), /*must_save*/ force,
-                                                      prompt_cache->ckpt_tokens, 0, /*wait_pieces*/ force);
+                                                      prompt_cache->ckpt_tokens, 0, wait_pieces);
                 if (saved) {
                     prompt_cache->update();
                 }
@@ -4737,6 +4744,16 @@ private:
                     SRV_WRN("%s %d: state exceeds the prompt cache limit - keeping its context instead of purging it\n", where, which);
                     // written in pieces on the passes that follow, so a later eviction finds it on disk
                     s.pieces_owed = s.pieces_owed || seq_drain_possible(s);
+                    return false;
+                } else if (!wait_pieces && !s.release_free && seq_drain_possible(s)) {
+                    // not now: the drain writes it in pieces, and its landing asks the deferred tasks again
+                    if (!s.release_owed) {
+                        s.release_owed        = true;
+                        s.t_release_moved_ms = ggml_time_ms();
+                        n_release_not_now++;
+                        SRV_INF("%s %d: %zu tokens are not on disk yet and a seat is busy: written in pieces, the "
+                                "eviction waits for them\n", where, which, nt);
+                    }
                     return false;
                 } else {
                     SRV_WRN("purging %s %d with %zu tokens (the prompt cache refused it, conversation lost, %s)\n", where, which, nt, why);
@@ -8536,10 +8553,12 @@ private:
                     return ckpt->n_tokens > n_kv;
                 });
 
-                if (slot.prompt_save(*prompt_cache, /*must_save*/ false, /*wait_pieces*/ true)) {
+                if (slot.prompt_save(*prompt_cache, /*must_save*/ false, /*wait_pieces*/ !seats_busy())) {
                     prompt_cache->update();
                     SLT_WRN(slot, "spilled %d tokens to the prompt cache\n", n_kv);
                     SLT_DBG(slot, "%s", "__TEST_TAG_POOL_EXHAUSTED_SPILL__\n");
+                } else if (slot.seq != nullptr && seq_drain_possible(*slot.seq)) {
+                    slot.seq->pieces_owed = true;   // a seat is busy: the drain writes it in pieces
                 }
             } catch (const std::exception & e) {
                 // keep_first() refuses to cut inside a media chunk
@@ -11607,6 +11626,7 @@ private:
         }
 
         if (wake) {
+            n_release_woken++;
             for (size_t i = std::max<size_t>(1, queue_tasks.n_deferred()); i > 0; --i) {
                 queue_tasks.pop_deferred_task(-1, [this](const server_task & t) { return admission_rank(t); });
             }
@@ -11614,11 +11634,12 @@ private:
     }
 
 public:
-    // [release] a drain keeps the loop turning on a quiet server: a refused piece has no landing to wake it
+    // [release] a drain keeps the loop turning on a quiet server when a refused piece has no landing to wake it. A
+    // write in flight wakes the loop when it lands, so the drain waits for that instead of a timer
     bool release_drain_due() const {
         for (const auto & s : seqs) {
             if (s.release_owed || s.pieces_owed) {
-                return true;
+                return !prompt_cache->writes_in_flight();
             }
         }
         return false;
@@ -12571,8 +12592,12 @@ private:
                 SRV_INF("[mem] restores refused for cells: %llu deferred to wait, %llu waits timed out into a prefill, %llu installs lost\n",
                         (unsigned long long) n_restore_waits, (unsigned long long) n_restore_timeouts,
                         (unsigned long long) n_install_lost);
-                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu\n",
-                        (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned);
+                SRV_INF("[mem] takeovers that waited for a sequence to reach the disk: %llu, drains given up: %llu, "
+                        "evictions told not now for a busy seat: %llu, deferred asked again on a landing: %llu, "
+                        "tier waits skipped for a busy seat: %llu\n",
+                        (unsigned long long) n_release_waits, (unsigned long long) n_release_abandoned,
+                        (unsigned long long) n_release_not_now, (unsigned long long) n_release_woken,
+                        (unsigned long long) (prompt_cache ? prompt_cache->n_room_wait_skipped : 0));
                 {
                     size_t n_fr = 0, b_fr = 0;
                     common_state_buf_fresh_stats(n_fr, b_fr);

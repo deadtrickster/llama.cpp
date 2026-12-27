@@ -3257,7 +3257,11 @@ bool server_prompt_cache::make_room(size_t need) {
         // the cheapest thing still moving: an entry whose record is mid-write. Landing it costs only the wait, and it
         // turns that entry into shed_recorded's candidate. Only while no seat is prefilling or generating: this runs on
         // the server thread, and the wait would stall every one of them for the length of the write
-        if (!waited && !(seats_busy && seats_busy())) {
+        if (!waited && seats_busy && seats_busy()) {
+            waited = true;
+            n_room_wait_skipped++;
+        }
+        if (!waited) {
             server_prompt_cache_state * inflight = nullptr;
             for (auto & st : states) {
                 if (st.resident && st.writing &&
@@ -6398,6 +6402,11 @@ void server_prompt_cache::sweep_dropped() {
             ++it;
         }
     }
+}
+
+bool server_prompt_cache::writes_in_flight() const {
+    std::lock_guard<std::mutex> lk(l2_mtx);
+    return !l2_queue.empty() || l2_in_flight > 0 || !l2_done.empty();
 }
 
 void server_prompt_cache::wait_writes() {

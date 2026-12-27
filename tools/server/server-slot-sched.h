@@ -505,7 +505,7 @@ struct server_prompt_cache {
     // the entry's view once the file is the copy, the log line
     struct l2_write_job;
     std::thread                                 l2_thread;
-    std::mutex                                  l2_mtx;
+    mutable std::mutex                          l2_mtx;
     std::condition_variable                     l2_cv;
     std::deque<std::shared_ptr<l2_write_job>>   l2_queue;
     std::vector<std::shared_ptr<l2_write_job>>  l2_done;
@@ -1197,6 +1197,10 @@ struct server_prompt_cache {
 
     // true while a seat is prefilling or generating: make_room does not wait for a write then, the wait would stall it
     std::function<bool()> seats_busy;
+    uint64_t              n_room_wait_skipped = 0; // make_room calls that left a write in flight for a busy seat
+
+    // a write is queued, running, or landed and not applied yet: its landing wakes the loop
+    bool writes_in_flight() const;
 
     // `state` is on disk now: the disk-only index entries that are earlier snapshots of the same conversation
     // (a prefix of it, no RAM) have served their purpose and their files go. called once a write has landed,
