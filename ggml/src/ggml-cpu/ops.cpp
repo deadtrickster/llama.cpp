@@ -8901,10 +8901,11 @@ void ggml_compute_forward_argsort(
 
 // ggml_compute_forward_top_k
 
+// ties: the lower column first, so the set is every value above the k-th plus its lowest columns (as the CUDA radix route)
 struct cmp_top_k {
     const float * data;
     bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
+        return data[a] > data[b] || (data[a] == data[b] && a < b);
     }
 };
 

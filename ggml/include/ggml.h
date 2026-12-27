@@ -2276,6 +2276,7 @@ extern "C" {
 
     // top k elements per row
     // note: the resulting top k indices are in no particular order
+    //       ties at the k-th value: the lowest columns win (CPU, and the CUDA radix route)
     GGML_API struct ggml_tensor * ggml_top_k(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
