@@ -543,6 +543,9 @@ int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 // the internal ops of the CPU backend (see ggml_custom_4d)
 bool ggml_cpu_internal_op_supported(const char * id);
 
+// GGML_BATCH_INVARIANT=1: every row is reduced in an order that does not depend on the batch around it
+bool ggml_cpu_batch_invariant(void);
+
 #ifdef __cplusplus
 }
 #endif

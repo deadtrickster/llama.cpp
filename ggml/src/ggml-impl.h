@@ -798,6 +798,10 @@ static inline bool ggml_can_fuse_ext(const struct ggml_cgraph * cgraph, const in
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             return false;
         }
+        // a fused kernel need not keep the batch-invariant order of the node's own kernel
+        if (node->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT) {
+            return false;
+        }
         if (i < num_ops - 1 && !ggml_node_has_n_uses(cgraph, node_idxs[i], 1)) {
             return false;
         }

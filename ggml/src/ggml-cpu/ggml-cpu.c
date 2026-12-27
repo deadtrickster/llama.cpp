@@ -1358,9 +1358,9 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
-// GGML_BATCH_INVARIANT=1: no llamafile sgemm, whose tiling sums a row in another order than the per-row dot products
-// and is taken or not by the shape. The k-quant switch at 8 columns is not covered yet.
-static bool ggml_cpu_batch_invariant(void) {
+// GGML_BATCH_INVARIANT=1, or a node flagged GGML_TENSOR_FLAG_BATCH_INVARIANT: no llamafile sgemm and no tiled
+// k-quant matmul, both taken or not by the shape and summing a row in another order than the per-row dot products.
+bool ggml_cpu_batch_invariant(void) {
     static atomic_int on = -1; // threads may race to the first read, they all store the same value
     int v = atomic_load_explicit(&on, memory_order_relaxed);
     if (v < 0) {
@@ -1385,8 +1385,10 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    const bool invariant = ggml_cpu_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT);
+
     // If tiled is supported, it will execute the full op here and we return
-    if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+    if (!invariant && ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
@@ -1430,7 +1432,7 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (!params->use_ref && !ggml_cpu_batch_invariant() && src1_cont) {
+    if (!params->use_ref && !invariant && src1_cont) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1508,7 +1510,7 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
-    if (!params->use_ref && !ggml_cpu_batch_invariant() && src1->type != vec_dot_type) {
+    if (!params->use_ref && !invariant && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -1881,7 +1883,7 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (!(ggml_cpu_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT)) && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 

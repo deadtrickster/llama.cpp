@@ -8252,6 +8252,11 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
             return false;
         }
 
+        // a fused kernel need not keep the batch-invariant order of the node's own kernel
+        if (node->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT) {
+            return false;
+        }
+
         if (ggml_node_list_find_tensor(cgraph, outputs, num_outputs, node) != -1) {
             continue;
         }

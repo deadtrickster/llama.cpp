@@ -9648,8 +9648,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
-    const bool use_ref = params->use_ref;
+    // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking).
+    // Batch invariant: the same, since the KV split follows n_kv and the tiling the number of queries.
+    const bool use_ref = params->use_ref || ggml_cpu_batch_invariant() || (dst->flags & GGML_TENSOR_FLAG_BATCH_INVARIANT);
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];
